@@ -186,9 +186,9 @@ fn midpoint_stops_keep_a_shared_swatch() {
     for (s, tint) in g.stops.iter_mut().zip([1.0, 0.0]) {
         (s.swatch, s.tint) = (Some("Ink".into()), tint);
     }
-    let kept = g.with_midpoint_stops(|_, _| true);
+    let kept = g.with_midpoint_stops(false, |_, _| true);
     assert_eq!(*kept, g);
-    let written = g.with_midpoint_stops(|_, _| false);
+    let written = g.with_midpoint_stops(false, |_, _| false);
     let stops: Vec<_> = written.stops.iter().map(|s| (s.offset, s.midpoint, s.swatch.as_deref(), s.tint)).collect();
     assert_eq!(stops, [(0.0, 0.5, Some("Ink"), 1.0), (0.8, 0.5, Some("Ink"), 0.5), (1.0, 0.5, Some("Ink"), 0.0)]);
 }
@@ -200,7 +200,7 @@ fn inks_follow_the_curve() {
     (g.stops[0].color, g.stops[1].color) = (Color::cmyk(0.0, 0.0, 0.0, 1.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
     let ink = g.ink_ramp().unwrap().at(0.5)[3];
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
-    let black = g.with_black_midpoints().unwrap();
+    let black = g.with_ink_midpoints().unwrap();
     let ink = black.sample_keep_model(0.5).0.black_ink().unwrap();
     assert!((ink - 0.884).abs() < 0.003, "{ink}");
     assert!(black.stops.len() > 4 && black.stops.iter().all(|s| s.midpoint == 0.5), "{:?}", black.stops);
@@ -254,4 +254,44 @@ fn repeated_runs_show_the_colors_between_two_inks() {
     let kept = g.unrolled_within(crate::gradient::MAX_SPREAD_STOPS);
     assert!(kept.stops.len() > 2 * 130, "{} stops", kept.stops.len());
     assert!(kept.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })), "a stop lost its inks");
+}
+
+/// A stop at the midpoint between an ink whose tints are mixed from an RGB color and white is a tint of
+/// that color. Beside another ink's stop it isn't.
+#[test]
+fn a_midpoint_stop_of_an_rgb_ink_is_mixed_from_its_rgb_color() {
+    let (ink, rgb) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82));
+    let mut from = GradientStop { midpoint: 0.25, swatch: Some("Quay Ink".into()), ..GradientStop::new(0.0, ink) };
+    from.tints = Some(TintSource { shown: ink, ink: rgb });
+    let g = Gradient::new(GradientKind::Linear, vec![from.clone(), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    let written = g.with_midpoint_stops(false, |_, _| false);
+    let middle = &written.stops[1];
+    assert_eq!((written.stops.len(), middle.offset, middle.tint), (3, 0.25, 0.5));
+    assert_eq!((middle.color, middle.tint_source()), (rgb.tinted(0.5), Some(rgb)));
+    // Two tints of the ink have its source, and the full ink its own color.
+    let tint = GradientStop { tint: 0.4, color: rgb.tinted(0.4), tints: Some(TintSource { shown: rgb.tinted(0.4), ink: rgb }), ..from.clone() };
+    assert_eq!(from.source_between(&tint, 0.7), Some(TintSource { shown: rgb.tinted(0.7), ink: rgb }));
+    assert_eq!(from.source_between(&from, 1.0), Some(TintSource { shown: ink, ink: rgb }));
+    // Beside a 0% tint the ink still has its source. An ink that is white itself shows no color.
+    let clear = GradientStop { tint: 0.0, color: rgb.tinted(0.0), tints: Some(TintSource { shown: rgb.tinted(0.0), ink: rgb }), ..from.clone() };
+    assert_eq!(from.source_between(&clear, 0.5), Some(TintSource { shown: rgb.tinted(0.5), ink: rgb }));
+    let paper = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let white = GradientStop { color: paper, tints: Some(TintSource { shown: paper, ink: rgb }), ..from.clone() };
+    for next in [GradientStop::new(1.0, paper), tint.clone(), white.clone()] {
+        assert_eq!((white.source_between(&next, 0.5), next.source_between(&white, 0.5)), (None, None), "a white ink beside {next:?}");
+    }
+    let recolored = GradientStop { color: Color::BLACK, tints: Some(TintSource { shown: Color::BLACK, ink: rgb }), ..from.clone() };
+    assert_eq!(from.source_between(&recolored, 1.0), None, "two full stops of different colors");
+    let none = [
+        ("another ink", GradientStop { swatch: Some("Dune Ink".into()), ..GradientStop::new(1.0, Color::BLACK) }),
+        (
+            "a tint of another RGB color",
+            GradientStop { tints: Some(TintSource { shown: tint.color, ink: Color::rgb(0.2, 0.4, 0.7) }), ..tint.clone() },
+        ),
+        ("a tint without a source", GradientStop { tints: None, ..tint.clone() }),
+        ("process plates", GradientStop { plates: Some([0.0, 0.0, 0.0, 0.5]), ..tint }),
+    ];
+    for (what, next) in none {
+        assert_eq!(from.source_between(&next, 0.5), None, "{what}");
+    }
 }

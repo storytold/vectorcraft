@@ -7,6 +7,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use vectorcraft_color::cms::Intent;
 
 use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
@@ -44,6 +45,39 @@ pub struct LinkInfo {
     /// Mapped spot plates that were absent when the linked file was last read.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub absent_plates: BTreeSet<String>,
+    /// How the colors of a linked image are made from those its file stores.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub pixels: LinkedPixels,
+}
+
+/// How a linked image makes its colors from those its file stores, each time the file is read. A
+/// profile is given by its name, as [`crate::ColorProfiles`] gives a document's: the one the
+/// document had when the image was linked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkedPixels {
+    /// As the file stores them.
+    #[default]
+    File,
+    /// The RGB numbers of a file without a profile are read in the profile `rgb`. A file with a
+    /// profile is shown through its own.
+    Untagged { rgb: String },
+    /// The RGB numbers are read in the profile `rgb`, whatever profile the file embeds.
+    Numbers { rgb: String },
+    /// The inks are converted from the profile the file embeds into the profile `cmyk`, with this
+    /// rendering intent and with or without black-point compensation.
+    Converted { cmyk: String, intent: Intent, bpc: bool },
+}
+
+impl LinkedPixels {
+    /// The name of the profile it reads the numbers in or converts the inks into.
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::File => None,
+            Self::Untagged { rgb } | Self::Numbers { rgb } => Some(rgb),
+            Self::Converted { cmyk, .. } => Some(cmyk),
+        }
+    }
 }
 
 /// The link an object was given, which stays the same while its file is read again
@@ -257,7 +291,7 @@ impl ImageBlob {
         self
     }
 
-    /// This blob after its pixels are decoded once, within [`crate::MAX_RASTER_ALLOC`], to check
+    /// This blob after its pixels are decoded once, within [`crate::drawn_allowance`], to check
     /// that they can be read; with `proxy`, it also gets the preview [`Self::with_proxy`] makes,
     /// made from that decode. `None` when the pixels can't be read, as with a file cut short that
     /// has a header but not all its pixels, or one the decoder refuses as a decompression bomb.
@@ -277,7 +311,7 @@ impl ImageBlob {
     /// [`Self::checked_with_pixels`]; the pixels are converted only when `pixels` asks for them or a
     /// preview is made from them.
     fn checked(mut self, proxy: bool, pixels: bool) -> Option<(Self, Option<image::DynamicImage>)> {
-        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::MAX_RASTER_ALLOC) {
+        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::drawn_allowance(&self.bytes)) {
             Ok(Some(decoded)) => decoded,
             Ok(None) => return Some((self, None)),
             Err(_) => return None,
@@ -344,14 +378,19 @@ fn proxy_png(bytes: &[u8]) -> Option<Vec<u8>> {
     // The proxy decodes within the project's raster cap, counted as the file's samples and as
     // RGBA like every other decode path (#3597, #1717): the header alone decides whether the
     // pixels could ever fit, and the decoder gets the same budget.
-    let (img, icc) = crate::decode::decode_within(bytes, crate::MAX_RASTER_ALLOC).ok()??;
+    let (img, icc) = crate::decode::decode_within(bytes, crate::raster_allowance(bytes)).ok()??;
     proxy_of(&crate::source_icc::in_srgb(img, icc.as_deref()))
 }
 
-/// Decoded image `img` shrunk to fit [`PROXY_SIZE`] as a PNG.
+/// Decoded image `img` shrunk to fit [`PROXY_SIZE`] as a PNG. A gray image stays gray, so that its
+/// preview shows a colorize paint too ([`ImageBlob::takes_colorize`]).
 fn proxy_of(img: &image::DynamicImage) -> Option<Vec<u8>> {
     let (w, h) = crate::resample::fit_size(img.width(), img.height(), PROXY_SIZE, PROXY_SIZE);
-    let small = crate::resample::averaged(img, w, h);
+    let small = match crate::resample::averaged(img, w, h) {
+        // An image with clear pixels is averaged as RGBA.
+        rgba @ image::DynamicImage::ImageRgba8(_) if !img.color().has_color() => rgba.into_luma_alpha8().into(),
+        small => small,
+    };
     let mut png = Vec::new();
     small.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     Some(png)
@@ -510,15 +549,21 @@ impl Document {
     /// including those inside symbols, patterns, opacity masks and [`Document::mounted_art`]. Used to
     /// make packages portable.
     pub fn update_links(&mut self, mut f: impl FnMut(&mut LinkInfo)) {
-        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&mut LinkInfo)) {
+        self.update_links_with_keys(|_, link| f(link));
+    }
+
+    /// [`Self::update_links`], which also gives `f` the key in [`Document::images`] of the content each
+    /// linked object shows.
+    pub fn update_links_with_keys(&mut self, mut f: impl FnMut(&str, &mut LinkInfo)) {
+        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&str, &mut LinkInfo)) {
             let n = Arc::make_mut(n);
             match &mut n.kind {
                 NodeKind::Image(image) => {
                     if let Some(link) = &mut image.link {
-                        f(link);
+                        f(&image.key, link);
                     }
                 }
-                NodeKind::PlacedDocument(placed) => f(&mut placed.link),
+                NodeKind::PlacedDocument(placed) => f(&placed.key, &mut placed.link),
                 _ => {}
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
@@ -788,6 +833,21 @@ mod tests {
         assert!(!big.is_proxy(), "the bytes are the full image");
         assert!(ImageBlob::new("image/png", png(40, 20)).with_proxy().proxy.is_none(), "small images keep their pixels");
         assert!(ImageBlob::new("image/png", vec![1, 2, 3]).with_proxy().proxy.is_none(), "undecodable");
+    }
+
+    /// The preview of a gray image with clear pixels is gray with alpha, so it shows a colorize paint.
+    #[test]
+    fn the_preview_of_a_gray_image_with_clear_pixels_stays_gray() {
+        let mut full = vec![];
+        image::GrayAlphaImage::from_fn(1024, 4, |x, _| if x < 512 { image::LumaA([90, 255]) } else { image::LumaA([0, 0]) })
+            .write_to(&mut Cursor::new(&mut full), image::ImageFormat::Png)
+            .unwrap();
+        let preview = ImageBlob::png(full).with_proxy().proxy.unwrap();
+        let blob = ImageBlob { proxy: Some(preview.clone()), bytes: preview, ..ImageBlob::png(vec![]) };
+        assert!(blob.is_proxy() && blob.takes_colorize());
+        let pixels = image::load_from_memory(&blob.bytes).unwrap();
+        let image::DynamicImage::ImageLumaA8(pixels) = pixels else { panic!("stored as {:?}", pixels.color()) };
+        assert_eq!((pixels.get_pixel(10, 0).0, pixels.get_pixel(200, 0).0), ([90, 255], [0, 0]));
     }
 
     /// A preview made from the pixels an image shows with has their colors, takes the place of the one

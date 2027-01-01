@@ -346,15 +346,15 @@ impl crate::Frame<'_> {
     /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
     /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
     /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
-    /// stop's. On an ink plane, a moved midpoint between two amounts of black is black ink alone
-    /// ([`Gradient::with_black_midpoints`]). `None` when it samples `g` as it is.
+    /// stop's. On an ink plane, a moved midpoint between two colors in inks mixes their inks
+    /// ([`Gradient::with_ink_midpoints`]). `None` when it samples `g` as it is.
     pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
         let mixed = self.spot_mixes(g);
         let drawn = self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed);
         if !self.ink.is_plane() {
             return drawn;
         }
-        drawn.as_ref().unwrap_or(g).with_black_midpoints().or(drawn)
+        drawn.as_ref().unwrap_or(g).with_ink_midpoints().or(drawn)
     }
 
     /// `g` with the stops that show two spot inks printed over each other
@@ -363,7 +363,7 @@ impl crate::Frame<'_> {
     /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
     /// tint runs straight, and plates that are hidden take no part.
     pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
-        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+        if self.ink.base() == Ink::BlackCoverage || !g.mixes_inks() {
             return None;
         }
         let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);
@@ -462,16 +462,20 @@ type Cached<T> = Mutex<Vec<(Arc<Cms>, Arc<T>, u64)>>;
 /// don't make them again and again.
 const KEPT_TABLES: usize = 4;
 
-/// The last table generation handed out: images made with a table are cached under its
-/// generation (see [`crate::images`]), and none is ever reused.
+/// The last generation handed out: images made with a table are cached under its generation (see
+/// [`crate::images`]), and none is ever given to other colour settings or another profile.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// A conversion keeps its identity while its CMS is alive, even if a bounded LUT cache
 /// evicts its tables. Derived pixels must remain addressable after such an eviction.
 pub(crate) fn conversion_identity() -> u64 {
+    identity_of(&cms::active())
+}
+
+/// [`conversion_identity`] of `cms`.
+fn identity_of(cms: &Arc<Cms>) -> u64 {
     static OWNERS: Mutex<Vec<(Weak<Cms>, u64)>> = Mutex::new(Vec::new());
-    let cms = cms::active();
-    let owner = Arc::downgrade(&cms);
+    let owner = Arc::downgrade(cms);
     let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     owners.retain(|(c, _)| c.strong_count() > 0);
     if let Some((_, id)) = owners.iter().find(|(c, _)| c.ptr_eq(&owner)) {
@@ -487,7 +491,8 @@ static DISPLAY: Cached<InkLut> = Mutex::new(Vec::new());
 static SEPARATE: Cached<[ProofLut; 2]> = Mutex::new(Vec::new());
 
 /// The table in `slot` for the active colour settings, built by `build` when none is kept for
-/// them, and its generation.
+/// them, and its generation ([`identity_of`] those settings): a table built again for the same
+/// settings gives the same pixels, so it keeps its generation.
 fn cached<T>(slot: &Cached<T>, build: impl FnOnce(&Cms) -> T) -> (Arc<T>, u64) {
     let cms = cms::active();
     let mut s = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,7 +500,7 @@ fn cached<T>(slot: &Cached<T>, build: impl FnOnce(&Cms) -> T) -> (Arc<T>, u64) {
         return (t.clone(), *g);
     }
     let t = Arc::new(build(&cms));
-    let g = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    let g = identity_of(&cms);
     if s.len() >= KEPT_TABLES {
         s.remove(0);
     }
@@ -566,6 +571,13 @@ fn write_bands<T: Send>(out: &mut [T], size: usize, write: impl Fn(usize, &mut [
 /// Proofs preserve their device's black instead of substituting vector black.
 pub(crate) fn needs_black_coverage(opts: &RenderOptions) -> bool {
     opts.rich_black && crate::proof::preserving(opts).is_none()
+}
+
+/// Whether a pixel of the ink planes `cmy` and `k` holds black ink alone at 100%: the only pixels
+/// [`compose`] darkens by their black coverage, so a picture without one needs no coverage pass.
+pub(crate) fn holds_pure_black(cmy: &[u8], k: &[u8]) -> bool {
+    let mut planes = cmy.as_chunks::<4>().0.iter().zip(k.as_chunks::<4>().0);
+    planes.any(|(p, q)| p[3] > 0 && p[..3].iter().all(|v| *v >= p[3]) && q[3] > 0 && q[0] == 0)
 }
 
 /// The coverage pass paints complemented eligibility, with the same alpha and compositing as
@@ -656,29 +668,43 @@ pub(crate) fn amounts(cmy: &[u8], k: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Converts opaque inks through `lut`, reusing the last color for runs of equal inks.
+fn opaque_ink_pixel(lut: &InkLut) -> impl FnMut([u8; 4]) -> PremulRgba8 + '_ {
+    let mut last: Option<([u8; 4], PremulRgba8)> = None;
+    move |inks| {
+        if let Some((_, pixel)) = last.filter(|(previous, _)| *previous == inks) {
+            return pixel;
+        }
+        let [r, g, b] = lut.apply(inks.map(|v| v as f32 / 255.0)).map(q);
+        let pixel = PremulRgba8 { r, g, b, a: 255 };
+        last = Some((inks, pixel));
+        pixel
+    }
+}
+
 /// Straight ink amounts shown through `lut`, premultiplied by optional source alpha.
 fn ink_pixels<'a>(inks: &'a [[u8; 4]], alpha: Option<&'a [u8]>, lut: &'a InkLut) -> impl Iterator<Item = PremulRgba8> + 'a {
-    // Runs of one colour convert once.
-    let mut last: Option<([u8; 4], PremulRgba8)> = None;
-    inks.iter()
-        .map(move |p| match last {
-            Some((k, v)) if k == *p => v,
-            _ => {
-                let [r, g, b] = lut.apply(p.map(|v| v as f32 / 255.0)).map(q);
-                let v = PremulRgba8 { r, g, b, a: 255 };
-                last = Some((*p, v));
-                v
-            }
-        })
-        .enumerate()
-        .map(move |(i, p)| {
-            let a = alpha.map_or(255, |v| v[i]);
-            if a == 255 {
-                return p;
-            }
-            let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
-            PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
-        })
+    inks.iter().copied().map(opaque_ink_pixel(lut)).enumerate().map(move |(i, p)| {
+        let a = alpha.map_or(255, |v| v[i]);
+        if a == 255 {
+            return p;
+        }
+        let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+        PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
+    })
+}
+
+/// Replaces inks with the opaque RGBA pixels they show through `lut`.
+pub(crate) fn show_inks(inks: &mut [[u8; 4]], lut: &InkLut) {
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { usize::from(crate::default_threads()).max(1) };
+    let band = inks.len().div_ceil((inks.len() / BAND_PIXELS).clamp(1, threads)).max(1);
+    write_bands(inks, band, |_, part| {
+        let mut show = opaque_ink_pixel(lut);
+        for inks in part {
+            let p = show(*inks);
+            *inks = [p.r, p.g, p.b, p.a];
+        }
+    });
 }
 
 /// Large native images use the renderer's worker setting. Workers all use the same immutable
@@ -784,6 +810,11 @@ impl SourceProfile {
         self.generation
     }
 
+    /// The CMS address and profile used to find this conversion in the registry.
+    pub(crate) fn registry_key(&self) -> (*const Cms, &str) {
+        (Arc::as_ptr(&self.active), &self.profile)
+    }
+
     pub(crate) fn table(&self) -> Arc<InkLut> {
         let find = |kept: &[(u64, Arc<InkLut>)]| kept.iter().find(|(g, _)| *g == self.generation).map(|(_, t)| t.clone());
         if let Some(t) = find(&SOURCE.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -855,6 +886,92 @@ pub(crate) fn source_profile(blob: &ImageBlob, content: &Arc<str>) -> Option<Arc
 /// active CMS changed. Working-profile images continue to use the working display table.
 fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
     key.source.as_ref().map_or_else(|| display_lut().0, |s| s.table())
+}
+
+/// The table that the CMYK image of pixels `key` is shown through; `None` for any other image.
+pub(crate) fn key_lut(key: &ImageKey) -> Option<Arc<InkLut>> {
+    (key.luts.0 != 0).then(|| shown_lut(key))
+}
+
+/// The key of the inks behind image pixels `key`, C, M, Y and K in place of red, green, blue and alpha.
+/// They are kept for an image whose inks are read in parts ([`vectorcraft_doc::cmyk::InkRows`]): every
+/// way it is shown uses the same ones.
+pub(crate) fn raw_key(key: &ImageKey) -> ImageKey {
+    ImageKey { raw_inks: true, tint: None, ink: Ink::Display, luts: (0, 0), source: None, plates: 0, ..key.clone() }
+}
+
+/// The inks behind image pixels ([`sized_key_inks`]).
+#[derive(Debug)]
+pub(crate) enum KeyInks {
+    /// Read from the image for these pixels.
+    Read(Inks),
+    /// Kept with the images ([`raw_key`]).
+    Kept(Arc<Pixmap>),
+}
+
+impl KeyInks {
+    /// Their width and height.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Read(inks) => (inks.width, inks.height),
+            Self::Kept(pm) => (pm.width().into(), pm.height().into()),
+        }
+    }
+
+    /// The inks of pixel `i`, counted along the rows.
+    fn get(&self, i: usize) -> Option<[u8; 4]> {
+        match self {
+            Self::Read(inks) => inks.data.as_chunks::<4>().0.get(i).copied(),
+            Self::Kept(pm) => pm.data().get(i).map(|p| [p.r, p.g, p.b, p.a]),
+        }
+    }
+
+    /// The inks of each pixel, row by row.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        (0..).map_while(|i| self.get(i))
+    }
+}
+
+/// [`key_inks`] of CMYK image `blob` when its inks are read in parts: those kept for a tile of its file,
+/// or the inks at [`crate::paint::reduced_size`], read now if they aren't kept, halved to `key`'s mip.
+/// `None` for an image whose inks are read whole. An error when a tile's inks aren't kept, or when those
+/// of the image can't be read now; it is recorded for the output key `want`.
+fn part_inks(key: &ImageKey, blob: &ImageBlob, want: &ImageKey) -> Option<Result<Arc<Pixmap>, TooLarge>> {
+    let raw = raw_key(key);
+    if let Some(inks) = crate::blobs::lookup(&raw, true) {
+        return Some(Ok(inks));
+    }
+    // Only files read in parts have tiles of their own.
+    if key.tile.is_some() {
+        return key.own_grid.then(|| {
+            crate::paint::refuse_inks_for_room(want);
+            Err(TooLarge)
+        });
+    }
+    let full = ImageKey { mip: 0, ..raw.clone() };
+    let mut inks = match crate::blobs::lookup(&full, true) {
+        Some(inks) => inks,
+        None => match crate::paint::decode_inks(&blob.bytes, None)? {
+            Ok(inks) => images::store().insert(full, Arc::new(inks)),
+            Err(why) => {
+                crate::paint::note_undecoded_inks(want, why);
+                return Some(Err(TooLarge));
+            }
+        },
+    };
+    if key.mip == 0 {
+        return Some(Ok(inks));
+    }
+    // The first half, and the half made of it while both are held.
+    let half = u64::from(inks.width().div_ceil(2)) * u64::from(inks.height().div_ceil(2));
+    if !crate::paint::fits_beside_pinned(half * 5) {
+        crate::paint::refuse_inks_for_room(want);
+        return Some(Err(TooLarge));
+    }
+    for _ in 0..key.mip {
+        inks = Arc::new(images::half(&inks));
+    }
+    Some(Ok(images::store().insert(raw, inks)))
 }
 
 /// An image's straight inks, with their alpha when its file has one.
@@ -1025,15 +1142,22 @@ pub(crate) fn ink_key(key: &ImageKey, ink: Ink) -> ImageKey {
 /// [`key_inks`] for pixels of `size`. `None` when the inks have another size (pixels decoded
 /// reduced), read from the file's header without reading them. An error when there isn't enough
 /// memory for the inks: the image then counts as one there was no room for, since separating its
-/// display pixels instead would change its inks.
-pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16)) -> Result<Option<Inks>, TooLarge> {
+/// display pixels instead would change its inks. The refusal is recorded for the output key `want`.
+pub(crate) fn sized_key_inks(key: &ImageKey, blob: Option<&ImageBlob>, size: (u16, u16), want: &ImageKey) -> Result<Option<KeyInks>, TooLarge> {
     let size = (u32::from(size.0), u32::from(size.1));
+    if let Some(inks) = blob.filter(|_| shows_own_inks(key)).and_then(|blob| part_inks(key, blob, want)) {
+        return Ok(Some(KeyInks::Kept(inks?)).filter(|inks| inks.size() == size));
+    }
     let halved = |side: u32| (0..key.mip).fold(side, |side, _| side.div_ceil(2));
     if blob.and_then(ImageBlob::header_size).is_some_and(|(w, h)| (halved(w), halved(h)) != size) {
         return Ok(None);
     }
+    if !blob.filter(|_| shows_own_inks(key)).is_none_or(|blob| crate::blobs::deep_inks_fit(blob, 1)) {
+        crate::paint::refuse_inks_for_room(want);
+        return Err(TooLarge);
+    }
     let inks = key_inks(key, blob).inspect_err(|_| crate::paint::refuse_inks(&key.content))?;
-    Ok(inks.filter(|i| (i.width, i.height) == size))
+    Ok(inks.map(KeyInks::Read).filter(|inks| inks.size() == size))
 }
 
 /// Color-adjusted image pixels, cached separately for each source adjustment and output plane.
@@ -1050,7 +1174,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
     let base = ink.base();
     let display = matches!(base, Ink::Display | Ink::RichBlack | Ink::Proofed(_));
     // Fully darkened pixels are black whatever their inks.
-    let raw_cmyk = if ink.black_endpoint() { None } else { sized_key_inks(key, blob, (pm.width(), pm.height())).ok()? };
+    let raw_cmyk = if ink.black_endpoint() { None } else { sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()? };
     let sep = (!display).then(separation);
     // Through the table the pixels were shown with: the image's own profile's, or the working one.
     let shown = (display && raw_cmyk.is_some()).then(|| shown_lut(key));
@@ -1062,7 +1186,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
         let rgb = if ink.black_endpoint() {
             // Like the other pixels, a proofed black stays in display space; the plates proof it.
             if display { Ink::Display } else { base }.rgb(&Color::gray(1.0))
-        } else if let Some(raw) = raw_cmyk.as_ref().and_then(|v| v.data.as_chunks::<4>().0.get(i)) {
+        } else if let Some(raw) = raw_cmyk.as_ref().and_then(|inks| inks.get(i)) {
             let mut inks = raw.map(|v| f32::from(v) / 255.0);
             inks[3] = (inks[3] + amount).min(1.0);
             if base == Ink::RichBlack && is_pure_black(inks) {
@@ -1120,11 +1244,11 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
         return Some((want, p));
     }
     // CMYK images (shown through the display table) paint their own inks; the others are separated.
-    let inks = sized_key_inks(key, blob, (pm.width(), pm.height())).ok()?;
+    let inks = sized_key_inks(key, blob, (pm.width(), pm.height()), &want).ok()?;
     let planes = [Ink::Cmy, Ink::K].map(|plane| {
         let mut out = Pixmap::new(pm.width(), pm.height());
         if let Some(inks) = &inks {
-            for ((o, p), source) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0).zip(pm.data()) {
+            for ((o, p), source) in out.data_mut().iter_mut().zip(inks.iter()).zip(pm.data()) {
                 let a = source.a;
                 let [r, g, b] = plane.plane(p.map(|v| v as f32 / 255.0)).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
                 *o = PremulRgba8 { r, g, b, a };
@@ -1372,6 +1496,31 @@ mod tests {
         });
     }
 
+    #[test]
+    fn image_key_id_survives_embedded_conversion_recreation() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let mut icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+            icc[84..96].copy_from_slice(b"image-key-id");
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let (id, generation) = {
+                let key = crate::blobs::blob_key_with(&blob, true).0;
+                (key.id(), key.source.as_ref().unwrap().generation())
+            };
+            let key = crate::blobs::blob_key_with(&blob, true).0;
+            assert_ne!(key.source.as_ref().unwrap().generation(), generation);
+            assert_eq!(key.id(), id);
+
+            let other_icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+            let other_blob = tagged_image(Some(&other_icc)).unwrap();
+            let other = source_profile(&other_blob, &images::blob_id(&other_blob).content).unwrap();
+            let other_profile = ImageKey { luts: (other.generation(), key.luts.1), source: Some(other), ..key.clone() };
+            let no_source = ImageKey { luts: (0, key.luts.1), source: None, ..key };
+            assert_ne!(other_profile.id(), id);
+            assert_ne!(no_source.id(), id);
+        });
+    }
+
     /// Images that embed the same profile share its conversion while an export keeps the profiles,
     /// and it is released with them.
     #[test]
@@ -1503,6 +1652,8 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
+            raw_inks: false,
         };
         let source = Arc::new(Pixmap::from_parts(
             vec![PremulRgba8 { r: 200, g: 80, b: 40, a: 255 }, PremulRgba8 { r: 100, g: 40, b: 20, a: 128 }, PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }],
@@ -1539,6 +1690,8 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
+            raw_inks: false,
         };
         let pm =
             Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }, PremulRgba8 { r: 102, g: 51, b: 26, a: 128 }], 2, 1));
@@ -1574,6 +1727,8 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
+            raw_inks: false,
         };
         let pm = Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }], 1, 1));
         let (k, p) = ink_image(&key, &pm, dark, None, false).unwrap();
@@ -1588,16 +1743,33 @@ mod tests {
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 2), "{got:?} vs {want:?}");
     }
 
+    /// Documents drawn in turn through their own settings each keep their table. One made again,
+    /// after the tables of other settings took its place, keeps its generation, so images made with
+    /// the first one are found under the same keys.
     #[test]
-    fn tables_of_two_color_settings_are_kept_side_by_side() {
-        // Two documents drawn in turn through their own settings each keep their tables.
-        let settings = || Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
-        let (a, b) = (settings(), settings());
-        let tables = |c: &Arc<Cms>| cms::with_active(c.clone(), || (display_lut().1, separation().1));
-        let (first_a, first_b) = (tables(&a), tables(&b));
-        assert_ne!(first_a, first_b, "each settings get their own tables");
-        assert_eq!(tables(&a), first_a, "the first settings' tables are not made again");
-        assert_eq!(tables(&b), first_b, "the second settings' tables are not made again");
+    fn tables_of_color_settings_are_kept_side_by_side_and_keep_their_generations() {
+        // Tables of this test alone, each the number of tables made so far.
+        let slot: Cached<usize> = Mutex::new(Vec::new());
+        let made = std::cell::Cell::new(0);
+        let table = |c: &Arc<Cms>| {
+            cms::with_active(c.clone(), || {
+                let (table, generation) = cached(&slot, |_| {
+                    made.set(made.get() + 1);
+                    made.get()
+                });
+                (*table, generation)
+            })
+        };
+        let settings: Vec<_> = (0..=KEPT_TABLES).map(|_| Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap())).collect();
+        let (a, b) = (&settings[0], &settings[1]);
+        let (first_a, first_b) = (table(a), table(b));
+        assert_eq!((first_a.0, first_b.0), (1, 2), "each settings get their own table");
+        assert_ne!(first_a.1, first_b.1);
+        assert_eq!((table(a), table(b)), (first_a, first_b), "neither is made again");
+        for other in &settings[2..] {
+            table(other);
+        }
+        assert_eq!(table(a), (KEPT_TABLES + 2, first_a.1), "made again, with its generation");
     }
 
     #[test]

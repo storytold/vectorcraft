@@ -42,6 +42,11 @@ pub trait Visitor: Send + Sync {
     }
     /// The wanted items (indexes below the search's item count) the file at `path` is.
     fn items(&self, path: &Path) -> Vec<usize>;
+    /// [`Self::items`], for a visitor that takes long over a large file: it may give up once `stop` says
+    /// that the search ended or its time is up.
+    fn items_until(&self, path: &Path, _stop: &dyn Fn() -> bool) -> Vec<usize> {
+        self.items(path)
+    }
 }
 
 /// The caps on a search.
@@ -604,7 +609,7 @@ impl Shared {
                 break;
             }
             let path = entry.path();
-            match crate::guard::catch_panic(|| self.visitor.items(&path)) {
+            match crate::guard::catch_panic(|| self.visitor.items_until(&path, &|| self.should_stop())) {
                 Ok(items) if !items.is_empty() => self.keep(path, items),
                 Ok(_) => {}
                 // A file that trips a bug: as one that can't be read, and the search goes on.

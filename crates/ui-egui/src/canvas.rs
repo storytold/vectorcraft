@@ -33,6 +33,7 @@ mod context_menu;
 pub(crate) mod context_widget;
 pub(crate) mod contour_bar;
 mod cursor;
+pub(crate) mod drag_out;
 mod drops;
 mod fill;
 pub(crate) mod font_comparison;
@@ -61,6 +62,8 @@ pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use home::RecentPreviews;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
 pub(crate) use panes::{consolidate, pane, tile, tiled_area};
@@ -147,6 +150,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         home(app, ui, full);
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pause_home_previews(app, ui);
     // A document opened straight through the session has no view yet.
     app.sync_views();
     let Some(win) = doc_windows::current(app).filter(|_| app.session.active().is_some()) else {
@@ -160,9 +165,20 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     show_document(app, ui, win, BodyKind::Live);
 }
 
+/// Pause preview probes when the main window draws its document or empty area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pause_home_previews(app: &mut VectorcraftApp, ui: &Ui) {
+    if let Some(previews) = &mut app.home_previews
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+    {
+        previews.pause();
+    }
+}
+
 /// Releases the marks of the closed document, for a pass with no document open.
 pub(crate) fn release_document_marks(app: &mut VectorcraftApp, ui: &Ui) {
     app.canvas.selection_marks = None;
+    app.canvas.object_centers = None;
     app.canvas.pane_memos.clear();
     app.canvas.window_memos.clear();
     marks::release_text_marks(app);
@@ -206,7 +222,9 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // Each window zooms by its own document's canvas and display, whichever window is current: the
     // root's zoom scheme is the current window's.
     let native_ppp = ui.ctx().pixels_per_point() / ui.ctx().zoom_factor();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, app.canvas_of(Some(win)));
+    let canvas_kind = app.canvas_of(Some(win));
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let pressed = with_env(ui, |o| _ = o.values.set(scheme), |ui| show_document_body(app, ui, win, kind));
     let ctx = ui.ctx();
     app.spans.add_canvas(ctx.viewport_id(), ctx.cumulative_pass_nr(), craft::platform::clock::monotonic_ms() - t0);
@@ -221,6 +239,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    if kind == BodyKind::Live && !measuring {
+        // Before the tool takes this pass's drag: a drag the system takes over ends the tool's press in this pass.
+        drag_out::follow(app, ui.ctx());
+    }
     // Presentation Mode shows the active artboard on the whole screen: it fits again when the screen changes.
     let refits = |v: &crate::state::View| !v.fitted || (presenting && v.rect != area);
     // The view command this pass runs, made for the display the window is on (Display Print Size at 100% Zoom).
@@ -238,7 +260,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let ppp = ui.ctx().pixels_per_point();
     let native_ppp = ppp / ui.ctx().zoom_factor();
     let canvas_kind = app.canvas_of(Some(win));
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind);
+    let large = !canvas_kind.is_infinite() && app.session.documents().get(win.0).is_some_and(|st| st.doc.is_large_canvas());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas_kind, large);
     let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     // A canvas made standard again brings the view back into the window's zoom range, including Display Print Size.
@@ -266,18 +289,23 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
     let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
+    // The canvas draws the view inside its rulers.
+    let inside = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
     if fit_first {
-        // The canvas draws the view inside its rulers.
-        cv.rect = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
-        ViewCommands::FitArtboard.apply(&mut cv, &target, None, ppp, &scheme);
-        cv.rect = area;
+        fit_inside(&mut cv, inside, |cv| ViewCommands::FitArtboard.apply(cv, &target, None, ppp, &scheme));
     }
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
     // window: it runs here with that display's zoom stops, which the canvas's own may not be.
     let mut moved = moved;
-    if let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
-        let layers = move || bounds;
+    let layers = move || bounds;
+    let (handled_fit_all, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, ppp, &scheme, |cv| {
+        fit_inside(cv, inside, |cv| crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme))
+    });
+    if ease {
+        moved = Some(ViewMove::Ease(given));
+    }
+    if !handled_fit_all && let Some(request) = queued.first().copied().filter(|r| crate::app::view::fits_window(r.command()) == Some(false)) {
         if request.command().apply(&mut cv, &target, Some(&layers), ppp, &scheme) && matches!(request, ViewRequest::Command(_)) {
             moved = Some(ViewMove::Ease(given));
         }
@@ -300,8 +328,8 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let roomy = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0e4, 1.0e4));
     let clear = clear_of_scroll_bars(app, ui, roomy);
     app.canvas.scroll_bar_strips = (roomy.right() - clear.right(), roomy.bottom() - clear.bottom());
-    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows the precise
-    // cursors the tools are told about.
+    // The canvas reverses the state it is given while the host's Caps Lock is on: given this, it shows precise
+    // cursors while `precise_cursors` is on.
     let precise = app.precise_cursors() != host_caps_lock;
     let before_wheel = cv;
     // The framework uses one target for scrolling and fitting. Fit All and the Hand overview use the content bounds.
@@ -632,6 +660,7 @@ fn show_body(
             crate::dialogs::revolve_gizmo::show(app, ui, space);
         }
         selection_widgets::show(app, ui, space, win, kind);
+        let cross = PaintSlot::reserve(ui.painter());
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let bar_visibility = ui.scope_id().with("task-bar-visible");
         // The last pass that showed the bar. A pass that shows Home runs no body, so the bar appears again after it.
@@ -706,18 +735,25 @@ fn show_body(
         if app.session.tool_ime_target(view) != edited {
             app.canvas.type_editor = crate::type_editing::show(app, ui, None);
         }
+        paint_into(ui, cross, |ui| rotated_view_cross(app, ui, space));
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
     paint_into(ui, marks, |ui| {
         marks::with_memos_of(app, win, |app| {
             selection::show_outline_registrations(app, ui, space, win);
+            selection::show_object_centers(app, ui, space, win, kind);
             selection::show(app, ui, space, win, kind);
         });
     });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
+    vectorcraft_render::placed_document::end_due_pauses();
     let bitmaps = vectorcraft_render::placed_document::generation();
     raster::picture(app, ui, space, win, kind);
+    // A placed file that could not be read is tried again by the frame drawn after its pause.
+    if let Some(left) = vectorcraft_render::placed_document::next_pause_end() {
+        ui.ctx().request_repaint_after(left);
+    }
     raster::show_bitmaps_made(ui.ctx(), bitmaps, vectorcraft_render::placed_document::generation());
     out
 }
@@ -735,6 +771,20 @@ pub(crate) fn held_mods(ctx: &egui::Context) -> vectorcraft_tools::Mods {
     tool_adapter::held_tool_mods(m, craft::keymap::egui::platform(ctx), space)
 }
 
+/// The keys held now for the app's active tool, matching the modifiers a press hands it
+/// ([`tool_adapter::pointer_event`]): with Rotate's Ctrl axis lock active, off macOS Ctrl is folded into Cmd by the
+/// keymap, so Cmd is cleared as it is for the press. With the pref or Smart Guides off, Cmd stays and Ctrl still
+/// borrows the last-used selection tool.
+pub(crate) fn held_mods_for(app: &VectorcraftApp, ctx: &egui::Context) -> vectorcraft_tools::Mods {
+    let mut mods = held_mods(ctx);
+    let view = app.view_info();
+    if mods.ctrl && tool_adapter::uses_physical_ctrl(app.session.tool_id(), &app.session.prefs, &view) && !craft::keymap::egui::platform(ctx).is_mac()
+    {
+        mods.cmd = false;
+    }
+    mods
+}
+
 /// The tool whose marks and widgets the canvas draws with the keys held now: while Cmd is held, the selection tool
 /// a press at the pointer borrows ([`find_shown_tool`]), else the active tool. The Hand, which has none, while the
 /// Retype panel's scan mode takes the presses.
@@ -742,7 +792,7 @@ pub(crate) fn shown_tool(app: &VectorcraftApp, ctx: &egui::Context) -> &'static 
     if crate::panels::retype::scan::runs_on_canvas(app) {
         return "hand";
     }
-    app.session.hover_tool_id(&held_mods(ctx))
+    app.session.hover_tool_id(&held_mods_for(app, ctx))
 }
 
 /// Finds the tool whose marks and widgets the canvas draws this frame for the pointer where it is now
@@ -753,7 +803,7 @@ fn find_shown_tool(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Canvas
     if wait.is_some() {
         return;
     }
-    let held = held_mods(ctx);
+    let held = held_mods_for(app, ctx);
     let named = app.session.shown_tool_id(&held);
     let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| space.view.rect.contains(*p)).map(|p| space.view.to_doc(p));
     let view = app.view_info();
@@ -774,6 +824,40 @@ fn grids(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) {
     if let Some(grid) = grid::pixel_grid(app, app.print_ppi_of(Some(win))) {
         let _ = grid.show_at(ui, space.view.rect);
     }
+}
+
+/// While `rotatedViewCrossGuide` is on and the user is actively dragging with the Rotate View tool
+/// (not in Presentation Mode), draws a screen-aligned red cross (+) guide centered on the view's
+/// rotation pivot (`space.view.rect.center()`), clipped clear of the scroll bars. Latches for the
+/// whole drag so releasing Shift or Space while holding the left mouse button keeps the guide
+/// visible until the button is released.
+fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
+    let key = ui.scope_id().with("rotated-view-cross-active");
+    let drag_key = key.with("dragging");
+    let was_active = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let was_dragging = ui.data(|d| d.get_temp::<bool>(drag_key)).unwrap_or(false);
+    let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.primary_down());
+    let rotating = match app.canvas.momentary.as_mut().and_then(|m| m.tool(Mods::default(), true)) {
+        Some(tool) => tool == MomentaryTool::RotateView,
+        None => app.canvas.rotate_view_ran,
+    };
+    let new_press = ui.input(|i| i.pointer.primary_pressed());
+    let active = dragging && rotating && (was_active || new_press || !was_dragging);
+    ui.data_mut(|d| {
+        d.insert_temp(key, active);
+        d.insert_temp(drag_key, dragging);
+    });
+    if !active || !app.session.prefs.rotated_view_cross_guide || app.ui.screen_mode >= 3 {
+        return;
+    }
+    let clip = clear_of_scroll_bars(app, ui, space.view.rect);
+    let center = space.view.rect.center();
+    let painter = ui.painter().with_clip_rect(clip);
+    let env = Env::of(ui);
+    let style = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+    let red = egui::Stroke::new(style.tokens.stroke.thin, style.color(style.tokens.color.data.red).egui());
+    painter.line_segment([egui::pos2(clip.left(), center.y), egui::pos2(clip.right(), center.y)], red);
+    painter.line_segment([egui::pos2(center.x, clip.top()), egui::pos2(center.x, clip.bottom())], red);
 }
 
 /// The Rotate View compass while the view is turned: the view with the angle the user set.
@@ -843,6 +927,55 @@ pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomSchem
 /// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
 pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
     all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
+}
+
+/// Runs `fit` on `cv` in `inside`, the part of the canvas inside its rulers, and gives `cv` its own
+/// rectangle back. Returns what `fit` returns.
+fn fit_inside(cv: &mut CanvasView, inside: egui::Rect, fit: impl FnOnce(&mut CanvasView) -> bool) -> bool {
+    let area = std::mem::replace(&mut cv.rect, inside);
+    let fitted = fit(cv);
+    cv.rect = area;
+    fitted
+}
+
+/// Applies queued `FitOnScreen` requests in exact queue order (running any earlier queued
+/// requests first so a later `FitOnScreen` wins over an earlier `FitArtboard`). Leaves a
+/// `FitOnScreen` request unconsumed when `fit_all` returns `false`.
+pub(crate) fn apply_queued_fit_on_screen(
+    queued: &mut Vec<ViewRequest>,
+    cv: &mut CanvasView,
+    target: &ViewTarget,
+    layers: &dyn Fn() -> Option<Rect>,
+    ppp: f32,
+    scheme: &craft::behavior::ZoomScheme,
+    mut fit_all: impl FnMut(&mut CanvasView) -> bool,
+) -> (bool, bool) {
+    let mut handled = false;
+    let mut ease = false;
+    let mut i = 0;
+    while i < queued.len() {
+        let request = queued[i];
+        if request.command() == ViewCommands::FitOnScreen {
+            for earlier in queued.drain(..i) {
+                if earlier.command().apply(cv, target, Some(&layers), ppp, scheme) && matches!(earlier, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+            }
+            if fit_all(cv) {
+                queued.remove(0);
+                if matches!(request, ViewRequest::Command(_)) {
+                    ease = true;
+                }
+                handled = true;
+                i = 0;
+                continue;
+            }
+            i = 1;
+            continue;
+        }
+        i += 1;
+    }
+    (handled, ease)
 }
 
 #[cfg(test)]

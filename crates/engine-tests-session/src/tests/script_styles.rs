@@ -54,7 +54,7 @@ fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     assert_eq!(out[1], json!([2, "Body", "Body", "Body", "Body", "Document"]));
     assert_eq!(out[2], json!([2, "Lead", true]));
     assert_eq!(out[3], json!([1, 1, NORMAL_CHAR]));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_steps(&s), before, "the script removed every style it added");
     let undo = undo_steps(&s);
     for (src, says) in [
         ("cs.getByName('Nope');", "Not found"),
@@ -618,8 +618,9 @@ fn a_color_a_style_has_records_no_undo_step() {
     }
 }
 
-/// A style's linked color and pattern read as a text range's do, and assigning them, or a value
-/// that is no color or weight, throws with nothing changed.
+/// A style's linked color and pattern read as a text range's do. A pattern the document does not
+/// have and a value that is no color or weight throw with nothing changed, and the linked color and
+/// the weight the style has can be assigned back.
 #[test]
 fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
     let (mut s, _) = doc_with("Hello");
@@ -636,14 +637,15 @@ fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
     let out = log(
         &mut s,
         &format!(
-            "{DOC}{vars} a.strokeWeight = a.strokeWeight; vc.log([a.fillColor.typename, a.fillColor.tint, a.strokeColor.typename, a.strokeWeight]);"
+            "{DOC}{vars} a.strokeWeight = a.strokeWeight; a.fillColor = a.fillColor;\
+             vc.log([a.fillColor.typename, a.fillColor.spot.name, a.fillColor.tint, a.strokeColor.typename, a.strokeColor.pattern, a.strokeWeight]);"
         ),
     );
-    assert_eq!(out, [json!(["SpotColor", 40, "PatternColor", 1500])]);
+    assert_eq!(out, [json!(["SpotColor", "Ink", 40, "PatternColor", null, 1500])]);
     for (src, says) in [
-        ("a.fillColor = a.fillColor;", "not available yet"),
-        ("a.strokeColor = a.strokeColor;", "not available yet"),
-        ("a.fillColor = new GradientColor();", "not available yet"),
+        ("a.strokeColor = a.strokeColor;", "PatternColor.pattern is null"),
+        ("a.fillColor = new PatternColor();", "PatternColor.pattern must be a Pattern"),
+        ("a.fillColor = new SpotColor();", "SpotColor.spot must be a Spot"),
         ("a.fillColor = undefined;", "fillColor must be a color object"),
         ("a.strokeColor = 'red';", "strokeColor must be a color object"),
         ("a.strokeColor = rgb(300, 0, 0);", "RGBColor.red"),

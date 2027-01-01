@@ -4,7 +4,7 @@
 
 use super::document::slot_of;
 use super::ops::{draws, section_marker};
-use super::types::{Frame, Kind, MAX_NODES};
+use super::types::{Frame, Kind};
 use super::{Arc, BlendMode, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
 
 /// The dictionary's type.
@@ -27,12 +27,20 @@ const LEGACY_MASK_KIND: &str = "opacity masks of text of an older format version
 thread_local! {
     /// The lines [`legacy_data_end`] has looked at on this thread: its work.
     static DATA_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects [`last_kept`] has looked at on this thread.
+    static KEPT_LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`DATA_LINES`] of this thread.
 #[cfg(test)]
 pub(crate) fn legacy_data_lines() -> usize {
     DATA_LINES.get()
+}
+
+/// [`KEPT_LOOKS`] of this thread.
+#[cfg(test)]
+pub(crate) fn kept_looks() -> usize {
+    KEPT_LOOKS.get()
 }
 
 /// Is `f` such text's dictionary, or its art?
@@ -79,7 +87,25 @@ pub(super) fn legacy_data_end(rest: &[u8], section: Option<(&str, &str)>) -> usi
 
 /// The index of the last of `children` that isn't art left out ([`Reader::legacy_left_out`]).
 pub(super) fn last_kept(children: &[Node], left_out: &HashSet<NodeId>) -> Option<usize> {
-    children.iter().rposition(|n| !left_out.contains(&n.id))
+    children.iter().rposition(|n| {
+        #[cfg(test)]
+        KEPT_LOOKS.set(KEPT_LOOKS.get() + 1);
+        !left_out.contains(&n.id)
+    })
+}
+
+/// After objects at place `at` of `frame` left it: when that puts objects left out (`left_out`) side by
+/// side there, one of them stays, so that looking past those left out ([`last_kept`]) stays a short step.
+pub(super) fn join_left_out(frame: &mut Frame, at: usize, left_out: &HashSet<NodeId>) {
+    let Some(before) = at.checked_sub(1) else { return };
+    let is_left_out = |frame: &Frame, i: usize| frame.children.get(i).is_some_and(|n| left_out.contains(&n.id));
+    while is_left_out(frame, before) && is_left_out(frame, at) {
+        frame.children.remove(at);
+        frame.wraps.remove(at, at);
+        for clip in frame.clips.iter_mut().rev().take_while(|i| **i > at) {
+            *clip -= 1;
+        }
+    }
 }
 
 /// The index of the one object among `children` from `start` on, those left out not counted;
@@ -153,7 +179,7 @@ impl Reader<'_> {
     /// paths stay where they clip what is around the object. A lone clipping path is the object
     /// itself too. When more than one node stays in place, a name, mask or transparency after the
     /// object is not kept.
-    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
+    pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>, wraps: bool) -> Result<(), String> {
         let hidden = self.obj_hidden;
         let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last_is(n.id));
         if left_out {
@@ -164,9 +190,7 @@ impl Reader<'_> {
         let mut art = children;
         if !itself && clips.is_empty() {
             self.nodes += 1;
-            if self.nodes > MAX_NODES {
-                return Err(format!("it has more than {MAX_NODES} objects"));
-            }
+            self.node_room.check(self.nodes)?;
             let id = self.doc.alloc_id();
             if matches!(art.as_slice(), [n] if slot_of(n.name.as_deref()).is_some()) {
                 self.legacy_slot_groups.insert(id);
@@ -223,12 +247,20 @@ impl Reader<'_> {
         // A group that just ended before one left out can still be a plug-in group's drawn art.
         if !left_out {
             self.look_ended = art.last().filter(|_| art.len() == 1).map(|n| n.id);
+            if wraps && !hidden && !self.gs.hidden {
+                parent.wraps.note(parent.children.len());
+                // Which of several objects wraps isn't known.
+                if art.len() > 1 {
+                    parent.wraps.unplace(parent.children.len());
+                }
+            }
         }
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
         parent.clips.extend(clips.into_iter().map(|c| at + c));
-        self.after_object = art.len() == 1;
+        let after = art.len() == 1;
         parent.children.append(&mut art);
+        self.set_after_object(after);
         self.mesh_ended = false;
         self.layer_state = None;
         (self.mesh_undo, self.container_undo) = (None, None);
@@ -254,22 +286,40 @@ impl Reader<'_> {
         true
     }
 
-    /// Take the innermost frame off, without the groups that stood for such text with no art: what
-    /// is written after one, up to here, is its own.
+    /// Close the frame and remove objects left out. Until here, trailing state is theirs.
     pub(super) fn pop_frame(&mut self) -> Option<Frame> {
         let mut f = self.frames.pop()?;
-        if self.legacy_left_out.is_empty() {
+        if self.legacy_left_out.is_empty() && self.unread_mask_owners.is_empty() {
             return Some(f);
         }
-        let gone: Vec<usize> = f.children.iter().enumerate().filter(|(_, n)| self.legacy_left_out.contains(&n.id)).map(|(i, _)| i).collect();
-        if !gone.is_empty() {
-            f.children.retain(|n| !self.legacy_left_out.contains(&n.id));
-            for clip in &mut f.clips {
-                let at = *clip;
-                *clip = at - gone.partition_point(|i| *i < at);
+        let mut gone = Vec::new();
+        let mut index = 0;
+        f.children.retain(|n| {
+            let unread_mask = self.discard_unread_mask_owner(n);
+            f.mask_owner_left_out |= unread_mask;
+            let keep = !self.legacy_left_out.contains(&n.id) && !unread_mask;
+            if !keep {
+                gone.push(index);
             }
+            index += 1;
+            keep
+        });
+        for clip in &mut f.clips {
+            let at = *clip;
+            *clip = at - gone.partition_point(|i| *i < at);
         }
         Some(f)
+    }
+
+    /// Drop an owner marked for removal and clear the hidden ids for its art.
+    pub(super) fn discard_unread_mask_owner(&mut self, owner: &Node) -> bool {
+        if self.unread_mask_owners.remove(&owner.id).is_none() {
+            return false;
+        }
+        vectorcraft_doc::swatches::walk_with_masks(owner, &mut |n| {
+            self.hidden_ids.remove(&n.id);
+        });
+        true
     }
 
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of

@@ -40,7 +40,7 @@ pub const TOOL_GROUPS: &[&[ToolInfo]] = &[
         t("anchorPoint", "Anchor Point Tool", Some("Shift+C"), "tool-anchor"),
         t(crate::quickpen::ID, "Quick Pen Tool", Some("Alt+P"), "tool-quick-pen"),
         // Smart Pen's tool, kept out of `addons::GROUPS` so that `all_tools` lists it once.
-        t(crate::addons::smart_pen::ID, "Smart Pen Tool", None, "spline-pointer"),
+        t(crate::addons::smart_pen::ID, "Smart Pen Tool", None, "dc-smart-pen"),
     ],
     &[t("curvature", "Curvature Tool", Some("Shift+~"), "tool-curvature")],
     &[
@@ -254,6 +254,11 @@ pub fn edits_anchors(id: &str) -> bool {
         id,
         "directSelection" | crate::shared::ID | "pen" | "addAnchor" | "deleteAnchor" | "anchorPoint" | "curvature" | crate::addons::smart_pen::ID
     )
+}
+
+/// Whether the tool can start a drag on a selected segment's direction handle. Pen takes the press with Alt.
+pub fn drags_segment_handles(id: &str) -> bool {
+    matches!(id, "directSelection" | crate::shared::ID | "pen" | "anchorPoint" | crate::addons::smart_pen::ID)
 }
 
 #[cfg(test)]

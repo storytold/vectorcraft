@@ -3,10 +3,10 @@
 //! conjunct as one glyph that the file may not name, a mark placed over its base. Read glyph by
 //! glyph, the characters don't always make the text that was set, and type made from them draws
 //! other glyphs in other places. A line of such type is therefore set again and compared with what
-//! the file drew. One that would look different is put in reading order
-//! ([`crate::import_text::in_reading_order`]) and compared again, and keeps the file's glyphs as
-//! outlines if that looks different too. A line containing Arabic or Hebrew bypasses this visual
-//! fallback to keep its text editable.
+//! the file drew. One whose characters are not in reading order is put in it
+//! ([`crate::import_text::in_reading_order`]) and compared, and keeps the file's glyphs as outlines
+//! if that looks different or a sign has no letter it certainly belongs to. A line containing Arabic
+//! or Hebrew bypasses this visual fallback to keep its text editable.
 //!
 //! A line in a font the file carries for a family that isn't available is compared in the font kept
 //! for it, which is built from the glyphs of every page. When a line of the first reading would look
@@ -17,7 +17,7 @@ use std::sync::PoisonError;
 
 use kurbo::{Rect, Shape};
 use unicode_script::{Script, UnicodeScript};
-use vectorcraft_doc::{ImageBlob, TextObject, cancel};
+use vectorcraft_doc::{ImageBlob, TextKind, TextObject, cancel};
 use vectorcraft_text::FontDb;
 
 use super::builder::paint_stops;
@@ -110,7 +110,22 @@ impl Builder<'_> {
             facts.respace = None;
             return Some(set);
         }
-        if draws_as(t, &facts.ink) {
+        let spacing = as_drawn.as_deref().or(facts.respace.as_deref());
+        let in_order = spacing.is_none_or(Spacing::in_reading_order);
+        let after_letters = spacing.is_none_or(Spacing::signs_follow_letters);
+        if in_order && draws_as(t, &facts.ink) {
+            return Some(t.clone());
+        }
+        // The characters may be the text's in another order: the one the glyphs are read in.
+        let point = !t.vertical && matches!(t.kind, TextKind::Point);
+        if let Some(read) = as_drawn.filter(|_| point).and_then(|s| in_reading_order(t, *s))
+            && draws_as(&read, &facts.ink)
+        {
+            return Some(read);
+        }
+        // Type leaves a sign after its letter in a font that does not reorder its script, and where
+        // the two differ in look. A sign with no letter before it is not in reading order.
+        if !in_order && after_letters && draws_as(t, &facts.ink) {
             return Some(t.clone());
         }
         if let Some(spacing) = facts.respace.as_deref().filter(|_| !stroked)
@@ -123,8 +138,7 @@ impl Builder<'_> {
                 self.carried.lines.push(CarriedLine { text: t.clone(), spacing: spacing.clone(), ink: facts.ink.clone() });
             }
         }
-        // The characters may be the text's in another order: the one the glyphs are read in.
-        as_drawn.and_then(|s| in_reading_order(t, *s)).filter(|read| draws_as(read, &facts.ink))
+        None
     }
 
     /// Keep the fonts the file carries among the images, once every page is read. `Err`: a line that

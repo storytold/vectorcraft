@@ -147,6 +147,22 @@ fn the_exporter_is_given_the_native_file_s_json() {
     assert!(image.get("blob").is_some() && image.get("data").is_none(), "{image}");
 }
 
+/// An exporter is given a document whose artboard is larger than the canvas, which can't be saved to a
+/// native file.
+#[test]
+fn an_exporter_is_given_a_document_whose_artboard_is_larger_than_the_canvas() {
+    let mut s = Session::new();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="5000000" height="100"><rect width="10" height="10"/></svg>"#;
+    s.execute("document.open", &json!({"name": "wide.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let width = doc.artboards[0].rect.width();
+    assert!(vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).is_err());
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.wide", r#"["tsw"]"#, "{}"), Echo::Input));
+    let r = s.execute("document.export", &json!({"format": "plugin.test.wide"})).unwrap();
+    let given: Value = serde_json::from_slice(&exported(&r)).unwrap();
+    assert_eq!(given["document"]["artboards"][0]["rect"]["x1"], width);
+}
+
 /// What filter plug-ins keep with the document reaches an exporter with the rest of the document:
 /// a plotter's exporter finds the pens a setup filter kept (`document.unknown.pluginData`, by
 /// plug-in id).
@@ -179,6 +195,14 @@ fn the_exporter_is_given_its_parameters_and_the_file_it_writes() {
     assert_eq!((&got["_context"]["mode"], &got["_context"]["extension"]), (&json!("export"), &json!("tsp")));
     let title = s.doc().unwrap().doc.title.clone();
     assert_eq!(got["_context"]["name"], json!(title));
+    // Data Recovery's name for a document has no extension: the exporter gets the name of the file.
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).title = "logo.svg".into();
+    st.mark_recovered();
+    for cmd in ["document.export", "document.exportSelection", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
+        assert_eq!(sent(&r)["_context"]["name"], "logo.svg", "{cmd}");
+    }
 
     // Given ones, clamped as a filter's are, and the path's extension when the exporter lists it.
     let path = dir.join("Poster.tsq");
@@ -414,8 +438,8 @@ fn strings_in(v: &Value, out: &mut Vec<String>) {
 
 /// A confined caller: an exporter, given the native document's JSON, is not run for a document
 /// that links a JavaScript file, a data set's image or a placed file outside the read roots. Every
-/// command that writes its format refuses, before any file or folder is written, with an error
-/// that names no file or folder, and the document keeps its links. A data set's image inside the
+/// command whose file would hold the link refuses, before any file or folder is written, with an
+/// error that names no file or folder, and the document keeps its links. A data set's image inside the
 /// roots is given to it, the JSON it is given leaves out an Export for Screens folder outside them,
 /// and the person's export gives it every path as stored.
 #[test]
@@ -442,10 +466,10 @@ fn a_confined_exporter_is_refused_stored_paths_outside_the_read_roots() {
         ("assets.export", json!({"folder": out, "formats": [{"format": format}]})),
     ];
     let hidden = [path_of(&away), path_of(&home)];
-    // `assets`: an asset's file is checked too (its document holds the asset's art and the
-    // document's data sets, not other art).
-    let refused = |s: &mut Session, why: &str, assets: bool| {
-        for (cmd, p) in outputs.iter().filter(|(cmd, _)| assets || *cmd != "assets.export") {
+    // `but`: the commands whose file does not hold the path. The files of an asset and of the
+    // selection hold their own art and what it uses.
+    let refused = |s: &mut Session, why: &str, but: &[&str]| {
+        for (cmd, p) in outputs.iter().filter(|(cmd, _)| !but.contains(cmd)) {
             let e = confine(roots.as_ref(), || s.execute(cmd, p)).expect_err(&format!("{cmd} {p}: {why}"));
             assert!(matches!(e, EngineError::BadParams { .. }), "{cmd} {p}: {e:?}");
             let e = e.to_string();
@@ -467,7 +491,7 @@ fn a_confined_exporter_is_refused_stored_paths_outside_the_read_roots() {
 
     let script = path_of(&away.join("menu.js"));
     s.execute("svgInteractivity.addFile", &json!({"file": script})).unwrap();
-    refused(&mut s, "a linked JavaScript file is outside the read roots", true);
+    refused(&mut s, "a linked JavaScript file is outside the read roots", &[]);
     assert!(given(&mut s, false).contains(&script), "the person's export");
     s.execute("svgInteractivity.removeFile", &json!({"file": script})).unwrap();
 
@@ -478,7 +502,12 @@ fn a_confined_exporter_is_refused_stored_paths_outside_the_read_roots() {
     };
     let photo = path_of(&away.join("photo.png"));
     set_image(&mut s, &photo);
-    refused(&mut s, "a linked image file is outside the read roots", true);
+    refused(&mut s, "a linked image file is outside the read roots", &["document.exportSelection", "assets.export"]);
+    // The rectangle does not use the data set.
+    let r = confine(roots.as_ref(), || s.execute("document.exportSelection", &json!({"format": format}))).unwrap();
+    let mut found = vec![];
+    strings_in(&serde_json::from_slice(&exported(&r)).unwrap(), &mut found);
+    assert!(!found.contains(&photo), "{found:?}");
     assert!(given(&mut s, false).contains(&photo), "the person's export");
     let inside = path_of(&home.join("photo.png"));
     set_image(&mut s, &inside);
@@ -496,7 +525,7 @@ fn a_confined_exporter_is_refused_stored_paths_outside_the_read_roots() {
     let placed = path_of(&away.join("part.vectorcraft"));
     part.execute("file.saveAs", &json!({"path": placed})).unwrap();
     s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
-    refused(&mut s, "a linked image file is outside the read roots", false);
+    refused(&mut s, "a linked image file is outside the read roots", &["assets.export"]);
     // The asset's file holds the rectangle alone, without the placed file.
     let r = confine(roots.as_ref(), || s.execute("assets.export", &outputs[5].1)).unwrap();
     let mut found = vec![];

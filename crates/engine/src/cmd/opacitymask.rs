@@ -8,9 +8,10 @@
 
 use std::collections::HashSet;
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Selection};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 
 use super::maskedit::{begin, finish, mask_group, mask_parts, show_editing};
 use super::pathops::{Beside, separate};
@@ -24,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{ids?, clip?, invert?} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask; one target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
+            "{ids?, clip?, invert?, gradient?: false} the topmost of the selected objects (or of `ids`) becomes the mask of the others (grouped if several; a layer among several stands for its art, so the topmost object of a layer on top is the mask; a path of a compound path among several `ids` stands for the compound path; an object in `ids` that is hidden, locked or on a locked artboard is refused). One object gets an empty mask and enters mask editing: draw the mask, then transparency.stopEditingOpacityMask. With gradient: true, one unmasked bitmap gets a linked white-to-black linear fill over its image frame and enters mask editing; edit it with the Gradient Tool. Other targets or an unusable image frame are refused with gradient: true. One target (an object or a layer) is refused in isolation mode and in pattern editing mode → {id, editing}",
             can_make,
             make
         ),
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Opacity Mask",
             ["Window", "Transparency"],
             None,
-            "{id?|ids?} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
+            "{id?|ids? (a masked object that is hidden, locked or on a locked artboard is refused)} put the mask art back above each masked object (default: the selection, or the object whose mask is being edited, which leaves mask editing)",
             can_change_mask,
             release
         ),
@@ -105,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency Info",
             [],
             None,
-            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, with an object of a dynamic symbol instance selected by Direct Selection, opacity and blend are that object's for this instance, as transparency.set changes them; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
+            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, the masked object supplies opacity and blend while its mask is edited. Outside mask editing, an object of a dynamic symbol instance selected by Direct Selection supplies its opacity and blend for this instance; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
             has_doc,
             info
         ),
@@ -215,9 +216,18 @@ fn can_make(s: &Session) -> std::result::Result<(), String> {
     let one = st.selection.target.is_some() || {
         #[cfg(test)]
         OUTERMOST_FOUND.set(OUTERMOST_FOUND.get() + 1);
-        super::edit::outermost(&st.doc, st.selection.in_paint_order(&st.doc)).len() <= 1
+        named_objects(&st.doc, &st.selection.objects).len() <= 1
     };
     if one { super::maskedit::can_edit_mask(s) } else { Ok(()) }
+}
+
+/// The outermost objects that `ids` name for [`make`], in paint order. Among several ids, a path of a
+/// compound path stands for the compound path, as a selected one does. A path named alone is itself.
+fn named_objects(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    match ids {
+        [first, rest @ ..] if rest.iter().all(|id| id == first) => vec![*first],
+        _ => super::edit::outermost_in_paint_order(d, ids),
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +238,7 @@ thread_local! {
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.makeOpacityMask";
+    let gradient = switch_or(p, "gradient", false, C)?;
     let d = &s.doc()?.doc;
     if d.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -238,7 +249,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     // editable in the same way.
     let editable = d.editable();
     let check = |ids: &[NodeId]| match ids.iter().find(|id| d.node(**id).is_some_and(|n| !n.is_layer()) && !editable(**id)) {
-        Some(id) => Err(bad(C, format!("object {} is hidden or locked, or on a locked artboard", id.0))),
+        Some(id) => Err(super::edit::not_editable(C, *id)),
         None => Ok(()),
     };
     let mut ids = match ids_param(p, "ids", C)? {
@@ -247,11 +258,34 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(EngineError::NoNode(*id));
             }
             check(&ids)?;
-            super::edit::outermost(d, Selection { objects: ids, ..Default::default() }.in_paint_order(d))
+            named_objects(d, &ids)
         }
         None => super::appearance::subject_roots(s)?,
     };
     check(&ids)?;
+    let seed = if gradient {
+        let [id] = ids.as_slice() else { return Err(bad(C, "gradient masks need one selected bitmap")) };
+        let node = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+        let NodeKind::Image(image) = &node.kind else { return Err(bad(C, "gradient masks need one selected bitmap")) };
+        if node.extras().mask.is_some() {
+            return Err(bad(C, "the bitmap already has an opacity mask"));
+        }
+        let frame_error = || bad(C, "the selected bitmap has no usable image frame");
+        let corners = node.image_corners().ok_or_else(frame_error)?;
+        vectorcraft_doc::image_quad::check_for(image, &corners).map_err(|_| frame_error())?;
+        // A projective image keeps its exact outline. Its editable paint uses the local affine
+        // approximation at the middle of the image, as for other projective gradient edits.
+        let xf = if node.is_distorted_image() { vectorcraft_doc::image_quad::nearest_affine(node).ok_or_else(frame_error)? } else { image.xf };
+        let mid = f64::from(image.height) * 0.5;
+        let mut geom = GradientGeom { start: Point::new(0.0, mid), end: Point::new(f64::from(image.width), mid), aspect: 1.0, focal: None };
+        geom.transform(xf, GradientKind::Linear);
+        if !geom.start.is_finite() || !geom.end.is_finite() || geom.start == geom.end {
+            return Err(frame_error());
+        }
+        Some((corners, geom))
+    } else {
+        None
+    };
     let art_of = |id: NodeId| match d.node(id) {
         Some(n) if n.is_layer() && (!n.visible || n.locked || n.is_template()) => vec![],
         Some(n) if n.is_layer() => n.layer_art(true).into_iter().filter(|c| editable(*c)).collect(),
@@ -299,15 +333,16 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
         super::intertwine::check_joining(d, art, C)?;
         // The mask object leaves its place too, so it counts as a source a Template Repeater loses.
         let (mask_art, target) = d.keep_template_sources(&taken, |d| -> Result<_> {
-            let mask_art = match mask_id {
-                Some(m) => {
+            let mask_art = match (mask_id, seed) {
+                (Some(m), _) => {
                     // Type wraps around the masked object and not around the mask. The mask art holds its
                     // text wrap options, those of a live object it leaves among them, for Release.
                     let mask_art = super::textwrap::taken_to(d, m, None).ok_or(EngineError::NoNode(m))?.into_owned();
                     d.remove(m)?;
                     mask_art
                 }
-                None => mask_group(vec![]),
+                (None, Some((corners, geom))) => gradient_mask(d.alloc_id(), corners, geom),
+                (None, None) => mask_group(vec![]),
             };
             // Several objects are grouped so they share one mask.
             let target = if let [one] = art {
@@ -340,12 +375,25 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if layer.is_some() {
         show_editing(s, layer)?;
+        if gradient {
+            s.fill_active = true;
+        }
     }
     Ok(json!({ "id": id.0, "editing": layer.is_some() }))
 }
 
+/// A linked opacity mask over the exact image frame with an editable linear fill.
+fn gradient_mask(id: NodeId, corners: [Point; 4], geom: GradientGeom) -> Node {
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
+    let mut paint = GradientPaint::new(gradient);
+    paint.geom = Some(geom);
+    Node::path(id, PathData::single(SubPath::polyline(&corners, true)), Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 1.0))
+}
+
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "transparency.releaseOpacityMask";
     let ids = masked_targets(s, p)?;
+    super::edit::check_named_editable(s, p, &ids, C)?;
     let editing = s.doc()?.doc.mask_edit.is_some();
     s.edit("Release Opacity Mask", |d, sel| {
         // Leave mask editing first: its art goes back into the mask, which is released below.
@@ -356,13 +404,15 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
-            let parts = d.reid_connector_parts(&mask_parts(&m.art));
+            let mut parts = d.reid_connector_parts(&mask_parts(&m.art));
+            // The mask may have been turned with its object: the connectors stay as the mask draws them.
+            parts.iter_mut().for_each(Node::keep_connector_routes);
             brought.extend(parts.iter().map(|p| p.id));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;
         }
         released.finish(d)?;
-        super::intertwine::check_placed(d, &brought, "transparency.releaseOpacityMask")?;
+        super::intertwine::check_placed(d, &brought, C)?;
         // Copied type whose layout caches `reid` dropped has them again.
         super::typecmd::refresh_bounds_of(d, &out);
         sel.set(out);
@@ -551,10 +601,26 @@ impl Session {
         }
     }
 
+    /// Reports the objects the ids name, as `transparency.info` with those `ids` does, including art a graph draws
+    /// from a design, which `transparency.set` leaves out. An id of a compound's member gives the compound.
+    /// Gradient meshes with points picked give the opacity of the points. The opacity is `None` when no id names an
+    /// object. With no document open, returns default values.
+    pub fn transparency_info_of(&self, ids: &[NodeId]) -> TransparencyInfo {
+        let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        named_info(self, &json!({ "ids": ids })).unwrap_or_default()
+    }
+
     /// The first object shown in the Transparency panel's mask row.
     pub fn transparency_target(&self) -> Option<NodeId> {
         mask_targets(self, &Value::Null).ok()?.first().copied()
     }
+}
+
+/// The transparency values of the objects that `p` names with `ids` or `id`.
+fn named_info(s: &Session, p: &Value) -> Result<TransparencyInfo> {
+    let ids = transparency_targets(s, p)?;
+    let points = super::paint::picked_mesh_points_of(s, &ids);
+    Ok(TransparencyInfo::of(&s.doc()?.doc, ids).with_mesh_points(&s.doc()?.doc, points))
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
@@ -563,13 +629,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     // whose picked mesh points and selected dynamic symbol part take the opacity (and the part the
     // blend mode).
     let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
-    let i = if !named {
-        s.transparency_info()
-    } else {
-        let ids = transparency_targets(s, p)?;
-        let points = super::paint::picked_mesh_points_of(s, &ids);
-        TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points)
-    };
+    let i = if !named { s.transparency_info() } else { named_info(s, p)? };
     Ok(json!({
         "ids": i.ids.iter().map(|id| id.0).collect::<Vec<_>>(),
         "opacity": i.opacity,

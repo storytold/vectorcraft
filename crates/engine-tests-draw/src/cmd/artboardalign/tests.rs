@@ -388,3 +388,24 @@ fn between_locked_preserves_start_order_even_when_artboards_overlap() {
         }
     }
 }
+
+#[test]
+fn between_locked_refuses_equal_artboard_starts_without_moving_anything() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 20})).unwrap();
+    for (x, width) in [(30, 40), (10, 20), (40, 20)] {
+        s.execute("artboard.new", &json!({"x": x, "y": 0, "width": width, "height": 20})).unwrap();
+    }
+    for index in [0, 3] {
+        s.execute("artboard.setProps", &json!({"index": index, "locked": true})).unwrap();
+    }
+    let before = corners(&s);
+    let steps = undo_steps(&s);
+    let params = json!({"indices": [0, 1, 2, 3], "betweenLocked": true});
+    for _ in 0..2 {
+        let error = s.execute("artboard.distributeSpacing", &params).unwrap_err();
+        assert!(error.to_string().contains("would change their order"));
+        assert_eq!(corners(&s), before, "equal starts must not move any artboard");
+        assert_eq!(undo_steps(&s), steps, "no partial command or undo step");
+    }
+}

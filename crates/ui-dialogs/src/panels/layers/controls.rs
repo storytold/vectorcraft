@@ -18,6 +18,8 @@ use crate::panel_drag::PanelDrag;
 
 /// The command of a Save Selection row that recalls one of the document's saved selections.
 const RECALL: &str = "ui.layers.recall";
+/// The command of the menu's Show Opacity.
+const SHOW_OPACITY: &str = "ui.layers.showOpacity";
 
 // The footer's actions, in the order given to the bar.
 /// The footer's Delete Selection.
@@ -84,6 +86,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         _ => false,
     };
     let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
+    let build_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_build_layers(doc, *id));
     let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
@@ -156,7 +159,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
             ],
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
-        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
+        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), build_ok),
         command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),
@@ -179,10 +182,12 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         command("layer.unlockAll", json!({}), tl!("Unlock All Layers"), !isolated && any_locked)
     });
     let remembers = doc.paste_remembers_layers;
+    let show_opacity = app.layers_panel().show_opacity;
     items.extend([
         Item::Separator,
         toggle("layer.pasteRemembersLayers", json!({"on": !remembers}), tl!("Paste Remembers Layers"), remembers),
         Item::Separator,
+        toggle(SHOW_OPACITY, json!({"on": !show_opacity}), tl!("Show Opacity"), show_opacity),
         command("ui.layersPanelOptions", json!({}), tl!("Panel Options…"), true),
     ]);
     items
@@ -221,15 +226,74 @@ pub fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     items(app).iter().for_each(|item| item.set_states(states));
 }
 
-/// Run this panel's own menu command: `ui.layers.recall {name}` recalls a saved selection and
-/// answers `None` for any other id. The panel's own command reveals nothing for the selection it
-/// makes ([`super::unrevealed`]).
+/// Run this panel's own menu commands: `ui.layers.recall {name}` recalls a saved selection and
+/// `ui.layers.showOpacity {on?}` shows or hides the Opacity control. Answers `None` for any other
+/// id. The panel's own command reveals nothing for the selection it makes ([`super::unrevealed`]).
 pub fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
-    if id != RECALL {
-        return None;
+    match id {
+        RECALL => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else { return Some(Err("`name` must be a name".into())) };
+            Some(super::unrevealed(app, |app| app.run("select.recall", json!({ "name": name }))))
+        }
+        SHOW_OPACITY => Some(set_show_opacity(app, params)),
+        _ => None,
     }
-    let Some(name) = params.get("name").and_then(Value::as_str) else { return Some(Err("`name` must be a name".into())) };
-    Some(super::unrevealed(app, |app| app.run("select.recall", json!({ "name": name }))))
+}
+
+/// `ui.layers.showOpacity {on?}`: shows the Opacity control under Search All with `on` true, hides
+/// it with false and switches it without `on`. Answers `{on}`.
+fn set_show_opacity(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    if !params.is_object() && !params.is_null() {
+        return Err("params must be an object or null".into());
+    }
+    if let Some(key) = params.as_object().and_then(|given| given.keys().find(|key| *key != "on")) {
+        return Err(format!("unknown parameter `{key}`; the command takes: on"));
+    }
+    let on = match params.get("on") {
+        None => !app.layers_panel().show_opacity,
+        Some(on) => on.as_bool().ok_or("`on` must be true or false")?,
+    };
+    app.layers_panel_mut().show_opacity = on;
+    Ok(json!({ "on": on }))
+}
+
+/// What the panel's Opacity control sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpacityTargets {
+    /// The layers, groups and objects whose opacity it shows.
+    pub ids: Vec<NodeId>,
+    /// Use the engine's mask editing target, which can be a compound member.
+    pub masked_object: bool,
+    /// Whether it can set them: off when they are all locked, hidden or drawn from a graph design, and with no `ids`.
+    pub editable: bool,
+}
+
+/// What the panel's Opacity control sets: the highlighted rows, as for the panel's other commands.
+/// With no row highlighted it is what the Transparency panel sets with no Appearance row or symbol
+/// part active: the object whose opacity mask is edited, else the targeted layer, group or object,
+/// else the selected objects. With nothing selected either it is the current layer, whose row the
+/// panel then shows highlighted, unless a selected ruler guide's row is. While an opacity mask is
+/// edited, the entry that stands for the mask counts as no row. Locked and hidden ones are left out,
+/// and so is art a graph draws from a design, which `transparency.set` does not change.
+pub fn opacity_targets(st: &vectorcraft_engine::DocState) -> OpacityTargets {
+    let mask = st.doc.mask_edit;
+    let in_mask = |id: &NodeId| mask.is_none_or(|m| *id != m.layer && st.doc.ancestry(*id).is_some_and(|a| a.contains(&m.layer)));
+    let mut rows = listed_highlighted_rows(st);
+    rows.retain(in_mask);
+    let masked_object = rows.is_empty() && mask.is_some();
+    if rows.is_empty() {
+        rows = mask.map_or_else(|| st.selection.subjects().to_vec(), |m| vec![m.object]);
+        if rows.is_empty() && st.selection.guides.is_empty() {
+            rows.extend(listed_current_layer(st));
+        }
+    }
+    let can_edit = st.doc.editable();
+    let editable: Vec<NodeId> = rows.iter().copied().filter(|id| can_edit(*id) && !st.doc.is_graph_design_art(*id)).collect();
+    if editable.is_empty() {
+        OpacityTargets { ids: rows, masked_object, editable: false }
+    } else {
+        OpacityTargets { ids: editable, masked_object, editable: true }
+    }
 }
 
 /// An entry of a row menu whose pick is the command `id` with `params`.
@@ -497,7 +561,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
         FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
         FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
-        FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()).enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
+        FooterAction::new(icon("dc-clipping-mask"), tl!("Make/Release Clipping Mask").to_string())
+            .enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
     ];
@@ -530,8 +595,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
 /// guide, hidden, locked and nested ones included), it asks first: OK deletes those rows, by id, in
 /// the same document (`doc`, its uid, and `reverts`, its saved-content generation, with `confirmed`).
 /// Switching documents or reverting the drawing invalidates the approval. In isolation mode a row
-/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer),
-/// go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
+/// outside the isolated art is an error. Other rows, and rows `layer.delete` refuses (an unknown id, every top-level layer,
+/// an object on a locked artboard), go to `layer.delete` at once. → `layer.delete`'s result, or null while the question is open
 pub fn delete(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     super::unrevealed(app, |app| delete_rows(app, p))
 }
@@ -591,6 +656,11 @@ fn delete_rows(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let every_layer = st.doc.layers.iter().all(|l| listed.contains(&l.id));
     if every_layer || !roots.iter().any(|n| n.is_layer() && holds_art(n)) {
         return app.run("layer.delete", json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }));
+    }
+    // `layer.delete` refuses these objects, and with them the rows, so there is nothing to ask.
+    let held = st.doc.locked_artboards().held_in(&ids, 20);
+    if !held.is_empty() {
+        return app.run("layer.delete", json!({ "ids": held.iter().map(|i| i.0).collect::<Vec<_>>() }));
     }
     let message = match roots.as_slice() {
         [n] if n.is_layer() => tl!("Delete this layer and its artwork?"),

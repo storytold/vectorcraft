@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, Result, Session, always, bad, cmd, str_param};
+use super::{CommandSpec, Result, Session, always, bad, cmd};
 use crate::Prefs;
 
 /// The most matches kept.
@@ -92,8 +92,9 @@ fn kind_param(v: Option<&Value>, cmd: &str) -> Result<Option<&'static str>> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let kind = kind_param(p.get("kind"), "importMatches.list")?;
-    let q = str_param(p, "query").unwrap_or_default().to_lowercase();
+    const C: &str = "importMatches.list";
+    let kind = kind_param(p.get("kind"), C)?;
+    let q = super::recorded_text(p, "query", C)?.unwrap_or_default().to_lowercase();
     let hit = |m: &ImportMatch| {
         q.is_empty() || [Some(&m.name), Some(&m.target), m.label.as_ref()].into_iter().flatten().any(|t| t.to_lowercase().contains(&q))
     };

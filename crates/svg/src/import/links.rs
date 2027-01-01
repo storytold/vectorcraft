@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use craft_svg::tree::usvg::roxmltree;
 
 use super::css::XNode;
-use super::prepass::tag_name_end;
 use super::server_transform::quote;
 use super::{Edits, budget};
 
@@ -300,7 +299,7 @@ fn leave_out(svg: &str, closing: Vec<Closing>, edits: &mut Edits) {
     for Closing { on, at, taken } in closing {
         let quote = quote(svg, at).unwrap_or("\"");
         for (name, value) in taken {
-            edits.insert(tag_name_end(svg, on), format!(" {name}={quote}{}{quote}", crate::xml_escape(value)));
+            edits.add(svg, on, name, format!(" {name}={quote}{}{quote}", crate::xml_escape(value)));
         }
         // An empty `href` still wins over an `xlink:href` beside it, which usvg doesn't read then.
         edits.set_value(at, "");

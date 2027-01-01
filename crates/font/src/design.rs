@@ -59,6 +59,8 @@ pub fn empty_glyph(name: impl std::fmt::Display) -> String {
     format!("{EMPTY_GLYPH_START}{name}{EMPTY_GLYPH_END}")
 }
 
+/// The error for an outline that has a contour without area once its points are on the font's grid.
+pub(crate) const COLLAPSED: &str = "Remove stray points and collapsed contours.";
 const EMPTY_GLYPH_START: &str = "The artboard for ";
 const EMPTY_GLYPH_END: &str = " has no filled shape. Draw a closed path with a fill on it.";
 
@@ -90,6 +92,7 @@ impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     }
 }
 
+use crate::vertical::Measured;
 use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
@@ -99,7 +102,7 @@ use write_fonts::{
             VariationSelector,
         },
         gdef::Gdef,
-        glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
+        glyf::{Bbox, GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
         hhea::Hhea,
         hmtx::{Hmtx, LongMetric},
@@ -158,7 +161,7 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
     }
     validate_coordinates(&out)?;
     if out.area() == 0. && !has_fill(&out)? {
-        return Err("Remove stray points and collapsed contours.".into());
+        return Err(COLLAPSED.into());
     }
     Ok(out)
 }
@@ -316,7 +319,7 @@ fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
         points.all(|c| (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0))
     });
     if glyph.contours.is_empty() || collapsed || !has_rounded_fill(&glyph)? {
-        return Err("Remove stray points and collapsed contours.".into());
+        return Err(COLLAPSED.into());
     }
     Ok(glyph)
 }
@@ -404,6 +407,67 @@ pub fn parse_pairs_up_to(mut input: &str, most: usize, too_many: &str) -> Result
     Ok(pairs)
 }
 
+/// An individual pair as text with `rtl_text` shapes it.
+struct ShapedPair {
+    /// The glyphs of the pair in reading order.
+    glyphs: (u16, u16),
+    amount: i16,
+    /// Whether the second glyph stands to the left of the first one.
+    leftward: bool,
+}
+
+/// `pairs`, the amounts by the two characters in reading order, with their glyphs from `ids`.
+fn shaped_pairs(ids: &BTreeMap<char, u16>, pairs: &BTreeMap<(char, char), i16>, rtl_text: bool) -> Vec<ShapedPair> {
+    use crate::kerning::{direction, mirrored_glyph, runs_right_to_left};
+    let shaped = |(&(first, second), &amount): (&(char, char), &i16)| {
+        let leftward = runs_right_to_left(direction(first), direction(second), rtl_text);
+        let glyph = |ch: char| if leftward { mirrored_glyph(ids, ch) } else { ids.get(&ch).copied() };
+        Some(ShapedPair { glyphs: (glyph(first)?, glyph(second)?), amount, leftward })
+    };
+    pairs.iter().filter_map(shaped).collect()
+}
+
+/// The kerning of `pairs` and `classes` for text that runs from left to right, or from right to left with `rtl_text`.
+fn pair_subtables(
+    ids: &BTreeMap<char, u16>,
+    pairs: &BTreeMap<(char, char), i16>,
+    classes: &crate::kerning::KerningClasses,
+    rtl_text: bool,
+) -> Result<Vec<write_fonts::tables::gpos::PairPos>, String> {
+    use write_fonts::tables::gpos::{PairPos, PairPosFormat1, PairSet, PairValueRecord, ValueRecord};
+    use write_fonts::types::GlyphId16;
+    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
+    let mut subtables: Vec<PairPos> = Vec::new();
+    if !pairs.is_empty() {
+        let mut pairs = shaped_pairs(ids, pairs, rtl_text);
+        // The records of a first glyph are in the order of the second one.
+        pairs.sort_by_key(|pair| pair.glyphs);
+        let can_move = pairs.iter().any(|pair| pair.leftward);
+        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
+        for ShapedPair { glyphs: (first, second), amount, leftward } in pairs {
+            let value = crate::kerning::pair_value(amount, leftward, can_move);
+            sets.entry(GlyphId16::new(first)).or_default().push(PairValueRecord::new(GlyphId16::new(second), value, ValueRecord::default()));
+        }
+        let coverage = sets.keys().copied().collect();
+        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
+    }
+    subtables.extend(classes.positioning(ids, rtl_text)?.map(PairPos::from));
+    Ok(subtables)
+}
+
+/// The `kern` table of `pairs`, which has at least one. It names the left glyph of a pair first, in every script
+/// (<https://learn.microsoft.com/en-us/typography/opentype/spec/kern>).
+fn legacy_kerning(ids: &BTreeMap<char, u16>, pairs: &BTreeMap<(char, char), i16>) -> Vec<u8> {
+    let left_first = |ShapedPair { glyphs: (first, second), amount, leftward }| (if leftward { (second, first) } else { (first, second) }, amount);
+    let pairs: BTreeMap<(u16, u16), i16> = shaped_pairs(ids, pairs, false).into_iter().map(left_first).collect();
+    let n = pairs.len() as u16;
+    let power = n.ilog2() as u16;
+    let range = 6 << power;
+    let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
+    words.extend(pairs.into_iter().flat_map(|((left, right), amount)| [left, right, amount as u16]));
+    words.into_iter().flat_map(u16::to_be_bytes).collect()
+}
+
 fn add_positioning(
     font: &mut FontBuilder<'_>,
     ids: &BTreeMap<char, u16>,
@@ -411,11 +475,11 @@ fn add_positioning(
     plan: &crate::opentype::Plan,
     mut gdef: Option<Gdef>,
 ) -> Result<(), String> {
+    use crate::kerning::{Direction, direction};
     use write_fonts::tables::{
-        gpos::{Gpos, PairPos, PairPosFormat1, PairSet, PairValueRecord, PositionLookup, ValueRecord},
+        gpos::{Gpos, PositionLookup},
         layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, LookupList, Script, ScriptList, ScriptRecord},
     };
-    use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
     let anchors = &plan.anchors;
     let positions_marks = anchors.positions_marks();
@@ -424,54 +488,67 @@ fn add_positioning(
         if positions_marks && (anchors.is_mark(a) || anchors.is_mark(b)) {
             return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
         }
-        let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
-        if pairs.insert(key, value).is_some() {
+        if !ids.contains_key(&a) || !ids.contains_key(&b) || pairs.insert((a, b), value).is_some() {
             return Err(invalid.into());
         }
     }
     let mut features = Vec::new();
     let mut lookups = Vec::new();
-    // A shaper takes the first subtable that has the pair, so the individual pairs come before the classes.
-    let mut subtables: Vec<PairPos> = Vec::new();
-    if !pairs.is_empty() {
-        let n = pairs.len() as u16;
-        let power = n.ilog2() as u16;
-        let range = 6 << power;
-        let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
-        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-        for ((a, b), v) in pairs {
-            words.extend([a, b, v as u16]);
-            sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
-                GlyphId16::new(b),
-                ValueRecord::default().with_x_advance(v),
-                ValueRecord::default(),
-            ));
+    let rtl_scripts: BTreeSet<Tag> = ids
+        .keys()
+        .filter(|&&ch| direction(ch) == Some(Direction::RightToLeft))
+        .map(|&ch| crate::opentype::script_tag(ch))
+        .filter(|tag| *tag != Tag::new(b"DFLT"))
+        .collect();
+    // Two punctuation marks swap sides with the direction of their text, so the scripts of each direction have their own
+    // kerning in a font that kerns such a pair.
+    let undirected = pairs.keys().any(|&(a, b)| direction(a).is_none() && direction(b).is_none());
+    let by_direction = !rtl_scripts.is_empty() && (undirected || plan.kerning_classes.has_undirected_pairs());
+    for rtl_text in [false, true].into_iter().take(1 + usize::from(by_direction)) {
+        let subtables = pair_subtables(ids, &pairs, &plan.kerning_classes, rtl_text)?;
+        if subtables.is_empty() {
+            break;
         }
-        let coverage = sets.keys().copied().collect();
-        subtables.push(PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect()).into());
-        font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
-    }
-    subtables.extend(plan.kerning_classes.positioning(ids)?.map(PairPos::from));
-    if !subtables.is_empty() {
         let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![lookups.len() as u16])));
         lookups.push(PositionLookup::Pair(Lookup::new(flags, subtables)));
-        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
     }
-    if let Some((lookup, classes)) = anchors.positioning(ids) {
-        features.push(FeatureRecord::new(Tag::new(b"mark"), Feature::new(None, vec![lookups.len() as u16])));
-        lookups.push(lookup);
-        gdef.get_or_insert_with(Gdef::default).glyph_class_def = Some(classes).into();
+    let kerns = !lookups.is_empty();
+    if !pairs.is_empty() {
+        font.add_raw(Tag::new(b"kern"), legacy_kerning(ids, &pairs));
+    }
+    if let Some(marks) = anchors.positioning(ids) {
+        for (tag, added) in [(b"mark", vec![marks.to_base]), (b"mkmk", marks.to_marks)] {
+            if added.is_empty() {
+                continue;
+            }
+            let first = lookups.len() as u16;
+            lookups.extend(added);
+            features.push(FeatureRecord::new(Tag::new(tag), Feature::new(None, (first..lookups.len() as u16).collect())));
+        }
+        let gdef = gdef.get_or_insert_with(Gdef::default);
+        gdef.glyph_class_def = Some(marks.glyph_classes).into();
+        gdef.mark_glyph_sets_def = marks.glyph_sets.into();
     }
     if let Some(gdef) = gdef {
         font.add_table(&gdef).map_err(|e| e.to_string())?;
     }
     if !features.is_empty() {
-        let lang = LangSys::new((0..features.len() as u16).collect());
-        let mut tags = std::collections::BTreeSet::from([Tag::new(b"DFLT")]);
+        let mut tags = BTreeSet::from([Tag::new(b"DFLT")]);
         if anchors.positions_marks() {
             tags.extend(anchors.positioned_scripts());
         }
-        let scripts = ScriptList::new(tags.into_iter().map(|tag| ScriptRecord::new(tag, Script::new(Some(lang.clone()), vec![]))).collect());
+        // Shapers take the kerning of Hebrew text from a record of its own script only.
+        if kerns {
+            tags.extend(&rtl_scripts);
+        }
+        let script = |tag: Tag| {
+            // With kerning for each direction, the first feature is for text from left to right and the second for the other.
+            let other_kerning = by_direction.then_some(u16::from(!rtl_scripts.contains(&tag)));
+            let lang = LangSys::new((0..features.len() as u16).filter(|&index| Some(index) != other_kerning).collect());
+            ScriptRecord::new(tag, Script::new(Some(lang), vec![]))
+        };
+        let scripts = ScriptList::new(tags.into_iter().map(script).collect());
         font.add_table(&Gpos::new(scripts, FeatureList::new(features), LookupList::new(lookups))).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -538,8 +615,17 @@ pub(crate) fn compile(letters: &Letters, family: &str, pairs: &str) -> Result<Ve
     sfnt(letters, family, pairs, Flavor::TrueType)
 }
 
-enum Flavor {
+/// Compiles the TrueType font that proofs and previews are drawn from. It has no SVG glyphs.
+pub(crate) fn compile_proof(letters: &Letters, family: &str, pairs: &str) -> Result<Vec<u8>, String> {
+    sfnt(letters, family, pairs, Flavor::Proof)
+}
+
+/// What a font is compiled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flavor {
     TrueType,
+    /// A TrueType font that proofs and previews are drawn from.
+    Proof,
     Web,
     Cff,
 }
@@ -611,6 +697,24 @@ pub fn postscript_name(family: &str, style: crate::opentype::Style) -> String {
     format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
 }
 
+/// The bold, italic and regular bits of `style` in the `head` and `OS/2` tables.
+fn style_flags(style: crate::opentype::Style) -> (MacStyle, SelectionFlags) {
+    let mut mac_style = MacStyle::empty();
+    let mut selection = SelectionFlags::empty();
+    if style.bold() {
+        mac_style |= MacStyle::BOLD;
+        selection |= SelectionFlags::BOLD;
+    }
+    if style.italic() {
+        mac_style |= MacStyle::ITALIC;
+        selection |= SelectionFlags::ITALIC;
+    }
+    if selection.is_empty() {
+        selection |= SelectionFlags::REGULAR;
+    }
+    (mac_style, selection)
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -623,9 +727,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let version = format!("{major}.{minor:03}");
     let names = [family.to_owned(), label.into(), format!("{version};{ps}"), format!("{family} {label}"), format!("Version {version}"), ps];
     let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
-    let supplementary_metadata = letters.plan.metadata.fields().any(|(_, _, value)| value.chars().any(|ch| ch > '\u{ffff}'));
+    let supplementary_metadata = letters.plan.metadata.is_supplementary();
     for (id, _, value) in letters.plan.metadata.fields().filter(|(_, _, value)| !value.is_empty()) {
-        let encoding = if value.chars().any(|ch| u32::from(ch) > 0xffff) {
+        let encoding = if crate::metadata::is_supplementary(value) {
             name.name_record.push(NameRecord::new(0, 4, 0, NameId::new(id), value.to_owned().into()));
             10
         } else {
@@ -642,6 +746,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let fallback = outline(&missing)?;
     let mut bounds = fallback.bbox;
+    // Every glyph in the order of its number, for the vertical metrics.
+    let measure = |character, width, bbox: Bbox, top| Measured { character, width, bounds: (bbox != Bbox::default()).then_some(bbox), top };
+    let mut measured = vec![measure(None, 600, bounds, None), measure(Some(' '), authored.space_advance, Bbox::default(), None)];
     builder.add_glyph(&fallback).and_then(|b| b.add_glyph(&Glyph::Empty)).map_err(|e| e.to_string())?;
     let mut points = 8;
     let mut contours = 2;
@@ -673,6 +780,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        let top = letters.plan.vertical_writing.as_ref().map_or(Ok(None), |vertical| vertical.own_top(ch, path))?;
+        measured.push(measure(Some(ch), *width, bbox, top));
     }
     let mut named_ids = BTreeMap::new();
     for (name, (path, width)) in &letters.named_glyphs {
@@ -693,6 +802,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         named_ids.insert(name.clone(), metrics.len() as u16);
         metrics.push(LongMetric::new(*width, bbox.x_min));
+        measured.push(measure(None, *width, bbox, None));
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
@@ -734,19 +844,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     if letters.plan.is_variable() {
         flags |= Flags::LSB_AT_X_0;
     }
-    let mut mac_style = MacStyle::empty();
-    let mut selection = SelectionFlags::empty();
-    if style.bold() {
-        mac_style |= MacStyle::BOLD;
-        selection |= SelectionFlags::BOLD;
-    }
-    if style.italic() {
-        mac_style |= MacStyle::ITALIC;
-        selection |= SelectionFlags::ITALIC;
-    }
-    if selection.is_empty() {
-        selection |= SelectionFlags::REGULAR;
-    }
+    let (mac_style, mut selection) = style_flags(style);
     let head = Head {
         flags,
         mac_style,
@@ -790,6 +888,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         x_avg_char_width: avg as i16,
         us_weight_class: if style.bold() { 700 } else { 400 },
         us_width_class: 5,
+        fs_type: letters.plan.metadata.fs_type,
         ach_vend_id: Tag::new(b"NONE"),
         fs_selection: selection,
         us_first_char_index: 32,
@@ -831,15 +930,16 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let mut font = FontBuilder::new();
     let gdef = crate::opentype::add_tables(&mut font, &mut name, letters, &ids, &named_ids, cff)?;
+    crate::svg_glyphs::add_table(&mut font, letters, &ids, flavor)?;
     name.name_record.sort();
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
         .and_then(|f| f.add_table(&Hmtx::new(metrics, vec![])))
         .and_then(|f| f.add_table(&os))
         .and_then(|f| f.add_table(&post))
-        .and_then(|f| f.add_table(&name))
         .and_then(|f| f.add_table(&cmap))
         .map_err(|e| e.to_string())?;
+    font.add_raw(Tag::new(b"name"), letters.plan.metadata.name_table(&name)?);
     if cff {
         font.add_table(&Maxp::new(count)).map_err(|e| e.to_string())?;
         if !letters.plan.is_variable() {
@@ -849,11 +949,22 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     } else {
         font.add_table(&maxp).and_then(|f| f.add_table(&glyf)).and_then(|f| f.add_table(&loca)).map_err(|e| e.to_string())?;
     }
+    if let Some(vertical) = &letters.plan.vertical_writing {
+        vertical.add_tables(&mut font, letters.baseline, &measured, cff)?;
+    }
     add_positioning(&mut font, &ids, pairs, &letters.plan, gdef)?;
     let bytes = font.build();
     ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     Ok(bytes)
 }
+
+/// The tables that a WOFF2 directory names by number, from 0 (<https://www.w3.org/TR/WOFF2/#table_dir_format>).
+const WOFF2_TAGS: [&[u8; 4]; 63] = [
+    b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"name", b"OS/2", b"post", b"cvt ", b"fpgm", b"glyf", b"loca", b"prep", b"CFF ", b"VORG", b"EBDT",
+    b"EBLC", b"gasp", b"hdmx", b"kern", b"LTSH", b"PCLT", b"VDMX", b"vhea", b"vmtx", b"BASE", b"GDEF", b"GPOS", b"GSUB", b"EBSC", b"JSTF", b"MATH",
+    b"CBDT", b"CBLC", b"COLR", b"CPAL", b"SVG ", b"sbix", b"acnt", b"avar", b"bdat", b"bloc", b"bsln", b"cvar", b"fdsc", b"feat", b"fmtx", b"fvar",
+    b"gvar", b"hsty", b"just", b"lcar", b"mort", b"morx", b"opbd", b"prop", b"trak", b"Zapf", b"Silf", b"Glat", b"Gloc", b"Feat", b"Sill",
+];
 
 fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     let invalid = "Invalid TrueType table directory.";
@@ -870,23 +981,11 @@ fn woff2(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     for row in ttf.get(12..12 + 16 * usize::from(count)).ok_or(invalid)?.as_chunks::<16>().0 {
         let offset = u32::from_be_bytes(row[8..12].try_into().map_err(|_| invalid)?) as usize;
         let len = u32::from_be_bytes(row[12..].try_into().map_err(|_| invalid)?);
-        let tag = match &row[..4] {
-            b"cmap" => 0,
-            b"head" => 1,
-            b"hhea" => 2,
-            b"hmtx" => 3,
-            b"maxp" => 4,
-            b"name" => 5,
-            b"OS/2" => 6,
-            b"post" => 7,
-            b"glyf" => 0xc0 | 10,
-            b"loca" => 0xc0 | 11,
-            b"kern" => 19,
-            b"GPOS" => 27,
-            _ => 63,
-        };
-        out.push(tag);
-        if tag == 63 {
+        let index = WOFF2_TAGS.iter().position(|tag| row.starts_with(*tag)).unwrap_or(WOFF2_TAGS.len()) as u8;
+        // The glyph tables are stored as they are, which is their transform version 3.
+        let transform = if matches!(&row[..4], b"glyf" | b"loca") { 0xc0 } else { 0 };
+        out.push(transform | index);
+        if index == 63 {
             out.extend_from_slice(&row[..4]);
         }
         for shift in [28, 21, 14, 7, 0] {
@@ -1179,6 +1278,21 @@ mod tests {
         let mut actual = Vec::new();
         brotli::BrotliDecompress(&mut &web[pos..], &mut actual).map_err(|e| e.to_string())?;
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    /// The directory numbers the tables that the WOFF2 specification lists and spells out the others.
+    #[test]
+    fn a_web_font_names_known_tables_by_number() -> Result<(), String> {
+        let tags = [b"COLR", b"CPAL", b"HVAR", b"SVG ", b"glyf"];
+        let mut font = vec![0, 1, 0, 0, 0, tags.len() as u8, 0, 0, 0, 0, 0, 0];
+        for tag in tags {
+            font.extend(tag);
+            // An empty table: the checksum, the offset and the length.
+            font.extend([0; 12]);
+        }
+        let web = woff2(&font, (1, 0))?;
+        assert!(web[48..].starts_with(b"\x22\0\x23\0\x3fHVAR\0\x24\0\xca\0"), "{:?}", &web[48..]);
         Ok(())
     }
 

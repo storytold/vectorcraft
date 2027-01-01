@@ -8,11 +8,11 @@
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_addons::cutting::nest::{EPS, Sizes, in_aligned_compound, pack, snaps};
-use vectorcraft_doc::{NodeId, Scaling};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{NodeId, Scaling, TransformedMasks};
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 use super::super::super::edit::selected_roots_to_transform;
-use super::super::super::object::{keep_compound_aligned, transform_node, transform_patterns};
+use super::super::super::object::{ensure_stayed_on_drawing_area, keep_compound_aligned, on_drawing_area, transform_node, transform_patterns};
 use super::super::super::pathops::length_given;
 use super::super::super::{CommandSpec, bad, check_switches, cmd, has_selection, switch_or};
 use crate::{Result, Session};
@@ -58,9 +58,10 @@ fn finite(r: &Rect) -> bool {
 
 /// The box `id` is packed by: with `preview`, its visual bounds with geometry effects
 /// ([`effects::preview::bounds_of`]) and the reach of its raster effects, such as shadows, glows
-/// and blurs ([`vectorcraft_render::drawn_bounds`]); else its geometric bounds.
-fn measure(d: &vectorcraft_doc::Document, id: NodeId, preview: bool) -> Option<Rect> {
-    let b = effects::preview::bounds_of(d, &[id], preview).filter(finite)?;
+/// and blurs ([`vectorcraft_render::drawn_bounds`]); else its geometric bounds. `brushes` reads the
+/// brushes of `d`.
+fn measure(d: &vectorcraft_doc::Document, brushes: &BrushBoxes, id: NodeId, preview: bool) -> Option<Rect> {
+    let b = effects::preview::shown_bounds_of(d, brushes, &[id], preview).filter(finite)?;
     if !preview {
         return Some(b);
     }
@@ -91,11 +92,12 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     // Objects without a finite box (an empty group, empty type) are left where they are and
     // listed as `skipped`.
     let mut skipped = vec![];
+    let brushes = BrushBoxes::default();
     let (items, board): (Vec<(NodeId, Rect)>, Rect) = {
         let d = &s.doc()?.doc;
         let mut items: Vec<(NodeId, Rect)> = Vec::with_capacity(ids.len());
         for id in &ids {
-            match measure(d, *id, preview) {
+            match measure(d, &brushes, *id, preview) {
                 Some(r) => items.push((*id, r)),
                 None => skipped.push(id.0),
             }
@@ -141,12 +143,17 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     let turned: Vec<Option<(Affine, Rect)>> = if turn {
         let mut t = vectorcraft_doc::Document::clone(&s.doc()?.doc);
         let xfs: Vec<Option<Affine>> = items.iter().map(|(id, r)| (!in_aligned_compound(&t, *id)).then(|| quarter_turn(r.center()))).collect();
+        let placements = t.corner_placements(all.iter().copied());
+        let mut masks = TransformedMasks::default();
         for ((id, _), xf) in items.iter().zip(&xfs) {
             if let (Some(xf), Some(n)) = (xf, t.node_mut(*id)) {
-                transform_node(n, *xf, sc, true);
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
+                }
+                transform_node(n, *xf, sc, true, &mut masks);
             }
         }
-        items.iter().zip(xfs).map(|((id, _), xf)| xf.and_then(|xf| measure(&t, *id, preview).map(|r| (xf, r)))).collect()
+        items.iter().zip(xfs).map(|((id, _), xf)| xf.and_then(|xf| measure(&t, &brushes, *id, preview).map(|r| (xf, r)))).collect()
     } else {
         vec![None; items.len()]
     };
@@ -210,19 +217,27 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     if moves.iter().all(|(_, xf, dv)| xf.is_none() && dv.x.abs() <= EPS && dv.y.abs() <= EPS) {
         return Ok(result);
     }
+    let move_ids: Vec<NodeId> = moves.iter().map(|(id, _, _)| *id).collect();
     s.edit_with_mesh_transforms("Nest Shapes", |d, _, record| {
+        let on_area_before = on_drawing_area(d, &move_ids);
+        let placements = d.corner_placements(move_ids.iter().copied());
+        let mut masks = TransformedMasks::default();
         for (id, xf, dv) in &moves {
             // The turn is the one the object was measured with in the copy, and the shift after it
             // is whole points for an object on the pixel grid.
             let shift = Affine::translate(*dv);
             for step in xf.iter().copied().chain([shift]) {
                 if let Some(n) = d.node_mut(*id) {
-                    transform_node(n, step, sc, true);
+                    if let Some(placement) = placements.get(id) {
+                        n.start_corner_axes(*placement, Some((step, sc.repeater_extent)));
+                    }
+                    transform_node(n, step, sc, true, &mut masks);
                 }
-                keep_compound_aligned(d, *id, sc);
+                keep_compound_aligned(d, *id, sc, &mut masks);
             }
             record(*id, shift * xf.unwrap_or(Affine::IDENTITY), sc);
         }
+        ensure_stayed_on_drawing_area(d, &on_area_before)?;
         Ok(())
     })?;
     Ok(result)

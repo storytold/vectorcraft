@@ -5,6 +5,7 @@
 //! ([`vectorcraft_doc::Document::profile_owners`]), so a native save carries them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -18,7 +19,9 @@ use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
 use kurbo::{Affine, BezPath};
 use vectorcraft_color::cms::{self, ProfileKind};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::cmyk::valid_icc;
+use vectorcraft_doc::source_icc::{cmyk_source, source_profile};
+use vectorcraft_doc::{ColorMode, Document};
 
 use crate::import_color::{direct, is_icc_cmyk, items, paints_icc_cmyk, values};
 use crate::import_scan::Ocgs;
@@ -49,9 +52,28 @@ pub fn is_cmyk_profile_note(w: &str) -> bool {
     w == MIXED_CMYK_PROFILES || w.starts_with(UNUSABLE)
 }
 
-/// What the file's `ICCBased` CMYK spaces hold.
+/// The profile of the file's `ICCBased` RGB spaces, those of images too, when they all hold the same
+/// one.
+pub(crate) fn rgb_profile(pdf: &Pdf) -> Option<IccDigest> {
+    match profiles(pdf, 3, crate::import_image::rgb_profile) {
+        Profiles::One(bytes) => Some(IccDigest::of(&bytes)),
+        Profiles::None | Profiles::Mixed => None,
+    }
+}
+
+/// A digest of the bytes of an ICC profile, at the size its header gives ([`cms::icc::sized`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IccDigest([u8; 32]);
+
+impl IccDigest {
+    pub fn of(icc: &[u8]) -> Self {
+        Self(Sha256::digest(cms::icc::sized(icc)).into())
+    }
+}
+
+/// What the file's `ICCBased` spaces of one color model hold.
 #[derive(Debug, PartialEq)]
-enum CmykProfiles {
+enum Profiles {
     /// None.
     None,
     /// One profile (the bytes of every such space are the same).
@@ -60,12 +82,13 @@ enum CmykProfiles {
     Mixed,
 }
 
-/// The profiles of every `[/ICCBased stream]` space of four components in `pdf`.
-fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
-    let mut walk = Walk { seen: HashSet::new(), found: CmykProfiles::None };
+/// The profiles of every `[/ICCBased stream]` space of `components` components in `pdf`, each as
+/// `read` gives it.
+fn profiles(pdf: &Pdf, components: u8, read: fn(&Stream<'_>) -> Option<Vec<u8>>) -> Profiles {
+    let mut walk = Walk { components, read, seen: HashSet::new(), found: Profiles::None };
     for o in pdf.objects() {
         walk.visit(o, 0);
-        if walk.found == CmykProfiles::Mixed {
+        if walk.found == Profiles::Mixed {
             break;
         }
     }
@@ -73,16 +96,18 @@ fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
 }
 
 struct Walk {
+    components: u8,
+    read: fn(&Stream<'_>) -> Option<Vec<u8>>,
     seen: HashSet<ObjectIdentifier>,
-    found: CmykProfiles,
+    found: Profiles,
 }
 
 impl Walk {
     fn visit(&mut self, o: Object<'_>, depth: u32) {
         if depth > MAX_DEPTH {
-            self.found = CmykProfiles::Mixed;
+            self.found = Profiles::Mixed;
         }
-        if self.found == CmykProfiles::Mixed {
+        if self.found == Profiles::Mixed {
             return;
         }
         match o {
@@ -102,14 +127,14 @@ impl Walk {
         }
     }
 
-    /// Note the profile of `a` when it is an `[/ICCBased stream]` space of four components.
+    /// Note the profile of `a` when it is an `[/ICCBased stream]` space of `components` components.
     fn icc_space(&mut self, a: &Array<'_>) {
         let mut it = a.flex_iter();
         if it.next::<Name<'_>>().is_none_or(|n| n.as_ref() != b"ICCBased") {
             return;
         }
         let Some(stream) = it.next::<Stream<'_>>() else { return };
-        if stream.dict().get::<u8>(b"N") != Some(4) {
+        if stream.dict().get::<u8>(b"N") != Some(self.components) {
             return;
         }
         if let Some(id) = stream.dict().obj_id()
@@ -118,22 +143,22 @@ impl Walk {
             return;
         }
         if self.seen.len() > MAX_STREAMS {
-            self.found = CmykProfiles::Mixed;
+            self.found = Profiles::Mixed;
             return;
         }
-        self.found = match (crate::import_image::cmyk_profile(&stream), std::mem::replace(&mut self.found, CmykProfiles::None)) {
-            (Some(bytes), CmykProfiles::None) => CmykProfiles::One(bytes),
-            (Some(bytes), CmykProfiles::One(first)) if bytes == first => CmykProfiles::One(first),
-            _ => CmykProfiles::Mixed,
+        self.found = match ((self.read)(&stream), std::mem::replace(&mut self.found, Profiles::None)) {
+            (Some(bytes), Profiles::None) => Profiles::One(bytes),
+            (Some(bytes), Profiles::One(first)) if bytes == first => Profiles::One(first),
+            _ => Profiles::Mixed,
         };
     }
 }
 
-/// Whether the pages of `pdf` paint any colour in an `ICCBased` CMYK space, on layers that are off
-/// too: what an import of them notes in [`crate::import_color::Colors::icc_cmyk`], without
-/// importing them. Images don't count: they keep their own profile. `false` when the read is
-/// cancelled.
-pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
+/// Whether the 0-based `pages` of `pdf` (`None`: all of them) paint any colour in an `ICCBased` CMYK
+/// space: what an import of them notes in [`crate::import_color::Colors::icc_cmyk`], without importing
+/// them. `all_layers`: on layers that are off too, which an import that keeps them as hidden layers
+/// reads. Images don't count: they keep their own profile. `false` when the read is cancelled.
+pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>, all_layers: bool) -> bool {
     let mut settings = InterpreterSettings {
         warning_sink: std::sync::Arc::new(|_| {}),
         extended_warning_sink: std::sync::Arc::new(|_| {}),
@@ -141,24 +166,28 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
         ..Default::default()
     };
     let ocgs = Ocgs::read(pdf);
-    ocgs.show_all(&mut settings);
-    if pages_paint_in_icc_cmyk(pdf, &settings) {
-        return true;
-    }
-    // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
-    // membership): an import has it as the file shows it.
-    if ocgs.list.is_empty() {
-        return false;
+    if all_layers {
+        ocgs.show_all(&mut settings);
+        if pages_paint_in_icc_cmyk(pdf, pages, &settings) {
+            return true;
+        }
+        // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
+        // membership): an import has it as the file shows it.
+        if ocgs.list.is_empty() {
+            return false;
+        }
     }
     ocgs.set_interpreter_visibility(&mut settings, false);
-    pages_paint_in_icc_cmyk(pdf, &settings)
+    pages_paint_in_icc_cmyk(pdf, pages, &settings)
 }
 
 /// [`paints_in_icc_cmyk`] of the art the interpreter draws with `settings`.
-fn pages_paint_in_icc_cmyk(pdf: &Pdf, settings: &InterpreterSettings) -> bool {
+fn pages_paint_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>, settings: &InterpreterSettings) -> bool {
     let cache = InterpreterCache::new();
     let mut probe = Probe::default();
-    for page in pdf.pages().iter() {
+    let all = pdf.pages();
+    let picked: Vec<usize> = pages.map_or_else(|| (0..all.len()).collect(), <[usize]>::to_vec);
+    for page in picked.into_iter().filter_map(|n| all.get(n)) {
         if vectorcraft_doc::cancel::is_cancelled() {
             return false;
         }
@@ -330,35 +359,58 @@ impl<'a> Device<'a> for Probe {
 /// such spaces), tag `doc` with the profile those spaces in `pdf` hold, if they all hold the same
 /// one; a warning in `warnings` when they don't or it can't be used.
 pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Document, warnings: &mut Vec<String>) {
-    let profiles = cmyk_profiles(pdf);
-    if profiles == CmykProfiles::None || !painted() {
+    let profiles = profiles(pdf, 4, crate::import_image::cmyk_profile);
+    if profiles == Profiles::None || !painted() {
         return;
     }
     let warning = match profiles {
-        CmykProfiles::One(bytes) => tag_cmyk(doc, &bytes).err(),
-        CmykProfiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
-        CmykProfiles::None => None,
+        Profiles::One(bytes) => tag_icc(doc, &bytes, ColorMode::Cmyk).err().map(|e| unusable(&e)),
+        Profiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
+        Profiles::None => None,
     };
     if let Some(w) = warning.filter(|w| !warnings.contains(w)) {
         warnings.push(w);
     }
 }
 
-/// Tag `doc` with the CMYK profile `bytes` (registered as the document's own unless a profile
-/// already available has those bytes) and keep it with the document → a warning when it can't
-/// be used.
-fn tag_cmyk(doc: &mut Document, bytes: &[u8]) -> Result<(), String> {
-    let mut name = cms::IccProfile::from_bytes(None, bytes).map_err(|e| unusable(&e))?.name;
+/// The color settings in force with the profile that [`adopt_cmyk`] tags a document with as their CMYK
+/// space, noted as settings that inks went through ([`cmyk_source`]). `None` when the `ICCBased` CMYK
+/// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the 0-based
+/// `pages` that are imported (`None`: all of them) paint no color in them, on layers that are off too with
+/// `all_layers`. `painted`: they are known to.
+pub(crate) fn cmyk_settings(pdf: &Pdf, pages: Option<&[usize]>, all_layers: bool, painted: bool) -> Option<Arc<cms::Cms>> {
+    let Profiles::One(bytes) = profiles(pdf, 4, crate::import_image::cmyk_profile) else { return None };
+    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf, pages, all_layers)) {
+        return None;
+    }
+    let through = cmyk_source(Some(&bytes));
+    (!Arc::ptr_eq(&through, &cms::active())).then_some(through)
+}
+
+/// Tag `doc` with the profile `bytes` a file holds for its colours of `model` (registered as the
+/// document's own unless a profile already available has those bytes) and keep it with the document
+/// → an error, `doc` left as it was, when the profile can't be used or is not one of that model.
+/// Another file of the sRGB profile, one whose header gives another size included, tags `doc` with the
+/// built-in one, whose colours are the same.
+pub fn tag_icc(doc: &mut Document, bytes: &[u8], model: ColorMode) -> Result<(), cms::CmsError> {
+    let mut name = cms::IccProfile::from_bytes(None, bytes)?.name;
+    let sized = cms::icc::sized(bytes);
+    if model == ColorMode::Rgb && valid_icc(&sized, *b"RGB ") && source_profile(Some(&sized), true).is_none() {
+        doc.color_profiles.rgb = Some(cms::SRGB.to_string());
+        return Ok(());
+    }
     // A profile already available under the description, with other bytes, is not the file's: the
     // file's is the document's own, named with its digest.
     if cms::profile(&name).is_some() && cms::icc_bytes(&name).ok().is_none_or(|known| *known != *bytes) {
         name = format!("{name} (document ICC {:x})", Sha256::digest(bytes));
     }
-    let (info, owner) = cms::register_document_icc(bytes, &name).map_err(|e| unusable(&e))?;
-    if info.kind != ProfileKind::Cmyk {
-        return Err(unusable(&cms::CmsError::Unsupported(format!("{name} is not a CMYK profile"))));
+    let (info, owner) = cms::register_document_icc(bytes, &name)?;
+    match (model, info.kind) {
+        (ColorMode::Rgb, ProfileKind::Rgb) => doc.color_profiles.rgb = Some(info.name),
+        (ColorMode::Cmyk, ProfileKind::Cmyk) => doc.color_profiles.cmyk = Some(info.name),
+        (ColorMode::Rgb, _) => return Err(cms::CmsError::Unsupported(format!("{name} is not an RGB profile"))),
+        (ColorMode::Cmyk, _) => return Err(cms::CmsError::Unsupported(format!("{name} is not a CMYK profile"))),
     }
     doc.profile_owners.extend(owner);
-    doc.color_profiles.cmyk = Some(info.name);
     Ok(())
 }

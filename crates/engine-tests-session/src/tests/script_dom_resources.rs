@@ -327,6 +327,12 @@ fn a_swatch_takes_a_pattern_color() {
     let before = resources(&s);
     for (script, part) in [
         ("var d = app.activeDocument; d.swatches.getByName('Tile').color = new PatternColor();", "PatternColor.pattern must be a Pattern"),
+        // The determinant is 0.1, and the inverse is past the largest number.
+        (
+            "var d = app.activeDocument, c = new PatternColor(); c.pattern = d.patterns.getByName('A'); c.matrix.mValueA = 1e-309; c.matrix.mValueD = 1e308;\
+             d.swatches.getByName('Tile').color = c;",
+            "PatternColor.matrix cannot be undone",
+        ),
         ("var d = app.activeDocument; d.swatches[0].color = d.swatches.getByName('Tile').color;", "is built in"),
         ("var d = app.activeDocument; d.spots.add().color = d.swatches.getByName('Tile').color;", "assigning a PatternColor is not available yet"),
         (
@@ -1593,6 +1599,30 @@ fn removing_every_symbol_item_releases_the_mask_of_a_clipping_instance() {
     assert!(!group.clips(), "the mask is released");
     assert_eq!(group.children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [a]);
     assert_eq!(undo_steps(&s), steps + 1);
+}
+
+/// A style, a brush and a new symbol for an instance leave art on a locked artboard as it is.
+#[test]
+fn resources_are_not_applied_to_art_on_a_locked_artboard() {
+    let (mut s, a) = doc();
+    log(
+        &mut s,
+        "var d = app.activeDocument, one = d.symbols.add(d.pageItems[0]); one.name = 'one'; one.duplicate().name = 'two'; d.symbolItems.add(one);",
+    );
+    s.execute("graphicStyle.new", &json!({"name": "Style", "id": a.0})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let (before, steps) = (s.active().unwrap().doc.clone(), undo_steps(&s));
+    for call in [
+        "d.graphicStyles.getByName('Style').applyTo(d.pathItems[0]);",
+        "d.graphicStyles.getByName('Style').mergeTo(d.pathItems[0]);",
+        "d.brushes[0].applyTo(d.pathItems[0]);",
+        "d.symbolItems[0].symbol = d.symbols.getByName('two');",
+    ] {
+        let e = failure(&mut s, &format!("var d = app.activeDocument; {call}"));
+        assert!(e.contains("it is on a locked artboard"), "{call}: {e}");
+        assert_eq!(s.active().unwrap().doc, before, "{call}");
+        assert_eq!(undo_steps(&s), steps, "{call}");
+    }
 }
 
 #[test]

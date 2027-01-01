@@ -134,8 +134,11 @@ fn set_range_style_sets_the_space_before() {
     let id = text(&mut s, "AV");
     s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": 1, "kerningBefore": 50})).unwrap();
     assert_eq!(style_at(&s, id, 0).kerning_before, 50.0);
-    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": 1, "kerningBefore": 20000})).unwrap();
-    assert_eq!(style_at(&s, id, 0).kerning_before, 10000.0, "kerning's limits");
+    let past = json!({"id": id.0, "start": 0, "end": 1, "kerningBefore": 20000});
+    assert!(s.execute("text.setRangeStyle", &past).is_err());
+    assert_eq!(style_at(&s, id, 0).kerning_before, 50.0);
+    s.replay("text.setRangeStyle", &past).unwrap();
+    assert_eq!(style_at(&s, id, 0).kerning_before, 10000.0, "a saved step stops at the limit");
     assert!(s.execute("text.setRangeStyle", &json!({"id": id.0, "kerningBefore": "auto"})).is_err());
 }
 

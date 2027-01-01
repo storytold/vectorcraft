@@ -83,6 +83,31 @@ fn the_grabbing_hand_is_closed() {
     assert_ne!(open.rgba, closed.rgba);
 }
 
+/// The tools whose arrow has a mark show the Selection or the Direct Selection arrow itself, pixel for pixel, with the
+/// mark below and right of it, and the crosshair tools the plain crosshair: a change of tool moves nothing but the mark.
+#[test]
+fn marked_pointers_keep_the_plain_pointers_pixels() {
+    let window = |c: Cursor, scale: f32| {
+        let b = app_image(c, scale, false);
+        drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+    };
+    let families = [
+        (Cursor::Arrow, &[Cursor::SelectionMove, Cursor::SelectionCopy][..]),
+        (Cursor::ArrowHollow, &[Cursor::GroupSelection, Cursor::ReshapeSegment, Cursor::CornerRadius, Cursor::AddStop, Cursor::RemoveStop][..]),
+        (Cursor::Crosshair, &[Cursor::Measure, Cursor::MeshAdd, Cursor::SymbolSprayer][..]),
+    ];
+    for scale in [1.0, 2.0] {
+        for (plain, marked) in families {
+            let pointer = window(plain, scale);
+            for c in marked {
+                let image = window(*c, scale);
+                assert!(pointer.iter().all(|pixel| image.contains(pixel)), "{c:?} at {scale}: the pointer's own pixels");
+                assert!(image.len() > pointer.len(), "{c:?} at {scale}: the mark is drawn");
+            }
+        }
+    }
+}
+
 /// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and
 /// white only, in the Modern and Classic color schemes and in light and dark interfaces: no pixel takes the accent or
 /// another hue over the artwork.
@@ -228,13 +253,26 @@ fn the_line_tools_add_their_mark_to_the_same_crosshair() {
 }
 
 /// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
-/// new path, a closing release, a straight line and a continued path, and the Scissors where a click cuts nothing.
+/// new path, a closing release, a straight line and a continued path, the Paintbrush where a stroke closes, and the Pen
+/// family.
 #[test]
 fn a_tools_states_keep_its_point_and_change_its_badge() {
     for states in [
         &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
         &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
-        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
+        &drawn([
+            Cursor::PenDrawing,
+            Cursor::Pen,
+            Cursor::QuickPen,
+            Cursor::PenAdd,
+            Cursor::PenDelete,
+            Cursor::PenClose,
+            Cursor::PenContinue,
+            Cursor::PenJoin,
+            Cursor::PenConvert,
+            Cursor::Curvature,
+            Cursor::SmartPen,
+        ])[..],
     ] {
         let window = |b: &craft::ui::runtime::cursor::CursorBitmap| {
             drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
@@ -250,7 +288,25 @@ fn a_tools_states_keep_its_point_and_change_its_badge() {
     }
 }
 
-/// Painted cursors use the SVG's alpha as ink. Drawing the vent in white makes it solid ink.
+/// The Scissors where a click cuts nothing have no mark at the point, since nothing is cut there. They keep the place of
+/// the scissors that cut: both have one hotspot, and only the mark and the badge differ.
+#[test]
+fn the_scissors_that_cut_nothing_keep_the_place_of_those_that_cut() {
+    let spot = |c: Cursor| match tool_cursor(c) {
+        cb::Cursor::Painted(PaintedCursor::Drawn { hotspot, .. }) => hotspot,
+        _ => panic!("{c:?} is drawn from its file"),
+    };
+    assert_eq!(spot(Cursor::ScissorsNotAllowed), spot(Cursor::Scissors));
+    let [cuts, nothing] = drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed]).map(|b| {
+        let pixels = drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot });
+        // The blades and the handles, past the mark at the point and before the badge at the lower right.
+        pixels.into_iter().filter(|(x, y, _)| (8..=14).contains(x) && (8..=14).contains(y)).collect::<Vec<_>>()
+    });
+    assert!(cuts.iter().any(|(_, _, px)| px[3] >= 200 && px[..3].iter().all(|v| *v < 128)), "the scissors have ink there");
+    assert_eq!(nothing, cuts, "the scissors stay in place");
+}
+
+/// Every pen is the same nib: white inside, with a black outline, slit and ring, and white in the breather hole.
 #[test]
 fn the_painted_pen_nibs_keep_their_breather_holes() {
     use craft::ui::primitives::register_app_icons;
@@ -264,17 +320,17 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
     }
 }
 
-/// The checks of [`the_painted_pen_nibs_keep_their_breather_holes`] in `env`, whose cursors draw the icon's 24-unit box
-/// at `share` points per unit.
+/// The checks of [`the_painted_pen_nibs_keep_their_breather_holes`] in `env`, whose cursors draw at `share` points per unit
+/// of the drawing.
 fn pen_vents(env: &craft::ui::runtime::env::Env, share: f32) {
     use craft::ui::primitives::painted_image;
-    // The tool marks are black.
     let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value <= 8);
+    let is_paper = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value >= 247);
     let scale = 4.0;
     let from_art_units = scale * share;
-    for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature, Cursor::SmartPen] {
-        let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
-            panic!("{c:?} must have painted tool art");
+    for c in [Cursor::Pen, Cursor::QuickPen, Cursor::PenDrawing, Cursor::PenAdd, Cursor::PenConvert, Cursor::Curvature, Cursor::SmartPen] {
+        let cb::Cursor::Painted(painted @ PaintedCursor::Drawn { hotspot, .. }) = tool_cursor(c) else {
+            panic!("{c:?} must be drawn from its file");
         };
         let image = painted_image(env, &painted, scale).expect("the cursor fits in its bitmap");
         let [hx, hy] = image.hotspot.map(f32::from);
@@ -284,8 +340,10 @@ fn pen_vents(env: &craft::ui::runtime::env::Env, share: f32) {
             let i = (y * usize::from(image.size[0]) + x) * 4;
             &image.rgba[i..i + 4]
         };
-        assert!(is_ink(pixel(9.5, 13.2)), "{c:?} at {share}: the nib body is ink");
-        assert!(!is_ink(pixel(6.62, 12.86)), "{c:?} at {share}: the vent must break up the ink");
+        assert!(is_ink(pixel(18.0, 18.0)), "{c:?} at {share}: the slit is black");
+        assert!(is_ink(pixel(25.0, 23.0)), "{c:?} at {share}: the ring round the breather hole is black");
+        assert!(is_paper(pixel(23.0, 23.0)), "{c:?} at {share}: the breather hole is white");
+        assert!(is_paper(pixel(25.5, 19.5)), "{c:?} at {share}: the nib is white inside");
     }
 }
 

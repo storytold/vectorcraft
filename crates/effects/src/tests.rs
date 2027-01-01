@@ -11,6 +11,7 @@ mod imageoutline;
 mod loneanchor;
 mod maskart;
 mod offsetfx;
+mod onart;
 mod painted;
 mod placedfx;
 mod rasterfollow;
@@ -20,6 +21,7 @@ mod tilework;
 mod transformfx;
 mod typecombine;
 mod typereach;
+mod typerows;
 mod typestroke;
 
 /// Store an empty file in `d` for each placed document in it without one. A document shows a kept
@@ -87,6 +89,448 @@ fn square() -> PathData {
 
 fn run(id: &str, params: Value, p: &PathData) -> PathData {
     apply_geometry(&[fx(id, params)], p, p.bounds().unwrap())
+}
+
+/// Three open sides of a rectangle, then [`square`].
+fn open_and_closed() -> PathData {
+    let mut open = shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 60.0));
+    open.subpaths[0].closed = false;
+    PathData::new([open, square()].into_iter().flat_map(|p| p.subpaths).collect())
+}
+
+/// An effect that does not fit the budget for the whole path is left out for the fill of its closed
+/// subpaths too, which alone would fit it.
+#[test]
+fn the_closed_subpaths_of_a_path_keep_to_what_the_budget_allows_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let effects = [fx(open_fills::CLOSED_PARTS, Value::Null), fx("addon.path.close", json!({})), fx("stylize.roundCorners", json!({"radius": 10}))];
+    let made = |anchors: usize| {
+        let budget = Budget { anchors, lines: 1_000_000 };
+        crate::geometry::apply_geometry_within(&effects, &path, path.bounds().unwrap(), &GeomContext::default(), budget)
+    };
+    // Rounded, the square has 8 anchors and the whole path 16.
+    assert_eq!(made(16).anchor_count(), 8);
+    assert_eq!(made(10).subpaths, square().subpaths);
+}
+
+/// The subpaths that the fills of a path keep, as an effect of the object goes on the path in art,
+/// share the budget, also where they are found in the whole path. Fills of the same ones count once,
+/// and subpaths that an effect only moves stay in it.
+#[test]
+fn the_subpaths_that_fills_keep_share_the_budget() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeId, open_fills};
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let mut n = Node::path(NodeId(7), path.clone(), Appearance::default());
+    n.appearance.items = [open_fills::CLOSED_PARTS, open_fills::CLOSED_PARTS, open_fills::OPEN_PARTS]
+        .map(|part| {
+            let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::WHITE)));
+            fill.effects_mut().push(fx(part, Value::Null));
+            fill
+        })
+        .to_vec();
+    crate::geometry::start_parts(&mut n);
+    let fits = |params: Value, anchors: usize| {
+        let next = apply_geometry(&[fx("distort.transform", params.clone())], &path, b);
+        let limit = Budget { anchors, lines: 1_000_000 };
+        let effect = ("distort.transform", &params, b);
+        let made = (&path, &next, crate::geometry::Copied::default());
+        crate::geometry::advanced_parts(&n.appearance.items, effect, made, &GeomContext::default(), limit).is_some()
+    };
+    // Each subpath has 4 anchors, so three of each have 24.
+    let copies = json!({"moveH": 200, "copies": 2});
+    assert!(fits(copies.clone(), 24));
+    assert!(!fits(copies, 23));
+    assert!(fits(json!({"moveH": 200}), 1), "no more anchors than before");
+}
+
+/// A Transform effect that scales strokes makes art of the path, which its effects reshape one by one.
+/// The fill of its closed subpaths then has the outline that its stroke has around them.
+#[test]
+fn the_fill_of_the_closed_subpaths_keeps_the_outline_of_its_stroke_in_art() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeId, open_fills};
+    let effects = [
+        fx("distort.roughen", json!({"size": 10, "detail": 5})),
+        fx("addon.path.close", json!({})),
+        fx("distort.transform", json!({"rotate": 90, "moveH": 300, "strokes": true})),
+    ];
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.effects = effects.to_vec();
+    let art = expand_outlined(None, &n, None).expect("the art of the path");
+    let (mut fills, mut strokes) = (vec![], vec![]);
+    art.walk(&mut |c| {
+        let Some((path, _)) = crate::reshape::leaf_geometry(c) else { return };
+        for item in &c.appearance.items {
+            match item {
+                AppearanceItem::Fill(_) => fills.push(path.clone()),
+                AppearanceItem::Stroke(_) => strokes.push(path.clone()),
+            }
+        }
+    });
+    assert_eq!((fills.len(), strokes.len()), (1, 1));
+    assert_eq!(strokes[0].subpaths.len(), 2);
+    assert!(strokes[0].subpaths.iter().all(|sp| sp.closed));
+    assert_eq!(fills[0].subpaths, strokes[0].subpaths[1..]);
+}
+
+/// [`open_and_closed`] with a stroke with the effects `row` and a fill of its closed subpaths, whose
+/// open one an effect of the object closes.
+fn closed_by_its_effect(row: Vec<Effect>) -> Node {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.items[1].effects_mut().extend(row);
+    n.appearance.effects = vec![fx("addon.path.close", json!({}))];
+    n
+}
+
+/// What each fill under `art` that still goes by some subpaths of its path paints.
+fn parted_fills(art: &Node) -> Vec<Vec<SubPath>> {
+    let mut out = vec![];
+    art.walk(&mut |c| {
+        let Some((path, _)) = crate::reshape::leaf_geometry(c) else { return };
+        for item in c.appearance.items.iter().filter(|i| crate::geometry::paints_part(i)) {
+            let ctx = GeomContext::of(c);
+            out.push(apply_geometry_with(item.effects(), &path, path.bounds().unwrap(), &ctx.item(item)).subpaths);
+        }
+    });
+    out
+}
+
+/// Art that holds the effects of the object in its paths, such as a fill beside a stroke with a 3D
+/// effect: the fill still leaves out the subpath that was open.
+#[test]
+fn a_fill_of_closed_subpaths_keeps_to_them_in_art_with_the_effects_of_the_object() {
+    let extruded = closed_by_its_effect(vec![fx(EXTRUDE, json!({}))]);
+    let revolved = closed_by_its_effect(vec![fx(REVOLVE, json!({}))]);
+    let plain = closed_by_its_effect(vec![]);
+    let arts = [("extrude", solid_art(&extruded)), ("revolve", revolve_art(&revolved)), ("path", shape_art(None, &plain, None))];
+    for (what, art) in arts {
+        assert_eq!(parted_fills(&art.expect(what)), [square().subpaths], "{what}");
+    }
+}
+
+/// A solid takes one path while its fill keeps the closed subpaths the whole path no longer identifies.
+#[test]
+fn a_solid_member_keeps_its_path_whole_and_only_keeps_needed_fill_parts() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{AppearanceItem, NodeId};
+
+    let closed = closed_by_its_effect(vec![]);
+    let mut moved = closed.clone();
+    moved.appearance.effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+
+    for (member, needs_part) in [(closed, true), (moved, false)] {
+        let mut art = Node::group(NodeId(8), vec![Arc::new(member)]);
+        crate::group::members_before_plane(None, &mut art, false, true);
+        // An effect makes a compound path of a path with several subpaths. Its members have no paint.
+        let mut paths = vec![];
+        art.walk(&mut |c| {
+            if crate::reshape::leaf_geometry(c).is_some() && !c.appearance.items.is_empty() {
+                paths.push(c.clone());
+            }
+        });
+        let [path] = paths.as_slice() else { panic!("one path supplies the solid, not {paths:?}") };
+        let (geometry, _) = crate::reshape::leaf_geometry(path).unwrap();
+        assert_eq!(geometry.subpaths.len(), 2);
+        assert_eq!(geometry.subpaths.iter().all(|sp| sp.closed), needs_part);
+        let AppearanceItem::Fill(fill) = &path.appearance.items[0] else { panic!("the fill comes first") };
+        assert_eq!(fill.part.is_some(), needs_part);
+        if needs_part {
+            assert_eq!(parted_fills(path), [square().subpaths]);
+            // The kept subpaths go on the plane with the path, here one that moves it 100 pt.
+            let plane = craft_geom::Homography([[1.0, 0.0, 100.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+            crate::reshape::project_leaves(&mut art, &plane, None);
+            let moved = square().bounds().unwrap() + craft_geom::Vec2::new(100.0, 0.0);
+            let kept: Vec<Rect> = parted_fills(&art).into_iter().map(|subpaths| PathData { subpaths }.bounds().unwrap()).collect();
+            assert!(matches!(kept[..], [b] if (b.x0 - moved.x0).abs() < 1e-6 && (b.x1 - moved.x1).abs() < 1e-6), "{kept:?}, not {moved:?}");
+        } else {
+            assert!(geometry.bounds().unwrap().x0 > 0.0, "the object effect moves the path");
+        }
+    }
+}
+
+/// A group that a Transform effect copies with its shadow has its stroke once on each copy in a solid, and not
+/// on the group around the copies.
+#[test]
+fn the_copies_of_a_group_with_a_shadow_each_keep_its_stroke_in_a_solid() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    let member = Node::path(NodeId(7), square(), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let mut group = Node::group(NodeId(8), vec![Arc::new(member)]);
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    group.appearance.effects = vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 200, "copies": 2}))];
+    let mut art = Node::group(NodeId(9), vec![Arc::new(group)]);
+    crate::group::members_before_plane(None, &mut art, false, true);
+
+    let (mut squares, mut strokes) = (0, 0);
+    art.walk(&mut |c| {
+        squares += usize::from(c.path_data().is_some());
+        strokes += usize::from(c.appearance.has_drawn_stroke());
+    });
+    assert_eq!((squares, strokes), (3, 3));
+    let copies = art.children().unwrap()[0].as_ref();
+    assert!(copies.appearance.stroke().is_none(), "the group around the copies has no stroke");
+}
+
+/// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
+/// path without room for them stays whole, and its fill paints the same.
+#[test]
+fn the_pieces_of_a_path_keep_to_the_budget_of_its_art() {
+    let n = closed_by_its_effect(vec![]);
+    let split = |anchors: usize| {
+        let mut m = shape_art(None, &n, None).expect("the path with its effect");
+        crate::reshape::split_parts_within(&mut m, None, Budget { anchors, lines: 1_000_000 });
+        m
+    };
+    // The path has 8 anchors, and its square 4.
+    let whole = split(11);
+    assert!(whole.children().is_none());
+    assert_eq!(parted_fills(&whole), [square().subpaths]);
+    let pieces = split(12);
+    let anchors: Vec<usize> =
+        pieces.children().into_iter().flatten().filter_map(|c| crate::reshape::leaf_geometry(c)).map(|(p, _)| p.anchor_count()).collect();
+    assert_eq!(anchors, [4, 8]);
+}
+
+/// The effects after [`open_fills::CLOSED_PARTS`] make of the closed subpaths what they make of them in
+/// the whole path: Roughen moves each subpath by its place in the path, and Transform measures the path.
+#[test]
+fn the_closed_subpaths_of_a_path_take_an_effect_as_in_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let transform = |params: Value| fx("distort.transform", params);
+    let roughen = fx("distort.roughen", json!({"size": 10, "detail": 5}));
+    // The effects, and the places of the closed subpaths in what they make of the whole path.
+    let cases = [
+        (vec![roughen.clone()], vec![1]),
+        (vec![transform(json!({"rotate": 180}))], vec![1]),
+        (vec![transform(json!({"moveH": 200, "copies": 2})), roughen.clone()], vec![1, 3, 5]),
+        // Close Path closes the open subpath, and leaves each subpath its place.
+        (vec![fx("addon.path.close", json!({})), roughen], vec![1]),
+    ];
+    for (effects, at) in cases {
+        let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();
+        let whole = apply_geometry(&effects, &path, b);
+        let mut parted = vec![fx(open_fills::CLOSED_PARTS, Value::Null)];
+        parted.extend(effects);
+        let want: Vec<_> = at.iter().map(|&i| whole.subpaths[i].clone()).collect();
+        assert_eq!(apply_geometry(&parted, &path, b).subpaths, want, "{ids:?}");
+    }
+}
+
+/// A Transform effect that makes copies leaves the subpaths without anchors out, and the fill of the
+/// closed subpaths still finds its own in each copy.
+#[test]
+fn the_closed_subpaths_are_found_in_the_copies_of_a_path_with_an_empty_subpath() {
+    use vectorcraft_doc::open_fills;
+    let mut path = open_and_closed();
+    path.subpaths.insert(0, SubPath::polyline(&[], false));
+    let b = path.bounds().unwrap();
+    // Two copies make six subpaths of the two that are left, which is a multiple of the three before.
+    let copies = fx("distort.transform", json!({"moveH": 200, "copies": 2}));
+    let whole = apply_geometry(std::slice::from_ref(&copies), &path, b);
+    assert_eq!(whole.subpaths.len(), 6);
+    let want: Vec<_> = whole.subpaths.iter().filter(|sp| sp.closed).cloned().collect();
+    assert_eq!(want.len(), 3);
+    assert_eq!(apply_geometry(&[fx(open_fills::CLOSED_PARTS, Value::Null), copies], &path, b).subpaths, want);
+}
+
+/// The same for a fill that Roughen moves by the place of each subpath, once a Transform effect that
+/// scales the strokes made each copy a path of its own.
+#[test]
+fn the_copies_of_a_path_with_an_empty_subpath_are_told_apart_in_art() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let fills = |empty: bool| {
+        let mut path = open_and_closed();
+        if empty {
+            path.subpaths.insert(0, SubPath::polyline(&[], false));
+        }
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        n.appearance.items[0].effects_mut().extend([
+            fx(open_fills::CLOSED_PARTS, Value::Null),
+            fx("distort.transform", json!({"moveH": 300, "copies": 1, "strokes": true})),
+            fx("distort.roughen", json!({"size": 10, "detail": 5})),
+        ]);
+        let mut out = vec![];
+        crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
+            if c.appearance.items.iter().any(|i| i.is_fill()) {
+                out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+            }
+        });
+        out
+    };
+    let want = fills(false);
+    assert_eq!(want.len(), 2);
+    assert_eq!(fills(true), want);
+}
+
+/// The same for effects of the object: once its Transform effect made each copy an object, Close Path
+/// leaves no subpath of a copy open, and the fill still finds the closed ones.
+#[test]
+fn the_fill_of_each_copy_of_a_path_with_an_empty_subpath_keeps_to_the_closed_ones() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let fills = |empty: bool| {
+        let mut path = open_and_closed();
+        if empty {
+            path.subpaths.insert(0, SubPath::polyline(&[], false));
+        }
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+        n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+        n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 300, "copies": 1, "strokes": true})), fx("addon.path.close", json!({}))];
+        let mut out = vec![];
+        expand_outlined(None, &n, None).expect("the art of the path").walk(&mut |c| {
+            if c.appearance.items.iter().any(|i| i.is_fill()) {
+                out.extend(crate::reshape::leaf_geometry(c).map(|(path, _)| path));
+            }
+        });
+        out
+    };
+    let want = fills(false);
+    assert_eq!(want.iter().map(|path| path.subpaths.len()).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(fills(true), want);
+}
+
+/// The copies of an effect after one that joins subpaths are charged to the placement limit once, for
+/// the whole path, and not again for the fill of the closed subpaths.
+#[test]
+fn the_copies_of_the_closed_subpaths_are_charged_once() {
+    use vectorcraft_doc::{live::with_inner_placement_work, open_fills};
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let spent = |effects: &[Effect]| {
+        let mut left = 100;
+        with_inner_placement_work(&mut left, || (apply_geometry(effects, &path, b), 0)).expect("within the limit");
+        100 - left
+    };
+    let effects = [fx("path.offsetPath", json!({"offset": 5})), fx("distort.transform", json!({"moveH": 300, "copies": 2}))];
+    let whole = spent(&effects);
+    assert!(whole > 0);
+    let parted: Vec<_> = std::iter::once(fx(open_fills::CLOSED_PARTS, Value::Null)).chain(effects).collect();
+    assert_eq!(spent(&parted), whole);
+}
+
+/// Where the budget stops the copies of the whole path, the fill of its closed subpaths has no more of
+/// them, also after an effect that can join subpaths.
+#[test]
+fn the_closed_subpaths_have_no_more_copies_than_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let effects = [fx("path.offsetPath", json!({"offset": 5})), fx("distort.transform", json!({"moveH": 300, "copies": 5}))];
+    let made = |parted: bool, anchors: usize| {
+        let part = parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null));
+        let effects: Vec<_> = part.into_iter().chain(effects.iter().cloned()).collect();
+        let budget = Budget { anchors, lines: 1_000_000 };
+        crate::geometry::apply_geometry_within(&effects, &path, path.bounds().unwrap(), &GeomContext::default(), budget)
+    };
+    let one = apply_geometry(&effects[..1], &path, path.bounds().unwrap());
+    // Room for the path and two copies of it.
+    let whole = made(false, one.anchor_count() * 3);
+    assert_eq!(whole.subpaths.len(), one.subpaths.len() * 3);
+    let closed = apply_geometry(&effects[..1], &square(), path.bounds().unwrap()).subpaths.len();
+    assert!(closed > 0);
+    assert_eq!(made(true, one.anchor_count() * 3).subpaths.len(), closed * 3);
+}
+
+/// The path that a moved Rasterize image is made of has the effects before the image still to be
+/// applied, so its fill does not hold the closed subpaths as they were before those.
+#[test]
+fn the_path_of_a_moved_image_finds_the_closed_subpaths_after_its_effects() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeId, open_fills};
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.effects = vec![
+        fx("distort.transform", json!({"moveH": 300})),
+        fx(crate::RASTERIZE, json!({})),
+        fx("distort.transform", json!({"scaleH": 200})),
+        fx("stylize.dropShadow", json!({})),
+    ];
+    let group = crate::placed_image_group(&n).expect("the image is moved");
+    let [piece] = group.children().unwrap().as_slice() else { panic!("one path") };
+    assert_eq!(piece.appearance.effects.len(), 3);
+    let AppearanceItem::Fill(fill) = &piece.appearance.items[0] else { panic!("the fill comes first") };
+    assert_eq!(fill.effects, [fx(open_fills::CLOSED_PARTS, Value::Null)]);
+    assert!(fill.part.is_none());
+}
+
+/// The same for a fill with a Transform effect that scales its strokes and effects, which makes the
+/// fill a path of its own: Roughen and Tweak after it move the closed subpath by its place in the whole path.
+#[test]
+fn the_closed_subpaths_of_a_transformed_fill_keep_their_places_for_later_effects() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let turn = fx("distort.transform", json!({"rotate": 30, "strokes": true}));
+    let copies = fx("distort.transform", json!({"moveH": 200, "copies": 2}));
+    // Its copies are objects, which Roughen moves alike.
+    let objects = fx("distort.transform", json!({"moveH": 200, "copies": 2, "strokes": true}));
+    let roughen = fx("distort.roughen", json!({"size": 10, "detail": 5}));
+    let tweak = fx("distort.tweak", json!({"h": 10, "v": 10}));
+    // The effects, and the places of the closed subpaths in what they make of the whole path.
+    let cases = [
+        (vec![turn.clone(), roughen.clone()], vec![1]),
+        (vec![turn.clone(), tweak.clone()], vec![1]),
+        (vec![turn.clone(), copies, roughen.clone(), tweak], vec![1, 3, 5]),
+        (vec![objects.clone(), roughen.clone(), turn.clone()], vec![1, 3, 5]),
+        (vec![turn.clone(), objects, roughen, turn], vec![1, 3, 5]),
+    ];
+    for (effects, at) in cases {
+        let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();
+        let made = |parted: bool| {
+            let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let row = n.appearance.items[0].effects_mut();
+            row.extend(parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null)));
+            row.extend(effects.iter().cloned());
+            let mut subpaths = vec![];
+            crate::reshape::reshape(None, &n, None).expect("the fill as a path of its own").walk(&mut |c| {
+                if c.appearance.items.iter().any(|i| i.is_fill()) {
+                    subpaths.extend(crate::reshape::leaf_geometry(c).into_iter().flat_map(|(path, _)| path.subpaths));
+                }
+            });
+            subpaths
+        };
+        let (whole, parted) = (made(false), made(true));
+        assert_eq!((whole.len(), parted.len()), (2 * at.len(), at.len()), "{ids:?}");
+        for (&i, got) in at.iter().zip(&parted) {
+            let want = &whole[i];
+            assert_eq!((got.closed, got.anchors.len()), (want.closed, want.anchors.len()), "{ids:?}, subpath {i}");
+            let near =
+                got.anchors.iter().zip(&want.anchors).all(|(a, b)| [a.p - b.p, a.h_in - b.h_in, a.h_out - b.h_out].iter().all(|d| d.hypot() < 1e-6));
+            assert!(near, "{ids:?}, subpath {i}: {got:?} for {want:?}");
+        }
+    }
+}
+
+/// Copies of the whole path that only measure it take nothing from a placement limit: the fill of the
+/// closed subpaths takes what the same fill takes on a path of those alone.
+#[test]
+fn measuring_the_whole_path_takes_nothing_from_the_placement_limit() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let left = |path: PathData, parted: bool| {
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let row = n.appearance.items[0].effects_mut();
+        row.extend(parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null)));
+        row.push(fx("distort.transform", json!({"moveH": 200, "copies": 3, "strokes": true})));
+        row.push(fx("distort.transform", json!({"moveV": 200, "copies": 3})));
+        let mut left = 1000;
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::reshape(None, &n, None), 0));
+        assert!(made.is_some_and(|(art, _)| art.is_some()), "parted: {parted}");
+        left
+    };
+    let alone = left(square(), false);
+    assert!(alone < 1000, "the copies count");
+    assert_eq!(left(open_and_closed(), true), alone);
 }
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
@@ -525,14 +969,14 @@ fn the_mask_of_an_image_is_not_copied_without_room() {
 }
 
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
-fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
     let im = ImageObject { key: "k".into(), width: 40, height: 40, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
 }
 
 /// [`warp_test_image`] with its top right corner moved out.
-fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+pub(crate) fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
     let mut image = (*warp_test_image(id)).clone();
     let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
     image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
@@ -1073,7 +1517,7 @@ fn an_overlay_is_left_out_with_geometry_past_the_budget() {
     let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
     let shown = |budget: Budget| {
         let mut overlays = Vec::new();
-        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default()))));
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some((&mut overlays, &mut Steps::default())), None));
         (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
     };
     // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
@@ -1151,8 +1595,13 @@ fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
     let long = PathData::single(SubPath::polyline(&zigzag, false));
     let far = square.transformed(Affine::translate((1e13, 0.0)));
     let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    // Overlapping squares too complex to offset together.
+    let squares = (0..300).map(|i| shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0) + kurbo::Vec2::splat(f64::from(i) * 0.1)));
+    let stacked = PathData::new(squares.flat_map(|p| p.subpaths).collect());
     let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
     for (effect, path, budget, whole) in [
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &square, all, true),
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &stacked, all, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
@@ -1185,8 +1634,43 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
         assert_eq!(crate::try_whole_effects(draw), Err(crate::IncompleteEffect));
     });
     assert_eq!(outer, Ok(()));
+    let outer = crate::try_whole_effects(|| {
+        assert_eq!(crate::noting_incomplete_effects(draw), (square.clone(), true), "what it drew without the effect");
+        assert!(!crate::whole_effects_failed(), "not in the evaluation around it");
+        draw();
+        assert!(crate::whole_effects_failed());
+    });
+    assert_eq!(outer, Err(crate::IncompleteEffect));
+    assert!(!crate::whole_effects_failed(), "nothing requires whole effects");
     assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
+}
+
+/// An evaluation with an incomplete effect runs again as it is drawn, also when only a measurement in
+/// it was incomplete, which is not reported. One whose effects are whole runs once.
+#[test]
+fn incomplete_effects_are_noted_with_what_is_drawn() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let offset = [fx("path.offsetPath", json!({"offset": 5}))];
+    // The effect, whether it is only measured, then whether the last run requires whole effects, how
+    // many runs there are, and whether an incomplete effect is reported.
+    for (effect, measured, want) in [(&absent, false, (false, 2, true)), (&absent, true, (false, 2, false)), (&offset, false, (true, 1, false))] {
+        let mut runs = 0;
+        let run = || {
+            runs += 1;
+            let draw = || within(effect, &square, Budget::EFFECTS);
+            if measured {
+                crate::measuring_effects(draw)
+            } else {
+                draw()
+            };
+            crate::requires_whole_effects()
+        };
+        let (strict, incomplete) = crate::noting_incomplete_effects_as_drawn(run);
+        assert_eq!((strict, runs, incomplete), want, "{effect:?}, measured {measured}");
+    }
+    assert!(!crate::requires_whole_effects(), "nothing requires whole effects afterward");
 }
 
 /// An effect that the steps left for 3D geometry refuse is reported as incomplete, whichever of its
@@ -2372,9 +2856,12 @@ fn outline_stroke_uses_context_stroke() {
     let out = apply_geometry_with(&[fx("path.outlineStroke", json!({}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
     let b = out.bounds().unwrap();
     assert!(close(b.width(), 110.0, 0.1), "{b:?}");
-    // An explicit width overrides the weight; without a stroke a plain 1 pt one is outlined.
-    let out = apply_geometry_with(&[fx("path.outlineStroke", json!({"width": 4}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
-    assert!(close(out.bounds().unwrap().width(), 104.0, 0.1));
+    // An explicit width overrides the weight, as text too; without a stroke a plain 1 pt one is outlined.
+    for width in [json!(4), json!("4 pt")] {
+        let effects = [fx("path.outlineStroke", json!({"width": width}))];
+        let out = apply_geometry_with(&effects, &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
+        assert!(close(out.bounds().unwrap().width(), 104.0, 0.1), "{width}");
+    }
     let out = run("path.outlineStroke", json!({}), &square());
     assert!(close(out.bounds().unwrap().width(), 101.0, 0.1));
 }
@@ -2661,6 +3148,19 @@ fn scribble_does_not_cross_holes() {
     }
     // The bar below the notch is still hatched.
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+    // An arch (opening at the bottom, the notch x 30..70 from y 10): the third row (y 12.5) is the
+    // first with two spans. The line of the bar goes on in one of them, and not across to the other.
+    let arch = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (70.0, 100.0), (70.0, 10.0), (30.0, 10.0), (30.0, 100.0), (0.0, 100.0)];
+    let arch = PathData::single(SubPath::polyline(&arch.map(|(x, y)| Point::new(x, y)), true));
+    let params = json!({"angle": 0, "variation": 0, "curviness": 0, "strokeWidth": 2, "spacing": 5});
+    let out = run("stylize.scribble", params, &arch).to_bezpath();
+    assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(0.0, 10.0)), 0, "the bar's line goes on in the left side");
+    for x in [15.0, 85.0] {
+        assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(x, 12.5)), 0, "the side at x {x} is hatched");
+    }
+    for y in [12.5, 17.5, 52.5] {
+        assert_eq!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, y)), 0, "scribble covers the notch at y {y}");
+    }
 }
 
 /// Scribble stops at the count that passes the steps left for 3D geometry, in the middle of a row
@@ -2685,10 +3185,36 @@ fn scribble_stops_at_the_steps_left() {
     let (nothing, row) = within(0);
     assert!(nothing && row >= u64::from(COLUMNS) * 4, "{row}");
     // The first span of the second row looks at the lines of the first row, then at every edge for
-    // each of them. Refused at either count, it is the last span that counts.
+    // the nearest of them. Refused at either count, it is the last span that counts.
     let lines = u64::from(COLUMNS);
     assert_eq!(within(2 * row + lines - 1), (true, 2 * row + lines));
     assert_eq!(within(2 * row + lines), (true, 3 * row + lines));
+    // That line fits, so the second span looks at no edge for the others: it looks at the lines again,
+    // and then at every edge for the line of its own column.
+    assert_eq!(within(3 * row + lines), (true, 3 * row + 2 * lines));
+    assert_eq!(within(3 * row + 2 * lines), (true, 4 * row + 2 * lines));
+}
+
+/// A span joins the nearest line whose join stays inside the shape, the earlier of two at the same
+/// distance, and the lines farther away than that one are not tested.
+#[test]
+fn scribble_joins_the_nearest_line_that_fits() {
+    use std::cell::RefCell;
+    let lines = [(9.0, 0), (4.0, 3), (1.0, 2), (4.0, 1), (6.0, 4)];
+    let join = |blocked: &[usize]| {
+        let tested = RefCell::new(vec![]);
+        let pick = crate::stylize::nearest_join(&mut lines.to_vec(), 7, |k| {
+            tested.borrow_mut().push(k);
+            blocked.contains(&k)
+        });
+        (pick, tested.into_inner())
+    };
+    assert_eq!(join(&[]), (Ok(Some(2)), vec![2]));
+    assert_eq!(join(&[2]), (Ok(Some(1)), vec![2, 1]));
+    assert_eq!(join(&[2, 1, 3]), (Ok(Some(4)), vec![2, 1, 3, 4]));
+    assert_eq!(join(&[0, 1, 2, 3, 4]), (Ok(None), vec![2, 1, 3, 4, 0]));
+    // Each test counts every edge: with room for two, the third is refused.
+    assert_eq!(vectorcraft_three_d::within_geometry_work(14, || join(&[2, 1])), (Err(()), vec![2, 1]));
 }
 
 #[test]
@@ -2726,6 +3252,20 @@ fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
     assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
 }
 
+/// Measuring an object and then painting it cleans up the outline of its scribble, or of its outlined
+/// stroke, once.
+#[test]
+fn an_effect_cleans_up_the_same_outline_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (id, params) in [("stylize.scribble", json!({"seed": 7103})), ("path.outlineStroke", json!({"width": 7.103}))] {
+        let before = regions_made();
+        let measured = run(id, params.clone(), &square());
+        assert_eq!(regions_made() - before, 1, "{id}");
+        assert_eq!(run(id, params, &square()), measured, "{id}");
+        assert_eq!(regions_made() - before, 1, "{id} again");
+    }
+}
+
 #[test]
 fn scribble_produces_filled_outline_inside_bounds() {
     let out = run("stylize.scribble", json!({}), &square());
@@ -2733,6 +3273,27 @@ fn scribble_produces_filled_outline_inside_bounds() {
     let b = out.bounds().unwrap();
     assert!(b.x0 > -10.0 && b.x1 < 110.0 && b.y0 > -10.0 && b.y1 < 110.0, "{b:?}");
     assert_eq!(out, run("stylize.scribble", json!({}), &square()));
+}
+
+/// A positive angle turns the lines counterclockwise from level: they rise to the right at 30, the
+/// default, and fall at -30.
+#[test]
+fn scribble_lines_turn_counterclockwise() {
+    // One straight line across the square.
+    let one = json!({"spacing": 200, "strokeWidth": 1, "curviness": 0, "overlapVariation": 0, "spacingVariation": 0});
+    for (angle, rises) in [(Some(30.0), true), (None, true), (Some(-30.0), false)] {
+        let mut params = one.clone();
+        if let Some(angle) = angle {
+            params["angle"] = json!(angle);
+        }
+        let line = run("stylize.scribble", params, &square());
+        let points: Vec<Point> = line.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).collect();
+        let left = points.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right = points.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right.x - left.x > 50.0, "{angle:?}: {left:?} to {right:?}");
+        // The page is y down.
+        assert_eq!(right.y < left.y, rises, "{angle:?}: {left:?} to {right:?}");
+    }
 }
 
 #[test]
@@ -2794,9 +3355,214 @@ fn scribble_angle_is_stored_above_minus_180_and_up_to_180() {
     for (given, stored) in [(270.0, -90.0), (-180.0, 180.0), (180.0, 180.0), (540.0, 180.0), (-270.0, 90.0), (-200.0, 160.0)] {
         assert_eq!(new_effect("stylize.scribble", &json!({"angle": given})).unwrap().params["angle"].as_f64(), Some(stored), "{given}");
     }
+    assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": "270 deg"})), json!({"angle": -90.0}));
     // An angle in range is kept as given; other effects' angles are not changed.
     assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": 45})), json!({"angle": 45}));
     assert_eq!(upgrade_params("distort.twist", &json!({"angle": 270})), json!({"angle": 270}));
+}
+
+/// The earlier perspective and light of a 3D effect are upgraded from text as from numbers: a light 60°
+/// up in front of the eye, and the perspective of full strength.
+#[test]
+fn earlier_3d_values_stored_as_text_are_upgraded_as_numbers() {
+    for params in [
+        json!({"lightAzimuth": 0, "lightElevation": 60, "perspective": 100}),
+        json!({"lightAzimuth": "0", "lightElevation": "60 deg", "perspective": "100 %"}),
+    ] {
+        let p = upgrade_params(crate::REVOLVE, &params);
+        let read = |key: &str| p[key].as_f64().unwrap();
+        assert!(close(read("lightRotation"), 90.0, 1e-9) && close(read("lightHeight"), 30.0, 1e-9), "{p}");
+        assert!(close(read("perspectiveAngle"), 51.3178, 1e-3), "{p}");
+    }
+}
+
+/// Text that an effect reads as a number becomes that number, and a number that it reads as a switch the
+/// switch. A value that the effect draws with its default for stays as it is.
+#[test]
+fn drawn_params_hold_the_numbers_and_switches_that_the_effect_draws_with() {
+    for (id, key, stored, drawn) in [
+        ("blur.gaussian", "radius", json!("8 pt"), json!(8.0)),
+        ("blur.gaussian", "radius", json!(8), json!(8)),
+        ("blur.gaussian", "radius", json!("wide"), json!("wide")),
+        ("blur.gaussian", "linear", json!(1), json!(true)),
+        ("path.outlineStroke", "width", json!("30 pt"), json!(30.0)),
+        ("path.outlineStroke", "onArt", json!(0), json!(false)),
+        ("distort.transform", "objects", json!(0), json!(false)),
+        ("pathfinder.divide", "removeUnpainted", json!(1), json!(true)),
+        ("pathfinder.subtract", "afterPaint", json!(0), json!(false)),
+        ("pathfinder.divide", "precision", json!("5 pt"), json!("5 pt")),
+        (crate::EXTRUDE, "depth", json!("30 pt"), json!(30.0)),
+        (crate::EXTRUDE, "environmentRotation", json!("90"), json!("90")),
+    ] {
+        assert_eq!(drawn_params(id, &json!({ key: stored }))[key], drawn, "{id} {key}: {stored}");
+    }
+}
+
+/// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on
+/// a fill in the box of the outline.
+#[test]
+fn a_warp_or_twist_can_measure_the_path_with_its_strokes() {
+    use vectorcraft_doc::{Appearance, color::Paint};
+    let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    let appearance = Appearance::basic(black(), black(), 20.0);
+    let own = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let fill = appearance.items.iter().position(|i| i.is_fill());
+    for id in ["warp.arc", "distort.twist"] {
+        let plain = fx(id, json!({"angle": 40, "bend": 50, "version": 1}));
+        let mut stroked = plain.clone();
+        stroked.params[crate::STROKE_BOUNDS] = json!(true);
+        let on = |e: &Effect, item| {
+            let ctx = GeomContext { appearance: Some(&appearance), item, ..GeomContext::default() };
+            apply_geometry_with(std::slice::from_ref(e), &square(), own, &ctx)
+        };
+        let grown = apply_geometry(std::slice::from_ref(&plain), &square(), own.inflate(10.0, 10.0));
+        let alike = |a: &PathData, b: &PathData| {
+            let points = |p: &PathData| p.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect::<Vec<_>>();
+            let (a, b) = (points(a), points(b));
+            a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.distance(*q) < 1e-6)
+        };
+        assert!(alike(&on(&stroked, None), &grown), "{id}");
+        assert!(!alike(&on(&plain, None), &grown), "{id}: without the parameter");
+        assert!(alike(&on(&stroked, fill), &on(&plain, None)), "{id}: on the fill");
+        // A stroke that doesn't show adds nothing.
+        let mut unseen = appearance.clone();
+        for item in &mut unseen.items {
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = item {
+                s.opacity = 0.0;
+            }
+        }
+        let ctx = GeomContext { appearance: Some(&unseen), ..GeomContext::default() };
+        assert!(alike(&apply_geometry_with(std::slice::from_ref(&stroked), &square(), own, &ctx), &on(&plain, None)), "{id}: unseen");
+        // In a group with an effect of its own, the path takes its effect as it does alone.
+        let member =
+            vectorcraft_doc::Node::path(vectorcraft_doc::NodeId(2), square(), Appearance { effects: vec![stroked.clone()], ..appearance.clone() });
+        let mut group = vectorcraft_doc::Node::group(vectorcraft_doc::NodeId(1), vec![std::sync::Arc::new(member)]);
+        group.appearance.effects = vec![fx("distort.transform", json!({"moveH": 5}))];
+        let (got, want) = (evaluate_container(None, &group).unwrap().geometric_bounds().unwrap(), grown.bounds().unwrap());
+        assert!(
+            close(got.x0, want.x0 + 5.0, 0.01) && close(got.width(), want.width(), 0.01) && close(got.height(), want.height(), 0.01),
+            "{id}: {got:?} {want:?}"
+        );
+    }
+}
+
+/// A Warp or Twist with `strokeBounds` on a group measures the members without their strokes, also in a
+/// blend step, where the group and its members all have the id 0. A path with the id 0 is still measured
+/// with its strokes, after a Transform effect copied it as well.
+#[test]
+fn a_stroke_measured_effect_on_a_group_with_the_id_0_leaves_its_members_strokes_out() {
+    use vectorcraft_doc::{NodeId, color::Color, color::Paint};
+    let black = || Paint::solid(Color::BLACK);
+    let path = |id: u64, x: f64| {
+        let at = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+        Node::path(NodeId(id), at, vectorcraft_doc::Appearance::basic(black(), black(), 20.0))
+    };
+    for id in ["warp.arc", "distort.twist"] {
+        let effect = |measured: bool| fx(id, json!({"angle": 40, "bend": 50, "version": 1, "strokeBounds": measured}));
+        let of_group = |ids: [u64; 3], measured: bool| {
+            let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+            let mut group = Node::group(NodeId(ids[0]), members);
+            group.appearance.effects = vec![effect(measured)];
+            evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+        };
+        let plain = of_group([1, 2, 3], false);
+        assert_eq!([of_group([1, 2, 3], true), of_group([0, 0, 0], true)], [plain, plain], "{id}: a group");
+
+        // Divide keeps the ids of the members, and each copying Transform effect after a raster effect
+        // puts the copies of the last one in a group. The group's own stroke is measured in all of them.
+        // Without such copies it is painted after the effect.
+        let copies = || fx("distort.transform", json!({"moveV": 300, "copies": 1}));
+        let shadow = || fx("stylize.dropShadow", json!({}));
+        let own_stroke = || vec![vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 20.0))];
+        let cases = [
+            ("Divide", vec![], vec![fx("pathfinder.divide", json!({}))], false),
+            ("copies of the members", vec![], vec![shadow(), copies()], false),
+            ("an own stroke", own_stroke(), vec![], false),
+            ("copies of an own stroke", own_stroke(), vec![shadow(), copies(), copies()], true),
+        ];
+        for (what, items, before, strokes_count) in cases {
+            let of = |ids: [u64; 3], measured: bool| {
+                let members = [path(ids[1], 0.0), path(ids[2], 150.0)].map(std::sync::Arc::new).to_vec();
+                let mut group = Node::group(NodeId(ids[0]), members);
+                group.appearance.items.clone_from(&items);
+                group.appearance.effects.clone_from(&before);
+                group.appearance.effects.push(effect(measured));
+                evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+            };
+            let with_ids = of([1, 2, 3], true);
+            assert_eq!(of([0, 0, 0], true), with_ids, "{id}: {what}");
+            assert_eq!(of([1, 2, 3], false) != with_ids, strokes_count, "{id}: {what}, without the strokes");
+        }
+
+        let of_path = |own: u64, measured: bool| {
+            let mut n = path(own, 0.0);
+            n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 150, "copies": 1})), effect(measured)];
+            crate::reshape::applied_own_effects(None, &n).unwrap().geometric_bounds().unwrap()
+        };
+        let with_strokes = of_path(2, true);
+        assert_eq!(of_path(0, true), with_strokes, "{id}: a path");
+        assert_ne!(of_path(2, false), with_strokes, "{id}: a path without its strokes");
+    }
+}
+
+/// In the copies of a group with a stroke of its own, a Warp with `strokeBounds` measures that stroke and
+/// not those of a member that effects of its own made a group of: a path, or a group with a stroke of
+/// its own. The same holds when all of them have the id 0.
+#[test]
+fn a_stroke_measured_effect_on_copies_leaves_out_members_with_effects_of_their_own() {
+    use vectorcraft_doc::{AppearanceItem, NodeId, StrokeLayer, color::Color, color::Paint};
+    let stroke = |width: f64| AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width));
+    let grown = || fx("path.offsetPath", json!({"offset": 5}));
+    let path = |id: u64, width: f64| {
+        let paint = vectorcraft_doc::Appearance { items: vec![stroke(width)], ..Default::default() };
+        let mut path = Node::path(NodeId(id), square(), paint);
+        path.appearance.effects = vec![grown()];
+        path
+    };
+    let nested = |[id, inside]: [u64; 2], width: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(path(inside, width))]);
+        group.appearance.items = vec![stroke(width)];
+        group.appearance.effects = vec![grown()];
+        group
+    };
+    let bent = |id: u64, member: Node, own: f64| {
+        let mut group = Node::group(NodeId(id), vec![std::sync::Arc::new(member)]);
+        group.appearance.items = vec![stroke(own)];
+        group.appearance.effects = vec![
+            fx("stylize.dropShadow", json!({})),
+            fx("distort.transform", json!({"moveV": 300, "copies": 1})),
+            fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true})),
+        ];
+        evaluate_container(None, &group).unwrap().geometric_bounds().unwrap()
+    };
+
+    let thin = bent(1, path(2, 1.0), 2.0);
+    assert_eq!([bent(1, path(2, 40.0), 2.0), bent(0, path(0, 40.0), 2.0)], [thin, thin], "a path");
+    assert_ne!(bent(0, path(0, 40.0), 20.0), thin, "the group's own stroke");
+
+    let thin = bent(1, nested([2, 3], 1.0), 2.0);
+    assert_eq!([bent(1, nested([2, 3], 40.0), 2.0), bent(0, nested([0, 0], 40.0), 2.0)], [thin, thin], "a group");
+}
+
+#[test]
+fn a_stroke_measured_warp_bends_a_linked_opacity_mask_with_its_path() {
+    use vectorcraft_doc::{
+        Appearance, NodeId, OpacityMask,
+        color::{Color, Paint},
+    };
+
+    let path = square();
+    let black = Paint::solid(Color::BLACK);
+    let mut source = Node::path(NodeId(1), path.clone(), Appearance::basic(black.clone(), black, 20.0));
+    let mask = Node::path(NodeId(2), path.clone(), Appearance::default_art());
+    source.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": true}));
+
+    let bent = crate::reshape::reshape_path_alone(source, &[warp], crate::Budget::EFFECTS, None).unwrap();
+    let outline = bent.path_data().unwrap();
+    let mask = &bent.extras().mask.as_ref().unwrap().art;
+    assert_ne!(outline, &path);
+    assert_eq!(outline, mask.path_data().unwrap());
 }
 
 #[test]
@@ -2835,8 +3601,20 @@ fn raster_effects_parse_and_outset() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(r[2], RasterFx::InnerGlow { center: true, .. }));
-    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), 10.0 + 9.0, 1e-9));
+    // The glow goes round the shadow, and the blur spreads both.
+    assert!(close(outset(&list, craft_geom::Rect::ZERO, 1), (10.0 + 9.0) + 7.5 + 3.0, 1e-9));
     assert_eq!(outset(&[], craft_geom::Rect::ZERO, 1), 0.0);
+}
+
+/// A shadow at zero opacity counts toward the largest reach, and later effects use the earlier paint.
+#[test]
+fn zero_opacity_shadows_do_not_extend_later_effects() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 1000, "y": 0, "blur": 0, "opacity": 0}));
+    let blur = fx("blur.gaussian", json!({"radius": 2}));
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let single = outset(std::slice::from_ref(&shadow), bounds, 1);
+    assert!(single > outset(std::slice::from_ref(&blur), bounds, 1));
+    assert_eq!(outset(&[shadow.clone(), shadow, blur], bounds, 1), single);
 }
 
 #[test]
@@ -2864,6 +3642,7 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         px: 1.0,
         center: Point::new(1.0, 1.0),
         size: craft_geom::Vec2::new(2.0, 2.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::SQRT_2,
@@ -2913,6 +3692,7 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
         px: 1.0,
         center: Point::new(0.5, 0.5),
         size: craft_geom::Vec2::new(1.0, 1.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -2953,6 +3733,7 @@ fn rasterize_compose_reads_a_part_far_from_the_corner() {
             px: 1.0,
             center: Point::new(0.5, 0.5),
             size: craft_geom::Vec2::new(1.0, 1.0),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -2984,6 +3765,7 @@ fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
             px,
             center: bounds.center(),
             size: bounds.size().to_vec2(),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::SQRT_2,
@@ -3350,6 +4132,23 @@ fn linked_mask_with_clip(clip: Node) -> Node {
     let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
     masked.extras_mut().mask = Some(Box::new(OpacityMask::new(clipfx::clip_group(100, clip), true)));
     Node::group(NodeId(202), vec![Arc::new(masked)])
+}
+
+#[test]
+fn a_projection_carries_a_gradient_placed_past_its_horizon_with_its_path() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+    // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Radial, vec![]));
+    paint.geom = Some(GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let mut n = Node::path(vectorcraft_doc::NodeId(1), shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0)), look);
+    project_leaves(&mut n, &h, None);
+    let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
+    // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point to
+    // the right.
+    let start = g.geom.expect("placed").start;
+    assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
 }
 
 fn assert_projected_mask_clip_region(plain: Node, effected: Node) {

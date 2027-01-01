@@ -16,6 +16,9 @@ pub const START_RECORDING: &str = "ui.action.record";
 /// The command that ends a recording ([`stop`]).
 pub const STOP_RECORDING: &str = "ui.action.stop";
 
+/// Why [`stop`] does not end a recording while the file of a recorded command is read.
+pub(crate) const STILL_READING: &str = "a file is still being read for the recorded action; stop when it is placed or updated";
+
 /// `ui.action.record {set?, action?, after?}`: adds an automatically named Action N with no steps
 /// after the existing actions of `set`, or of the current set (the first if none is current), and
 /// begins recording into it. With no sets, makes Set 1. Stop puts the recorded steps in that
@@ -100,8 +103,13 @@ fn record_into(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// bottom bar's Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
 /// waits at a stop or a step's dialog, whose message box or dialog closes: the steps already played
 /// stay, and the rest do not run. With nothing recording or playing it changes nothing. Recorded
-/// steps past the limits of an action set file are left out ([`stop_recording`]). → {stopped}
+/// steps past the limits of an action set file are left out ([`stop_recording`]). While a file is read for a
+/// recorded command, such as Update Link, it is an error and the recording goes on: the action would lack
+/// that step. → {stopped}
 pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
+    if app.ui.recording.is_some() && !app.placing.pending.is_empty() {
+        return Err(STILL_READING.into());
+    }
     let playing = app.ui.action_playing.take();
     if let Some(playing) = &playing {
         close_step_dialog(app, playing);
@@ -136,16 +144,15 @@ pub(super) fn recording_target(app: &VectorcraftApp) -> Option<(String, Option<u
 
 /// Before the engine command `id` runs with `params`: Err when the recording in progress would keep
 /// it as a step that does not fit in its action ([`recording_room`]). A command is kept as a step
-/// when it is journaled, when it is `command.batch`, when Find Objects selects what it finds,
+/// when it is journaled, when it is `command.batch`, when Find Objects or Find Art selects what it finds,
 /// or when a font export writes a file. Font file exports keep their own step during previews.
 /// Undo and Redo are steps too, and are refused when they do not fit.
 pub(crate) fn before_recorded_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<(), String> {
     if app.ui.recording.is_none() {
         return Ok(());
     }
-    let journaled = vectorcraft_engine::find_command(id).is_some_and(|c| c.journal)
-        || id == "command.batch"
-        || (id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true));
+    let journaled =
+        vectorcraft_engine::find_command(id).is_some_and(|c| c.journal) || id == "command.batch" || vectorcraft_engine::find_selects(id, params);
     if vectorcraft_engine::journaled_file_query(id, params) || (journaled && app.session.active().is_none_or(|d| d.interaction.is_none())) {
         recording_room(app, id, params)
     } else {

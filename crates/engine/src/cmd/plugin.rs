@@ -83,6 +83,7 @@ use vectorcraft_plugins::picked::PickedFiles;
 
 mod context;
 mod mapped_art;
+mod reshaped;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 #[cfg(test)]
 pub(crate) use mapped_art::GeometryLimit;
@@ -129,12 +130,16 @@ pub fn describe(p: &Plugin) -> Value {
             if m.place {
                 v["place"] = json!(true);
             }
+            if m.reads_parts {
+                v["readsParts"] = json!(true);
+            }
         }
         Kind::Tool => {
             let shown = vectorcraft_tools::plugin_tool::info(p);
             v["tool"] = json!(shown.map(|t| t.id));
             v["toolGroup"] = json!(m.tool_group);
             v["icon"] = json!(shown.map(|t| t.icon));
+            v["ownIcon"] = json!(m.icon_svg.is_some());
             v["cursor"] = json!(m.cursor.as_deref().or_else(|| vectorcraft_plugins::tool::CURSORS.first().copied()));
         }
         Kind::Filter | Kind::Generator | Kind::Panel => {}
@@ -707,15 +712,9 @@ impl FilterRun {
                 return Err(not_granted(&m.name, Permission::DocWrite));
             }
             // Type whose text the output changed is laid out again.
-            let retyped: Vec<NodeId> = ids
-                .iter()
-                .copied()
-                .filter(|&id| match (d.node(id).map(|n| &n.kind), now.node(id).map(|n| &n.kind)) {
-                    (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
-                    _ => false,
-                })
-                .collect();
+            let retyped = retyped(now, &d, &ids);
             super::typecmd::refresh_bounds_of(&mut d, &retyped);
+            art.check_reshaped(Some((now, inputs.as_slice())), &d, &ids)?;
             if let Some(data) = data.clone() {
                 d.set_plugin_data(&m.id, data);
             }
@@ -770,6 +769,15 @@ impl FilterRun {
         }
         Ok(out)
     }
+}
+
+/// The type of `ids` whose text or paragraph settings are others in `new` than in `old`.
+fn retyped(old: &Document, new: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let changed = |id: &NodeId| match (new.node(*id).map(|n| &n.kind), old.node(*id).map(|n| &n.kind)) {
+        (Some(NodeKind::Text(new)), Some(NodeKind::Text(old))) => new.runs != old.runs || new.paras != old.paras || new.para != old.para,
+        _ => false,
+    };
+    ids.iter().copied().filter(changed).collect()
 }
 
 /// Whether layer lists `a` and `b` hold the same art: a layer that is shared is not compared again.
@@ -1213,13 +1221,15 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
 }
 
 /// Additional labels reserved by the browser's built-in menus.
-pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…"), (&["Type"], "Added Fonts…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
 /// between two. [`placed_menu`] reads them, so its result is the same with and without the desktop
 /// app.
 pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
+    (&["Edit"], "Replay Recorded Operation"),
+    (&["Edit"], "Recorded Operations"),
     (&["Edit"], "Spelling"),
     (&["Edit"], "Edit Custom Dictionary…"),
     (&["Edit"], "Edit Colors"),
@@ -1253,6 +1263,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Live Paint"),
     (&["Object"], "Image Trace"),
     (&["Object"], "Concept to Vector…"),
+    (&["Object"], "Mockup"),
     (&["Object"], "Text Wrap"),
     (&["Object"], "Clipping Mask"),
     (&["Object"], "Compound Path"),
@@ -1348,6 +1359,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Hide Curvature Comb"),
     (&["View"], "Show Font Metric Guides"),
     (&["View"], "Hide Font Metric Guides"),
+    (&["View"], "Show Object Centers"),
+    (&["View"], "Hide Object Centers"),
     (&["View"], "Guides"),
     (&["View"], "Smart Guides"),
     (&["View"], "Perspective Grid"),
@@ -1485,7 +1498,8 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// Admits the effect records a filter returned for object `n` (written, its effects still its own)
 /// as `effect.apply` would apply them: each new record a known effect (one of ours, or an installed
 /// live-effect plug-in) with parameters it takes, filled in to their defaults. A record the object
-/// already had stays as it was. An object takes one 3D effect (its fills' and strokes' own
+/// already had stays as it was, and [`MappedArt::check_reshaped`] counts the 3D effects among those
+/// that build from another shape now. An object takes one 3D effect (its fills' and strokes' own
 /// counted), which must fit it and, with those of the whole output, the limit on building them
 /// ([`MappedArt::within_geometry`]), and the `textureImage` of an effect with Load Texture (Glass,
 /// Texturizer, Rough Pastels) comes as the effect stores it, never as a file to read: a plug-in
@@ -1531,6 +1545,7 @@ pub(crate) fn admit_effects(cmd: &str, art: &MappedArt, doc: &Document, fx: &[Ef
             if let Some(name) = art.missing(doc, &named) {
                 return Err(refuse(format!("no symbol named `{name}`")));
             }
+            art.admitted.borrow_mut().insert(n.id);
         }
         admitted.visible = e.visible;
         out.push(admitted);
@@ -1590,6 +1605,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
     let archive_hash = archive_param(c, p, "archiveHash", "`archiveHash` must be the SHA-256 of the .zip archive `path` gives")?;
     let path = str_param(p, "path").filter(|s| !s.is_empty());
     let data = str_param(p, "dataBase64");
+    let name = super::recorded_text(p, "name", c)?;
     if (entry.is_some() || archive_hash.is_some()) && (data.is_some() || !path.is_some_and(is_archive)) {
         return Err(bad(c, "`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one"));
     }
@@ -1613,7 +1629,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
                 None => Plugin::load(&bytes, limits),
             }
             .map_err(err)?;
-            let plugin = match str_param(p, "name") {
+            let plugin = match name {
                 Some(name) => plugin.with_source(name),
                 None => plugin,
             };
@@ -2037,7 +2053,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
     let holds_new = |s: &Session| s.stored_plugin_bytes(id).is_ok_and(|held| held.as_deref() == Some(bytes));
     match grant {
         Some(g) => {
-            if stored && !s.store_grant_in(turn, id, Some(g)) {
+            if stored && s.store_grant_in(turn, id, Some(g)).is_err() {
                 stored = !s.put_back_plugin(turn, id, previous.ok().flatten().as_deref()) && holds_new(s);
             }
         }
@@ -2050,7 +2066,7 @@ pub(crate) fn keep_installed(s: &Session, turn: &StoreTurn, id: &str, bytes: &[u
             // doesn't hold a list approves nothing, and the new module stays; one that can't be
             // opened or read may approve the old bytes once it reads again.
             let writes = s.grant_writes();
-            if stored && !s.store_grant_in(turn, id, None) && s.holds_plugin_grant(id) {
+            if stored && s.store_grant_in(turn, id, None).is_err() && s.holds_plugin_grant(id) {
                 let back = previous.as_ref().is_ok_and(|held| s.put_back_plugin(turn, id, held.as_deref()));
                 stored = !back && holds_new(s);
                 if !back || matches!(previous, Ok(None)) {
@@ -2206,6 +2222,14 @@ pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String),
     Ok((plugin_entries(&archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
 }
 
+/// The names of the first eight of an archive's `plugins` for an error, and how many more there are.
+#[cfg(not(target_arch = "wasm32"))]
+fn shown_plugins(plugins: &[String]) -> (String, usize) {
+    const MAX_NAMES: usize = 8;
+    let names: Vec<_> = plugins.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
+    (names.join(", "), plugins.len().saturating_sub(MAX_NAMES))
+}
+
 /// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
 /// a `.wasm` entry's bytes, or a `.vcplugin` entry's manifest with the text of the `.js` entry
 /// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
@@ -2233,13 +2257,11 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         (None, [only]) => only.clone(),
         (None, []) => return Err(fail("the archive holds no .wasm or .vcplugin plug-in".into())),
         (None, many) => {
-            const MAX_NAMES: usize = 8;
-            let names: Vec<_> = many.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
-            let mut message = format!("the archive holds several plug-ins: give `entry` ({} total): {}", many.len(), names.join(", "));
-            if many.len() > MAX_NAMES {
-                message.push_str(&format!(" and {} more", many.len() - MAX_NAMES));
-            }
-            return Err(fail(message));
+            let total = many.len();
+            return Err(match shown_plugins(many) {
+                (names, 0) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names}")),
+                (names, n) => fail(format!("the archive holds several plug-ins: give `entry` ({total} total): {names} and {n} more")),
+            });
         }
     };
     let limits = vectorcraft_plugins::Limits::default();
@@ -2644,27 +2666,12 @@ fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::P
 
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
-/// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
-/// file name ([`super::fileio::naming_refused`]).
+/// checked is checked where it leads ([`crate::file_access::check_read_opened`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
 ) -> impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static {
-    move |real: Option<&std::path::Path>| {
-        #[cfg(any(unix, windows))]
-        return scope.clone().run(|| match real {
-            Some(real) => {
-                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
-            }
-            None => crate::file_access::check_read_unnamed(),
-        });
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (&scope, real);
-            Ok(())
-        }
-    }
+    move |real: Option<&std::path::Path>| scope.clone().run(|| crate::file_access::check_read_opened(real))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3165,12 +3172,19 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
-    for item in items {
+    for item in &items {
         changed |= safe_mode::set_enabled(item, enabled);
     }
     // Without a plug-in folder (a session confined to automation roots), or when the list there
     // can't take the change, the change stays in this process and goes with the next change that saves.
-    let saved = !changed || turn.as_ref().is_some_and(|turn| s.store_disabled_plugins_in(turn));
+    // A list that already had the choice is saved again too, since an earlier save may have failed.
+    // The saved list includes other windows' changes. A request is saved when the write succeeds
+    // and the written list has no matching entries for an enable or matches every item for a disable.
+    let saved = turn.as_ref().and_then(|turn| s.write_disabled_plugins_in(turn)).is_some_and(|merged| {
+        let disabled = safe_mode::parse_disabled_file(&merged.bytes);
+        let listed = |item: &&safe_mode::Item| disabled.iter().any(|i| i.same(item));
+        if enabled { !items.iter().any(listed) } else { items.iter().all(listed) }
+    });
     Ok(json!({"changed": changed, "saved": saved, "disabled": safe_mode::disabled().iter().map(shown_item).collect::<Vec<_>>()}))
 }
 
@@ -3213,17 +3227,23 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let cant_delete = || format!("plugin.remove: can't delete {}", s.stored_plugin_file(id).unwrap_or_default());
     // Installed again, it asks again. A grant that can't be removed may still approve the module, and
     // so may a grants file that can't be opened or read, or a signed copy of the file put back when
-    // the generation couldn't be raised (the key store can't be reached). Without a plug-in folder
-    // nothing keeps a grant. The stored module is deleted next, while its settings and cache can
-    // still be moved back.
+    // the generation couldn't be raised (the key store can't be reached, and the error then says
+    // so). Without a plug-in folder nothing keeps a grant. The stored module is deleted next, while
+    // its settings and cache can still be moved back.
+    let key_store = std::cell::RefCell::new(None);
     let forget = || {
-        if !s.store_grant_in(&turn, id, None) && s.plugin_dir.is_some() {
+        if s.plugin_dir.is_some()
+            && let Err(e) = s.store_grant_in(&turn, id, None)
+        {
+            if let crate::store::GrantNotStored::KeyStore(why) = e {
+                key_store.replace(Some(why));
+            }
             return false;
         }
         let deleted = !unstore || s.unstore_plugin(&turn, id);
         if !deleted
             && let Some(grant) = kept_grant.clone()
-            && !s.store_grant_in(&turn, id, Some(grant))
+            && s.store_grant_in(&turn, id, Some(grant)).is_err()
         {
             log::warn!("plugin.remove: can't keep the grant of {id}, whose module stays: it asks again at the next launch");
         }
@@ -3242,6 +3262,10 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let failed = failed.map(|e| if module_left.get() && e == crate::store::GRANT_NOT_REMOVED { cant_delete() } else { e });
+    let failed = failed.map(|e| match key_store.take() {
+        Some(why) => format!("{e}: {why}. {}", crate::store::START_KEY_STORE),
+        None => e,
+    });
     if let Some(e) = failed {
         if installed {
             s.attach_plugin_storage(&turn, id);
@@ -3301,7 +3325,6 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(C, "expected no parameters"));
     }
     use vectorcraft_plugins::{ABI_VERSION, Event, host, permissions};
-    let kinds = [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer, Kind::Generator, Kind::Panel].map(Kind::name);
     let imports: Vec<_> = host::IMPORTS
         .iter()
         .map(|entry| json!({"name": entry.name, "signature": entry.signature, "permission": entry.permission.name(), "minApi": entry.api}))
@@ -3309,7 +3332,7 @@ fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({
         "apiLevels": {"min": 1, "max": permissions::API_LEVEL},
         "wasmAbiVersion": ABI_VERSION,
-        "kinds": kinds,
+        "kinds": Kind::ALL.map(Kind::name),
         "permissions": permissions::ALL.map(permissions::Permission::name),
         "events": {"minApi": vectorcraft_plugins::events::EVENTS_API, "names": Event::ALL.map(Event::name)},
         "wasmHostImports": {"minApi": permissions::PROGRESS_API, "module": host::MODULE, "functions": imports},
@@ -3334,7 +3357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon and its pointer over the canvas), budget?: \"heavy\" (a filter or an exporter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 9), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), readsParts?: true (an importer at API level 10 that reads ranges of its file instead of being handed all of it, see docs/plugins.md), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon?, ownIcon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon, whether the plug-in draws that icon itself, icon then being the tool's id, and its pointer over the canvas), budget?: \"heavy\" (a filter or an exporter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events; files.read: a run a person starts in its dialog may read the files they chose there), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 10), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -3388,7 +3411,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Plug-in",
             [],
             None,
-            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again; when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
+            "{id} uninstall a plug-in (its live effects then leave the geometry as it is) and delete the settings and cache it kept (when their folder can't be moved aside, or its grant can't be removed from the plug-in store, or its stored module can't be deleted, the command fails and the plug-in stays installed, as it does when the system key store can't be reached to make sure no earlier copy of grants.json grants it again (the error then says why the key store can't be used and what to do); when the settings can't be moved back either, the error names the folder they stay in, and the next load, install or removal of the plug-in moves them back); for an id that isn't installed, deletes the settings and cache the plug-in store still keeps for it and the module stored for it that didn't load, and reports it removed, or fails for the same reasons; it waits while another window or process changes the plug-in store, and when the store's disabled.lock can't be locked, the command fails and nothing is removed → {removed}",
             always,
             remove
         ),

@@ -72,7 +72,7 @@ pub const LEGACY_NAMES: &[(&str, &str)] = &[("Adobe RGB (1998) compatible", WIDE
 pub const GAMUT_THRESHOLD: f32 = 2.0;
 
 /// ICC rendering intent.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Intent {
     Perceptual,
@@ -936,14 +936,18 @@ impl Cms {
     /// not parse, is not a CMYK profile, or has no usable transform to and from sRGB, as
     /// [`register_icc`] refuses one.
     pub fn with_cmyk_icc(&self, bytes: &[u8]) -> Result<Self, CmsError> {
-        let p = IccProfile::from_bytes(None, bytes)?;
+        self.with_cmyk_profile(Arc::new(IccProfile::from_bytes(None, bytes)?))
+    }
+
+    /// [`Self::with_cmyk_icc`] for a profile that has been read, which these settings share.
+    pub fn with_cmyk_profile(&self, p: Arc<IccProfile>) -> Result<Self, CmsError> {
         if p.kind != ProfileKind::Cmyk {
             return Err(CmsError::Unsupported(format!("{} is not a CMYK profile", p.name)));
         }
         if !p.usable() {
             return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
         }
-        Ok(Self { cmyk: CmykSpace::Icc(Arc::new(p)), ..self.clone() })
+        Ok(Self { cmyk: CmykSpace::Icc(p), ..self.clone() })
     }
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
@@ -1053,6 +1057,20 @@ impl Cms {
     /// convert ([`Self::tagged_to_rgb`]).
     pub fn assumed_srgb_to_rgb(&self, srgb: [f32; 3]) -> Option<[f32; 3]> {
         self.tagged_to_rgb(builtin_rgb_cache(SRGB)?.as_ref(), &srgb)
+    }
+
+    /// RGB pixels `v` (0..1, three values each) in the profile `source`, or in sRGB without one,
+    /// converted to this context's RGB space in `dst`, with the relative colorimetric intent images
+    /// are shown with and not through sRGB. `None` when `source` isn't RGB, `v` doesn't hold whole
+    /// pixels, `dst` is of another length or no transform can be built.
+    pub fn rgb_pixels_to_rgb(&self, source: Option<&IccProfile>, v: &[f32], dst: &mut [f32]) -> Option<()> {
+        let srgb = builtin_rgb_cache(SRGB)?;
+        let source = source.unwrap_or(&srgb);
+        let dest = match &self.rgb {
+            RgbSpace::Srgb => &srgb,
+            RgbSpace::Icc(profile) => profile,
+        };
+        (source.kind == ProfileKind::Rgb).then(|| source.to_rgb_pixels_of(dest, v, dst, Intent::RelativeColorimetric, false))?
     }
 
     /// Pin a named proof device once for a table or render operation, including a failed
@@ -1291,12 +1309,8 @@ impl Cms {
                 let [r, g, b] = self.srgb_to_rgb(self.display_rgb(c));
                 Color::Rgb { r, g, b }
             }
-            (_, Model::Gray) => {
-                // Neutral with the same L* (grey ink percentage is 1 − lightness on screen).
-                let l = self.lab(c).l;
-                let v = lab::xyz_to_srgb(lab::lab_to_xyz(Lab::new(l, 0.0, 0.0)))[1];
-                Color::Gray { k: (1.0 - v).clamp(0.0, 1.0) }
-            }
+            (Color::Rgb { .. } | Color::Cmyk { .. }, Model::Gray) => Color::from_display_rgb_in(self.display_rgb(c), model),
+            (_, Model::Gray) => gray_of_lab(self.lab(c)),
         }
     }
 
@@ -2238,6 +2252,13 @@ pub(crate) fn rgb_is_srgb() -> bool {
 }
 pub(crate) fn cmyk_is_device() -> bool {
     active_conversion_flags() & CMYK_IS_DEVICE != 0
+}
+
+/// The gray that shows as the neutral of the same L* as `lab`. Its ink is one minus the display
+/// value of that neutral.
+pub(crate) fn gray_of_lab(lab: Lab) -> Color {
+    let v = lab::xyz_to_srgb(lab::lab_to_xyz(Lab::new(lab.l, 0.0, 0.0)))[1];
+    Color::Gray { k: (1.0 - v).clamp(0.0, 1.0) }
 }
 
 #[cfg(test)]

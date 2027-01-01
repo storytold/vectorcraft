@@ -7,7 +7,10 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
-use crate::import::native::{LAYERS_UNREAD, SYMBOLS_LEFT_OUT};
+use crate::import::native::{
+    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART,
+    SHOWN_ART_LEFT_OUT, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
+};
 
 /// `data` as ASCII85, up to the `~>`.
 pub(super) fn ascii85(data: &[u8]) -> String {
@@ -430,11 +433,14 @@ fn pdf_two_squares() -> Document {
 }
 
 fn pdf_three_squares() -> Document {
-    let mut page = pdf_two_squares();
+    pdf_with_right_square(pdf_two_squares())
+}
+
+fn pdf_with_right_square(mut page: Document) -> Document {
     let other = pdf_part(70.0, 86.0);
     let layer = page.layers[0].id;
     let square = page.reid(&other.layers[0].children().unwrap()[0]);
-    page.insert(Some(layer), 2, square).unwrap();
+    page.insert(Some(layer), usize::MAX, square).unwrap();
     page
 }
 
@@ -627,8 +633,10 @@ fn top_level_placed_file_without_preview_uses_page_art() {
     assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
+/// A group that shows only a placed file without a preview takes the page art in the file's other box when
+/// the page has no art in the group's own box.
 #[test]
-fn nested_previewless_placed_file_at_box_corner_falls_back() {
+fn nested_previewless_placed_file_at_box_corner_uses_page_art() {
     let place = "%AI5_BeginPlace\n[1 0 0 -1 -7970 8070] 8000 8000 8040 8040 4 4 0\n(missing.png)`\n~\n%AI5_EndPlace";
     let art = native(&layer("Placed", true, &os1_group(place))).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
@@ -642,8 +650,15 @@ fn nested_previewless_placed_file_at_box_corner_falls_back() {
     )
     .unwrap();
     let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
-    assert!(!read, "a nested placeholder has no group-wide corner alternative: {notes:?}");
-    assert_eq!(names(&doc), ["Layer 1"]);
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&doc), ["Placed"]);
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"]);
+    let art = &doc.layers[0].children().unwrap()[0].children().unwrap()[0];
+    let b = art.geometric_bounds().unwrap();
+    for (got, want) in [(b.x0, 30.0), (b.y0, 30.0), (b.x1, 70.0), (b.y1, 70.0)] {
+        assert!((got - want).abs() < 1e-6, "{b:?}");
+    }
+    assert!(notes.iter().any(|n| n.contains("placed files (1)")), "{notes:?}");
 }
 
 #[test]
@@ -1356,6 +1371,261 @@ fn unread_object_without_page_art_names_what_is_unread() {
     assert_eq!(e, "it has operators VectorCraft doesn't know (`ZZ`) and pattern fills, which VectorCraft doesn't read from it yet");
 }
 
+/// The file with the editing copy `art` and no page: what can't be read is left out.
+fn alone_leaving_out(art: &str) -> Result<(Document, Vec<String>), String> {
+    crate::ai_alone_decoded_with_fonts(art.as_bytes(), Default::default(), Default::default(), None, true)
+}
+
+/// The notes in `notes` on art of shown layers that was left out.
+fn left_out_art(notes: &[String]) -> Vec<&str> {
+    notes.iter().filter(|n| n.starts_with(SHOWN_ART_LEFT_OUT) && crate::is_loss(n)).map(String::as_str).collect()
+}
+
+/// Without a page, what can't be read is left out alone, in a group and outside one, and one note names
+/// it: a path keeps its shape and its other paint without a pattern that isn't defined, and a placed
+/// file with no preview leaves no box.
+#[test]
+fn unread_art_without_a_page_is_left_out_and_named() {
+    let absent = "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p";
+    let stroked = square_path(70, 10).replace("\nf", "\nb");
+    let grouped = os1_group(&format!("{}\nZZ\n{absent}\n{}", square(50, 10), square_path(60, 10)));
+    let place = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace";
+    let body = format!("{grouped}{}\n0 0 0 1 K\n{absent}\n{stroked}\n{place}", square(20, 60));
+    let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(names(&doc), ["Live", "Mixed"], "{notes:?}");
+    assert_eq!(kinds(&doc.layers[0]), ["path"]);
+    assert_eq!(kinds(&doc.layers[1]), ["group[2]", "path", "path"], "{notes:?}");
+    let mixed = doc.layers[1].children().unwrap();
+    let group = mixed[0].children().unwrap();
+    assert_eq!([painted(&group[0]), painted(&group[1])], [(true, false), (false, false)]);
+    assert_eq!([painted(&mixed[1]), painted(&mixed[2])], [(true, false), (false, true)]);
+    let told = left_out_art(&notes);
+    assert_eq!(told, [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, pattern fills, placed files)")], "{notes:?}");
+}
+
+/// An enabled mask with unread art takes its owner with it. A disabled mask leaves its owner in place.
+#[test]
+fn unread_opacity_masks_leave_out_their_enabled_owners() {
+    let unread = masked_by(&format!("{}\nZZ", square(20, 20)));
+    let disabled = unread.replace("(Clipping) ,\n", "(Clipping) ,\n%_1 /Bool (Disabled) ,\n");
+    let dictionary = unread.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let group = format!("u\n{}\nU\n{dictionary}2 0.5 0 0 0 Xy\n6 () XW\n", square(40, 40));
+    let clip_path = "0 0 m\n90 0 L\n90 90 L\n0 90 L\nh\nW\nn\n";
+    let clipped = format!("q\n{unread}{clip_path}{}\nQ\n", square(60, 60));
+    let multi_layer = format!("Mb\n{clip_path}Md\n{unread}{}\nMB\n", square(60, 60));
+    for (body, expected) in [
+        (unread.clone(), vec!["group[1]", "path"]),
+        (masked_by("ZZ"), vec!["group[1]", "path"]),
+        (group, vec!["group[1]", "path"]),
+        (clipped, vec!["group[1]", "clip[2]", "path"]),
+        (multi_layer, vec!["group[1]", "clip[2]", "path"]),
+    ] {
+        let art = native(&layer("Art", true, &format!("u\n{}\nU\n{body}{}", square(10, 10), square(80, 80))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        assert_eq!(kinds(&doc.layers[0]), expected, "{body}");
+        assert_eq!(doc.layers[0].children().unwrap()[0].opacity, 1.0, "{body}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`)")], "{notes:?}");
+    }
+
+    let missing = format!("{}\n%_/ArtDictionary :\n%_/Mask :\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n", square(20, 20));
+    let art = native(&layer("Art", true, &format!("{missing}{}", square(80, 80))));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["path"]);
+    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (opacity masks without readable art)")]);
+
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &disabled))).unwrap();
+    let [owner] = doc.layers[0].children().unwrap().as_slice() else { panic!("one owner") };
+    assert!(owner.extras().mask.as_ref().unwrap().disabled);
+    assert!(left_out_art(&notes).is_empty(), "{notes:?}");
+}
+
+/// An unread mask can leave with its unread owner, but an orphan mask still refuses the file.
+#[test]
+fn unread_mask_leaves_with_an_unread_owner() {
+    let masked = masked_by(&format!("{}\nZZ", square(30, 30)));
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let bounded = "%AI5_BeginPlace\n[1 0 0 1 0 0] 50 10 54 14 (missing) `\n~\n%AI5_EndPlace\n";
+    let unbounded = "%AI5_BeginPlace\n~\n%AI5_EndPlace\n";
+    for place in [bounded, unbounded] {
+        let art = native(&layer("Art", true, &format!("{}\n{place}{dictionary}", square(10, 10))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        let [path] = doc.layers[0].children().unwrap().as_slice() else { panic!("one surviving path: {notes:?}") };
+        assert!(matches!(path.kind, NodeKind::Path { .. }));
+        assert!(path.extras().mask.is_none());
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (`ZZ`, placed files)")]);
+    }
+
+    // So does a mask that is read, turned off too.
+    let masked = masked_by(&square(30, 30));
+    let read = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let off = read.replacen("%_1 /Bool (Clipping) ,\n", "%_1 /Bool (Clipping) ,\n%_1 /Bool (Disabled) ,\n", 1);
+    assert_ne!(off, read);
+    for mask in [read, off.as_str()] {
+        let art = native(&layer("Art", true, &format!("{}\n{bounded}{mask}", square(10, 10))));
+        let (doc, notes) = alone_leaving_out(&art).unwrap();
+        let [path] = doc.layers[0].children().unwrap().as_slice() else { panic!("one surviving path: {notes:?}") };
+        assert!(path.extras().mask.is_none(), "{mask}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")], "{notes:?}");
+    }
+
+    for before in [String::new(), format!("{bounded}0 w\n")] {
+        let art = native(&(layer("Live", true, &square(80, 80)) + &layer("Masked", true, &format!("{before}{dictionary}"))));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert!(error.contains("`ZZ`") && error.contains("opacity masks without an owning object"), "{error}");
+    }
+}
+
+/// A placed file with no bounds counts as unread mask art.
+#[test]
+fn a_placed_file_without_bounds_counts_as_unread_mask_art() {
+    let place = "%AI5_BeginPlace\n~\n%AI5_EndPlace\n";
+    let masked = masked_by(&square(30, 30)).replace("%_X+\n", &format!("{place}%_X+\n"));
+    let art = native(&layer("Art", true, &format!("{masked}{}", os1_group(&square(80, 80)))));
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"]);
+    assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")]);
+}
+
+/// A style or plug-in record after an omitted mask owner still refuses the file.
+#[test]
+fn late_records_that_claim_an_unread_mask_owner_refuse_the_file() {
+    let masked = masked_by(&format!("{}\nZZ", square(30, 30)));
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    for record in ["1 (Test Style) XW", "(Test Plugin) 0 XP"] {
+        let body = format!("{}{dictionary}{record}\n{}", os1_group(&square(20, 20)), square(80, 80));
+        let art = native(&layer("Art", true, &body));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet", "{record}");
+    }
+}
+
+/// A layer or clipping path with an incomplete opacity mask keeps the unread-art error.
+#[test]
+fn unread_opacity_masks_on_layers_and_clipping_paths_refuse_the_file() {
+    let masked = masked_by("ZZ");
+    let dictionary = masked.strip_prefix(&(square(20, 20) + "\n")).unwrap();
+    let clip_path = "0 0 m\n90 0 L\n90 90 L\n0 90 L\nh\nW\nn\n";
+    let layer_mask = dictionary.replacen("%_/Mask :", "%_1 /Bool (VectorCraftLayerMask) ,\n%_/Mask :", 1);
+    for body in [
+        format!("u\n{}\nU\n{layer_mask}", square(40, 40)),
+        format!("q\n{clip_path}{dictionary}{}\nQ", square(60, 60)),
+        format!("Mb\n{clip_path}{dictionary}Md\n{}\nMB", square(60, 60)),
+    ] {
+        let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Masked", true, &body)));
+        let error = alone_leaving_out(&art).unwrap_err();
+        assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet", "{body}");
+    }
+}
+
+/// A ruler guide alone does not let a file with unread art open.
+#[test]
+fn ruler_guides_do_not_count_as_remaining_art() {
+    let guide = "-8141.5 40 m\n8241.5 40 L\n(N) *\n";
+    let file = |body: &str| native(&layer("Art", true, body)).replacen("%AI5_NumLayers", "%AI3_TemplateBox: 50 50 50 50\n%AI5_NumLayers", 1);
+    let art = file(guide);
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(guide_lines(&doc).len(), 1, "{notes:?}");
+    let art = file(&format!("{guide}ZZ"));
+    let error = alone_leaving_out(&art).unwrap_err();
+    assert_eq!(error, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
+}
+
+/// The transparency written after an object that is left out isn't given to the group before it, nor to
+/// the layer, whose own is still read after it.
+#[test]
+fn what_follows_an_object_that_is_left_out_is_not_the_group_before_its() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal, Screen};
+    let gone = "/SymbolInstance :\n(Gone) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n";
+    let (own, layers) = ("2 0.5 0 0 0 Xy\n9 () XW\n", "1 0.25 0 0 0 Xy\n0 0 Xd\n7 () XW\n");
+    for (after, state) in [
+        (own.to_string(), (1.0, Normal)),
+        (layers.to_string(), (0.25, Multiply)),
+        (format!("{own}{layers}"), (0.25, Multiply)),
+        ("2 0.5 0 0 0 Xy\n".into(), (0.5, Screen)),
+    ] {
+        let body = os1_group(&square(50, 10)) + gone + &after;
+        let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+        let [group] = doc.layers[0].children().unwrap().as_slice() else { panic!("a group alone: {notes:?}") };
+        assert_eq!((group.opacity, group.blend), (1.0, Normal), "{after}");
+        assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), state, "the layer after {after}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (symbols)")], "{notes:?}");
+    }
+}
+
+/// Does `n` have a fill, and a stroke, that paints something?
+fn painted(n: &Node) -> (bool, bool) {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::AppearanceItem::{Fill, Stroke};
+    let fill = n.appearance.items.iter().any(|i| matches!(i, Fill(f) if f.paint != Paint::None));
+    let stroke = n.appearance.items.iter().any(|i| matches!(i, Stroke(s) if s.paint != Paint::None));
+    (fill, stroke)
+}
+
+/// A pattern that isn't in the file paints with nothing, also when `BB` strokes the path afterwards and
+/// when it is the paint of a compound path's last member: no paint set before it stands in for it.
+#[test]
+fn a_pattern_that_is_not_in_the_file_paints_with_nothing() {
+    let (fill, stroke) = ("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p", "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P");
+    let path = square_path(50, 10);
+    let both = path.replace("\nf", "\nb");
+    let compound = format!("*u\n0 1 1 0 k\n{path}\n{fill}\n{}\n*U", square_path(60, 10));
+    for (what, body, paints) in [
+        ("a stroke", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{both}"), (true, false)),
+        ("a stroke, then BB", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{both}\n1 BB"), (true, false)),
+        ("a fill, then BB", format!("0 1 1 0 k\n0 0 0 1 K\n{stroke}\n{path}\n1 BB"), (true, false)),
+        ("a compound path", compound, (false, false)),
+    ] {
+        let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+        let art = doc.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{what}: {notes:?}");
+        assert_eq!(painted(&art[0]), paints, "{what}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (pattern fills)")], "{what}: {notes:?}");
+    }
+    // On the copy of an object that its drawn look stands for, the pattern is no part of what shows.
+    let copy: String = format!("0 1 1 0 k\n{stroke}\n{path}\n1 BB").lines().map(|l| format!("%_{l}\n")).collect();
+    let body = format!("{}9 () XW\n{copy}1 (Missing) XW\n", os1_group(&square(50, 10)));
+    let (doc, notes) = alone_leaving_out(&native(&layer("Art", true, &body))).unwrap();
+    assert_eq!(kinds(&doc.layers[0]), ["group[1]"], "{notes:?}");
+    assert_eq!(left_out_art(&notes), Vec::<&str>::new(), "{notes:?}");
+}
+
+/// A file whose layers have nothing but art that can't be read still says why it doesn't open, and one
+/// that is read whole gets no note.
+#[test]
+fn a_file_of_nothing_but_unread_art_does_not_open() {
+    let e = alone_leaving_out(&native(&layer("Mixed", true, "ZZ"))).unwrap_err();
+    assert_eq!(e, "it has operators VectorCraft doesn't know (`ZZ`), which VectorCraft doesn't read from it yet");
+    let (_, notes) = alone_leaving_out(&native(&layer("Live", true, &square(10, 10)))).unwrap();
+    assert_eq!(left_out_art(&notes), Vec::<&str>::new(), "{notes:?}");
+}
+
+/// Without a page, an instance that shows of a symbol whose type isn't made leaves the layers with its
+/// symbol. The other instances and the art stay.
+#[test]
+fn a_shown_instance_of_a_symbol_whose_type_is_not_made_is_left_out_without_a_page() {
+    let instances = placed_symbol("Bad", 20, 50) + &placed_symbol("Good", 80, 20);
+    let art = native_with_a_bad_symbol(&text_object(9), 2.0, &instances);
+    crate::ai_alone(&private(&art)).unwrap_err();
+    let (doc, notes) = alone_leaving_out(&art).unwrap();
+    assert_eq!(symbol_names(&doc), ["Good"], "{notes:?}");
+    let left: Vec<&str> = doc.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.as_str(),
+            _ => "art",
+        })
+        .collect();
+    assert_eq!(left, ["art", "Good"], "{notes:?}");
+    assert_eq!(left_out_symbols(&notes).len(), 1, "{notes:?}");
+
+    let bad_alone = native_with_a_bad_symbol(&text_object(9), 2.0, &placed_symbol("Bad", 20, 50)).replacen(&square(10, 80), "", 1);
+    let e = alone_leaving_out(&bad_alone).unwrap_err();
+    assert!(e.contains("symbol"), "{e}");
+}
+
 #[test]
 fn unread_pattern_inside_one_object_uses_page_art_and_keeps_layers() {
     let art = native(
@@ -1595,7 +1865,8 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
     });
     assert!(read, "{warnings:?}");
     assert_eq!(names(&d), ["Live", "Texture"]);
-    assert!(warnings.contains(&"an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers".to_string()), "{warnings:?}");
+    let reduced = "an embedded image of 17 × 13 pixels was reduced to 5 × 4 pixels to keep the layers";
+    assert!(warnings.iter().any(|w| w == reduced) && crate::is_loss(reduced), "{warnings:?}");
     let [image] = d.layers[1].children().unwrap().as_slice() else { panic!("{:?}", d.layers[1]) };
     let NodeKind::Image(im) = &image.kind else { panic!("{image:?}") };
     assert_eq!((im.width, im.height), (5, 4));
@@ -2181,6 +2452,26 @@ fn an_ai_file_that_comes_in_as_its_pdf_part_notes_its_palette_names_in_a_legacy_
     assert!(notes.iter().all(|n| n.contains("windows-949") && !n.contains("그라")), "{notes:?}");
 }
 
+#[test]
+fn layers_that_hold_the_pdf_parts_art_note_their_legacy_names_once() {
+    let art = unused_layers().replace("(Outer) Ln", r"(\261\327\266\363) Ln");
+    let page = named_for_its_page(pdf_split_square());
+    let encoding = crate::NameEncoding::Korean;
+    let (doc, warnings, read) =
+        crate::layered_ai_from(crate::AiLayers::decode(&private(&art)), page.clone(), vec![], false, false, 1.0, encoding).unwrap();
+    assert!(!read, "{warnings:?}");
+    assert_eq!(names(&doc), ["그라", "Spare"], "{warnings:?}");
+    let is_name_note = |note: &str| note.starts_with("the name `그라` isn't UTF-8") && note.contains("windows-949");
+    assert_eq!(warnings.iter().filter(|note| is_name_note(note)).count(), 1, "{warnings:?}");
+
+    for mut notes in [warnings.clone(), warnings.iter().filter(|note| !is_name_note(note)).cloned().collect()] {
+        let mut retried = page.clone();
+        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &Default::default(), &mut notes, 1.0, encoding);
+        assert_eq!(names(&retried), ["그라", "Spare"], "{notes:?}");
+        assert_eq!(notes, warnings);
+    }
+}
+
 /// A library without layers reads the names of its brushes, graphic styles, symbols, variables and
 /// data sets that aren't UTF-8 in the encoding picked, with a note on each name it brings in.
 #[test]
@@ -2375,6 +2666,23 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
 }
 
 #[test]
+fn an_ai_graphic_style_library_without_layers_warns_about_unread_styles() {
+    let effect = "/BasicFilter :\n(Some Effect) 1 0 /Filter ,\n1 /Visible ,\n(Relief) /Title ,\n;\n /Part ,\n";
+    let styles = format!(
+        "%AI9_BeginArtStyles\n{}{}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Inked)\n(Absent)\n%AI9_EndArtStyleList\n",
+        stroke_art_style("Inked", 2.0, effect),
+        stroke_art_style("Unlisted", 3.0, effect)
+    );
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&styles)), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+    assert!(!read, "{warnings:?}");
+    let [inked] = d.graphic_styles.as_slice() else { panic!("{:?}", d.graphic_styles) };
+    assert_eq!((inked.name.as_str(), inked.appearance.stroke_width()), ("Inked", 2.0));
+    for (start, end) in [(crate::import::GRAPHIC_STYLES_IN_PART, ": `Inked` (Relief)"), (crate::import::GRAPHIC_STYLES_LEFT_OUT, ": `Absent`")] {
+        assert!(warnings.iter().any(|w| w.starts_with(start) && w.ends_with(end)), "{warnings:?}");
+    }
+}
+
+#[test]
 fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
     // GUARDS: a graphic style's pattern stroke left the style out, and one whose stroke isn't read
     // (here a gradient before the pattern, or a style of one paint without its `Xd`) was left out
@@ -2400,6 +2708,29 @@ fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
         assert!(d.graphic_style(unread).is_none(), "{unread}: {warnings:?}");
         let noted = |w: &String| w.starts_with(crate::import::GRAPHIC_STYLE_LOOK_UNREAD) && w.contains(&format!("`{unread}`"));
         assert!(warnings.iter().any(noted), "{unread}: {warnings:?}");
+    }
+}
+
+/// A fill whose pattern has a flat matrix comes in live with that pattern, and draws nothing. One whose
+/// matrix is nearly flat comes in as the page's art.
+#[test]
+fn a_flat_pattern_fill_keeps_its_pattern() {
+    use vectorcraft_color::Paint;
+    let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    for (scale, live) in [("0", true), ("0.0000001", false)] {
+        let body = format!("(Dots) 0 0 {scale} {scale} 0 0 0 0 0 [{scale} 0 0 {scale} 5 9] p\n{}\n{}", square_path(50, 10), square(70, 10));
+        let art = native(&(tile.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
+        let page = if live { pdf_with_right_square(pdf_part(10.0, 86.0)) } else { pdf_three_squares() };
+        let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{scale}: {notes:?}");
+        assert_eq!(notes.iter().any(|n| n.contains("pattern fills (1)")), !live, "{scale}: {notes:?}");
+        let mut flat = vec![];
+        for n in doc.layers[1].children().unwrap() {
+            if let Some(Paint::Pattern { pattern, xf }) = n.appearance.fill().map(|f| &f.paint) {
+                flat.push((pattern.clone(), xf.determinant()));
+            }
+        }
+        assert_eq!(flat, if live { vec![("Dots".to_string(), 0.0)] } else { vec![] }, "{scale}");
     }
 }
 
@@ -3114,6 +3445,43 @@ fn a_clipping_group_with_a_bad_symbol_and_another_unread_object_is_replaced_once
     }
 }
 
+/// A group with an instance of a bad symbol and a placed file without a preview takes the page's art of both,
+/// also where the page draws the file in its other possible box, outside the group's own. The layers aren't
+/// read when the page has art in both boxes of the file, as the art in one of them would be lost.
+#[test]
+fn a_group_with_a_bad_symbol_and_a_placed_file_takes_the_page_art_of_both() {
+    // The file's box is at (40, 60) to (50, 70) on the page from the canvas's origin, and at (80, 20) to (90, 30) by its corner.
+    let place = "%AI5_BeginPlace\n[1 0 0 -1 -8101.5 8281.5] 8181.5 8201.5 8191.5 8211.5 (missing) `\n~\n%AI5_EndPlace\n";
+    let group = format!("u\n{}{place}U\n", placed_symbol("Bad", 20, 50));
+    let art = native_with_a_bad_symbol(&symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)), 2.0, &group);
+    let (own, other) = ((40.0, 60.0, 50.0, 70.0), (80.0, 20.0, 90.0, 30.0));
+    for (what, files, taken) in [("own box", vec![own], true), ("other box", vec![other], true), ("both boxes", vec![own, other], false)] {
+        let mut page = pdf_part(10.0, 16.0);
+        let front = page.layers[0].id;
+        for bar in [vec![(18.0, 48.0, 22.0, 52.0)], files.clone()].concat() {
+            let n = page_bar(&mut page, bar);
+            page.insert(Some(front), usize::MAX, n).unwrap();
+        }
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(read, taken, "{what}: {w:?}");
+        if !taken {
+            continue;
+        }
+        for reason in ["placed files (1)", "symbols (1)"] {
+            assert_eq!(w.iter().map(|w| w.matches(reason).count()).sum::<usize>(), 1, "{what}, {reason}: {w:?}");
+        }
+        // Compare the bounds of paths with a drawn fill or stroke.
+        let mut boxes = vec![];
+        d.layers[0].children().unwrap()[1].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        let expected = [(18.0, 48.0, 22.0, 52.0), files[0]].map(|(x0, y0, x1, y1)| craft_geom::Rect::new(x0, y0, x1, y1));
+        assert_eq!(boxes, expected, "{what}: {w:?}");
+    }
+}
+
 /// With type asked for as outlines, a dynamic symbol whose instances all hide its type, at no opacity or
 /// without paint, keeps its type and its instances. One instance that shows the type, for want of an
 /// override or with one that leaves it on, has the symbol left out.
@@ -3128,12 +3496,7 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
     let outlined = on_type(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..unfilled.clone() });
     let placed = |x: u32, change: &Option<SymbolOverride>| {
         let instance = placed_symbol("Label", x, 50);
-        let Some(change) = change else { return instance };
-        let hex: String = serde_json::to_vec(&[change]).unwrap().iter().map(|b| format!("{b:02x}")).collect();
-        // An instance's dictionary comes before its state block, as an art state ends what follows an object.
-        let end = "9 () XW\n";
-        let record = instance.strip_suffix(end).expect("the instance's state block");
-        format!("{record}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n{end}", crate::ai_editing::OVERRIDES_KEY)
+        change.as_ref().map_or_else(|| instance.clone(), |change| with_overrides(&instance, std::slice::from_ref(change)))
     };
     let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
     let label = symbol_def("Label", &(yellow + &text_object(0)), 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
@@ -3173,6 +3536,116 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
             assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
         }
     }
+}
+
+/// With type asked for as outlines, a symbol whose type has neither a fill nor a stroke keeps its type
+/// and its instances, as the page draws nothing of the type. One whose type has a stroke alone is left
+/// out where it shows.
+#[test]
+fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
+    let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> >>";
+    let yellow = symbol_square(-2.0, -2.0, 2.0, 2.0).replace("0 1 1 0 1 0 0 Xa", "0 0 1 0 k");
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Label", &(yellow + &text_object(0)), 5));
+    let layers = layer("Art", true, &format!("{}\n{}", square(10, 10), placed_symbol("Label", 20, 50)));
+    let frame = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>".to_string();
+    for (what, style, stays) in
+        [("no paint", "/1 8.0 /56 false".to_string(), true), ("a stroke alone", format!("/1 8.0 /56 false /57 true /54 {black} /63 1.0"), false)]
+    {
+        let doc = document_of(std::slice::from_ref(&frame), &[story("Point\\r", &[0], "/0 0", &style)]);
+        let art = native_with_text(&format!("{defs}{layers}"), &doc);
+        // The square of the instance, and the outlines of "Point" where it is painted.
+        let mut page = pdf_part(10.0, 86.0);
+        let front = page.layers[0].id;
+        for bar in [Some((18.0, 48.0, 22.0, 52.0)), (!stays).then_some((27.0, 57.0, 40.0, 61.0))].into_iter().flatten() {
+            let bar = page_bar(&mut page, bar);
+            page.insert(Some(front), usize::MAX, bar).unwrap();
+        }
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
+        assert!(read, "{what}: {w:?}");
+        assert_eq!(symbol_names(&d), if stays { vec!["Label"] } else { vec![] }, "{what}: {w:?}");
+        assert_eq!(left_out_symbols(&w).len(), usize::from(!stays), "{what}: {w:?}");
+        let objects = d.layers[0].children().unwrap();
+        assert_eq!(objects.len(), 2, "{what}: {w:?}");
+        assert_eq!(matches!(objects[1].kind, NodeKind::SymbolInstance { .. }), stays, "{what}: {:?}", objects[1].kind);
+        if stays {
+            let mut texts = vec![];
+            symbol_texts(&d.symbols[0].art, &mut texts);
+            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
+        }
+    }
+}
+
+/// Symbol instance `instance` ([`placed_symbol`]) with VectorCraft's own entry of overrides, `changes`.
+/// Its dictionary comes before its state block, as an art state ends what follows an object.
+fn with_overrides(instance: &str, changes: &[vectorcraft_doc::SymbolOverride]) -> String {
+    let hex: String = serde_json::to_vec(changes).unwrap().iter().map(|b| format!("{b:02x}")).collect();
+    let end = "9 () XW\n";
+    let record = instance.strip_suffix(end).expect("the instance's state block");
+    format!("{record}%_/ArtDictionary :\n%_({hex}) /String ({}) ,\n%_;\n%_\n{end}", crate::ai_editing::OVERRIDES_KEY)
+}
+
+/// A static symbol with an instance that has overrides keeps the place of a text object whose story is
+/// blank, on the layers or in another symbol's art, so the change is on the type after it. Without
+/// overrides the blank one leaves.
+#[test]
+fn blank_type_keeps_its_place_in_a_static_symbol_with_overrides() {
+    let frames = ["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>"; 2].map(String::from);
+    let doc = document_of(&frames, &[story(" \\r", &[0], "/0 0", "/1 8.0"), story("Point\\r", &[1], "/0 0", "/1 8.0")]);
+    let label = symbol_def("Label", &(symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0) + &text_object(1)), 5);
+    let change = vectorcraft_doc::SymbolOverride { path: vec![2], opacity: Some(0.5), ..Default::default() };
+    let (plain, changed) = (placed_symbol("Label", 20, 50), with_overrides(&placed_symbol("Label", 20, 50), &[change]));
+    for (what, holder, body, kept) in [
+        ("no overrides", &plain, &plain, false),
+        ("overrides on the layers", &plain, &changed, true),
+        ("overrides in a symbol", &changed, &plain, true),
+    ] {
+        let defs = format!("%AI5_Begin_NonPrinting\n{label}{}%AI5_End_NonPrinting--\n", symbol_def("Holder", holder, 5));
+        let layers = layer("Art", true, &format!("{}\n{body}", square(10, 10)));
+        let (d, w) = crate::ai_alone(&private(&native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+        assert_eq!(symbol_names(&d), ["Label", "Holder"], "{what}: {w:?}");
+        let art = &d.symbols[0].art;
+        assert!(!d.symbols[0].dynamic, "{what}");
+        let children = art.children().unwrap();
+        assert_eq!(children.len(), if kept { 3 } else { 2 }, "{what}: {w:?}");
+        if !kept {
+            continue;
+        }
+        let part = vectorcraft_doc::symbol_overrides::part(art, &[2]).expect("the part");
+        assert!(matches!(&part.kind, NodeKind::Text(t) if t.plain_text() == "Point"), "{what}: {:?}", part.kind);
+    }
+}
+
+/// The changes that another app's instance of a dynamic symbol makes to type and to a path after it are on
+/// those objects of the symbol read, also when a blank text object is before them.
+#[test]
+fn an_instances_changes_to_type_and_to_a_path_after_it_are_on_them() {
+    let frames = ["<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>"; 2].map(String::from);
+    let doc = document_of(&frames, &[story(" \\r", &[0], "/0 0", "/1 8.0"), story("Point\\r", &[1], "/0 0", "/1 8.0")]);
+    let id = |id: &str| format!("%_/ArtDictionary :\n%_({id}) /String (AI19SymbolIDKey) ,\n%_;\n%_\n");
+    let square = symbol_square(-2.0, -2.0, 2.0, 2.0);
+    let art = format!("{}{}{}{square}{}", text_object(0), text_object(1), id("Type"), id("Square"));
+    let label = symbol_def("Label", &art, 5).replace("%_5 /Int", "%_1 /Bool (AI19SymbolAppearanceOverride) ,\n%_5 /Int");
+    let style = |name: &str, ops: &str| format!("/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{ops}/Paint ;\n/Def ;\n");
+    let styles = style("(Anon 1)", "0 0 0 2 0 Xy\n0 0 Xd\n") + &style("(Anon 2)", "1 0 1 0 0 1 0 Xa\n0 1 Xd\n");
+    let changes = [("Type", "(Anon 1)"), ("Square", "(Anon 2)")].map(|(id, style)| format!("%_/GObjRef : ({style}) /ArtStyle ; ({id}) ,\n")).concat();
+    let end = "9 () XW\n";
+    let placed = placed_symbol("Label", 20, 50)
+        .replace(end, &format!("%_/ArtDictionary :\n%_/Dictionary :\n{changes}%_; (AI19SymbolAppearanceMap) ,\n%_;\n%_\n{end}"));
+    let defs = format!("%AI9_BeginArtStyles\n{styles}%AI9_EndArtStyles\n%AI5_Begin_NonPrinting\n{label}%AI5_End_NonPrinting--\n");
+    let layers = layer("Art", true, &format!("{}\n{placed}", self::square(10, 10)));
+    let (d, w) = crate::ai_alone(&private(&native_with_text(&format!("{defs}{layers}"), &doc))).unwrap();
+    assert!(!w.iter().any(|w| w == crate::import::ai::INSTANCE_CHANGES_LEFT_OUT), "{w:?}");
+    let instance = d.layers[0].children().unwrap().last().unwrap();
+    let overrides = &instance.extras().symbol_overrides;
+    assert_eq!(overrides.len(), 2, "{w:?}");
+    let mut drawn = Node::clone(&d.symbols[0].art);
+    vectorcraft_doc::symbol_overrides::apply(&mut drawn, overrides);
+    let [blank, text, path] = drawn.children().unwrap().as_slice() else { panic!("three objects: {drawn:?}") };
+    assert_eq!((blank.children().map(|c| c.len()), blank.opacity), (Some(0), 1.0));
+    assert!(matches!(&text.kind, NodeKind::Text(t) if t.plain_text() == "Point") && text.opacity == 0.0, "{text:?}");
+    assert_eq!(path.opacity, 1.0);
+    let fill = |n: &Node| n.appearance.fill().map(|f| f.paint.clone());
+    assert_ne!(fill(path), fill(&d.symbols[0].art.children().unwrap()[2]), "the instance's own fill");
 }
 
 /// A text object of a dynamic symbol whose story is blank leaves an empty group, so the overrides of an
@@ -3235,6 +3708,140 @@ fn symbols_with_type_asked_for_as_outlines_are_left_out_where_they_show() {
     let notes = left_out_symbols(&w);
     assert_eq!(notes.len(), 1, "{w:?}");
     assert!(notes[0].ends_with("(Outer, Tag)"), "{w:?}");
+}
+
+/// The type in the symbols of a Large Canvas copy is made at its art's scale, as the layers' type is,
+/// whether the file gives that scale before the symbols' definitions or after them: ten times the
+/// size, place and frame it has in the data.
+#[test]
+fn type_in_a_large_canvas_symbol_is_made_at_the_arts_scale() {
+    let spare = layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let layers = layer("Back", true, &square(10, 10)) + &spare;
+    let defs = typed_symbol_defs();
+    let scale = "%AI24_LargeCanvasScale: 10\n";
+    let text = symbol_text_document(false);
+    for (what, art) in [
+        ("before the definitions", native_with_text(&format!("{scale}{defs}{layers}"), &text)),
+        ("after the definitions", native_with_text(&format!("{defs}{scale}{layers}"), &text)),
+    ] {
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{what}: {notes:?}");
+        let mut texts = vec![];
+        symbol_texts(&d.symbols[0].art, &mut texts);
+        let [point, area] = &texts[..] else { panic!("{what}: {notes:?}") };
+        assert_eq!((point.plain_text(), area.plain_text()), ("Point".into(), "Area type".into()), "{what}");
+        assert_eq!([point, area].map(|t| t.runs[0].style.size), [80.0, 80.0], "{what}");
+        let [a, .., e, f] = point.xf.as_coeffs();
+        assert!((a - 1.0).abs() < 1e-6 && (e - 50.0).abs() < 1e-6 && (f - 120.0).abs() < 1e-6, "{what}: {:?}", point.xf);
+        let vectorcraft_doc::TextKind::Area { frame } = &area.kind else { panic!("{what}: {:?}", area.kind) };
+        let b = area.xf.transform_rect_bbox(frame.bounds().unwrap());
+        assert!(
+            (b.x0 - 100.0).abs() < 1e-6 && (b.y0 - 200.0).abs() < 1e-6 && (b.x1 - 500.0).abs() < 1e-6 && (b.y1 - 400.0).abs() < 1e-6,
+            "{what}: {b:?}"
+        );
+        // The square beside them is as much larger.
+        let square = d.symbols[0].art.children().unwrap()[0].geometric_bounds().unwrap();
+        assert!((square.width() - 40.0).abs() < 1e-6, "{what}: {square:?}");
+    }
+}
+
+/// Type in a symbol that the large canvas scale takes past the coordinates or the longest gutter a
+/// document has leaves out the symbol, the symbols that show it and their hidden instances, with
+/// notes. The same type is read where the data is at its own size.
+#[test]
+fn a_large_canvas_symbol_with_type_past_the_ranges_leaves_out_its_hidden_instances() {
+    let spare = layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10)) + &spare;
+    for (from, to) in [("1 0 0 1 5 12 ]", "1 0 0 1 800000 12 ]"), ("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>")] {
+        let plain = symbol_text_document(false);
+        let text = plain.replacen(from, to, 1);
+        assert_ne!(text, plain, "{to}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&body, &text))).unwrap();
+        assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{to}: {notes:?}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+        assert_eq!(names(&d), ["Back", "Spare"], "{to}: {notes:?}");
+        assert_eq!(symbol_names(&d), ["Dot"], "{to}: {notes:?}");
+        assert_eq!(kinds(&d.layers[1]), Vec::<&str>::new(), "{to}: {notes:?}");
+        assert_eq!(left_out_symbols(&notes), [format!("{SYMBOLS_LEFT_OUT} (Outer, Tag)")], "{to}: {notes:?}");
+        assert!(notes.iter().any(|n| n == "hidden layers have art this can't read (symbols), left out of them"), "{to}: {notes:?}");
+    }
+}
+
+/// In an EPS, an instance that shows a large canvas symbol whose type isn't made, because it is past
+/// the ranges, comes in as the page's art, on its own and in a group. A hidden one is left out with a
+/// note. When the text document doesn't have the type's story, nothing says where the type draws, so
+/// the page's art comes in on the layers instead of theirs. Without a page the file isn't read when one shows.
+#[test]
+fn instances_of_a_large_canvas_symbol_with_unmade_type_come_in_as_the_pages_art() {
+    // 10 art units for the page's 100 points. Tag's square is 4 units across, so the instance about
+    // (5, 5) draws in the page's 30 30 70 70.
+    let instance = "/SymbolInstance :\n(Tag) /SymbolRef ,\n1 0 0 -1 5 5 /RTransformMatrix\n;\n9 () XW\n";
+    let back = layer("Back", true, "0 0 1 0 k\n1 1 m\n1.4 1 L\n1.4 1.4 L\n1 1.4 L\nf");
+    let page = format!("{} 0 1 1 0 setcmykcolor 30 30 moveto 70 30 lineto 70 70 lineto 30 70 lineto closepath fill", page_square(10, 10));
+    let file = |defs: &str, layers: &str, text: &str| {
+        native_with_text(&format!("{defs}{layers}"), text)
+            .replace("0 0 100 100", "0 0 10 10")
+            .replace("%AI3_TemplateBox: 50 50 50 50\n", "%AI3_TemplateBox: 5 5 5 5\n%AI24_LargeCanvasScale: 10\n")
+    };
+    let (defs, plain) = (typed_symbol_defs(), symbol_text_document(false));
+    let wide = plain.replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>", 1);
+    let no_story = defs.replacen("\n0 /StoryIndex", "\n9 /StoryIndex", 1);
+    assert!(wide != plain && no_story != defs);
+    for (what, defs, text, placed) in [("past the ranges", &defs, &wide, true), ("no story", &no_story, &plain, false)] {
+        for (how, body) in [("alone", instance.to_string()), ("in a group", os1_group(instance))] {
+            let what = format!("{what}, {how}");
+            let art = file(defs, &(back.clone() + &layer("Sign", true, &body) + &layer("Spare", false, instance)), text);
+            let r = import(&eps(&page, &art)).unwrap();
+            let d = &r.document;
+            let e = crate::ai_alone(&private(&art)).err().unwrap_or_default();
+            assert!(e.contains(SYMBOL_TYPE_UNREAD), "{what}: {e}");
+            if !placed {
+                // The page's art is on the layers that draw it, and the hidden one comes in empty.
+                assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
+                assert_eq!([0, 1, 2].map(|i| d.layers[i].children().unwrap().len()), [1, 1, 0], "{what}: {:?}", r.warnings);
+                // Each square of the page, y down.
+                for (i, want) in [(0, [10.0, 86.0, 14.0, 90.0]), (1, [30.0, 30.0, 70.0, 70.0])] {
+                    let b = d.layers[i].visual_bounds().unwrap();
+                    let off = [b.x0, b.y0, b.x1, b.y1].iter().zip(want).map(|(got, want)| (got - want).abs()).fold(0.0, f64::max);
+                    assert!(off < 1e-3, "{what}, layer {i}: {b:?}");
+                }
+                let note = format!("{HOLD_EPS_ART}{EPS_LEFT_EMPTY}");
+                assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(&note)), "{what}: {:?}", r.warnings);
+                continue;
+            }
+            assert_eq!(names(d), ["Back", "Sign", "Spare"], "{what}: {:?}", r.warnings);
+            assert_eq!(symbol_names(d), ["Dot"], "{what}: {:?}", r.warnings);
+            assert_eq!([1, 2].map(|i| kinds(&d.layers[i])), [vec!["group[1]"], vec![]], "{what}: {:?}", r.warnings);
+            let b = d.layers[1].children().unwrap()[0].visual_bounds().unwrap();
+            assert!([b.x0 - 30.0, b.y0 - 30.0, b.x1 - 70.0, b.y1 - 70.0].iter().map(|v| v.abs()).fold(0.0, f64::max) < 1e-3, "{what}: {b:?}");
+            for note in ["symbols (1): they came in as the page's art", "hidden layers have art this can't read (symbols)"] {
+                assert!(r.warnings.iter().any(|w| w.contains(note)), "{what}: {note}: {:?}", r.warnings);
+            }
+        }
+    }
+}
+
+/// A gutter that reaches the document's limit at the canvas scale is kept.
+#[test]
+fn a_large_canvas_symbols_gutter_at_the_limit_is_read() {
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10));
+    let text = symbol_text_document(false).replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1000 >>", 1);
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+    assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{notes:?}");
+    let mut texts = vec![];
+    symbol_texts(&d.symbols[0].art, &mut texts);
+    assert!(texts.iter().any(|t| t.plain_text() == "Area type" && t.area.gutter == 10_000.0), "{notes:?}");
+}
+
+/// The layers and other definitions stay when they place neither the unread symbol nor its users.
+#[test]
+fn unused_large_canvas_symbol_type_past_the_ranges_is_left_out() {
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10));
+    let text = symbol_text_document(false).replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>", 1);
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+    assert_eq!(names(&d), ["Back"], "{notes:?}");
+    assert_eq!(symbol_names(&d), ["Dot"], "{notes:?}");
+    assert_eq!(left_out_symbols(&notes), [format!("{SYMBOLS_LEFT_OUT} (Outer, Tag)")], "{notes:?}");
 }
 
 /// The name of a text slot in a symbol's art goes on the text made for that slot.
@@ -4410,7 +5017,7 @@ fn ai_variable_library_pdf_fallback() {
     // The objects the library binds aren't those of the page: none is bound, and the note counts
     // the library's three bindings.
     let bindings = "the file's variable bindings weren't all read (bindings skipped: 3): those objects aren't bound to their variables".to_string();
-    assert!(r.warnings.contains(&bindings), "{:?}", r.warnings);
+    assert!(r.warnings.contains(&bindings) && crate::is_loss(&bindings), "{:?}", r.warnings);
     assert!(r.document.variables.bindings.is_empty());
     let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&bindings), "{warnings:?}");
@@ -4630,11 +5237,9 @@ fn a_story_id_another_object_has_too_binds_neither() {
     assert!(r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
 }
 
-/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
-/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
-/// type binds the group, so showing it shows the type; a text variable still binds the type.
-#[test]
-fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+/// A file opened without a page with hidden (`1 Xw`), locked (`1 A`) type that keeps the drawn look of its
+/// style, at `opacity`. The visibility variable "v_shown" and the text variable "v_text" are bound to the type.
+fn hidden_styled_type_with_variables(opacity: f64) -> (Document, Vec<String>) {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
     let declare = |name: &str, t: &str| {
         let uid = "/XMLUIDREF : (type_x5F_1) ;";
@@ -4646,12 +5251,35 @@ fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
     let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
     let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
-    // The look at half opacity; the type hidden (`1 Xw`) and locked (`1 A`), with its XML id.
-    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let look = format!("0 Ae\nu\n{copy}{drawing}\nU\n0 {opacity} 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
     let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
     let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
     let art = native_with_text(&(library + &layer("Art", true, &styled)), &doc);
-    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    crate::ai_alone(&private(&art)).unwrap()
+}
+
+/// Hidden, locked type whose opaque drawn look stays beside it is bound to a visibility variable with that
+/// look, so showing it shows both; a text variable binds the type alone.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_opaque_look_beside_it_too() {
+    let (d, notes) = hidden_styled_type_with_variables(1.0);
+    let a = d.layers[0].children().unwrap();
+    let [look, text] = a.as_slice() else { panic!("the look and the type: {a:#?} {notes:?}") };
+    assert!(matches!((&look.kind, &text.kind), (NodeKind::Group { .. }, NodeKind::Text(_))), "{a:#?}");
+    assert_eq!([look, text].map(|n| (n.visible, n.locked)), [(false, true); 2], "{notes:?}");
+    let mut both = vec![look.id, text.id];
+    both.sort_unstable();
+    assert_eq!(d.variables.objects_of("v_shown"), both, "{notes:?}");
+    assert_eq!(d.variables.objects_of("v_text"), [text.id], "{notes:?}");
+}
+
+/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
+/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
+/// type binds the group, so showing it shows the type; a text variable still binds the type.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+    let (d, notes) = hidden_styled_type_with_variables(0.5);
     let a = d.layers[0].children().unwrap();
     let [group] = a.as_slice() else { panic!("one group of the look and the type: {a:#?} {notes:?}") };
     assert!(matches!(group.kind, NodeKind::Group { .. }) && !group.visible && group.locked, "{group:#?}");
@@ -5904,6 +6532,39 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
 }
 
+/// `art` with its text document's `/RulerOrigin`, the canvas point (`x`, `y`) of the art's origin.
+fn with_ruler_origin(art: &str, (x, y): (f64, f64)) -> String {
+    art.replacen("\n%AI11_EndTextDocument", &format!("\n{x} {y} /RulerOrigin ,\n;\n%AI11_EndTextDocument"), 1)
+}
+
+/// In a file saved for versions 11 to 13 whose artboard was resized, the template box is round the artboard as
+/// it is, and the text document is laid out about the canvas as it was: type on a layer, in an opacity mask and
+/// in a pattern's tile goes where the text document's own origin puts it, with a page and without.
+#[test]
+fn type_goes_where_its_text_documents_origin_puts_it() {
+    // The text document's canvas is 7 points to the right of the template box's and 420 further down.
+    let frames = [point_frame(30.0 + 7.0, 40.0 - 420.0), area_frame(10.0 + 7.0, 20.0 - 420.0, 60.0 + 7.0, 40.0 - 420.0)];
+    let stories = [story("Point\\r", &[0], "/0 0", "/1 8.0"), story("Area type\\r", &[1], "/0 0", "/1 8.0")];
+    let spare = words_square(20, 20) + &text_object(0) + &text_object(1) + &masked_by(&text_object(0));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare);
+    let art = native_with_text(&format!("{}{layers}", typed_tile(&text_object(0))), &document_of(&frames, &stories));
+    let art = with_ruler_origin(&art, (8141.5 + 7.0, 8241.5 + 420.0));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let (alone, notes) = crate::ai_alone(&private(&art)).unwrap();
+    for (d, notes) in [(&r.document, &r.warnings), (&alone, &notes)] {
+        let [layer, masks, tiles] = [text_of(&d.layers[1]).into_iter().cloned().collect(), mask_texts(d), tile_texts(d)];
+        assert_eq!((layer.len(), masks.len(), tiles.len()), (2, 1, 1), "{notes:?}");
+        // The page is 100 points high, and a tile's space has its origin at the art's.
+        for (text, y) in [(&layer[0], 60.0), (&masks[0], 60.0), (&tiles[0], -40.0)] {
+            let [.., e, f] = text.xf.as_coeffs();
+            assert!((e - 30.0).abs() < 1e-6 && (f - y).abs() < 1e-6, "{:?} at {:?}, not (30, {y})", text.plain_text(), text.xf);
+        }
+        let vectorcraft_doc::TextKind::Area { frame } = &layer[1].kind else { panic!("area type: {:?}", layer[1].kind) };
+        let b = layer[1].xf.transform_rect_bbox(frame.bounds().unwrap());
+        assert!((b.x0 - 10.0).abs() < 1e-6 && (b.y0 - 60.0).abs() < 1e-6, "{b:?}");
+    }
+}
+
 /// Text of an older format version that was never updated opens as type from the art that stands
 /// for it, with the paths beside it, and each text object has its own story.
 #[test]
@@ -6005,6 +6666,33 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
         assert_eq!(catalog[1].attrs.get(key), Some(&expected));
     }
     assert!(text[1].runs[0].style.style_name.is_none());
+
+    let long = "x".repeat(300);
+    let with_long_font = doc.replacen("(Helvetica) >> >> >>", &format!("(Helvetica) >> >> >> << /0 << /0 << /0 ({long}) >> >> >>"), 1);
+    for (character, paragraph) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut doc = with_long_font.clone();
+        if character {
+            doc = doc.replacen("(Title) /5 0 /6 << /0 0", "(Title) /5 0 /6 << /0 1", 1);
+        }
+        if paragraph {
+            let styles = "/6 << /0 [ << /0 << /0 (Normal) >> >> << /0 << /0 (Heading) /5 << /32 << /0 1 >> >> >> >> ] >>";
+            doc = doc.replacen("/8 << /0 [", &format!("{styles} /8 << /0 ["), 1);
+        }
+        while ascii85(doc.as_bytes()).len() % 60 == 1 {
+            doc.push('\n');
+        }
+        let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+        let runs: Vec<_> =
+            text_of(&result.document.layers[1]).into_iter().flat_map(|text| text.runs.iter().map(|run| run.style.font_family.as_str())).collect();
+        assert_eq!(runs, [text[0].runs[0].style.font_family.as_str(), text[1].runs[0].style.font_family.as_str()]);
+        let kept = serde_json::json!("x".repeat(256));
+        let title = result.document.char_styles.iter().find(|style| style.name == "Title").unwrap();
+        assert_eq!(title.attrs.get("font_family") == Some(&kept), character);
+        let heading = result.document.para_styles.iter().find(|style| style.name == "Heading");
+        assert_eq!(heading.and_then(|style| style.char_attrs.get("font_family")), paragraph.then_some(&kept));
+        let notes = result.warnings.iter().filter(|w| w.as_str() == super::ai::FONT_NAMES_CUT).count();
+        assert_eq!(notes, usize::from(character || paragraph), "{:?}", result.warnings);
+    }
 }
 
 /// A named character style whose fill is linked to a swatch keeps the link. Without room for it the
@@ -6157,29 +6845,30 @@ fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::Text
 
 /// A paragraph style that only type in a symbol's art links is defined at the scale that type has in
 /// the symbol, so the linked paragraph has no overrides. In a large canvas file VectorCraft wrote,
-/// whose symbols are at their own size, the canvas's scale isn't part of it.
+/// whose symbols are at their own size, the style is in the units of the canvas, ten times as large,
+/// and the paragraph keeps its own values.
 #[test]
 fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &text_object(0), 5));
     let layers = layer("Back", true, &square(10, 10))
         + &layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
-    let check = |d: &Document, space: (f64, f64), what: &str| {
+    let check = |d: &Document, defined: f64, what: &str| {
         let mut texts = vec![];
         symbol_texts(&d.symbols[0].art, &mut texts);
         assert_eq!(texts.len(), 1, "{what}");
         let para = &texts[0].para;
-        assert_eq!((para.left_indent, para.space_before), space, "{what}");
+        assert_eq!((para.left_indent, para.space_before), (16.0, 6.0), "{what}");
         let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-        assert_eq!(heading.attrs, set_by_heading(para.left_indent), "{what}");
+        assert_eq!(heading.attrs, set_by_heading(defined), "{what}");
     };
     let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    check(&r.document, (16.0, 6.0), "a frame at twice its size");
+    check(&r.document, 16.0, "a frame at twice its size");
     let head = format!("%%Creator: {}\n%AI24_LargeCanvasScale: 10\n%%BoundingBox", crate::ai_editing::CREATOR_TEXT);
     let large = art.replacen("%%BoundingBox", &head, 1);
     let (d, notes) = crate::ai_alone(&private(&large)).unwrap();
     assert!(d.artboards[0].rect.width() > 900.0, "the art is at the large canvas scale: {notes:?}");
-    check(&d, (16.0, 6.0), "a large canvas file");
+    check(&d, 80.0, "a large canvas file");
 }
 
 /// A paragraph style that only type in an opacity mask links is defined at that type's scale, so the
@@ -6470,17 +7159,295 @@ fn advance(face: &vectorcraft_text::FontFace, c: char) -> f64 {
     face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em()
 }
 
-/// The version of the face that type from the text document of a `.ai` whose font record is
+/// The face that type from the text document of a `.ai` whose font record is
 /// `record` (in place of `/0 (Helvetica)`) is set in, its layers read alone with `widths`, the
 /// widths its PDF part gives the characters of its fonts.
-fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+fn face_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> std::sync::Arc<vectorcraft_text::FontFace> {
     let doc = text_document(&[("Hamburg\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("/0 (Helvetica)", record, 1);
     let file = private(&native_with_text(&layer("Art", true, &text_object(0)), &doc));
     let names = crate::NameEncoding::default();
     let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, widths) else { panic!("{record}: opened with the page") };
     let texts = text_of(&d.layers[0]);
     assert_eq!(texts.len(), 1, "{record}: {notes:?}");
-    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap().version.clone()
+    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap()
+}
+
+fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+    face_on_page(record, widths).version.clone()
+}
+
+/// Two installed faces answer to the same spelling and version, but set the text at
+/// different widths. The PDF widths can tell them apart only with a unique match: the
+/// first face stays when neither has the widths, or when both do.
+#[test]
+fn same_version_aliases_use_the_page_widths_without_displacing_an_exact_name() {
+    install(&[(true, ("Twin Width A", "Regular", "1.0", "Twin-WidthReg")), (false, ("Twin Width B", "Regular", "1.0", "TwinWidth-Reg"))]);
+    let name = "TwinWidthReg";
+    let installed = vectorcraft_text::FontDb::global().postscript_faces(name);
+    let on = |n: &str, widths| face_on_page(&format!("/0 ({n}) /5 (1.0)"), widths).postscript_name();
+    let first = on(name, Default::default());
+    let other = installed.iter().find(|f| f.postscript_name() != first).unwrap();
+    let widths = |n: &str| page_widths(n, "Hamburg", |c| advance(other, c));
+    assert_eq!(on(name, widths(name)), other.postscript_name());
+    assert_eq!(on(&first, widths(&first)), first);
+    assert_eq!(on(name, page_widths(name, "Hamburg", |_| 1.)), first);
+
+    // A second alias with the same advances makes the evidence ambiguous.
+    let inter = other.postscript_name() == "Twin-WidthReg";
+    install(&[(inter, ("Twin Width C", "Regular", "1.0", "Twin-Width-Reg"))]);
+    assert_eq!(on(name, widths(name)), on(name, Default::default()));
+
+    // The first face and exactly one later alias set the page's widths.
+    install(&[(!inter, ("Twin Width D", "Regular", "1.0", "Twin--Width-Reg"))]);
+    let first_face = installed.iter().find(|f| f.postscript_name() == first).unwrap();
+    assert_eq!(on(name, page_widths(name, "Hamburg", |c| advance(first_face, c))), first);
+}
+
+/// Fonts of two families can share one exact PostScript name and version. The one that alone sets
+/// the page's characters at their widths is taken, and the first one when neither does.
+#[test]
+fn fonts_of_one_exact_name_and_version_are_told_apart_by_the_page_widths() {
+    let name = "ExactTwin-Regular";
+    install(&[(true, ("Exact Twin A", "Regular", "1.0", name)), (false, ("Exact Twin B", "Regular", "1.0", name))]);
+    let installed = vectorcraft_text::FontDb::global().postscript_faces(name);
+    assert_eq!(installed.len(), 2);
+    let family = |widths| face_on_page(&format!("/0 ({name}) /5 (1.0)"), widths).family.clone();
+    for face in &installed {
+        assert_eq!(family(page_widths(name, "Hamburg", |c| advance(face, c))), face.family);
+    }
+    assert_eq!(family(page_widths(name, "Hamburg", |_| 1.0)), installed[0].family);
+}
+
+/// The document face fits the widths, but its family, style, and version select an installed face.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_width_match_must_resolve_to_the_same_face() {
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+    let db = FontDb::with_font_dirs(vec![]);
+    let dir = vectorcraft_testkit::TempDir::new("alias-document-face");
+    let path = dir.join("document.ttf");
+    let name = "PageTwin-Regular";
+    let version = "1.0";
+    let family = "Document Width Twin";
+    assert_eq!(db.add_font(named_copy(true, ("Page Width Twin", "Regular", version, name)).unwrap()), 1);
+    assert_eq!(db.add_font(named_copy(true, (family, "Regular", version, "DocumentWidthTwin-Regular")).unwrap()), 1);
+    std::fs::write(&path, named_copy(false, (family, "Regular", version, name)).unwrap()).unwrap();
+    let read = db.read_unloaded_file(&path, u64::MAX);
+    let document = read.faces[0].clone();
+    assert!(db.use_document_fonts(1, read.faces));
+    let first = db.find_postscript(name).unwrap();
+    let widths = "Hamburg".chars().map(|c| (c, advance(&document, c) as f32)).collect();
+    assert!(db.postscript_candidates(name).is_complete(&db));
+    let chosen = super::text::postscript_face_in(&db, name, Some(version), Some(&widths)).unwrap();
+    assert_eq!(chosen.id(), first.id());
+}
+
+/// A second alias that fits can be just past the lookup limit. Installing a full
+/// list of test faces can take over 0.1 s in debug. Share them across the three cases.
+#[test]
+fn a_full_alias_list_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::FontDb;
+    let limit = FontDb::MAX_POSTSCRIPT_FACES;
+    let add = |i: usize, inter| {
+        let family = format!("Limited Width {i}");
+        let alias = format!("Limited{}WidthReg", "-".repeat(i + 1));
+        install(&[(inter, (&family, "Regular", "1.0", &alias))]);
+    };
+    // Only the second face sets the page's widths while the list is still short.
+    for i in 0..limit - 1 {
+        add(i, i == 1);
+    }
+    let name = "LimitedWidthReg";
+    let record = "/0 (LimitedWidthReg) /5 (1.0)";
+    let previous = face_on_page(record, Default::default()).postscript_name();
+    let fitting = FontDb::global().postscript_faces(name)[1].clone();
+    let chosen = || face_on_page(record, page_widths(name, "Hamburg", |c| advance(&fitting, c))).postscript_name();
+    assert_ne!(previous, fitting.postscript_name());
+    assert_eq!(chosen(), fitting.postscript_name());
+
+    add(limit - 1, false);
+    let at_limit = chosen();
+    add(limit, true);
+    assert_eq!(chosen(), previous);
+    assert_eq!(at_limit, previous);
+}
+
+/// The family limit can hide a second match even when an unreadable file leaves
+/// fewer faces than the limit. Scanning and loading the test fonts can take over 0.1 s.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_short_face_list_from_a_capped_family_scan_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+    let dir = vectorcraft_testkit::TempDir::new("alias-limit");
+    let limit = FontDb::MAX_POSTSCRIPT_FACES;
+    let name = "CappedWidthReg";
+    let path = |i| dir.join(format!("{i:02}.ttf"));
+    for i in 0..=limit {
+        let family = format!("Capped Width {i:02}");
+        let alias = format!("Capped{}WidthReg", "-".repeat(i + 1));
+        let font = named_copy(i == 1 || i == limit, (&family, "Regular", "1.0", &alias)).unwrap();
+        std::fs::write(path(i), font).unwrap();
+    }
+    let db = FontDb::with_font_dirs((0..=limit).map(path).collect());
+    let first = db.find_postscript(name).unwrap();
+    // The catalog already includes the file, but loading it will now fail.
+    std::fs::remove_file(path(2)).unwrap();
+    let faces = db.postscript_faces(name);
+    assert_eq!(faces.len(), limit - 1);
+    let widths = "Hamburg".chars().map(|c| (c, advance(&faces[1], c) as f32)).collect();
+    let chosen = super::text::postscript_face_in(&db, name, Some("1.0"), Some(&widths)).unwrap();
+    assert_eq!(chosen.family, first.family);
+}
+
+/// A family can be marked as scanned even when just one of its files loaded.
+/// Scanning and loading the test fonts can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_partly_loaded_alias_family_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+    let dir = vectorcraft_testkit::TempDir::new("alias-file");
+    let regular = dir.join("regular.ttf");
+    let bold = dir.join("bold.ttf");
+    let name = "Partial---Reg";
+    let font = |style, alias| named_copy(false, ("Partial B", style, "1.0", alias)).unwrap();
+    std::fs::write(&regular, font("Regular", "Partial-Reg")).unwrap();
+    std::fs::write(&bold, font("Bold", "Partial--Reg")).unwrap();
+    let db = FontDb::with_font_dirs(vec![regular, bold.clone()]);
+    db.add_font(named_copy(true, ("Partial A", "Regular", "1.0", "PartialReg")).unwrap());
+    let first = db.find_postscript(name).unwrap();
+    assert!(db.catalog().faces().iter().any(|f| f.path.as_ref() == Some(&bold)));
+    std::fs::remove_file(bold).unwrap();
+    let faces = db.postscript_faces(name);
+    assert_eq!(faces.len(), 2);
+    let widths = "Hamburg".chars().map(|c| (c, advance(&faces[1], c) as f32)).collect();
+    let chosen = super::text::postscript_face_in(&db, name, Some("1.0"), Some(&widths)).unwrap();
+    assert_eq!(chosen.family, first.family);
+}
+
+/// Varitest Sans's default instance answers to Normal as well as Regular.
+/// Building the variable test font can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unloaded_default_instance_can_also_match_the_page_widths() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{VARIABLE_FAMILY, named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("alias-instance");
+    let file = dir.join("variable.ttf");
+    std::fs::write(&file, variable_font().unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![file]);
+    let name = "VaritestSans---Normal";
+    let v = "Version 1.000";
+    db.add_font(named_copy(true, ("Instance A", "Regular", v, "VaritestSansNormal")).unwrap());
+    db.add_font(named_copy(false, ("Instance B", "Regular", v, "VaritestSans--Normal")).unwrap());
+    let first = db.find_postscript(name).unwrap();
+    let fitting = db.face("Instance B", "Regular").unwrap();
+    let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+    let chosen = || super::text::postscript_face_in(&db, name, Some(v), Some(&widths)).unwrap();
+    let before = chosen();
+    db.face(VARIABLE_FAMILY, "Regular").unwrap();
+    assert_eq!(db.postscript_faces(name).len(), 3);
+    assert_eq!(chosen().family, first.family);
+    assert_eq!(before.family, first.family);
+}
+
+/// Unread family files and variable files that could match share the metadata budget.
+/// Scanning the copies of the test font can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_variable_font_lookup_respects_the_file_budget() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("alias-files");
+    let variable = variable_font().unwrap();
+    let choose = |variable_count, family_count, prefix: &str| {
+        let mut paths = (0..variable_count).map(|i| dir.join(format!("{i}.ttf"))).collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, &variable).unwrap();
+        }
+        let copy = named_copy(false, ("Budget B", "Regular", "1.0", &format!("{prefix}-Reg"))).unwrap();
+        for i in 0..family_count {
+            let path = dir.join(format!("family-{i}.ttf"));
+            std::fs::write(&path, &copy).unwrap();
+            paths.push(path);
+        }
+        let db = FontDb::with_font_dirs(paths);
+        db.add_font(named_copy(true, ("Budget A", "Regular", "1.0", &format!("{prefix}Reg"))).unwrap());
+        db.add_font(copy);
+        let fitting = db.face("Budget B", "Regular").unwrap();
+        let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+        let chosen = super::text::postscript_face_in(&db, &format!("{prefix}--Reg"), Some("1.0"), Some(&widths)).unwrap();
+        chosen.family.clone()
+    };
+    let limit = FontDb::MAX_POSTSCRIPT_FACES;
+    assert_eq!(choose(1, 0, "Budget"), "Budget B");
+    assert_eq!(choose(limit + 1, 0, "Budget"), "Budget B");
+    assert_eq!(choose(limit, 0, "VaritestSans"), "Budget B");
+    assert_eq!(choose(limit + 1, 0, "VaritestSans"), "Budget A");
+    assert_eq!(choose(limit - 1, 1, "VaritestSans"), "Budget B");
+    assert_eq!(choose(limit - 1, 2, "VaritestSans"), "Budget A");
+}
+
+/// Loading the same font from a file after its bytes adds no face or path.
+/// A missing file still cannot be vouched for by a family and style alone.
+/// Preparing and scanning the copies can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cataloged_alias_already_loaded_from_bytes_can_win_on_widths() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{VARIABLE_FAMILY, named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("alias-bytes");
+    let file = dir.join("b.ttf");
+    let v = "Version 1.000";
+    let choose = |bytes: &[u8], family, remove| {
+        std::fs::write(&file, bytes).unwrap();
+        let db = FontDb::with_font_dirs(vec![file.clone()]);
+        db.add_font(named_copy(true, ("Memory A", "Regular", v, "VaritestSansRegular")).unwrap());
+        db.add_font(bytes.to_vec());
+        assert!(db.catalog().faces().iter().any(|f| f.path.as_ref() == Some(&file)));
+        if remove {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let fitting = db.face(family, "Regular").unwrap();
+        let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+        super::text::postscript_face_in(&db, "VaritestSans---Regular", Some(v), Some(&widths)).unwrap().family.clone()
+    };
+    let bytes = named_copy(false, ("Memory B", "Regular", v, "VaritestSans-Regular")).unwrap();
+    assert_eq!(choose(&bytes, "Memory B", true), "Memory A");
+    assert_eq!(choose(&bytes, "Memory B", false), "Memory B");
+    // Named instances from the same file need not match the requested name.
+    assert_eq!(choose(&variable_font().unwrap(), VARIABLE_FAMILY, false), VARIABLE_FAMILY);
+}
+
+/// The generated default name can already be in the result through an in-memory
+/// face. Another version with the same family and style does not represent it.
+/// Building the variable font can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_instance_loaded_from_bytes_must_also_match_the_version() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{VARIABLE_FAMILY, named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("instance-bytes");
+    let file = dir.join("alias.ttf");
+    let font = variable_font().unwrap();
+    std::fs::write(&file, &font).unwrap();
+    let choose = |version| {
+        let db = FontDb::with_font_dirs(vec![file.clone()]);
+        db.add_font(named_copy(true, ("Version A", "Regular", version, "VaritestSansNormal")).unwrap());
+        db.add_font(named_copy(false, (VARIABLE_FAMILY, "Regular", version, "VaritestSans--Normal")).unwrap());
+        let fitting = db.face(VARIABLE_FAMILY, "Regular").unwrap();
+        let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+        super::text::postscript_face_in(&db, "VaritestSans---Normal", Some(version), Some(&widths)).unwrap().family.clone()
+    };
+    assert_eq!(choose("Version 2.000"), "Version A");
+    assert_eq!(choose("Version 1.000"), VARIABLE_FAMILY);
 }
 
 /// Two installed copies of one font can share its PostScript name, family and style, and differ
@@ -6908,10 +7875,12 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     let styles = [
         simple("Anon 1", &pattern("1 0 0 1 0 0")),
         simple("Anon 2", &pattern("2 0 0 2 10 20")),
-        // Styles that give no pattern: one the file doesn't define, a matrix that doesn't place, no
-        // name, a colour after the pattern, a colour, a gradient.
+        // Styles that give no pattern: one the file doesn't define, no name, a colour after the
+        // pattern, a colour, a gradient. "Anon 4" gives a pattern whose matrix flattens its tile to a
+        // point, with which it paints nothing.
+        // GUARDS: type in such a pattern came in black.
         simple("Anon 3", "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p"),
-        simple("Anon 4", &pattern("0 0 0 0 0 0")),
+        simple("Anon 4", &pattern("0 0 0 0 10 20")),
         simple("Anon 5", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p"),
         simple("Anon 6", &format!("{}\n0 0 0 1 k", pattern("1 0 0 1 0 0"))),
         simple("Anon 7", "0 0 0 1 k"),
@@ -6938,7 +7907,8 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     let paint = |p: &Paint| match p {
         Paint::Pattern { pattern, xf } => {
             let at = t.xf * *xf * Point::ZERO;
-            format!("{pattern} at {:.3} {:.3}", at.x, at.y)
+            let flat = if xf.determinant() == 0.0 { "flat " } else { "" };
+            format!("{pattern} {flat}at {:.3} {:.3}", at.x, at.y)
         }
         Paint::Solid { color, .. } if *color == Color::gray(1.0) => "black".into(),
         Paint::None => "none".into(),
@@ -6951,14 +7921,15 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     // by (10, 20): (10, 28) in art space, (10, 72) in the document.
     let mut expected = vec![want('a', "Dots at 0.000 96.000", "none"), want('b', "Dots at 0.000 96.000", "none")];
     expected.extend(['c', 'd'].map(|c| want(c, "black", "Dots at 10.000 72.000")));
-    expected.extend("efghijklmnopq".chars().map(|c| want(c, "black", "none")));
+    // Every point of the flat tile is at (10, 20) in art space, (10, 80) in the document.
+    expected.extend("efghijklmnopq".chars().map(|c| want(c, if matches!(c, 'g' | 'h') { "Dots flat at 10.000 80.000" } else { "black" }, "none")));
     assert_eq!(chars, expected);
     assert_eq!(r.document.pattern("Dots").map(|p| p.tile.height()), Some(4.0));
 }
 
 /// The art style that type's paint names places its pattern in art space, and the pattern goes where
 /// the type's own place goes: in a symbol's art to the symbol's space, about the canvas point of art
-/// space's origin, (8141.5, 8241.5), and on a layer to the document.
+/// space's origin by the template box, (8141.5, 8241.5), and on a layer to the document.
 #[test]
 fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     use craft_geom::Point;
@@ -6975,7 +7946,7 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0);
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &tag, 5));
     let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(1));
-    let art = native_with_text(&format!("{dots}{styles}{defs}{layers}"), &doc);
+    let art = with_ruler_origin(&native_with_text(&format!("{dots}{styles}{defs}{layers}"), &doc), (8148.5, 8252.5));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
     assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
@@ -7006,6 +7977,146 @@ fn type_painted_with_a_pattern_in_a_symbol_has_it_in_the_symbols_space() {
     let notes = text_of(&r.document.layers[1]);
     assert_eq!(notes.len(), 1, "{:?}", r.warnings);
     near(tiles(notes[0]), Point::new(-8136.5, 100.0 - 8229.5));
+}
+
+/// The gradient of the art style that type's paint names goes where the type's own place goes too: in a
+/// symbol's art to the symbol's space, and on a layer to the document.
+#[test]
+fn type_painted_with_a_gradient_in_a_symbol_has_it_in_the_symbols_space() {
+    use craft_geom::Point;
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    // From (-8136.5, 8225.5) in art space to 40 right of it.
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 -8136.5 8225.5 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let style = format!("/1 8.0 /53 {black} /57 true /54 {black} /63 1.0");
+    let frame = |x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 {x} {y} ] >> >> >>");
+    let stories = [story("Tag\\r", &[0], "/0 0", &style), story("Notes\\r", &[1], "/0 0", &style)];
+    let doc = document_of(&[frame(5.0, 12.0), frame(8200.0, 8180.0)], &stories);
+    let tag = symbol_square(-2.0, -2.0, 2.0, 2.0) + &text_object(0);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", &tag, 5));
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(1));
+    let art = with_ruler_origin(&native_with_text(&format!("{sky}{styles}{defs}{layers}"), &doc), (8148.5, 8252.5));
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(symbol_names(&r.document), ["Tag"], "{:?}", r.warnings);
+    // Where the gradient of the fill and of the stroke of the type's one run starts and ends.
+    let near = |t: &vectorcraft_doc::TextObject, start: Point| {
+        assert_eq!(t.runs.len(), 1, "{:?}", t.runs);
+        for paint in [&t.runs[0].style.fill, &t.runs[0].style.stroke] {
+            let Paint::Gradient(g) = paint else { panic!("not the gradient: {paint:?}") };
+            let geom = g.geom.expect("a placed gradient");
+            for (at, want) in [(geom.start, start), (geom.end, start + (40.0, 0.0))] {
+                assert!((t.xf * at - want).hypot() < 1e-6, "{geom:?} for {want:?}");
+            }
+        }
+    };
+    let mut tags = vec![];
+    symbol_texts(&r.document.symbols[0].art, &mut tags);
+    assert_eq!(tags.iter().map(vectorcraft_doc::TextObject::plain_text).collect::<Vec<_>>(), ["Tag"]);
+    near(&tags[0], Point::new(5.0, 16.0));
+    let notes = text_of(&r.document.layers[1]);
+    assert_eq!(notes.len(), 1, "{:?}", r.warnings);
+    near(notes[0], Point::new(-8136.5, 100.0 - 8225.5));
+}
+
+/// The type of a symbol that is left out is made only for its box, so the gradient it takes leaves the
+/// file's room for the type that comes in.
+#[test]
+fn the_type_of_a_symbol_left_out_takes_none_of_the_room_for_gradients() {
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 0 0 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let style = "/1 8.0 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let point = |x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 {x} {y} ] >> >> >>");
+    let frames = [area_frame(10.0, 20.0, 50.0, 40.0), area_frame(50.0, 60.0, 80.0, 80.0), point(12.0, 24.0), point(8200.0, 8180.0)];
+    let stories = [story("A story\\r", &[0, 1], "/0 0", "/1 8.0"), story("Tag\\r", &[2], "/0 0", style), story("Notes\\r", &[3], "/0 0", style)];
+    // The first story flows through two frames, so the symbol's type isn't made.
+    let bad = symbol_square(-2.0, -2.0, 2.0, 2.0) + &symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)) + &text_object(1);
+    let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Bad", &bad, 5));
+    let shown = layer("Art", true, &format!("{}\n{}", square(10, 80), placed_symbol("Bad", 20, 50)));
+    let layers = shown + &layer("Spare", false, &text_object(2));
+    let art = native_with_text(&format!("{sky}{styles}{defs}{layers}"), &document_of(&frames, &stories));
+    let page = format!("{} {}", page_square(10, 80), page_square(18, 48).replace("0 0 1 0 setcmykcolor", "0 1 1 0 setcmykcolor"));
+    let file = eps(&page, &art);
+    // The bytes of the gradient of the layers' type, when it has it.
+    let read = |room: usize| {
+        let r = crate::import::with_type_paint_limit(room, || import(&file)).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Spare"], "{:?}", r.warnings);
+        assert_eq!(left_out_symbols(&r.warnings).len(), 1, "{:?}", r.warnings);
+        let notes = text_of(&r.document.layers[1]);
+        assert_eq!(notes.len(), 1, "{:?}", r.warnings);
+        let warned = r.warnings.iter().any(|w| w == crate::import::TYPE_PAINTS_LEFT_OUT);
+        let size = if let Paint::Gradient(g) = &notes[0].runs[0].style.fill { Some(crate::import::ai::gradient_size(g)) } else { None };
+        (size, warned)
+    };
+    let (size, warned) = read(1 << 20);
+    let size = size.expect("a gradient with room for it");
+    assert!(!warned);
+    assert_eq!(read(size), (Some(size), false), "room for one gradient");
+    assert_eq!(read(size - 1), (None, true), "no room for it");
+}
+
+/// Type that is made for a symbol before the symbol is left out, for other type in it or for an instance of
+/// a symbol that is left out, gives the room of its gradients back to the symbols after it and to the layers.
+#[test]
+fn type_made_for_a_symbol_that_is_then_left_out_gives_back_its_room_for_gradients() {
+    use vectorcraft_color::Paint;
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Anon 1) /Name ,\n/SimpleStyle :\n0 O\n\
+        Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n40 0 0 40 0 0 Xm\n0 BB\n\
+        0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n";
+    let style = "/1 8.0 /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >>";
+    let point = |height: u32, x: f64, y: f64| format!("<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 {height} {x} {y} ] >> >> >>");
+    // No type is made from the matrix of the first frame, which is flat.
+    let frames = [point(0, 5.0, 12.0), point(1, 12.0, 24.0), point(1, 12.0, 36.0), point(1, 5.0, 12.0), point(1, 8200.0, 8180.0)];
+    let stories = [
+        story("Flat\\r", &[0], "/0 0", "/1 8.0"),
+        story("Tag\\r", &[1], "/0 0", style),
+        story("Mark\\r", &[2], "/0 0", style),
+        story("Good\\r", &[3], "/0 0", style),
+        story("Notes\\r", &[4], "/0 0", style),
+    ];
+    let doc = document_of(&frames, &stories);
+    let square_of = || symbol_square(-2.0, -2.0, 2.0, 2.0);
+    let (flat, tags) = (text_object(0), text_object(1) + &text_object(2));
+    let good = symbol_def("Good", &(square_of() + &text_object(3)), 5);
+    let layers = layer("Art", true, &square(10, 80)) + &layer("Spare", false, &text_object(4));
+    for (what, left_out) in [
+        ("with type that isn't made", symbol_def("Bad", &(square_of() + &tags + &flat), 5)),
+        (
+            "with an instance of a symbol left out",
+            symbol_def("Bad", &(square_of() + &flat), 5) + &symbol_def("Outer", &(square_of() + &tags + &placed_symbol("Bad", 0, 0)), 5),
+        ),
+    ] {
+        let defs = format!("%AI5_Begin_NonPrinting\n{left_out}{good}%AI5_End_NonPrinting--\n");
+        let file = eps(&page_square(10, 80), &native_with_text(&format!("{sky}{styles}{defs}{layers}"), &doc));
+        // The bytes of the gradients of the symbol's type and of the layers' type, where they have one.
+        let read = |room: usize| {
+            let r = crate::import::with_type_paint_limit(room, || import(&file)).unwrap();
+            assert_eq!(names(&r.document), ["Art", "Spare"], "{what}: {:?}", r.warnings);
+            assert_eq!(symbol_names(&r.document), ["Good"], "{what}: {:?}", r.warnings);
+            let mut texts = vec![];
+            symbol_texts(&r.document.symbols[0].art, &mut texts);
+            texts.extend(text_of(&r.document.layers[1]).into_iter().cloned());
+            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Good", "Notes"], "{what}: {:?}", r.warnings);
+            let size = |t: &vectorcraft_doc::TextObject| match &t.runs[0].style.fill {
+                Paint::Gradient(g) => Some(crate::import::ai::gradient_size(g)),
+                _ => None,
+            };
+            let warned = r.warnings.iter().any(|w| w == crate::import::TYPE_PAINTS_LEFT_OUT);
+            ([size(&texts[0]), size(&texts[1])], warned)
+        };
+        let (sizes, warned) = read(1 << 20);
+        let [Some(size), Some(other)] = sizes else { panic!("{what}: a gradient with room for each: {sizes:?}") };
+        assert!(!warned, "{what}");
+        assert_eq!(read(size + other), (sizes, false), "{what}: room for the two gradients that come in");
+        assert_eq!(read(size + other - 1), ([Some(size), None], true), "{what}: room for the first alone");
+    }
 }
 
 /// Whether the pattern of type's art style places is told at the type's size on the page: a matrix
@@ -8101,7 +9212,9 @@ fn more_text_objects_than_are_matched_leave_the_page() {
     let doc = last_frame_unread(&text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]));
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &many)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Back", "Spare", "Layer 1"], "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "the page's square is on its layer");
+    assert!(r.document.layers[1].children().unwrap().is_empty());
     assert!(r.warnings.iter().any(|w| w.contains("too many text objects") && crate::is_loss(w)), "{:?}", r.warnings);
 }
 
@@ -8248,8 +9361,105 @@ fn an_object_the_page_doesnt_draw_makes_the_file_come_in_as_its_page() {
     let extra = "0 0 1 0 k\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
     let art = native(&layer("Back", true, &(square(10, 10) + "\n" + extra)));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Back", "Layer 1"], "{:?}", r.warnings);
+    // The page's square goes on the file's only layer, not on a layer above it.
+    assert_eq!(names(&r.document), ["Back"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD) && w.contains("differs from the page's")), "{:?}", r.warnings);
+}
+
+/// A 20-point square that no page of these files draws, so that they come in as their page.
+const UNDRAWN: &str = "0 0 1 0 k\n50 50 m\n70 50 L\n70 70 L\n50 70 L\nf";
+
+/// An EPS that comes in as its page has the page's art on its own layers and sublayers, drawn as before:
+/// the squares of a group that the page draws one by one are a group again, a locked object is locked,
+/// and layers without art of the page come in empty.
+#[test]
+fn the_page_art_of_an_eps_goes_on_the_layers_of_its_editing_data() {
+    let group = format!("u\n{}\n{}\nU", square(20, 20), square(26, 20));
+    let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
+    let layers = [layer("Outer", true, &outer), layer("Extra", true, UNDRAWN), layer("Spare", false, &square(80, 80))].concat();
+    let page = [(10, 10), (20, 20), (26, 20)].map(|(x, y)| page_square(x, y)).join("\n");
+    let file = eps(&page, &native(&layers));
+    let r = import(&file).unwrap();
+    let doc = &r.document;
+    assert_eq!(names(doc), ["Outer", "Extra", "Spare"], "{:?}", r.warnings);
+    let [locked, inner] = doc.layers[0].children().unwrap().as_slice() else { panic!("a square and a sublayer: {:?}", r.warnings) };
+    assert!(locked.locked && matches!(locked.kind, NodeKind::Path { .. }), "the object keeps its lock");
+    assert_eq!((inner.name.as_deref(), inner.is_layer()), (Some("Inner"), true));
+    assert_eq!(kinds(inner), ["group[2]"], "{:?}", r.warnings);
+    assert!(doc.layers[1].visible && doc.layers[1].children().unwrap().is_empty());
+    assert!(!doc.layers[2].visible && doc.layers[2].children().unwrap().is_empty());
+    let note = |w: &String| w.starts_with(LAYERS_UNREAD) && w.ends_with(&format!("{HOLD_EPS_ART}{EPS_LEFT_EMPTY}")) && crate::is_loss(w);
+    assert_eq!(r.warnings.iter().filter(|w| note(w)).count(), 1, "{:?}", r.warnings);
+    let mut ids = std::collections::BTreeSet::new();
+    doc.walk(|n| assert!(ids.insert(n.id), "{:?} twice", n.id));
+    let plain = crate::import::import_with(&file, false).unwrap().document;
+    let drawn = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, d.artboards[0].rect, 2.0, false).pixels;
+    assert!(drawn(doc) == drawn(&plain), "the page looks the same");
+}
+
+/// The page's type goes on the layer with the text object that has its characters.
+#[test]
+fn the_page_type_of_an_eps_goes_on_the_layer_with_its_text() {
+    let layers = [layer("Words", true, &legacy_text(10, 50, "Hi")), layer("Art", true, &format!("{}\n{UNDRAWN}", square(10, 10)))].concat();
+    let page = format!("0 0 0 1 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 50 moveto (Hi) show\n{}", page_square(10, 10));
+    let r = import(&eps(&page, &native(&layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Words", "Art"], "{:?}", r.warnings);
+    let kinds: Vec<_> = r.document.layers.iter().map(|l| kinds(l)).collect();
+    assert_eq!(kinds, [["text"], ["path"]], "{:?}", r.warnings);
+}
+
+/// Page art that lies on no object of the layers stays on a layer above them, and so does the art of a
+/// file whose editing data doesn't say where its art is.
+#[test]
+fn page_art_of_an_eps_that_its_layers_dont_have_stays_above_them() {
+    let art = native(&layer("Back", true, &square(10, 10)));
+    let unplaced = art.replace("%%BoundingBox: 0 0 100 100\n%%HiResBoundingBox: 0 0 100 100\n", "");
+    for (what, page, art) in [("other art", page_square(30, 80), art), ("no box", page_square(10, 10), unplaced)] {
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Back", "Layer 1"], "{what}: {:?}", r.warnings);
+        assert!(r.document.layers[0].children().unwrap().is_empty(), "{what}");
+        assert_eq!(kinds(&r.document.layers[1]), ["path"], "{what}");
+        assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.contains("on a layer above its layers")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// The page's type of a text object with a name of its own takes that name, as other art takes its object's.
+#[test]
+fn the_page_type_of_an_eps_takes_the_name_of_its_text() {
+    let words = format!("{}\n{}", legacy_text(10, 50, "Hi"), vectorcraft_testkit::ai::named("Title"));
+    let layers = [layer("Words", true, &words), layer("Art", true, &format!("{}\n{UNDRAWN}", square(10, 10)))].concat();
+    let page = format!("0 0 0 1 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 50 moveto (Hi) show\n{}", page_square(10, 10));
+    let r = import(&eps(&page, &native(&layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    let art: Vec<_> = r.document.layers[0].children().unwrap().iter().map(|n| n.name.as_deref()).collect();
+    assert_eq!(art, [Some("Title")], "{:?}", r.warnings);
+}
+
+/// The art of a large canvas editing copy is matched at the page's size.
+#[test]
+fn the_page_art_of_a_large_canvas_eps_goes_on_its_layers() {
+    let small = |x: f64, y: f64, side: f64| {
+        let (x1, y1) = (x + side, y + side);
+        format!("0 0 1 0 k\n{x} {y} m\n{x1} {y} L\n{x1} {y1} L\n{x} {y1} L\nf")
+    };
+    let layers = [layer("Art", true, &small(5.0, 5.0, 0.4)), layer("Extra", true, &small(1.0, 1.0, 2.0))].concat();
+    let r = import(&eps(&page_square(50, 50), &native_large_canvas(10.0, 10.0, &layers))).unwrap();
+    assert!(r.warnings.iter().any(|w| w.starts_with(LAYERS_UNREAD) && w.ends_with(HOLD_EPS_ART)), "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Art", "Extra"], "{:?}", r.warnings);
+    assert_eq!(kinds(&r.document.layers[0]), ["path"], "{:?}", r.warnings);
+    assert!(r.document.layers[1].children().unwrap().is_empty());
+}
+
+/// The layers that hold the page's art are named in the encoding picked, with one note on each name.
+#[test]
+fn layers_that_hold_the_page_art_of_an_eps_note_their_legacy_names() {
+    let art = native(&layer("Outer", true, &format!("{}\n{UNDRAWN}", square(10, 10)))).replace("(Outer) Ln", r"(\261\327\266\363) Ln");
+    let r = crate::import::import_names(&eps(&page_square(10, 10), &art), true, false, crate::NameEncoding::Korean).unwrap();
+    assert_eq!(names(&r.document), ["그라"], "{:?}", r.warnings);
+    let named = r.warnings.iter().filter(|w| w.starts_with("the name `그라` isn't UTF-8") && w.contains("windows-949"));
+    assert_eq!(named.count(), 1, "{:?}", r.warnings);
 }
 
 /// An RGB file saved with its page in CMYK opens from its layers, in RGB, when they draw as the page
@@ -8323,7 +9533,9 @@ fn art_the_layers_print_outside_an_eps_page_of_its_art_makes_it_come_in_as_its_p
     let file = |far: &str| eps_of_art([10, 10, 14, 14], &page_square(10, 10), &(layer("Art", true, &square(10, 10)) + far));
     // A square the layers print far from it: the page would have it.
     let r = import(&file(&layer("Far", true, &square(80, 80)))).unwrap();
-    assert_eq!(names(&r.document), ["Art", "Far", "Layer 1"], "{:?}", r.warnings);
+    assert_eq!(names(&r.document), ["Art", "Far"], "{:?}", r.warnings);
+    let art: Vec<usize> = r.document.layers.iter().map(|l| l.children().unwrap().len()).collect();
+    assert_eq!(art, [1, 0], "the page's square is on its layer: {:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w.contains(LAYERS_UNREAD)), "{:?}", r.warnings);
     // Hidden, or on a layer that doesn't print, the page doesn't have it.
     let r = import(&file(&layer("Far", false, &square(80, 80)))).unwrap();
@@ -8374,6 +9586,198 @@ fn type_asked_for_as_outlines_leaves_a_file_whose_type_shows_as_its_pdf_part() {
     assert_eq!(names(&d), ["Art", "Notes"], "{w:?}");
 }
 
+/// Stand-ins for the outlines of two lines of 11 letters, 12 points apart: a black box for each letter.
+fn two_outlined_lines() -> String {
+    let letter = |x: u32, y: u32| format!("{x} {y} m\n{} {y} L\n{} {} L\n{x} {} L\nf\n", x + 3, x + 3, y + 5, y + 5);
+    let letters: String = [70, 58].into_iter().flat_map(|y| (0..11).map(move |i| letter(12 + 4 * i, y))).collect();
+    format!("0 0 0 1 k\n{letters}")
+}
+
+/// [`pdf_part`] with a line of 11 letters of 8 points on each baseline of `lines`, each a text object.
+fn pdf_part_with_lines(lines: &[f64]) -> Document {
+    let mut page = pdf_part(10.0, 86.0);
+    let layer = page.layers[0].id;
+    for y in lines {
+        let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(12.0, *y), "Hello all you", style);
+        let id = page.alloc_id();
+        page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    }
+    page
+}
+
+/// [`pdf_part_with_lines`] with the type of [`two_outlined_lines`], its lines 10 points apart.
+fn pdf_part_with_two_lines() -> Document {
+    pdf_part_with_lines(&[30.0, 40.0])
+}
+
+/// A file whose page has live type where its layers have the outlines of that type opens from the
+/// layers: the outlines stay outlines, art outside the artboard and the type of a hidden layer come in,
+/// and a note says so.
+#[test]
+fn a_page_with_live_type_where_the_layers_have_outlines_opens_from_the_layers() {
+    let doc = unsplit_text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let words = two_outlined_lines();
+    let layers = [
+        layer("Art", true, &square(10, 10)),
+        layer("Words", true, &words),
+        layer("Scraps", true, &square(120, 10)),
+        layer("Notes", false, &text_object(0)),
+    ];
+    let noted = |notes: &[String]| notes.iter().any(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES));
+    let file = private(&native_with_text(&layers.concat(), &doc));
+    let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    assert_eq!(names(&d), ["Art", "Words", "Scraps", "Notes"], "{notes:?}");
+    assert_eq!(kinds(&d.layers[1]), ["path"; 22], "{notes:?}");
+    assert!(d.layers[2].visual_bounds().is_some_and(|b| b.x0 > d.artboards[0].rect.x1), "{notes:?}");
+    assert_eq!(all_texts(&d), ["Hi"], "{notes:?}");
+    assert!(noted(&notes) && !notes.iter().any(|n| crate::is_loss(n)), "{notes:?}");
+    // So does a file without any text object, and an EPS.
+    let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &words)));
+    // The second line of the page is clear of its outlines, which are above it.
+    let (_, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_lines(&[30.0, 60.0]), vec![], false, false, 1.0).unwrap();
+    assert!(read && noted(&notes), "{notes:?}");
+    let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+    assert!(read && noted(&notes), "{notes:?}");
+    assert_eq!((names(&d), all_texts(&d).len()), (vec!["Art".into(), "Words".into()], 0), "{notes:?}");
+    let page = format!(
+        "{}\n0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont 12 70 moveto (Hello all you) show 12 60 moveto (Hello all you) show",
+        page_square(10, 10)
+    );
+    let r = import(&eps(&page, &art)).unwrap();
+    assert!(noted(&r.warnings), "{:?}", r.warnings);
+    assert_eq!((names(&r.document), all_texts(&r.document).len()), (vec!["Art".into(), "Words".into()], 0), "{:?}", r.warnings);
+}
+
+/// Layers whose type the page shows and that were not read completely, or that have no outlines where
+/// the page has type, are not used: the file comes in as its PDF part.
+#[test]
+fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
+    let doc = unsplit_text_document(&[("Hi\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let words = two_outlined_lines();
+    let one_box = "0 0 0 1 k\n12 58 m\n76 58 L\n76 75 L\n12 75 L\nf\n";
+    // The first contours of the outlines, fewer than half as many as the letters.
+    let few = words.split_inclusive("f\n").take(10).collect::<String>();
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, art, story, hidden) in [
+        ("no outlines", String::new(), 0, ""),
+        ("one box over the type", one_box.to_string(), 0, ""),
+        ("a few outlines", few, 0, ""),
+        ("an unread object", words.clone() + &unread, 0, ""),
+        ("an unread object on a hidden layer", words.clone(), 0, unread.as_str()),
+        ("a text object without its story", words, 5, ""),
+    ] {
+        let notes = text_object(story) + "\n" + hidden;
+        let layers = layer("Art", true, &(square(10, 10) + "\n" + &art)) + &layer("Notes", false, &notes);
+        let file = private(&native_with_text(&layers, &doc));
+        let (d, notes, read) = crate::layered_ai(&file, pdf_part_with_two_lines(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d).len()), (vec!["Layer 1".into()], 2), "{what}: {notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
+    }
+}
+
+/// The page of a file whose pattern Words draws "Point" from (30, 60), as text, beside the lines `lines`
+/// of [`pdf_part_with_lines`].
+fn pdf_part_with_a_tiles_text(lines: &[f64]) -> Document {
+    pdf_part_with_text(lines, "Point", (30.0, 60.0))
+}
+
+/// The page [`pdf_part_with_lines`] gives for `lines`, with the text `spelled` of 8 points from `at`.
+fn pdf_part_with_text(lines: &[f64], spelled: &str, at: (f64, f64)) -> Document {
+    let mut page = pdf_part_with_lines(lines);
+    let layer = page.layers[0].id;
+    let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(at.0, at.1), spelled, style);
+    let id = page.alloc_id();
+    page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    page
+}
+
+/// A box from (20, 30) to (70, 50) filled with the pattern Words.
+const WORDS_BOX: &str = "(Words) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n20 30 m\n70 30 L\n70 50 L\n20 50 L\nf\n";
+
+/// A file whose page has text that a painted pattern draws from its tile opens from its layers, also
+/// beside type that the layers have as outlines. Only the outlines are counted in the note.
+#[test]
+fn page_text_that_a_patterns_tile_draws_opens_from_the_layers() {
+    let doc = document_of(&[point_frame(30.0, 40.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    for (what, words, lines) in [("alone", String::new(), &[][..]), ("beside outlines", two_outlined_lines(), &[30.0, 40.0][..])] {
+        let body = square(10, 10) + "\n" + WORDS_BOX + &words;
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layer("Art", true, &body)), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(lines), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d).len()), (vec!["Art".into()], 0), "{what}: {notes:?}");
+        assert_eq!(tile_texts(&d).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {notes:?}");
+        let counted: Vec<&String> = notes.iter().filter(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES)).collect();
+        assert_eq!(counted.len(), usize::from(!lines.is_empty()), "{what}: {notes:?}");
+        assert!(counted.iter().all(|n| n.starts_with("2 ")), "{what}: {notes:?}");
+    }
+}
+
+/// A file whose page joins two repeats of a turned pattern's tile into one slanted text opens from its layers. With
+/// a word that the tile doesn't have in place of the second repeat, it keeps its PDF part.
+#[test]
+fn page_text_that_joins_two_repeats_of_a_turned_tile_opens_from_the_layers() {
+    // The type is at (2, 5) in a tile of 26 × 20, about as wide as the word and a space, which doesn't cut the word.
+    // The pattern is turned so that its lines rise by 3 for every 4 across.
+    let doc = document_of(&[point_frame(2.0, 5.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let tile = typed_tile(&text_object(0)).replace("(Words) 0 0 100 100", "(Words) 0 0 26 20");
+    // The painted box is turned with it, from (26.5, 2) to (79, 18) in the pattern: all of the second and the third
+    // repeat, and of the page's text over them.
+    let slanted = "(Words) 0 0 1 1 0 0 0 0 0 [0.8 0.6 -0.6 0.8 0 0] p\n20 17.5 m\n62 49 L\n52.4 61.8 L\n10.4 30.3 L\nf\n";
+    let art = native_with_text(&(tile + &layer("Art", true, &(square(10, 10) + "\n" + slanted))), &doc);
+    // The second repeat starts at (28, 5) in the pattern, which is (19.4, 20.8) in the art.
+    let on_page = craft_geom::Affine::new([0.8, -0.6, 0.6, 0.8, 19.4, 79.2]);
+    for (spelled, opens) in [("Point Point", true), ("Point Other", false)] {
+        let mut page = pdf_part_with_text(&[], spelled, (0.0, 0.0));
+        page.edit_nodes_where(|n| matches!(n.kind, NodeKind::Text(_)), |n| n.transform(on_page, false));
+        let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(read, opens, "{spelled}: {notes:?}");
+        let left = if opens { vec![] } else { vec![spelled.to_string()] };
+        assert_eq!(all_texts(&d), left, "{spelled}: {notes:?}");
+    }
+}
+
+/// Page text keeps the file's PDF part where no pattern with its words paints an object that shows
+/// there, and beside art that wasn't read.
+#[test]
+fn page_text_that_no_shown_tile_draws_keeps_the_pdf_part() {
+    let shown = |art: &str| layer("Art", true, &(square(10, 10) + "\n" + art));
+    let unread = os1_group(&(square(50, 10) + "\nZZ"));
+    for (what, word, layers) in [
+        ("another word in the tile", "Points", shown(WORDS_BOX)),
+        ("the pattern paints nothing", "Point", shown("")),
+        ("the object is hidden", "Point", shown("") + &layer("Spare", false, WORDS_BOX)),
+        ("the object is elsewhere", "Point", shown(&words_square(70, 70))),
+        ("an object isn't read", "Point", shown(WORDS_BOX) + &layer("Notes", false, &unread)),
+    ] {
+        let doc = document_of(&[point_frame(30.0, 40.0)], &[story(&format!("{word}\\r"), &[0], "/0 0", "/1 8.0")]);
+        let art = native_with_text(&(typed_tile(&text_object(0)) + &layers), &doc);
+        let (d, notes, read) = crate::layered_ai(&private(&art), pdf_part_with_a_tiles_text(&[]), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{what}: {notes:?}");
+        assert_eq!((names(&d), all_texts(&d)), (vec!["Layer 1".into()], vec!["Point".to_string()]), "{what}: {notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.contains(PAGE_TYPE_ALONE)), "{what}: {notes:?}");
+    }
+}
+
+/// Layers with the outlines of the page's type are still compared with the page away from that type:
+/// art that only the page has keeps the PDF part.
+#[test]
+fn art_only_the_page_has_beside_outlined_type_keeps_the_pdf_part() {
+    let art = native(&(layer("Art", true, &square(10, 10)) + &layer("Words", true, &two_outlined_lines())));
+    let mut page = pdf_part_with_two_lines();
+    let other = craft_geom::shapes::rectangle(craft_geom::Rect::new(80.0, 80.0, 90.0, 90.0));
+    let look = (*page.layers[0].children().unwrap()[0].appearance).clone();
+    let (id, layer) = (page.alloc_id(), page.layers[0].id);
+    page.insert(Some(layer), 0, Node::path(id, other, look)).unwrap();
+    let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(names(&d), ["Layer 1"], "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && !n.contains(PAGE_TYPE_ALONE)), "{notes:?}");
+}
+
 /// A point of the art (y up) on the canvas of a file whose template box is centred at (50, 50).
 fn canvas(x: f64, y: f64) -> (f64, f64) {
     (x + 8141.5, 8241.5 - y)
@@ -8391,11 +9795,18 @@ fn canvas_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 
 /// A story of `text` in `frames`, one paragraph (`para`: its keys) and one style (`style`).
 fn story(text: &str, frames: &[usize], para: &str, style: &str) -> String {
+    story_with_runs(text, frames, para, &[(text.chars().count(), style)])
+}
+
+/// Writes a story with a character count and style for each run.
+fn story_with_runs(text: &str, frames: &[usize], para: &str, runs: &[(usize, &str)]) -> String {
     let n = text.chars().count();
     let frames: String = frames.iter().map(|f| format!("<< /0 {f} >> ")).collect();
+    let runs =
+        runs.iter().map(|(count, style)| format!("<< /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {count} >>")).collect::<Vec<_>>().join(" ");
     format!(
         "<< /0 << /0 ({text}) /5 << /0 [ << /0 << /0 << /0 () /5 << {para} >> /6 0 >> >> /1 {n} >> ] >> \
-         /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {n} >> ] >> >> /1 << /0 [ {frames}] >> >>"
+         /6 << /0 [ {runs} ] >> >> /1 << /0 [ {frames}] >> >>"
     )
 }
 
@@ -8626,7 +10037,7 @@ fn a_wrapped_area_keeps_the_visible_threaded_path_layer() {
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
-/// Area type keeps the rows, columns, gutters and first baseline its frame keeps, and so does
+/// Area type keeps the rows, columns, gutters, inset and first baseline its frame keeps, and so does
 /// each frame of a thread; a frame without them keeps the defaults.
 #[test]
 fn area_type_keeps_its_area_type_options() {
@@ -8635,7 +10046,7 @@ fn area_type_keeps_its_area_type_options() {
     };
     let frames = [
         frame((10.0, 50.0, 90.0, 90.0), "/3 2 /4 3 /7 6 /8 4 /10 << /0 0 /1 9 >>"),
-        frame((10.0, 10.0, 40.0, 40.0), "/4 2 /7 5 /8 5 /10 << /0 2 /1 0 >>"),
+        frame((10.0, 10.0, 40.0, 40.0), "/4 2 /7 5 /8 5 /9 2 /10 << /0 2 /1 0 >>"),
         frame((50.0, 10.0, 90.0, 40.0), ""),
     ];
     let doc = document_of(&frames, &[story("Area type in cells\\r", &[0, 1], "/0 0", "/1 6.0"), story("Plain\\r", &[2], "/0 0", "/1 6.0")]);
@@ -8649,6 +10060,7 @@ fn area_type_keeps_its_area_type_options() {
     assert_eq!((a.first_baseline, a.first_baseline_min), (vectorcraft_doc::FirstBaseline::Fixed, 9.0));
     let b = &texts[1].area;
     assert_eq!((b.rows, b.columns, b.gutter, b.row_gutter), (1, 2, 5.0, None));
+    assert_eq!((a.inset, b.inset), (0.0, 2.0));
     assert_eq!(b.first_baseline, vectorcraft_doc::FirstBaseline::CapHeight);
     assert_eq!(texts[2].area, vectorcraft_doc::AreaOptions::default());
 }
@@ -11745,6 +13157,23 @@ fn layers_that_open_alone_read_their_text_once() {
     assert_eq!(afresh, Some((d, notes)));
 }
 
+/// Layers with a ruler origin and no template box open without the page and keep their type in place.
+#[test]
+fn layers_open_alone_with_a_ruler_origin_and_no_template_box() {
+    let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let layer = layer("Art", true, &format!("{}\n{}", square(10, 10), text_object(0)));
+    let art = native_with_text(&layer, &doc).replace("%AI3_TemplateBox: 50 50 50 50\n", "");
+    let file = private(&with_ruler_origin(&art, (8150.0, 8250.0)));
+    let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default(), Default::default()) else {
+        panic!("didn't open without the page");
+    };
+    let texts = text_of(&d.layers[0]);
+    assert_eq!(texts.len(), 1, "{notes:?}");
+    assert_eq!(texts[0].plain_text(), "Hi there");
+    let [.., x, y] = texts[0].xf.as_coeffs();
+    assert!((x - 50.0).abs() < 1e-6 && (y - 30.0).abs() < 1e-6, "{:?}", texts[0].xf);
+}
+
 /// Layers whose text document can't be read wait on the PDF part, which then doesn't read the text
 /// document or scan the frames again, and come in as they do when each check and build reads them
 /// anew.
@@ -13814,12 +15243,79 @@ fn a_warped_path_comes_in_live_where_it_draws_as_its_look() {
     }
 }
 
+/// A path under a style with Offset Path or Convert to Shape on its fill comes in as that path with the
+/// effect live where it draws as its drawn look, and as the look where it draws apart from it. Type
+/// under the style with Convert to Shape comes in as plain type, without the effect, over its look.
+#[test]
+fn a_path_with_an_effect_on_its_fill_comes_in_live_where_it_draws_as_its_look() {
+    // GUARDS: a path with Offset Path on its fill came in as its drawn look.
+    let warped = warped_style(40.0, WarpOn::Fill);
+    let settings = "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n0 /Real (DeformHoriz) ,\n0 /Real (DeformVert) ,\n0 /Bool (Rotate) ,\n";
+    assert!(warped.contains(settings), "{warped}");
+    let with = |name: &str, body: &str| warped.replace("(Adobe Deform)", name).replace(settings, body);
+    let offset = with("(Adobe Offset Path)", "5 /Real (ofst) ,\n2 /Int (jntp) ,\n4 /Real (mlim) ,\n");
+    let shape = with("(Adobe Shape Effects)", "0 /Int (Shape) ,\n0 /Real (Absolute) ,\n5 /Real (RelWidth) ,\n5 /Real (RelHeight) ,\n");
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let grown = "0 1 1 0 1 0 0 Xa\n15 85 m\n85 85 L\n85 25 L\n15 25 L\nf";
+    let flat = "0 1 1 0 1 0 0 Xa\n20 80 m\n80 80 L\n80 30 L\n20 30 L\nf";
+    for (style, id) in [(&offset, "path.offsetPath"), (&shape, "convertToShape.rectangle")] {
+        for (look, live) in [(grown, true), (flat, false)] {
+            let art = format!("u\n{look}\nU\n9 () XW\n{own}1 (Warped) XW\n");
+            let (d, notes) = crate::ai_alone(&private(&native(&(style.clone() + &layer("Art", true, &art))))).unwrap();
+            let [n] = d.layers[0].children().unwrap().as_slice() else { panic!("{id}: {:?}", d.layers[0]) };
+            assert_eq!(matches!(n.kind, NodeKind::Path { .. }), live, "{id}: {n:?} {notes:?}");
+            let on_rows: Vec<&str> = n.appearance.items.iter().flat_map(|i| i.effects()).map(|e| e.id.as_str()).collect();
+            let want = if live { vec![id] } else { vec![] };
+            assert_eq!(on_rows, want, "{id}: {notes:?}");
+        }
+    }
+    let typed = warped_file(&shape, "TILT\r", 1, grown);
+    let (d, notes) = crate::ai_alone(&private(&typed)).unwrap();
+    assert_eq!(warped_texts(&d), [("TILT".to_string(), false)], "{notes:?}");
+    let (mut effects, mut look) = (0, vec![]);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(_) => effects += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>(),
+        NodeKind::Path { .. } => look.extend(n.geometric_bounds().map(|b| (b.width().round(), b.height().round()))),
+        _ => {}
+    });
+    assert_eq!((effects, look), (0, vec![(70.0, 60.0)]), "plain type over the grown rectangle: {notes:?}");
+}
+
 /// Paths with a Warp share the checks of the import's envelopes: one past them keeps its look.
 #[test]
 fn warped_paths_past_the_checks_keep_the_look() {
     let n = crate::import::ENVELOPE_CHECKS;
     let (d, notes) = crate::ai_alone(&private(&warped_paths_file(WarpOn::Fill, n + 1, &warped_rect_look()))).unwrap();
     assert_eq!(warped_paths(&d), (n, 1), "{notes:?}");
+}
+
+/// What the Warps of all paths make to compare them with their looks comes out of one budget for the
+/// import: with just enough for three paths all come in live, and with an anchor less the last keeps
+/// its look.
+#[test]
+fn warped_paths_share_one_budget_for_their_effects() {
+    use crate::import::OPEN_WORK_LIMIT;
+    use vectorcraft_effects::EffectWork;
+    let look = warped_rect_look();
+    let open = |n: usize, work: EffectWork| {
+        let before = OPEN_WORK_LIMIT.replace(work);
+        let (d, _) = crate::ai_alone(&private(&warped_paths_file(WarpOn::Object, n, &look))).unwrap();
+        OPEN_WORK_LIMIT.set(before);
+        d
+    };
+    let times = |work: EffectWork, n: usize| EffectWork::new(work.anchors() * n, work.lines() * n);
+    let mut plenty = EffectWork::new(1_000_000, 1_000_000);
+    let one = open(1, plenty);
+    let drawn = plenty.work_out(&one.layers[0].children().unwrap()[0]).unwrap();
+    assert!(drawn.anchors() > 8, "{drawn:?}");
+    // A path is drawn once by itself, and once more on each page it is compared with.
+    let each = (1..=4).map(|n| times(drawn, n)).find(|work| warped_paths(&open(1, *work)) == (1, 0)).unwrap();
+    let all = times(each, 3);
+    assert_eq!(warped_paths(&open(3, all)), (3, 0));
+    let short = open(3, EffectWork::new(all.anchors() - 1, all.lines()));
+    assert_eq!(warped_paths(&short), (2, 1));
+    let art = short.layers[0].children().unwrap();
+    assert!(matches!(art[2].kind, NodeKind::Group { .. }), "the last one keeps its look: {:?}", art[2]);
 }
 
 /// A look that doesn't draw as the live warp of [`plain_warped_look`].
@@ -14032,6 +15528,37 @@ fn dashes_aligned_to_corners_past_their_checks_keep_the_look() {
     assert_eq!(dashed_paths(&d).len(), n, "{notes:?}");
     let looks = d.layers[0].children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Group { .. })).count();
     assert_eq!(looks, 1);
+}
+
+/// A path with aligned dashes and a Warp, which takes one of the envelopes' checks, takes one of the
+/// dashes' checks too: after it, one path less than their limit comes in live, and with none left it
+/// isn't compared.
+#[test]
+fn a_warped_path_with_aligned_dashes_takes_one_of_their_checks() {
+    let n = crate::import::ai::MAX_DASH_CHECKS;
+    let warped = warped_style(40.0, WarpOn::Object);
+    let warp = &warped[warped.find("/BasicFilter :\n(Adobe Deform)").unwrap()..warped.rfind(";\n /Part ,\n%AI9_EndArtStyles").unwrap()];
+    let end = ";\n%AI9_EndArtStyles\n";
+    let bent = aligned_dash_style().replace("(Dashed)", "(Bent)").replace(end, &format!("{warp}{end}"));
+    assert!(bent.contains("(Adobe Deform)"), "{bent}");
+    let styles = aligned_dash_style().replace("%AI9_EndArtStyles\n", "") + &bent.replace("%AI9_BeginArtStyles\n", "");
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    // The look has no Warp, so the path with one keeps it.
+    let object = |style: &str| format!("u\n{}\nU\n9 () XW\n{own}1 ({style}) XW\n", aligned_dash_look(true));
+    let (bent, dashed) = (object("Bent"), object("Dashed").repeat(n));
+    // In the order of the file, whether each path is live: after the bent path the last dashed one has
+    // no check left, and after the dashed ones the bent path has none.
+    let last = |live: usize| [vec![true; live], vec![false]].concat();
+    let bent_first = [vec![false], last(n - 1)].concat();
+    for (art, live) in [(format!("{bent}{dashed}"), bent_first), (format!("{dashed}{bent}"), last(n))] {
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&native(&format!("{styles}{}", layer("Art", true, &art))))).unwrap();
+        let objects = d.layers[0].children().unwrap();
+        // A path that keeps its look is the group of that look.
+        assert_eq!(objects.iter().map(|o| matches!(o.kind, NodeKind::Path { .. })).collect::<Vec<_>>(), live, "{notes:?}");
+        assert_eq!(dashed_paths(&d).len(), live.iter().filter(|live| **live).count(), "{notes:?}");
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64, "bent first: {}", !live[0]);
+    }
 }
 
 /// The reads of a file apart from its layers check no stroke with dashes aligned to corners in its
@@ -15815,10 +17342,9 @@ fn a_placed_pdf_page_too_small_to_place_stays_a_linked_image() {
     assert_eq!(kinds, [("image", true)], "{notes:?}");
 }
 
-/// A placed PDF page bound to an image variable stays a linked image, the object an image variable
-/// binds, so the binding is kept.
+/// A placed PDF page bound to an image variable comes in as a placed document of its page, still bound.
 #[test]
-fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
+fn a_placed_pdf_page_bound_to_an_image_variable_shows_its_page() {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
     let declared = vec![xml_node(
         1,
@@ -15832,13 +17358,13 @@ fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
     let data = native(&(library + &layer("Jig", true, &placed_page_two(false))));
     let (d, notes) = crate::ai_alone(&private(&data)).unwrap();
     let n = &d.layers[0].children().unwrap()[0];
-    assert!(matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|l| l.page.is_none())), "{:?} {notes:?}", n.kind);
+    let (p, _) = placed_document(n);
+    assert_eq!((p.link.path.as_str(), p.link.page), ("/files/pages.pdf", Some(2)), "{notes:?}");
     assert_eq!(d.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
-/// An included EPS keeps its linked preview and binding when an image variable binds it.
-#[test]
-fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+/// Declares the image variable `v_file` for the placed EPS object named `eps`.
+fn placed_eps_variable_library() -> String {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
     let declared = vec![xml_node(
         1,
@@ -15848,33 +17374,55 @@ fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
         &[],
     )];
     let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
-    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
-    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
-    let place = format!(
-        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
-         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n\
-         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n\
-         %_/ArtDictionary :\n%_/XMLUID : (eps) ; (AI10_ArtUID) ,\n%_;\n%_\n",
-        "\x7f\0\0\0".repeat(4)
-    );
+    variable_library_data(&xml_element("variableSets", &[], &[set]))
+}
+
+const READABLE_PLACED_EPS: &str = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+
+/// An included EPS that an image variable binds keeps its bytes and its binding, as one that no
+/// variable binds keeps its bytes.
+#[test]
+fn a_placed_eps_with_a_preview_keeps_its_bytes_and_its_image_variable_binding() {
+    let eps = READABLE_PLACED_EPS;
+    let place = placed_eps_with_preview(eps) + &vectorcraft_testkit::ai::named("eps");
     let art = layer("Jig", true, &place);
-    let (bound, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
-    let n = &bound.layers[0].children().unwrap()[0];
-    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
-    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
-    assert_eq!((im.width, im.height), (2, 2));
-    assert_eq!(bound.images[&im.key].mime, "image/png");
-    assert!(bound.images.values().all(|b| b.mime != "application/postscript"));
-    assert_eq!(bound.variables.objects_of("v_file"), [n.id], "{notes:?}");
-    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "the preview it shows is noted: {notes:?}");
-    let (unbound, notes) = crate::ai_alone(&private(&native(&art))).unwrap();
-    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "it draws its bytes: {notes:?}");
-    let converted = &unbound.layers[0].children().unwrap()[0];
-    assert_eq!(converted.id, n.id);
-    let NodeKind::PlacedDocument(p) = &converted.kind else { panic!("{:?} {notes:?}", converted.kind) };
-    assert_eq!(&*unbound.images[&p.key].bytes, eps.as_bytes());
-    assert!(unbound.images[&p.key].proxy.is_none());
+    let left_out = |notes: &[String]| notes.iter().any(|n| crate::is_loss(n) || n == crate::LINKED_PREVIEWS || n.contains("variable bindings"));
+    for library in [placed_eps_variable_library(), String::new()] {
+        let bound = !library.is_empty();
+        let (doc, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
+        let n = &doc.layers[0].children().unwrap()[0];
+        let (p, _) = placed_document(n);
+        assert_eq!(p.link.path, "/files/shape.eps");
+        assert_eq!(&*doc.images[&p.key].bytes, eps.as_bytes());
+        assert!(doc.images[&p.key].proxy.is_none());
+        assert_eq!(doc.variables.objects_of("v_file"), if bound { vec![n.id] } else { vec![] }, "{notes:?}");
+        assert!(!left_out(&notes), "{notes:?}");
+    }
+}
+
+/// An included EPS without a preview is bound to its image variable too.
+#[test]
+fn a_placed_eps_without_a_preview_is_bound_to_its_image_variable() {
+    let place = placed_eps_with_preview(READABLE_PLACED_EPS).replace(&placed_eps_preview(), "") + &vectorcraft_testkit::ai::named("eps");
+    let data = native(&(placed_eps_variable_library() + &layer("Jig", true, &place)));
+    let (doc, notes) = crate::ai_alone(&private(&data)).unwrap();
+    let n = &doc.layers[0].children().unwrap()[0];
+    assert_eq!(placed_document(n).0.link.path, "/files/shape.eps");
+    assert_eq!(doc.variables.objects_of("v_file"), [n.id], "{notes:?}");
+}
+
+/// A placed file with a second included body isn't read, also when the first is past the size limit.
+#[test]
+fn a_placed_file_with_two_included_bodies_is_left_out() {
+    let eps = READABLE_PLACED_EPS;
+    let second = format!("%%EndDocument\n%%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n");
+    for first in [eps.to_string(), format!("{eps}% past the limit\n")] {
+        let place = placed_eps_with_preview(&first).replace("%%EndDocument\n", &second);
+        let art = native(&layer("Jig", true, &format!("{place}{}", square(10, 10))));
+        let (doc, notes) = super::ai::with_placed_document_limit(eps.len() + 1, || alone_leaving_out(&art)).unwrap();
+        assert_eq!(kinds(&doc.layers[0]), ["path"], "{notes:?}");
+        assert_eq!(left_out_art(&notes), [format!("{SHOWN_ART_LEFT_OUT} (placed files)")], "{notes:?}");
+    }
 }
 
 /// What reading an included EPS file warns of, such as art left out, is in the open result.
@@ -15909,6 +17457,73 @@ fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
     assert_eq!(preview.proxy.as_deref(), Some(&*preview.bytes));
     assert!(d.images.values().all(|b| b.mime != "application/postscript"));
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A placed file whose included bytes don't come in as a placed document, such as a DCS file or an EPS
+/// file that can't be read, is a linked image without them, which is a loss. A link without any
+/// included bytes loses nothing.
+#[test]
+fn included_files_that_come_in_as_links_are_noted_as_left_out() {
+    let head = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n";
+    let dcs = format!("{head}%%PlateFile: (Black) EPS Local pic.K\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n");
+    let unreadable = format!("{head}%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n");
+    let included = format!("%%BeginDocument: /files/shape.eps\n{dcs}\n%%EndDocument\n");
+    let linked_only = placed_eps_with_preview(&dcs).replace(&included, "");
+    assert!(!linked_only.contains("%%BeginDocument"));
+    for (place, limit, lost) in [
+        (placed_eps_with_preview(&dcs), dcs.len() + 1, true),
+        (placed_eps_with_preview(&unreadable), unreadable.len() + 1, true),
+        (linked_only, 0, false),
+        (placed_eps_with_preview(""), 0, false),
+        // The separator before %%EndDocument puts the body one byte over the test limit.
+        (placed_eps_with_preview(READABLE_PLACED_EPS), READABLE_PLACED_EPS.len(), true),
+    ] {
+        let data = private(&native(&layer("Jig", true, &place)));
+        let (d, notes) = super::ai::with_placed_document_limit(limit, || crate::ai_alone(&data)).unwrap();
+        let n = &d.layers[0].children().unwrap()[0];
+        assert!(matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()), "{:?} {notes:?}", n.kind);
+        assert_eq!(notes.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), lost, "{notes:?}");
+        assert_eq!(notes.iter().any(|n| crate::is_loss(n)), lost, "{notes:?}");
+    }
+}
+
+/// An included EPS at the size limit keeps its bytes, also with an empty included body after it.
+#[test]
+fn an_included_eps_at_the_size_limit_is_kept() {
+    let eps = READABLE_PLACED_EPS;
+    let place = placed_eps_with_preview(eps);
+    let empty_after = place.replace("%%EndDocument\n", "%%EndDocument\n%%BeginDocument: /files/shape.eps\n%%EndDocument\n");
+    for place in [place, empty_after] {
+        let data = private(&native(&layer("Jig", true, &place)));
+        // The separator before %%EndDocument counts toward the limit.
+        let (doc, notes) = super::ai::with_placed_document_limit(eps.len() + 1, || crate::ai_alone(&data)).unwrap();
+        let n = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::PlacedDocument(p) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+        assert_eq!(&*doc.images[&p.key].bytes, eps.as_bytes());
+        assert!(!notes.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), "{notes:?}");
+    }
+}
+
+/// A legacy placeholder reports a copy over the size limit only if the placeholder can be placed.
+#[test]
+fn a_legacy_placed_file_notes_included_bytes_left_out_of_its_placeholder() {
+    for (eps, shown, lost) in [("", true, false), (READABLE_PLACED_EPS, true, true), (READABLE_PLACED_EPS, false, false)] {
+        let place = placed_eps_with_preview(eps).replace(&placed_eps_preview(), "%%IncludeFile: /files/shape.eps\n");
+        let place = if shown { place } else { place.replace("[1 0 0 -1 30 70]", "[0 0 0 0 30 70]") };
+        let data = native(&layer("Jig", shown, &place));
+        let r = super::ai::with_placed_document_limit(eps.len(), || {
+            super::ai::read_program(data.as_bytes(), false, true, crate::NameEncoding::default())
+        })
+        .unwrap();
+        assert_eq!(r.warnings.iter().any(|n| n == crate::LINKED_PLACEHOLDERS), shown, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|n| n == crate::PLACED_COPIES_LEFT_OUT), lost, "{:?}", r.warnings);
+        if shown {
+            let n = &r.doc.layers[0].children().unwrap()[0];
+            assert!(matches!(&n.kind, NodeKind::PlacedDocument(p) if r.doc.images[&p.key].is_proxy()), "{:?}", n.kind);
+        } else {
+            assert!(r.hidden_unread.contains("placed files"), "{:?}", r.hidden_unread);
+        }
+    }
 }
 
 /// What the tile of `def` cuts: its art is one group clipped to the tile, and this is what the group
@@ -15967,9 +17582,10 @@ fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
 
 /// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.
 fn placed_eps_with_preview(eps: &str) -> String {
+    let sep = if eps.is_empty() { "" } else { "\n" };
     format!(
         "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
-         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n{}~\n%AI5_EndPlace\n",
+         %%BeginDocument: /files/shape.eps\n{eps}{sep}%%EndDocument\n{}~\n%AI5_EndPlace\n",
         placed_eps_preview()
     )
 }
@@ -16292,6 +17908,352 @@ fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
     assert!(!read, "the editing copy of another page size is set aside: {w:?}");
     assert_eq!(names(&d), ["Page 1"], "{w:?}");
     assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
+}
+
+/// The editing data of a page with a yellow square and a square drawn in two halves: a locked square on
+/// the layer `Outer`, a group the import can't read on its sublayer `Inner`, whose look isn't the page's,
+/// and a hidden layer `Spare` with a square. The layers read, but the file comes in as its PDF part.
+fn unused_layers() -> String {
+    native(&unused_layer_art())
+}
+
+/// The layers of [`unused_layers`].
+fn unused_layer_art() -> String {
+    let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
+    let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
+    let group = format!("0 Ae\nu\n{instance}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW");
+    let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
+    symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))
+}
+
+/// The page of a file whose PDF part doesn't mark layers: its art is on a layer that the PDF import names.
+fn named_for_its_page(mut page: Document) -> Document {
+    let mut layer = Node::layer(page.layers[0].id, "Page 1", LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = page.layers[0].children().unwrap().clone();
+    page.layers = vec![Arc::new(layer)];
+    page
+}
+
+/// A `.ai` whose layers aren't used, and whose PDF part has all its art on one layer, comes in with that
+/// art on its own layers and sublayers, drawn as before. A page in units of 10 points does too.
+#[test]
+fn the_pdf_parts_art_goes_on_the_layers_of_the_editing_data() {
+    for unit in [1.0, 10.0] {
+        let page = named_for_its_page(in_points(pdf_split_square(), unit));
+        let (doc, notes, read) = crate::layered_ai(&private(&unused_layers()), page.clone(), vec![], false, false, unit).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(names(&doc), ["Outer", "Spare"], "{notes:?}");
+        assert_eq!(kinds(&doc.layers[0]), ["path", "other"], "{notes:?}");
+        let [square, inner] = doc.layers[0].children().unwrap().as_slice() else { panic!("a square and a sublayer") };
+        assert!(square.locked, "the object keeps its lock");
+        assert_eq!((inner.name.as_deref(), inner.is_layer()), (Some("Inner"), true));
+        assert_eq!(kinds(inner), ["group[2]"], "the two halves are one object of the layers");
+        assert!(!doc.layers[1].visible && doc.layers[1].children().unwrap().is_empty());
+        assert!(
+            notes.iter().any(|n| { n.starts_with(LAYERS_UNREAD) && n.contains(HOLD_PAGE_ART) && n.contains("come in empty") && crate::is_loss(n) }),
+            "{notes:?}"
+        );
+        let drawn = |d: &Document| vectorcraft_render::Renderer::new().render_region(d, d.artboards[0].rect, 2.0 / unit, false).pixels;
+        assert!(drawn(&doc) == drawn(&page), "the page looks the same");
+        let mut ids = vec![];
+        doc.walk(|n| ids.push(n.id));
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "no id is used twice");
+    }
+}
+
+/// Art of the PDF part that the layers don't have stays on the page's layer, and so does a page whose
+/// layers have names of their own.
+#[test]
+fn a_page_that_isnt_the_layers_art_keeps_its_own_layer() {
+    let elsewhere = named_for_its_page(pdf_part(30.0, 30.0));
+    for (page, name) in [(elsewhere, "Page 1"), (pdf_split_square(), "Layer 1")] {
+        let (doc, notes, read) = crate::layered_ai(&private(&unused_layers()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(names(&doc), [name], "{notes:?}");
+        assert_eq!(doc.layers, page.layers);
+        assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    }
+}
+
+/// The editing data of two artboards with three layers. `Cover` has a square on the first one, `Unit 1` is
+/// hidden, and `Unit 2` is locked and has a square on the first and a 60-point one on the second, which
+/// [`page_layers`] paints in another color, so the file comes in as its PDF part.
+fn units_over_two_boards() -> String {
+    let big = "0 0 1 0 k\n20 -130 m\n80 -130 L\n80 -70 L\n20 -70 L\nf";
+    let layers = [
+        layer("Cover", true, &square(10, 10)),
+        layer("Unit 1", false, &square(80, 80)),
+        locked_layer("Unit 2", &format!("{}\n{big}", square(50, 10))),
+    ];
+    native(&(TWO_BOARDS.to_string() + &layers.concat()))
+}
+
+/// A PDF part of two pages with `layers`: the name of each, whether it shows, and its black boxes.
+fn page_layers(layers: &[(&str, bool, &[craft_geom::Rect])]) -> Document {
+    let mut page = two_pages(None);
+    let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let made = layers.iter().map(|(name, visible, boxes)| {
+        let mut layer = Node::layer(page.alloc_id(), name, LayerColor::Preset(0));
+        (layer.visible, *layer.children_mut().unwrap()) = (
+            *visible,
+            boxes
+                .iter()
+                .map(|r| {
+                    let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint.clone()));
+                    let look = vectorcraft_doc::Appearance { items: vec![item], ..Default::default() };
+                    Arc::new(Node::path(page.alloc_id(), craft_geom::shapes::rectangle(*r), look))
+                })
+                .collect(),
+        );
+        Arc::new(layer)
+    });
+    let made = made.collect();
+    page.layers = made;
+    page
+}
+
+/// How each layer of `d` comes in: its name, whether it shows, whether it is locked, and how much it holds.
+fn layer_states(d: &Document) -> Vec<(&str, bool, bool, usize)> {
+    d.layers.iter().map(|l| (l.name.as_deref().unwrap_or_default(), l.visible, l.locked, l.children().map_or(0, Vec::len))).collect()
+}
+
+/// The boxes [`units_over_two_boards`] has on the two pages, in the row the PDF part has them in: that of
+/// `Cover`, and the two of `Unit 2`.
+const UNIT_BOXES: [craft_geom::Rect; 3] =
+    [craft_geom::Rect::new(10.0, 86.0, 14.0, 90.0), craft_geom::Rect::new(50.0, 86.0, 54.0, 90.0), craft_geom::Rect::new(140.0, 20.0, 200.0, 80.0)];
+
+/// #951: a `.ai` of several artboards with a hidden layer whose layers aren't used comes in on the layers of
+/// its editing data, not on a layer for each page or for each page of a layer.
+#[test]
+fn the_art_of_several_pages_goes_on_the_layers_of_the_editing_data() {
+    let [cover, small, big] = UNIT_BOXES;
+    let hidden = craft_geom::Rect::new(80.0, 16.0, 84.0, 20.0);
+    let by_page = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let copies = page_layers(&[
+        ("Cover", true, &[cover]),
+        ("Unit 1", false, &[hidden]),
+        ("Unit 2", true, &[small]),
+        ("Cover", true, &[]),
+        ("Unit 1", false, &[hidden + craft_geom::Vec2::new(120.0, 0.0)]),
+        ("Unit 2", true, &[big]),
+    ]);
+    for (page, in_hidden) in [(by_page, 0), (copies, 2)] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, in_hidden), ("Unit 2", true, true, 2)], "{notes:?}");
+        let note = notes.iter().find(|n| n.starts_with(LAYERS_UNREAD) && n.contains(HOLD_PAGE_ART)).unwrap();
+        assert_eq!(note.contains("come in empty"), in_hidden == 0, "{note}");
+        for (now, before) in doc.artboards.iter().zip(&page.artboards) {
+            let drawn = |d: &Document, rect| vectorcraft_render::Renderer::new().render_region(d, rect, 1.0, false).pixels;
+            assert!(drawn(&doc, now.rect) == drawn(&page, before.rect), "the page looks the same");
+        }
+        let mut ids = vec![];
+        doc.walk(|n| ids.push(n.id));
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "no id is used twice");
+    }
+}
+
+/// Pieces of one object that a page draws move with that page, also when together they cover more of the
+/// other artboard than of its own.
+#[test]
+fn the_pieces_of_an_object_move_with_the_page_that_drew_them() {
+    let boards = TWO_BOARDS.replace("%_100 -150 /Real", "%_100 -250 /Real");
+    let object = "0 0 1 0 k\n-50 -140 m\n190 -140 L\n190 80 L\n-50 80 L\nf";
+    let data = native(&(boards + &layer("Cover", true, "") + &layer("Art", true, object)));
+    let pieces = [craft_geom::Rect::new(-50.0, 20.0, 190.0, 40.0), craft_geom::Rect::new(10.0, 60.0, 110.0, 240.0)];
+    let mut page = page_layers(&[("Page 1", true, &pieces), ("Page 2", true, &[])]);
+    page.artboards[1].rect.y1 = 200.0;
+
+    let (doc, notes, read) = crate::layered_ai(&private(&data), page.clone(), vec![], false, false, 1.0).unwrap();
+    assert!(!read, "{notes:?}");
+    let mut retried = page;
+    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &Default::default(), &mut notes.clone(), 1.0, Default::default());
+    for doc in [doc, retried] {
+        assert_eq!(doc.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 350.0), "the second page moved to its artboard");
+        let art = doc.layers.iter().find(|l| l.name.as_deref() == Some("Art")).and_then(|l| l.children()).unwrap();
+        let [group] = art.as_slice() else { panic!("one group of the pieces: {}, {notes:?}", art.len()) };
+        assert_eq!(group.children().map_or(0, Vec::len), 2);
+        assert_eq!(group.visual_bounds(), Some(pieces[0].union(pieces[1])), "the pieces stay where the first page has them");
+    }
+}
+
+/// A page whose art the layers don't have keeps a layer of its own, over the layers with the other page's
+/// art. Pages that already are on the file's layers stay on them.
+#[test]
+fn a_page_of_several_that_isnt_the_layers_art_keeps_its_own_layer() {
+    let [cover, small, big] = UNIT_BOXES;
+    let open = |page: Document| crate::layered_ai(&private(&units_over_two_boards()), page, vec![], false, false, 1.0).unwrap();
+    let other = craft_geom::Rect::new(125.0, 5.0, 215.0, 95.0);
+    let page = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[other])]);
+    let (doc, mut notes, read) = open(page.clone());
+    assert!(!read, "{notes:?}");
+    let expected = [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 1), ("Page 2", true, false, 1)];
+    assert_eq!(layer_states(&doc), expected, "{notes:?}");
+    let apart = |notes: &[String]| notes.iter().filter(|n| *n == PAGES_APART).count();
+    assert_eq!(apart(&notes), 1, "{notes:?}");
+
+    // The PDF part imported once more goes back on them, with the notes of that import.
+    let put_back = |mut page: Document, notes: &mut Vec<String>| {
+        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, &Default::default(), notes, 1.0, Default::default());
+        page
+    };
+    let artboards = |doc: &Document| doc.artboards.iter().map(|board| (board.name.clone(), board.rect)).collect::<Vec<_>>();
+    let retried = put_back(page, &mut notes);
+    assert_eq!(layer_states(&retried), expected, "{notes:?}");
+    assert_eq!(artboards(&retried), artboards(&doc));
+    assert_eq!(apart(&notes), 1, "{notes:?}");
+    let whole = put_back(page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]), &mut notes);
+    assert_eq!(layer_states(&whole), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
+    assert_eq!(artboards(&whole), artboards(&doc));
+    assert_eq!(apart(&notes), 0, "{notes:?}");
+
+    let (doc, notes, read) = open(page_layers(&[("Cover", true, &[cover]), ("Unit 1", false, &[]), ("Unit 2", true, &[small, big])]));
+    assert!(!read, "{notes:?}");
+    assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+}
+
+fn assert_kept_pdf_layers(doc: &Document, page: &Document, notes: &[String]) {
+    assert_eq!(layer_states(doc), layer_states(page), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    assert!(!notes.iter().any(|n| n == PAGES_APART), "{notes:?}");
+}
+
+/// A different page count or size keeps the PDF layers.
+#[test]
+fn pages_that_arent_the_artboards_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut resized = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut three = resized.clone();
+    let mut third = three.artboards[1].clone();
+    (third.id, third.rect) = (3, craft_geom::Rect::new(240.0, 0.0, 340.0, 100.0));
+    three.artboards.push(third);
+    resized.artboards[1].rect.x1 += 20.0;
+
+    for page in [three, resized] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// A clip or a hidden sublayer on a drawn layer keeps the PDF layers.
+#[test]
+fn pages_with_a_clip_or_hidden_sublayer_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut nested = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut clipped = nested.clone();
+    let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped.layers[0]).kind else { panic!("a layer") };
+    *clip = true;
+
+    let mut hidden = Node::layer(nested.alloc_id(), "Hidden", LayerColor::Preset(0));
+    hidden.visible = false;
+    let children = Arc::make_mut(&mut nested.layers[0]).children_mut().unwrap();
+    hidden.children_mut().unwrap().push(children.pop().unwrap());
+    children.push(Arc::new(hidden));
+
+    for page in [clipped, nested] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// With no matching page, the first import and the retry both keep the PDF layers.
+#[test]
+fn when_no_page_matches_the_pdf_layers_stay() {
+    let [cover, small, _] = UNIT_BOXES;
+    let other = craft_geom::Rect::new(5.0, 5.0, 9.0, 9.0);
+    let second = other + craft_geom::Vec2::new(120.0, 0.0);
+    let unmatched = page_layers(&[("Page 1", true, &[other]), ("Page 2", true, &[second])]);
+    let partial = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[second])]);
+    let open = |page| crate::layered_ai(&private(&units_over_two_boards()), page, vec![], false, false, 1.0).unwrap();
+    let (first, notes, read) = open(unmatched.clone());
+    assert!(!read, "{notes:?}");
+    assert_kept_pdf_layers(&first, &unmatched, &notes);
+
+    let (_, partial_notes, _) = open(partial.clone());
+    assert!(partial_notes.iter().any(|n| n == PAGES_APART), "{partial_notes:?}");
+    for (page, data) in [(partial, None), (unmatched, Some(units_over_two_boards().into_bytes()))] {
+        let expected = if data.is_some() { &first } else { &page };
+        let mut doc = page.clone();
+        let mut notes = partial_notes.clone();
+        crate::put_back_on_layers(|| data, &mut doc, &Default::default(), &mut notes, 1.0, Default::default());
+        assert_kept_pdf_layers(&doc, &page, &notes);
+        assert!(doc.artboards.iter().map(|a| (&a.name, a.rect)).eq(expected.artboards.iter().map(|a| (&a.name, a.rect))), "{notes:?}");
+    }
+}
+
+/// #951: an object that reaches over the artboard of the next page moves with the page that drew it. The
+/// PDF part imported once more takes the artboards' names, places and active artboard, and the locks of the
+/// layers, as it did the first time, also when its art was on its own layers.
+#[test]
+fn a_pdf_part_with_its_own_layers_is_placed_by_its_pages_each_time() {
+    let [_, _, big] = UNIT_BOXES;
+    let wide = craft_geom::Rect::new(90.0, 30.0, 200.0, 70.0);
+    let page = page_layers(&[("Cover", true, &[wide]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first_id = |layer: usize| page.layers[layer].children().unwrap()[0].id;
+    let end = vectorcraft_doc::NodeId(first_id(2).0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first_id(0), first_id(2)], end);
+    let named = |data: String| {
+        data.replace("(PositionPoint2) ,\n", "(PositionPoint2) ,\n%_(Side) /UnicodeString (Name) ,\n")
+            .replace("(ArtboardArray) ,\n", "(ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n")
+    };
+    let boards = |doc: &Document| doc.artboards.iter().map(|a| (a.name.clone(), a.rect)).collect::<Vec<_>>();
+    let open = |data: &str| {
+        let layers = crate::AiLayers::decode(&private(data)).with_art_pages(art_pages.clone());
+        let (doc, notes, read) = crate::layered_ai_from(layers, page.clone(), vec![], false, false, 1.0, Default::default()).unwrap();
+        assert!(!read, "{notes:?}");
+        let (mut retried, mut again) = (page.clone(), notes.clone());
+        crate::put_back_on_layers(|| Some(data.as_bytes().to_vec()), &mut retried, &art_pages, &mut again, 1.0, Default::default());
+        assert_eq!(again, notes);
+        assert_eq!((boards(&retried), retried.opened_artboard), (boards(&doc), doc.opened_artboard), "{notes:?}");
+        assert_eq!(retried.layers, doc.layers, "{notes:?}");
+        (doc, notes)
+    };
+
+    let (doc, notes) = open(&named(units_over_two_boards()));
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    let second = craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0);
+    assert_eq!(boards(&doc), [("Side".to_string(), craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), ("Side".to_string(), second)]);
+    assert_eq!(doc.opened_artboard, Some(doc.artboards[1].id));
+    assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 1)], "{notes:?}");
+    let place = |layer: usize| doc.layers[layer].children().unwrap()[0].visual_bounds();
+    assert_eq!(place(0), Some(wide), "the first page stays where it is, with its art");
+    assert_eq!(place(2), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "the second page's art moves with it");
+
+    // Without layers in the editing data, the pages stay in their row and only the active one is taken.
+    let (doc, notes) = open(&named(native(TWO_BOARDS)));
+    assert_eq!((boards(&doc), doc.opened_artboard), (boards(&page), Some(doc.artboards[1].id)), "{notes:?}");
+
+    // Artboards that aren't the pages give them nothing.
+    for data in [units_over_two_boards(), native(TWO_BOARDS)].map(named) {
+        let mut resized = page.clone();
+        resized.artboards[1].rect.x1 += 20.0;
+        let before = boards(&resized);
+        crate::put_back_on_layers(|| Some(data.into_bytes()), &mut resized, &art_pages, &mut vec![], 1.0, Default::default());
+        assert_eq!((boards(&resized), resized.opened_artboard), (before, None));
+    }
+}
+
+/// Art whose page number is past the pages, as from a longer import, moves with the page with most of it.
+#[test]
+fn art_of_a_page_that_isnt_there_moves_with_the_page_it_is_on() {
+    let [_, _, big] = UNIT_BOXES;
+    let page = page_layers(&[("Cover", true, &[]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first = vectorcraft_doc::NodeId(0);
+    let end = vectorcraft_doc::NodeId(page.layers[2].children().unwrap()[0].id.0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first; 3], end);
+    let layers = crate::AiLayers::decode(&private(&units_over_two_boards())).with_art_pages(art_pages);
+    let (doc, notes, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(doc.layers[2].children().unwrap()[0].visual_bounds(), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "{notes:?}");
 }
 
 #[test]
@@ -16765,4 +18727,289 @@ fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
 fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
     let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
     assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// Adds point type of `runs` (text, size, Horizontal Scale, leading) in the font of the tests' text
+/// documents to the first layer of `page`, as a PDF part is read: the size is the drawn height.
+pub(super) fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
+    let (font_family, font_style, _) = super::text::document_font("Helvetica", None, None);
+    let mut runs = runs.iter().map(|(text, size, h_scale, leading)| vectorcraft_doc::TextRun {
+        text: (*text).into(),
+        style: vectorcraft_doc::CharStyle {
+            font_family: font_family.clone(),
+            font_style: font_style.clone(),
+            size: *size,
+            h_scale: *h_scale,
+            leading: *leading,
+            ..Default::default()
+        },
+        inline: None,
+    });
+    let first = runs.next().unwrap();
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 50.0), &first.text, first.style);
+    text.runs.extend(runs);
+    let node = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = page.layers[0].id;
+    page.insert(Some(layer), 0, node).unwrap();
+}
+
+/// The text, size, scales and leading of each run of type in `doc`.
+pub(super) fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.size, r.style.h_scale, r.style.v_scale, r.style.leading)));
+        }
+    });
+    out
+}
+
+/// The text document of point type `stories`: the text and the character attributes of each.
+pub(super) fn type_document(stories: &[(&str, &str)]) -> String {
+    let stories: Vec<String> = stories.iter().map(|(text, style)| story(text, &[0], "/0 0", style)).collect();
+    document_of(&[point_frame(20.0, 50.0)], &stories)
+}
+
+/// Type at 40 pt and 125% Vertical Scale draws as 50 pt type at 80% Horizontal Scale does. The PDF part
+/// takes the size of the text document when the editing data has no layers, and when its layers can't
+/// be used.
+#[test]
+fn type_of_the_pdf_part_takes_the_size_of_the_text_document() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let unused = unused_layer_art() + &layer("Type", true, &text_object(0));
+    for layers in [String::new(), unused] {
+        let mut page = pdf_split_square();
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        let (d, notes, read) = crate::layered_ai(&private(&native_with_text(&layers, &doc)), page, vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD)), !layers.is_empty(), "{notes:?}");
+        assert_eq!(set_in(&d), [("Tall".to_string(), 40.0, 100.0, 125.0, None)], "{notes:?}");
+    }
+}
+
+#[test]
+fn type_of_the_pdf_part_can_take_a_later_pages_unit() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = two_pages(None);
+    draw_type(&mut page, &[("Tall", 100.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("point type") };
+    t.xf = craft_geom::Affine::translate((120.0, 0.0)) * t.xf;
+    let layers = crate::AiLayers::decoded(Ok(native_with_text("", &doc).into_bytes())).with_page_units(vec![1.0, 2.0]);
+    let (d, _, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read);
+    assert_eq!(set_in(&d), [("Tall".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
+/// `page` with the sizes that the text document `doc` gives its type, its units `unit` points large.
+fn resized(mut page: Document, doc: &str, unit: f64) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", doc).as_bytes(), &[1.0, unit]);
+    set_in(&page)
+}
+
+/// Lines keep the distance the page draws them at: an Auto leading of the drawn size becomes that many
+/// points, and a leading that is the Auto leading of the size the type has becomes Auto.
+#[test]
+fn lines_stay_where_they_are_when_their_type_takes_another_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    for (drawn, leading) in [(None, Some(60.0)), (Some(48.0), None), (Some(55.0), Some(55.0))] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, drawn)]);
+        assert_eq!(resized(page, &doc, 1.0), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, leading)], "{drawn:?}");
+    }
+}
+
+#[test]
+fn one_frame_area_type_recovers_sizes_and_keeps_its_lines() {
+    let story = story("One\\rTwo\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let doc = document_of(&[area_frame(0.0, 0.0, 250.0, 250.0)], &[story]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("area type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 250.0, 250.0)) };
+    let baselines = |page: &Document| {
+        let texts = text_of(&page.layers[0]);
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), texts[0]).lines.iter().map(|line| (line.x0, line.baseline)).collect::<Vec<_>>()
+    };
+    let before = baselines(&page);
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", &doc).as_bytes(), &[1.0]);
+    assert_eq!(set_in(&page), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, Some(60.0))]);
+    let after = baselines(&page);
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before.iter().zip(&after).all(|((ax, ay), (bx, by))| (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01), "{before:?}, {after:?}");
+}
+
+/// A line that the page keeps apart from the rest of its story takes the story's size, runs that differ
+/// in their paint or spacing take theirs one by one, and so does a page in units larger than points.
+#[test]
+fn lines_and_runs_of_a_story_take_its_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("T", 50.0, 80.0, None), (" ", 50.0, 80.0, None), ("wo", 50.0, 80.0, None)]);
+    let run = |text: &str| (text.to_string(), 40.0, 100.0, 125.0, None);
+    assert_eq!(resized(page, &doc, 1.0), [run("T"), run(" "), run("wo")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One", 100.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 2.0), [("One".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
+/// A line the file breaks inside a word is drawn with a hyphen the story doesn't hold.
+#[test]
+fn a_line_that_ends_in_a_hyphen_takes_the_size_of_its_story() {
+    let line = |count: usize, hyphens: usize| format!("<< /99 /L /6 [ << /99 /S /15 << /0 {count} /2 {hyphens} >> >> ] >>");
+    let story = story("Wording so\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let view = format!(" /2 [ << /99 /F /6 [ {} {} ] >> ] >> >>", line(4, 1), line(7, 0));
+    let story = story.strip_suffix(" >> >>").unwrap().to_string() + &view;
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[story]);
+    for text in ["Word-", "Word\u{ad}", "ing so"] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), [(text.to_string(), 40.0, 100.0, 125.0, None)]);
+    }
+}
+
+/// The page's import can join the lines of several stories in one object. Each line takes the size of its
+/// own story, and a run keeps the page's when one of its lines has none or they differ.
+#[test]
+fn joined_lines_take_the_sizes_of_their_own_stories() {
+    let (tall, wide) = ("/0 0 /1 40.0 /7 1.25", "/0 0 /1 25.0 /6 1.6 /7 2.0");
+    let doc = type_document(&[("Top\\r", tall), ("Low\\r", tall), ("Else\\r", wide)]);
+    let joined = |runs: &[(&str, f64, f64, Option<f64>)]| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, runs);
+        resized(page, &doc, 1.0)
+    };
+    let sized = |text: &str, size: f64, h_scale: f64, v_scale: f64| (text.to_string(), size, h_scale, v_scale, Some(60.0));
+    assert_eq!(joined(&[("Top\nLow", 50.0, 80.0, Some(60.0))]), [sized("Top\nLow", 40.0, 100.0, 125.0)]);
+    let two = [("Top\n", 50.0, 80.0, Some(60.0)), ("Else", 50.0, 80.0, Some(60.0))];
+    assert_eq!(joined(&two), [sized("Top\n", 40.0, 100.0, 125.0), sized("Else", 25.0, 160.0, 200.0)]);
+    for kept in ["Top\nElse", "Top\nNone", "None\nTop"] {
+        assert_eq!(joined(&[(kept, 50.0, 80.0, Some(60.0))]), [sized(kept, 50.0, 80.0, 100.0)]);
+    }
+}
+
+#[test]
+fn a_whole_story_match_yields_to_disagreeing_lines() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("Top\nLow", 50.0, 80.0, Some(60.0))]);
+    let whole = ("TopLow", wide);
+    let with_lines = type_document(&[whole, ("Top", tall), ("Low", tall)]);
+    assert_eq!(resized(page.clone(), &with_lines, 1.0), set_in(&page));
+
+    let with_conflicting_line = type_document(&[whole, ("Top", tall), ("Top", wide)]);
+    assert_eq!(resized(page.clone(), &with_conflicting_line, 1.0), set_in(&page));
+
+    let with_one_line = type_document(&[whole, ("Top", wide), ("Low", "/0 0 /1 60.0")]);
+    assert_eq!(resized(page, &with_one_line, 1.0), [("Top\nLow".to_string(), 25.0, 160.0, 200.0, Some(60.0))]);
+}
+
+#[test]
+fn equal_settings_with_different_run_breaks_count_once() {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let count = letters.len();
+    let stories: Vec<_> = (1..count).map(|at| story_with_runs(letters, &[0], "/0 0", &[(at, tall), (count - at, tall)])).collect();
+    let doc = document_of(&[point_frame(20.0, 50.0)], &stories);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[(letters, 50.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 1.0), [(letters.to_string(), 40.0, 100.0, 125.0, None)]);
+}
+
+#[test]
+fn vertical_and_stretched_stories_keep_page_sizes() {
+    let story = story("Tall", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let point = point_frame(20.0, 50.0);
+    let vertical = point.replacen("/2 << /2 [", "/2 << /1 2 /2 [", 1);
+    let (sx, sy) = (1.00002, 0.99998);
+    let stretched = point.replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {sx} 0 0 {sy} "), 1);
+    for (frame, width, height) in [(vertical, 40.0, 50.0), (stretched, 40.0 * sx, 50.0 * sy)] {
+        let doc = document_of(&[frame], std::slice::from_ref(&story));
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", height, width / height * 100.0, None)]);
+        assert_eq!(resized(page.clone(), &doc, 1.0), set_in(&page));
+    }
+}
+
+/// Type keeps the size the page gives it when two stories of its letters are drawn as it is at different
+/// sizes, when its story is drawn in another size or font, and when its letters are another story's.
+#[test]
+fn type_that_no_one_story_sets_keeps_the_size_of_the_page() {
+    let (tall, plain) = ("/0 0 /1 40.0 /6 1.25 /7 1.25", "/0 0 /1 50.0");
+    let drawn = |text: &str, size: f64, font: Option<&str>| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, size, 100.0, None)]);
+        let id = page.layers[0].children().unwrap()[0].id;
+        let Some(NodeKind::Text(t)) = page.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        if let Some(font) = font {
+            t.runs[0].style.font_family = font.into();
+        }
+        page
+    };
+    let kept = |text: &str, size: f64| [(text.to_string(), size, 100.0, 100.0, None)];
+    let one = type_document(&[("Tall\\r", tall)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &one, 1.0), [("Tall".to_string(), 40.0, 125.0, 125.0, None)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &type_document(&[("Tall\\r", tall), ("Tall\\r", plain)]), 1.0), kept("Tall", 50.0));
+    // A story in two frames can be what the page draws, but isn't compared.
+    let threaded = [story("Tall\\r", &[0], "/0 0", tall), story("Tall\\r", &[1, 2], "/0 0", plain)];
+    let frames = [point_frame(20.0, 50.0), area_frame(5.0, 5.0, 45.0, 45.0), area_frame(55.0, 5.0, 95.0, 45.0)];
+    assert_eq!(resized(drawn("Tall", 50.0, None), &document_of(&frames, &threaded), 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Tall", 45.0, None), &one, 1.0), kept("Tall", 45.0));
+    assert_eq!(resized(drawn("Tall", 50.0, Some("Another Family")), &one, 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Taller", 50.0, None), &one, 1.0), kept("Taller", 50.0));
+}
+
+#[test]
+fn mixed_sizes_in_one_pdf_run_make_a_matching_story_ambiguous() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let one = story("Tall", &[0], "/0 0", tall);
+    let kept = [("Tall".to_string(), 50.0, 80.0, 100.0, None)];
+    let recovered = [("Tall".to_string(), 40.0, 100.0, 125.0, None)];
+    for (last, expected) in [(wide, kept), ("/0 0 /1 45.0", recovered)] {
+        let mixed = story_with_runs("Tall", &[0], "/0 0", &[(1, tall), (1, wide), (2, last)]);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[one.clone(), mixed]);
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), expected);
+    }
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_split_same_line_runs() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let plain = "/0 0 /1 50.0 /6 0.8";
+    let drawn = |text| (text, 50.0, 80.0, None);
+    for right in [wide, plain] {
+        let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, right)]);
+        let other = story("Else", &[0], "/0 0", tall);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[pair, other]);
+        for between in [None, Some(""), Some(" ")] {
+            let mut page = pdf_part(60.0, 60.0);
+            let runs: Vec<_> = ["A"].into_iter().chain(between).chain(["V\n", "Else"]).map(drawn).collect();
+            draw_type(&mut page, &runs);
+            let kept = set_in(&page);
+            assert_eq!(resized(page, &doc, 1.0), kept, "right: {right}, between: {between:?}");
+        }
+    }
+
+    let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, wide)]);
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[pair]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[drawn("Other\nA"), drawn("V")]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_merge_same_line_runs() {
+    let doc = type_document(&[("AV", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    // Both runs match the story within PDF rounding, but have a size boundary on the page.
+    draw_type(&mut page, &[("A", 50.0, 80.0, None), ("V", 50.001, 80.0, None)]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
 }

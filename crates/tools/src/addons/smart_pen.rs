@@ -35,7 +35,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
-use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at};
+use crate::pen::{PulledHandles, active_path, close_drag, continue_from, end_point, first_anchor, open_end_at, placed_anchor};
 use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
@@ -280,6 +280,15 @@ impl SmartPenTool {
         seg.map_or(Hit::Nothing, |(id, si, seg, t)| Hit::Segment(id, si, seg, t))
     }
 
+    /// Whether a click on anchor `ai` of subpath `si` of a selected path draws on from it: an end of an
+    /// open subpath other than the one being drawn, without Alt or Shift ([`Self::press_up`]).
+    fn click_continues(&self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), mods: Mods) -> bool {
+        !mods.alt
+            && !mods.shift
+            && self.active(cx).is_none_or(|(drawn, drawn_si, _)| (drawn, drawn_si) != (id, si))
+            && drawn::subpath(cx.doc, id, si).is_some_and(|sp| !sp.closed && (ai == 0 || ai + 1 == sp.anchors.len()))
+    }
+
     /// Where the anchor that a press at `p` takes is, if it takes one ([`Self::hit`]).
     fn anchor_under(&self, cx: &ToolContext, p: Point) -> Option<Point> {
         match self.hit(cx, p) {
@@ -365,7 +374,8 @@ impl SmartPenTool {
                 let Some((id, si, _)) = self.active(cx) else { return vec![] };
                 self.stop();
                 let end = if first { "first" } else { "last" };
-                vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", end], "subpaths": [si, osi]}))]
+                let params = json!({"ids": [id.0, other.0], "ends": ["last", end], "subpaths": [si, osi], "drawing": true});
+                vec![Action::Exec("path.join".into(), params)]
             }
             Hit::Segment(id, si, seg, t) => {
                 self.press = Some(press(Target::Segment { id, si, seg, t }));
@@ -625,6 +635,21 @@ impl Tool for SmartPenTool {
         }
     }
 
+    /// The path whose end or segment a press takes, otherwise the object a new anchor snaps to; none on
+    /// an anchor or a handle that a press edits, where Alt starts a marquee, and during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        if self.busy() {
+            return None;
+        }
+        match self.hit(cx, p) {
+            Hit::Join(id, ..) | Hit::Continue(id, ..) | Hit::Segment(id, ..) => Some(crate::HoverTarget::object(id)),
+            Hit::Anchor(id, si, ai) if self.click_continues(cx, (id, si, ai), mods) => Some(crate::HoverTarget::object(id)),
+            Hit::Nothing if mods.alt && self.active(cx).is_none() => None,
+            Hit::Nothing => self.snap.hover_object(cx, p),
+            Hit::Close(..) | Hit::Handle(..) | Hit::Anchor(..) => None,
+        }
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
         self.handle_hover = None;
@@ -632,6 +657,17 @@ impl Tool for SmartPenTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
+        // The anchor a drag shapes: the first one closing the path, the one placed last, or the one
+        // an Alt-drag pulls a handle out of.
+        let shaped = self.press.as_ref().filter(|pr| pr.dragged).and_then(|pr| match pr.what {
+            Target::Close { id, si, .. } => Some((id, si, 0)),
+            Target::Place(Place { path: Some((id, si)), .. }) => placed_anchor(cx, id, Some(si)),
+            Target::Point { id, si, ai, .. } if pr.mods.alt => Some((id, si, ai)),
+            _ => None,
+        });
+        if let Some((id, si, ai)) = shaped {
+            crate::direct::show_shaped_handles(&mut o, cx, id, si, ai);
+        }
         // The rubber band preference hides only the preview segment; Measurement Labels decides the readout.
         if self.press.is_none()
             && let (Some((id, _, sp)), Some(h)) = (self.active(cx), self.hover)

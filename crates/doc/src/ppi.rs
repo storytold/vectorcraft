@@ -19,7 +19,8 @@ pub fn reads(bytes: &[u8]) -> bool {
 /// The resolution a PNG, JPEG, TIFF, WebP or BMP file declares as (horizontal, vertical) ppi, each
 /// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files. A
 /// TIFF's is that of the image it is shown as: the first with a size that is not a reduced copy or
-/// a mask, or the first directory's when there is none.
+/// a mask, or the first directory's when there is none. A JPEG's is its JFIF density, or that of its
+/// EXIF block when the JFIF density is missing or out of that range.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes)
@@ -27,11 +28,11 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
         jpeg(bytes)
     } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
         match crate::tiff_page::later_shown_page(bytes) {
-            Some(shown) => directory(bytes, shown.ifd, false),
+            Some(shown) => directory(&held(bytes), shown.ifd, false),
             None => tiff(bytes),
         }
     } else if is_big_tiff(bytes) {
-        crate::tiff_page::shown_page(bytes).and_then(|shown| directory(bytes, shown.ifd, true))
+        crate::tiff_page::shown_page(bytes).and_then(|shown| directory(&held(bytes), shown.ifd, true))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         webp(bytes)
     } else if bytes.starts_with(b"BM") {
@@ -125,28 +126,50 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
         }
         at += 2 + len;
     }
-    jfif.or(exif)
+    jfif.filter(in_range).or(exif)
 }
 
 /// TIFF (or EXIF) IFD0 XResolution / YResolution / ResolutionUnit, as (horizontal, vertical) ppi
 /// in the stored pixels' axes, unchecked; `None` without an absolute unit.
 pub fn tiff(b: &[u8]) -> Option<(f64, f64)> {
-    let ifd = if b.starts_with(b"II") { le32(b, 4) } else { be32(b, 4) }?;
-    directory(b, ifd as usize, false)
+    tiff_at(&held(b))
+}
+
+/// Fills a buffer with a TIFF's bytes from an offset on. `false` when the TIFF ends before that.
+type ReadAt<'a> = &'a dyn Fn(usize, &mut [u8]) -> bool;
+
+/// The reader of a TIFF that is held whole.
+fn held(b: &[u8]) -> impl Fn(usize, &mut [u8]) -> bool {
+    move |at, out| slice(b, at, out.len()).map(|from| out.copy_from_slice(from)).is_some()
+}
+
+/// [`tiff`] of a TIFF that `read` gives a few bytes of at a time: its header, the entries of its
+/// first directory, and the resolution's values.
+pub fn tiff_at(read: ReadAt<'_>) -> Option<(f64, f64)> {
+    let mut head = [0; 8];
+    if !read(0, &mut head) {
+        return None;
+    }
+    let ifd = if head.starts_with(b"II") { le32(&head, 4) } else { be32(&head, 4) }?;
+    directory(read, ifd as usize, false)
 }
 
 /// Is `b` a BigTIFF, whose directories count with 8 bytes and have entries of 20 bytes?
-fn is_big_tiff(b: &[u8]) -> bool {
+pub(crate) fn is_big_tiff(b: &[u8]) -> bool {
     b.starts_with(b"II+\0") || b.starts_with(b"MM\0+")
 }
 
 /// Reads the resolution from the directory at `ifd` using the BigTIFF layout when `big` is true
 /// and the classic TIFF layout otherwise.
-fn directory(b: &[u8], ifd: usize, big: bool) -> Option<(f64, f64)> {
-    let le = b.starts_with(b"II");
-    let u16_at = |at: usize| bytes(b, at).map(if le { u16::from_le_bytes } else { u16::from_be_bytes });
-    let u32_at = |at: usize| bytes(b, at).map(if le { u32::from_le_bytes } else { u32::from_be_bytes });
-    let u64_at = |at: usize| bytes(b, at).map(if le { u64::from_le_bytes } else { u64::from_be_bytes });
+fn directory(read: ReadAt<'_>, ifd: usize, big: bool) -> Option<(f64, f64)> {
+    fn array<const N: usize>(read: ReadAt<'_>, at: usize) -> Option<[u8; N]> {
+        let mut out = [0; N];
+        read(at, &mut out).then_some(out)
+    }
+    let le = array(read, 0)? == *b"II";
+    let u16_at = |at: usize| array(read, at).map(if le { u16::from_le_bytes } else { u16::from_be_bytes });
+    let u32_at = |at: usize| array(read, at).map(if le { u32::from_le_bytes } else { u32::from_be_bytes });
+    let u64_at = |at: usize| array(read, at).map(if le { u64::from_le_bytes } else { u64::from_be_bytes });
     let count = if big { usize::try_from(u64_at(ifd)?).ok()? } else { usize::from(u16_at(ifd)?) };
     let (head, entry_len, value) = if big { (8, 20, 12) } else { (2, 12, 8) };
     let (mut x, mut y, mut unit) = (None, None, 2);
@@ -158,16 +181,15 @@ fn directory(b: &[u8], ifd: usize, big: bool) -> Option<(f64, f64)> {
             }
             e.checked_add(value)
         };
-        let rational = || -> Option<f64> {
-            // The 8 bytes of a RATIONAL are in a BigTIFF's entry; a TIFF's entry points to them.
+        // The 8 bytes of a RATIONAL are in a BigTIFF's entry; a TIFF's entry points to them. They are
+        // read once all the entries are, so that a file on disk is read in order.
+        let rational_at = || {
             let at = value_at(5)?;
-            let at = if big { at } else { u32_at(at)? as usize };
-            let (n, d) = (u32_at(at)?, u32_at(at.checked_add(4)?)?);
-            (d != 0).then_some(n as f64 / d as f64)
+            if big { Some(at) } else { Some(u32_at(at)? as usize) }
         };
         match u16_at(e)? {
-            282 => x = rational(),
-            283 => y = rational(),
+            282 => x = rational_at(),
+            283 => y = rational_at(),
             296 => unit = u16_at(value_at(3)?)?,
             _ => {}
         }
@@ -177,8 +199,12 @@ fn directory(b: &[u8], ifd: usize, big: bool) -> Option<(f64, f64)> {
         3 => INCH_CM,
         _ => return None,
     };
-    let x = x?;
-    Some((x * k, y.unwrap_or(x) * k))
+    let rational = |at: usize| {
+        let (n, d) = (u32_at(at)?, u32_at(at.checked_add(4)?)?);
+        (d != 0).then_some(n as f64 / d as f64)
+    };
+    let x = x.and_then(rational)?;
+    Some((x * k, y.and_then(rational).unwrap_or(x) * k))
 }
 
 fn webp(b: &[u8]) -> Option<(f64, f64)> {
@@ -205,8 +231,7 @@ pub fn pixels_per_metre(ppi: f64) -> u32 {
 }
 
 /// PNG CRC-32 (the polynomial ZIP uses) of `parts` read one after another.
-#[cfg(test)]
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for &b in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(b);
@@ -253,6 +278,46 @@ mod tests {
         assert_eq!((img.width(), img.height()), (4, 3));
         // Every PNG ends with this IEND chunk CRC.
         assert_eq!(crc32(&[b"IEND"]), 0xAE42_6082);
+    }
+
+    #[test]
+    fn jpeg_resolution_uses_exif_when_jfif_density_is_unusable() {
+        // Synthetic JPEG metadata: JFIF APP0 and an EXIF APP1 with two IFD0 rational densities.
+        // No compressed image data is needed by the header-only resolution reader.
+        let jpeg = |unit: u8, x: u16, y: u16, exif_x: u32| {
+            let mut file = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
+            file.extend_from_slice(b"JFIF\0");
+            file.extend_from_slice(&[1, 2, unit]);
+            file.extend_from_slice(&x.to_be_bytes());
+            file.extend_from_slice(&y.to_be_bytes());
+            file.extend_from_slice(&[0, 0]);
+            let mut tiff = b"II*\0".to_vec();
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            for (tag, ty, value) in [(282u16, 5u16, 50u32), (283, 5, 58), (296, 3, 2)] {
+                tiff.extend_from_slice(&tag.to_le_bytes());
+                tiff.extend_from_slice(&ty.to_le_bytes());
+                tiff.extend_from_slice(&1u32.to_le_bytes());
+                tiff.extend_from_slice(&value.to_le_bytes());
+            }
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            for value in [exif_x, 1, 150, 1] {
+                tiff.extend_from_slice(&value.to_le_bytes());
+            }
+            file.extend_from_slice(&[0xff, 0xe1]);
+            file.extend_from_slice(&(u16::try_from(tiff.len() + 8).unwrap()).to_be_bytes());
+            file.extend_from_slice(b"Exif\0\0");
+            file.extend(tiff);
+            file.extend_from_slice(&[0xff, 0xd9]);
+            file
+        };
+        // Both density axes must be usable. 65535 per centimetre is above the ppi limit.
+        for (unit, x, y) in [(1, 0, 72), (1, 72, 0), (2, 65535, 100), (0, 1, 1)] {
+            assert_eq!(resolution(&jpeg(unit, x, y, 300)), Some((300.0, 150.0)), "JFIF {unit}: {x} x {y}");
+        }
+        // A usable absolute JFIF density retains priority, even when EXIF is present.
+        assert_eq!(resolution(&jpeg(1, 96, 72, 300)), Some((96.0, 72.0)));
+        assert_eq!(resolution(&jpeg(1, 0, 72, 0)), None);
     }
 
     #[test]
@@ -314,6 +379,11 @@ mod tests {
             let x_count = head.len() + 8 + 3 * 20 + 4;
             first[x_count..x_count + 8].copy_from_slice(&num(2, 8));
             assert_eq!(resolution(&first), None, "XResolution count 2, little-endian {le}");
+            // Without a YResolution, the fifth entry, the XResolution is that of both axes.
+            let mut one_axis = [head.clone(), directory(0, (300, 150), 2, 0)].concat();
+            let y_tag = head.len() + 8 + 4 * 20;
+            one_axis[y_tag..y_tag + 2].copy_from_slice(&num(284, 2));
+            assert_eq!(resolution(&one_axis), Some((300.0, 300.0)), "XResolution alone, little-endian {le}");
             let unitless = [head, directory(0, (300, 150), 1, 0)].concat();
             assert_eq!(resolution(&unitless), None, "little-endian {le}");
         }

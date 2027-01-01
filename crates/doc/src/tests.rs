@@ -926,6 +926,23 @@ fn reid_gives_fresh_ids() {
     assert!(!ids.contains(&a) && !ids.contains(&b));
 }
 
+/// A copy of a frame whose first paragraph goes on from another frame starts its own, without the character
+/// a repeat mark there stands for. A copy stored as art keeps both.
+#[test]
+fn a_copied_frame_has_a_repeat_mark_character_only_with_its_continued_paragraph() {
+    let (mut d, ..) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "\u{3005}", CharStyle::default());
+    (frame.first_para_continues, frame.first_para_lead) = (true, Some('\u{6642}'));
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(frame)]);
+    let state = |n: &Node| match &n.children().unwrap()[0].kind {
+        NodeKind::Text(t) => (t.first_para_continues, t.first_para_lead),
+        _ => panic!("type"),
+    };
+    assert_eq!(state(&d.reid(&group)), (false, None));
+    assert_eq!(state(&d.reid_stored(&group)), (true, Some('\u{6642}')));
+}
+
 /// A copy of an Image Trace object records the copies of the objects its trace made, nested ones
 /// included, and not the copy of an object added to it later.
 #[test]
@@ -961,6 +978,451 @@ fn reid_copies_the_set_density_of_the_documents_own_node() {
     let foreign = Node::group(a, vec![]);
     let copy = d.reid(&foreign);
     assert_eq!(density(&d, copy.id), None);
+}
+
+/// A copy of a set stored in a symbol's art takes the density recorded for it, also when its objects have
+/// moved. While an object on a layer has the id of the set, the density recorded under that id is the
+/// layer object's, and the copy takes none.
+#[test]
+fn reid_copies_the_density_of_a_set_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut inner = d.node(a).cloned().unwrap();
+    inner.id = d.alloc_id();
+    let set = d.alloc_id();
+    let mut art = Node::group(set, vec![Arc::new(inner)]);
+    let densities = serde_json::json!({ set.0.to_string(): 2.0, a.0.to_string(): 9.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities);
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+    d.symbols.push(Symbol { name: "Row".into(), art: Arc::new(art.clone()), dynamic: false });
+    art.transform(craft_geom::Affine::translate((5.0, 5.0)), false);
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+    // Another group with that id.
+    let copy = d.reid(&Node::group(set, vec![]));
+    assert_eq!(density(&d, copy.id), None);
+    // The id is that of an object on a layer too.
+    art.id = a;
+    d.symbols.push(Symbol { name: "Pasted".into(), art: Arc::new(art.clone()), dynamic: false });
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// Each copy of the sets nested in a symbol's art, and in an opacity mask that two of its objects share,
+/// takes the density of its own source.
+#[test]
+fn reid_copies_the_densities_of_all_the_sets_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let object = d.node(a).cloned().unwrap();
+    let mut set = |children: Vec<Arc<Node>>| {
+        let mut inner = object.clone();
+        inner.id = d.alloc_id();
+        let id = d.alloc_id();
+        (id, Node::group(id, children.into_iter().chain([Arc::new(inner)]).collect()))
+    };
+    let (deep, inside) = set(vec![]);
+    let (masking, mask_art) = set(vec![]);
+    let (outer, mut first) = set(vec![Arc::new(inside)]);
+    let (beside, mut second) = set(vec![]);
+    let mask = OpacityMask::new(mask_art, true);
+    first.extras_mut().mask = Some(Box::new(mask.clone()));
+    second.extras_mut().mask = Some(Box::new(mask));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+    let sources = [(outer, 2.0), (deep, 3.0), (masking, 4.0), (beside, 5.0)];
+    let record: serde_json::Map<_, _> = sources.iter().map(|(id, density)| (id.0.to_string(), serde_json::json!(density))).collect();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+    d.symbols.push(Symbol { name: "Rows".into(), art: Arc::new(art.clone()), dynamic: false });
+
+    let copy = d.reid(&art);
+    let density = |n: &Node| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(n.id.0.to_string()).cloned();
+    let [first, second] = copy.children().unwrap().as_slice() else { panic!("two sets") };
+    let masks = [first, second].map(|n| n.extras().mask.as_ref().unwrap().art.clone());
+    let copies = [first, &first.children().unwrap()[0], &masks[0], &masks[1], second].map(|n| density(n));
+    assert_eq!(copies, [2.0, 3.0, 4.0, 4.0, 5.0].map(|density| Some(serde_json::json!(density))));
+}
+
+/// A copy of a set whose instances were turned, scaled and moved together takes the density of the set on a
+/// layer, and art with the same ids whose instances are closer together takes none. Art that is drawn again
+/// takes none either, and the record stays as it is.
+#[test]
+fn reid_copies_a_density_only_to_a_set_spaced_as_the_one_it_is_recorded_for() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((40.0 + apart * i as f64, 30.0)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(25.0)).unwrap();
+    let record = serde_json::json!({ set.0.to_string(): 2.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.clone());
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let drawn = d.reid_redrawn(row(25.0));
+    assert_ne!(drawn.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+
+    let mut moved = row(25.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+
+    let copy = d.reid(&row(10.0));
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// Art that a document stores with the ids of its source gets new ids for its symbol sets alone, with the
+/// densities given under the old ones. The document's own set with that id keeps its density.
+#[test]
+fn stored_art_gets_symbol_sets_of_its_own() {
+    let (mut d, a, b) = doc_with_rects();
+    let set = |id: NodeId, child: u64| {
+        let mut set =
+            Node::group(id, vec![Arc::new(Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0 }));
+    let art = Node::group(NodeId(500), vec![Arc::new(set(a, 501)), Arc::new(set(b, 502))]);
+    let given = [(a, serde_json::json!(2.0))].into_iter().collect();
+    let own = d.with_own_symbol_sets(&art, &given).unwrap();
+    let [first, second] = own.children().unwrap().as_slice() else { panic!("two sets") };
+    assert_eq!((own.id, first.children().unwrap()[0].id, second.children().unwrap()[0].id), (NodeId(500), NodeId(501), NodeId(502)));
+    // Neither id is one that the art or the document has.
+    assert!(first.id.0 > 502 && second.id.0 > 502 && first.id != second.id, "{:?} {:?}", first.id, second.id);
+    let record = serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0, first.id.0.to_string(): 2.0 });
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+    // Without a symbol set the art stays as it is.
+    assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
+}
+
+/// Art for a brush with the ids of a symbol set on a layer has the density of that set only when it holds
+/// instances of the same symbols.
+#[test]
+fn a_set_for_a_brush_has_the_density_of_a_set_of_the_same_symbols() {
+    let set_of = |symbol: &str| {
+        let instance = Node::new(NodeId(501), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, set_of("Dot")).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0}));
+    let own = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    assert_eq!(d.set_densities_for_brush(&set_of("Dot")), own);
+    assert!(d.set_densities_for_brush(&set_of("Star")).is_empty());
+}
+
+/// A symbol set in a key of a blend with random Transform effects keeps its id in stored art. It gets the density
+/// given for it, but not over another density under that id or for another object of the document with it, also
+/// not for a set of another symbol whose instances have the same ids and places.
+#[test]
+fn a_symbol_set_that_keeps_its_id_gets_its_density_while_the_id_is_free() {
+    let set_of = |symbol: &str, child: u64| {
+        let instance = Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let set = |child: u64| set_of("Dot", child);
+    let square = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+    let mut random = square(502);
+    let params = serde_json::json!({"random": true, "moveH": 100});
+    random.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+    let keys = vec![Arc::new(Node::group(NodeId(503), vec![set(501), Arc::new(random)])), Arc::new(square(504))];
+    let blend = Node::new(NodeId(505), NodeKind::Blend { children: keys, spec: Box::default() });
+    let given = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    let density_in = |mut d: Document| {
+        let own = d.with_own_symbol_sets(&blend, &given).unwrap();
+        assert_eq!(own.children().unwrap()[0].children().unwrap()[0].id, NodeId(500), "the random values come from the ids");
+        d.unknown.get(Document::SYMBOL_SET_DENSITY_KEY).and_then(|record| record.get("500")).cloned()
+    };
+    let free = Document::new(100.0, 100.0);
+    let mut recorded = free.clone();
+    recorded.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 9.0}));
+    let stored = |art: Arc<Node>| {
+        let mut d = free.clone();
+        d.symbols.push(Symbol { name: "Stored".into(), art, dynamic: false });
+        d
+    };
+    let mut in_brush = free.clone();
+    in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": *set(601)}]));
+    let mut tag_in_brush = free.clone();
+    tag_in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": {"tags": [{"id": 500, "name": "Tag"}]}}]));
+    let found = [free.clone(), recorded, stored(set(501)), stored(set(601)), stored(set_of("Star", 501)), in_brush, tag_in_brush].map(density_in);
+    let wanted = [Some(2.0), Some(9.0), Some(2.0), None, None, None, Some(2.0)];
+    assert_eq!(found, wanted.map(|density| density.map(|density| serde_json::json!(density))));
+}
+
+/// A set that a graph draws can come from either of two designs with the same instances: it has their density
+/// when it is one, and none when the designs have different ones.
+#[test]
+fn a_graph_set_has_no_density_when_its_designs_differ() {
+    let set = |id: u64| {
+        let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.extend([("Dots", 500), ("Spots", 510)].map(|(name, id)| GraphDesign { name: name.into(), art: set(id) }));
+    let mut graph = Node::group(NodeId(520), vec![set(530)]);
+    let series_markers = vec![Some("Dots".into()), Some("Spots".into())];
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers, ..Default::default() }));
+    for (spots, want) in [(2.0, Some(2.0)), (3.0, None)] {
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0, "510": spots}));
+        assert_eq!(d.graph_set_densities(&graph).get(&NodeId(530)).and_then(serde_json::Value::as_f64), want);
+    }
+}
+
+/// Ungroup finds the density for each of many sets of one symbol in a graph with a single comparison when the
+/// sets of the design all have it, and with two when they have different ones.
+#[test]
+fn the_sets_of_a_large_graph_design_are_not_all_compared() {
+    use super::document_guides::SPACINGS_COMPARED;
+    let sets = |first: u64| {
+        let set = |id: u64| {
+            let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((id as f64, 0.0)) });
+            let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+            set.name = Some(SYMBOL_SET.into());
+            Arc::new(set)
+        };
+        (0..50).map(|i| set(first + 2 * i)).collect::<Vec<_>>()
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.push(GraphDesign { name: "Dots".into(), art: Arc::new(Node::group(NodeId(400), sets(500))) });
+    let mut graph = Node::group(NodeId(401), sets(1000));
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Dots".into())], ..Default::default() }));
+    for (last, found, compared) in [(2.0, 50, 50), (3.0, 0, 100)] {
+        let density = |i: u64| if i == 49 { last } else { 2.0 };
+        let record: serde_json::Map<_, _> = (0..50).map(|i| ((500 + 2 * i).to_string(), serde_json::json!(density(i)))).collect();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        SPACINGS_COMPARED.with(|n| n.set(0));
+        assert_eq!(d.graph_set_densities(&graph).len(), found, "{last}");
+        assert_eq!(SPACINGS_COMPARED.with(std::cell::Cell::get), compared, "{last}");
+    }
+}
+
+/// The densities of two copies of one art are compared by the places of their sets, also in opacity masks,
+/// whether or not the objects of a copy share a mask. A set without a density is like another without one.
+#[test]
+fn set_densities_are_compared_by_the_places_of_the_sets() {
+    let set = |id: u64| {
+        let mut set = Node::group(NodeId(id), vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let masked = |id: u64, mask: &OpacityMask| {
+        let mut n = Node::group(NodeId(id), vec![]);
+        n.extras_mut().mask = Some(Box::new(mask.clone()));
+        Arc::new(n)
+    };
+    let shared = OpacityMask::new(set(501), true);
+    let ours = Node::group(NodeId(500), vec![masked(502, &shared), masked(503, &shared), Arc::new(set(504))]);
+    let apart = [601, 605].map(|id| OpacityMask::new(set(id), true));
+    let theirs = Node::group(NodeId(600), vec![masked(602, &apart[0]), masked(603, &apart[1]), Arc::new(set(604))]);
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"501": 2.0}));
+    for (densities, same) in [
+        (vec![(601, 2.0), (605, 2.0)], true),
+        (vec![(601, 2.0), (605, 9.0)], false),
+        (vec![(601, 2.0)], false),
+        (vec![(601, 2.0), (605, 2.0), (604, 5.0)], false),
+        (vec![], false),
+    ] {
+        let given = densities.iter().map(|&(id, density)| (NodeId(id), serde_json::json!(density))).collect();
+        assert_eq!(d.has_set_densities([(&ours, &theirs)], &given), same, "{densities:?}");
+    }
+    let whole = [601, 605].map(|id| (NodeId(id), serde_json::json!(2))).into_iter().collect();
+    assert!(d.has_set_densities([(&ours, &theirs)], &whole), "2 is 2.0");
+}
+
+/// The set in art gets no id that the art keeps, also when the ids after the highest one in the lower half of
+/// the range are in the upper half. It keeps its id when the art has the last one the document could give.
+#[test]
+fn the_new_id_of_a_stored_set_is_not_one_that_the_art_keeps() {
+    let (mut d, _, _) = doc_with_rects();
+    let half = 1 << 61;
+    let mut set = Node::group(NodeId(half - 1), vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let set = Arc::new(set);
+    let own = d.with_own_symbol_sets(&Node::group(NodeId(half), vec![set.clone()]), &Default::default()).unwrap();
+    assert_eq!((own.id, own.children().unwrap()[0].id), (NodeId(half), NodeId(half + 1)));
+
+    let last = (1 << 62) - 1;
+    d.raise_next_id(last);
+    assert!(d.with_own_symbol_sets(&Node::group(NodeId(last), vec![set]), &Default::default()).is_none());
+    assert_eq!(d.ids_left(), 1);
+}
+
+/// The set in art with an id at the end of the range gets an id of its own, and the document keeps ids to give out.
+#[test]
+fn stored_art_with_an_id_at_the_end_of_the_range_leaves_the_document_ids() {
+    let (mut d, a, _) = doc_with_rects();
+    let last = NodeId((1 << 62) - 1);
+    let mut set = Node::group(a, vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let left = d.ids_left();
+    let own = d.with_own_symbol_sets(&Node::group(last, vec![Arc::new(set)]), &[(a, serde_json::json!(2.0))].into_iter().collect()).unwrap();
+    let set = own.children().unwrap()[0].id;
+    assert_eq!(own.id, last);
+    assert!(set != a && set != last, "{set:?}");
+    assert_eq!(d.ids_left(), left - 1);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ set.0.to_string(): 2.0 }));
+}
+
+/// A second copy of a set that is not in the document yet takes the density recorded for the first. A set with an
+/// id from before takes none, since the record under that id is of another set.
+#[test]
+fn a_copy_of_a_set_a_command_made_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let earlier = d.alloc_id();
+    let first = d.peek_next_id();
+    let made = d.alloc_id();
+    let set = |id: NodeId| {
+        let mut set = Node::group(id, vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ earlier.0.to_string(): 9.0, made.0.to_string(): 2.0 }));
+    let art = Node::group(NodeId(0), vec![set(earlier), set(made)]);
+    let copy = d.reid_made(first, art, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&earlier) && !copies.contains(&made), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [None, Some(2.0)]);
+}
+
+/// Each copy that a live object draws of its set takes the density of the set, moved, turned or scaled. A set
+/// with that id whose instances are at other distances takes none.
+#[test]
+fn each_drawn_copy_of_a_set_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = |gap: f64, placed: Affine| {
+        let dot =
+            |id: NodeId, x: f64| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: placed * Affine::translate((x, 0.0)) }));
+        let mut set = Node::group(ids[0], vec![dot(ids[1], 0.0), dot(ids[2], gap)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ ids[0].0.to_string(): 2.0 }));
+    let source = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY)]);
+    let turned = Affine::translate((40.0, 7.0)) * Affine::rotate(1.0) * Affine::scale(3.0);
+    let drawn = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY), set(10.0, turned), set(25.0, Affine::IDENTITY)]);
+    let copy = d.reid_placed_copies(&source, drawn, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&ids[0]), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [Some(2.0), Some(2.0), None]);
+}
+
+/// The copy of a set takes its density also when the transform of an instance has no inverse.
+#[test]
+fn reid_copies_the_density_of_a_set_with_a_flat_instance() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let flat = Affine::new([0.0, 0.0, 0.0, 1.0, 20.0, 30.0]);
+    // Of two flat instances, and of a flat one with another that has an inverse.
+    for (second, moved) in [(flat, false), (Affine::translate((60.0, 30.0)), true)] {
+        let instances = [flat, second].map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf })));
+        let mut set = Node::group(d.alloc_id(), instances.to_vec());
+        d.insert(Some(layer), usize::MAX, set.clone()).unwrap();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.id.0.to_string(): 2.0 }));
+        if moved {
+            set.transform(craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+        }
+        let copy = d.reid(&set);
+        let density = d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(copy.id.0.to_string());
+        assert_eq!(density, Some(&serde_json::json!(2.0)), "moved: {moved}");
+    }
+}
+
+/// Far from the origin too, a copy takes a density only when its instances are as far apart as those of the
+/// set it is recorded for.
+#[test]
+fn reid_compares_the_spacing_of_sets_far_from_the_origin() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((1e8 + apart * i as f64, 1e8)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(10.0)).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 2.0 }));
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let copy = d.reid(&row(25.0));
+    assert_eq!(density(&d, copy.id), None);
+
+    let mut moved = row(10.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+}
+
+/// The art that takes the id of a symbol instance takes its density along, and leaves the record of another
+/// object with that id on a layer.
+#[test]
+fn take_instance_id_moves_the_density_to_the_id_of_the_instance() {
+    let (mut d, a, _) = doc_with_rects();
+    let instance = d.alloc_id();
+    for (id, was, now) in [(instance, None, 2.0), (a, Some(7.0), 7.0)] {
+        let made = d.alloc_id();
+        let mut record = serde_json::Map::new();
+        record.insert(made.0.to_string(), serde_json::json!(2.0));
+        if let Some(was) = was {
+            record.insert(id.0.to_string(), serde_json::json!(was));
+        }
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        let mut art = Node::group(made, vec![]);
+        d.take_instance_id(&mut art, id);
+        assert_eq!(art.id, id);
+        assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ id.0.to_string(): now }));
+    }
+}
+
+/// The copy of a set in an object's opacity mask takes the density recorded for the set.
+#[test]
+fn carry_set_densities_follows_an_opacity_mask() {
+    let (mut d, a, _) = doc_with_rects();
+    let set = d.alloc_id();
+    let mut masked = d.node(a).cloned().unwrap();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![]), true)));
+    let copy = d.reid(&masked);
+    d.carry_set_densities(&masked, &copy, &[(set, serde_json::json!(7.0))].into_iter().collect());
+    let art = copy.extras().mask.as_ref().unwrap().art.id;
+    assert_ne!(art, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.0.to_string()), Some(&serde_json::json!(7.0)));
+}
+
+/// The copy of a symbol set in an object's opacity mask takes the density of the set and keeps the paragraph
+/// that goes on from another frame.
+#[test]
+fn a_copied_opacity_mask_keeps_densities_and_continued_paragraphs() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "Rest", CharStyle::default());
+    frame.first_para_continues = true;
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let set = d.alloc_id();
+    d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![Arc::new(frame)]), true)));
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 7.0 }));
+    let masked = d.node(a).cloned().unwrap();
+    let copy = d.reid(&masked);
+    let art = &copy.extras().mask.as_ref().unwrap().art;
+    assert_ne!(art.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.id.0.to_string()), Some(&serde_json::json!(7.0)));
+    assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::Text(t) if t.first_para_continues));
 }
 
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
@@ -1051,6 +1513,15 @@ fn negative_picas_and_points_sign_applies_to_whole_value() {
     assert_eq!(Unit::Points.parse("-0p6"), Some(-6.0));
     assert_eq!(Unit::Points.parse("-2p"), Some(-24.0));
     assert_eq!(Unit::Points.parse("2p6"), Some(30.0));
+}
+
+#[test]
+fn positive_picas_and_points_accept_leading_sign() {
+    for unit in [Unit::Points, Unit::Picas, Unit::Millimeters] {
+        for (input, expected) in [("+2p6", 30.0), ("+0p6", 6.0), (" +2p6 ", 30.0), ("+.5p6", 12.0), ("+2.5p.5", 30.5), ("+2p6+1pt", 31.0)] {
+            assert_eq!(unit.parse(input), Some(expected), "{input}");
+        }
+    }
 }
 
 #[test]
@@ -1332,7 +1803,7 @@ fn template_layers_in_live_objects_are_emptied() {
                 "blend" => NodeKind::Blend { children, spec: Box::default() },
                 "envelope" => NodeKind::Envelope {
                     content: children,
-                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None, axes: None }),
                     fidelity: 50.0,
                     editing: false,
                     options: live::EnvelopeOptions::default(),
@@ -1559,6 +2030,10 @@ fn measuring_without_template_layers_places_art_as_the_page_does() {
         art.children_mut().unwrap().extend([near, Arc::new(notes)]);
         d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
         d.set_symbol_nine_slice("Square", sliced.then(SymbolNineSlice::default));
+        // The box of an instance in symbol art leaves out hidden objects.
+        let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        let outer = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
         let mut instance = || {
             let xf = Affine::scale_non_uniform(2.0, 1.0);
             Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf })
@@ -1581,7 +2056,12 @@ fn measuring_without_template_layers_places_art_as_the_page_does() {
             let symbols = d.symbol_boxes();
             d.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap()).collect::<Vec<_>>()
         };
-        let (measured, page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+        let measuring = d.measuring_without_template_layers();
+        let (measured, page) = (boxes(&measuring), boxes(&d));
+        // Type that shows a symbol with an instance of "Square" keeps the layout that it has on the page.
+        let inline = d.inline_art_bounds("Outer").unwrap();
+        assert!(inline.width() > 500.0, "the template art counts: {inline:?}");
+        assert_eq!(measuring.inline_art_bounds("Outer"), Some(inline), "in type, with guides: {sliced}");
         let (alone, width) = (measured[0], if sliced { 10.0 } else { 20.0 });
         let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
         assert!(near(alone.x0, 0.0) && near(alone.y0, 0.0), "an instance alone, with guides: {sliced}: {alone:?}");
@@ -1589,6 +2069,319 @@ fn measuring_without_template_layers_places_art_as_the_page_does() {
         assert_eq!(page[0], Rect::new(0.0, 0.0, 1020.0, 510.0), "all of the art, with guides: {sliced}");
         assert_eq!(measured[1], page[1], "a repeat, with guides: {sliced}");
     }
+}
+
+/// A 10 × 10 square at `at` on both axes, which paints nothing.
+fn unpainted_square(d: &mut Document, at: f64) -> Arc<Node> {
+    let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+    Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+}
+
+/// A blend between two clipping groups that hold only their clipping paths, squares at 300 and 500.
+fn blend_of_clipping_paths(d: &mut Document) -> Node {
+    let children = [300.0, 500.0]
+        .map(|at| {
+            let clipping_path = unpainted_square(d, at);
+            let mut group = Node::group(d.alloc_id(), vec![clipping_path]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            Arc::new(group)
+        })
+        .to_vec();
+    Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+}
+
+/// The box of object `i` of the first layer of `d`.
+fn box_of_object(d: &Document, i: usize) -> Rect {
+    d.layers[0].children().unwrap()[i].geometric_bounds_with(&d.symbol_boxes()).unwrap()
+}
+
+/// The measuring document keeps a blend, repeat, or envelope of clipping paths in symbol art when a fill of a
+/// layer or group around it, at any depth, paints along them. Without one, or with a fill of no
+/// paint, it leaves the object out.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_that_a_fill_around_them_paints() {
+    use vectorcraft_color::{Color, Paint};
+    let cases = [("no fill", None), ("a fill of no paint", Some(Paint::None)), ("a fill", Some(Paint::solid(Color::BLACK)))];
+    for (around, fill) in cases {
+        for in_group in [false, true] {
+            for live in ["blend", "repeat", "envelope"] {
+                let mut d = Document::new(100.0, 100.0);
+                let near = unpainted_square(&mut d, 0.0);
+                let mut undrawn = blend_of_clipping_paths(&mut d);
+                if live == "repeat" {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    undrawn = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(undrawn)] }));
+                } else if live == "envelope" {
+                    let surface = Rect::new(600.0, 700.0, 800.0, 900.0);
+                    let kind = crate::EnvelopeKind::Mesh { rows: 1, cols: 1, points: crate::live::grid_points(surface, 1, 1), handles: vec![] };
+                    undrawn = Node::new(
+                        d.alloc_id(),
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(undrawn)],
+                            kind: Box::new(kind),
+                            frame: Box::new(Affine::IDENTITY),
+                            options: Default::default(),
+                            fidelity: 50.0,
+                            editing: false,
+                        },
+                    );
+                }
+                if in_group {
+                    undrawn = Node::group(d.alloc_id(), vec![Arc::new(undrawn)]);
+                }
+                let mut art = Node::group(d.alloc_id(), vec![near, Arc::new(undrawn)]);
+                if let Some(fill) = &fill {
+                    art.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+                }
+                d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, instance).unwrap();
+                let whole = box_of_object(&d, 0);
+                assert!(whole.x1 > 100.0, "the box on the page holds the clipping paths: {whole:?}");
+                let expected = if around == "a fill" { whole } else { Rect::new(0.0, 0.0, 10.0, 10.0) };
+                let measured = box_of_object(&d.measuring_without_template_layers(), 0);
+                assert_eq!(measured, expected, "{around}, in a group: {in_group}, live object: {live}");
+            }
+        }
+    }
+}
+
+/// The measuring document keeps a blend of clipping paths for the symbol instance whose own fill of
+/// the group around it paints along them, also in the art of another symbol and in a clipping group.
+/// Another instance of the symbol is measured without it. Guides for 9-slice scaling place both.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_for_the_instance_that_paints_them() {
+    use vectorcraft_color::{Color, Paint};
+    for holder in ["the layer", "a symbol", "a clipping group"] {
+        for sliced in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let (near, blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d));
+            let around = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+            let art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+            // Instances show the first symbol of a name.
+            let second = unpainted_square(&mut d, 900.0);
+            d.symbols.push(Symbol { name: "Art".into(), art: second, dynamic: true });
+            d.set_symbol_nine_slice("Art", sliced.then(SymbolNineSlice::default));
+            let mut instance = |symbol: &str, xf: Affine| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+            let wider = Affine::scale_non_uniform(2.0, 1.0);
+            let (mut painting, plain, shown) = (instance("Art", wider), instance("Art", wider), instance("Holder", Affine::IDENTITY));
+            let fill = Some(Paint::solid(Color::BLACK));
+            painting.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], fill, ..Default::default() });
+            if holder != "the layer" {
+                let mut members = vec![Arc::new(painting)];
+                if holder == "a clipping group" {
+                    let frame = shapes::rectangle(Rect::new(-2000.0, -2000.0, 2000.0, 2000.0));
+                    members.insert(0, Arc::new(Node::path(d.alloc_id(), frame, Appearance::default())));
+                }
+                let mut held = Node::group(d.alloc_id(), members);
+                if let NodeKind::Group { clip, .. } = &mut held.kind {
+                    *clip = holder == "a clipping group";
+                }
+                painting = held;
+            }
+            if holder == "a symbol" {
+                d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(painting), dynamic: false });
+                painting = shown;
+            }
+            let layer = d.layers[0].id;
+            for n in [plain, painting] {
+                d.insert(Some(layer), 0, n).unwrap();
+            }
+            let boxes = |d: &Document| {
+                // The box of a clipping group is that of its clipping path, so the member is measured.
+                let symbols = d.symbol_boxes();
+                let objects = d.layers[0].children().unwrap();
+                let painting = if holder == "a clipping group" { &objects[0].children().unwrap()[1] } else { &objects[0] };
+                [painting, &objects[1]].map(|n| n.geometric_bounds_with(&symbols).unwrap())
+            };
+            let measuring = d.measuring_without_template_layers();
+            assert_eq!(measuring.symbols.iter().filter(|s| s.name.starts_with("Art painted")).count(), 1, "one copy, of the first symbol");
+            let ([painting, plain], page) = (boxes(&measuring), boxes(&d));
+            assert!(page[0].x1 > 500.0, "the box on the page holds the clipping paths: {:?}", page[0]);
+            assert_eq!(painting, page[0], "the instance that paints, in {holder}, with guides: {sliced}");
+            let width = if sliced { 10.0 } else { 20.0 };
+            assert!((plain.x1 - width).abs() < 1e-6 && (plain.y1 - 10.0).abs() < 1e-6, "the other, with guides: {sliced}: {plain:?}");
+        }
+    }
+}
+
+/// An instance alone is measured with the clipping paths it paints. Its repeat is placed with the
+/// whole symbol's art. Another repeat keeps the page's placement when a template layer in its symbol
+/// refers to a missing symbol whose name the painted copy would otherwise get.
+#[test]
+fn measuring_without_template_layers_places_repeats_beside_an_instance_that_paints_clipping_paths() {
+    let mut d = Document::new(100.0, 100.0);
+    let blend = blend_of_clipping_paths(&mut d);
+    let painted = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+    let mut unpainted = blend_of_clipping_paths(&mut d);
+    unpainted.transform(Affine::translate((500.0, 0.0)), false);
+    let art = Node::group(d.alloc_id(), vec![Arc::new(painted), Arc::new(unpainted)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+    let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let (mut painting, missing, slot) = (instance("Art"), instance("Art painted"), instance("Slot"));
+    let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+    painting.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+        *template = true;
+        children.push(Arc::new(missing));
+    }
+    let near = unpainted_square(&mut d, 0.0);
+    let art = Node::group(d.alloc_id(), vec![near, Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Slot".into(), art: Arc::new(art), dynamic: false });
+    let mut repeat = |source: Node| {
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }))
+    };
+    let (of_painting, of_slot) = (repeat(painting.clone()), repeat(slot));
+    let layer = d.layers[0].id;
+    for n in [of_slot, of_painting, painting] {
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let measured = d.measuring_without_template_layers();
+    assert_eq!(box_of_object(&d, 0), Rect::new(300.0, 300.0, 1010.0, 510.0));
+    assert_eq!(box_of_object(&measured, 0), Rect::new(300.0, 300.0, 510.0, 510.0));
+    for (i, object) in [(1, "a repeat of the instance"), (2, "a repeat of the other symbol")] {
+        assert_eq!(box_of_object(&measured, i), box_of_object(&d, i), "{object}");
+    }
+}
+
+/// The measuring document keeps clipping paths when the instance's final overrides make the
+/// surrounding group paint along them.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_that_the_final_overrides_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let fill = |paint| SymbolOverride { path: vec![1], fill: Some(paint), ..Default::default() };
+    let stroke = || SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+    let opacity = |path, value| SymbolOverride { path, opacity: Some(value), ..Default::default() };
+    let black = || fill(Paint::solid(Color::BLACK));
+    let visible_fill = (true, 1.0);
+    let cases = [
+        ("a visible fill", visible_fill, Paint::None, 1.0, vec![black()], true),
+        ("a hidden fill", (false, 1.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill at zero opacity", (true, 0.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill cleared later", visible_fill, Paint::None, 1.0, vec![black(), fill(Paint::None)], false),
+        ("a fill on a transparent object", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![1], 0.0)], false),
+        ("a fill under a group made transparent", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![], 0.0)], false),
+        ("a fill under a transparent root group", visible_fill, Paint::None, 0.0, vec![black()], false),
+        ("a fill under a root group made opaque", visible_fill, Paint::None, 0.0, vec![black(), opacity(vec![], 1.0)], true),
+        ("a new stroke color at zero width", visible_fill, Paint::solid(Color::WHITE), 1.0, vec![stroke()], false),
+        ("paint on a stroke with no paint or width", visible_fill, Paint::None, 1.0, vec![stroke()], true),
+    ];
+    for (case, (visible, fill_opacity), initial_stroke, root_opacity, overrides, kept) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        let (near, blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d));
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+        let mut appearance = Appearance::basic(Paint::None, initial_stroke, 0.0);
+        let fill = appearance.fill_mut().unwrap();
+        (fill.visible, fill.opacity) = (visible, fill_opacity);
+        around.appearance = appearance.into();
+        let mut art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+        art.opacity = root_opacity;
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides = overrides;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        let right = if kept { 510.0 } else { 10.0 };
+        let measured = d.measuring_without_template_layers();
+        assert_eq!(box_of_object(&measured, 0), Rect::new(0.0, 0.0, right, right), "{case}");
+        assert_eq!(measured.symbols.len(), 1 + usize::from(kept), "{case}");
+    }
+}
+
+/// A fill override on a type clipping path needs a painted symbol copy. A blend clipping path
+/// draws no fill of its own, so the same override leaves the symbol count unchanged.
+#[test]
+fn measuring_without_template_layers_creates_copies_for_clipping_paths_that_use_override_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let mut d = Document::new(100.0, 100.0);
+    let blend = blend_of_clipping_paths(&mut d);
+    let style = CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() };
+    let text = TextObject::point(Point::new(50.0, 50.0), "A", style);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    for (name, mut mask, copies) in [("Blend", blend, 0), ("Type", text, 1)] {
+        let mut d = d.clone();
+        mask.set_clipping_path(true);
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let fill = Some(Paint::solid(Color::BLACK));
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        let measured = d.measuring_without_template_layers();
+        assert_eq!(measured.symbols.len(), d.symbols.len() + copies, "{name}");
+    }
+}
+
+/// Overrides that cannot name a target leave the measured box and the symbol list unchanged.
+#[test]
+fn measuring_without_template_layers_ignores_invalid_override_paths() {
+    use crate::symbol_overrides::MAX_PATH_DEPTH;
+    use vectorcraft_color::{Color, Paint};
+    let mut d = Document::new(100.0, 100.0);
+    let (near, blend, deep_blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d), blend_of_clipping_paths(&mut d));
+    let target = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(deep_blend)]));
+    let deep = (0..MAX_PATH_DEPTH).fold(target, |child, _| Arc::new(Node::group(d.alloc_id(), vec![child])));
+    let art = Node::group(d.alloc_id(), vec![near, Arc::new(blend), deep]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let baseline = d.measuring_without_template_layers();
+    let mut too_deep = vec![0; MAX_PATH_DEPTH + 1];
+    too_deep[0] = 2;
+    let instance = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+    instance.extras_mut().symbol_overrides = [vec![3], vec![1, 0], too_deep]
+        .into_iter()
+        .map(|path| SymbolOverride { path, fill: Some(Paint::solid(Color::BLACK)), ..Default::default() })
+        .collect();
+    let measured = d.measuring_without_template_layers();
+    assert_eq!(box_of_object(&baseline, 0), Rect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(box_of_object(&measured, 0), box_of_object(&baseline, 0));
+    assert_eq!(measured.symbols.len(), 1);
+}
+
+/// The measuring document leaves a clipping path in symbol art as it is when it lies above other
+/// members of its group, and hides a member below it that draws nothing.
+#[test]
+fn measuring_without_template_layers_leaves_a_clipping_path_above_other_members() {
+    let mut d = Document::new(100.0, 100.0);
+    let (clipped, mut clipping_path) = (Arc::new(blend_of_clipping_paths(&mut d)), blend_of_clipping_paths(&mut d));
+    clipping_path.set_clipping_path(true);
+    let mut group = Node::group(d.alloc_id(), vec![clipped, Arc::new(clipping_path)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(group.clipping_path_index(), Some(1));
+    let members = group.children().unwrap().clone();
+    let art = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let measuring = d.measuring_without_template_layers();
+    let measured = measuring.symbols[0].art.children().unwrap()[0].children().unwrap();
+    assert_eq!(measured[1], members[1], "the clipping path");
+    let below = measured[0].children().unwrap();
+    assert!(!below[0].visible, "the member below it: {:?}", below[0]);
 }
 
 /// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
@@ -2112,6 +2905,53 @@ fn mask_edit_naming_art_leaves_it() {
     assert_eq!(d.mask_edit, None);
 }
 
+/// A copy whose nodes were written again with the values they had is unchanged. Changes to art, document state,
+/// allocated IDs, link identities and replacement art for placed files count.
+#[test]
+fn a_document_is_unchanged_while_every_value_is_the_same() {
+    let (before, a, _) = doc_with_rects();
+    let mut d = before.clone();
+    d.node_mut(a).unwrap().locked = false;
+    assert!(!Arc::ptr_eq(&d.layers[0], &before.layers[0]) && d.unchanged_since(&before));
+
+    let mut moved = d.clone();
+    moved.node_mut(a).unwrap().locked = true;
+    assert!(!moved.unchanged_since(&before));
+    let mut retitled = d.clone();
+    retitled.title = "Other".into();
+    assert!(!retitled.unchanged_since(&before));
+    let mut unresolved = d.clone();
+    unresolved.unresolved_fonts.insert(("Gone".into(), "Regular".into()));
+    assert!(!unresolved.unchanged_since(&before));
+    let mut numbered = d.clone();
+    numbered.alloc_id();
+    assert!(!numbered.unchanged_since(&before));
+    d.link_given.set(a, links::LinkGiven::new());
+    assert!(!d.unchanged_since(&before));
+
+    let mut host = before;
+    let placement = PlacedDocument {
+        link: LinkInfo::new("placed-unchanged-test.vectorcraft"),
+        key: "placed-unchanged-test".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 40.0,
+        height: 40.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"placed-unchanged-test".to_vec());
+    let art = Node::group(NodeId(0), vec![Arc::new(host.node(a).unwrap().clone())]);
+    placed_document::prime(&placement, blob.bytes.clone(), (Document::new(40.0, 40.0), art, Rect::new(0.0, 0.0, 40.0, 40.0)));
+    host.images.insert(placement.key.clone(), blob);
+    let id = host.alloc_id();
+    host.insert(Some(host.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placement.clone())))).unwrap();
+    let before = host.with_placed_art().into_owned();
+    let mut replaced = before.clone();
+    replaced.set_placed_art(&placement.key, Arc::new(Node::group(NodeId(0), vec![])));
+    assert!(!replaced.unchanged_since(&before));
+}
+
 /// The debug text of a document leaves out the counts of font and plug-in changes it was last
 /// evaluated at, and still shows a change of its content.
 #[test]
@@ -2125,4 +2965,208 @@ fn debug_text_leaves_out_the_font_and_plugin_counts() {
     assert_eq!((d.type_measured.get(), d.plugins_evaluated.get()), (7, 9));
     d.node_mut(a).unwrap().name = Some("renamed".into());
     assert_ne!(format!("{d:?}"), before);
+}
+
+#[test]
+fn drawing_area_and_guide_bounds() {
+    let doc = Document::new(800.0, 600.0);
+    assert!(!doc.is_large_canvas());
+    let da = doc.drawing_area();
+    assert_eq!(da.width(), DRAWING_AREA_SIDE);
+    assert_eq!(da.height(), DRAWING_AREA_SIDE);
+    assert_eq!(da.center(), Point::new(400.0, 300.0));
+
+    // Moving or resizing artboard 1 does not shift the drawing area:
+    let mut moved_doc = Document::new(800.0, 600.0);
+    moved_doc.artboards[0].rect = Rect::new(1000.0, 1000.0, 1800.0, 1600.0);
+    assert_eq!(moved_doc.drawing_area(), da);
+
+    let v_guide = Guide::new(true, 100.0);
+    let h_guide = Guide::new(false, 200.0);
+    assert_eq!(doc.guide_bounds(&v_guide), Rect::new(100.0, da.y0, 100.0, da.y1));
+    assert_eq!(doc.guide_bounds(&h_guide), Rect::new(da.x0, 200.0, da.x1, 200.0));
+    assert_eq!(doc.guide_length(&v_guide), DRAWING_AREA_SIDE);
+    assert_eq!(doc.guide_length(&h_guide), DRAWING_AREA_SIDE);
+
+    assert!(doc.guide_passes(&v_guide, Point::new(100.0, 300.0), 1.0));
+    assert!(!doc.guide_passes(&v_guide, Point::new(100.0, da.y1 + 10.0), 1.0));
+
+    // An object beyond the 16,383 pt canvas falls off the drawing area:
+    assert!(!doc.falls_off_drawing_area(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
+
+    // Large canvas document:
+    let large_doc = Document::new(30_000.0, 20_000.0);
+    assert!(large_doc.is_large_canvas());
+    let lda = large_doc.drawing_area();
+    assert_eq!(lda.width(), LARGE_CANVAS_SIDE);
+    assert_eq!(lda.height(), LARGE_CANVAS_SIDE);
+
+    // Large canvas document with small artboard preserves large canvas mode:
+    let mut small_art_large_doc = Document::new(800.0, 600.0);
+    small_art_large_doc.large_canvas = true;
+    assert!(small_art_large_doc.is_large_canvas());
+    assert_eq!(small_art_large_doc.drawing_area().width(), LARGE_CANVAS_SIDE);
+
+    // Artboard fits drawing area:
+    assert!(doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, 800.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 + 10.0, 0.0, da.x1 + 500.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 - 100.0, 0.0, da.x1 + 100.0, 600.0)));
+    assert!(!doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, DRAWING_AREA_SIDE + 100.0, 600.0)));
+}
+
+#[test]
+fn drawing_area_union_angled_and_infinite_canvas() {
+    let doc = Document::new(800.0, 600.0);
+    let v_guide = Guide::new(true, 100.0);
+
+    // Two 10,000 pt artboards side by side: union exceeds DRAWING_AREA_SIDE, so recenter_canvas promotes to Large Canvas.
+    let mut wide_pair = Document::new(10_000.0, 5_000.0);
+    wide_pair.artboards.push(Artboard { rect: Rect::new(10_100.0, 0.0, 20_100.0, 5_000.0), id: 2, ..wide_pair.artboards[0].clone() });
+    wide_pair.recenter_canvas();
+    assert!(wide_pair.is_large_canvas());
+    assert!(wide_pair.artboards.iter().all(|a| wide_pair.artboard_fits_drawing_area(a.rect)));
+
+    // An angled canvas guide ends on the edges of the drawing area.
+    let angled = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+    let (a, b) = doc.guide_effective_span(&angled).expect("angled canvas guide has finite span");
+    let (p0, p1) = doc.guide_line(&angled).expect("angled canvas guide has finite line");
+    assert!(p0.distance(p1) > DRAWING_AREA_SIDE);
+    assert!((angled.along(p0) - a).abs() < 1e-6 && (angled.along(p1) - b).abs() < 1e-6);
+    let ends_on_edge = |p: Point, r: Rect| {
+        let gaps = [p.x - r.x0, r.x1 - p.x, p.y - r.y0, r.y1 - p.y];
+        gaps.iter().all(|gap| *gap > -1e-6) && gaps.iter().any(|gap| gap.abs() < 1e-6)
+    };
+    let da = doc.drawing_area();
+    assert!(ends_on_edge(p0, da) && ends_on_edge(p1, da), "{p0:?} {p1:?} in {da:?}");
+    // One that misses the drawing area still has a span, as a vertical guide outside it has.
+    let missing = Guide { pos: 2.0 * DRAWING_AREA_SIDE, ..angled.clone() };
+    assert_eq!(missing.within(da), None);
+    assert!(doc.guide_effective_span(&missing).is_some_and(|(a, b)| a < b && b.is_finite()));
+    // One through a single corner has the same span as one beside it, at angles that round differently.
+    for angle in [30.0, 37.0, 45.0, 61.3] {
+        let mut touching = Guide { angle, ..Guide::new(false, 0.0) };
+        for (x, y) in [(da.x0, da.y0), (da.x1, da.y0), (da.x0, da.y1), (da.x1, da.y1)] {
+            touching.pos = touching.normal().dot(Vec2::new(x, y));
+            let (a, b) = doc.guide_effective_span(&touching).unwrap();
+            assert!(b - a > DRAWING_AREA_SIDE, "{angle} at ({x}, {y}): {a} to {b}");
+        }
+    }
+
+    // Infinite canvas skips drawing-area bounds and canvas-guide spans.
+    let mut inf_doc = Document::new(800.0, 600.0);
+    inf_doc.canvas = CanvasKind::Infinite;
+    // As a path, an angled canvas guide there ends on the edges of the artboards' bounds.
+    let crossing = Guide { pos: angled.normal().dot(Vec2::new(400.0, 300.0)), ..angled.clone() };
+    let (p0, p1) = inf_doc.guide_line(&crossing).unwrap();
+    let boards = inf_doc.artboards[0].rect;
+    assert!(ends_on_edge(p0, boards) && ends_on_edge(p1, boards), "{p0:?} {p1:?} in {boards:?}");
+    assert!(!inf_doc.is_large_canvas());
+    assert!(!inf_doc.falls_off_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_100.0, 100.0)));
+    assert!(inf_doc.artboard_fits_drawing_area(Rect::new(1_400_000.0, 0.0, 1_400_500.0, 600.0)));
+    assert_eq!(inf_doc.guide_effective_span(&v_guide), None);
+}
+
+/// A move changes both edges on either axis. The new artboard sizes determine the drawing area.
+#[test]
+fn artboards_that_would_move_off_the_drawing_area_are_found() {
+    let mut doc = Document::new(800.0, 600.0);
+    let da = doc.drawing_area();
+    let board = |x: f64, w: f64| Rect::new(x, 0.0, x + w, 600.0);
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, board(da.x1 - 100.0, 800.0))]));
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(da.x1 - 800.0, 800.0))]));
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(0.0, da.x1 + 100.0))]), "a new width is no move");
+
+    // A second artboard outside the area may go anywhere.
+    doc.artboards.push(Artboard { rect: board(20_000.0, 500.0), id: 2, ..doc.artboards[0].clone() });
+    assert!(!doc.moves_artboard_off_drawing_area(&[(1, board(50_000.0, 500.0))]));
+
+    // While one artboard is longer than the standard area, the larger one counts; made shorter, the standard one.
+    doc.artboards[0].rect = board(0.0, 20_000.0);
+    doc.artboards[1].rect = board(100.0, 500.0);
+    assert!(!doc.moves_artboard_off_drawing_area(&[(1, board(30_000.0, 500.0))]));
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, board(0.0, 800.0)), (1, board(30_000.0, 500.0))]));
+    let left_resize = board(4_000.0, 16_000.0);
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, left_resize)]));
+    assert!(doc.moves_artboard_off_drawing_area(&[(0, left_resize), (1, board(30_000.0, 500.0))]));
+    doc.canvas = CanvasKind::Infinite;
+    assert!(!doc.moves_artboard_off_drawing_area(&[(0, board(0.0, 800.0)), (1, board(30_000.0, 500.0))]));
+}
+
+#[test]
+fn on_canvas_art_bounds_keeps_full_bounds_of_partially_outside_objects() {
+    let mut doc = Document::new(800.0, 600.0);
+    let da = doc.drawing_area();
+    let layer = doc.layers[0].id;
+    let look = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
+
+    // Object straddling the right edge of the drawing area: must NOT be clipped to da.x1.
+    let partial = Rect::new(da.x1 - 200.0, 0.0, da.x1 + 1500.0, 500.0);
+    let id1 = doc.alloc_id();
+    doc.insert(Some(layer), 0, Node::path(id1, shapes::rectangle(partial), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // Object completely outside the drawing area: excluded.
+    let far = Rect::new(da.x1 + 50_000.0, 0.0, da.x1 + 50_100.0, 100.0);
+    let id2 = doc.alloc_id();
+    doc.insert(Some(layer), 1, Node::path(id2, shapes::rectangle(far), look.clone())).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial));
+
+    // A group with one member far outside: only the member on the drawing area counts, in a nested group too.
+    let near = Rect::new(da.x0 + 100.0, 0.0, da.x0 + 200.0, 100.0);
+    let mut member = |r| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(r), look.clone()));
+    let (near_member, far_member) = (member(near), member(far));
+    let inner = Node::group(doc.alloc_id(), vec![near_member, far_member]);
+    let inner_id = inner.id;
+    let outer = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+    doc.insert(Some(layer), 2, outer.clone()).unwrap();
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial.union(near)));
+    // The paint of a group reaches past the members that count.
+    let stroke = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 10.0);
+    doc.node_mut(outer.id).unwrap().appearance = stroke.into();
+    let painted = doc.on_canvas_art_bounds();
+    assert!(painted.is_some_and(|b| b.x0 < near.x0 && b.x0 > da.x0));
+
+    doc.node_mut(inner_id).unwrap().visible = false;
+    assert_eq!(doc.on_canvas_art_bounds(), Some(partial.union(near)));
+    doc.node_mut(inner_id).unwrap().appearance = doc.node(outer.id).unwrap().appearance.clone();
+    assert_eq!(doc.on_canvas_art_bounds(), painted);
+
+    // A member just outside counts when the paint of its group reaches the drawing area.
+    let beside = Rect::new(da.x0 - 105.0, 0.0, da.x0 - 3.0, 100.0);
+    let mut beside_doc = Document::new(800.0, 600.0);
+    let member = Node::path(beside_doc.alloc_id(), shapes::rectangle(beside), look.clone());
+    let group = beside_doc.alloc_id();
+    let layer = beside_doc.layers[0].id;
+    beside_doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(member)])).unwrap();
+    assert_eq!(beside_doc.on_canvas_art_bounds(), None);
+    beside_doc.node_mut(group).unwrap().appearance = doc.node(outer.id).unwrap().appearance.clone();
+    assert!(beside_doc.on_canvas_art_bounds().is_some_and(|b| b.x0 < beside.x0 && b.x1 > da.x0));
+
+    // One the paint does not reach is left out, also where a sharp corner of the stroke could reach that far.
+    let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut beside_doc.node_mut(group).unwrap().children_mut().unwrap()[0]).kind else {
+        panic!("a path")
+    };
+    *path = shapes::rectangle(beside - Vec2::new(20.0, 0.0));
+    assert_eq!(beside_doc.on_canvas_art_bounds(), None);
+
+    // The artboards count the same way: whole when they meet the drawing area, else not at all.
+    let first = doc.artboards[0].rect;
+    doc.artboards.push(Artboard { rect: partial, id: 2, ..doc.artboards[0].clone() });
+    doc.artboards.push(Artboard { rect: far, id: 3, ..doc.artboards[0].clone() });
+    assert_eq!(doc.on_canvas_artboard_bounds(), Some(first.union(partial)));
+
+    // Clipping layer: clipped-out artwork outside the clip path must not expand on_canvas_art_bounds.
+    let mut clipped_doc = Document::new(800.0, 600.0);
+    let clip_layer = clipped_doc.layers[0].id;
+    let clip_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let clipped_out = Rect::new(5000.0, 0.0, 5100.0, 100.0);
+    let cid = clipped_doc.alloc_id();
+    let aid = clipped_doc.alloc_id();
+    clipped_doc.insert(Some(clip_layer), 0, Node::path(cid, shapes::rectangle(clip_rect), look.clone())).unwrap();
+    clipped_doc.insert(Some(clip_layer), 1, Node::path(aid, shapes::rectangle(clipped_out), look)).unwrap();
+    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped_doc.layers[0]).kind {
+        *clip = true;
+    }
+    assert_eq!(clipped_doc.on_canvas_art_bounds(), Some(clip_rect));
 }

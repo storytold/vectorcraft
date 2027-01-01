@@ -242,6 +242,36 @@ fn leaving_symbol_editing_keeps_the_symbol_measured() {
     }
 }
 
+/// Type outside the symbol that the batch measured again after entering symbol editing is no edit, so
+/// leaving takes the batch's step back.
+#[test]
+fn leaving_after_a_batch_that_entered_and_rescanned_fonts_keeps_type_measured() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Symbol Batch Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let shape = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap());
+    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let fallback = width(&text(&s, id));
+    let steps = s.doc().unwrap().history.undo.len();
+
+    add_face(FAMILY);
+    let commands = json!({"commands": [
+        {"command": "symbol.edit", "params": {"name": "Mark"}},
+        {"command": "text.rescanFonts", "params": {}},
+    ]});
+    s.execute("command.batch", &commands).unwrap();
+    let measured = text(&s, id);
+    assert!(measured_now(&measured) && width(&measured) > fallback);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(st.history.undo.len(), steps);
+}
+
 /// A thread's story flows through its frames by the widths of the face that arrived: as it flows
 /// in a document whose font was there from the start.
 #[test]
@@ -1269,6 +1299,59 @@ fn refreshing_fonts_resamples_a_repeaters_placed_pattern_backdrop() {
     install(&mut s, FAMILY);
     assert!(*sample(&s) != *fallback, "font refresh must repaint text from the linked document");
     assert!(!s.doc().unwrap().is_dirty());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Repeater that fills type lays out its copies in the letters of a font that becomes available, without an undo
+/// step.
+#[test]
+fn a_repeater_in_type_fills_the_letters_of_an_installed_font() {
+    const FAMILY: &str = "Relayout Filled Sans";
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let title = point_type(&mut s, 60.0, FAMILY);
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().geometric_bounds().unwrap().width()
+    };
+    let (fallback, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    install(&mut s, FAMILY);
+    assert!(filled(&s) > fallback, "the face is wider than the fallback");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Repeater that fills type lays out its copies in the letters where a change of the hyphenation exceptions puts
+/// them, without an undo step.
+#[test]
+fn a_repeater_in_type_follows_the_hyphenation_exceptions() {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let break_at = |s: &mut Session, word: &str| {
+        s.execute("prefs.set", &json!({"key": "hyphenationExceptions", "value": word})).unwrap();
+        s.poll_fonts();
+    };
+    break_at(&mut s, "hip-popotamus");
+    let area = json!({"x": 10, "y": 10, "text": "a hippopotamus", "font": "Inter", "size": 12, "area": {"width": 75, "height": 60}});
+    let title = id_of(&s.execute("text.create", &area).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [title], "hyphenate": true})).unwrap();
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().path_data().unwrap().clone()
+    };
+    let (early, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    break_at(&mut s, "hippopo-tamus");
+    let late = filled(&s);
+    break_at(&mut s, "hip-popotamus");
+    let again = filled(&s);
+    break_at(&mut s, "");
+    assert!(late != early, "the copies fill the letters of the other line break");
+    assert!(again == early, "and those of the first one again");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 

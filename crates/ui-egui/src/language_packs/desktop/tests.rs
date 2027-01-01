@@ -340,6 +340,8 @@ fn a_deferred_install_schedules_its_completion_frame() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::a_deferred_install_schedules_its_completion_frame") {
         return;
     }
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let _none = NoBackend;
     let fake = Fake::new("deferred-repaint", false);
     fake.enable_downloads().unwrap();
@@ -355,10 +357,9 @@ fn a_deferred_install_schedules_its_completion_frame() {
         out.textures_delta.clear();
         out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     };
-    for _ in 0..3 {
-        tick(&mut a);
-    }
-    assert_eq!(tick(&mut a), Duration::MAX, "the idle host does not request a frame");
+    // A new context asks for a few frames of its own first.
+    let idles = (0..10).any(|_| tick(&mut a) == Duration::MAX);
+    assert!(idles, "the idle host does not request a frame: {:?}", ctx.repaint_causes());
 
     // The bar's request is pending when the fetch finishes and the host next ticks.
     assert!(refresh(&mut a, "kok"));
@@ -396,7 +397,8 @@ fn the_bar_gets_the_pack_for_the_documents_language() {
 }
 
 /// The bar names hyphenation only where the engine says that it needs the pack too. Which languages those are depends
-/// on the patterns in the build, so the test sets the engine's answer.
+/// on the patterns in the build, so the test sets the engine's answer. Where an installed pack spells the type already,
+/// the bar says that this one matches it better.
 #[test]
 fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::the_bar_names_hyphenation_only_where_it_needs_the_pack") {
@@ -413,6 +415,11 @@ fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
     offers[0].hyphenation = true;
     let tree = frame(&mut a, vec![]);
     assert!(has(&tree, "spelling and hyphenation need a Language pack."), "{:?}", labels(&tree));
+    let (_, _, offers) = a.language_packs.missing.as_mut().expect("what the bar offers");
+    offers[0].replaces_pack = true;
+    let tree = frame(&mut a, vec![]);
+    assert!(has(&tree, "A Language pack matches this type better: Konkani"), "{:?}", labels(&tree));
+    assert!(!has(&tree, "yphenation need"), "{:?}", labels(&tree));
 }
 
 /// The list says a pack hyphenates only when it has patterns and its language reads them.

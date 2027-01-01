@@ -101,6 +101,14 @@ const LISTS: &[List] = &[
         except: &["CSS", "PostScript"],
     },
     List {
+        test: (I18N_TESTS, "every_complete_catalog_names_the_page_boxes"),
+        file: I18N_TESTS,
+        strings: Strings::Local("boxes", Pick::All),
+        contexts: &["page-box"],
+        needs: Needs::Rows,
+        except: &[],
+    },
+    List {
         test: (PALETTE, "catalogs_translate_the_kind_and_home_words"),
         file: PALETTE,
         strings: Strings::Local("words", Pick::All),
@@ -355,19 +363,19 @@ enum Value {
     Other(String),
 }
 
-struct Source<'a> {
-    path: &'a str,
-    src: &'a str,
-    m: Vec<u8>,
+pub(super) struct Source<'a> {
+    pub(super) path: &'a str,
+    pub(super) src: &'a str,
+    pub(super) m: Vec<u8>,
 }
 
 impl<'a> Source<'a> {
-    fn new(path: &'a str, src: &'a str) -> Source<'a> {
+    pub(super) fn new(path: &'a str, src: &'a str) -> Source<'a> {
         Source { path, src, m: mask(src) }
     }
 
     /// The body of the function `name`.
-    fn function(&self, name: &str) -> Option<Span> {
+    pub(super) fn function(&self, name: &str) -> Option<Span> {
         let m = &self.m;
         let items = words(m, b"fn", 0, m.len()).into_iter().filter_map(|at| item_at(m, at));
         items.into_iter().find(|(found, ..)| *found == name.as_bytes()).map(|(_, _, open, close)| (open, close))
@@ -420,7 +428,7 @@ impl<'a> Source<'a> {
     }
 
     /// The string literal, raw or not, that is all of `from..to`.
-    fn text(&self, from: usize, to: usize) -> Option<String> {
+    pub(super) fn text(&self, from: usize, to: usize) -> Option<String> {
         let m = self.m.get(from..to)?;
         let raw = m.strip_prefix(b"r");
         let hashes = raw.map_or(0, |rest| rest.iter().take_while(|&&c| c == b'#').count());

@@ -2,6 +2,44 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/textstyles/tests.rs");
 
+/// The `start` and `end` of the text a style is made from must be whole numbers. A saved step reads another value as the
+/// key left out: without `start` the style is that of the first character, and without `end` that of a caret at `start`.
+#[test]
+fn a_style_refuses_a_text_range_that_is_not_whole_numbers() {
+    for kind in ["char", "para"] {
+        let (mut s, id) = session_with_text("Styled");
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 3, "end": 6, "size": 40})).unwrap();
+        let (new, redefine) = (format!("{kind}Style.new"), format!("{kind}Style.redefine"));
+        let size = |s: &Session, name: &str| {
+            let d = &s.doc().unwrap().doc;
+            let styles = if kind == "char" { &d.char_styles } else { &d.para_styles };
+            let style = styles.iter().find(|style| style.name == name).unwrap();
+            if kind == "char" { style.attrs["size"].clone() } else { style.char_attrs["size"].clone() }
+        };
+        s.execute(&new, &json!({"name": "Large", "id": id, "start": 3, "end": 6})).unwrap();
+        assert_eq!(size(&s, "Large"), json!(40.0), "{kind}");
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        for cmd in [&new, &redefine] {
+            for (key, v) in [("start", json!("3")), ("start", json!(2.5)), ("start", json!(3.0)), ("end", json!(-1)), ("end", json!(null))] {
+                let mut p = json!({"name": if *cmd == new { "Other" } else { "Large" }, "id": id});
+                p[key] = v;
+                let error = s.execute(cmd, &p).unwrap_err().to_string();
+                assert!(error.contains(&format!("`{key}` must be a whole number")), "{cmd} {p}: {error}");
+            }
+        }
+        assert_eq!(s.doc().unwrap().doc, doc, "{kind}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{kind}");
+        s.replay(&new, &json!({"name": "Saved", "id": id, "start": "3"})).unwrap();
+        s.execute(&new, &json!({"name": "First", "id": id})).unwrap();
+        assert_eq!(size(&s, "Saved"), size(&s, "First"), "{kind}");
+        assert_ne!(size(&s, "Saved"), size(&s, "Large"), "{kind}");
+        // Without a usable `end`, a style takes the look at `start`, here the last of the small characters.
+        s.replay(&redefine, &json!({"name": "Large", "id": id, "start": 3, "end": "6"})).unwrap();
+        assert_eq!(size(&s, "Large"), size(&s, "First"), "{kind}");
+    }
+}
+
 #[test]
 fn editing_a_character_style_preserves_its_explicit_font_selector() {
     let (mut s, id) = session_with_text("Styled");

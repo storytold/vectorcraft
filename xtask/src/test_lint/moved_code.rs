@@ -404,11 +404,11 @@ struct Scan<'a> {
 }
 
 /// What a declaration is, up to its last byte, with the braces of its body.
-struct Declared {
-    kind: &'static str,
-    name: String,
-    end: usize,
-    body: Option<(usize, usize)>,
+pub(super) struct Declared {
+    pub(super) kind: &'static str,
+    pub(super) name: String,
+    pub(super) end: usize,
+    pub(super) body: Option<(usize, usize)>,
 }
 
 impl Scan<'_> {
@@ -478,17 +478,21 @@ impl Scan<'_> {
 }
 
 /// The `]` of the attribute that starts at `at`.
-fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
+pub(super) fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
     let rest = m.get(at..)?.strip_prefix(b"#")?;
     let inner = usize::from(rest.starts_with(b"!"));
     let open = skip_ws(m, at + 1 + inner);
     (m.get(open) == Some(&b'[')).then(|| matching(m, open)).flatten()
 }
 
-/// The declaration or macro call at `at` of masked code, after its attributes.
-fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
+/// The declaration or macro call at `at` of masked code, after its attributes. The name of a raw identifier such
+/// as `r#type` keeps its `r#`.
+pub(super) fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
     let name_from = |at: usize| {
-        let (start, end) = name_at(m, at);
+        let (start, mut end) = name_at(m, at);
+        if &m[start..end] == b"r" && m.get(end) == Some(&b'#') {
+            end = name_at(m, end + 1).1;
+        }
         (String::from_utf8_lossy(&m[start..end]).into_owned(), end)
     };
     loop {
@@ -515,7 +519,9 @@ fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
             }
             b"static" => return statement(m, "static", name, name_end),
             b"type" => return statement(m, "type", name, name_end),
-            b"use" | b"crate" => return statement(m, "use", String::new(), end),
+            b"use" => return statement(m, "use", String::new(), end),
+            // `extern crate name;`, and not the path of a macro call such as `crate::make! { … }`.
+            b"crate" if !m[after..].starts_with(b"::") => return statement(m, "use", String::new(), end),
             b"fn" => return block(m, "fn", name, name_end),
             b"struct" => return block(m, "struct", name, name_end),
             b"enum" => return block(m, "enum", name, name_end),
@@ -892,7 +898,7 @@ mod tests {
         write(work);
         git(root, &["add", "-A"]).unwrap();
         let files: Vec<String> = crate::repo_files(root).unwrap().into_iter().filter(|p| is_scanned(p)).collect();
-        let found = hits_since(root, &tree, &files, Default::default()).unwrap();
+        let found = hits_since(root, &tree, &files, Default::default(), &Default::default()).unwrap();
         found.counted.into_iter().map(|h| (h.path, h.line, h.rule.id())).collect()
     }
 
@@ -911,6 +917,37 @@ mod tests {
         let (lib, tests) = ("crates/a/src/lib.rs", "#[cfg(test)]\nmod tests;\n");
         assert_eq!(since(&[(lib, &inline)], &[(lib, tests), (A, &file)]), [], "out of an inline module");
         assert_eq!(since(&[(lib, tests), (A, &file)], &[(lib, &inline)]), [], "into an inline module");
+    }
+
+    #[test]
+    fn a_copied_file_and_a_thread_start_that_moved_do_not_count() {
+        let (a, b) = ("crates/a/src/open.rs", "crates/b/src/open.rs");
+        for (src, rule) in [
+            ("fn keep(bytes: &[u8]) -> Arc<Vec<u8>> {\n    Arc::new(bytes.to_vec())\n}\n", "copied-file"),
+            ("fn start() {\n    std::thread::spawn(read);\n}\n", "thread-spawn"),
+        ] {
+            assert_eq!(since(&[(a, OTHER)], &[(a, OTHER), (b, src)]), [(b.to_owned(), 2, rule)], "new code");
+            // The hit is in another column there.
+            let inner = format!("mod inner {{\n    {}\n}}\n", src.trim_end().replace('\n', "\n    "));
+            assert_eq!(since(&[(a, src)], &[(b, &inner)]), [], "{rule} into an inline module of another crate");
+        }
+    }
+
+    #[test]
+    fn a_plug_in_test_that_moved_counts_only_when_it_gets_less_time() {
+        let test = "#[test]\nfn t() {\n    assert_eq!(load(json!({\"kind\": \"tool\"})), 1);\n}\n";
+        let first = test.replace("fn t()", "fn first()");
+        let both = format!("{first}\n{test}");
+        let (short, steady) = (
+            "[dependencies]\nvectorcraft-plugins = { workspace = true }\n",
+            "[dev-dependencies]\nvectorcraft-plugins = { workspace = true, features = [\"test-steady\"] }\n",
+        );
+        let (a, b) = ("crates/a/Cargo.toml", "crates/b/Cargo.toml");
+        assert_eq!(since(&[(a, short), (b, short), (A, test)], &[(a, short), (b, short), (B, test)]), [], "both crates give little time");
+        // The hit of the file was at the test that stays.
+        assert_eq!(since(&[(a, short), (b, short), (A, &both)], &[(a, short), (b, short), (A, &first), (B, test)]), [], "the second test of a file");
+        let counted = since(&[(a, steady), (b, short), (A, test)], &[(a, steady), (b, short), (B, test)]);
+        assert_eq!(counted, [(B.to_owned(), 3, "plugin-time")], "out of a crate that gives more time");
     }
 
     #[test]
@@ -940,7 +977,9 @@ mod tests {
         let c = "crates/c/src/tests.rs";
         assert_eq!(since(&[(A, WAITS)], &[(B, WAITS), (c, WAITS)]), [sleep(c, 4)], "one removal stands for one addition");
         let twice = format!("{WAITS}\n{WAITS}");
-        assert_eq!(since(&[(A, WAITS)], &[(A, &twice)]).len(), 1, "beside the code it copies");
+        // Two tests with one name are a hit of `name-clash` too.
+        let sleeps = since(&[(A, WAITS)], &[(A, &twice)]).into_iter().filter(|(.., rule)| *rule == "sleep").count();
+        assert_eq!(sleeps, 1, "beside the code it copies");
     }
 
     #[test]
@@ -1015,6 +1054,24 @@ mod tests {
         assert_eq!(since(&[(cmd, &without), (A, test)], &[(cmd, &without), (B, test)]), [], "before the move");
         let two = test.replace("\"size\": 1", "\"size\": 1, \"bold\": 2");
         assert_eq!(since(&[(cmd, &with), (A, &two)], &[(cmd, &without), (B, &two)]), [hit(3)], "beside one that it never had");
+    }
+
+    #[test]
+    fn an_import_that_starts_to_need_the_command_makes_a_new_hit() {
+        let (cmd, kit) = ("crates/engine/src/cmd/a.rs", "crates/testkit/src/fixtures.rs");
+        let spec = "pub fn specs() -> Vec<CommandSpec> {\n    vec![\n        cmd!(\"a.set\", \"Set\", [], None, \"{align?}\", ok, run),\n    ]\n}\n";
+        let helpers = "pub fn exec(s: &mut Session, id: &str, p: Value) -> Value {\n    s.execute(id, &p).unwrap()\n}\n\npub fn try_exec(s: &mut Session, id: &str, p: Value) -> Result<Value> {\n    s.execute(id, &p)\n}\n";
+        let test = |helper: &str| {
+            format!(
+                "use vectorcraft_testkit::fixtures::{helper} as run;\n\n#[test]\nfn sets() {{\n    let set = run(&mut s, \"a.set\", json!({{\"size\": 1}}));\n    assert_eq!(s.size(), 1);\n}}\n"
+            )
+        };
+        let (open, strict) = (test("try_exec"), test("exec"));
+        let edited = strict.replace("assert_eq!(s.size(), 1)", "assert_eq!(s.size(), 2)");
+        let [a, b] = [(cmd, spec), (kit, helpers)];
+        let found = since(&[a, b, (A, &open)], &[a, b, (A, &strict)]);
+        assert_eq!(found, [(A.to_owned(), 5, "unlisted-param")], "only the import changes");
+        assert_eq!(since(&[a, b, (A, &strict)], &[a, b, (A, &edited)]), [], "the import was there before");
     }
 
     #[test]

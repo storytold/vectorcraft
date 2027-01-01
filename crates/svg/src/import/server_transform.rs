@@ -34,7 +34,7 @@ fn attribute(n: XNode) -> Option<&'static str> {
 
 /// The elements of `xml` usvg reads, in document order: it skips the others with everything inside
 /// them, and reads no paint server in a `<style>`, `<text>` or `<use>`.
-fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<XNode<'a, 'i>> {
+pub(super) fn elements<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<XNode<'a, 'i>> {
     let (mut out, mut todo) = (vec![], vec![xml.root_element()]);
     while let Some(n) = todo.pop() {
         let Some(name) = svg_name(n) else { continue };

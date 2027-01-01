@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use craft_geom::Affine;
+use vectorcraft_doc::source::{Chunks, Room};
 
 use super::data::Stream;
 use super::graphics::{GState, Out};
@@ -112,8 +113,10 @@ pub(crate) const MAX_GSAVE: usize = 1000;
 const MAX_READONLY: usize = 1 << 16;
 /// Most memory (bytes) a program may ask for in all: strings, arrays, decoded data, images,
 /// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
-/// their own, as large ([`max_live`]).
+/// their own, as large ([`max_live`]). Both are for each chunk of the program ([`Chunks::of_art`]).
 const MAX_MEMORY: usize = 1 << 30;
+/// The error of a program longer than one chunk that takes the memory there is.
+pub(super) const NO_MEMORY: PsError = PsError::Limit("there is not enough memory to read it");
 
 /// Whether `op` is a control operator: a level through one takes about 1 kB of stack, as a call does.
 fn is_control(op: Op) -> bool {
@@ -144,6 +147,8 @@ pub(crate) struct Interp<'a> {
     pub running: Vec<Rc<RefCell<Stream>>>,
     pub stack: Vec<Obj>,
     pub dicts: Vec<DictRef>,
+    /// Stack positions of dictionaries that list glyph names on demand.
+    pub(super) glyph_dicts: Vec<usize>,
     system: DictRef,
     user: DictRef,
     global: DictRef,
@@ -166,8 +171,12 @@ pub(crate) struct Interp<'a> {
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
+    /// The chunks of the program ([`Chunks::of_art`]).
+    chunks: Chunks,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The memory for what is asked for, and for what is held, past one chunk's limit.
+    room: [Room; 2],
     /// The most bytes counted at one time since the innermost pattern's cell being drawn started.
     pub(super) peak: usize,
     /// The program is drawing something it can do without, which may take it to half of its memory
@@ -206,6 +215,10 @@ pub(crate) struct Interp<'a> {
     /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
     /// set in and the names they can have (see `text`).
     pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
+    /// Those dictionaries of the fonts with Latin letters, each with the installed font it stands for: the
+    /// other glyph names are looked up there (see `text`). The last dictionary has the names of those that
+    /// the program has removed.
+    pub named_faces: Vec<(DictRef, std::sync::Arc<vectorcraft_text::FontFace>, DictRef)>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by the dictionary that stands for
     /// the data in theirs: the data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
@@ -319,7 +332,14 @@ const CATEGORIES: &str = "Category Generic Font CIDFont CMap FontSet Encoding Fo
                           ImageType PatternType FunctionType ShadingType";
 
 impl<'a> Interp<'a> {
+    /// An interpreter of the program `src`.
+    #[cfg(test)]
     pub fn new(src: &'a [u8], g: GState, out: Out) -> Self {
+        Self::over(Lexer::new(src), g, out)
+    }
+
+    /// An interpreter of the program that `lex` scans.
+    pub fn over(lex: Lexer<'a>, g: GState, out: Out) -> Self {
         let made = super::obj::track();
         let live_before = super::obj::live_bytes();
         let system = new_dict();
@@ -400,15 +420,19 @@ impl<'a> Interp<'a> {
         ] {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(d.clone()));
         }
+        let max_ops = max_ops().saturating_add((lex.left() as u64).saturating_mul(OPS_PER_BYTE));
+        let chunks = Chunks::of_art(lex.left() as u64);
+        let out = out.in_chunks(chunks);
         Self {
             made,
             live_before,
             names_scanned: super::obj::Names::default(),
             program_file: Rc::new(RefCell::new(Stream::Current)),
-            lex: Lexer::new(src),
+            lex,
             running: vec![],
             stack: vec![],
             dicts: vec![system.clone(), global.clone(), user.clone()],
+            glyph_dicts: vec![],
             system,
             user,
             global,
@@ -422,8 +446,10 @@ impl<'a> Interp<'a> {
             stack_start: stack_address(),
             stack_room: STACK_ROOM,
             ops: 0,
-            max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
+            max_ops,
+            chunks,
             allocated: 0,
+            room: [Room::new(MAX_MEMORY, 1), Room::new(max_live(), 1)],
             peak: 0,
             sparing: false,
             seed: 1,
@@ -438,6 +464,7 @@ impl<'a> Interp<'a> {
             cmaps: vec![],
             type1: vec![],
             char_strings: HashMap::new(),
+            named_faces: vec![],
             cff: vec![],
             cid_subrs: vec![],
             cid_collections: super::cid::Collections::default(),
@@ -495,6 +522,7 @@ impl<'a> Interp<'a> {
             }
         }
         self.dicts.clear();
+        self.glyph_dicts.clear();
         self.stack.clear();
         self.journal.clear();
         // What the program linked into itself, reachable or not.
@@ -630,7 +658,80 @@ impl<'a> Interp<'a> {
     /// The value of any key (`load` takes numbers too) on the dictionary stack.
     fn lookup_key(&mut self, key: &Key) -> Res<Option<Obj>> {
         self.spend_lookup(key)?;
+        if self.has_glyph_dict(key) {
+            return Ok(self.dict_listing(key)?.map(|(_, value)| value.unwrap_or_else(|| Obj::string(vec![]))));
+        }
         Ok(self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned()))
+    }
+
+    /// The topmost dictionary with an entry for `key`.
+    fn dict_with(&mut self, key: &Key) -> Res<Option<DictRef>> {
+        self.spend_lookup(key)?;
+        if self.has_glyph_dict(key) {
+            return Ok(self.dict_listing(key)?.map(|(d, _)| d));
+        }
+        Ok(self.dicts.iter().rev().find(|d| d.borrow().contains_key(key)).cloned())
+    }
+
+    /// Check whether a name can be listed by a stacked glyph dictionary.
+    fn has_glyph_dict(&self, key: &Key) -> bool {
+        !self.glyph_dicts.is_empty() && matches!(key, Key::Name(_))
+    }
+
+    /// Find the first entry, including glyphs listed on demand.
+    fn dict_listing(&mut self, key: &Key) -> Res<Option<(DictRef, Option<Obj>)>> {
+        let mut glyphs = self.glyph_dicts.len();
+        for i in (0..self.dicts.len()).rev() {
+            let Some(d) = self.dicts.get(i) else { continue };
+            if let Some(value) = d.borrow().get(key).cloned() {
+                return Ok(Some((d.clone(), Some(value))));
+            }
+            if glyphs > 0 && self.glyph_dicts.get(glyphs - 1) == Some(&i) {
+                glyphs -= 1;
+                let d = d.clone();
+                if self.glyph_listed(&d, key)?.is_some() {
+                    return Ok(Some((d, None)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Push a dictionary and record its position if it lists glyphs.
+    fn push_dict(&mut self, d: DictRef) -> Res {
+        if !self.named_faces.is_empty() {
+            self.spend(self.named_faces.len().div_ceil(16) as u64)?;
+            if self.named_faces.iter().any(|(strings, ..)| strings.same(&d)) {
+                self.glyph_dicts.push(self.dicts.len());
+            }
+        }
+        self.dicts.push(d);
+        Ok(())
+    }
+
+    /// Pop a dictionary and remove its recorded glyph position.
+    pub(super) fn pop_dict_stack(&mut self) {
+        self.dicts.pop();
+        if self.glyph_dicts.last() == Some(&self.dicts.len()) {
+            self.glyph_dicts.pop();
+        }
+    }
+
+    /// `undef`: remove a key from a dictionary, also a glyph name that it only lists ([`Self::glyph_listed`]).
+    fn undef(&mut self) -> Res {
+        let k = self.pop()?;
+        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let d = self.pop_dict()?;
+        // Only what is put back later keeps the key of an entry removed.
+        if self.keeps_old_values() {
+            self.keep_key(&k, &key)?;
+        }
+        self.insert(&d, key.clone(), None)?;
+        if let Some(removed) = self.glyph_listed(&d, &key)? {
+            self.keep_key_in(&removed, &k, &key)?;
+            self.insert(&removed, key, Some(Obj::Null))?;
+        }
+        Ok(())
     }
 
     /// Count looking `key` up on the dictionary stack: one operation for each 16 dictionaries, and
@@ -672,12 +773,26 @@ impl<'a> Interp<'a> {
         self.undo.is_some() || !self.saves.is_empty()
     }
 
+    /// `get` of a dictionary: what `d` has under key `k`.
+    fn value_in(&mut self, d: &DictRef, k: &Obj) -> Res<Obj> {
+        let key = self.key_of(k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
+        let value = d.borrow().get(&key).cloned();
+        match value {
+            Some(value) => Ok(value),
+            None if self.glyph_listed(d, &key)?.is_some() => Ok(Obj::string(vec![])),
+            None => Err(PsError::Ps("undefined", show_text(k))),
+        }
+    }
+
     /// `known`: a key may be any object but null (PLRM 3rd ed., §3.3.9, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>),
     /// and one that can't be a key here (an array, a dictionary, a real with a fraction) is in no
     /// dictionary, since `put` here refuses it.
     fn known(&mut self, d: &DictRef, k: &Obj) -> Res<bool> {
         match self.key_of(k)? {
-            Some(key) => Ok(d.borrow().contains_key(&key)),
+            Some(key) => {
+                let found = d.borrow().contains_key(&key);
+                Ok(found || self.glyph_listed(d, &key)?.is_some())
+            }
             None if matches!(k, Obj::Null) => ps_err("typecheck", "known"),
             None => Ok(false),
         }
@@ -701,6 +816,10 @@ impl<'a> Interp<'a> {
         let after = self.allocated.saturating_add(bytes);
         if after > self.limits().0 {
             return Err(PsError::Limit("the program uses too much memory"));
+        }
+        // What [`Self::on_spare`] may ask for is small, and is counted from the end of all there is.
+        if self.undo.is_none() {
+            self.room[0].check(after).map_err(|_| NO_MEMORY)?;
         }
         self.allocated = after;
         self.peak = self.peak.max(after);
@@ -763,6 +882,8 @@ impl<'a> Interp<'a> {
                 return Err(PsError::Limit("the program uses too much memory"));
             }
         }
+        let held = self.held();
+        self.room[1].check(held).map_err(|_| NO_MEMORY)?;
         self.spend(1)
     }
 
@@ -772,7 +893,13 @@ impl<'a> Interp<'a> {
     }
 
     fn holds_too_much(&self) -> bool {
-        self.held() > if self.sparing { max_live() / 2 } else { max_live() }
+        let most = self.chunks.count(max_live());
+        self.held() > if self.sparing { most / 2 } else { most }
+    }
+
+    /// The most memory (bytes) the program may ask for in all: [`MAX_MEMORY`] for each chunk of it.
+    fn max_memory(&self) -> usize {
+        self.chunks.count(MAX_MEMORY)
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -820,7 +947,8 @@ impl<'a> Interp<'a> {
     /// The most memory (bytes) and operations the program may use now: half of all it has while
     /// [`Self::sparing`].
     fn limits(&self) -> (usize, u64) {
-        if self.sparing { (MAX_MEMORY / 2, self.max_ops / 2) } else { (MAX_MEMORY, self.max_ops) }
+        let memory = self.max_memory();
+        if self.sparing { (memory / 2, self.max_ops / 2) } else { (memory, self.max_ops) }
     }
 
     /// The memory (bytes) and operations the program has used so far.
@@ -831,9 +959,9 @@ impl<'a> Interp<'a> {
     /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
     /// what it may use?
     pub fn affords(&self, cost: (usize, u64)) -> bool {
-        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2
+        self.allocated.saturating_add(cost.0) <= self.max_memory() / 2
             && self.ops.saturating_add(cost.1) <= self.max_ops / 2
-            && self.held() <= max_live() / 2
+            && self.held() <= self.chunks.count(max_live()) / 2
     }
 
     /// Count the half of the operations that work the program can do without may take as used, so it
@@ -866,17 +994,20 @@ impl<'a> Interp<'a> {
         let (depth, seed, fault) = (self.depth, self.seed, self.fault.clone());
         let ops = std::mem::replace(&mut self.ops, 0);
         let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
-        let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
+        let spared = self.max_memory().saturating_sub(spare.memory);
+        let allocated = std::mem::replace(&mut self.allocated, spared);
         // `spare` is all this may take, also in a cell that may take half of the program's budget.
         let (sparing, peak) = (std::mem::replace(&mut self.sparing, false), self.peak);
         self.undo = Some(vec![]);
         // Copies, so a procedure that counts or reads the operands under its own gives the value it
         // gives in the program. `spare` pays for the time they take.
-        let copied = std::mem::size_of_val(self.stack.as_slice()) + std::mem::size_of_val(self.dicts.as_slice());
+        let copied = std::mem::size_of_val(self.stack.as_slice())
+            + std::mem::size_of_val(self.dicts.as_slice())
+            + std::mem::size_of_val(self.glyph_dicts.as_slice());
         let r = self.spend_bytes(copied).and_then(|()| {
-            let (stack, dicts) = (self.stack.clone(), self.dicts.clone());
+            let (stack, dicts, glyph_dicts) = (self.stack.clone(), self.dicts.clone(), self.glyph_dicts.clone());
             let r = f(self);
-            (self.stack, self.dicts) = (stack, dicts);
+            (self.stack, self.dicts, self.glyph_dicts) = (stack, dicts, glyph_dicts);
             r
         });
         // The newest change is undone first.
@@ -890,7 +1021,7 @@ impl<'a> Interp<'a> {
             }
         }
         spare.ops = self.ops_left();
-        spare.memory = MAX_MEMORY.saturating_sub(self.allocated);
+        spare.memory = self.max_memory().saturating_sub(self.allocated);
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
         (self.sparing, self.peak) = (sparing, peak);
         (self.depth, self.seed, self.fault) = (depth, seed, fault);
@@ -1472,8 +1603,13 @@ impl<'a> Interp<'a> {
             },
             Bitshift => {
                 let (s, v) = (self.pop_int()?, self.pop_int()?);
-                let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
-                self.push(Obj::Int(r.unwrap_or(0)))?;
+                let bits = v as u64;
+                let r = if s >= 0 {
+                    u32::try_from(s).ok().and_then(|n| bits.checked_shl(n))
+                } else {
+                    u32::try_from(s.unsigned_abs()).ok().and_then(|n| bits.checked_shr(n))
+                };
+                self.push(Obj::Int(r.unwrap_or(0) as i64))?;
             }
             Exec => {
                 let o = self.pop()?;
@@ -1631,11 +1767,7 @@ impl<'a> Interp<'a> {
                 let o = match self.pop()? {
                     Obj::Array { items, .. } => items.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?,
                     Obj::Str(s) | Obj::ExecStr(s) => Obj::Int(i64::from(s.get(index(&k)?).ok_or(PsError::Ps("rangecheck", String::new()))?)),
-                    Obj::Dict(d) => {
-                        let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                        let v = d.borrow().get(&key).cloned();
-                        v.ok_or_else(|| PsError::Ps("undefined", show_text(&k)))?
-                    }
+                    Obj::Dict(d) => self.value_in(&d, &k)?,
                     _ => return ps_err("typecheck", ""),
                 };
                 self.push(o)?;
@@ -1714,14 +1846,14 @@ impl<'a> Interp<'a> {
                 if self.dicts.len() >= MAX_DICTS {
                     return Err(PsError::Limit("the dictionary stack overflowed"));
                 }
-                self.dicts.push(d);
+                self.push_dict(d)?;
             }
             End => {
                 // systemdict, globaldict and userdict stay.
                 if self.dicts.len() <= 3 {
                     return ps_err("dictstackunderflow", "end");
                 }
-                self.dicts.pop();
+                self.pop_dict_stack();
             }
             Def => {
                 let v = self.pop()?;
@@ -1741,8 +1873,7 @@ impl<'a> Interp<'a> {
                 let v = self.pop()?;
                 let k = self.pop()?;
                 let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                self.spend_lookup(&key)?;
-                let d = self.dicts.iter().rev().find(|d| d.borrow().contains_key(&key)).or(self.dicts.last()).cloned();
+                let d = self.dict_with(&key)?.or_else(|| self.dicts.last().cloned());
                 let d = d.ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
                 self.keep_key_in(&d, &k, &key)?;
                 self.insert(&d, key, Some(v))?;
@@ -1756,8 +1887,7 @@ impl<'a> Interp<'a> {
             Where => {
                 let k = self.pop()?;
                 let k = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                self.spend_lookup(&k)?;
-                match self.dicts.iter().rev().find(|d| d.borrow().contains_key(&k)).cloned() {
+                match self.dict_with(&k)? {
                     Some(d) => {
                         self.push(Obj::Dict(d))?;
                         self.push(Obj::Bool(true))?;
@@ -1765,16 +1895,7 @@ impl<'a> Interp<'a> {
                     None => self.push(Obj::Bool(false))?,
                 }
             }
-            Undef => {
-                let k = self.pop()?;
-                let key = self.key_of(&k)?.ok_or(PsError::Ps("typecheck", String::new()))?;
-                let d = self.pop_dict()?;
-                // Only what is put back later keeps the key of an entry removed.
-                if self.keeps_old_values() {
-                    self.keep_key(&k, &key)?;
-                }
-                self.insert(&d, key, None)?;
-            }
+            Undef => self.undef()?,
             CurrentDict => {
                 let d = self.dicts.last().cloned().ok_or(PsError::Ps("dictstackunderflow", String::new()))?;
                 self.push(Obj::Dict(d))?;
@@ -1858,7 +1979,10 @@ impl<'a> Interp<'a> {
             SetShared | SetVmThreshold | VmReclaim | Echo => {
                 self.pop()?;
             }
-            ClearDictStack => self.dicts.truncate(3),
+            ClearDictStack => {
+                self.dicts.truncate(3);
+                self.glyph_dicts.clear();
+            }
             ExecStack => {
                 let items = self.pop_array()?;
                 self.push_interval(Obj::Array { items, exec: false }, 0, 0)?;
@@ -2292,4 +2416,32 @@ pub(crate) fn matrix_of(items: &[Obj]) -> Option<Affine> {
 /// A matrix as an array.
 pub(crate) fn matrix_obj(m: Affine) -> Obj {
     Obj::array(m.as_coeffs().iter().map(|v| Obj::Real(*v)).collect())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use craft_geom::Rect;
+    use vectorcraft_doc::Document;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_art_chunk, with_free};
+
+    /// The bytes charged by an operator need free memory past one chunk even when it holds no new objects.
+    #[test]
+    fn allocations_past_one_chunk_need_memory() {
+        for (free, expected) in [(SPARE_MEMORY, Err(NO_MEMORY)), (SPARE_MEMORY + MAX_MEMORY as u64, Ok(()))] {
+            with_free(Some(free), None, || {
+                with_art_chunk(1, || {
+                    let page = Rect::new(0.0, 0.0, 10.0, 10.0);
+                    let out = Out::new(Document::new(10.0, 10.0), Affine::IDENTITY, page);
+                    let mut it = Interp::new(b"  ", GState::default(), out);
+                    let held = it.held();
+                    assert_eq!(it.alloc(MAX_MEMORY), Ok(()));
+                    assert_eq!(it.alloc(1), expected);
+                    assert_eq!(it.allocated(), MAX_MEMORY + usize::from(expected.is_ok()));
+                    assert_eq!(it.held(), held);
+                    it.release();
+                });
+            });
+        }
+    }
 }

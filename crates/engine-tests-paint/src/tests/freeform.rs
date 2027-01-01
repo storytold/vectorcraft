@@ -662,6 +662,224 @@ fn a_deletion_with_explicit_targets_updates_only_the_saved_points_paint() {
 }
 
 #[test]
+fn an_implicit_edit_follows_each_new_point_on_mixed_freeform_gradients() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len());
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    let ramps = |s: &Session| [square, wide].map(|id| points(s, id));
+    let original = ramps(&s);
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    let mut added = ramps(&s);
+    run(&mut s, "paint.freeform.setPoint", json!({"color": "#00ff00"}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().color = Color::rgb8(0, 255, 0);
+    }
+    assert_eq!(ramps(&s), added, "each ramp keeps every earlier point and recolors the new one");
+
+    let mut explicit = added.clone();
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5}));
+    for ramp in &mut explicit {
+        ramp.points.first_mut().unwrap().opacity = 0.5;
+    }
+    assert_eq!(ramps(&s), explicit, "an explicit index still names the same numbered point in both ramps");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+    run(&mut s, "paint.freeform.deletePoint", json!({}));
+    assert_eq!(ramps(&s), original, "deleting the selection removes the new point from each ramp");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "paint.freeform.setPoint", json!({"spread": 0.5}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().spread = 0.5;
+    }
+    assert_eq!(ramps(&s), added, "Undo restores the new point marks for both ramps");
+}
+
+/// The Gradient tool drags and deletes a point added to the gradient of each run of a type object, also where the point
+/// has another index in each.
+#[test]
+fn the_gradient_tool_edits_a_point_added_to_each_run_of_type() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [110, 190], "color": "#ff0000"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("the object is type") };
+    let mut other = t.runs[0].clone();
+    other.text = "form".into();
+    let Paint::Gradient(g) = &mut other.style.fill else { panic!("the type has a gradient") };
+    assert!(g.freeform.as_mut().unwrap().remove_point(0), "the second run has a point less");
+    t.runs.push(other);
+    let xf = t.xf;
+    let ramps = |s: &Session| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("the object is type") };
+        [0, 1].map(|i| {
+            let Paint::Gradient(g) = &t.runs[i].style.fill else { panic!("run {i} has a gradient") };
+            g.freeform.clone().expect("placed freeform points")
+        })
+    };
+    let original = ramps(&s);
+    assert_ne!(original[0].points.len(), original[1].points.len());
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("gradient", v).unwrap();
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 130], "color": "#800080"}));
+    let added = ramps(&s);
+    for (now, was) in added.iter().zip(&original) {
+        assert_eq!(now.points.len(), was.points.len() + 1, "each run gets the point");
+    }
+    let moved_to = |x: f64, y: f64| {
+        let mut moved = added.clone();
+        for ramp in &mut moved {
+            ramp.points.last_mut().unwrap().at = xf.inverse() * Point::new(x, y);
+        }
+        moved
+    };
+    let selects_added = |s: &Session| s.selected_freeform_point().and_then(|i| s.added_freeform_point_tag(i)).is_some();
+    let send = |s: &mut Session, kind: PointerKind, x: f64, y: f64| s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+
+    send(&mut s, PointerKind::Down, 150.0, 130.0);
+    send(&mut s, PointerKind::Drag, 140.0, 125.0);
+    assert_eq!(ramps(&s), moved_to(140.0, 125.0), "the drag moves the added point of each run");
+    send(&mut s, PointerKind::Drag, 160.0, 120.0);
+    assert_eq!(ramps(&s), moved_to(160.0, 120.0), "the drag goes on from the added point of each run");
+    send(&mut s, PointerKind::Up, 160.0, 120.0);
+    assert!(selects_added(&s), "the point stays selected in each run");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+
+    send(&mut s, PointerKind::Down, 150.0, 130.0);
+    send(&mut s, PointerKind::Drag, 140.0, 125.0);
+    s.drop_tool_press(v).unwrap();
+    assert_eq!(ramps(&s), added);
+    assert!(selects_added(&s), "a canceled drag keeps the point selected in each run");
+
+    s.tool_key(ToolKey::Delete, Mods::default(), v).unwrap();
+    assert_eq!(ramps(&s), original, "Delete removes the added point of each run");
+}
+
+/// The Eyedropper samples into a point added to each gradient of a group, also where the point has another index in
+/// each. A previewed removal that is replaced or canceled keeps the point selected in each.
+#[test]
+fn the_eyedropper_samples_into_a_point_added_to_each_gradient_of_a_group() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, square) = freeform_rect();
+    let source = shape(&mut s, "shape.rectangle", 500.0, 100.0, 50.0, 50.0);
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    let wide = shape(&mut s, "shape.rectangle", 100.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "object.group", json!({}));
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("gradient", v).unwrap();
+    let ramps = |s: &Session| [square, wide].map(|id| points(s, id));
+    let original = ramps(&s);
+    assert_ne!(original[0].points.len(), original[1].points.len());
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 130], "color": "#800080"}));
+    let added = ramps(&s);
+    let moved_to = |x: f64, y: f64| {
+        let mut moved = added.clone();
+        for ramp in &mut moved {
+            ramp.points.last_mut().unwrap().at = Point::new(x, y);
+        }
+        moved
+    };
+    let selects_added = |s: &Session| s.selected_freeform_point().and_then(|i| s.added_freeform_point_tag(i)).is_some();
+    let send = |s: &mut Session, kind: PointerKind, x: f64, y: f64| s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+
+    s.begin_interaction("Gradient").unwrap();
+    s.preview("paint.freeform.deletePoint", &json!({})).unwrap();
+    assert_eq!(ramps(&s), original, "the preview removes the added point of each gradient");
+    s.preview("paint.freeform.setPoint", &json!({"at": [160, 120]})).unwrap();
+    assert_eq!(ramps(&s), moved_to(160.0, 120.0), "the preview that replaces the removal moves the point of each gradient");
+    s.commit_interaction().unwrap();
+    assert!(selects_added(&s), "the point stays selected in each gradient");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+
+    s.begin_interaction("Gradient").unwrap();
+    s.preview("paint.freeform.deletePoint", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(ramps(&s), added);
+    assert!(selects_added(&s), "a canceled removal keeps the point selected in each gradient");
+
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("freeformPoint", &json!("gradient"));
+    send(&mut s, PointerKind::Down, 525.0, 125.0);
+    send(&mut s, PointerKind::Up, 525.0, 125.0);
+    let mut sampled = added.clone();
+    let Paint::Solid { color, .. } = node(&s, source).appearance.fill_paint() else { panic!("the source has a solid fill") };
+    for ramp in &mut sampled {
+        ramp.points.last_mut().unwrap().color = color;
+    }
+    assert_eq!(ramps(&s), sampled, "the sampled color goes to the added point of each gradient");
+}
+
+/// Undoing a previewed removal selects its point again, unless a command has set the selection since.
+#[test]
+fn a_canceled_removal_keeps_a_later_deselection() {
+    for deselect in [false, true] {
+        let (mut s, _) = freeform_rect();
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+        s.begin_interaction("Gradient").unwrap();
+        s.preview("paint.freeform.deletePoint", &json!({"index": 1})).unwrap();
+        assert_eq!(s.selected_freeform_point(), None);
+        if deselect {
+            run(&mut s, "paint.freeform.selectPoint", json!({"index": null}));
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.selected_freeform_point(), (!deselect).then_some(1), "deselected: {deselect}");
+    }
+}
+
+/// Canceling a Gradient tool drag that removed the selected point selects that point again, at the index a command run
+/// during the drag gave it. A deselection made during the drag stays.
+#[test]
+fn a_canceled_removal_drag_follows_the_commands_run_during_it() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for (command, expected) in [
+        (None, Some(1)),
+        (Some(("paint.freeform.selectPoint", json!({"index": null}))), None),
+        (Some(("paint.freeform.deletePoint", json!({"index": 0}))), Some(0)),
+    ] {
+        let (mut s, id) = freeform_rect();
+        s.select_tool("gradient", v).unwrap();
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+        let at = points(&s, id).points[1].at;
+        let count = points(&s, id).points.len();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 400.0), v).unwrap();
+        assert_eq!((points(&s, id).points.len(), s.selected_freeform_point()), (count - 1, None), "the drag removes the point");
+        if let Some((name, params)) = &command {
+            run(&mut s, name, params.clone());
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.selected_freeform_point(), expected, "after {command:?}");
+    }
+}
+
+/// The color of a point added to several gradients is compared at that point's place in each of them.
+#[test]
+fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len(), "the point has another index in each");
+
+    let index = s.selected_freeform_point().unwrap();
+    let tag = s.added_freeform_point_tag(index);
+    assert!(tag.is_some());
+    let paints = s.gradient_edit_paints(false).unwrap();
+    assert!(paints.all_freeform_point_colors_match(index, tag, Color::rgb8(128, 0, 128)));
+    assert!(!paints.all_freeform_point_colors_match(index, tag, Color::rgb8(0, 255, 0)));
+}
+
+#[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
     assert_eq!(run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}))["line"], json!(0));
@@ -699,6 +917,57 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
     let g = run(&mut s, "paint.freeform.get", json!({"stroke": false}));
     assert_eq!(g["lines"][0].as_array().map(Vec::len), Some(3));
     assert_eq!(points(&s, id).lines[0].len(), 3);
+}
+
+/// Out-of-range numbers and missing or malformed points are refused without changing the gradient or
+/// undo history. A saved step still uses the nearest end and the first two coordinates.
+#[test]
+fn freeform_commands_refuse_a_number_outside_its_range() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}));
+    let (before, undo) = (points(&s, id), s.doc().unwrap().history.undo.len());
+    for (cmd, p, expected) in [
+        ("paint.freeform.setPoint", json!({"index": 0, "opacity": -0.1}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": 100.5}), "`spread` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150], "opacity": 101}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({}), "missing `at` [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": null}), "`at` must be [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": -1}), "`t` must be from 0 to 1, not -1"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{cmd} {p}: {error}");
+        assert_eq!((points(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo), "{cmd} {p}");
+    }
+    // Both ends of the percentage.
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0, "spread": 100}));
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (0.0, 1.0));
+
+    s.replay("paint.freeform.setPoint", &json!({"index": 0, "opacity": 250, "spread": -3, "at": [150, 160, 0]})).unwrap();
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (1.0, 0.0));
+    assert!(close(p.at, Point::new(150.0, 160.0)), "{:?}", p.at);
+    let i = s.replay("paint.freeform.splitLine", &json!({"line": 0, "segment": 0, "t": 1.5})).unwrap()["index"].as_u64().unwrap() as usize;
+    let f = points(&s, id);
+    assert!(close(f.points[i].at, f.points[1].at), "the split is at the segment's end");
+}
+
+#[test]
+fn set_fill_refuses_a_freeform_point_with_opacity_above_100() {
+    let (mut s, id) = freeform_rect();
+    let before = node(&s, id).appearance.fill_paint();
+    let p = json!({
+        "gradient": {
+            "kind": "freeform",
+            "freeform": {"points": [{"at": [150, 150], "color": "#ff0000", "opacity": 150}]}
+        }
+    });
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("freeform point 0: `opacity` must be from 0 to 1, or a percentage up to 100, not 150"), "{error}");
+    assert_eq!(node(&s, id).appearance.fill_paint(), before);
 }
 
 #[test]
@@ -758,6 +1027,55 @@ fn point_commands_without_a_target_leave_the_selection_alone_under_the_bucket() 
     }
     run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "color": "#ff0000", "ids": [id.0]}));
     assert_ne!(points(&s, id), before, "with ids the object's point changes");
+}
+
+/// A refused gradient edit leaves typing in progress. A successful edit records typing and paint separately.
+#[test]
+fn character_gradient_edits_keep_typing_until_an_edit_succeeds() {
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].clone();
+    let id = NodeId(text.as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let text_and_opacity = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = &node(s, id).kind else { panic!("expected text") };
+        let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("expected a gradient fill") };
+        (t.plain_text(), g.freeform_on(t.local_bounds()).points[0].opacity)
+    };
+    let original = text_and_opacity(&s);
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": text, "anchor": 4, "caret": 4}));
+    s.tool_text("form", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    assert!(s.typing_in_progress());
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, p, expected) in [
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "color": "no color"}), "`color`"),
+        ("paint.freeform.addPoint", json!({"at": [150, 190], "opacity": "half"}), "`opacity`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150]}), "`at`"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": "wide"}), "`spread`"),
+        ("paint.freeform.setPoint", json!({"index": 99, "opacity": 0.25}), "no point 99"),
+        ("paint.editGradient", json!({"kind": "bogus"}), "unknown gradient kind `bogus`"),
+        ("paint.setGradientGeom", json!({"aspect": -100}), "a negative `aspect` applies to conic gradients"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if msg.contains(expected)), "{cmd} {p}: {error}");
+        assert!(s.typing_in_progress(), "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd} {p}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {p}");
+    }
+
+    let result = run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.25}));
+    assert_eq!(result, json!({"index": 0}));
+    assert!(!s.typing_in_progress());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), 0.25));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), (String::from("Freeform"), original.1));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(text_and_opacity(&s), original);
 }
 
 /// The point and line commands refuse a point, line or segment of 2^32 + k, where k names one that

@@ -8,8 +8,9 @@ use std::slice::from_ref;
 
 use kurbo::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 
-use crate::model::{Fill, Image, Item, Path, Subpath, Text, gradient_angle, outline_bounds, step_size, unslanted};
+use crate::model::{Fill, Image, ImageFile, Item, Path, Stop, Subpath, Text, TextRun, gradient_angle, outline_bounds, step_size, unslanted};
 use crate::records::Matrix;
+use crate::room::Room;
 
 /// How far a drawn curve may be from the projected one, in points.
 const TOLERANCE: f64 = 0.01;
@@ -157,6 +158,35 @@ pub(crate) fn has_unsized_text(items: &[Item]) -> bool {
 
 const UNIT: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
 
+/// The bytes a copy of `items` takes. What copies share, such as a stored picture, is not counted.
+fn art_bytes(items: &[Item]) -> u64 {
+    fn all<T>(count: usize) -> u64 {
+        (count as u64).saturating_mul(size_of::<T>() as u64)
+    }
+    let sub = |sub: &Subpath| all::<[[f64; 2]; 3]>(sub.cubics.len());
+    let path = |path: &Path| {
+        let stops = match &path.fill {
+            Fill::Linear { stops, .. } | Fill::Radial { stops, .. } => all::<Stop>(stops.len()),
+            _ => 0,
+        };
+        let dash = path.stroke.as_ref().map_or(0, |stroke| all::<f64>(stroke.dash.len()));
+        all::<Subpath>(path.subpaths.len()) + path.subpaths.iter().map(sub).sum::<u64>() + stops + dash
+    };
+    let held = |item: &Item| match item {
+        Item::Group(children) => art_bytes(children),
+        Item::ClipGroup { clip, children } => path(clip) + art_bytes(children),
+        Item::Blend { ends, .. } => art_bytes(&ends[..]),
+        Item::Path(shape) | Item::Compound(shape) => path(shape),
+        Item::Text(text) => {
+            let letters: u64 = text.runs.iter().map(|run| (run.text.len() + run.font.len()) as u64).sum();
+            all::<TextRun>(text.runs.len()) + letters + text.path.as_ref().map_or(0, sub)
+        }
+        Item::Image(Image { file: ImageFile::Linked(file), .. }) => (file.name.len() + file.path.as_ref().map_or(0, String::len)) as u64,
+        Item::Image(_) => 0,
+    };
+    all::<Item>(items.len()) + items.iter().map(held).sum::<u64>()
+}
+
 fn image_frame(image: &Image) -> Affine {
     let ([a, b], [c, d], [x, y]) = (image.right, image.down, image.origin);
     Affine::new([a, b, c, d, x, y])
@@ -190,6 +220,8 @@ pub(crate) struct Bend<'a> {
     map: &'a Projection,
     /// Halvings still allowed. Each one adds a segment.
     halvings: &'a mut usize,
+    /// Memory for the added segments.
+    room: &'a mut Room,
     /// How often every segment is halved, so that the ends of a blend still match. `None` when each
     /// curve is halved as often as it needs.
     even: Option<u8>,
@@ -205,8 +237,9 @@ pub(crate) struct Bend<'a> {
 }
 
 impl<'a> Bend<'a> {
-    pub(crate) fn new(map: &'a Projection, halvings: &'a mut usize, step_art: &'a mut usize) -> Self {
-        Self { map, halvings, even: None, rough: false, spent: false, step_art, notes: BTreeSet::new(), lost: 0 }
+    /// Starts projecting art within the segment and memory budgets.
+    pub(crate) fn new(map: &'a Projection, halvings: &'a mut usize, step_art: &'a mut usize, room: &'a mut Room) -> Self {
+        Self { map, halvings, room, even: None, rough: false, spent: false, step_art, notes: BTreeSet::new(), lost: 0 }
     }
 
     pub(crate) fn items(&mut self, items: Vec<Item>) -> Vec<Item> {
@@ -216,8 +249,14 @@ impl<'a> Bend<'a> {
     /// `items` with only their clipping paths drawn through the projection. A clipping path that cannot
     /// be drawn is left out with all that it clips.
     pub(crate) fn clips_of(&mut self, items: Vec<Item>) -> Vec<Item> {
+        if self.room.check().is_err() {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(items.len());
         for item in items {
+            if self.room.check().is_err() {
+                break;
+            }
             let Item::ClipGroup { clip, children } = item else {
                 out.push(item);
                 continue;
@@ -239,6 +278,7 @@ impl<'a> Bend<'a> {
     }
 
     fn item(&mut self, item: Item) -> Option<Item> {
+        self.room.check().ok()?;
         let bent = match item {
             Item::Group(kids) => Some(Item::Group(self.items(kids))),
             Item::ClipGroup { clip, children } => {
@@ -290,20 +330,25 @@ impl<'a> Bend<'a> {
     fn even_ends(&mut self, ends: &[Item; 2]) -> (Vec<Item>, bool) {
         let (halvings, lost) = (*self.halvings, self.lost);
         if self.even.is_some() {
-            let bent = self.items(ends.to_vec());
+            let bent = self.bend_copy(ends);
             return (bent, self.lost == lost && !self.spent);
         }
         let notes = self.notes.clone();
         let mut halve = 0;
         let bent = loop {
             (self.even, self.rough, self.spent, *self.halvings) = (Some(halve), false, false, halvings);
-            let bent = self.items(ends.to_vec());
+            let bent = self.bend_copy(ends);
+            if self.room.check().is_err() {
+                break bent;
+            }
             if self.lost != lost {
+                // The next copy takes the place of this one.
+                drop(bent);
                 // These ends do not blend, so each curve is cut only as often as it needs. What this
                 // try spent stays spent, so that a file cannot ask for the work again and again.
                 (self.even, self.rough, self.spent) = (None, false, false);
                 (self.notes, self.lost) = (notes, lost);
-                return (self.items(ends.to_vec()), false);
+                return (self.bend_copy(ends), false);
             }
             if !self.rough || halve == HALVINGS || self.spent {
                 break bent;
@@ -318,7 +363,20 @@ impl<'a> Bend<'a> {
         (bent, !self.spent)
     }
 
+    /// A copy of `ends` drawn through the projection. The copy is charged while it is held. It is
+    /// empty when there is no memory for it.
+    fn bend_copy(&mut self, ends: &[Item; 2]) -> Vec<Item> {
+        let bytes = art_bytes(ends);
+        if self.room.take(bytes).is_err() {
+            return Vec::new();
+        }
+        let bent = self.items(ends.to_vec());
+        self.room.give(bytes);
+        bent
+    }
+
     fn path(&mut self, path: Path) -> Option<Path> {
+        self.room.check().ok()?;
         let rough = self.rough;
         let Some(subpaths) = path.subpaths.iter().map(|sub| self.subpath(sub)).collect::<Option<Vec<_>>>() else {
             // The curves of a path that is left out do not count.
@@ -342,34 +400,37 @@ impl<'a> Bend<'a> {
             from = self.map.inside(from);
         }
         let (start, _) = self.map.at(from)?;
+        self.room.take_all::<[[f64; 2]; 3]>(sub.cubics.len()).ok()?;
         let mut cubics = Vec::with_capacity(sub.cubics.len());
         for cubic in &sub.cubics {
             let [a, b, end] = cubic.map(point);
             let curve = CubicBez::new(from, a, b, end);
             // The halvings can run out before a piece ends near the horizon, so the whole curve is
             // checked first.
-            if !self.map.holds(curve) || !self.curve(curve, HALVINGS, &mut cubics) {
+            if !self.map.holds(curve) {
                 return None;
             }
+            self.curve(curve, HALVINGS, &mut cubics)?;
             from = curve.p3;
         }
         Some(Subpath { start: pair(start), cubics, closed: sub.closed })
     }
 
-    /// Add `curve` to `out`, halved until it follows the projection. False when a part of it cannot
-    /// be drawn.
-    fn curve(&mut self, curve: CubicBez, halvings: u8, out: &mut Vec<[[f64; 2]; 3]>) -> bool {
-        let (Some((from, w0)), Some((to, w3))) = (self.map.at(curve.p0), self.map.at(curve.p3)) else { return false };
+    /// Add `curve` to `out`, halved until it follows the projection. Returns `None` if it cannot be drawn.
+    fn curve(&mut self, curve: CubicBez, halvings: u8, out: &mut Vec<[[f64; 2]; 3]>) -> Option<()> {
+        let (from, w0) = self.map.at(curve.p0)?;
+        let (to, w3) = self.map.at(curve.p3)?;
         // A straight side stays straight. Its handles lie on its ends and go with them.
         let on_end = |p: Point| if p == curve.p0 { Some(from) } else { (p == curve.p3).then_some(to) };
         if let (Some(a), Some(b)) = (on_end(curve.p1), on_end(curve.p2)) {
-            if self.even.is_some_and(|times| halvings > HALVINGS - times) && self.halve() {
+            if self.even.is_some_and(|times| halvings > HALVINGS - times) && self.halve()? {
                 let half = curve.p0.midpoint(curve.p3);
                 let side = |from, to| CubicBez::new(from, from, to, to);
-                return self.curve(side(curve.p0, half), halvings - 1, out) && self.curve(side(half, curve.p3), halvings - 1, out);
+                self.curve(side(curve.p0, half), halvings - 1, out)?;
+                return self.curve(side(half, curve.p3), halvings - 1, out);
             }
             out.push([a, b, to].map(pair));
-            return true;
+            return Some(());
         }
         // The projected curve leaves its ends in these directions, at these speeds.
         let handle = |p: Point, end: Point, w: f64| {
@@ -379,7 +440,7 @@ impl<'a> Bend<'a> {
         let bent = CubicBez::new(from, handle(curve.p1, from, w0), handle(curve.p2, to, w3), to);
         let mut close = bent.is_finite();
         for t in [0.25, 0.5, 0.75] {
-            let Some((exact, _)) = self.map.at(curve.eval(t)) else { return false };
+            let (exact, _) = self.map.at(curve.eval(t))?;
             close &= bent.eval(t).distance(exact) <= TOLERANCE;
         }
         let more = match self.even {
@@ -387,26 +448,28 @@ impl<'a> Bend<'a> {
             None => !close && halvings > 0,
         };
         self.rough |= !more && !close;
-        if more && self.halve() {
+        if more && self.halve()? {
             let (first, second) = curve.subdivide();
-            return self.curve(first, halvings - 1, out) && self.curve(second, halvings - 1, out);
+            self.curve(first, halvings - 1, out)?;
+            return self.curve(second, halvings - 1, out);
         }
         if bent.is_finite() {
             out.push([bent.p1, bent.p2, bent.p3].map(pair));
         }
-        bent.is_finite()
+        bent.is_finite().then_some(())
     }
 
-    /// Spend one halving. False with a warning when none is left.
-    fn halve(&mut self) -> bool {
+    /// Spend one halving. False with a warning when none is left. Returns `None` when memory runs out.
+    fn halve(&mut self) -> Option<bool> {
         let room = self.halvings.checked_sub(1);
         if let Some(room) = room {
+            self.room.take_all::<[[f64; 2]; 3]>(1).ok()?;
             *self.halvings = room;
         } else {
             self.spent = true;
             self.notes.insert("curves in perspective past the safety limit were approximated");
         }
-        room.is_some()
+        Some(room.is_some())
     }
 
     /// `fill` for the outline `to`, which was `from` before the projection.
@@ -489,12 +552,60 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::model::{Rgba, Stop, Stroke, TextRun, Tile};
+    use crate::container::Limits;
+    use crate::model::{Rgba, Stroke, Tile};
     use crate::records::IDENTITY;
 
     const BOX: Rect = Rect::new(10.0, 20.0, 50.0, 40.0);
     /// Lower left, lower right, upper right, upper left: the right side is half as high.
     const SLANTED: [[f64; 2]; 4] = [[0.0, 100.0], [100.0, 80.0], [100.0, 30.0], [0.0, 0.0]];
+
+    /// The default memory budget for projection tests.
+    fn test_room() -> Room {
+        Room::new(&Limits::default())
+    }
+
+    /// A split that cannot pay for another segment stops before either half is drawn.
+    #[test]
+    fn a_curve_stops_subdividing_when_memory_runs_out() {
+        let map = slanted();
+        let (mut halvings, mut step_art) = (10, 0);
+        let mut room = Room::new(&Limits { unasked: size_of::<[[f64; 2]; 3]>() as u64, more_memory: |_| false, ..Limits::default() });
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut room);
+        bend.even = Some(2);
+        let (from, to) = (Point::new(10.0, 20.0), Point::new(30.0, 20.0));
+        let mut out = Vec::new();
+        assert_eq!(bend.curve(CubicBez::new(from, from, to, to), HALVINGS, &mut out), None);
+        assert!(out.is_empty());
+        assert_eq!(room.check(), Err(crate::no_memory()));
+        // The copy of a path that is not split is charged as well.
+        let mut room = Room::new(&Limits { unasked: 0, more_memory: |_| false, ..Limits::default() });
+        assert!(Bend::new(&map, &mut 0, &mut 0, &mut room).items(vec![Item::Path(square(10.0, 20.0, 5.0))]).is_empty());
+        assert_eq!(room.check(), Err(crate::no_memory()));
+    }
+
+    /// Each try at the ends of a blend works on a copy of them, which is charged until it is drawn.
+    #[test]
+    fn the_copy_of_a_blends_ends_is_charged_while_it_is_held() {
+        let map = slanted();
+        let ends = [Item::Path(square(15.0, 25.0, 5.0)), Item::Group(vec![Item::Path(square(40.0, 25.0, 5.0))])];
+        let cubics = (8 * size_of::<[[f64; 2]; 3]>()) as u64;
+        let copy = (3 * size_of::<Item>() + 2 * size_of::<Subpath>()) as u64 + cubics;
+        assert_eq!(art_bytes(&ends), copy);
+
+        let room = |unasked| Room::new(&Limits { unasked, more_memory: |_| false, ..Limits::default() });
+        let mut short = room(copy - 1);
+        assert_eq!(Bend::new(&map, &mut 10, &mut 0, &mut short).even_ends(&ends).0, []);
+        assert_eq!(short.check(), Err(crate::no_memory()));
+
+        // The drawn curves stay charged, and the bytes of the copy are free again.
+        let mut enough = room(copy + cubics);
+        let (mut halvings, mut step_art) = (10, 0);
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut enough);
+        bend.even = Some(0);
+        assert_eq!(bend.bend_copy(&ends).len(), 2);
+        assert_eq!((enough.take(copy), enough.take(1)), (Ok(()), Err(crate::no_memory())));
+    }
 
     fn slanted() -> Projection {
         Projection::new(BOX, SLANTED).expect("a convex shape")
@@ -511,7 +622,8 @@ mod tests {
 
     fn bend(map: &Projection, items: Vec<Item>) -> (Vec<Item>, Vec<&'static str>) {
         let (mut geometry, mut step_art) = (1000, 1000);
-        let mut bend = Bend::new(map, &mut geometry, &mut step_art);
+        let mut room = test_room();
+        let mut bend = Bend::new(map, &mut geometry, &mut step_art, &mut room);
         let items = bend.items(items);
         (items, bend.notes.into_iter().collect())
     }
@@ -600,7 +712,8 @@ mod tests {
         path.subpaths[0].cubics[0] = [[30.0, 40.0], [10.0, 40.0], [30.0, 20.0]];
         let run = |mut geometry: usize| {
             let mut step_art = 0;
-            let mut bend = Bend::new(&map, &mut geometry, &mut step_art);
+            let mut room = test_room();
+            let mut bend = Bend::new(&map, &mut geometry, &mut step_art, &mut room);
             let items = bend.items(vec![Item::Path(path.clone())]);
             let notes: Vec<_> = bend.notes.into_iter().collect();
             let [Item::Path(path)] = items.as_slice() else { panic!("{items:?}") };
@@ -643,7 +756,8 @@ mod tests {
         let path = Path { subpaths: vec![Subpath { start: [12.0, 20.0], cubics, closed: false }], ..square(0.0, 0.0, 1.0) };
         let run = |item: Item| {
             let (mut halvings, mut step_art) = (1000, 1000);
-            let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+            let mut room = test_room();
+            let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut room);
             let items = bend.items(vec![item]);
             let lost = bend.lost;
             (items, lost, halvings)
@@ -675,7 +789,8 @@ mod tests {
         };
         let run = |item: Item, mut halvings: usize| {
             let mut step_art = 0;
-            let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+            let mut room = test_room();
+            let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut room);
             let kept = bend.items(vec![item]).len();
             (kept, bend.notes.into_iter().collect::<Vec<_>>())
         };
@@ -763,7 +878,8 @@ mod tests {
         assert!(close(cubics[cubics.len() / 2 - 1][2], shown(&map, Point::new(45.0, 30.0))), "{cubics:?}");
         // With too few halvings the ends can be cut in different pieces.
         let (mut halvings, mut step_art) = (3, 10_000);
-        let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+        let mut room = test_room();
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut room);
         assert!(matches!(bend.items(vec![blend(open(45.0, 4.0))]).as_slice(), [Item::Group(_)]));
         assert!(bend.notes.contains("blends in perspective were drawn without their steps"));
     }
@@ -776,7 +892,7 @@ mod tests {
         let run = |mut step_art: usize| {
             let mut geometry = 1000;
             let blend = Item::Blend { ends: Box::new([Item::Path(curved.clone()), Item::Path(curved.clone())]), steps: 10 };
-            let items = Bend::new(&map, &mut geometry, &mut step_art).items(vec![blend]);
+            let items = Bend::new(&map, &mut geometry, &mut step_art, &mut test_room()).items(vec![blend]);
             (matches!(items.as_slice(), [Item::Blend { .. }]), step_art)
         };
         let (live, left) = run(10_000);
@@ -879,7 +995,8 @@ mod tests {
         let placed = || Item::Text(text(0.0, 0.0, None));
         let clipped = |clip| Item::ClipGroup { clip, children: vec![placed()] };
         let (mut halvings, mut step_art) = (0, 0);
-        let mut bend = Bend::new(&map, &mut halvings, &mut step_art);
+        let mut room = test_room();
+        let mut bend = Bend::new(&map, &mut halvings, &mut step_art, &mut room);
         let kept = bend.clips_of(vec![placed(), clipped(square(0.0, 25.0, 5.0)), clipped(square(20.0, 25.0, 5.0))]);
         let [bare, Item::ClipGroup { clip, children }] = kept.as_slice() else { panic!("{kept:?}") };
         assert!(*bare == placed() && *children == [placed()], "the text stays in its place: {kept:?}");
@@ -898,7 +1015,7 @@ mod tests {
         let map = slanted();
         let center = shown(&map, BOX.center());
         let file = crate::ImageFile::Stored(Arc::new(vec![1]));
-        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], color: None, transparent: false, file };
+        let image = Image { origin: [10.0, 20.0], right: [40.0, 0.0], down: [0.0, 20.0], size: [40.0, 20.0], color: None, transparent: false, file };
         let words = text(40.0, 20.0, None);
         assert_eq!(art_box(&[Item::Text(words.clone())]), Some(BOX));
         assert_eq!(art_box(&[Item::Image(image.clone())]), Some(BOX));

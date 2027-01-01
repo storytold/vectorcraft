@@ -635,7 +635,7 @@ fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
     let group = &st.doc.layers[0].children().unwrap()[0];
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
     let ids: Vec<u64> = group.children().unwrap().iter().map(|c| c.id.0).collect();
-    assert_eq!((ids[1], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[0]]));
+    assert_eq!((ids[0], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[1]]));
 }
 
 #[test]
@@ -850,6 +850,178 @@ fn the_control_bar_shows_crop_image_s_options_with_apply_and_cancel() {
     for s in ["PPI", "X", "Y", "W", "H", "Apply", "Cancel"] {
         assert!(has(&bar, s), "Crop Image: {s} missing from {:?}", bar.iter().map(|(t, _)| t).collect::<Vec<_>>());
     }
+}
+
+/// Crop Image's W field steps by a whole centimeter, and by 0.1 cm with Smaller Steps for X, Y, W and H in Large Units on.
+#[test]
+fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-steps");
+    // 200 points, 7.06 cm, wide.
+    let path = dir.file("crop.png", &png(200, 200, 72.0));
+    for (on, step) in [(false, 1.0), (true, 0.1)] {
+        let mut app = app();
+        app.run("document.setUnits", json!({"units": "Centimeters"})).unwrap();
+        app.run("prefs.set", json!({"key": "transformUnitSteps", "value": on})).unwrap();
+        app.run("file.place", json!({"path": path, "link": false})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar.type_into("Width", "3");
+        bar.click_role("Width", Role::SPIN_BUTTON);
+        bar.key(Key::ArrowUp, Modifiers::NONE);
+        let width = bar.numeric_role("Width", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+        assert!((width - 3.0 - step).abs() < 1e-6, "preference {on}: {width}");
+    }
+}
+
+/// With Right-Click W or H to Choose a Unit on, a unit picked for Crop Image's W shows in both size fields, and a number
+/// typed next sets the crop box in it.
+#[test]
+fn the_crop_box_takes_a_unit_picked_for_its_width() {
+    use craft::ui::contract::Role;
+    let dir = Folder::new("ui-place-crop-unit");
+    let mut app = app();
+    app.run("prefs.set", json!({"key": "sizeUnitMenu", "value": true})).unwrap();
+    app.run("file.place", json!({"path": dir.file("crop.png", &png(144, 72, 72.0)), "link": false})).unwrap();
+    app.run("ui.cropImage", json!({})).unwrap();
+    let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+    bar.room(vec2(1600.0, 200.0));
+    bar.secondary_click_role("Width", Role::SPIN_BUTTON);
+    bar.click_menu_item("Inches");
+    let shown = |bar: &super::panel_harness::Panel, name| bar.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    assert!((shown(&bar, "Width") - 2.0).abs() < 1e-6 && (shown(&bar, "Height") - 1.0).abs() < 1e-6);
+    bar.type_into("Width", "1.5");
+    let width = bar.app().session.tool_options()["rect"][2].as_f64().unwrap();
+    assert!((width - 108.0).abs() < 1e-6, "{width}");
+}
+
+/// A resolution typed above the image's own is held to it and the status bar shows the range; Escape puts back the
+/// resolution an edit began from, and one set from outside during the edit stays; and the status bar shows why an image
+/// of less than 1 ppi takes no resolution.
+#[test]
+fn the_crop_resolution_field_reports_a_value_it_cannot_set() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::Env;
+    use craft::ui::text::TextWords;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-ppi");
+    let bar_over = |scale: f64, link: bool| {
+        let mut app = app();
+        app.run("file.place", json!({"path": dir.file("crop.png", &png(10, 5, 72.0)), "link": link})).unwrap();
+        app.run("object.scale", json!({"sx": scale})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar
+    };
+    let mut bar = bar_over(100.0, false);
+    let ppi = |bar: &super::panel_harness::Panel| bar.app().session.tool_options()["ppi"].clone();
+    bar.app().status("");
+    bar.type_into("Resolution", "36");
+    assert_eq!(ppi(&bar), json!(36.0));
+    assert_eq!(bar.app().ui.status, "", "a resolution in the range has no message");
+    bar.type_into("Resolution", "500");
+    let limit = ppi(&bar).as_f64().unwrap();
+    assert!((limit - 72.0).abs() < 1e-6, "{limit}");
+    let env = Env::of_root(bar.ctx());
+    let number = |value| env.units().number(value, 0..=2);
+    let expected = env.words::<TextWords>().range_number.fill(&[("low", &number(1.0)), ("high", &number(72.0))]);
+    assert_eq!(bar.app().ui.status, expected);
+
+    // The image's own resolution chosen, then none chosen.
+    for before in [json!(limit), Value::Null] {
+        bar.app().run("tool.setOption", json!({"key": "ppi", "value": before})).unwrap();
+        bar.click_role("Resolution", Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("20");
+        assert_eq!(ppi(&bar), json!(20.0), "the resolution follows the typing");
+        bar.key(Key::Escape, Modifiers::NONE);
+        bar.frame();
+        assert_eq!(ppi(&bar), before, "Escape puts it back");
+    }
+    bar.click_role("Resolution", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("20");
+    bar.app().run("tool.setOption", json!({"key": "ppi", "value": 50})).unwrap();
+    bar.frame();
+    assert_eq!(ppi(&bar), json!(50.0), "a resolution set from outside during the edit stays");
+
+    // A linked image of 600 ppi can be cropped to 300 at most.
+    let mut bar = bar_over(12.0, true);
+    bar.frame();
+    let shown = bar.numeric_role("Resolution", Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    assert!((shown - 600.0).abs() < 1e-6, "its own resolution shows as it is: {shown}");
+    bar.type_into("Resolution", "400");
+    assert_eq!(ppi(&bar), json!(300.0));
+    let expected = env.words::<TextWords>().range_number.fill(&[("low", &number(1.0)), ("high", &number(300.0))]);
+    assert_eq!(bar.app().ui.status, expected);
+
+    // A pixel 144 points wide: half a pixel per inch.
+    let mut bar = bar_over(14400.0, false);
+    bar.type_into("Resolution", "5");
+    assert!(ppi(&bar).is_null());
+    assert_eq!(bar.app().ui.status, "`ppi` can't be more than 0.5 for this image");
+}
+
+/// A value typed for one image in Crop Image's fields and not entered is dropped when another image is selected.
+#[test]
+fn an_unfinished_crop_value_does_not_reach_another_image() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-other");
+    let path = dir.file("crop.png", &png(100, 50, 72.0));
+    for (label, option) in [("Resolution", "/ppi"), ("Width", "/rect/2")] {
+        let mut app = app();
+        let [first, second] = [(); 2].map(|()| {
+            app.run("file.place", json!({"path": path, "link": false})).unwrap();
+            selected_image(&app).id.0
+        });
+        app.run("select.set", json!({"ids": [first]})).unwrap();
+        app.run("ui.cropImage", json!({})).unwrap();
+        let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+        bar.room(vec2(1600.0, 200.0));
+        bar.click_role(label, Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("20+");
+        bar.app().run("select.set", json!({"ids": [second]})).unwrap();
+        bar.frame();
+        bar.type_text("30");
+        bar.key(Key::Enter, Modifiers::NONE);
+        let app = bar.app();
+        assert_eq!(app.session.tool_id(), "cropImage", "{label}");
+        let set = app.session.tool_options().pointer(option).and_then(Value::as_f64).expect(label);
+        assert!((set - 30.0).abs() < 1e-6, "{label}: the second image takes 30, not 20+30: {set}");
+    }
+}
+
+/// The PPI list drops its highlighted preset when another image is selected.
+#[test]
+fn a_highlighted_crop_resolution_does_not_reach_another_image() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-ppi-other");
+    let path = dir.file("crop.png", &png(100, 50, 300.0));
+    let mut app = app();
+    let [first, second] = [(); 2].map(|()| {
+        app.run("file.place", json!({"path": path, "link": false})).unwrap();
+        selected_image(&app).id.0
+    });
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.cropImage", json!({})).unwrap();
+    let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+    bar.room(vec2(1600.0, 200.0));
+    bar.click_role("PPI", Role::COMBO_BOX);
+    bar.hover("96 ppi");
+    assert!(bar.shows_role("96 ppi", Role::LIST_BOX_OPTION), "the PPI list is open");
+    bar.app().run("select.set", json!({"ids": [second]})).unwrap();
+    bar.frame();
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    let app = bar.app();
+    assert_eq!(app.session.tool_id(), "cropImage");
+    assert!(app.session.tool_options().get("ppi").is_none());
 }
 
 /// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
@@ -1308,6 +1480,7 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
     let a = dir.file("in/a.png", &png(10, 10, 72.0));
     let notes = dir.file("in/notes.txt", NOTES);
     let two = dir.file("in/two.pdf", &pdf(&two_pages(), None));
+    let locked = dir.file("in/locked.pdf", &pdf(&two_pages(), Some("pw")));
     let outside_pdf = dir.file("outside.pdf", &pdf(&two_pages(), None));
     let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
     let narrower = AutomationRoots::new(&[&dir.join("b")], &[]).unwrap();
@@ -1333,6 +1506,13 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
     assert_eq!(dialog_kind(&app).as_deref(), Some(PDF_IMPORT));
     unconfined(|| answer(&mut app, &[("path", json!(outside_pdf))]));
     assert_eq!(undo_steps(&app), before, "the PDF outside the roots");
+    dismiss(&mut app);
+    // A locked PDF's OK reads no file outside the roots either, and unlocks one inside them.
+    ask(&mut app, &locked);
+    for (path, still_locked) in [(&outside_pdf, true), (&two, false)] {
+        unconfined(|| answer(&mut app, &[("path", json!(path)), ("password", json!("pw"))]));
+        assert_eq!(flag(&app, "__locked"), still_locked, "{path}");
+    }
     dismiss(&mut app);
     // The text file inside the roots is placed.
     ask(&mut app, &notes);
@@ -1363,6 +1543,8 @@ fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
 
 #[test]
 fn a_file_placed_while_idle_follows_its_changes() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread, however long it takes: a frame finished by the render
     // worker during the idle frames asks for a repaint.
@@ -1399,6 +1581,8 @@ fn a_file_placed_while_idle_follows_its_changes() {
 /// 100 ms, and the next look, on schedule, reads a changed file again.
 #[test]
 fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
+    // The end of the first scan of the installed fonts asks for a frame.
+    vectorcraft_text::FontDb::global().wait_for_installed();
     let mut app = app();
     // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
     app.canvas.worker_started = true;

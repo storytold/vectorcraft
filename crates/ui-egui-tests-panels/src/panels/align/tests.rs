@@ -468,3 +468,43 @@ fn a_push_together_button_slides_the_objects_until_they_touch() {
     let moved = corner(&panel.app(), &below);
     assert_eq!(moved, (10.0, 26.0), "6 below the back object's bottom edge: {}", panel.app().ui.status);
 }
+
+#[test]
+fn the_between_locked_checkbox_distributes_only_the_selected_artboards() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 20, "height": 20})).unwrap();
+    for x in [32, 100, 172, 260] {
+        app.run("artboard.new", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    for i in [0, 2, 4] {
+        app.run("artboard.setProps", json!({"index": i, "locked": true})).unwrap();
+    }
+    app.select_tool("artboard");
+    crate::panels::artboards::select(&mut app, 1);
+    app.session.set_tool_option("selected", &json!([0, 1, 2, 3, 4]));
+    let before = artboard_corners(&app);
+    let mut panel = Panel::new(app, show);
+    let checkbox = "Between Locked Artboards";
+    assert!(panel.enabled(checkbox));
+    assert!(!panel.app().ui.align_between_locked);
+    panel.click("Horizontal Distribute Space");
+    assert!(panel.app().session.journal.last().unwrap().1.get("betweenLocked").is_none(), "off does not opt in");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(panel_corners(&panel), before);
+    panel.click(checkbox);
+    assert!(panel.app().ui.align_between_locked);
+    panel.click("Horizontal Distribute Space");
+    let after = panel_corners(&panel);
+    assert_eq!([after[0], after[2], after[4]], [before[0], before[2], before[4]], "anchors stay");
+    assert_eq!(after[1].0, (after[0].0 + after[2].0) * 0.5, "first segment is spaced equally");
+    assert_eq!(after[3].0, (after[2].0 + after[4].0) * 0.5, "second segment is spaced equally");
+    assert_eq!(panel.app().session.journal.last().unwrap().1["betweenLocked"], true);
+    panel.click("Align to Artboard");
+    assert!(!panel.enabled(checkbox), "explicit spacing and Align to Artboard are incompatible");
+    panel.click("Horizontal Distribute Space");
+    assert_eq!(last_sent(&panel.app()), ("artboard.distributeSpacing".into(), json!("artboard"), Some(json!(0.0))));
+    assert!(panel.app().session.journal.last().unwrap().1.get("betweenLocked").is_none());
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows(checkbox), "objects never use the artboard option");
+}

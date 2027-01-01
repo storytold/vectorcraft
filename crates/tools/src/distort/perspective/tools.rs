@@ -32,7 +32,7 @@ impl Tool for PerspectiveGridTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         match ev.kind {
             PointerKind::Down => self.shown = None,
             PointerKind::Drag => self.shown = Some(drag_at(ev)),
@@ -99,7 +99,7 @@ impl Tool for PerspectiveGridTool {
         }
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         // The grid's handles hide with it.
         if !g.visible {
             return vec![];
@@ -116,7 +116,7 @@ impl Tool for PerspectiveGridTool {
             .collect()
     }
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return Cursor::Arrow };
         let tol = cx.tol(6.0);
         if self.plane.is_some() || PlaneDrag::hit(&g, tol, p).is_some() {
             return Cursor::Move;
@@ -173,7 +173,8 @@ enum SelDrag {
 /// Alt copies; press 5 while dragging to move perpendicular to the plane) and scales (bounding-box
 /// handles; Shift proportional, Alt from the center) objects within their perspective planes; the
 /// arrow keys nudge them in perspective. Moves and nudges take the whole selection, each object along
-/// its own plane; the handles scale only the objects on the box's plane.
+/// its own plane; the handles scale only the objects on the box's plane. A selected object that reaches
+/// past its plane's horizon stays where it is ([`PerspectiveGrid::left_out`]), and a status message says so.
 #[derive(Default)]
 pub struct PerspectiveSelectionTool {
     drag: SelDrag,
@@ -190,13 +191,19 @@ fn selection_persp_box(cx: &ToolContext, g: &PerspectiveGrid) -> Option<(Plane, 
     Some((plane, depth, rect, g.homography_at(plane, depth)?))
 }
 
+/// The status message about the selected objects that a drag leaves out ([`PerspectiveGrid::left_out`]).
+fn left_out_status(cx: &ToolContext, g: &PerspectiveGrid) -> Option<Action> {
+    let out = g.left_out(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects));
+    super::left_out_message(out.len()).map(Action::Status)
+}
+
 /// The handle of the perspective box (`rect` drawn by `h`) within `tol` of `p`.
 fn persp_handle_at(rect: Rect, h: &Homography, p: Point, tol: f64) -> Option<BoxHandle> {
     BoxHandle::ALL.into_iter().find(|k| h.apply(k.pos(rect)).is_some_and(|q| q.distance(p) <= tol))
 }
 
 /// The resize cursor that fits a handle seen in direction `d` from the box's centre.
-pub(super) fn resize_cursor(d: Vec2) -> Cursor {
+pub(crate) fn resize_cursor(d: Vec2) -> Cursor {
     // Counter-clockwise degrees on screen (y down), folded to 0..180.
     let a = (-d.y).atan2(d.x).to_degrees().rem_euclid(180.0);
     match a {
@@ -209,9 +216,8 @@ pub(super) fn resize_cursor(d: Vec2) -> Cursor {
 
 impl PerspectiveSelectionTool {
     /// The `perspective.move` preview for the move drag (and its measurement label).
-    fn move_preview(&mut self, cx: &ToolContext) -> Option<Action> {
+    fn move_preview(&mut self, cx: &ToolContext, g: &PerspectiveGrid) -> Option<Action> {
         let SelDrag::Move { ids, from, last, plane, perp, copy, shift, .. } = &self.drag else { return None };
-        let g = PerspectiveGrid::current(cx.doc);
         let move_plane = if g.plane == Plane::None { *plane } else { g.plane };
         let at =
             ids.first().and_then(|id| g.attachment_of(cx.doc, *id)).or((move_plane != Plane::None).then_some((move_plane, g.offset(move_plane))));
@@ -261,7 +267,7 @@ impl Tool for PerspectiveSelectionTool {
             }
             _ => {}
         }
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         match (ev.kind, std::mem::take(&mut self.drag)) {
             (PointerKind::Down, _) => {
                 self.measure = None;
@@ -276,21 +282,25 @@ impl Tool for PerspectiveSelectionTool {
                 }
                 if let Some((plane, depth, rect, h)) = selection_persp_box(cx, &g)
                     && let Some(handle) = persp_handle_at(rect, &h, p, cx.tol(5.0))
-                    && let Some(ids) = g.resized_together(cx.doc, &g.selection_targets(cx.doc, &cx.selection.objects))
+                    && let Some(ids) = g.resized_together(cx.doc, &g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects)))
                 {
                     self.drag = SelDrag::Scale { ids, plane, depth, rect, handle };
-                    return vec![Action::Begin("Scale in Perspective".into())];
+                    let mut out = vec![Action::Begin("Scale in Perspective".into())];
+                    out.extend(left_out_status(cx, &g));
+                    return out;
                 }
                 let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) else {
                     return vec![Action::Exec("select.set".into(), json!({"ids": []}))];
                 };
                 let top = hit.top_object(cx.isolation);
                 let mut acts = vec![];
-                // A selected member represents its compound path when pressed.
                 let pressed = g.selection_targets(cx.doc, &[top]);
-                let selected = g.selection_targets(cx.doc, &cx.selection.objects);
-                let ids = if cx.selection.objects.contains(&top) || pressed.first().is_some_and(|id| selected.contains(id)) {
-                    selected
+                let together = g.editable_together(cx.doc, g.selection_targets(cx.doc, &cx.selection.objects));
+                // A press on one of these objects, or on what goes with one, keeps the selection. A press
+                // on a selected object that an edit leaves out selects it alone.
+                let with_top: Vec<NodeId> = together.iter().copied().chain([top]).collect();
+                let ids = if !together.is_empty() && g.selection_targets(cx.doc, &with_top) == together {
+                    together
                 } else {
                     acts.push(Action::Exec("select.set".into(), json!({"ids": [top.0]})));
                     pressed.clone()
@@ -315,9 +325,10 @@ impl Tool for PerspectiveSelectionTool {
                 let copy = cx.drag_copies(m.alt, began && copied);
                 if !began {
                     out.push(Action::Begin(if copy { "Copy in Perspective" } else { "Move in Perspective" }.into()));
+                    out.extend(left_out_status(cx, &g));
                 }
                 self.drag = SelDrag::Move { ids, from, last: p, plane, began: true, perp, copy, shift: m.shift };
-                out.extend(self.move_preview(cx));
+                out.extend(self.move_preview(cx, &g));
                 out
             }
             (PointerKind::Drag, SelDrag::Scale { ids, plane, depth, rect, handle }) => {
@@ -369,23 +380,23 @@ impl Tool for PerspectiveSelectionTool {
                 _ => vec![Action::Cancel],
             };
         }
-        if key == ToolKey::Escape && PerspectiveGrid::current(cx.doc).inferred.is_some() {
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
+        if key == ToolKey::Escape && g.inferred.is_some() {
             return vec![Action::Exec("perspective.plane.infer".into(), json!({"clear": true}))];
         }
         if let (ToolKey::Digit(5), SelDrag::Move { perp, began, shift, .. }) = (key, &mut self.drag) {
             *perp = !*perp;
             *shift = mods.shift;
-            return if *began { self.move_preview(cx).into_iter().collect() } else { vec![] };
+            return if *began { self.move_preview(cx, &g).into_iter().collect() } else { vec![] };
         }
         if matches!(key, ToolKey::Digit(1..=4))
             && let SelDrag::Move { began, plane, shift, .. } = &mut self.drag
         {
             *shift = mods.shift;
-            let active = PerspectiveGrid::current(cx.doc).plane;
-            if active != Plane::None {
-                *plane = active;
+            if g.plane != Plane::None {
+                *plane = g.plane;
             }
-            return if *began { self.move_preview(cx).into_iter().collect() } else { vec![] };
+            return if *began { self.move_preview(cx, &g).into_iter().collect() } else { vec![] };
         }
         let (dx, dy) = match key {
             ToolKey::Left => (-1, 0),
@@ -404,14 +415,12 @@ impl Tool for PerspectiveSelectionTool {
         matches!(key, ToolKey::Left | ToolKey::Right | ToolKey::Up | ToolKey::Down)
             && matches!(self.drag, SelDrag::Idle)
             && cx.selection.anchors.is_empty()
-            && {
-                let g = PerspectiveGrid::current(cx.doc);
-                g.selection_targets(cx.doc, &cx.selection.objects).iter().any(|id| g.attachment_of(cx.doc, *id).is_some())
-            }
+            && PerspectiveGrid::try_current(cx.doc)
+                .is_ok_and(|g| g.selection_targets(cx.doc, &cx.selection.objects).iter().any(|id| g.attachment_of(cx.doc, *id).is_some()))
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         // The selection's bounding box in perspective, in its plane's colour, with its handles.
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return vec![] };
         let mut out = vec![];
         if let Some((plane, _, rect, h)) = selection_persp_box(cx, &g) {
             let corners: Vec<Point> = crate::xform::rect_corners(rect).iter().filter_map(|q| h.apply(*q)).collect();
@@ -432,7 +441,7 @@ impl Tool for PerspectiveSelectionTool {
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        let g = PerspectiveGrid::current(cx.doc);
+        let Ok(g) = PerspectiveGrid::try_current(cx.doc) else { return Cursor::Arrow };
         let handle = match &self.drag {
             SelDrag::Scale { handle, .. } => Some(*handle),
             SelDrag::Move { began: true, .. } | SelDrag::Plane(_) => return Cursor::Move,

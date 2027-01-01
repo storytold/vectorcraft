@@ -269,6 +269,22 @@ fn a_vector_bevel_shades_the_combined_letters() {
     }
 }
 
+/// A Warp with `strokeBounds` before a Vector Bevel measures type with the strokes of its letters, also
+/// when the type has the id 0, as in a step of a blend.
+#[test]
+fn a_warp_before_a_vector_bevel_measures_the_strokes_of_the_letters() {
+    let doc = Document::new(400.0, 400.0);
+    let bent = |id: u64, measured: bool| {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        let mut n = with_effects(wedges(Affine::IDENTITY, 6.0), &[warp, fx("stylize.vectorBevel", json!({"size": 2.0}))]);
+        n.id = NodeId(id);
+        crate::vector_bevel_art(&doc, &n).expect("a bevel").geometric_bounds().expect("bounds")
+    };
+    let with_strokes = bent(20, true);
+    assert_eq!(bent(0, true), with_strokes);
+    assert_ne!(bent(20, false), with_strokes);
+}
+
 /// Past the limit on overlapping shapes the letters stay as they are. Ten letters on one another are
 /// combined, and 200, which overlap in 19,900 pairs, are not.
 #[test]
@@ -296,6 +312,9 @@ fn letters_past_the_limits_of_an_operation_stay_apart() {
     let (kept, letters) = (paths(&reshape(None, &many, None).unwrap()), paths(&outline_text(&plain).unwrap()));
     assert_eq!(letters.len(), 1);
     assert_eq!(kept, letters);
+    // An export asks which type draws its letters apart.
+    let apart = [many, plain, with_effects(stacked(10), &add)].map(|n| crate::leaves_members_apart(None, &n, None));
+    assert_eq!(apart, [true, false, false]);
 }
 
 /// Type whose letters the effect leaves nothing of draws nothing, and takes part in the effect of the
@@ -356,6 +375,23 @@ fn trap_without_overlays_keeps_one_path_for_the_run() {
     assert_eq!(path.path_data().unwrap(), normal.children().unwrap()[0].path_data().unwrap());
 }
 
+/// A Subtract that applies after the paint leaves the letters, so Trap beside it draws as Trap alone does.
+#[test]
+fn trap_beside_a_subtract_after_the_paint_keeps_the_run_paths() {
+    let mut plain = wedges(Affine::IDENTITY, 0.0);
+    let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
+    t.runs.truncate(1);
+    t.runs[0].text = "VV".into();
+    let trap = fx("pathfinder.trap", json!({"thickness": 1.0, "tintReduction": 100}));
+    let paths = |effects: &[Effect]| {
+        let art = outline_text(&with_effects(plain.clone(), effects)).unwrap();
+        art.children().unwrap().iter().map(|c| c.path_data().unwrap().clone()).collect::<Vec<_>>()
+    };
+    let alone = paths(std::slice::from_ref(&trap));
+    assert_eq!(alone.len(), 1);
+    assert_eq!(paths(&[trap, fx("pathfinder.subtract", json!({"afterPaint": true}))]), alone);
+}
+
 /// Subtract cuts away a preceding Trap strip along with the front letter. The operand and outline areas match the drawn result.
 #[test]
 fn subtract_takes_the_preceding_traps_as_operands() {
@@ -381,7 +417,7 @@ fn subtract_takes_the_preceding_traps_as_operands() {
 /// Moving gradient-filled type moves its Trap strips with it and preserves their bounds and area relative to the letters.
 #[test]
 fn moving_gradient_filled_type_keeps_its_trap_strips() {
-    use crate::trap::{TrapOptions, TrapSource, top_fill, traps};
+    use crate::trap::{TrapOptions, TrapSource, traps};
 
     let mut plain = wedges(Affine::IDENTITY, 0.0);
     let NodeKind::Text(t) = &mut plain.kind else { panic!("type") };
@@ -392,7 +428,7 @@ fn moving_gradient_filled_type_keeps_its_trap_strips() {
     let mut sources = vec![];
     outline_text(&plain).unwrap().walk(&mut |leaf| {
         if let Some((path, rule)) = crate::reshape::leaf_geometry(leaf) {
-            sources.push(TrapSource { path, rule, fill: top_fill(&leaf.appearance) });
+            sources.push(TrapSource::of(path, rule, leaf, &leaf.appearance, None));
         }
     });
     let expected = traps(&sources, &TrapOptions::from_params(&params));

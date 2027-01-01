@@ -27,7 +27,18 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
         // The cluster's last glyph carries the manual kerning and the Insert Aki in its advance.
         let (adv, shift) = cluster.last().map_or((0.0, 0.0), |g| (g.adv - g.aki, g.kern_shift - g.aki_shift));
         let rounded_shift = Some(whole(adv) - whole(adv - shift)).filter(|s| s.is_finite()).unwrap_or(shift);
+        // Recenter the rotated cluster and account for each rounded pen position.
+        let extra = |g: &SGlyph| whole(g.adv - g.aki) - (g.adv - g.aki);
+        let center = if cluster.first().is_some_and(|g| g.turn.is_some()) { cluster.iter().map(extra).sum::<f64>() * 0.5 } else { 0.0 };
+        let mut moved = 0.0;
         for g in cluster {
+            if let Some(mut t) = g.turn {
+                let delta = extra(g);
+                t.cell += center - moved;
+                t.width += delta;
+                g.turn = Some(t);
+                moved += delta;
+            }
             // The space before the character and the space after it are each rounded.
             let aki_shift = points(g.aki_shift);
             let aki = if g.aki == 0.0 { 0.0 } else { aki_shift + points(g.aki - g.aki_shift) };
@@ -45,7 +56,8 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
 /// longer number (`2026`) stay on their side.
 ///
 /// Manual (Character panel menu › Tate-chu-yoko): any characters marked `tateChuYoko`, including
-/// one character, letters and numbers longer than three digits. Marked characters are taken
+/// one character, letters and numbers longer than three digits. Tabs keep their paragraph stops,
+/// and forced line breaks end blocks. Marked characters are taken
 /// before the automatic digit rule. A marked block moves by the Tate-chu-yoko Settings Up/Down
 /// and Left/Right of its first character; an automatic block does not move.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
@@ -53,7 +65,7 @@ pub(super) fn whole_character_widths(glyphs: &mut [SGlyph], unit: f64) {
 /// With `whole` (System Layout on or Fractional Widths off), each side of a block's Insert Aki is
 /// set in whole points ([`whole_character_widths`]).
 pub(super) fn tate_chu_yoko(g: &mut [SGlyph], whole: Option<f64>, style: impl Fn(&SGlyph) -> TcyStyle) {
-    let manual: Vec<bool> = g.iter().map(|gl| gl.ch != '\u{2028}' && style(gl).marked).collect();
+    let manual: Vec<bool> = g.iter().map(|gl| !matches!(gl.ch, '\u{2028}' | '\t') && style(gl).marked).collect();
     // Digits marked Warichu are stacked with their block, not set across the column.
     let digits: Vec<bool> = g.iter().map(|gl| gl.inline.is_none() && gl.ch.is_ascii_digit() && !style(gl).warichu).collect();
     let mut i = 0;
@@ -337,6 +349,18 @@ pub(super) fn glyph_em(g: &SGlyph) -> f64 {
 /// largest characters only when its run's size is, and moves with the text of its run (its art
 /// stays centred on that text's cap height).
 pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f64, vertical: bool) -> f64 {
+    em_shift(g, align_share(g, a, vertical), line_em)
+}
+
+/// How far up a glyph `g` that moves `share` ([`align_share`]) of the difference goes on a line whose
+/// largest em is `line_em`.
+pub(super) fn em_shift(g: &SGlyph, share: f64, line_em: f64) -> f64 {
+    if share == 0.0 { 0.0 } else { share * (line_em - glyph_em(g)).max(0.0) }
+}
+
+/// The part of the difference between the line's largest em and its own that Character Alignment `a`
+/// moves glyph `g` up by ([`align_shift`]).
+pub(super) fn align_share(g: &SGlyph, a: vectorcraft_doc::CharAlign, vertical: bool) -> f64 {
     use vectorcraft_doc::CharAlign;
     let icf = || g.face.icf_margins();
     let k = match a {
@@ -347,7 +371,7 @@ pub(super) fn align_shift(g: &SGlyph, a: vectorcraft_doc::CharAlign, line_em: f6
         CharAlign::IcfTop => 0.5 - if vertical { icf().right } else { icf().top },
         CharAlign::IcfBottom => -0.5 + if vertical { icf().left } else { icf().bottom },
     };
-    (g.face.ideographic_centre() + k) * (line_em - glyph_em(g)).max(0.0)
+    g.face.ideographic_centre() + k
 }
 
 /// The length an upright glyph takes down the column before tracking and justification: its
@@ -399,19 +423,33 @@ pub(super) const EM_CENTER: f64 = 0.38;
 /// A quarter turn clockwise (y down), exact: line space → text space for vertical type.
 pub(super) const QUARTER_TURN: Affine = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
 
+/// Whether Unicode stands `ch` upright in vertical type (Vertical_Orientation U or Tu). Format
+/// controls draw nothing and take no cell.
+fn unicode_upright(ch: char) -> bool {
+    use icu_properties::{CodePointMapData, props::VerticalOrientation};
+    let orientation = CodePointMapData::<VerticalOrientation>::new().get(ch);
+    matches!(orientation, VerticalOrientation::Upright | VerticalOrientation::TransformedUpright) && !crate::justify::is_format_control(ch)
+}
+
 /// Does the glyph stand upright in vertical type? CJK characters and symbols do (their vertical
-/// forms come from the font's `vert` feature); Latin letters, digits and other characters lie on
-/// their side. Brackets, the long vowel mark and similar marks that need a vertical form lie on
-/// their side when the font has none (Unicode's Vertical_Orientation Tr).
-/// Fullwidth !/? instead keep the nominal glyph upright (Tu fallback, UAX #50 §3.1):
-/// <https://www.unicode.org/reports/tr50/#vo>.
+/// forms come from the font's `vert` feature), and so does every other character Unicode stands
+/// upright ([`unicode_upright`]); Latin letters, digits and other characters lie on their side, and
+/// so do inline graphics. Brackets, the long vowel mark and similar marks that need a vertical form
+/// lie on their side when the font has none (Unicode's Vertical_Orientation Tr). Fullwidth !/?, the
+/// ideographic comma and full stop and the like instead keep the nominal glyph upright (Tu
+/// fallback, UAX #50 §3.1): <https://www.unicode.org/reports/tr50/#vo>.
 ///
 /// Standard Vertical Roman Alignment (Character panel menu): a marked Latin letter, digit or other
 /// character outside the classes above stands upright instead of lying on its side, except spaces
 /// and control characters (they keep their width down the column) and the glyphs of a
-/// tate-chu-yoko block, which stays across the column.
+/// tate-chu-yoko block, which stays across the column. Format controls take no cell except a
+/// soft hyphen drawn at a line break, which may stand upright.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
 pub(super) fn stands_upright(g: &SGlyph) -> bool {
+    if g.inline.is_none() && unicode_upright(g.ch) {
+        return true;
+    }
+    // Characters that stand upright though Unicode turns them, among others.
     let c = g.ch as u32;
     let upright = matches!(c,
         0x00A7 | 0x00A9 | 0x00AE | 0x00B1 | 0x00BC..=0x00BE | 0x00D7 | 0x00F7
@@ -423,12 +461,16 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
         | 0xE000..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE4F | 0xFE50..=0xFE6F | 0xFF00..=0xFFE7
         | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF);
     if !upright {
-        return g.vertical_roman && g.tcy.is_none() && g.inline.is_none() && !g.ch.is_whitespace() && !g.ch.is_control();
+        return g.vertical_roman
+            && g.tcy.is_none()
+            && g.inline.is_none()
+            && !g.ch.is_whitespace()
+            && !g.ch.is_control()
+            && (g.is_soft_hyphen() || !crate::justify::is_format_control(g.ch));
     }
     let needs_vertical_form = matches!(c,
-        0x3001 | 0x3002 | 0x3008..=0x3011 | 0x3013..=0x301F | 0x3030 | 0x30A0 | 0x30FC
-        | 0xFE50..=0xFE52 | 0xFE59..=0xFE5E | 0xFF08 | 0xFF09 | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B
-        | 0xFF3B | 0xFF3D | 0xFF3F | 0xFF5B..=0xFF60 | 0xFFE3);
+        0x3008..=0x3011 | 0x3014..=0x301F | 0x3030 | 0x30A0 | 0x30FC
+        | 0xFE59..=0xFE5E | 0xFF08 | 0xFF09 | 0xFF1A | 0xFF1B | 0xFF3B | 0xFF3D | 0xFF3F | 0xFF5B..=0xFF60 | 0xFFE3);
     // Without a vertical alternate the shaped glyph is the nominal one.
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }

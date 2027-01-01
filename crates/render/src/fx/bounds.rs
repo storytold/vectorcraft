@@ -1,18 +1,26 @@
 use super::brush_reach::{
-    PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, images_around, made_brush_art_bounds, path_brush_bounds, stroke_outline,
+    BrushWork, PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, keep_live_brush_art,
+    made_brush_art_bounds_with, path_brush_bounds, stroke_outline,
 };
-use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
+use super::predicates::{
+    as_layers_draw, draws_type_rows, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects,
+};
 use super::raster::doc_raster_ppi;
+use super::renderer::MAX_PASS_SPLITS;
+use super::row_images::{Rows, with_row_images};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
     effects,
 };
+use crate::node_checks::{paints_past_clip, rasterizes_on_white};
 use crate::view_items::ViewItems;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use vectorcraft_doc::ArtChange;
+use vectorcraft_doc::contour_corners::painted_box;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, count_images_around, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
 };
+use vectorcraft_effects::preview::clip_region_box;
 use vectorcraft_effects::{glyphs_box, past_box};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
@@ -71,6 +79,8 @@ struct OutputWork {
     /// its layout box with room for miters, and the brush art in live objects by what it paints
     /// ([`live_brush_bounds`]) instead of with the room culling leaves for it.
     letters: std::cell::Cell<bool>,
+    /// Leave out the original shapes of Shaper groups, which paint nothing. Culling keeps them.
+    without_originals: std::cell::Cell<bool>,
     /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
     inline_depth: std::cell::Cell<u32>,
     // Whether strokes are measured by the spikes and corners they draw, not by culling's room.
@@ -86,6 +96,7 @@ impl OutputWork {
             placed: Default::default(),
             symbols: Default::default(),
             letters: std::cell::Cell::new(false),
+            without_originals: std::cell::Cell::new(false),
             inline_depth: std::cell::Cell::new(0),
             drawn: false,
         }
@@ -104,6 +115,11 @@ impl OutputWork {
         let out = measure();
         self.letters.set(letters);
         out
+    }
+
+    /// How many of the first members of group `n` are left out as the original shapes of a Shaper group.
+    fn originals_left_out(&self, n: &Node) -> usize {
+        usize::from(self.without_originals.get() && n.extras().shaper.is_some())
     }
 }
 
@@ -169,13 +185,14 @@ pub(crate) fn effected_path_carrying(doc: &Document, n: &Node, bp: &BezPath) -> 
     apply_carrying(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
-/// `n`, a path, compound path, type, image or symbol instance whose own Rasterize effect is followed
+/// `n`, a path, a compound path or an object that [`stages_art`] finds, whose own Rasterize effect is followed
 /// by Transform effects that move or copy its image ([`effects::rasterize_stage`]), with those Transform effects
 /// hidden, and the maps they place the image by, the lowest first ([`effects::stage_maps`]): the
 /// image is made of that node's art on its own pixel grid, then drawn through each map. `None` for
 /// any other object, when a path without those Transform effects is drawn through its art
-/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`], for
-/// type, images and instances that [`effects::art_stage_maps`] gives no places, and when the art before the
+/// ([`has_object_fx`]: Crop Marks, a 3D effect…), other than a [`effects::placed_image_group`] or art of
+/// separate objects such as copies ([`effects::images_transform_art`]), for
+/// the other objects that [`effects::art_stage_maps`] gives no places, and when the art before the
 /// Transform effects is empty.
 pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Affine>)> {
     let art = stages_art(n);
@@ -188,7 +205,7 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
         let maps = effects::art_stage_maps(Some(doc), &stage, n, &at)?;
         return Some((stage, maps));
     }
-    if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
+    if has_object_fx(&stage) && !effects::images_transform_art(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
     let bp = node_bezpath(n)?;
@@ -201,19 +218,22 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     Some((stage, maps))
 }
 
-/// Is `n` type, an image or a symbol instance, whose Rasterize image ([`rasterize_stage`]) is made of
-/// its art ([`Renderer::fx_art`]) instead of a path?
+/// Is `n` type, an image, a symbol instance, or a group, layer or live object with a Rasterize effect, whose
+/// image ([`rasterize_stage`]) is made of its art ([`Renderer::fx_art`]) instead of a path
+/// ([`effects::places_art_images`])?
 pub(super) fn stages_art(n: &Node) -> bool {
     effects::places_art_images(n)
 }
 
 /// The outline of the art in the image of `stage` ([`rasterize_stage`]), that of the art drawn for
-/// type, an image or a symbol instance, with its fill rule.
-fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
-    if stages_art(stage) {
-        return effects::clip_outline_for_output(&Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false));
+/// type, an image, a symbol instance or a path drawn as separate objects
+/// ([`effects::images_transform_art`]), with its fill rule.
+fn stage_outline(symbols: &SymbolBoxes, stage: &Node, rows: Rows) -> Option<Outline> {
+    if stages_art(stage) || effects::images_transform_art(stage) {
+        let art = Renderer::new().fx_art(symbols, &Arc::new(stage.clone()), false);
+        return painted_outline(symbols, &art, effects::clip_outline_for_output, rows);
     }
-    effects::clip_outline_for_output(stage)
+    effects::clip_outline_for_output(stage).map(|outline| with_row_images(symbols, stage, outline, rows))
 }
 
 /// The outline, with its fill rule, that raster effects on `n`, a path, compound path, type, image or
@@ -221,8 +241,8 @@ fn stage_outline(symbols: &SymbolBoxes, stage: &Node) -> Option<Outline> {
 /// outline of the art in the image, in every place the Transform effects after it put the image.
 /// `None` when no Rasterize effect on white is listed and no Transform effect moves the image, so
 /// that they clip to the art.
-pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
-    let (outline, maps) = image_places(symbols, n)?;
+pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
+    let (outline, maps) = image_places(symbols, n, rows)?;
     Some(effects::placed_outline(&outline, &maps))
 }
 
@@ -232,7 +252,7 @@ type Outline = (BezPath, FillRule);
 /// The member of `group` ([`effects::placed_image_group`]) that places an image, when it is the only
 /// one. The images and the paths of several fills and strokes are taken together
 /// ([`images_together`]).
-fn one_image(group: &Node) -> Option<&Arc<Node>> {
+pub(super) fn one_image(group: &Node) -> Option<&Arc<Node>> {
     match &group.children()?[..] {
         [image] => Some(image),
         _ => None,
@@ -240,40 +260,83 @@ fn one_image(group: &Node) -> Option<&Arc<Node>> {
 }
 
 /// The outline of what the raster effects of `group` ([`effects::placed_image_group`]) paint around:
-/// [`image_outline`] of the image in it, or [`images_together`].
-pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
-    match one_image(group) {
-        Some(image) => image_outline(symbols, image),
-        None => images_together(symbols, group),
-    }
+/// [`image_outline`] of the image in it, or [`images_together`], also when its one member is art of
+/// several objects that no image is placed of.
+pub(super) fn group_outline(symbols: &SymbolBoxes, group: &Node, rows: Rows) -> Option<Outline> {
+    one_image(group).and_then(|image| image_outline(symbols, image, rows)).or_else(|| images_together(symbols, group, rows))
 }
 
 /// The outline of the images and paths of several fills and strokes in `group` as one area:
 /// [`image_outline`] of each image, and the outline of the art of the others, with the geometry effects
 /// of the fill or stroke itself as well as the object's.
-fn images_together(symbols: &SymbolBoxes, group: &Node) -> Option<Outline> {
+fn images_together(symbols: &SymbolBoxes, group: &Node, rows: Rows) -> Option<Outline> {
     // For a path alone, `art_outline` leaves out the effects on its fills and strokes.
-    let art = |c: &Node| art_outline(symbols, &Node::group(c.id, vec![Arc::new(c.clone())]));
-    effects::members_outline(group, &|c| image_outline(symbols, c).or_else(|| art(c)))
+    let art = |c: &Node| art_outline(symbols, &Node::group(c.id, vec![Arc::new(c.clone())]), rows);
+    effects::members_outline(group, &|c| image_outline(symbols, c, rows).or_else(|| art(c)))
+}
+
+/// The box of an image rasterized on white after the Transform effects that ran.
+fn white_image_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) {
+        return None;
+    }
+    let doc = symbols.document();
+    // The copies in the image are measured with the raster effects they carry, and the effects from
+    // their Transform effect on paint around all of them.
+    if effects::images_copies(n) {
+        let b = drawn_bounds(symbols, n).map(|b| with_letters_room(symbols, n, b));
+        return effects::white_image_outline(effects::outer_effects(n), b, doc_raster_ppi(doc), n.id.0);
+    }
+    let ran = self::ran(doc, n);
+    let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
+    effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0)
+}
+
+/// The box of the image on white that a Rasterize effect of `n` makes, in each place that Transform
+/// effects after it put the image. `None` when none places it, and for an image that is not on white.
+fn placed_white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if let Some(group) = effects::placed_image_group(n) {
+        return white_image_box(symbols, &group).or_else(|| placed_white_box(symbols, one_image(&group)?));
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    let image = placed_white_box(symbols, &stage).or_else(|| white_image_box(symbols, &stage))?;
+    Some(effects::placed_outline(&image, &maps))
+}
+
+/// The box of the image on white that the effects of `n` draw it as, in each place that Transform
+/// effects put the image ([`placed_white_box`]). With Crop Marks it is that of the object inside the
+/// marks. The image leaves out the view `items`, as its frame does. `None` for an object that is not
+/// drawn as such an image, and with Vector Halftone.
+pub(crate) fn white_box_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Outline> {
+    measured_without(symbols, n, items, white_box)
+}
+
+/// [`white_box_without`], with the view items in `n` that this thread measures.
+fn white_box(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
+        return white_box(symbols, art.children()?.first()?);
+    }
+    if effects::addons::halftone::has_halftone(n) {
+        return None;
+    }
+    if let Some(placed) = placed_white_box(symbols, n) {
+        return Some(placed);
+    }
+    let moved = effects::placed_image_group(n).is_some() || rasterize_stage(symbols.document(), n).is_some();
+    if moved || !rasterizes_on_white(n) { None } else { drawn_image_outline(symbols, n, Rows::drawn(false)) }
 }
 
 /// The outline [`image_outline`] places and its places, those of the images around it included.
-fn image_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Outline, Vec<Affine>)> {
+fn image_places(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<(Outline, Vec<Affine>)> {
     let doc = symbols.document();
-    // The raster effects in the image follow only the Transform effects that ran.
-    let white = |n: &Node| {
-        let ran = self::ran(doc, n);
-        let b = drawn_bounds_ran(symbols, n, Some(&ran), None).map(|b| with_letters_room(symbols, n, b));
-        effects::white_image_outline(&ran.appearance.effects, b, doc_raster_ppi(doc), n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
-    };
+    let white = |n: &Node| white_image_box(symbols, n).map(|outline| (outline, vec![Affine::IDENTITY]));
     if let Some(group) = effects::placed_image_group(n) {
-        return white(&group).or_else(|| match one_image(&group) {
-            Some(image) => image_places(symbols, image),
-            None => Some((images_together(symbols, &group)?, vec![Affine::IDENTITY])),
-        });
+        let together = || Some((images_together(symbols, &group, rows)?, vec![Affine::IDENTITY]));
+        return white(&group).or_else(|| one_image(&group).and_then(|image| image_places(symbols, image, rows))).or_else(together);
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        let (outline, inner) = image_places(symbols, &stage).or_else(|| Some((stage_outline(symbols, &stage)?, vec![Affine::IDENTITY])))?;
+        let (outline, inner) =
+            image_places(symbols, &stage, rows).or_else(|| Some((stage_outline(symbols, &stage, rows)?, vec![Affine::IDENTITY])))?;
         return Some((outline, effects::nested_places(&maps, &inner)));
     }
     white(n)
@@ -323,8 +386,15 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
     if let Some(group) = effects::placed_image_group(n) {
         return cull_bounds_in(symbols, &group, true, false, false, &OutputWork::measuring(drawn));
     }
-    if let Some(art) = painted_art(symbols, n) {
+    if !effects::copies_carry_raster(n)
+        && let Some(art) = painted_art(symbols, n)
+    {
         return art.visual_bounds_with(symbols).map(|r| with_raster_reach(symbols, n, r));
+    }
+    // A Rasterize image moved or copied by the Transform effects after it reaches as far as the
+    // maps take what the art before them reaches, the image included.
+    if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
+        return staged_reach(&maps, visual_bounds_in(symbols, &stage, drawn)?);
     }
     // Copies that each carry the raster effects listed before their Transform effect reach as far
     // as each copy's raster effects paint, and the raster effects after it spread them all,
@@ -333,11 +403,6 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
         && let Some(art) = effects::reshape(Some(symbols.document()), n, None)
     {
         return cull_bounds_in(symbols, &art, true, false, false, &OutputWork::measuring(drawn));
-    }
-    // A Rasterize image moved or copied by the Transform effects after it reaches as far as the
-    // maps take what the art before them reaches, the image included.
-    if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
-        return staged_reach(&maps, visual_bounds_in(symbols, &stage, drawn)?);
     }
     let bp = node_bezpath(n)?;
     if drawn {
@@ -364,13 +429,22 @@ fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath, carry: &effec
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(carry);
     for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
         let ig = apply(item_effects(item), g, &ctx.item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        r = craft_geom::union_opt(r, drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o)));
+        r = craft_geom::union_opt(r, reshaped_box(&ig, item));
     }
     r
+}
+
+/// The box of what `item`, a fill or stroke whose geometry effects made `path`, paints.
+fn reshaped_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
+    let drawn = drawn_box(path, item_dots(item))?;
+    Some(match item {
+        // The spikes and corners the stroke draws, not the farthest a miter could reach.
+        AppearanceItem::Stroke(_) => {
+            let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
+            one.stroked_bounds(drawn, || path.clone())
+        }
+        AppearanceItem::Fill(f) => f.paint.contour().map_or(drawn, |contour| painted_box(contour, drawn, || path.clone())),
+    })
 }
 
 /// The path's ordinary visual bounds, optionally keeping the geometry already evaluated for its
@@ -500,7 +574,8 @@ pub(super) fn each_brushed_piece(art: &Node, paints: bool, f: &mut impl FnMut(&N
 /// ([`painted_art`]), with room for brush art past each piece's brushed strokes
 /// ([`crate::brush_fx::pad`] of that piece, from the piece's own stroke widths) and the reach of
 /// `n`'s raster effects past them. `None` when the renderer measures `n` otherwise: it has no such
-/// pieces, or has Crop Marks, Vector Halftone or a 3D effect.
+/// pieces, or has Crop Marks around its whole art, Vector Halftone or a 3D effect. Copies that each
+/// carry the raster effects of `n` are measured with their own ([`copies_bounds_past`]).
 pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     painted_bounds_past(symbols, n, crate::brush_fx::pad)
 }
@@ -508,7 +583,7 @@ pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Opt
 /// [`painted_cull_bounds`] with the room `pad` gives past each piece.
 fn painted_bounds_past(symbols: &SymbolBoxes, n: &Node, pad: fn(&SymbolBoxes, &Node) -> f64) -> Option<Option<Rect>> {
     if !effects::has_painted_effects(n)
-        || effects::has_crop_marks(n)
+        || effects::has_outer_crop_marks(n)
         || effects::has_vector_bevel(n)
         || effects::addons::halftone::has_halftone(n)
         || effects::has_revolve(n)
@@ -517,12 +592,29 @@ fn painted_bounds_past(symbols: &SymbolBoxes, n: &Node, pad: fn(&SymbolBoxes, &N
         return None;
     }
     let art = painted_art(symbols, n)?;
+    if effects::copies_carry_raster(n) {
+        return Some(copies_bounds_past(symbols, &art, pad));
+    }
     let mut b = art.visual_bounds_with(symbols);
     each_brushed_piece(&art, true, &mut |p, _| {
         let pad = pad(symbols, p);
         b = craft_geom::union_opt(b, p.visual_bounds_with(symbols).map(|r| r.inflate(pad, pad)));
     });
     Some(b.map(|b| with_raster_reach(symbols, n, b)))
+}
+
+/// The bounds of `art`, an object in the art of an object whose copies each carry raster effects
+/// ([`effects::copies_carry_raster`]): each group and piece with the reach of its own raster effects, and
+/// each piece with the room `pad` gives past its brushed strokes.
+fn copies_bounds_past(symbols: &SymbolBoxes, art: &Node, pad: fn(&SymbolBoxes, &Node) -> f64) -> Option<Rect> {
+    if let NodeKind::Group { children, .. } = &art.kind {
+        let shown = children.iter().filter(|c| c.visible);
+        let b = shown.fold(None, |b, c| craft_geom::union_opt(b, copies_bounds_past(symbols, c, pad)))?;
+        return Some(with_own_raster_reach(symbols, art, b));
+    }
+    let b = art.visual_bounds_with(symbols)?;
+    let room = if art.opacity > 0.0 && vectorcraft_brush::has_brush(art) { pad(symbols, art) } else { 0.0 };
+    Some(with_raster_reach(symbols, art, b.inflate(room, room)))
 }
 
 /// The widest stroke of the pieces with a visible brushed stroke that live-effect plug-ins paint
@@ -620,15 +712,19 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_ran(symbols, n, None, None)
 }
 
-/// The art of `n`, a path or compound path whose copies carry crop marks: a group of the copies and
-/// their marks with the effects around all of them. `None` for any other object: the art that other
-/// objects are measured by has their copies' marks in it. An object with crop marks around its whole
-/// art is drawn and measured as [`effects::crop_marks_art`], and the object in that art has only the
-/// marks that its copies carry.
+/// The art of `n`, a path or compound path whose copies carry crop marks, carry raster effects around the
+/// pieces that a live-effect plug-in paints ([`effects::has_painted_effects`]), or carry raster effects
+/// into the image of a later Rasterize effect ([`effects::images_copies`]) that no Transform effect moves:
+/// a group of the copies and their marks with the effects around all of them. `None` for any other
+/// object: the art that other objects are measured by has their copies' marks in it. An object with
+/// crop marks around its whole art is drawn and measured as [`effects::crop_marks_art`], and the object
+/// in that art has only the marks that its copies carry.
 fn marked_path_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let marked = path && effects::has_crop_marks(n) && !effects::has_outer_crop_marks(n);
-    marked.then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
+    let imaged = || path && effects::images_copies(n) && effects::rasterize_stage(n).is_none() && effects::placed_image_group(n).is_none();
+    let painted = || effects::has_painted_effects(n) && !effects::has_outer_crop_marks(n) && effects::copies_carry_raster(n);
+    (marked || painted() || imaged()).then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
 }
 
 /// [`drawn_bounds`] of `n` without the view `items` in it, which the frame that draws it leaves out.
@@ -647,6 +743,20 @@ pub(crate) fn brush_art_bounds_without(symbols: &SymbolBoxes, n: &Node, items: V
     measured_without(symbols, n, items, brush_art_bounds)
 }
 
+/// Test brush art independently for each visible member of a plain group. No other artwork is measured.
+pub(crate) fn brush_art_meets_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, meets_area: impl Fn(Rect) -> bool) -> bool {
+    fn meets(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node, meets_area: &impl Fn(Rect) -> bool) -> bool {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return false;
+        }
+        if let Some(mut members) = plain_paint_members(n) {
+            return members.any(|member| meets(measure, member, meets_area));
+        }
+        measure(n).is_some_and(meets_area)
+    }
+    measured_without(symbols, n, items, |symbols, n| brush_art_bounds_each(symbols, |measure| meets(measure, n, &meets_area)))
+}
+
 /// [`brush_art_bounds_before_raster`] of `n` without the view `items` in it.
 pub(super) fn brush_art_bounds_before_raster_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, n, items, brush_art_bounds_before_raster)
@@ -654,14 +764,15 @@ pub(super) fn brush_art_bounds_before_raster_without(symbols: &SymbolBoxes, n: &
 
 /// [`paints_in`] of `n` without the view `items` in it.
 pub(crate) fn paints_in_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems, area: Rect) -> bool {
-    measured_without(symbols, n, items, |symbols, n| paints_in(symbols, n, area))
+    measured_without(symbols, n, items, |symbols, n| sharing_live_brushes(|| paints_in(symbols, n, area)))
 }
 
 /// Does the box of `n`, or of an object in it, meet `area`? A group or layer that neither clips nor has
 /// an appearance or a Pathfinder effect of its own counts by its visible members, so the gaps between
 /// them do not count, nor does the source art of a Shaper group. Any other object counts by its box
 /// ([`painted_reach`]), by the one that holds the letters of its type and the art past its measure
-/// ([`unspiked_bounds`]), and by that of its brush art ([`brush_art_bounds`]).
+/// ([`unspiked_bounds`]), and by that of its brush art ([`brush_art_bounds`]). The first two leave no
+/// room for brush art where all of it in a live object is made ([`made_live_brush_art`]).
 fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
     let meets = |b: Rect| {
         let on = b.intersect(area);
@@ -670,17 +781,28 @@ fn paints_in(symbols: &SymbolBoxes, n: &Node, area: Rect) -> bool {
     if ViewItems::leave_out(n) {
         return false;
     }
-    match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
-            let source = usize::from(n.extras().shaper.is_some());
-            children.iter().skip(source).any(|c| c.visible && paints_in(symbols, c, area))
-        }
-        _ => {
-            painted_reach(symbols, n).is_some_and(meets)
-                || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets)
-                || brush_art_bounds(symbols, n).is_some_and(meets)
-        }
+    if let Some(mut members) = plain_paint_members(n) {
+        return members.any(|c| paints_in(symbols, c, area));
     }
+    let boxes_meet =
+        |symbols: &SymbolBoxes| painted_reach(symbols, n).is_some_and(meets) || unspiked_bounds(symbols, &without_undrawn(n)).is_some_and(meets);
+    if let Some(art) = made_live_brush_art(symbols, n) {
+        let own = boxes_beside_brush_art(symbols, n);
+        return art.is_some_and(meets) || crate::brush_fx::without_brush_art(|| boxes_meet(&own));
+    }
+    boxes_meet(symbols) || brush_art_bounds(symbols, n).is_some_and(meets)
+}
+
+/// Visible members of a group or layer that paints without joining or changing their artwork.
+fn plain_paint_members(n: &Node) -> Option<impl Iterator<Item = &Node>> {
+    let children = match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !clips_art(n) && !has_object_fx(n) && !effects::has_pathfinder(n) => {
+            children
+        }
+        _ => return None,
+    };
+    let source = usize::from(n.extras().shaper.is_some());
+    Some(children.iter().skip(source).filter(|c| c.visible).map(Arc::as_ref))
 }
 
 /// `n` without what a group or layer in it does not draw: its hidden members, other than a clipping
@@ -690,15 +812,24 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
         return std::borrow::Cow::Borrowed(n);
     }
     let mut drawn = n.clone();
-    let (clips, source) = (n.clips(), usize::from(n.extras().shaper.is_some()));
+    let (clip, source) = (n.clipping_path_index(), usize::from(n.extras().shaper.is_some()));
     if source > 0 {
         drawn.extras_mut().shaper = None;
     }
     if let Some(children) = drawn.children_mut() {
-        let members = std::mem::take(children).into_iter().skip(source).enumerate();
-        *children = members.filter(|(i, c)| c.visible || clips && *i == 0).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
+        let members = std::mem::take(children).into_iter().enumerate().skip(source);
+        *children = members.filter(|(i, c)| c.visible || clip == Some(*i)).map(|(_, c)| Arc::new(without_undrawn(&c).into_owned())).collect();
     }
     std::borrow::Cow::Owned(drawn)
+}
+
+/// What `f` returns, given the measure of the box that an object paints: [`export_cull_bounds`] with every
+/// stroke measured by the spikes and corners it draws, as [`unspiked_bounds`] does. Objects measured one by
+/// one share its limits, as the members of one group do.
+pub(super) fn tight_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    let work = OutputWork::measuring(true);
+    work.letters.set(true);
+    sharing_live_brushes(|| f(&|n| output_bounds(symbols, n, &work)))
 }
 
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
@@ -750,10 +881,14 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
     if is_container(n) || matches!(n.kind, NodeKind::Text(_)) && outlines_type(n) {
         return Some(b);
     }
+    // A stroke of no weight gives its effects nothing to spread, unless they create pixels themselves.
     let mut items =
-        n.appearance.items.iter().enumerate().filter(|(_, i)| paints(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
+        n.appearance.items.iter().enumerate().filter(|(_, i)| effects::draws(i) && !effects::raster_effects(item_effects(i)).is_empty()).peekable();
     if items.peek().is_none() {
         return Some(b);
+    }
+    if let Some(rows) = type_rows_bounds(symbols, n, b) {
+        return craft_geom::union_opt(Some(b), rows);
     }
     let own;
     let ran = match ran {
@@ -763,14 +898,43 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
             &*own
         }
     };
+    // The art of an image holds the raster effects of its fills and strokes, which spread from the art
+    // without them.
+    let image = matches!(n.kind, NodeKind::Image(_));
     Some(
         items
             .map(|(j, i)| {
                 let r = ran.appearance.items.get(j).unwrap_or(i);
-                spread(symbols, &item_raster(ran, r), item_bounds(symbols.document(), n, i).unwrap_or(b))
+                let alone = || image.then(|| art_bounds(symbols, &with_plain_item_alone(n, i), piece)).flatten();
+                spread(symbols, &item_raster(ran, r), item_bounds(symbols.document(), n, i).or_else(alone).unwrap_or(b))
             })
             .fold(b, |acc, r| acc.union(r)),
     )
+}
+
+/// `n` with only `item` of its fills and strokes, without that item's raster effects.
+fn with_plain_item_alone(n: &Node, item: &AppearanceItem) -> Node {
+    let mut item = item.clone();
+    item.effects_mut().retain(|e| !effects::is_raster(&e.id));
+    let mut alone = n.clone();
+    alone.appearance.items = vec![item];
+    alone.appearance.contents_index = None;
+    alone
+}
+
+/// The box of what the own fills and strokes of type `n` that have raster effects paint with those
+/// effects, which start from the letters and bars that each one paints ([`effects::TypeRows`]). `art` is
+/// the box of the type's art. `Some(None)` when nothing in the type draws. `None` for any other object.
+fn type_rows_bounds(symbols: &SymbolBoxes, n: &Node, art: Rect) -> Option<Option<Rect>> {
+    let rows = effects::TypeRows::of(symbols, n)?;
+    let painted = n.appearance.items.iter().filter(|i| effects::draws(i)).filter_map(|item| {
+        let raster = item_raster(n, item);
+        if raster.is_empty() {
+            return None;
+        }
+        Some(spread(symbols, &raster, rows.painted(item, art)?))
+    });
+    Some(painted.reduce(|a, b| a.union(b)))
 }
 
 /// The area in which an inverted Vector Halftone of an object fills blank paper with dots
@@ -786,9 +950,10 @@ enum InvertedDots {
 /// They are made without those items, over an area that counts them
 /// ([`crate::addons::halftone::source_bounds`]), and an outline they are clipped to holds the template
 /// layers ([`crate::addons::halftone::inverted_paper`]). The raster effects of `n` itself, which are in
-/// that area, are left out of the box unless `own_reach`. As for other halftones, the box does not hold
-/// the reach of the dots past the area. `None` for any other object, in outline, and when the halftone
-/// makes no dots or its area would take too many cells, so that `n` draws without it.
+/// that area, are left out of the box unless `own_reach`. The box does not hold the reach past the area
+/// of dots that are not clipped, which [`painted_reach`] adds. `None` for any other object, in outline,
+/// and when the halftone makes no dots or its area would take too many cells, so that `n` draws without
+/// it.
 fn inverted_dots(symbols: &SymbolBoxes, n: &Node, own_reach: bool) -> Option<InvertedDots> {
     use crate::addons::halftone::{InvertedPaper, inverted_paper, source_bounds};
     let halftone = effects::addons::halftone::Halftone::of(n).filter(|h| h.invert)?;
@@ -860,14 +1025,16 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
         let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
-        let o = match item {
-            AppearanceItem::Stroke(s) => s.reach(),
-            AppearanceItem::Fill(f) => f.paint.contour_outset(),
-        };
-        return drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o));
+        return reshaped_box(&ig, item);
     }
+    painted_item_box(&g, item)
+}
+
+/// The box of what `item`, a fill or a stroke without brush art, paints along `path`, a stroke
+/// measured by the spikes and corners it draws. `None` for a path with no elements.
+pub(super) fn painted_item_box(path: &BezPath, item: &AppearanceItem) -> Option<Rect> {
     let one = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
-    drawn_box(&g, item_dots(item)).map(|b| one.stroked_bounds(b, || g.clone()))
+    drawn_box(path, item_dots(item)).map(|b| one.stroked_bounds(b, || path.clone()))
 }
 
 /// The box of what `g` draws before the strokes' reach ([`craft_geom::path::drawn_curve_bounds`]),
@@ -1053,7 +1220,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             // paint-generating effects still need their source geometry.
             if art.clips() {
                 let past = letters_past(symbols, n, piece);
-                let shown = art.visual_bounds_with(symbols).map(|b| b.inflate(past, past));
+                let shown = clipped_visual_bounds(symbols, art).map(|b| b.inflate(past, past));
                 let letters = if piece.is_none() { letters_box(symbols, art) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(shown, letters), clip_paint_reach(symbols, art))
             } else {
@@ -1088,7 +1255,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
                 union(n, false)
             }
         }
-        // A clipping layer with a Pathfinder effect: the region its clip shows, and the result's
+        // A clipping layer whose Pathfinder effect replaces its members: the region its clip shows, and the result's
         // objects that paint past it (see [`cull_bounds_in`]).
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
             let shown = plain_shape_bounds(symbols, n, piece);
@@ -1109,8 +1276,8 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
         // reshaped art (type's outlines, and an image and the paths of its own fills and strokes,
         // measured one by one with the effects of those fills and strokes), grown by how far the
         // effects in a symbol's art and a live object's content paint past it. The copies of a live
-        // object that carry its raster effects are measured one by one with all the effects in them,
-        // so they are not grown.
+        // object or a symbol instance that carry its raster effects are measured one by one with all
+        // the effects in them, so they are not grown.
         _ if has_object_fx(n) => {
             let symbol = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| dynamic_art(&s.art, n)),
@@ -1119,9 +1286,10 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             let reshape = || effects::measuring_three_d_members(|| effects::reshape(Some(symbols.document()), n, symbol.as_ref()));
             // [`drawn_art_bounds`] adds the effects on the fills and strokes of type that only they outline.
             let reshaped = if outlined_for_rows(n) { None } else { reshape() };
-            let copied = vectorcraft_doc::live::is_live(n) && effects::copies_carry_raster(n);
+            let separate = vectorcraft_doc::live::is_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. });
+            let copied = separate && effects::copies_carry_raster(n);
             let art = match &reshaped {
-                Some(r) if has_instance_row_effects(n) => instance_piece_bounds(symbols, r, true),
+                Some(r) if has_instance_row_effects(n) && !copied => instance_piece_bounds(symbols, r, true),
                 Some(r) if matches!(n.kind, NodeKind::Text(_)) || (matches!(n.kind, NodeKind::Image(_)) && !r.clips()) || copied => {
                     r.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, painted_reach(symbols, c)))
                 }
@@ -1187,13 +1355,37 @@ fn type_path_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
-/// The area that what the clipping path of clip group or clipping layer `n` paints outside the clip
-/// covers with its effects ([`effects::clip_paint_effects`]).
+/// The area that the clipping path of clip group or clipping layer `n` can show past the visual bounds
+/// of `n` ([`Node::visual_bounds_with`]): what it paints outside the clip, with its effects
+/// ([`effects::clip_paint_effects`]), and in Preview the region it clips to when geometry effects move or
+/// reshape it ([`clip_region_box`]). `None` for any other object, and for a clipping layer whose
+/// Pathfinder effect replaces its members ([`effects::cuts_members`]), which draws the effect's result
+/// without its clip.
 fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    effects::clip_paint_effects(n).iter().fold(None, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
+    let clip = n.clipping_path().filter(|_| !draws_in_outline() && !effects::cuts_members(n));
+    let reshaped = clip.filter(|c| effects::needs_bake(c));
+    let region = reshaped.and_then(|c| effects::measuring_effects(|| clip_region_box(c)));
+    effects::clip_paint_effects(n).iter().fold(region, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
 }
 
-/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of
+/// The visual bounds of `n` ([`Node::visual_bounds_with`]). A clip group or clipping layer whose clipping
+/// path has geometry effects is measured by the region it clips to with them
+/// ([`effects::moved_clip_region`]) and by what that path paints outside the clip, as nothing is drawn at
+/// the path's own place. One with a Pathfinder effect, which draws the effect's result without its clip,
+/// and one that clips to nothing keep their visual bounds.
+fn clipped_visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let moved = || {
+        let clip = n.clipping_path().filter(|_| !effects::has_pathfinder(n))?;
+        let region = || effects::moved_clip_region(clip).map(|(path, _)| path.bounding_box());
+        let region = if clips_undrawn_art(n) { effects::measuring_effects(region) } else { region() }?;
+        let paint = if clip.visible { clip.clip_paint() } else { Default::default() };
+        let parts = [paint.background, paint.stroke];
+        Some(parts.iter().flatten().fold(region, |b, part| painted_reach(symbols, part).map_or(b, |r| b.union(r))))
+    };
+    moved().or_else(|| n.visual_bounds_with(symbols))
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`clipped_visual_bounds`]) and those of
 /// its type path with effects ([`type_path_fx`]), grown by how far the effects in a symbol
 /// instance's art and a live object's content paint past them, and to hold a blend's steps and a
 /// repeat's copies where they are placed ([`placed_drawn_bounds`]) and what a clipping path paints
@@ -1206,7 +1398,7 @@ fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -
         return effects::measuring_effects(|| own_drawn_box(symbols, n));
     }
     let type_art = piece.unwrap_or(TypeArt::Live);
-    let b = craft_geom::union_opt(n.visual_bounds_with(symbols), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
+    let b = craft_geom::union_opt(clipped_visual_bounds(symbols, n), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
     let a = outlined_art_effects_reach(symbols, n, false, type_art).max(live_content_reach(symbols, n, false, type_art));
     let letters = letters_past(symbols, n, piece);
     let a = if n.clips() { a + letters } else { a.max(letters) };
@@ -1259,7 +1451,7 @@ fn letters_box_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         _ if !n.visible || ViewItems::leave_out(n) || is_clipped_repeater(n) => None,
         NodeKind::Text(_) if has_object_fx(n) || !leaves_box(symbols, n) => None,
         NodeKind::Text(_) => letters_drawn(symbols, n),
-        _ if n.clips() => n.children()?.first().and_then(|c| clipping_letters_box(symbols, c)),
+        _ if n.clips() => n.clipping_path().and_then(|c| clipping_letters_box(symbols, c)),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !draws_result(n) => {
             // The source art of a Shaper group paints nothing.
             let drawn = children.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default();
@@ -1302,8 +1494,10 @@ fn draws_result(n: &Node) -> bool {
 /// ([`effects::clipping_type`]), without the raster effects of its fills, which the clip hides
 /// ([`effects::without_clipped_raster`]).
 fn clipping_letters_box(symbols: &SymbolBoxes, clip: &Node) -> Option<Rect> {
-    // The visual bounds of a group that clips by its members' overlap measure that overlap.
-    if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || clip.extras().clip_intersect {
+    // The visual bounds measure the region that a group clips to by its members' overlap, or by that of a
+    // group in it where no member has effects. The pieces of a clipping path can also paint past that region.
+    let overlap = clip.extras().clip_intersect || (!clip.extras().clip_pieces && vectorcraft_doc::hit::measures_clip_overlap(clip));
+    if overlap || matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return None;
     }
     letters_box_in(symbols, &effects::without_clipped_raster(&effects::clipping_type(clip)))
@@ -1354,7 +1548,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
             let evaluated = effects::has_container_appearance(art).then(|| effects::measuring_three_d_members(evaluate)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
-                return craft_geom::union_opt(g.visual_bounds_with(symbols), clip_paint_reach(symbols, g));
+                return craft_geom::union_opt(clipped_visual_bounds(symbols, g), clip_paint_reach(symbols, g));
             }
             g.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, pieces_within(symbols, c, depth, budget, drawn)))
         }
@@ -1374,13 +1568,14 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
                 None => art.visual_bounds_with(symbols),
             }
         }
-        _ => craft_geom::union_opt(art.visual_bounds_with(symbols), clip_paint_reach(symbols, art)),
+        _ => craft_geom::union_opt(clipped_visual_bounds(symbols, art), clip_paint_reach(symbols, art)),
     }
 }
 
-/// [`drawn_bounds`] of `n` grown by how far its own raster effects paint past them. With Crop
-/// Marks, the bounds of its art: the marks, around the whole object or each copy, and the object,
-/// which paints its own raster effects inside the art.
+/// [`drawn_bounds`] of `n` grown by how far its own raster effects, and the dots of its Vector
+/// Halftone ([`with_halftone_dots`]), paint past them. With Crop Marks, the
+/// bounds of its art: the marks, around the whole object or each copy, and the object, which paints its
+/// own raster effects inside the art.
 pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     painted_reach_in(symbols, n, None)
 }
@@ -1418,16 +1613,50 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     }
     let ran = ran(symbols.document(), n);
     let b = with_letters_room(symbols, n, drawn_bounds_ran(symbols, n, Some(&ran), piece)?);
-    // The copies of a group, layer or live object that carry its raster effects are measured with them
-    // in `b`.
+    // The copies of a group, layer, live object, type, an image or a symbol instance that carry its
+    // raster effects are measured with them in `b`.
     let own = if is_container(n) {
         effects::container_outer_effects(Some(symbols.document()), n)
-    } else if vectorcraft_doc::live::is_live(n) {
+    } else if vectorcraft_doc::live::is_live(n) || (stages_art(n) && effects::copies_carry_raster(n)) {
         std::borrow::Cow::Borrowed(effects::outer_effects(n))
     } else {
         std::borrow::Cow::Borrowed(ran.appearance.effects.as_slice())
     };
-    Some(spread(symbols, &effects::raster_effects_of(&own, n.id.0), b))
+    let b = spread(symbols, &effects::raster_effects_of(&own, n.id.0), b);
+    Some(with_halftone_dots(symbols, n, b))
+}
+
+/// `b`, the box of what `n` paints, with the room of the dots of its Vector Halftone
+/// that nothing clips ([`crate::addons::halftone::leaves_dots_free`]). `b` as it is in outline, and when
+/// the area the dots are laid out over ([`crate::addons::halftone::source_bounds`]), which counts the
+/// guides and template layers that the view leaves out, takes too many cells for dots.
+fn with_halftone_dots(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
+    let halftone = effects::addons::halftone::Halftone::of(n).filter(|h| !draws_in_outline() && h.plan(b).is_some());
+    let Some(h) = halftone.filter(|h| crate::addons::halftone::leaves_dots_free(symbols.document(), n, h)) else { return b };
+    if holds_view_items(symbols, n, ViewItems::EXPORT) && !makes_dots(symbols, n) {
+        return b;
+    }
+    let reach = h.unclipped_dot_reach();
+    b.inflate(reach, reach)
+}
+
+/// Does the Vector Halftone of `n` make dots over the area they are laid out over
+/// ([`crate::addons::halftone::source_bounds`])? Without them `n` draws as it is.
+fn makes_dots(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use effects::addons::halftone::{Halftone, split};
+    let source = || crate::addons::halftone::source_bounds(symbols.document(), &split(n).0);
+    Halftone::of(n).is_some_and(|h| source().is_some_and(|area| h.plan(area).is_some()))
+}
+
+/// How far the dots that the Vector Halftone of `n` makes can reach past the art: 0 when it makes none or
+/// Clip to Art clips them ([`crate::addons::halftone::leaves_dots_free`]).
+pub(super) fn dots_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    use effects::addons::halftone::{Halftone, most_reach};
+    if most_reach(n) <= 0.0 || !makes_dots(symbols, n) {
+        return 0.0;
+    }
+    let free = Halftone::of(n).filter(|h| crate::addons::halftone::leaves_dots_free(symbols.document(), n, h));
+    free.map_or(0.0, |h| h.unclipped_dot_reach())
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -1438,13 +1667,105 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
 /// ([`rasterize_stage`]), the box or the outline of the art in the places of the image
 /// ([`image_outline`]). For a path whose raster effects are those of its one stroke
 /// ([`effects::cuts_to_stroke`]) it is the outline of what the stroke paints ([`stroke_outline`]). For
-/// other objects it is [`effects::clip_outline`]. The symbols of instances are found in `symbols`.
+/// other objects it is [`effects::clip_outline`], with the art of the symbol instances in it, the bars,
+/// frame and inline graphics of its type and the boxes of the images on white in it
+/// ([`painted_outline`]). The symbols of instances are found in `symbols`.
 pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    drawn_outline_with(symbols, n, Rows::drawn(false))
+}
+
+/// [`drawn_outline`] of `n` with what `rows` counts of its fills and strokes.
+pub(crate) fn drawn_outline_with(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
     if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
-        return drawn_outline(symbols, art.children()?.first()?);
+        return drawn_outline_with(symbols, art.children()?.first()?, rows);
     }
+    image_or_stroke_outline(symbols, n, rows).or_else(|| art_outline(symbols, n, rows))
+}
+
+/// [`drawn_outline`] of `n` in a frame that leaves out the view `items`. The images on white in `n` hold
+/// the other guides and template layers.
+pub(crate) fn drawn_outline_in(symbols: &SymbolBoxes, n: &Node, items: ViewItems, rows: Rows) -> Option<Outline> {
+    if !holds_view_items(symbols, n, ViewItems::EXPORT) {
+        return drawn_outline_with(symbols, n, rows);
+    }
+    let _measuring = items.measure_without();
+    // `symbols` keeps the reaches of symbol art with its guides and template layers.
+    drawn_outline_with(&symbols.document().symbol_boxes(), n, rows)
+}
+
+/// [`drawn_image_outline`] of `n`, else the [`stroke_outline`] of a path whose raster effects cut to
+/// what its one stroke paints. `None` when `n` is outlined by its art.
+fn image_or_stroke_outline(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
     let stroke = || effects::cuts_to_stroke(n).then(|| stroke_outline(symbols, n)).flatten();
-    drawn_image_outline(symbols, n).or_else(stroke).or_else(|| art_outline(symbols, n))
+    drawn_image_outline(symbols, n, rows).or_else(stroke)
+}
+
+/// The outline of path or compound path `n`, which its effects draw on its own path, with the images on
+/// white that Rasterize effects make of its fills and strokes ([`with_row_images`]), also where Transform
+/// effects place those images, as far as `rows` counts them.
+pub(crate) fn path_outline_with_images(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
+    image_or_stroke_outline(symbols, n, rows).or_else(|| Some(with_row_images(symbols, n, effects::clip_outline(n)?, rows)))
+}
+
+/// The outline of a text object's Rasterize image in each place its Transform effects draw it.
+/// The letters take their positions from their image's own grid. A clipping path uses the glyph
+/// contours. Painted text on a white Rasterize background uses the image box.
+pub(crate) fn placed_type_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
+    if !matches!(n.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    if let Some(group) = effects::placed_image_group(n) {
+        let image = one_image(&group)?;
+        if !clip && let Some(outline) = white_image_box(symbols, &group) {
+            return Some(outline);
+        }
+        return placed_type_outline_on_pixels(symbols, image, grid, clip);
+    }
+    let (stage, maps) = rasterize_stage(symbols.document(), n)?;
+    Some(effects::placed_outline(&outline_on_pixels(symbols, &stage, grid, clip)?, &maps))
+}
+
+/// [`drawn_outline`] of `n` in an output image with the view and anti-aliasing in `grid`.
+pub(crate) fn drawn_outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias)) -> Option<Outline> {
+    outline_on_pixels(symbols, n, grid, false)
+}
+
+fn outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::AntiAlias), clip: bool) -> Option<Outline> {
+    if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
+        return outline_on_pixels(symbols, art.children()?.first()?, grid, clip);
+    }
+    let drawn = Rows::drawn(false);
+    let placed = placed_type_outline_on_pixels(symbols, n, grid, clip);
+    if let Some(outline) = placed.or_else(|| if clip { None } else { image_or_stroke_outline(symbols, n, drawn) }) {
+        return Some(outline);
+    }
+    let grid = if effects::draws_type_live(n) {
+        Some(grid)
+    } else if effects::outlines_type(n) {
+        None
+    } else {
+        super::own_image_grid(symbols, n)
+    };
+    let snapped = grid.and_then(|grid| {
+        let mut r = Renderer::new();
+        let art = Arc::new(n.clone());
+        // The art of type with raster effects on its fills and strokes is outlines already. A clipping
+        // path uses its glyphs alone.
+        let rows = draws_type_rows(n);
+        if rows && !clip {
+            let rows = r.type_rows_on_pixels(symbols, &art, grid)?;
+            // The images on white of its fills and strokes are boxes in the outline.
+            return r.painted_shape(symbols, &rows, None, drawn).or_else(|| Some(Arc::unwrap_or_clone(rows)));
+        }
+        let art = if has_object_fx(n) && !rows { r.fx_art(symbols, &art, false) } else { art };
+        if clip { r.type_on_pixels(symbols, &art, grid) } else { r.painted_shape(symbols, &art, Some(grid), drawn) }
+    });
+    match snapped {
+        // The marks that copies carry are no part of the outline ([`art_outline`]).
+        Some(snapped) => effects::clip_outline(&effects::without_carried_marks(&snapped)),
+        None if clip => effects::clip_outline(n),
+        None => art_outline(symbols, n, drawn),
+    }
 }
 
 /// The outline of the image that the raster effects around `n`'s art draw it as ([`image_outline`]);
@@ -1453,12 +1774,12 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> 
 /// ([`effects::outer_effects`]). Vector Halftone's dots take the raster effects in their art. Without a
 /// Rasterize effect of its own, `n` can hold images of its fills and strokes that Transform effects
 /// place ([`effects::placed_image_group`]).
-fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
     if effects::addons::halftone::has_halftone(n) {
         return None;
     }
     if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) {
-        return group_outline(symbols, &effects::placed_image_group(n)?);
+        return group_outline(symbols, &effects::placed_image_group(n)?, rows);
     }
     let doc = symbols.document();
     // Copies of a 3D effect's solids that carry the object's raster effects are measured with them.
@@ -1472,50 +1793,85 @@ fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     if copies && effects::placed_image_group(n).is_none() && rasterize_stage(doc, n).is_none() {
         return effects::white_image_outline(outer, drawn_bounds(symbols, n), doc_raster_ppi(doc), n.id.0);
     }
-    image_outline(symbols, n)
+    image_outline(symbols, n, rows)
 }
 
 /// The outline of the art of `n` as [`drawn_outline`] gives it when no Rasterize effect draws `n` as
-/// an image on white. Where Transform effects place an image of `n`, it is the art in those places.
-fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
-    let doc = symbols.document();
-    if let Some((outline, maps)) = drawn_places(symbols, n) {
+/// an image on white. Where Transform effects place an image of `n`, it is the art in those places. The
+/// boxes of the images on white of a path's fills and strokes are in it ([`with_row_images`]).
+fn art_outline(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
+    if let Some((outline, maps)) = drawn_places(symbols, n, &|symbols, n| art_outline(symbols, n, rows)) {
         return Some(effects::placed_outline(&outline?, &maps));
     }
     if has_object_fx(n) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(n.clone()), false);
         // The marks that the object's copies and those of its members carry are no part of its
         // outline.
-        return effects::clip_outline(&effects::without_carried_marks(&art));
+        return painted_outline(symbols, &effects::without_carried_marks(&art), effects::clip_outline, rows);
     }
+    Some(with_row_images(symbols, n, shape_outline(symbols, n, rows)?, rows))
+}
+
+/// [`art_outline`] of `n`, an object without effects that draw it as other art, without the images on
+/// white of a path's own fills and strokes.
+fn shape_outline(symbols: &SymbolBoxes, n: &Node, rows: Rows) -> Option<Outline> {
     match &n.kind {
         NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } if effects::has_geometry(&n.appearance.effects) => {
-            Some((effected_path(doc, n, &node_bezpath(n)?), *rule))
+            Some((effected_path(symbols.document(), n, &node_bezpath(n)?), *rule))
         }
-        _ => effects::clip_outline(n),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => effects::clip_outline(n),
+        _ => painted_outline(symbols, n, effects::clip_outline, rows),
     }
 }
 
-/// The [`art_outline`] of the art in the image of `n`'s Rasterize effect, with its fill rule, and
-/// the places that Transform effects put it in ([`rasterize_stage`]), those of the images around it
-/// included. `None` when no Transform effect places an image of `n`.
-fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
+/// What `outline`, [`effects::clip_outline`] or [`effects::clip_outline_for_output`], gives for all that
+/// art `n` paints: with the symbol instances in it as their symbols' art, and with the bars, frame and
+/// inline graphics of its type, and the box of the image for a member that is drawn on white
+/// ([`Renderer::painted_shape`]).
+fn painted_outline(symbols: &SymbolBoxes, n: &Node, outline: fn(&Node) -> Option<Outline>, rows: Rows) -> Option<Outline> {
+    if !paints_past_clip(n) {
+        return outline(n);
+    }
+    // A Pathfinder effect takes the art of the instances as shapes.
+    if effects::has_pathfinder(n)
+        && let Some(art) = effects::evaluate_container(Some(symbols.document()), n).filter(|art| !effects::has_pathfinder(art))
+    {
+        return painted_outline(symbols, &art, outline, rows);
+    }
+    let shape = Renderer::new().painted_shape(symbols, &Arc::new(n.clone()), None, rows);
+    outline(shape.as_ref().unwrap_or(n))
+}
+
+/// What `outline` ([`art_outline`]) gives for the art in the image of `n`'s Rasterize effect, with its
+/// fill rule, and the places that Transform effects put it in ([`rasterize_stage`]), those of the images
+/// around it included. `None` when no Transform effect places an image of `n`.
+fn drawn_places(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    outline: &impl Fn(&SymbolBoxes, &Node) -> Option<Outline>,
+) -> Option<(Option<Outline>, Vec<Affine>)> {
     if let Some(group) = effects::placed_image_group(n) {
-        let Some(image) = one_image(&group) else { return Some((art_outline(symbols, &group), vec![Affine::IDENTITY])) };
-        return drawn_places(symbols, image).or_else(|| Some((art_outline(symbols, image), vec![Affine::IDENTITY])));
+        let Some(image) = one_image(&group) else { return Some((outline(symbols, &group), vec![Affine::IDENTITY])) };
+        return drawn_places(symbols, image, outline).or_else(|| Some((outline(symbols, image), vec![Affine::IDENTITY])));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
-    Some(match drawn_places(symbols, &stage) {
-        Some((outline, inner)) => (outline, effects::nested_places(&maps, &inner)),
-        None => (art_outline(symbols, &stage), maps),
+    Some(match drawn_places(symbols, &stage, outline) {
+        Some((art, inner)) => (art, effects::nested_places(&maps, &inner)),
+        None => (outline(symbols, &stage), maps),
     })
+}
+
+/// [`art_outline`] of `n`, art that no Transform effect places, for the selection highlight: without the
+/// images on white of fills and strokes, those of the objects in it included ([`Rows::SHAPE`]).
+fn highlight_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    art_outline(symbols, n, Rows::SHAPE)
 }
 
 /// Adds the outlines of `n` to `out`, one per object and without uniting them: the visible members of
 /// a group, layer or intertwine (a Shaper group's without its source art) and the evaluated art of a
 /// blend, envelope, repeat, Pathfinder result or object with object effects. A gradient mesh adds its
 /// mesh lines and a symbol instance its bounds, as the selection highlight shows them; any other
-/// object, a clip group included, adds [`art_outline`]. A path whose Rasterize image is placed
+/// object, a clip group included, adds [`shape_outline`]. A path whose Rasterize image is placed
 /// ([`rasterize_stage`]) adds the contours of its art in every place. Each outline's points and each
 /// evaluated object are taken from `left`; `None` when they do not fit in it.
 pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, left: &mut usize, out: &mut Vec<BezPath>) -> Option<()> {
@@ -1525,7 +1881,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             None => Some(()),
         };
     }
-    if let Some((outline, maps)) = drawn_places(symbols, n) {
+    if let Some((outline, maps)) = drawn_places(symbols, n, &highlight_outline) {
         return push_outline(outline.map(|(path, _)| effects::outline_in_places(&path, &maps)), left, out);
     }
     if has_object_fx(n) {
@@ -1569,7 +1925,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
         NodeKind::SymbolInstance { .. } => {
             push_outline(n.geometric_bounds_with(symbols).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()), left, out)
         }
-        _ => push_outline(art_outline(symbols, n).map(|(path, _)| path), left, out),
+        _ => push_outline(shape_outline(symbols, n, Rows::SHAPE).map(|(path, _)| path), left, out),
     }
 }
 
@@ -1621,8 +1977,8 @@ pub(crate) fn effect_cull_bounds_with_budget(symbols: &SymbolBoxes, n: &Node, pl
 fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<Rect> {
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
-    let painted_results =
-        crate::node_checks::holds_pathfinder(n) || crate::node_checks::holds_instance(n) || crate::node_checks::holds_placed_document(n);
+    let painted_results = crate::node_checks::holds_output_art(n);
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| cull_bounds_in(symbols, n, true, false, painted_results, work))
 }
 
@@ -1699,15 +2055,55 @@ impl LiveBrushes {
 pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(!outline_view() && !sizes_image(n));
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| sharing_live_brushes(|| shown_bounds(symbols, n, true, false, &work)))
 }
 
 /// Does [`export_cull_bounds`] measure `n` otherwise than [`effect_cull_bounds`]: does it draw type
-/// or a live object with brushed strokes, in it or in the art of a symbol it shows, or type in a
-/// placed document? Not when a 3D effect of its own draws a solid, which both measure.
+/// or live art whose painted bounds can be measured? Not when a 3D effect of its own draws a
+/// solid, which both measure.
 pub(crate) fn export_measures_paint(symbols: &SymbolBoxes, n: &Node) -> bool {
     let solid = crate::node_checks::measures_three_d(n) && (effects::has_solid(n) || !matches!(n.kind, NodeKind::Text(_)));
-    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n))
+    !solid && (draws_type(symbols, n) || draws_live_brushes(symbols, n) || draws_plain_live_paths(symbols, n))
+}
+
+fn draws_plain_live_paths(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use std::ops::ControlFlow;
+
+    n.try_walk(&mut |c| {
+        if plain_live_paths(c) || shown_symbol_art_holds(symbols, c, "plain live export paths", &plain_live_paths) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Grid repeats and warp envelopes made directly from paths with ordinary fills and strokes
+/// can be measured from their generated outlines without evaluating any nested live art.
+fn plain_live_paths(n: &Node) -> bool {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{EnvelopeKind, RepeatKind};
+
+    let source = match &n.kind {
+        NodeKind::Repeat(r) if matches!(r.kind, RepeatKind::Grid { .. }) => r.repeated(),
+        NodeKind::Envelope { kind, content, .. } if matches!(**kind, EnvelopeKind::Warp { .. }) => content,
+        _ => return false,
+    };
+    n.appearance.items.is_empty()
+        && !has_visible_effects(n)
+        && n.extras().mask.is_none()
+        && n.projection().is_none()
+        && source.iter().all(|c| {
+            matches!(c.kind, NodeKind::Path { guide: false, .. })
+                && !has_fx(c)
+                && !has_object_fx(c)
+                && !vectorcraft_brush::has_brush(c)
+                && c.extras().mask.is_none()
+                && c.projection().is_none()
+                && c.appearance.items.iter().all(|item| matches!(item.paint(), Paint::None | Paint::Solid { .. }))
+        })
 }
 
 /// Does `n` draw type, in it or in the art of the symbols its instances show? A placed document
@@ -1760,44 +2156,47 @@ fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
 /// that its instances and inline graphics show, at any depth? `kind` names what `wanted` looks for.
 /// The art of each symbol is searched once per `kind` for `symbols`, however many symbols show it and
 /// also when symbols hold each other: a search keeps the answer of every symbol it searches, and ends
-/// at the first one that holds such an object.
+/// at the first one that holds such an object ([`vectorcraft_doc::search_shown`]).
 pub(super) fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
-    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0));
+    symbol_art_holds_beside(symbols, name, kind, wanted, &|_| None)
+}
+
+/// [`symbol_art_holds`], with the answers that `settled` gives for some symbols, whose art is then not
+/// searched.
+pub(super) fn symbol_art_holds_beside<'a>(
+    symbols: &'a SymbolBoxes,
+    name: &'a str,
+    kind: &'static str,
+    wanted: &dyn Fn(&Node) -> bool,
+    settled: &dyn Fn(&str) -> Option<bool>,
+) -> bool {
+    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0)).or_else(|| settled(name));
     if let Some(known) = kept(name) {
         return known;
     }
-    // The symbols searched so far, and those whose art shows each symbol.
-    let mut found: HashMap<&str, bool> = HashMap::new();
-    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut holding = Vec::new();
-    // The symbols still to search. What a symbol shows goes on top, also when it is listed below
-    // already, so all that a symbol shows is searched before what is listed under it.
-    let mut names = vec![name];
-    while let Some(outer) = names.pop() {
-        if found.contains_key(outer) {
-            continue;
-        }
-        found.insert(outer, false);
-        let mut shows = Vec::new();
-        if kept(outer).unwrap_or_else(|| own_art_holds(symbols, outer, wanted, &mut shows)) {
-            holding.push(outer);
-            break;
-        }
-        for inner in shows {
-            shown_in.entry(inner).or_default().push(outer);
-            names.push(inner);
-        }
-    }
-    // A symbol that shows one that holds the object holds it too. That takes in every symbol with some
-    // of what it shows still to search, as it led to the last one searched. The others hold none.
-    while let Some(inner) = holding.pop() {
-        holding.extend(shown_in.remove(inner).unwrap_or_default());
-        found.insert(inner, true);
-    }
+    let found = vectorcraft_doc::search_shown(name, kept, |name, shows| own_art_holds(symbols, name, wanted, shows));
     for (name, holds) in &found {
         symbols.measured_width(kind, name, || Some(if *holds { 1.0 } else { 0.0 }));
     }
     found.get(name).is_some_and(|holds| *holds)
+}
+
+/// Is `wanted` true of the whole art of the symbol named `name`? The art of each symbol is asked once per
+/// `kind`, which names what `wanted` looks for, for `symbols`, however many instances show it. False when
+/// the document has no such symbol.
+pub(crate) fn symbol_art_is(symbols: &SymbolBoxes, kind: &'static str, name: &str, wanted: impl FnOnce(&Node) -> bool) -> bool {
+    let asked = || {
+        #[cfg(test)]
+        SYMBOLS_ASKED.set(SYMBOLS_ASKED.get() + 1);
+        symbols.symbol(name).is_some_and(|s| wanted(&s.art))
+    };
+    symbols.measured_width(kind, name, || Some(if asked() { 1.0 } else { 0.0 })).is_some_and(|answer| answer > 0.0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`symbol_art_is`] has looked at the art of a symbol on this thread.
+    static SYMBOLS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1832,7 +2231,7 @@ fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
 /// `wanted` accepts ([`symbol_art_holds`])?
-pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+pub(crate) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
     any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
 }
 
@@ -1860,7 +2259,7 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
         _ => false,
     };
     if live {
-        let paints = |c: &Node| crate::brush_fx::pad(symbols, c) > 0.0 || effects::has_painted_effects(c);
+        let paints = |c: &Node| crate::brush_fx::draws_brushed(symbols, c) || effects::has_painted_effects(c);
         let mut brushed = false;
         n.walk(&mut |c| {
             brushed = brushed || paints(c) || shown_symbol_art_holds(symbols, c, "live brush paint", &paints);
@@ -1876,21 +2275,37 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
     }
 }
 
+/// Does [`live_brush_bounds`] measure `n` as one: is it a live object, or a group, layer or symbol instance
+/// with effects of its own?
+pub(super) fn draws_as_live(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
+        _ => false,
+    }
+}
+
 /// The bounds of `n`, a live object with brushed strokes or an object whose own effects draw one
 /// ([`draws_live_brushes`]), when `work` asks for its letters: what `n` paints with each brushed
 /// stroke measured by its width, and the brush art of those strokes. `None` for other objects, and
 /// where the room that culling leaves for brush art stays: where an effect in `n` paints by the size
 /// of a box that has that room ([`sizes_image`]), around placed documents, and when some of the brush
-/// art is not made ([`made_brush_art_bounds`]).
+/// art is not made ([`made_brush_art_bounds_with`]).
 fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
-    let whole = match &n.kind {
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
-        _ => false,
-    };
-    if !whole || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
+    if !draws_as_live(n) || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
         return None;
     }
+    let art = counted_brush_art(symbols, &Default::default(), n)?;
+    keep_live_brush_art(n, art);
+    let symbols = boxes_beside_brush_art(symbols, n);
+    let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
+    Some(craft_geom::union_opt(bare, art))
+}
+
+/// The bounds of the brush art in `n`, with the objects made for it taken from the count of
+/// [`sharing_live_brushes`]. `None` where the room that culling leaves for brush art stays
+/// ([`live_brush_bounds`]).
+fn counted_brush_art(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
     let keeps_room = |c: &Node| sizes_image(c) || matches!(c.kind, NodeKind::PlacedDocument(_));
     let mut kept = false;
     n.walk(&mut |c| {
@@ -1900,13 +2315,159 @@ fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, paint
         return None;
     }
     let left = std::cell::Cell::new(LIVE_BRUSHES_LEFT.get()?);
-    let art = made_brush_art_bounds(symbols, n, &left);
+    let art = made_brush_art_bounds_with(symbols, brushes, n, &left);
     LIVE_BRUSHES_LEFT.set(Some(left.get()));
-    let art = art?;
-    // `symbols` keep the measures of symbol art they made with room for brush art.
-    let symbols = symbols.unmeasured();
-    let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));
-    Some(craft_geom::union_opt(bare, art))
+    art
+}
+
+/// New boxes for the document of `symbols`, to measure what `n` draws besides its brush art once all of
+/// that is made ([`counted_brush_art`]): [`crate::brush_fx::without_brush_art`] measures with them. A
+/// brushed stroke does not draw its line, so they leave no room for the miter spikes of that line
+/// ([`SymbolBoxes::beside_brush_art`]), unless something in `n` can draw such a line
+/// ([`can_draw_brushed_lines`]). `symbols` may have kept measures of symbol art with room for brush art.
+pub(crate) fn boxes_beside_brush_art<'d>(symbols: &SymbolBoxes<'d>, n: &Node) -> SymbolBoxes<'d> {
+    let own = symbols.unmeasured();
+    if can_draw_brushed_lines(symbols, n) { own } else { own.beside_brush_art() }
+}
+
+/// Can an object in `n`, or in the art of the symbols it shows, draw the line of a brushed stroke: a stroke
+/// whose brush the document lacks, one that an effect reshapes or paints in another way, or a step of a
+/// blend between brushed keys and keys with plain strokes? Strokes without a paint count, as a symbol
+/// instance can paint them.
+fn can_draw_brushed_lines(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    fn strokes(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::StrokeLayer> {
+        n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
+    }
+    let plain_key = |key: &Node| {
+        let plain = |c: &Node| strokes(c).any(|s| s.brush.is_none());
+        key.try_walk(&mut |c| if plain(c) { Break(()) } else { Continue(()) }).is_break()
+    };
+    let draws_line = |c: &Node| {
+        let lost = strokes(c).any(|s| s.brush.is_some() && !vectorcraft_brush::draws_with_brush(symbols, s));
+        let reshaped = || effects::has_geometry(&c.appearance.effects) || c.appearance.items.iter().any(|i| effects::has_geometry(item_effects(i)));
+        lost || reshaped()
+            || effects::has_painted_effects(c)
+            || matches!(&c.kind, NodeKind::Blend { children, .. } if children.iter().any(|key| plain_key(key)))
+    };
+    let found = |c: &Node| draws_line(c) || shown_symbol_art_holds(symbols, c, "brushed lines", &draws_line);
+    n.try_walk(&mut |c| if found(c) { Break(()) } else { Continue(()) }).is_break()
+}
+
+/// Is `n`, or an object in it, an instance of a symbol whose art draws a brushed stroke? As in
+/// [`draws_live_brushes`], art in a clip does not count, and the answer is false while
+/// [`crate::brush_fx::without_brush_art`] measures.
+fn shows_brushed_symbols(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => crate::brush_fx::edge_pad(symbols, n) > 0.0,
+        _ => n.children().is_some_and(|members| members.iter().any(|c| shows_brushed_symbols(symbols, c))),
+    }
+}
+
+/// The bounds of the brush art in `n`, when `n` draws the brushed strokes of a blend, envelope, repeat or
+/// Intertwine group with effects ([`draws_live_brushes`]) or of a symbol instance
+/// ([`shows_brushed_symbols`]) and all of its brush art is made ([`counted_brush_art`]). What `n` draws
+/// is then this art and `n` with each brushed stroke measured by its width
+/// ([`crate::brush_fx::without_brush_art`]). `None` for other objects, in Outline view, where the room
+/// for brush art stays, and when `n`, an object in it or the art of a symbol it shows is [`framed`] or a
+/// template layer that the measurement counts. Call it in [`sharing_live_brushes`].
+pub(crate) fn made_live_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
+    made_live_brush_art_with(symbols, &Default::default(), n)
+}
+
+/// [`made_live_brush_art`], with `brushes` to look up the brushes of the document of `symbols`.
+pub(crate) fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
+    if outline_view() || !(draws_live_brushes(symbols, n) || shows_brushed_symbols(symbols, n)) {
+        return None;
+    }
+    // The made art leaves out template layers.
+    let counts_templates = ViewItems::now().is_none_or(|items| !items.templates);
+    if counts_templates && holds_view_items(symbols, n, ViewItems { templates: true, guides: false }) {
+        return None;
+    }
+    let mut frames = false;
+    n.walk(&mut |c| frames = frames || framed(c) || shown_symbol_art_holds(symbols, c, "framed art", &framed));
+    if frames { None } else { counted_brush_art(symbols, brushes, n) }
+}
+
+/// [`made_live_brush_art`] of `n` with the objects made for it taken from the budget of `work`, and none
+/// taken when it gives `None`. Call it in [`sharing_live_brushes`], whose count stays as it is.
+pub(crate) fn made_live_brush_art_within(symbols: &SymbolBoxes, n: &Node, work: BrushWork) -> Option<Option<Rect>> {
+    let around = LIVE_BRUSHES_LEFT.replace(Some(work.left.get()));
+    let art = made_live_brush_art_with(symbols, work.brushes, n);
+    let after = LIVE_BRUSHES_LEFT.replace(around);
+    if art.is_some() {
+        work.left.set(after.unwrap_or(0));
+    }
+    art
+}
+
+/// [`made_live_brush_art`] of `n` without the view `items` in it.
+pub(crate) fn made_live_brush_art_without(symbols: &SymbolBoxes, n: &Node, items: ViewItems) -> Option<Option<Rect>> {
+    measured_without(symbols, n, items, made_live_brush_art)
+}
+
+/// Does the room that culling leaves for the brush art in `n` ([`crate::brush_fx::cull_bounds`]) hold all
+/// that `n` draws, and does `n` have such art? Only paths, images, radial, grid and mirror repeats, groups
+/// and symbol instances without a clip or a visible effect count, in `n` and in the art of the symbols it
+/// shows. The rest can draw brush art past that room: a step of a blend can draw the brush of one key
+/// with a stroke that the other key widens, a Repeater can distort its copies, and effects, clips,
+/// envelopes, type and placed documents change or add art. So can a brush whose own art has them
+/// ([`brush_art_is_plain`]).
+pub(crate) fn brush_room_holds(symbols: &SymbolBoxes, n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    if !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. })
+        || !crate::brush_fx::measures_brushes(symbols, n)
+    {
+        return false;
+    }
+    let past_room = |c: &Node| {
+        let kind = match &c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => true,
+            NodeKind::Repeat(r) => !matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => !clips_art(c),
+            _ => false,
+        };
+        !kind || !has_no_effects(c) || !brush_art_is_plain(symbols, c)
+    };
+    n.try_walk(&mut |c| {
+        if past_room(c) || shown_symbol_art_holds(symbols, c, "art past brush room", &past_room) { Break(()) } else { Continue(()) }
+    })
+    .is_continue()
+}
+
+/// Is `n` without visible effects, on the object and on its fills and strokes, and no compound shape?
+fn has_no_effects(n: &Node) -> bool {
+    let on_items = || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible));
+    !has_visible_effects(n) && !effects::has_pathfinder(n) && !n.is_compound_shape() && !on_items()
+}
+
+/// Is the art of the brushes that the strokes of `n` name made of paths alone, in groups that do not
+/// clip, without effects and without brushed strokes? A brush drawn with ink alone has no art, so its
+/// strokes count. A brush of a placed file does not. Each brush is looked at once for `symbols`.
+fn brush_art_is_plain(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let plain = |c: &Node| {
+        let paths = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. });
+        paths && has_no_effects(c) && !vectorcraft_brush::has_brush(c)
+    };
+    let holds_other = |art: &Node| {
+        let mut other = false;
+        art.walk(&mut |c| other = other || !plain(c));
+        other
+    };
+    n.appearance.items.iter().all(|item| {
+        let AppearanceItem::Stroke(stroke) = item else { return true };
+        let Some(name) = stroke.brush.as_deref() else { return true };
+        let look = || {
+            // One lookup for all brushes, as it reads the document's whole brush library.
+            let brushes = vectorcraft_brush::BrushLookup::of(symbols);
+            brushes.stroke(symbols.document(), stroke).is_none_or(|brush| !brush.art().into_iter().any(holds_other))
+        };
+        stroke.brush_placement.is_none() && *symbols.kept("plain brush art", name, look)
+    })
 }
 
 /// Is `n` drawn as crop marks, a halftone or 3D art, which are made around or from the object and not
@@ -2017,15 +2578,16 @@ pub(crate) fn measuring_left_out<T>(n: &Node, measure: impl FnOnce() -> T) -> T 
 /// them, as far as its dots reach past it, with the area its inverted dots fill. With `drawn`, both are
 /// of the dots that are drawn.
 fn halftone_cull_bounds(symbols: &SymbolBoxes, n: &Node, drawn: bool, held: impl Fn(&Node) -> Option<Rect>) -> Option<Rect> {
-    let reach = effects::addons::halftone::reach(n);
+    use effects::addons::halftone::{Halftone, most_reach};
     let inverted = match drawn.then(|| inverted_dots(symbols, n, true)).flatten() {
         Some(InvertedDots::Everywhere(area)) => {
-            let reach = effects::addons::halftone::Halftone::of(n).map_or(reach, |h| h.unclipped_dot_reach());
+            let reach = Halftone::of(n).map_or(0.0, |h| h.unclipped_dot_reach());
             return Some(area.inflate(reach, reach));
         }
         Some(InvertedDots::InOutline(area)) => Some(area),
         None => None,
     };
+    let reach = if drawn { dots_reach(symbols, n) } else { most_reach(n) };
     let art = effects::addons::halftone::split(n).0;
     let dots = drawn.then(|| measured_as_dots(symbols, n, |symbols| unspiked_bounds(symbols, &art))).flatten();
     let b = dots.unwrap_or_else(|| held(&art)).map(|b| b.inflate(reach, reach));
@@ -2054,11 +2616,15 @@ fn container_cull_bounds(
     let b = if art.clips() {
         match letters_clip_bounds(symbols, art, after_reshape, painted_results, work) {
             Some(b) => b,
-            None => art.visual_bounds_with(symbols).map(|b| with_clip_region(symbols, art, b, work.drawn)),
+            None => {
+                let b = if work.drawn { clipped_visual_bounds(symbols, art) } else { art.visual_bounds_with(symbols) };
+                b.map(|b| with_clip_region(symbols, art, b, work.drawn))
+            }
         }
     } else {
         art.children()?
             .iter()
+            .skip(work.originals_left_out(art))
             .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
             .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
     }?;
@@ -2088,7 +2654,16 @@ fn measured_cull_bounds_in(
     if work.letters.get() && (outline_view() || sizes_image(n)) {
         return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
     }
-    if let Some(b) = live_brush_bounds(symbols, n, after_reshape, painted_results, work) {
+    // A group, layer, live object or symbol instance whose Rasterize image its Transform effects place is
+    // measured in those places: the arms below measure the art that the Transform effects move.
+    if (is_container(n) || vectorcraft_doc::live::is_live(n) || matches!(n.kind, NodeKind::SymbolInstance { .. }))
+        && stages_art(n)
+        && let Some(b) = staged_cull_bounds(symbols, n, &|stage| cull_bounds_in(symbols, stage, after_reshape, brush, painted_results, work))
+    {
+        return b;
+    }
+    let special = live_brush_bounds(symbols, n, after_reshape, painted_results, work);
+    if let Some(b) = special.or_else(|| past_crop_bounds(symbols, n, after_reshape, painted_results, work)) {
         return b;
     }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
@@ -2125,11 +2700,17 @@ fn measured_cull_bounds_in(
         // The evaluated art (its fills, strokes and geometry effects) and the raster effects' reach.
         _ if effects::has_container_appearance(n) => container_cull_bounds(symbols, n, after_reshape, brush, painted_results, work),
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-            // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members = children
-                .iter()
-                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            // Inherited knockout can be on when measuring a subtree on its own.
+            let can_ignore_clear = effects::requires_whole_effects()
+                && !outline_view()
+                && !n.knocks_out(true)
+                && !has_object_fx(n)
+                && !effects::has_pathfinder(n)
+                && n.extras().shaper.is_none();
+            let members = children.iter().skip(work.originals_left_out(n)).fold(None, |acc, c| {
+                let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                craft_geom::union_opt(acc, bounds)
+            });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -2147,7 +2728,7 @@ fn measured_cull_bounds_in(
                 members
             }
         }
-        // A clipping layer with a Pathfinder effect draws the effect's result without its clip: the
+        // A clipping layer whose Pathfinder effect replaces its members draws the effect's result without its clip: the
         // region the clip shows, measured as for a clipping layer without one, and the result's
         // visible objects, including unpainted paths in Outline view and path guides.
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
@@ -2170,22 +2751,14 @@ fn measured_cull_bounds_in(
         {
             children.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, member(c)))
         }
-        // Measured as [`stages_art`] below: the arms for instances measure the art the Transform effects move.
-        NodeKind::SymbolInstance { .. }
-            if let Some(b) = staged_cull_bounds(symbols, n, &|n| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work)) =>
-        {
-            b
-        }
         // External art has its own Pathfinder operations. Filter after the instance's geometry
         // runs so Transform keeps the same reference box for painted and unpainted pieces.
         NodeKind::SymbolInstance { symbol, xf }
             if painted_results
-                && symbols.symbol(symbol).is_some_and(|s| {
-                    (work.letters.get() && (draws_type(symbols, n) || draws_live_brushes(symbols, n)))
-                        || crate::node_checks::holds_pathfinder(&s.art)
-                        || crate::node_checks::holds_instance(&s.art)
-                        || crate::node_checks::holds_placed_document(&s.art)
-                }) =>
+                && (symbol_art_is(symbols, "output art", symbol, crate::node_checks::holds_output_art)
+                    || symbols.symbol(symbol).is_some()
+                        && work.letters.get()
+                        && (draws_type(symbols, n) || draws_live_brushes(symbols, n) || draws_plain_live_paths(symbols, n))) =>
         {
             let fallback = || cull_bounds_in(symbols, n, after_reshape, brush, false, work);
             // Nesting limits do not bound a branching symbol graph. Share a placement budget
@@ -2292,7 +2865,7 @@ fn measured_cull_bounds_in(
     }
 }
 
-/// How far type, an image or a symbol instance `n` reaches with its Rasterize image in the places that the Transform
+/// How far `n`, an object that [`stages_art`] finds, reaches with its Rasterize image in the places that the Transform
 /// effects after it put it in ([`rasterize_stage`]), with the raster effects that paint around them
 /// ([`effects::placed_image_group`]); `measure` measures the object in the image, or the group.
 /// `None` when no Transform effect places an image of `n`.
@@ -2323,7 +2896,8 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
         if !crate::brush_fx::leaves_brush_art_out() && vectorcraft_brush::has_brush(c) && !has_fx(c) && painted_cull_bounds(symbols, c).is_none() {
-            let brushed = vectorcraft_brush::expand(doc, c).and_then(|art| art.visual_bounds_with(symbols));
+            let art = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(doc, c));
+            let brushed = art.and_then(|art| art.visual_bounds_with(symbols));
             craft_geom::union_opt(cull_bounds_in(symbols, c, after_reshape, false, painted_results, work), brushed)
         } else {
             member_cull_bounds(symbols, c, after_reshape, true, painted_results, work)
@@ -2341,6 +2915,17 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if draws_type(symbols, n) => {
             let art = effects::expand_live_for_drawing(Some(doc), n);
+            (!art.is_empty()).then(|| art.iter().fold(None, add))
+        }
+        _ if plain_live_paths(n) => {
+            let mut left = LIVE_BRUSHES_LEFT.get()?;
+            let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+                let art = effects::expand_live_for_drawing(Some(doc), n);
+                let used = art.iter().map(Node::count_with_masks).sum();
+                (art, used)
+            });
+            LIVE_BRUSHES_LEFT.set(Some(left));
+            let (art, _) = made?;
             (!art.is_empty()).then(|| art.iter().fold(None, add))
         }
         // The copies drawn over other members lie inside the members.
@@ -2361,7 +2946,7 @@ fn inline_image_bounds(symbols: &SymbolBoxes, n: &Node, t: &vectorcraft_doc::Tex
     }
     let doc = symbols.document();
     let resolved = doc.inline_resolved(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
+    let layout = vectorcraft_text::laid_out(&resolved);
     let mut bounds = None;
     for placed in &layout.inlines {
         let Some(name) = resolved.runs.get(placed.run).and_then(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()) else { continue };
@@ -2389,13 +2974,13 @@ fn letters_clip_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pai
     if !work.letters.get() || !n.clips() {
         return None;
     }
-    let clip = n.children()?.first().filter(|c| c.visible)?;
+    let clip = n.clipping_path().filter(|c| c.visible)?;
     let mut holds_type = false;
     clip.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_)));
     if !holds_type {
         return None;
     }
-    let region = effects::clip_outline(clip).filter(|(bp, _)| !bp.elements().is_empty()).map(|(bp, _)| bp.bounding_box());
+    let region = clip_region_box(clip);
     let paint = clip.clip_paint();
     Some(
         [paint.background, paint.stroke]
@@ -2533,7 +3118,7 @@ fn placed_fallback_bounds(
         let replaced = read.replaced_art();
         let prefix = match replaced {
             Some(_) => String::new(),
-            None => format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key),
+            None => symbols.document().placed_prefix_of(&prepared.key, &read),
         };
         let previous = work.placed_prefix.replace(prefix);
         let counted = vectorcraft_doc::symbol_overrides::shared_art_in_images(read.shown_art(), n);
@@ -2608,6 +3193,37 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
     placement_extent_bounds(symbols, n, bounds, after_reshape, work)
 }
 
+/// Does the art of the symbol named `name`, or of a symbol it shows, hold a placed document whose file's
+/// art draws past its box ([`crate::placed_document::painted_past_crop`])? None does in Outline view.
+fn draws_past_crop(symbols: &SymbolBoxes, name: &str) -> bool {
+    let doc = symbols.document();
+    // The answer for Preview is kept for `symbols`, which an outline frame can use too.
+    if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) {
+        return false;
+    }
+    let past = |c: &Node| matches!(&c.kind, NodeKind::PlacedDocument(p) if crate::placed_document::painted_past_crop(doc, p).is_some());
+    !doc.images.is_empty() && symbol_art_holds(symbols, name, "past crop", &past)
+}
+
+/// What culling leaves for placed document `n` whose file's art draws past its box
+/// ([`crate::placed_document::painted_past_crop`]), with the reach of its own effects. `None` for other
+/// objects, for one whose effect draws other art, which is measured by that art, and in the measures of
+/// output, which look at the art itself.
+fn past_crop_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return None };
+    let other_art = effects::has_outer_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_revolve(n)
+        || effects::has_solid(n);
+    if painted_results || work.drawn || work.letters.get() || other_art {
+        return None;
+    }
+    let past = crate::placed_document::painted_past_crop(symbols.document(), p)?;
+    let bounds = plain_cull_bounds(symbols, n).map_or(past, |b| b.union(past));
+    Some(placement_extent_bounds(symbols, n, bounds, after_reshape, work))
+}
+
 fn placement_extent_bounds(symbols: &SymbolBoxes, n: &Node, bounds: Rect, after_reshape: bool, work: &OutputWork) -> Option<Rect> {
     if has_object_fx(n) {
         let exact = object_cull_bounds(symbols, n, after_reshape, false, work);
@@ -2628,9 +3244,10 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 }
 
 /// [`plain_cull_bounds`], and with `drawn` without the room for miter spikes that the strokes of
-/// the type in `n` do not have ([`own_drawn_box`]).
+/// the type in `n` do not have ([`own_drawn_box`]) and without the place that geometry effects move a
+/// clipping path from ([`clipped_visual_bounds`]).
 fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect> {
-    let b = n.visual_bounds_with(symbols)?;
+    let b = if drawn { clipped_visual_bounds(symbols, n) } else { n.visual_bounds_with(symbols) }?;
     let b = match &n.kind {
         NodeKind::Text(_) if drawn => return effects::measuring_effects(|| own_drawn_box(symbols, n)),
         NodeKind::Text(t) => {
@@ -2653,6 +3270,25 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect plug-ins paint
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
+    if clips_undrawn_art(n) {
+        return effects::measuring_effects(|| clip_region_bounds(symbols, n, b, drawn));
+    }
+    clip_region_bounds(symbols, n, b, drawn)
+}
+
+/// Is `n` a clip group or clipping layer in which neither the clipping path nor what it clips draws
+/// anything, while an evaluation requires whole effects? An effect that can't be applied on that clipping
+/// path does not count then.
+fn clips_undrawn_art(n: &Node) -> bool {
+    effects::requires_whole_effects()
+        && n.clips()
+        && !n.knocks_out(false)
+        && !has_object_fx(n)
+        && !crate::node_checks::members_may_draw(n, false, &|_| false)
+}
+
+/// [`with_clip_region`], where every effect that can't be applied counts.
+fn clip_region_bounds(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
             let Some(c) = n.clipping_path() else { return b };
@@ -2668,7 +3304,7 @@ fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Re
                 _ => None,
             };
             let b = craft_geom::union_opt(Some(b), bars).unwrap_or(b);
-            let background = matches!(c.kind, NodeKind::Text(_)).then(|| c.clip_paint().background).flatten();
+            let background = c.clips_as_type().then(|| c.clip_paint().background).flatten();
             let measure = |part: &Node| {
                 let mut brushed = false;
                 part.walk(&mut |c| brushed = brushed || vectorcraft_brush::has_brush(c) || effects::has_painted_effects(c));
@@ -2692,13 +3328,6 @@ fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Re
         }
         _ => b,
     }
-}
-
-/// The box of the region that clipping path `clip` clips to ([`effects::clip_outline`]), `None` when
-/// it clips to nothing, as when Offset Path shrinks it away.
-fn clip_region_box(clip: &Node) -> Option<Rect> {
-    let (region, _) = effects::clip_outline(clip)?;
-    (!region.elements().is_empty()).then(|| region.bounding_box())
 }
 
 /// What [`three_d_bounds`] measures.
@@ -2796,14 +3425,18 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 }
 
 /// Measures how far the raster effects of `art` paint around one object's bounds, as separate boxes.
-/// Each stage spreads its content and casts its shadows and glows from the same input. Blurs and
-/// pixel filters spread only the content. Smart Blur in Edge Only mode preserves coverage.
+/// Each stage, a drawing pass or the part of one up to a Rasterize, works on what the stages before
+/// it paint: it spreads its content or casts its shadows and glows from that input. Smart Blur in
+/// Edge Only mode preserves coverage.
 /// Clear shadows and glows add no paint. A box inside another is left out.
 /// Each clip, each shadow stack and each stage unites neighbors from left to right when it has more
 /// than 16 boxes. A [`SideBudget`] limits the boxes and the work of all pieces together.
-/// Feather blurs and clips the content to the outline. A zero-radius Feather runs only in a stage
-/// with a positive-radius Feather or Gaussian Blur, a pixel filter, or a preceding Rasterize
-/// and no shadows or glows in the stage.
+/// For content with an outline, Feather clips to the outline, or stays within what earlier effects
+/// painted, and blurs only with the standard fade. For content without an outline, Feather blurs with
+/// either fade.
+/// A zero-radius Feather runs only when its stage draws on pixels. A stage draws on pixels when it
+/// contains a positive-radius Feather or Gaussian Blur, contains a pixel filter, or follows
+/// Rasterize and contains only pixel effects.
 /// Rasterize puts the stage's paint on a grid from the corner of the whole art. Smooth edges keep
 /// every pixel the paint touches, and so do hard edges after another effect. A first Rasterize with
 /// hard edges keeps the pixels whose centers the object covers.
@@ -2811,6 +3444,8 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 /// of the paint boxes and the outline contour boxes. It unites more than 16 of them within each
 /// contour first, and across neighboring contours when more than 16 are left. A hole's box repeats
 /// part of its outer contour's box. Without an outline, neither effect clips.
+/// The outline is that of all that the art paints, with its symbol instances as their symbols' art and
+/// with the bars, frames and inline graphics of its type ([`painted_outline`]).
 /// A piece with no paint left returns no boxes.
 ///
 /// Effects measured around the whole art include Rasterize on white, SVG filters and Radial Blur.
@@ -2824,7 +3459,7 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     let outline = stack
         .iter()
         .any(|fx| matches!(fx, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
-        .then(|| effects::clip_outline(art))
+        .then(|| painted_outline(symbols, art, effects::clip_outline, Rows::drawn(false)))
         .flatten()
         .map(|(outline, _)| {
             let subpaths = craft_geom::PathData::from_bezpath(&outline).subpaths;
@@ -2844,18 +3479,23 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     // Inner Glow fills the outline, so a later one adds nothing to the first.
     let mut glows = outline.as_ref();
     let mut start = 0;
+    let mut painted = false;
     for (i, fx) in stack.iter().enumerate() {
         let around = area;
         area = around.map(|b| fx.spread(b, line));
         if let RasterFx::Rasterize(r) = fx {
-            let mut stage = SideStage::new(&stack[start..i], start > 0, outline.is_some());
+            let (mut passes, glow) = pass_stages(&stack[start..i], painted, start > 0, outline.is_some());
+            painted = effects::paints_silhouette(painted, &stack[start..=i]);
+            let mut stage = passes.pop().unwrap_or_default();
             // What earlier effects paint can cover a pixel in part, also with hard edges.
             let smooth = r.anti_alias || i > 0;
             stage.grid = around.map(|b| SideGrid { image: r.image(b, line), cell: r.cell(line), smooth });
             stage.masked = r.clipping_mask;
-            if let Some(outline) = glows.take_if(|_| inner_glow(&stack[start..i])) {
-                filled.push((stages.len() + 1, stage.fill(outline)));
+            if let Some((at, outline)) = glow.and_then(|at| Some((at, glows.take()?))) {
+                let parts = if at == passes.len() { stage.fill(outline) } else { outline.boxes().collect() };
+                filled.push((stages.len() + at + 1, parts));
             }
+            stages.append(&mut passes);
             if let Some(b) = around.filter(|_| r.white) {
                 let image = r.image(b, line);
                 let parts = match &outline {
@@ -2869,12 +3509,43 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
         }
     }
     if start < stack.len() {
-        stages.push(SideStage::new(&stack[start..], start > 0, outline.is_some()));
-        if let Some(outline) = glows.filter(|_| inner_glow(&stack[start..])) {
-            filled.push((stages.len(), outline.boxes().collect()));
+        let (mut passes, glow) = pass_stages(&stack[start..], painted, start > 0, outline.is_some());
+        if let Some((at, outline)) = glow.zip(glows) {
+            filled.push((stages.len() + at + 1, outline.boxes().collect()));
         }
+        stages.append(&mut passes);
     }
     SideReach { stages, outline, filled, line }
+}
+
+/// The stages of `stack`, effects without a Rasterize, one for each of their drawing passes
+/// ([`effects::last_pass`]), and which of them has the first Inner Glow that fills the outline.
+/// `painted` when the effects before `stack` painted its silhouette ([`effects::paints_silhouette`]).
+/// An Inner Glow and a Feather that follow what earlier effects painted stay within it.
+/// After [`MAX_PASS_SPLITS`] splits, the remaining effects at the start share one stage.
+fn pass_stages(stack: &[effects::RasterFx], mut painted: bool, follows_rasterize: bool, has_outline: bool) -> (Vec<SideStage>, Option<usize>) {
+    let mut starts = vec![stack.len()];
+    while let Some(&end) = starts.last().filter(|&&end| end > 0) {
+        let start = if starts.len() > MAX_PASS_SPLITS { 0 } else { effects::last_pass(painted, &stack[..end]) };
+        starts.push(start);
+    }
+    let mut glow = None;
+    let mut stages = Vec::new();
+    for pass in starts.windows(2).rev() {
+        let fx = &stack[pass[1]..pass[0]];
+        let stage = if painted {
+            let spreads: Vec<_> = fx.iter().filter(|fx| !matches!(fx, effects::RasterFx::Feather { .. })).cloned().collect();
+            SideStage::new(&spreads, false, false)
+        } else {
+            if inner_glow(fx) {
+                glow = glow.or(Some(stages.len()));
+            }
+            SideStage::new(fx, follows_rasterize && pass[1] == 0, has_outline)
+        };
+        stages.push(stage);
+        painted = effects::paints_silhouette(painted, fx);
+    }
+    (stages, glow)
 }
 
 fn inner_glow(stack: &[effects::RasterFx]) -> bool {
@@ -2998,15 +3669,18 @@ impl SideStage {
 
         let pixel_path = (follows_rasterize && stack.iter().all(|fx| super::raster::content_changing(&fx)))
             || stack.iter().any(|fx| {
-                matches!(fx, RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
+                matches!(fx, RasterFx::Feather { radius, .. } | RasterFx::GaussianBlur { radius, .. } if *radius > 0.0)
                     || matches!(fx, RasterFx::Pixel(_))
             });
         let mut stage = Self::default();
         for fx in stack {
             match fx {
                 RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0 => stage.below.push(fx.clone()),
-                RasterFx::Feather { radius } if pixel_path => {
-                    stage.spread += 1.5 * radius;
+                RasterFx::Feather { radius, wide } if pixel_path => {
+                    // The wide fade doesn't blur the art it clips to the outline.
+                    if !(*wide && has_outline) {
+                        stage.spread += 1.5 * radius;
+                    }
                     if has_outline {
                         stage.feather_spreads.push(std::mem::take(&mut stage.spread));
                     }
@@ -3334,7 +4008,7 @@ fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
 }
 
 /// Is `n`, or does it or the symbol art in it hold, a layer whose Preview is off, other than a template?
-fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(super) fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "outlined layer", n, |n| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. }))
 }
 
@@ -3666,7 +4340,7 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
             // takes the Repeater's id, as the drawn clip group does, which seeds Random in a
             // Transform effect.
             let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind else { return None };
-            let mut filled = (**r.boundary()?).clone();
+            let mut filled = r.boundary_area()?;
             filled.appearance = vectorcraft_doc::Appearance::default_art().into();
             let mut group = Node::group(n.id, vec![std::sync::Arc::new(filled)]);
             group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);
@@ -4032,7 +4706,7 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, held: Optio
 
 /// Is art on this thread being drawn or measured in outline, in Outline view or in a layer whose
 /// Preview is off?
-fn draws_in_outline() -> bool {
+pub(super) fn draws_in_outline() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 
@@ -4088,11 +4762,9 @@ fn outlines_type(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Envelope { .. } => true,
         // Revolve builds no art from type.
-        NodeKind::Text(_) => {
-            effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n) || n.combines_letters()
-        }
+        NodeKind::Text(_) => effects::reshapes_letters(n),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            let cuts = || effects::has_pathfinder(n) && own.iter().any(|e| e.visible && effects::takes_pathfinder_options(&e.id));
+            let cuts = || effects::cuts_members(n);
             // A 3D effect on one of its own fills or strokes leaves its members as they are.
             let solid = || own.iter().any(|e| e.visible && effects::is_three_d(&e.id));
             !n.is_compound_shape() && (effects::has_geometry(own) || cuts() || solid())
@@ -4134,7 +4806,7 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
 /// Is `n` a clip group or clipping layer whose clipping path, shown or hidden, is or holds an
 /// Intertwine group with a visible geometry effect?
 fn clips_by_reshaped_intertwine(symbols: &SymbolBoxes, n: &Node) -> bool {
-    n.clips() && n.children().and_then(|c| c.first()).is_some_and(|c| holds_reshaped_intertwine(symbols, c))
+    n.clipping_path().is_some_and(|c| holds_reshaped_intertwine(symbols, c))
 }
 
 /// How far the regions that the clip groups and clipping layers in live object `n` clip to reach past
@@ -4151,7 +4823,7 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
         if !clips_by_reshaped_intertwine(symbols, n) {
             return 0.0;
         }
-        let region = n.children().and_then(|c| c.first()).and_then(|c| clip_region_box(c));
+        let region = n.clipping_path().and_then(|c| clip_region_box(c));
         return past_box(region, n.visual_bounds_with(symbols));
     }
     let members = art_members(n).iter().filter(|c| c.visible && !has_visible_effects(c));
@@ -4278,7 +4950,7 @@ fn baked_art_reach(symbols: &SymbolBoxes, n: &Node, baking: Baking, culls: bool,
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
 /// as the linear part of the instance's transform places it, as in [`art_effects_reach`], or through
 /// the symbol's 9-slice guides when that reaches farther ([`SymbolBoxes::place_for_reach`]). What an
-/// overridden paint adds to the box of the art counts too, and art with hidden members is measured
+/// overridden paint adds that the box of the instance leaves out counts too, and art with hidden members is measured
 /// with and without them, as in [`art_reach_past`]. `symbols` keeps the reach of art without
 /// overrides as `kind`, for each scale of its strokes ([`SymbolBoxes::part_reach`]). Past
 /// the limit of [`SymbolBoxes::measure_unkept_reach`], art with overrides takes a reach kept for that
@@ -4648,7 +5320,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         };
     }
     // In Preview too, a layer in the art whose own Preview is off draws the members of its clips whole.
-    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) {
+    // A file placed in the art can draw past its box ([`past_crop_bounds`]).
+    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) && !(culls && draws_past_crop(symbols, symbol)) {
         return 0.0;
     }
     let measure = |strokes: f64, linear: [f64; 4]| {
@@ -4666,15 +5339,17 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// How far the effects in the art of the symbol named `symbol`, with `overrides` on it, its strokes
 /// scaled by `strokes` and placed by the linear part `[m0, m1, m2, m3]`, paint past its visual bounds,
 /// on its farthest side, measured in the current layer mode, with the room culling leaves when
-/// `culls`. The visual bounds are those of the art as the symbol has it, which an instance is measured
-/// by, and those of the art with `overrides`, or only those of the art with `overrides` and the scaled
-/// strokes, which an instance that scales its strokes is measured by. A stroke that an override paints
-/// or takes away counts too, which leaves more room than needed around an instance whose own box
-/// already holds the effect. Art with hidden members is measured with and without them
+/// `culls`. The visual bounds are those that an instance is measured by: of the art as the symbol has
+/// it with the strokes and fills that `overrides` paint farther, or of the art with `overrides` and the
+/// scaled strokes when the instance scales its strokes. Art with hidden members is measured with and
+/// without them
 /// ([`reach_past_scaled_art`]). The art made of the symbol instances in it counts toward the limit of the
 /// measure around it ([`object_cull_bounds`]). An instance past that limit is measured where it is
 /// placed, with its own effects and the reach kept for its symbol, so a reach kept after the limit was
-/// passed still leaves room for what the art paints.
+/// passed still leaves room for what the art paints. When `culls`, art with a file that draws past its box
+/// is also measured as the symbol's 9-slice guides place it ([`SymbolBoxes::place_for_reach`]), where the
+/// file can be larger than the instance's transform makes it. Past the limit on placed objects that reach is
+/// estimated from the art as it is stored.
 fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], strokes: f64, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
     let _shared = effects::SharedSymbolArt::enter();
     let xf = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
@@ -4682,7 +5357,29 @@ fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverri
         let drawn = if culls { cull_bounds(symbols, shown) } else { unspiked_bounds(symbols, shown) };
         boxes.iter().map(|n| past_box(drawn, n.visual_bounds_with(symbols))).fold(0.0, f64::max)
     };
-    measuring_kept_art(|| symbols.measure_art(symbol, |art| reach_past_scaled_art(art, overrides, strokes, xf, past))).unwrap_or(0.0)
+    let map = if culls && draws_past_crop(symbols, symbol) { symbols.slice_map(symbol, xf) } else { None };
+    let reach = |art: &Arc<Node>| {
+        let whole = reach_past_scaled_art(art, overrides, strokes, xf, past);
+        let Some(map) = &map else { return whole };
+        let past_limit = std::cell::Cell::new(false);
+        let sliced = |shown: &Node, boxes: &[&Node]| {
+            let place = |n: &Node| if past_limit.get() { None } else { symbols.place_for_reach(map, n) };
+            match (place(shown), boxes.iter().map(|n| place(n)).collect::<Option<Vec<Node>>>()) {
+                (Some(shown), Some(boxes)) => past(&shown, &boxes.iter().collect::<Vec<_>>()),
+                _ => {
+                    past_limit.set(true);
+                    0.0
+                }
+            }
+        };
+        let placed = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, sliced);
+        if past_limit.get() {
+            let stored = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, past);
+            return whole.max(stored * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, xf).max(1.0));
+        }
+        placed.max(whole)
+    };
+    measuring_kept_art(|| symbols.measure_art(symbol, reach)).unwrap_or(0.0)
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at
@@ -4702,12 +5399,11 @@ fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Nod
         || n.children().is_some_and(|c| c.iter().any(|c| node_holds(symbols, kind, c, test)))
 }
 
-/// Can `n` paint past the box [`painted_reach`] gives it, where [`unspiked_bounds`] holds it: a clip
-/// group or clipping layer whose clipping path is reshaped or paints a background, and an object
-/// with a Vector Halftone whose dots are not clipped?
+/// Is `n` measured by [`unspiked_bounds`] as a piece ([`piece_bounds`]): a clip group or clipping
+/// layer whose clipping path is reshaped or paints a background, which can paint past the box of
+/// [`drawn_bounds`], and an object with a Vector Halftone without Clip to Art, whose dots do?
 fn paints_past_measure(n: &Node) -> bool {
-    let clip = n.children().filter(|_| n.clips()).and_then(|c| c.first());
-    clip.is_some_and(|c| effects::needs_bake(c) || matches!(c.kind, NodeKind::Text(_)) && c.clip_paint().background.is_some())
+    n.clipping_path().is_some_and(|c| effects::needs_bake(c) || c.clips_as_type() && c.clip_paint().background.is_some())
         || effects::addons::halftone::reach(n) > 0.0
 }
 
@@ -4719,7 +5415,8 @@ fn paints_past_measure(n: &Node) -> bool {
 /// effects of `n` that `r` carries, by [`cull_bounds_in`] with `after_reshape` false: the effects in
 /// the art of an instance in it are measured before that instance's own geometry effects run. With
 /// `culls`, the art is measured with the room culling leaves, and art that holds type that paints
-/// past its box ([`placed_type_reach`]) is measured too.
+/// past its box ([`placed_type_reach`]) or a file that draws past its box ([`draws_past_crop`]) is measured
+/// too.
 fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
     fn holds_effected_instance(n: &Node) -> bool {
         let shown = n.children().into_iter().flatten().filter(|c| c.visible);
@@ -4729,7 +5426,9 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: 
     }
     let measured = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
-            symbols.has_effects(symbol) || draws_clips_whole(symbols, n) || (culls && placed_type_reach(symbols, n) > 0.0)
+            symbols.has_effects(symbol)
+                || draws_clips_whole(symbols, n)
+                || (culls && (draws_past_crop(symbols, symbol) || placed_type_reach(symbols, n) > 0.0))
         }
         _ => vectorcraft_doc::live::is_live(n) && holds_effected_instance(r),
     };
@@ -4749,6 +5448,21 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    /// A long alternating list uses the same number of splits as the renderer.
+    #[test]
+    fn pass_stages_respects_the_renderer_split_limit() {
+        let stack: Vec<_> = (0..50)
+            .flat_map(|_| {
+                [
+                    Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true },
+                    Effect { id: "stylize.dropShadow".into(), params: json!({"opacity": 75}), visible: true },
+                ]
+            })
+            .collect();
+        let (stages, _) = pass_stages(&effects::raster_effects(&stack), false, false, true);
+        assert_eq!(stages.len(), MAX_PASS_SPLITS + 1);
+    }
 
     /// While brush art is left out, a brushed line beside type is measured as the same line without a
     /// brush.
@@ -4772,6 +5486,52 @@ mod tests {
         assert_eq!(measure(line), plain);
     }
 
+    /// A brushed stroke draws its line when the document lacks the brush, an effect reshapes the object or one
+    /// of its rows, or a blend has a key with a plain stroke, in symbol art too.
+    #[test]
+    fn brushed_strokes_draw_their_line_only_where_the_brush_does_not() {
+        use vectorcraft_color::{Color, Paint};
+
+        type Change = fn(&mut Node);
+        let roughen = || Effect { id: "distort.roughen".into(), params: json!({}), visible: true };
+        let line = |id: u64, change: Change| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let mut n = Node::path(NodeId(id), shapes::line(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(0.0, 20.0)), look);
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            change(&mut n);
+            n
+        };
+        let blend = |change: Change| {
+            let children = vec![Arc::new(line(1, |_| {})), Arc::new(line(2, change))];
+            Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::default() })
+        };
+        let unknown: Change = |n| n.appearance.stroke_mut().unwrap().brush = Some("Not in the library".into());
+        let unpainted: Change = |n| {
+            let stroke = n.appearance.stroke_mut().unwrap();
+            (stroke.brush, stroke.paint) = (Some("Not in the library".into()), Paint::None);
+        };
+        let plain: Change = |n| n.appearance.stroke_mut().unwrap().brush = None;
+        let mut object = line(1, |_| {});
+        object.appearance.effects.push(roughen());
+        let mut row = line(1, |_| {});
+        row.appearance.stroke_mut().unwrap().effects.push(roughen());
+        for (what, n, draws) in [
+            ("a brushed line", line(1, |_| {}), false),
+            ("a brush the document lacks", line(1, unknown), true),
+            ("such a stroke without a paint", line(1, unpainted), true),
+            ("an effect on the object", object, true),
+            ("an effect on the stroke", row, true),
+            ("a blend of brushed keys", blend(|_| {}), false),
+            ("a blend with a plain key", blend(plain), true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(n.clone()) });
+            let symbols = doc.symbol_boxes();
+            assert_eq!(can_draw_brushed_lines(&symbols, &n), draws, "{what}");
+            assert_eq!(can_draw_brushed_lines(&symbols, &instance_of(9, "Art")), draws, "{what}, in a symbol");
+        }
+    }
+
     /// A square, object `id`.
     fn plain_square(id: u64) -> Node {
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
@@ -4779,6 +5539,19 @@ mod tests {
 
     fn instance_of(id: u64, symbol: &str) -> Node {
         Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// An export's measure looks once for the Pathfinder effects, instances and placed documents in the art
+    /// of a symbol that three instances show.
+    #[test]
+    fn an_export_measure_looks_at_the_art_of_a_symbol_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(plain_square(1)) });
+        let group = Node::group(NodeId(2), (3..6).map(|id| Arc::new(instance_of(id, "Square"))).collect());
+        let before = SYMBOLS_ASKED.get();
+        let b = effect_cull_bounds(&doc.symbol_boxes(), &group).unwrap();
+        assert!(b.x0 < 1.0 && b.x1 > 9.0, "the squares count: {b:?}");
+        assert_eq!(SYMBOLS_ASKED.get() - before, 1);
     }
 
     /// Type whose inline graphic shows the symbol named `symbol`.
@@ -4979,6 +5752,28 @@ mod tests {
         }
     }
 
+    /// A Feather with the wide fade paints the part of a piece inside the outline and nothing beside
+    /// it, where the other fade spreads the piece first. Without an outline the wide fade spreads too.
+    #[test]
+    fn a_wide_feather_spreads_only_content_without_an_outline() {
+        let piece = Rect::new(50.0, 50.0, 150.0, 60.0);
+        let painted = |wide: bool, outline: Option<Rect>| {
+            let reach = SideReach {
+                stages: vec![SideStage::new(&[effects::RasterFx::Feather { radius: 4.0, wide }], false, outline.is_some())],
+                outline: outline.map(|r| SideOutline::new(vec![r])),
+                filled: vec![],
+                line: 1.0,
+            };
+            reach.of(&[piece], &SideBudget::default()).into_iter().reduce(|a, b| a.union(b)).unwrap()
+        };
+        let outline = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(painted(true, Some(outline)), piece.intersect(outline));
+        let spread = painted(false, Some(outline));
+        assert!(spread.y0 < piece.y0 && spread.y1 > piece.y1 && spread.x1 == outline.x1, "{spread:?}");
+        let free = painted(true, None);
+        assert!(free.x0 < piece.x0 && free.x1 > piece.x1 && free.y0 < piece.y0 && free.y1 > piece.y1, "{free:?}");
+    }
+
     /// Many pieces under as many nested contours, with two Feathers and a masked Rasterize: the
     /// boxes that are kept and the contours that are compared stay within the budget, and the boxes
     /// of each piece hold what an unlimited measure gives. The parts that fill the outline draw on
@@ -4988,7 +5783,7 @@ mod tests {
         const PIECES: usize = 100;
         let nested = |i: usize| Rect::new(0.0, 0.0, 400.0, 400.0).inflate(-(i as f64) / 2.0, -(i as f64) / 2.0);
         let contours: Vec<_> = (0..PIECES).map(nested).collect();
-        let feather = effects::RasterFx::Feather { radius: 4.0 };
+        let feather = effects::RasterFx::Feather { radius: 4.0, wide: false };
         let stage = |follows: bool| SideStage { masked: !follows, ..SideStage::new(&[feather.clone(), feather.clone()], follows, true) };
         let reach = SideReach {
             stages: vec![stage(false), stage(true)],
@@ -5101,6 +5896,37 @@ mod tests {
         *children = vec![shape(81, 0.0, clear), shape(82, 500.0, black)];
         (*clip, *preview) = (true, false);
         layer
+    }
+
+    #[test]
+    fn a_plain_live_export_ends_at_the_art_of_its_paths() {
+        let doc = Document::new(270.0, 180.0);
+        let symbols = doc.symbol_boxes();
+        let member = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(60.0, 40.0, 90.0, 85.0)),
+            Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE),
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                1.0,
+            ),
+        );
+        let mut warp = live_holders(&member)[0].1.clone();
+        let NodeKind::Envelope { kind, .. } = &mut warp.kind else { panic!("an envelope") };
+        let vectorcraft_doc::EnvelopeKind::Warp { bend, version, .. } = kind.as_mut() else { panic!("a warp") };
+        (*bend, *version) = (35.0, 1);
+        let grid = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(member)], 5.0, 7.0)));
+        for live in [grid, warp] {
+            let expanded = Node::group(NodeId(3), effects::expand_live_for_drawing(Some(&doc), &live).into_iter().map(Arc::new).collect());
+            let tight = crate::encode::drawn_bounds(&symbols, &expanded).unwrap();
+            assert_eq!(crate::encode::drawn_bounds(&symbols, &live), Some(tight), "{:?}", live.kind);
+            let group = Node::group(NodeId(4), vec![Arc::new(live)]);
+            assert_eq!(crate::export_bounds(&symbols, &group), Some(tight), "a selected group");
+            let mut shelved = doc.clone();
+            shelved.symbols.push(vectorcraft_doc::Symbol { name: "Live paths".into(), art: Arc::new(group), dynamic: false });
+            let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Live paths".into(), xf: Affine::IDENTITY });
+            assert_eq!(crate::export_bounds(&shelved.symbol_boxes(), &instance), Some(tight), "an instance");
+        }
     }
 
     /// A nested symbol instance that two outer instances show, with strokes scaled by different amounts or
@@ -5415,8 +6241,10 @@ mod tests {
                 ];
                 for (view, b) in views {
                     let (b, what) = (b.unwrap(), format!("{what} {view}, clip {clip}, beside a square {beside}"));
-                    // Dots reach past the art by up to two cells of 3.6 pt, which no box holds.
-                    let room = b.inflate(7.21, 7.21);
+                    // Dots reach past the art by up to two cells of 3.6 pt. The box holds that reach
+                    // unless Clip to Art is on.
+                    let past = if clip { 7.21 } else { 0.01 };
+                    let room = b.inflate(past, past);
                     assert!(drawn.is_some_and(|d| room.union(d) == room), "{what}: {b:?} without the dots in {drawn:?}");
                     if clip && beside && hidden.guides {
                         assert!((b.x1 - 50.0).abs() < 0.01, "{what}: it ends at {}, not 50", b.x1);
@@ -5450,7 +6278,8 @@ mod tests {
         let placed = Node::new(NodeId(70), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
         let dots = inverted_halftone(71, vec![Arc::new(white), Arc::new(placed), Arc::new(guide)], true);
         let b = drawn_bounds_without(&doc.symbol_boxes(), &Node::group(NodeId(72), vec![Arc::new(dots)]), ViewItems::EXPORT).unwrap();
-        assert!(b.x1 > 549.9, "it ends at {}, before the dots", b.x1);
+        // The dots reach up to two cells of 3.6 pt past the guide's end at 550.
+        assert!(b.x1 > 557.19, "it ends at {}, before the dots", b.x1);
     }
 
     /// The dots of an object with a shadow 60 pt below it are made from the shadow too: the box leaves
@@ -5508,6 +6337,26 @@ mod tests {
             dots.appearance.effects[0].params["frequency"] = json!(300);
             let b = drawn_bounds_without(&doc.symbol_boxes(), &Node::group(NodeId(70), vec![Arc::new(dots)]), ViewItems::EXPORT).unwrap();
             assert!((b.x1 - 50.0).abs() < 0.01, "{what}: it ends at {}, not 50", b.x1);
+        }
+    }
+
+    /// The dots of a halftone without Clip to Art are in the box, two cells past the square they are made
+    /// from. At 300 lines per inch a guide or a template layer that an export leaves out makes the area of
+    /// the dots take too many cells, so there are no dots and the box ends at the square.
+    #[test]
+    fn unclipped_dots_are_in_the_rasterize_box_only_when_the_halftone_makes_them() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let doc = Document::new(600.0, 200.0);
+        for (what, item, _) in far_view_items() {
+            for (frequency, right) in [(20, 57.2), (300, 50.0)] {
+                let square = Node::path(NodeId(68), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look.clone());
+                let mut dots = Node::group(NodeId(69), vec![Arc::new(square), Arc::new(item.clone())]);
+                let params = json!({"frequency": frequency, "clip": false});
+                dots.appearance.effects.push(Effect { id: effects::addons::halftone::HALFTONE.into(), params, visible: true });
+                let group = Node::group(NodeId(70), vec![Arc::new(dots)]);
+                let b = drawn_bounds_without(&doc.symbol_boxes(), &group, ViewItems::EXPORT).unwrap();
+                assert!((b.x1 - right).abs() < 0.01, "{what}, {frequency} lpi: it ends at {}, not {right}", b.x1);
+            }
         }
     }
 
@@ -5886,6 +6735,8 @@ mod tests {
         let mut doc = Document::new(200.0, 200.0);
         let mut lettering = stroked_type(1, "I");
         lettering.appearance.items.push(shadowed_fill());
+        let NodeKind::Text(t) = &mut lettering.kind else { panic!("type") };
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
         doc.symbols.push(vectorcraft_doc::Symbol { name: "Letter".into(), dynamic: false, art: Arc::new(lettering.clone()) });
         let symbols = doc.symbol_boxes();
         let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
@@ -5894,9 +6745,41 @@ mod tests {
         for (what, member) in [("type", lettering), ("symbol instance", instance)] {
             let [(_, envelope), ..] = live_holders(&member);
             let (drawn, culled) = reaches(&symbols, &envelope);
-            assert!(drawn >= 20.0 - 1e-6, "{what}: the shadow of 20 is measured: {drawn}");
+            // The shadow of 20 falls from the letters of the fill, and the type's box already holds the
+            // 4 pt that their stroke paints around them.
+            assert!((16.0 - 1e-6..20.0 - 1e-6).contains(&drawn), "{what}: the shadow of 20 counts from the letters: {drawn}");
             assert!(culled >= spikes.max(drawn) - 1e-6, "{what}: culling leaves {culled} for spikes of {spikes} and paint {drawn} past the type");
         }
+    }
+
+    /// A shadow on type's own fill falls from the letters, not from the painted frame around them or the
+    /// strokes of the characters: it widens the drawn box only on the sides where it passes them.
+    #[test]
+    fn the_shadow_of_a_fill_of_type_is_measured_from_the_letters_and_not_from_their_frame() {
+        let _fonts = fonts_steady();
+        let doc = Document::new(400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let frame = Rect::new(20.0, 20.0, 320.0, 320.0);
+        let drawn = |x: Option<f64>| {
+            let mut n = plain_type(1, "I");
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.xf = Affine::IDENTITY;
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            t.type_path_paint = Some(Box::new(Appearance::basic(black, vectorcraft_color::Paint::None, 0.0)));
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+            n.appearance.items.push(fill_with(x.map(shadow).into_iter().collect()));
+            drawn_bounds(&symbols, &n).unwrap()
+        };
+        let (plain, near_shadow, far_shadow) = with_fonts_unchanged(|| (drawn(None), drawn(Some(20.0)), drawn(Some(300.0))));
+        assert!(near(plain, frame), "the painted frame holds the letters: {plain:?}");
+        // The letters start at the top left corner of the frame, and the shadow is measured on all sides.
+        assert!(near_shadow.x0 < frame.x0 - 10.0, "the shadow passes the left side: {near_shadow:?}");
+        assert!((near_shadow.x1 - frame.x1).abs() < 1e-6, "the shadow ends inside the right side: {near_shadow:?}");
+        assert!((near_shadow.y1 - frame.y1).abs() < 1e-6, "the shadow ends inside the bottom: {near_shadow:?}");
+        // From the letters, which end less than 100 pt into the frame.
+        let past = far_shadow.x1 - frame.x1;
+        assert!(past > 1.0 && past < 100.0, "a shadow of 300 pt passes the right side by {past}");
     }
 
     /// The effects of separate objects in a symbol's art each reach from their own object: a
@@ -6839,7 +7722,7 @@ mod tests {
         use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
-        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+        gradient.contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward, ..Default::default() });
         let square = Rect::new(60.0, 60.0, 100.0, 100.0);
         let look = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0);
         let mut n = Node::path(NodeId(1), shapes::rectangle(square), look);
@@ -7102,11 +7985,11 @@ mod tests {
         assert!(reach > 19.99, "the widened square, moved, reaches 25, measured {reach}");
     }
 
-    /// An instance is measured by its symbol's art without its overrides, so a 20 pt stroke that an
-    /// override paints on the square beside an Intertwine group adds 10 points to the 200 that the
-    /// group's effect moves it. The same boxes keep the reaches with and without the override apart.
+    /// The box of an instance holds a 20 pt stroke that an override paints on the square beside an
+    /// Intertwine group, so the reach past that box is the 200 points that the group's effect moves it,
+    /// with and without the override.
     #[test]
-    fn an_overridden_stroke_adds_to_the_reach_of_an_intertwine_group_in_symbol_art() {
+    fn an_overridden_stroke_does_not_add_to_the_reach_of_an_intertwine_group_in_symbol_art() {
         use vectorcraft_color::{Color, Paint};
         let unpainted = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 20.0);
         let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), unpainted));
@@ -7120,12 +8003,38 @@ mod tests {
         stroked.extras_mut().symbol_overrides =
             vec![SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
         let symbols = doc.symbol_boxes();
-        for (what, instance, reach) in [("no override", &plain, 200.0), ("a painted stroke", &stroked, 210.0)] {
+        for (what, instance) in [("no override", &plain), ("a painted stroke", &stroked)] {
             for culls in [true, false] {
                 let measured = art_type_reach(&symbols, instance, culls, true, false);
-                assert!((measured - reach).abs() < 1e-6, "{what}, culls {culls}: {measured}, not {reach}");
+                assert!((measured - 200.0).abs() < 1e-6, "{what}, culls {culls}: {measured}, not 200");
             }
         }
+    }
+
+    /// A shadow in symbol art reaches no farther past the box of an instance that gives the art a 40 pt
+    /// stroke, which its box holds, than past one that does not. The box grown by the reach holds what
+    /// the art paints.
+    #[test]
+    fn a_shadow_in_symbol_art_does_not_count_a_stroke_that_the_instance_adds() {
+        use vectorcraft_color::{Color, Paint};
+        let mut art = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 40.0),
+        );
+        art.appearance.effects.push(shadow(10.0));
+        let art = Arc::new(art);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Shadowed".into(), art: art.clone() });
+        let plain = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Shadowed".into(), xf: Affine::IDENTITY });
+        let mut stroked = plain.clone();
+        stroked.extras_mut().symbol_overrides = vec![SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let symbols = doc.symbol_boxes();
+        let [own, with_stroke] = [&plain, &stroked].map(|n| art_effects_reach(&symbols, n, false));
+        assert!(own > 9.99 && with_stroke < own + 1e-6, "{with_stroke} with the stroke, {own} without");
+        let painted = unspiked_bounds(&symbols, &dynamic_art(&art, &stroked)).unwrap();
+        let room = stroked.visual_bounds_with(&symbols).unwrap().inflate(with_stroke + 1e-6, with_stroke + 1e-6);
+        assert!(room.contains_rect(painted), "{room:?} holds {painted:?}");
     }
 
     /// In Preview, a layer whose Preview is off draws without its own effects. An envelope with

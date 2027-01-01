@@ -233,9 +233,16 @@ fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
         _ => (start, 0, 0),
     };
     let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
-    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + files::step_bytes(c, p)));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + most_step_bytes(c, p)));
     app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
     (steps, bytes)
+}
+
+/// The most bytes that recording the step `(command, params)` adds to an action set file after a step:
+/// [`files::step_bytes`] and what a step that names art of earlier steps adds to itself and to them
+/// ([`vectorcraft_engine::Session::action_reference_bytes`]).
+fn most_step_bytes(command: &str, params: &Value) -> usize {
+    files::step_bytes(command, params) + vectorcraft_engine::Session::action_reference_bytes(command, params)
 }
 
 /// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
@@ -291,7 +298,7 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
-    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
+    let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| most_step_bytes(command, params)).sum::<usize>() + first;
     if recording_base(app) + added + files::VERSION_GROWTH_BYTES <= files::MAX_SET_FILE {
         return Ok(());
     }
@@ -327,7 +334,7 @@ pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String>
 /// The saved shapes of the action list and of Button Mode: the shapes earlier versions wrote, so old
 /// and new builds read each other's preferences.
 pub mod prefs {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep};
     use craft::automation::ui::actions::ActionsPanelState;
@@ -397,47 +404,101 @@ pub mod prefs {
         }
     }
 
-    fn step_of(value: &Value) -> Option<ActionStep> {
-        let pair = value.as_array()?;
-        let encoded = pair.get(2).and_then(Value::as_str).and_then(|text| serde_json::from_str(text).ok());
-        Some(ActionStep::new(pair.first()?.as_str()?, encoded.or_else(|| pair.get(1).cloned()).unwrap_or(Value::Null)))
+    /// What `read` makes of a saved `value`, and None for a missing or null one. `unread` is set when there is a value
+    /// that `read` makes nothing of.
+    fn part<'v, T>(value: Option<&'v Value>, unread: &mut bool, read: impl FnOnce(&'v Value) -> Option<T>) -> Option<T> {
+        let part = read(value.filter(|value| !value.is_null())?);
+        *unread |= part.is_none();
+        part
     }
 
-    /// The action a saved value holds; damaged options read as none, none and false.
-    fn action_of(value: &Value, set: &str) -> Option<Action> {
-        let steps = value.get("steps").and_then(Value::as_array).map(|a| a.iter().filter_map(step_of).collect()).unwrap_or_default();
-        let mut action = Action::new(value.get("name")?.as_str()?, steps);
+    /// The elements of the saved array `value` that `read` can read, as [`part`] does. A missing array has none.
+    fn parts<T>(value: Option<&Value>, unread: &mut bool, read: impl FnMut(&Value) -> Option<T>) -> Vec<T> {
+        let items = part(value, unread, Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let parts: Vec<T> = items.iter().filter_map(read).collect();
+        *unread |= parts.len() < items.len();
+        parts
+    }
+
+    /// The step a saved value holds. None when its params cannot be read: a step does not play with other ones.
+    fn step_of(value: &Value) -> Option<ActionStep> {
+        let pair = value.as_array()?;
+        let command = pair.first()?.as_str()?;
+        let params = match pair.get(2).filter(|text| !text.is_null()) {
+            Some(text) => serde_json::from_str(text.as_str()?).ok()?,
+            None => pair.get(1).cloned().unwrap_or(Value::Null),
+        };
+        Some(ActionStep::new(command, params))
+    }
+
+    /// The saved array `value` of steps, and the place in the array of each step that could be read.
+    fn steps_of(value: Option<&Value>, unread: &mut bool) -> (Vec<ActionStep>, Vec<usize>) {
+        let mut place = 0..;
+        let steps = parts(value, unread, |step| {
+            let place = place.next()?;
+            Some((step_of(step)?, place))
+        });
+        steps.into_iter().unzip()
+    }
+
+    /// The steps that the saved array `value` numbers. `places` are the saved places of the steps that could be read, in
+    /// order, so a number still means the same step when one before it was left out.
+    fn step_numbers(value: Option<&Value>, places: &[usize], unread: &mut bool) -> BTreeSet<usize> {
+        let numbers = parts(value, unread, |number| places.binary_search(&usize::try_from(number.as_u64()?).ok()?).ok());
+        numbers.into_iter().collect()
+    }
+
+    /// The color with the saved name `value`.
+    fn color_of(value: &Value) -> Option<ActionColor> {
+        let name = value.as_str()?;
+        ActionColor::ALL.into_iter().find(|color| color.name() == name)
+    }
+
+    /// The action a saved value holds; damaged options read as none, none and false. `unread` is set when a part of the
+    /// value is left out.
+    fn action_of(value: &Value, set: &str, unread: &mut bool) -> Option<Action> {
+        let name = value.get("name")?.as_str()?;
+        let (steps, places) = steps_of(value.get("steps"), unread);
+        let mut action = Action::new(name, steps);
         action.set = Some(set.to_string());
-        action.disabled =
-            value.get("excluded_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|n| n as usize).collect();
-        let dialogs = value.get("dialog_steps").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64);
-        action.dialogs = dialogs.filter_map(|n| usize::try_from(n).ok()).filter(|&n| n < action.steps.len()).collect();
-        action.color = value.get("color").and_then(Value::as_str).map_or(ActionColor::None, ActionColor::from_name);
-        set_function_key(&mut action, value.get("key").and_then(function_key_from));
-        set_automatic_align_to(&mut action, value.get("automaticAlignTo").and_then(Value::as_bool).unwrap_or(false));
+        action.disabled = step_numbers(value.get("excluded_steps"), &places, unread);
+        action.dialogs = step_numbers(value.get("dialog_steps"), &places, unread);
+        action.color = part(value.get("color"), unread, color_of).unwrap_or(ActionColor::None);
+        set_function_key(&mut action, part(value.get("key"), unread, function_key_from));
+        set_automatic_align_to(&mut action, part(value.get("automaticAlignTo"), unread, Value::as_bool).unwrap_or(false));
         Some(action)
     }
 
-    /// Reads the list in order: a repeated set name takes a free one, a repeated action name too.
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ActionList, D::Error> {
-        let saved = Value::deserialize(d)?;
-        let mut list = ActionList::new();
-        for entry in saved.as_array().into_iter().flatten() {
-            let Some(name) = entry.get("name").and_then(Value::as_str) else { continue };
-            let set = free_set_name(&list, name.trim());
-            let saved_actions = entry.get("actions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            // A refused (empty) set name leaves the set out; there is nothing else to do with it.
-            if saved_actions.is_empty() {
-                let _ = list.new_set(&set);
-            }
-            for value in saved_actions {
-                let Some(mut action) = action_of(value, &set) else { continue };
+    /// Reads one saved set into `list`. None when nothing of it can be used.
+    fn read_set(list: &mut ActionList, entry: &Value, unread: &mut bool) -> Option<()> {
+        let set = free_set_name(list, entry.get("name")?.as_str()?.trim());
+        let saved_actions = part(entry.get("actions"), unread, Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        for value in saved_actions {
+            let added = action_of(value, &set, unread).and_then(|mut action| {
                 action.name = list.unique_name(&action.name);
-                // A refused action (empty name) is left out for the same reason.
-                let _ = list.push(action);
-            }
+                // An action with a blank name is refused.
+                list.push(action).ok()
+            });
+            *unread |= added.is_none();
         }
-        Ok(list)
+        // A set without a readable action stays as an empty one. One with an empty name is refused.
+        if list.sets().contains(&set.as_str()) { Some(()) } else { list.new_set(&set).ok() }
+    }
+
+    /// Reads the list in order: a repeated set name takes a free one, a repeated action name too. What cannot be read
+    /// is left out, and the second value says whether there was such a part.
+    pub fn read(saved: &Value) -> (ActionList, bool) {
+        let (mut list, mut unread) = (ActionList::new(), false);
+        for entry in part(Some(saved), &mut unread, Value::as_array).into_iter().flatten() {
+            let added = read_set(&mut list, entry, &mut unread);
+            unread |= added.is_none();
+        }
+        (list, unread)
+    }
+
+    /// The list that [`read`] reads.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<ActionList, D::Error> {
+        Ok(read(&Value::deserialize(d)?).0)
     }
 
     /// Button Mode alone is saved, as the bool it always was.

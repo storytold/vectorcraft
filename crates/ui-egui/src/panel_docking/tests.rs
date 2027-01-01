@@ -10,6 +10,7 @@ use super::*;
 mod appearance_flyout;
 mod bar_popovers;
 mod color_flyout;
+mod control_bar_place;
 mod font_menu;
 mod layers_keys;
 mod layers_locate;
@@ -583,6 +584,183 @@ fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     );
     assert_eq!(peek::edge_panels(&mirrored, peek::Edge::Left), ["layers"]);
     assert!(peek::edge_panels(&mirrored, peek::Edge::Right).is_empty());
+}
+
+/// A layout saved while a panel this version does not have (one that was removed, or one of a later version) was closed
+/// together with Layers: Layers reopens without it, from the Window menu and with the panel shortcut, which reopens the
+/// tabs it hid.
+#[test]
+fn a_tab_closed_together_with_an_unknown_panel_reopens_without_it() {
+    for removed in ["generateImage", "ofALaterVersion"] {
+        let mut h = Harness::new();
+        // Which column Layers is in.
+        let column = |h: &Harness| column_panels(&h.layout()).iter().position(|panels| panels.contains(&"layers".to_string()));
+        let before = column(&h);
+        hide_group(&mut h.app, "layers").unwrap();
+        let hidden = &h.app.ui.docking_hidden_groups;
+        assert!(hidden[0].contains(&"libraries".to_string()), "{hidden:?}");
+        // The removed panel stands where Libraries was.
+        let mut saved = serde_json::to_value(&h.app.ui).unwrap();
+        for key in ["dock", "docking_hidden_groups"] {
+            let text = saved[key].to_string().replace("\"libraries\"", &format!("\"{removed}\""));
+            assert!(text.contains(removed), "{key}");
+            saved[key] = serde_json::from_str(&text).unwrap();
+        }
+        let load = || serde_json::from_value::<UiState>(saved.clone()).unwrap().sanitized();
+        for with_shortcut in [false, true] {
+            h.app.ui = load();
+            let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+            let hidden = hidden.as_array().unwrap();
+            assert!(hidden.contains(&json!("layers")) && !hidden.contains(&json!(removed)), "{hidden:?}");
+            if with_shortcut {
+                restore_hidden_group(&mut h.app, "layers").unwrap();
+            } else {
+                h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+            }
+            let layout = h.layout();
+            assert!(layout.contains(&"layers".to_string()), "{removed}, shortcut {with_shortcut}");
+            assert_eq!(column(&h), before, "{removed}, shortcut {with_shortcut}: back in its column");
+            assert!(!layout.contains(&removed.to_string()), "{removed}, shortcut {with_shortcut}");
+        }
+    }
+}
+
+/// A hidden tab reopens without a deleted toolbar, including when its shortcut restores the group.
+#[test]
+fn a_hidden_tab_reopens_without_a_deleted_toolbar() {
+    let mut h = Harness::new();
+    let [tab, rail] = ["layers", "toolbar:99"].map(str::to_owned);
+    let mut layout = h.layout();
+    layout.apply(Action::float(rail.clone(), Rect::from_min_size(pos2(200.0, 100.0), vec2(60.0, 200.0)))).unwrap();
+    h.set_layout(layout);
+    apply(&mut h.app, None, vec![Action::close(tab.clone()), Action::close(rail.clone())]).unwrap();
+    let ws = &h.app.ui.dock_workspace;
+    let mut hidden = ws.hidden().to_vec();
+    for (_, place) in hidden.iter_mut().filter(|(id, _)| id == &tab || id == &rail) {
+        place.closed_with = vec![tab.clone(), rail.clone()];
+    }
+    h.app.ui.dock_workspace = Arc::new(Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec()));
+
+    reconcile_switched_with(&mut h.app, false);
+    let reconciled = Arc::clone(&h.app.ui.dock_workspace);
+    h.app.run("window.panel", json!({"panel": tab})).unwrap();
+    assert!(h.layout().contains(&tab));
+    assert!(h.hidden(&rail));
+
+    h.app.ui.dock_workspace = reconciled;
+    h.app.ui.docking_hidden_groups = vec![vec![tab.clone(), rail.clone()]];
+    restore_hidden_group(&mut h.app, &tab).unwrap();
+    assert!(h.layout().contains(&tab));
+    assert!(h.hidden(&rail));
+}
+
+/// Loading a layout closes the panels of a toolbar that is gone. A group torn off the Tools panel stays, since the
+/// plug-in whose tool leads it loads later: after a workspace switch it stays while plug-ins load, and closes once they
+/// have loaded without its tool.
+#[test]
+fn fitting_a_layout_closes_gone_toolbars_and_waits_for_plugin_tools() {
+    let [bar, bar_strip, plugin_strip] = ["toolbar:99", "strip:99:pen", "strip:tools:plugin.test.ui.docking.absent"].map(str::to_owned);
+    let panels = [&bar, &bar_strip, &plugin_strip];
+    // A layout of its own for each case: the panels one case closed stay recorded as closed.
+    let opened = || {
+        let mut h = Harness::new();
+        let mut layout = h.layout();
+        for (i, panel) in panels.into_iter().enumerate() {
+            let at = pos2(200.0 + 80.0 * i as f32, 100.0);
+            layout.apply(Action::float(panel.clone(), Rect::from_min_size(at, vec2(60.0, 200.0)))).unwrap();
+        }
+        h.set_layout(layout);
+        h
+    };
+    let open = |h: &Harness| panels.map(|panel| h.layout().contains(panel));
+
+    let mut h = opened();
+    h.app.ui = std::mem::take(&mut h.app.ui).sanitized();
+    assert_eq!(open(&h), [false, false, true], "loaded");
+
+    let mut h = opened();
+    assert_eq!(open(&h), [true, true, true]);
+    reconcile_switched_with(&mut h.app, true);
+    assert_eq!(open(&h), [false, false, true], "switched while plug-ins load");
+    // No plug-in loads in this session, so the next frame finds them loaded.
+    let ctx = h.ctx.clone();
+    h.app.tick(&ctx);
+    assert_eq!(open(&h), [false, false, false], "the plug-ins have loaded");
+    let mut expected = Harness::new();
+    crate::toolbar::announce_closed_strips(&mut expected.app, 1);
+    assert_eq!(h.app.ui.status, expected.app.ui.status);
+    let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+    assert_eq!(panels.map(|panel| hidden.as_array().unwrap().contains(&json!(panel))), [false; 3], "{hidden}");
+
+    let mut h = opened();
+    assert_eq!(reconcile_switched_with(&mut h.app, false), 2);
+    assert_eq!(open(&h), [false, false, false], "switched after plug-ins loaded");
+    assert_eq!(reconcile_switched_with(&mut h.app, false), 0);
+}
+
+/// Reset keeps strips open while plug-ins load, then closes the strip whose tool is still missing. The installed
+/// plug-ins are the whole process's, so the test runs in its own.
+#[test]
+fn reset_waits_for_a_strip_tool_loading_in_the_background() {
+    if !crate::testing::in_own_process("panel_docking::tests::reset_waits_for_a_strip_tool_loading_in_the_background") {
+        return;
+    }
+    let mut h = Harness::new();
+    let id = "test.ui.docking.striploading";
+    let tool = vectorcraft_tools::plugin_tool::tool_id(id);
+    let missing = vectorcraft_tools::plugin_tool::tool_id("test.ui.docking.stripmissing");
+    h.app.run("window.toolbar.new", json!({"name": "Drawing Tools"})).unwrap();
+    let bar = crate::custom_toolbars::find_mut(&mut h.app.ui, "Drawing Tools").unwrap();
+    bar.slots = vec![vec![tool.to_owned(), "pen".to_owned()]];
+    let owner = crate::toolbar::Owner::Toolbar(bar.id);
+    let strips = [tool, missing].map(|first| crate::toolbar::strip_id(&owner, first));
+    let mut layout = h.layout();
+    for (strip, x) in strips.iter().zip([200.0, 280.0]) {
+        layout.apply(Action::float(strip.clone(), Rect::from_min_size(pos2(x, 100.0), vec2(60.0, 200.0)))).unwrap();
+    }
+    h.set_layout(layout);
+    crate::workspaces::save_as(&mut h.app.ui, "Drawing").unwrap();
+
+    let dir = std::env::temp_dir().join(format!("vectorcraft-ui-strip-loading-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let grant = json!(["ui.tool"]);
+    let manifest = json!({"id": id, "name": "Strip Tool", "version": "1", "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": grant});
+    let module = wat::parse_str(vectorcraft_plugins::wat::tool(&manifest.to_string(), &[("down", "{}")])).unwrap();
+    // Install once to store the module and its grant. The test session loads it from disk.
+    vectorcraft_engine::store::grant_keys::keep_grant_keys_in_memory();
+    let mut installer = Session::new();
+    installer.attach_plugin_store(dir.clone());
+    installer.allow_plugin_grants_from_requests();
+    installer.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&module), "grant": grant})).unwrap();
+    vectorcraft_plugins::registry::remove(id);
+
+    let open = |h: &Harness| strips.each_ref().map(|strip| layout_of(&h.app.ui).contains(strip));
+    h.app.session.load_plugins_in_background(true);
+    h.app.session.attach_plugin_store(dir.clone());
+    let loading = h.app.session.plugins_loading();
+    let tool_before = vectorcraft_tools::tool_info(tool).is_some();
+    crate::workspaces::reset(&mut h.app);
+    let after_reset = open(&h);
+    check_switched_strips(&mut h.app);
+    let while_loading = open(&h);
+    let still_loading = h.app.session.plugins_loading();
+    h.app.session.finish_plugin_loads();
+    let tool_after = vectorcraft_tools::tool_info(tool).is_some();
+    check_switched_strips(&mut h.app);
+    let after_load = open(&h);
+    vectorcraft_plugins::registry::remove(id);
+    vectorcraft_plugins::registry::revoke(id);
+    vectorcraft_plugins::registry::set_storage(id, None);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(loading);
+    assert!(!tool_before);
+    assert_eq!(after_reset, [true, true]);
+    assert!(still_loading);
+    assert_eq!(while_loading, [true, true]);
+    assert!(tool_after);
+    assert_eq!(after_load, [true, false]);
 }
 
 #[test]
@@ -1848,6 +2026,127 @@ fn add_stroke_to_new_float(h: &mut Harness) {
     assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2);
 }
 
+/// A command that would open a panel with no content is an error and leaves the layout as it was: an id the app does not
+/// know, a toolbar or torn-off tool group that is gone, and a panel plug-in that is not installed. Every action that can
+/// open a panel is refused, and so are the other docking commands.
+#[test]
+fn a_command_does_not_open_a_panel_without_content() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let rect = Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0));
+    for (panel, error) in [
+        ("nope", "unknown panel `nope`"),
+        ("toolbar:99", "unknown panel `toolbar:99`"),
+        ("strip:99:pen", "unknown panel `strip:99:pen`"),
+        ("strip:tools:nope", "unknown panel `strip:tools:nope`"),
+        ("plugin:test.ui.missing", "no plug-in `test.ui.missing` (see plugin.list)"),
+    ] {
+        let id = || panel.to_owned();
+        for action in [
+            Action::open(id(), None),
+            Action::open(id(), Some("layers".to_owned())),
+            Action::open_at(id(), "layers".to_owned(), DockPlacement::tab(None)),
+            Action::float(id(), rect),
+        ] {
+            for command in ["window.panel.layout", "ui.dock"] {
+                assert_eq!(h.app.run(command, json!({"action": action})).unwrap_err(), error, "{command} {action:?}");
+                assert_eq!(h.layout(), before, "{command} {action:?} changed nothing");
+            }
+        }
+        for command in ["window.panel.activate", "window.panel.float", "window.panel.dock", "window.panel.move"] {
+            let refused = h.app.run(command, json!({"panel": panel, "anchor": "layers"})).unwrap_err();
+            let error = if panel == "nope" { "panel must name a registered panel" } else { error };
+            assert_eq!(refused, error, "{command} {panel}");
+            assert_eq!(h.layout(), before, "{command} {panel} changed nothing");
+        }
+    }
+}
+
+/// A panel that the layout holds is not opened by a command, so one whose toolbar has gone still floats and closes.
+#[test]
+fn a_panel_without_content_that_is_open_still_floats_and_closes() {
+    let gone = "toolbar:99".to_owned();
+    let mut h = Harness::new();
+    let mut layout = h.layout();
+    layout.apply(Action::float(gone.clone(), Rect::from_min_size(pos2(200.0, 100.0), vec2(260.0, 300.0)))).unwrap();
+    h.set_layout(layout);
+    let moved = Rect::from_min_size(pos2(400.0, 300.0), vec2(260.0, 300.0));
+    h.app.run("window.panel.layout", json!({"action": Action::float(gone.clone(), moved)})).unwrap();
+    assert_eq!(floating_window(&h.layout(), &gone).map(|window| window.rect.min), Some(moved.min));
+    h.app.run("window.panel.close", json!({"panel": gone})).unwrap();
+    assert!(!h.layout().contains(&gone));
+}
+
+/// `ui.dock`'s `move` refuses a `zone` that is not a string and leaves the layout as it was; without one the panel joins
+/// the target's group.
+#[test]
+fn ui_dock_refuses_a_zone_that_is_not_a_string() {
+    let mut h = Harness::new();
+    let before = h.layout();
+    let to = |zone: Value| json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": zone});
+    assert_eq!(h.app.run("ui.dock", to(json!(42))).unwrap_err(), "zone must be a string, not `42`");
+    assert_eq!(h.layout(), before);
+    h.app.run("ui.dock", to(Value::Null)).unwrap();
+    assert!(mates(&h.layout(), "layers").contains(&"swatches".to_owned()));
+}
+
+/// Floating dock operations reject a rect whose width overflows `f32`.
+#[test]
+fn ui_dock_refuses_a_rect_with_an_overflowing_width() {
+    let mut h = Harness::new();
+    for operation in ["float", "moveFloating"] {
+        if operation == "moveFloating" {
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        }
+        let before = h.layout();
+        let params = json!({"operation": operation, "panel": "swatches", "rect": [200.0, 100.0, 1e40, 300.0]});
+        let error = h.app.run("ui.dock", params).unwrap_err();
+        assert!(error.contains("rect"), "{operation}: {error}");
+        assert_eq!(h.layout(), before, "{operation}");
+    }
+}
+
+/// An uppercase center zone honors the requested tab order.
+#[test]
+fn ui_dock_moves_before_a_tab_with_an_uppercase_center_zone() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.move", json!({"panel": "stroke", "anchor": "layers"})).unwrap();
+    let params = json!({"operation": "move", "panel": "swatches", "target": "stroke", "zone": "CENTER", "before": "layers"});
+    h.app.run("ui.dock", params).unwrap();
+    assert!(mates(&h.layout(), "stroke").windows(2).any(|tabs| tabs == ["swatches", "layers"]));
+}
+
+/// A center move with a null `before` puts the panel where the move without `before` puts it.
+#[test]
+fn ui_dock_treats_a_null_before_as_omitted_for_center_moves() {
+    let mut omitted = Harness::new();
+    let mut explicit_null = Harness::new();
+    let mut params = json!({"operation": "move", "panel": "swatches", "target": "layers", "zone": "center"});
+    omitted.app.run("ui.dock", params.clone()).unwrap();
+    params["before"] = Value::Null;
+    explicit_null.app.run("ui.dock", params).unwrap();
+    assert_eq!(explicit_null.layout(), omitted.layout());
+}
+
+/// A custom toolbar strip cannot reopen after its group shrinks to one tool.
+#[test]
+fn window_panel_float_refuses_a_custom_toolbar_strip_with_one_tool() {
+    let mut h = Harness::new();
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"})).unwrap();
+    h.app.run("toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"})).unwrap();
+    let owner = Owner::Toolbar(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar Mine").id);
+    let strip = crate::toolbar::strip_id(&owner, "artboard");
+    h.app.run("window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"})).unwrap();
+    assert!(h.layout().contains(&strip));
+    h.app.run("toolbar.removeTool", json!({"tool": "slice", "toolbar": "Mine"})).unwrap();
+
+    let before = h.layout();
+    assert!(!before.contains(&strip));
+    assert_eq!(h.app.run("window.panel.float", json!({"panel": strip})).unwrap_err(), format!("unknown panel `{strip}`"));
+    assert_eq!(h.layout(), before);
+}
+
 /// A new window that another panel joins before it is drawn keeps its height when that panel closes: a command can have
 /// given the shared window that height through either tab.
 #[test]
@@ -2237,26 +2536,25 @@ fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
     }
 }
 
-/// The opaque rects the last frame painted inside `cell`.
+/// The opaque rects the last frame painted inside `cell`, each cut to the part its clip shows.
 fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
     crate::tests_labels::painted_shapes(shapes)
         .into_iter()
-        .filter_map(|(shape, transform, _)| match shape {
+        .filter_map(|(shape, transform, clip)| match shape {
             egui::Shape::Rect(r) if r.fill.a() == 255 => {
                 let mut r = r.clone();
-                r.rect = transform * r.rect;
-                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+                r.rect = (transform * r.rect).intersect(clip);
+                (r.rect.is_positive() && cell.expand(0.75).contains_rect(r.rect)).then_some(r)
             }
             _ => None,
         })
         .collect()
 }
 
-/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
-/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
-/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+/// The docked Tools column with no document open, in each color scheme and at UI Scaling 100% and 200%: its bar and its
+/// body are square and fill the column from the dock's outer corner, so it does not look like a floating window.
 #[test]
-fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+fn the_docked_tools_column_is_square_and_flush_with_no_document_open() {
     let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
     for scheme in ["classic", "modern"] {
         for scaling in [1.0, 2.0] {
@@ -2273,24 +2571,19 @@ fn the_docked_tools_card_keeps_its_rounded_top_corners() {
             }
             let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
             let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
-            let rects = opaque_rects_in(&shapes, cell);
-            // The card's foot: the largest surface in the column with rounded lower corners.
-            let foot = rects
-                .iter()
-                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
-                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
-            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
-            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
-            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
-            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
-            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
-            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
-            for r in left {
-                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
-            }
-            for r in right {
-                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            let area = app.dock_rt.space.as_ref().unwrap_or_else(|| panic!("{case}: the dock is laid out")).area;
+            assert_eq!(cell.min, area.min, "{case}: the column starts at the dock's outer corner");
+            assert_eq!(cell.bottom(), area.bottom(), "{case}: the column ends at the dock's bottom");
+            // The surfaces that start at the column's top: its body and its bar.
+            let mut surfaces = opaque_rects_in(&shapes, cell);
+            surfaces.retain(|r| near(r.rect.top(), cell.top()) && r.rect.width() > cell.width() / 2.0);
+            let (body, parts): (Vec<_>, Vec<_>) = surfaces.iter().partition(|r| near(r.rect.bottom(), cell.bottom()));
+            assert!(!body.is_empty(), "{case}: the body fills the column's height: {surfaces:?}");
+            assert!(parts.iter().any(|r| r.rect.height() > 1.0), "{case}: the bar starts at the column's top: {surfaces:?}");
+            for r in &surfaces {
+                assert!(near(r.rect.left(), cell.left()), "{case}: a gap shows at the column's left: {r:?}");
+                assert!(near(r.rect.right(), cell.right()), "{case}: a gap shows at the column's right: {r:?}");
+                assert_eq!(r.corner_radius, egui::CornerRadius::ZERO, "{case}: a rounded corner shows: {r:?}");
             }
         }
     }

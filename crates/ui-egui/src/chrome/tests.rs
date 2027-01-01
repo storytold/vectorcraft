@@ -19,6 +19,43 @@ impl Shown {
     }
 }
 
+/// After a pass, a place the shell moved the Control bar to is kept, a place that a command set during the pass stays, and
+/// either one asks for the frame that shows it. A bar that did not move asks for none. A floating corner that is not
+/// finite counts as unset.
+#[test]
+fn the_control_bar_keeps_the_place_set_during_a_pass() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use craft::ui::shell::OptionsBarPlace;
+
+    let top = OptionsBarPlace::new(false, false, Some([40.0, 30.0]));
+    let bottom = OptionsBarPlace::new(true, false, Some([40.0, 30.0]));
+    let float = OptionsBarPlace::new(false, true, Some([240.0, 160.0]));
+    let broken = OptionsBarPlace::new(false, true, Some([f32::NAN, 160.0]));
+    let unset = OptionsBarPlace::new(false, true, None);
+    for (case, set, shell, kept, repaints) in [
+        ("nothing moved", top, top, top, false),
+        ("a command docked it to the bottom", bottom, top, bottom, true),
+        ("a drag floated it", top, float, float, true),
+        ("a drag without a finite corner", top, broken, unset, true),
+    ] {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        ctx.set_request_repaint_callback(move |_| flag.store(true, Ordering::Relaxed));
+        let mut ui = crate::state::UiState {
+            control_bar_bottom: set.bottom,
+            control_bar_floating: set.floating,
+            control_bar_float_pos: set.at,
+            ..Default::default()
+        };
+        super::keep_control_bar_place(&mut ui, &ctx, top, shell);
+        assert_eq!(super::control_bar_place(&ui), kept, "{case}");
+        assert_eq!(asked.load(Ordering::Relaxed), repaints, "{case}: asks for a frame");
+    }
+}
+
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
 /// floating ones) keep their places in the documents' order, and a document with two views moves as one (#5663).
 #[test]
@@ -76,6 +113,8 @@ fn hints_name_keys_as_the_menus_do() {
     assert!(text("zoom").contains(&pretty("Alt+Click")));
     assert!(text("rotate").contains(&pretty("Alt+Click")));
     assert!(text("eyedropper").contains(&pretty("Alt+Click")));
+    let delete = if cfg!(target_os = "macos") { "Cmd+Click to delete one" } else { "Ctrl+Click to delete one" };
+    assert!(text("sharedPoints").contains("Alt+Click to add a point") && text("sharedPoints").contains(delete));
     assert!(text("perspectiveSelection").contains(&pretty("Alt+Drag")) && text("perspectiveSelection").contains("perpendicular"));
     // The place cursor is no tool of the catalog, so it has no hint of its own.
     assert!(text("place").contains(&pretty("Cmd+Shift+/")), "the Search Commands shortcut");
@@ -341,6 +380,34 @@ fn document_command_status_translates_each_import_warning() {
     app.status(&summary);
     crate::i18n::set_current(de);
     assert_eq!(super::status_bar::status_message(&app), crate::i18n::message(de, &summary));
+}
+
+/// A notice added to the message in the status bar goes before it, and each of them is translated by itself. The first
+/// notice in an empty status bar is the whole message.
+#[test]
+fn an_added_notice_goes_before_the_message_and_is_translated_by_itself() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let notices = ["fonts not copied: Example Sans", "Sent to Office", "fonts not copied: Example Serif"];
+    app.status("");
+    for (i, notice) in notices.iter().enumerate().rev() {
+        app.status_first(*notice);
+        assert_eq!(app.ui.status, notices[i..].join("; "));
+    }
+    let german = notices.map(|notice| crate::i18n::message(de, notice));
+    assert_ne!(german[0], notices[0], "the fixture has a translated notice");
+    crate::i18n::set_current(de);
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, german.join("; "));
+    // A later message replaces them all, and a notice added to it joins only that one.
+    app.status(notices[1]);
+    app.status_first(notices[0]);
+    assert_eq!(app.ui.status, notices[..2].join("; "));
+    // Also when that message was written to the state itself.
+    app.ui.status = notices[2].into();
+    app.status_first(notices[0]);
+    assert_eq!(app.ui.status, [notices[0], notices[2]].join("; "));
 }
 
 /// A print receipt and the warnings after it are translated one by one: the receipt's own
@@ -950,7 +1017,7 @@ const CONTROL_BAR_GROUP_LABELS: &[&str] = &[
     "Graphic Style",
     "Character",
     "Paragraph",
-    "Vertical Alignment",
+    "Vertical Text Alignment",
     "Align and Distribute",
     "Transform",
     "Artboard Options",
@@ -1258,6 +1325,7 @@ fn review_8687_status_snapping_uses_existing_commands_and_accessible_state() {
 /// The Control slot, which replays while its inputs stay the same, follows the interpolation preference its switch shows.
 #[test]
 fn the_control_slot_follows_the_interpolate_preference() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("directSelection");
@@ -1272,12 +1340,13 @@ fn the_control_slot_follows_the_interpolate_preference() {
 /// the Tool Icons style of its button.
 #[test]
 fn the_control_slot_follows_the_point_options() {
+    let _steady = crate::testing::steady_inputs();
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
     app.select_tool("directSelection");
     let ctx = crate::testing::ui_context();
     for (key, value) in [
-        ("showHandlesMultipleAnchors", json!(false)),
+        ("showHandlesMultipleAnchors", json!(true)),
         ("deleteKeepsPathsJoined", json!(true)),
         ("doubleClickAddsAnchorPoints", json!(true)),
         ("reshapeKeepsHandleAngles", json!(true)),
@@ -1332,6 +1401,92 @@ fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
         let node = review_8687_menu_row(&bar, row).node;
         assert_eq!(bar.tree().shortcut_of(node), wanted.as_deref(), "{row}");
     }
+}
+
+#[test]
+fn pen_options_rows_show_their_command_shortcuts() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("pen");
+    let mut bar = control_shown(app);
+    bar.room(egui::vec2(1600.0, 900.0)).settle();
+    let rows = [("Rubber Band", "penOptions.rubberBand", "Shift+F11"), ("Auto Add/Delete", "penOptions.autoAddDelete", "Shift+F12")];
+    for (_, id, shortcut) in rows {
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": shortcut, "force": true})).unwrap();
+    }
+    bar.settle().click("Pen Options").settle();
+    for (label, _, shortcut) in rows {
+        let node = review_8687_menu_row(&bar, label).node;
+        assert_eq!(bar.tree().shortcut_of(node), Some(crate::keymap::chord_text(shortcut).as_str()), "{label}");
+    }
+}
+
+/// The switches of the Control bar that turn a preference on and off name the shortcut of their command, or of the
+/// preference's row in Keyboard Shortcuts, in their hover text, above what the switch does. One without a shortcut
+/// names none.
+#[test]
+fn the_control_bar_s_switches_name_their_shortcut_in_the_hover_text() {
+    use crate::menus::smart_guides::{ANGLE_TICKS, LEVEL_GUIDES};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let toggle = |key: &str| crate::shortcuts::switches::toggle_command(key).key();
+    let interpolate = "Interpolate Control Points When Moving Anchors";
+    for (tool, name, id) in [
+        ("rotate", "Angle Ticks", ANGLE_TICKS.id.to_owned()),
+        ("rotate", "Level Guides", LEVEL_GUIDES.id.to_owned()),
+        ("curvature", "Rubber Band", "curvatureOptions.rubberBand".to_owned()),
+        ("scissors", "Show Nearest Cut Point", "scissorsOptions.nearestCutPoint".to_owned()),
+        ("width", "Start Arrow", toggle("widthToolStartArrow")),
+        ("directSelection", interpolate, toggle("interpolateControlPoints")),
+    ] {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+        let path = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+        app.select_tool(tool);
+        if name == interpolate {
+            app.run("select.anchors", json!({"id": path, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        }
+        let mut bar = control_shown(app);
+        let hover_texts = |bar: &mut Shown| -> Vec<String> {
+            bar.settle();
+            let at = bar.named(name).rect.center();
+            bar.frame(vec![egui::Event::PointerMoved(at)]);
+            bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+            let texts = bar.texts().into_iter().map(|t| t.text).collect();
+            bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+            texts
+        };
+        let keys = craft::keymap::Chord::parse("Cmd+Alt+Shift+F11").unwrap();
+        // The Rotate tool's buttons have a shorter label than the menu rows that the hover text names.
+        let title = [ANGLE_TICKS, LEVEL_GUIDES].into_iter().find(|option| option.id == id).map_or(name, |option| option.label);
+        let named = crate::keymap::with_keys(title, &[keys]);
+        let before = hover_texts(&mut bar);
+        assert!(before.iter().all(|text| !text.starts_with(&named)), "{name} without a shortcut: {before:?}");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Cmd+Alt+Shift+F11", "force": true})).unwrap();
+        let after = hover_texts(&mut bar);
+        // The help that the button's hover text had before stays, on the lines after the name.
+        let help = after.iter().find_map(|text| text.strip_prefix(&named)).unwrap_or_else(|| panic!("{named} in {after:?}"));
+        if name == interpolate {
+            assert_eq!(help, "", "this button has no help text");
+        } else {
+            let help = help.strip_prefix('\n').unwrap_or_else(|| panic!("{name}: help on its own line in {after:?}"));
+            assert!(before.iter().any(|text| text.ends_with(help)), "{name}: {help} in {before:?}");
+        }
+    }
+}
+
+#[test]
+fn the_safe_mode_button_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut bar = Shown::new(app, egui::vec2(400.0, 200.0), |app, ui| super::Trailing::Safe.show(app, ui));
+    bar.settle();
+    bar.app().run("shortcuts.set", json!({"id": "help.safeMode", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let at = bar.named("Safe Mode").rect.center();
+    bar.frame(vec![egui::Event::PointerMoved(at)]).advance(2.0).frame(vec![]).frame(vec![]);
+    let named = crate::keymap::with_keys("Safe Mode…", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    let shown = bar.texts();
+    assert!(shown.iter().any(|text| text.text == named), "{named} in {shown:?}");
 }
 
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {

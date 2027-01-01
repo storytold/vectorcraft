@@ -1,7 +1,8 @@
 //! Eyedropper tool (I).
 //!
 //! Click an object: copy its attributes (what Eyedropper Options pick up and apply) to the
-//! selection and the paint defaults (`appearance.copyFrom`); Alt-click: the selection's attributes
+//! selection and the paint defaults (`appearance.copyFrom`). Type gives the attributes of the
+//! character clicked, also to the rest of the same type. Alt-click: the selection's attributes
 //! onto the clicked object (`reverse`); Shift+Alt-click: add the clicked object's appearance to the
 //! selection's (`append`). Shift-click: sample only the colour under the cursor into the active
 //! fill/stroke (`paint.sampleColor`; in a CMYK document an RGB color is stored as CMYK): a
@@ -35,6 +36,11 @@
 //! {stop}`) and switches back to that tool. Armed for a stop of the gradient a tool paints with
 //! (the Live Paint Bucket's, the Shape Builder's fill), a click once its stop is no longer
 //! selected ends the pick without sampling and switches back to that tool.
+//!
+//! The eyedropper of a Fill or Stroke popover sets the `paint` option (the tool to return to): the next
+//! click on art samples the color under the cursor into the active fill or stroke (`paint.sampleColor`),
+//! also with Shift or Alt held, and switches back to that tool. While the Color Mixer view edits a
+//! gradient stop or a freeform point, the popover's eyedropper sets `stop` or `freeformPoint` instead.
 //!
 //! Gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso before switching
 //! to the Eyedropper stay picked (its `meshPoints` option), and go back to one of those tools
@@ -83,6 +89,8 @@ pub struct EyedropperTool {
     stop: Option<String>,
     /// Sampling for the selected freeform point: the tool to switch back to afterwards.
     point: Option<String>,
+    /// Sampling one color for the active fill or stroke: the tool to switch back to afterwards.
+    paint: Option<String>,
     /// The Type tool's highlighted range while sampling, including its selection overlay.
     text_selection: crate::text::TypeTool,
     /// Brush Options › Key Color (Hue Shift): sample into the dialog, then [`Self::stop`].
@@ -93,6 +101,8 @@ pub struct EyedropperTool {
     mesh_points: MeshPointSelection,
     /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
     given_mesh_points: Vec<(NodeId, usize)>,
+    /// Were those points picked together with the selection? Held for the tool chosen next.
+    mesh_points_join_selection: bool,
     /// A click where no art shows does nothing ([`Self::art_only`]).
     art_only: bool,
 }
@@ -472,7 +482,7 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
             work = remaining;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
-                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
+                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_same_file(&pd, &bytes) }
             });
             resolved |= read.is_some();
             if read.is_some() && read_files && root {
@@ -1112,15 +1122,96 @@ fn symbol_color_at(s: &mut Sampler, levels: &mut [Option<Document>], inst: &Node
     art_color_at(s, levels, [art], p)
 }
 
-/// Whether the source has fill or stroke paint for an attribute sample.
-pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId) -> bool {
-    cx.doc.node(id).is_some_and(|n| [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none())))
+/// The `appearance.copyFrom` params that name `source` for a click at `p`: the object, and for type
+/// whose characters or paragraphs differ, the character there (`at`).
+pub(crate) fn source_params(cx: &ToolContext, source: NodeId, p: Point) -> Value {
+    let at = cx.doc.node(source).and_then(|n| match &n.kind {
+        NodeKind::Text(t) if t.runs.len() > 1 || !t.paras.is_empty() => {
+            crate::touchtype::char_byte_at(n, t, crate::direct::to_stored(cx, source) * p)
+        }
+        _ => None,
+    });
+    match at {
+        Some(at) => json!({ "source": source.0, "at": at }),
+        None => json!({ "source": source.0 }),
+    }
+}
+
+/// The style of the character of `n` at `p`, for type whose characters differ in fill, stroke or the
+/// weight of a painted stroke. None for anything else, which gives the paint behind its proxy wherever it is clicked.
+fn mixed_type_style(n: &Node, p: Point) -> Option<(&vectorcraft_doc::TextObject, &vectorcraft_doc::CharStyle)> {
+    let t: &vectorcraft_doc::TextObject = if let NodeKind::Text(t) = &n.kind { t } else { return None };
+    if n.extras().colorize.is_some() {
+        return None;
+    }
+    let first = t.proxy_styles().next()?;
+    if t.proxy_styles().all(|st| st.fill == first.fill && st.stroke == first.stroke && (st.stroke.is_none() || st.stroke_width == first.stroke_width))
+    {
+        return None;
+    }
+    Some((t, &t.run_with(crate::touchtype::char_byte_at(n, t, p)?)?.style))
+}
+
+/// Whether the source, clicked at `p`, has fill or stroke paint for an attribute sample.
+pub(crate) fn has_sampleable_paint(cx: &ToolContext, id: vectorcraft_doc::NodeId, p: Point) -> bool {
+    cx.doc.node(id).is_some_and(|n| {
+        if let NodeKind::Text(t) = &n.kind
+            && n.extras().colorize.is_none()
+        {
+            let st = mixed_type_style(n, crate::direct::to_stored(cx, id) * p).map(|(_, st)| st).or_else(|| t.proxy_styles().next());
+            return [true, false].into_iter().any(|fill| {
+                n.appearance
+                    .paint_at(None, fill)
+                    .or_else(|| st.map(|st| if fill { &st.fill } else { &st.stroke }))
+                    .is_some_and(|paint| !paint.is_none())
+            });
+        }
+        [false, true].into_iter().any(|stroke| n.proxy_paint_only(stroke, None).is_some_and(|paint| !paint.is_none()))
+    })
+}
+
+/// Map `p` to flat text for type in perspective, returning None if the inverse fails.
+/// Other objects keep the point.
+fn flat_point(n: &Node, p: Point) -> Option<Point> {
+    if matches!(n.kind, NodeKind::Text(_))
+        && let Some(h) = n.projection()
+    {
+        h.inverse()?.apply(p)
+    } else {
+        Some(p)
+    }
+}
+
+/// The color type `t` shows at `p` ([`flat_point`]), where its character has the style `st`: its
+/// fill, or its stroke when the stroke was hit or there is no fill.
+fn type_color_at(
+    s: &mut Sampler,
+    levels: &mut [Option<Document>],
+    t: &vectorcraft_doc::TextObject,
+    st: &vectorcraft_doc::CharStyle,
+    on_stroke: bool,
+    p: Point,
+) -> Option<Color> {
+    // A failed nested sample must not leave its coverage on the next paint.
+    s.alpha = 1.0;
+    let stroke = on_stroke || st.fill.is_none();
+    let paint = if stroke { &st.stroke } else { &st.fill };
+    if let Paint::Solid { color, .. } = paint {
+        return Some(*color);
+    }
+    let own = t.local_bounds();
+    let bounds = if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(own, st.stroke_width) } else { own };
+    paint_color(s, levels, paint, t.xf, bounds, p)
 }
 
 /// The colour of `n`'s fill (or its stroke, when the stroke was hit or there is no fill) at `p`,
 /// sampled in the paint's own space (text space for type runs) and box. A pattern gives the color
-/// of its tile art at `p` ([`pattern_color_at`]).
+/// of its tile art at `p` ([`pattern_color_at`]). Type with several fills or strokes gives those of
+/// its character there.
 fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_stroke: bool, p: Point) -> Option<Color> {
+    if let Some((t, st)) = mixed_type_style(n, p) {
+        return type_color_at(s, levels, t, st, on_stroke, flat_point(n, p)?);
+    }
     let fill_none = n.proxy_paint_only(false, None).is_none_or(Paint::is_none);
     let stroke = on_stroke || fill_none;
     // Type takes its paint from its characters, and a colorized object from its colorize paint.
@@ -1156,6 +1247,7 @@ fn paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_s
 fn proxy_color(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, stroke: bool, item: Option<usize>, p: Point) -> Option<Color> {
     // A failed nested sample must not leave its coverage on the next paint.
     s.alpha = 1.0;
+    let p = flat_point(n, p)?;
     match n.proxy_paint_only(stroke, item)? {
         Paint::None => None,
         Paint::Solid { color, .. } => Some(*color),
@@ -1329,9 +1421,10 @@ fn placed_by_id(n: &Node, hide_templates: bool, alone: bool) -> bool {
     let plain = alone && group && n.extras().shaper.is_none() && !has_live_effect(n, |_| true);
     // Hidden members still shape the steps of a blend and the outline of a compound path.
     let takes_hidden = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    let clip_at = n.clipping_path_index();
     own || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
         // A hidden clipping path still clips.
-        let clip = i == 0 && n.clips();
+        let clip = clip_at == Some(i);
         let shown = c.visible && c.opacity > 0.0 && !(hide_templates && c.is_template());
         (clip || takes_hidden || shown) && placed_by_id(c, hide_templates, plain && !clip)
     })
@@ -1437,7 +1530,7 @@ impl Tool for EyedropperTool {
             }
             Click::NoMemory => vec![Action::Status(NO_MEMORY.into())],
             Click::BrushKeyColor(c, _) => {
-                let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+                let back = self.take_back();
                 self.brush_key_color = false;
                 vec![Action::Dialog("brushKeyColor".into(), json!({ "color": color_json(&c) })), Action::SwitchTool(back)]
             }
@@ -1449,8 +1542,16 @@ impl Tool for EyedropperTool {
             Click::Paper(color) => vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) }))],
             Click::SamplePoint(color, _, index, back) => {
                 self.point = None;
-                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                let mut params = json!({ "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                // Without an index the color goes to the point added to each gradient, whose index can differ in each.
+                if !cx.freeform_point_added {
+                    params["index"] = json!(index);
+                }
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
+            }
+            Click::SamplePaint(color, _, back) => {
+                self.paint = None;
+                vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) })), Action::SwitchTool(back)]
             }
             Click::MeshPoints(id, points) => {
                 let mut params = json!({ "id": id.0, "points": points });
@@ -1458,10 +1559,11 @@ impl Tool for EyedropperTool {
                 vec![Action::Exec("object.mesh.setPointColor".into(), params)]
             }
             Click::CopyFrom(src, how) => {
-                let params = match how {
-                    Some(how) => json!({ "source": src.0, how: true }),
-                    None => json!({ "source": src.0 }),
-                };
+                // Alt-click writes to the clicked object, so it samples no character there.
+                let mut params = if how == Some("reverse") { json!({ "source": src.0 }) } else { source_params(cx, src, ev.pos) };
+                if let Some(how) = how {
+                    params[how] = json!(true);
+                }
                 vec![Action::Exec("appearance.copyFrom".into(), params)]
             }
             Click::Sample { color, meshes, stop, .. } => {
@@ -1501,7 +1603,7 @@ impl Tool for EyedropperTool {
                 .doc
                 .images
                 .get(&pd.key)
-                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_file(pd, &bytes)).is_some())
+                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_same_file(pd, &bytes)).is_some())
             && !cx.doc.images.get(&pd.key).is_some_and(|blob| blob.is_proxy() || blob.proxy.is_some())
         {
             return Some(HoverTarget { id, arrow: None });
@@ -1509,7 +1611,7 @@ impl Tool for EyedropperTool {
         self.click_with_source(cx, p, mods, false, &source)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
-    /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
+    /// Expose a transient text range alongside sampling state for stops, freeform points, paint and brush key colors.
     fn options(&self) -> Value {
         let selected = self.text_selection.options();
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
@@ -1517,6 +1619,9 @@ impl Tool for EyedropperTool {
             o.insert("stop".into(), json!(self.stop));
             if let Some(back) = &self.point {
                 o.insert("freeformPoint".into(), json!(back));
+            }
+            if let Some(back) = &self.paint {
+                o.insert("paint".into(), json!(back));
             }
             o.insert("brushKeyColor".into(), json!(self.brush_key_color));
             if let Some(binding) = &self.image_trace_ignore_color {
@@ -1538,6 +1643,12 @@ impl Tool for EyedropperTool {
         self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
         self.mesh_points = picked;
     }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.mesh_points_join_selection
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.mesh_points_join_selection = join;
+    }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
     }
@@ -1548,7 +1659,7 @@ impl Tool for EyedropperTool {
         self.text_selection.set_new_type(new_type);
     }
 
-    /// Accept a stop target, or the selection or the mesh points picked, transferred from the
+    /// Accept a stop, freeform point or paint pick, or a text selection or picked mesh points transferred from the
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
@@ -1556,12 +1667,23 @@ impl Tool for EyedropperTool {
                 self.stop = value.as_str().map(str::to_string);
                 if self.stop.is_some() {
                     self.point = None;
+                    self.paint = None;
                 }
             }
             "freeformPoint" => {
                 self.point = value.as_str().map(str::to_string);
                 if self.point.is_some() {
                     self.stop = None;
+                    self.paint = None;
+                    self.disarm_dialog_picks();
+                }
+            }
+            "paint" => {
+                self.paint = value.as_str().map(str::to_string);
+                if self.paint.is_some() {
+                    self.stop = None;
+                    self.point = None;
+                    self.disarm_dialog_picks();
                 }
             }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
@@ -1569,8 +1691,10 @@ impl Tool for EyedropperTool {
             "meshPoints" => {
                 self.given_mesh_points = crate::meshedit::points_of(value);
                 self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
+                self.mesh_points_join_selection = false;
             }
-            "textSelection" => self.text_selection.set_option(key, value),
+            // `prevTool` comes with the characters from the Type tool, and goes back to it with them.
+            "textSelection" | "prevTool" => self.text_selection.set_option(key, value),
             _ => {}
         }
     }
@@ -1578,7 +1702,7 @@ impl Tool for EyedropperTool {
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "stop" | "freeformPoint" => c::string_or_null(key, value),
+            "stop" | "freeformPoint" | "paint" => c::string_or_null(key, value),
             "brushKeyColor" => c::boolean(key, value),
             "textSelection" => self.text_selection.check_option(key, value),
             _ => Err(c::unknown(key)),
@@ -1612,10 +1736,10 @@ impl Tool for EyedropperTool {
             return vec![Action::SwitchTool(back)];
         }
         if let Some(binding) = self.image_trace_ignore_color.take() {
-            let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+            let back = self.take_back();
             return vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "cancel": true })), Action::SwitchTool(back)];
         }
-        let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
+        let back = self.take_back();
         self.brush_key_color = false;
         vec![Action::SwitchTool(back)]
     }
@@ -1626,7 +1750,8 @@ impl Tool for EyedropperTool {
     }
 
     fn returns_to(&self) -> Option<&str> {
-        self.point.as_deref().or_else(|| self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
+        let paints = self.stop.as_deref().or(self.paint.as_deref());
+        self.point.as_deref().or_else(|| paints.filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
     }
 
     /// Escape is the tool's while a pick is armed, so it switches back and ends nothing else.
@@ -1651,6 +1776,8 @@ enum Click {
     Back(String),
     /// This color, sampled from this object, goes to the armed freeform point.
     SamplePoint(Color, NodeId, usize, String),
+    /// This color, sampled from this object, goes to the active fill or stroke for an armed `paint` pick.
+    SamplePaint(Color, NodeId, String),
     /// The fill color goes to these points of this selected gradient mesh.
     MeshPoints(NodeId, Vec<usize>),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
@@ -1670,6 +1797,7 @@ impl Click {
             Click::ImageTrace(_) | Click::NoMemory | Click::Back(_) | Click::Paper(_) => None,
             Click::BrushKeyColor(_, id)
             | Click::SamplePoint(_, id, ..)
+            | Click::SamplePaint(_, id, _)
             | Click::MeshPoints(id, ..)
             | Click::CopyFrom(id, _)
             | Click::Sample { source: id, .. } => Some(*id),
@@ -1684,9 +1812,21 @@ impl EyedropperTool {
         Self { art_only: true, ..Self::default() }
     }
 
-    /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
+    /// Is a gradient stop, freeform point, active paint, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
-        self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+        self.stop.is_some() || self.point.is_some() || self.paint.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+    }
+
+    /// Disarms the Brush Key Color and Image Trace Ignore Color picks, which would take the click before a `paint` pick
+    /// armed after them. A `stop` leaves them armed: it names the tool they switch back to.
+    fn disarm_dialog_picks(&mut self) {
+        self.brush_key_color = false;
+        self.image_trace_ignore_color = None;
+    }
+
+    /// Disarms a `stop` or `paint` pick and gives the tool to switch back to, the Selection tool when none was named.
+    fn take_back(&mut self) -> String {
+        self.stop.take().or_else(|| self.paint.take()).unwrap_or_else(|| "selection".to_string())
     }
 
     /// A click at `p`, where no art shows, as a sample of the paper the canvas shows there: the
@@ -1749,6 +1889,9 @@ impl EyedropperTool {
         }
         if self.brush_key_color {
             return sampled(&Click::BrushKeyColor);
+        }
+        if let Some(back) = &self.paint {
+            return sampled(&|color, source| Click::SamplePaint(color, source, back.clone()));
         }
         // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
         // default paint's: the Live Paint Bucket's, or the Shape Builder's fill) ends without
@@ -1829,6 +1972,121 @@ mod tests {
         tool.set_option("brushKeyColor", &json!(false));
         assert_eq!(tool.options()["editing"], 1);
         assert_eq!(tool.options()["brushKeyColor"], false);
+    }
+
+    /// A click on type names the character there, and a Shift-click samples that character's color. Alt-click, which
+    /// writes to the type, names none, and the Live Paint Bucket samples only a character that has paint.
+    #[test]
+    fn clicks_on_type_sample_the_character_there() {
+        use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let red = Color::rgb8(255, 0, 0);
+        let unpainted = CharStyle { size: 40.0, fill: Paint::None, ..Default::default() };
+        let mut text = TextObject::point(Point::new(100.0, 200.0), "Ty", unpainted.clone());
+        text.runs.push(TextRun::new("pe", CharStyle { fill: Paint::solid(red), ..unpainted }));
+        // A point inside each character, just right of its start on the baseline and above it.
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        let points: Vec<Point> = layout.glyphs.iter().map(|g| text.xf * (g.xf * Point::ZERO) + craft_geom::Vec2::new(4.0, -5.0)).collect();
+        let [first, .., last] = points[..] else { panic!("{} glyphs", points.len()) };
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let press =
+            |at: Point, alt: bool, shift: bool| PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(Mods { alt, shift, ..Default::default() });
+        let copy = |params: Value| vec![Action::Exec("appearance.copyFrom".into(), params)];
+        let mut t = EyedropperTool::default();
+        assert_eq!(t.pointer(&cx, &press(last, false, false)), copy(json!({"source": id.0, "at": 3})));
+        assert_eq!(t.pointer(&cx, &press(first, false, false)), copy(json!({"source": id.0, "at": 0})));
+        assert_eq!(t.pointer(&cx, &press(last, true, true)), copy(json!({"source": id.0, "at": 3, "append": true})));
+        assert_eq!(t.pointer(&cx, &press(last, true, false)), copy(json!({"source": id.0, "reverse": true})));
+        let sampled = vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&red)}))];
+        assert_eq!(t.pointer(&cx, &press(last, false, true)), sampled);
+        assert!(!has_sampleable_paint(&cx, id, first) && has_sampleable_paint(&cx, id, last));
+        let mut bucket = crate::builder::LivePaintBucketTool::default();
+        assert_eq!(bucket.pointer(&cx, &press(last, true, false)), copy(json!({"source": id.0, "at": 3, "defaultsOnly": true})));
+        assert_eq!(bucket.pointer(&cx, &press(first, true, false)), vec![]);
+        // Type in perspective gives the character drawn there.
+        let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+        attachment.projection = Some([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
+        let projection = attachment.homography().unwrap();
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let mut flat = d.clone();
+        let NodeKind::Text(text) = &mut flat.node_mut(id).unwrap().kind else { panic!("not type") };
+        text.runs[1].style.fill = gradient;
+        let mut turned = flat.clone();
+        turned.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+        let cx = self::cx(&turned, &s, &p);
+        for (at, byte) in [(first, 0), (last, 3)] {
+            assert_eq!(t.pointer(&cx, &press(projection.apply(at).unwrap(), false, false)), copy(json!({"source": id.0, "at": byte})));
+        }
+        // Its gradient gives the color the flat text has there.
+        let color = |d: &Document, at: Point| {
+            let (color, _) = sample_at(&self::cx(d, &s, &p), at, false).unwrap();
+            color.to_rgba8(1.0)
+        };
+        let (plain, drawn) = (color(&flat, last), color(&turned, projection.apply(last).unwrap()));
+        let close = [0, 1, 2, 3].map(|i| plain[i].abs_diff(drawn[i]) <= 1);
+        assert_eq!(close, [true; 4], "{plain:?} and {drawn:?}");
+    }
+
+    /// A fitted stroke gradient samples against the clicked run's stroke width.
+    #[test]
+    fn a_type_stroke_gradient_samples_with_each_runs_weight() {
+        use vectorcraft_doc::{CharStyle, TextObject, TextRun, appearance::stroke_paint_bounds};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let stroke = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let thin = CharStyle { size: 40.0, fill: Paint::None, stroke: stroke.clone(), stroke_width: 2.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(100.0, 200.0), "Ty", thin.clone());
+        t.runs.push(TextRun::new("pe", CharStyle { stroke_width: 80.0, ..thin }));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let click = t.xf * (layout.glyphs.last().unwrap().xf * Point::ZERO + craft_geom::Vec2::new(4.0, -5.0));
+        let p = t.xf.inverse() * click;
+        let expected = |width| paint_color_at(&stroke, Some(stroke_paint_bounds(t.local_bounds(), width)), p, None).unwrap();
+        let color = expected(80.0);
+        assert_ne!(color, expected(2.0));
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let (s, paint) = (Selection::default(), paint());
+        assert_eq!(sample_at(&cx(&d, &s, &paint), click, false), Some((color, id)));
+    }
+
+    /// The bucket gives the topmost row precedence over character paint.
+    #[test]
+    fn an_unpainted_type_row_stands_in_for_the_paint_of_a_character() {
+        use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer, TextObject, TextRun};
+
+        let mut d = Document::new(500.0, 500.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let text = TextObject::point(Point::new(100.0, 200.0), "Ty", Default::default());
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(text.clone())))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for fill in [true, false] {
+            let style = |paint| {
+                if fill {
+                    vectorcraft_doc::CharStyle { size: 40.0, fill: paint, ..Default::default() }
+                } else {
+                    vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::None, stroke: paint, stroke_width: 1.0, ..Default::default() }
+                }
+            };
+            for mixed in [false, true] {
+                for (character, row, sampled) in [(red.clone(), Paint::None, false), (Paint::None, red.clone(), true)] {
+                    let n = d.node_mut(id).unwrap();
+                    let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+                    **t = text.clone();
+                    t.runs[0].style = style(character);
+                    if mixed {
+                        t.runs.push(TextRun::new("pe", style(row.clone())));
+                    }
+                    n.appearance.items =
+                        vec![if fill { AppearanceItem::Fill(FillLayer::new(row)) } else { AppearanceItem::Stroke(StrokeLayer::new(row, 1.0)) }];
+                    assert_eq!(has_sampleable_paint(&cx(&d, &s, &p), id, Point::new(101.0, 198.0)), sampled);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2056,6 +2314,7 @@ mod tests {
         for (key, armed, off) in [
             ("stop", json!("gradient"), Value::Null),
             ("freeformPoint", json!("gradient"), Value::Null),
+            ("paint", json!("selection"), Value::Null),
             ("brushKeyColor", json!(true), json!(false)),
             ("imageTraceIgnoreColor", json!({}), Value::Null),
         ] {
@@ -2152,6 +2411,49 @@ mod tests {
         t.set_option("imageTraceIgnoreColor", &json!({"dialog": "imageTrace"}));
         t.set_option("stop", &json!("livePaintBucket"));
         assert_eq!(t.returns_to(), None);
+    }
+
+    /// Armed with `paint`, one click samples the color alone into the active paint, also with Shift or Alt held,
+    /// and switches back. A click where no art shows, and Escape, sample nothing.
+    #[test]
+    fn the_paint_option_samples_one_color_then_switches_back() {
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let mut t = EyedropperTool::default();
+        for mods in [Mods::default(), Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+            t.set_option("paint", &json!("rectangle"));
+            assert_eq!(t.returns_to(), Some("rectangle"));
+            assert_eq!(t.hover_object(&cx, Point::new(100.0, 150.0), mods).map(|h| h.id), Some(id));
+            assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 400.0, 400.0).with_mods(mods)).is_empty(), "still armed");
+            let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 150.0).with_mods(mods));
+            let sample = Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&Color::BLACK)}));
+            assert_eq!(a, vec![sample, Action::SwitchTool("rectangle".into())]);
+            assert_eq!(t.returns_to(), None, "one sample only");
+        }
+        t.set_option("paint", &json!("rectangle"));
+        assert!(t.claims_key(&cx, ToolKey::Escape));
+        assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::SwitchTool("rectangle".into())]);
+        assert_eq!(t.returns_to(), None);
+        // The last pick armed takes the click.
+        for (first, last) in [("paint", "stop"), ("stop", "paint"), ("paint", "freeformPoint"), ("freeformPoint", "paint")] {
+            let mut t = EyedropperTool::default();
+            t.set_option(first, &json!("pen"));
+            t.set_option(last, &json!("rectangle"));
+            assert_eq!(t.returns_to(), Some("rectangle"), "{first} then {last}");
+            assert_eq!(t.options()[first].as_str(), None, "{first} then {last}");
+        }
+        // Also after a pick for Brush Options or Image Trace, whose `stop` names the tool they switch back to.
+        for (first, armed) in [("brushKeyColor", json!(true)), ("imageTraceIgnoreColor", json!({"doc": 7}))] {
+            for last in ["paint", "freeformPoint"] {
+                let mut t = EyedropperTool::default();
+                t.set_option(first, &armed);
+                t.set_option("stop", &json!("pen"));
+                t.set_option(last, &json!("rectangle"));
+                assert_eq!(t.returns_to(), Some("rectangle"), "{first} then {last}");
+                assert_eq!(t.options(), json!({"stop": null, "brushKeyColor": false, last: "rectangle"}), "{first} then {last}");
+            }
+        }
     }
 
     /// #8024: Escape ends a gradient stop's pick and a Key Color pick without sampling and
@@ -2571,6 +2873,7 @@ mod tests {
         use craft_geom::shapes::rectangle;
         use vectorcraft_doc::Appearance;
         placed::set_loader(|pd, bytes| {
+            let bytes = bytes.as_slice();
             if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
                 LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
             }
@@ -3207,6 +3510,9 @@ mod tests {
         assert!(sample_at(&cx(&d, &selection, &paint), at, false).is_none(), "a stale cache without a preview gives no color");
         placed::prime(&page, original, (Document::new(20.0, 20.0), art, frame));
         assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)), "matching bytes use cached art");
+        d.images.get_mut(&page.key).unwrap().bytes = Arc::new(page.key.as_bytes().to_vec());
+        let copied = sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0);
+        assert_eq!(copied, Some(Color::rgb8(0, 0, 255)), "so do the same bytes in another buffer");
     }
 
     #[test]
@@ -4815,10 +5121,7 @@ mod tests {
         None
     }
 
-    /// Samples and the check for paint to sample give what the measured proxy paints give, on
-    /// paths, compound paths, groups, type and symbol instances whose fills and strokes have no
-    /// paint, a solid color or a gradient, in the top row and the row below, with and without a
-    /// colorize paint.
+    /// Color samples follow the measured proxy paints, and the bucket checks the top rows or colorize paint.
     #[test]
     fn samples_give_the_measured_proxy_paints_colors() {
         use craft_geom::Rect;
@@ -4867,9 +5170,7 @@ mod tests {
                         }
                         let cx = cx(&d, &sel, &pd);
                         let n = d.node(id).unwrap();
-                        let measured =
-                            [false, true].into_iter().any(|stroke| n.proxy_paint(stroke, None).is_some_and(|(paint, ..)| !paint.is_none()));
-                        assert_eq!(has_sampleable_paint(&cx, id), measured, "{n:?}");
+                        assert_eq!(has_sampleable_paint(&cx, id, points[0]), colorize.is_some() || !top.is_none(), "{n:?}");
                         for on_stroke in [false, true] {
                             for p in points {
                                 let mut s = Sampler {
@@ -5430,7 +5731,7 @@ mod tests {
         ] {
             let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
             gradient.stops[0].midpoint = 0.25;
-            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_black_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
+            let stops = cms::with_active(Arc::new(inks.clone()), || gradient.with_ink_midpoints().as_ref().unwrap_or(&gradient).expanded_stops());
             let mut g = GradientPaint::new(gradient);
             g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
             let paint = Paint::Gradient(Box::new(g));

@@ -25,7 +25,7 @@ use vectorcraft_engine_art::position_in;
 use vectorcraft_text_import::pictures::{self, LeftOut, Metafile, Picture, Pictures, Readers, Source};
 
 use super::symbols::copied_bytes;
-use super::{Affine, Art, Document, Format, Loaded, Node, NodeKind, Rect, Result, build, clip_path, fileio, on_artboard, placed};
+use super::{Affine, Art, Document, EngineError, Loaded, Node, NodeKind, Rect, Result, build, clip_path, fileio, on_artboard, placed};
 use crate::cmd::unique_name_from;
 
 /// The base name of the symbols pictures are kept in.
@@ -38,10 +38,10 @@ const FILL: f64 = 0.999;
 const MAX_REACH: f64 = crate::MAX_COORD / 4.0;
 
 /// The readers of the files that the pictures in a Word document show.
-pub(super) const READERS: Readers = Readers { detect: |bytes| fileio::detect("", bytes), metafile };
+pub(super) const READERS: Readers = Readers { detect: |bytes| fileio::detect("", bytes).and_then(fileio::described), metafile };
 
 /// The EMF, WMF or PICT picture `bytes` as vector art, with its frame.
-fn metafile(format: &'static Format, bytes: &[u8]) -> std::result::Result<Metafile, LeftOut> {
+fn metafile(format: &'static vectorcraft_engine_base::Format, bytes: &[u8]) -> std::result::Result<Metafile, LeftOut> {
     // Only this format's reader is used. Others, such as that of SVG, can read files outside the
     // package.
     let file = format!("picture.{}", format.id);
@@ -52,30 +52,37 @@ fn metafile(format: &'static Format, bytes: &[u8]) -> std::result::Result<Metafi
     let mut doc = read.doc;
     let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
     let layers = std::mem::take(&mut doc.layers);
-    let (nodes, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
+    let (nodes, _, _) = on_artboard(&doc.symbol_boxes(), &layers, frame, true);
     let copy = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
     Ok(Metafile { src: Box::new(doc), nodes, frame, copy, warnings: read.warnings })
 }
 
 /// The art of a picture's file as that of a placed file.
-fn placeable(file: pictures::Loaded) -> Loaded {
+fn placeable(file: pictures::Loaded) -> Result<Loaded> {
+    let format = fileio::format(file.format.id).ok_or_else(|| EngineError::Other(format!("{}: unknown format `{}`", file.name, file.format.id)))?;
     let art = match file.art {
         pictures::Art::Image(img, clip) => Art::Image(img, clip),
         pictures::Art::Vector { src, nodes, clip } => Art::Vector { src, nodes, clip: Some(clip) },
     };
-    Loaded { name: file.name, format: file.format, art, natural: file.natural, warnings: vec![], link: None, board: None }
+    Ok(Loaded { name: file.name, format, art, natural: file.natural, warnings: vec![], link: None, board: None })
 }
 
 /// Adds `pictures` to `d` as symbols, and shows them in the inline graphics of `runs`, whose
-/// paragraphs have the attributes `paras` and which fill `frame`.
-pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<()> {
+/// paragraphs have the attributes `paras` and which fill `frame`. Returns whether a blend's random keys
+/// stayed live in a picture.
+pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], paras: &[ParaStyle], frame: Rect) -> Result<bool> {
     if pictures.shown.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut random_blend_refused = false;
     let mut art = vec![];
     for Source { loaded, stored, .. } in pictures.art {
         let natural = stored.transform_rect_bbox(loaded.natural);
-        let node = placed(build(d, placeable(loaded), None)?, stored);
+        let mut loaded = placeable(loaded)?;
+        random_blend_refused |= loaded.art.settle_random();
+        let (node, definition_blend_refused) = build(d, loaded, None, None)?;
+        random_blend_refused |= definition_blend_refused;
+        let node = placed(node, stored);
         let (boxes, mut extent) = (d.symbol_boxes(), natural);
         node.walk(&mut |n| {
             if let Some(bounds) = n.geometric_bounds_with(&boxes) {
@@ -89,7 +96,7 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
     for picture in &pictures.pictures {
         let Some((node, natural, extent)) = art.get(picture.art) else { continue };
         // A name the document keeps a natural size for would draw this symbol at that size.
-        let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
+        let name = unique_name_from(NAME, &mut next, str::to_string, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
         let (drawn, reduced) = drawn(picture, d, node, *natural, *extent);
         d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
         taken.insert(name.clone());
@@ -118,7 +125,7 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
             stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
         }
     }
-    Ok(())
+    Ok(random_blend_refused)
 }
 
 /// How far the characters and pictures of each paragraph of `runs` reach below the baseline at most,
@@ -250,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_metafile_of_another_format_or_a_damaged_one_is_left_out() {
-        let format = |id: &str| fileio::format(id).unwrap();
+        let format = |id: &str| fileio::format(id).and_then(fileio::described).unwrap();
         let emf = rectangles(1, Kind::Emf);
         for (id, bytes, why) in [("wmf", &emf[..], LeftOut::Format), ("emf", b"<svg/>", LeftOut::Format), ("emf", &emf[..90], LeftOut::Unreadable)] {
             assert_eq!((READERS.metafile)(format(id), bytes).err(), Some(why), "{id}, {} bytes", bytes.len());

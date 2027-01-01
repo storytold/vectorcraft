@@ -82,6 +82,24 @@ fn the_brush_removes_anchors_under_it_keeping_the_shape() {
 }
 
 #[test]
+fn erasing_an_anchor_that_would_bend_an_unselected_path_past_the_canvas_is_refused() {
+    let mut s = session();
+    let anchors = json!([
+        {"x": 3_999_900, "y": 0, "out": [4_000_080, 0]},
+        {"x": 3_999_900, "y": 100},
+        {"x": 3_999_900, "y": 200, "in": [4_000_080, 200]}
+    ]);
+    let id = id_of(&s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = (path(&s, id), steps(&s));
+    // Removing the middle anchor puts both outward handles on the same segment.
+    let params = json!({"ids": [id.0], "plain": true, "points": [[3_999_900, 100]], "diameter": 20});
+    let error = s.execute("addon.pathtools.erase", &params).unwrap_err().to_string();
+    assert!(error.contains("coordinates out of range"), "{error}");
+    assert_eq!((path(&s, id), steps(&s)), (before, n));
+}
+
+#[test]
 fn a_long_sweep_does_not_make_packed_steps_refuse_a_stroke() {
     let mut s = session();
     // Three anchors lie on the packed steps. The 12,000 anchors beside them fall in sub-grid
@@ -182,6 +200,86 @@ fn inspect_reads_the_path_under_a_point() {
     assert!(v["radius"].is_null());
     assert!(s.execute("addon.pathtools.inspect", &json!({"id": r.0, "x": 1})).is_err());
     assert!(s.execute("addon.pathtools.inspect", &json!({"id": r.0, "x": 1, "y": 1, "tolerance": -1})).is_err());
+}
+
+/// Measure Closest Distance measures from the upper of two paths to the lower, whichever order they
+/// are named in, and shows the gap as the Measure & Inspect tool's measurement; the document does
+/// not change.
+#[test]
+fn closest_distance_measures_from_the_upper_path_and_shows_it() {
+    const C: &str = "addon.pathtools.closestDistance";
+    let mut s = session();
+    let mut rect = |x: i32, y: i32, w: i32, h: i32| {
+        let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap());
+        (id, id.0)
+    };
+    let ((lower, lower_id), (upper, upper_id)) = (rect(0, 0, 100, 100), rect(130, 20, 50, 40));
+    let ((far, _), (near, _)) = (rect(300, 200, 20, 20), rect(110, 0, 10, 10));
+    let ((_, across), (inside, _)) = (rect(90, 90, 40, 40), rect(5, 40, 10, 10));
+    select(&mut s, &[lower, upper]);
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let v = s.execute(C, &json!({})).unwrap();
+    let near_to = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9;
+    assert!(near_to(&v["distance"], 30.0) && near_to(&v["from"][0], 130.0) && near_to(&v["to"][0], 100.0), "{v}");
+    assert!(near_to(&v["dx"], -30.0) && near_to(&v["dy"], 0.0), "{v}");
+    assert_eq!(v["ids"], json!([upper_id, lower_id]));
+    assert_eq!(steps(&s), n, "no undo step");
+    assert!(*s.doc().unwrap().doc == *before, "the document changed");
+    assert_eq!(s.tool_id(), "measureInspect");
+    let shown = s.tool_options();
+    assert!(near_to(&shown["distance"], 30.0) && near_to(&shown["x"], 130.0), "{shown}");
+    for ids in [[lower_id, upper_id], [upper_id, lower_id]] {
+        assert_eq!(s.execute(C, &json!({ "ids": ids })).unwrap(), v);
+    }
+    // Outlines that cross are 0 apart, and a path inside the other is measured to its outline.
+    let v = s.execute(C, &json!({ "ids": [lower_id, across] })).unwrap();
+    assert_eq!(v["distance"], json!(0.0));
+    assert!(s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, Overlay::Measure { .. })), "a gap of 0 shows");
+    let v = s.execute(C, &json!({ "ids": [lower_id, inside.0] })).unwrap();
+    assert!(near_to(&v["distance"], 5.0), "{v}");
+    // Every member of a compound path counts: the nearer one is 10 pt away.
+    select(&mut s, &[far, near]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let v = s.execute(C, &json!({ "ids": [lower_id, compound.0] })).unwrap();
+    assert!(near_to(&v["distance"], 10.0), "{v}");
+    // Its farther member selected on its own is measured alone.
+    select(&mut s, &[lower, far]);
+    let v = s.execute(C, &json!({})).unwrap();
+    assert!(near_to(&v["distance"], 200.0_f64.hypot(100.0)), "{v}");
+    // One anchor counts as its point, and a path of 10,001 segments is refused.
+    let point = line(&mut s, &[(50.0, -20.0)], false);
+    let v = s.execute(C, &json!({ "ids": [lower_id, point.0] })).unwrap();
+    assert!(near_to(&v["distance"], 20.0), "{v}");
+    let shown = s.tool_options();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(point).unwrap().path_data_mut().unwrap().subpaths[0].anchors.clear();
+    let refused = s.execute(C, &json!({ "ids": [lower_id, point.0] })).unwrap_err().to_string();
+    assert!(refused.contains("a selected path has no anchors"), "{refused}");
+    assert_eq!(s.tool_id(), "measureInspect");
+    assert_eq!(s.tool_options(), shown);
+
+    let zigzag: Vec<(f64, f64)> = (0..10_002).map(|i| (f64::from(i) * 0.01, if i % 2 == 0 { 300.0 } else { 301.0 })).collect();
+    let long = line(&mut s, &zigzag, false);
+    let refused = s.execute(C, &json!({ "ids": [lower_id, long.0] })).unwrap_err().to_string();
+    assert!(refused.contains("more than 10000 segments"), "{refused}");
+    select(&mut s, &[inside]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let layer = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    select(&mut s, &[lower, upper, layer]);
+    refuses(
+        &mut s,
+        C,
+        &[
+            json!({}),
+            json!({ "ids": [lower_id] }),
+            json!({ "ids": [lower_id, lower_id] }),
+            json!({ "ids": [lower_id, upper_id, compound.0] }),
+            json!({ "ids": [lower_id, compound.0, near.0] }),
+            json!({ "ids": [lower_id, group.0] }),
+            json!({ "ids": [lower_id, 99999] }),
+            json!({ "ids": "all" }),
+        ],
+    );
 }
 
 #[test]
@@ -689,6 +787,111 @@ fn slice_commands_use_the_selected_compound_member() {
     assert_eq!(shape_of(&s, copy).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
 }
 
+/// Whether object `id` is a parametric shape whose slice is drawn open.
+fn slice_open(s: &Session, id: NodeId) -> Option<bool> {
+    vectorcraft_tools::addons::parametric_shape::read_drawn(s.doc().unwrap().doc.node(id).unwrap()).map(|d| d.slice_open)
+}
+
+#[test]
+fn an_open_slice_leaves_out_the_straight_edges_and_stays_open() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ellipse", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 0, "sliceEnd": 90, "sliceOpen": true}),
+        )
+        .unwrap();
+    let id = id_of(&r);
+    assert_eq!(r["shape"]["sliceOpen"], json!(true));
+    let drawn = path(&s, id);
+    let [arc] = drawn.subpaths.as_slice() else { panic!("one open path: {drawn:?}") };
+    let ends = (arc.anchors[0].p, arc.anchors[arc.anchors.len() - 1].p);
+    assert!(!arc.closed && ends.0.distance(Point::new(200.0, 120.0)) < 1e-6 && ends.1.distance(Point::new(250.0, 150.0)) < 1e-6, "{ends:?}");
+    // Moving, resizing, reversing and duplicating keep it open.
+    let n = steps(&s);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "width": 140})).unwrap();
+    s.execute("addon.pathtools.shape.reverseSlice", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(steps(&s), n + 3);
+    assert_eq!(slice_open(&s, id), Some(true));
+    let shape = shape_of(&s, id).unwrap();
+    assert_eq!((shape.width, shape.slice_start, shape.slice_end), (140.0, 90.0, 0.0));
+    let out = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({"ids": [id.0]})).unwrap();
+    let copy = NodeId(out["ids"][0].as_u64().unwrap());
+    assert_eq!(slice_open(&s, copy), Some(true));
+    assert!(!path(&s, copy).subpaths[0].closed);
+    // Off again: closed through the center. The same value makes no step.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": false})).unwrap();
+    assert!(path(&s, id).subpaths[0].closed);
+    let n = steps(&s);
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceOpen": false})).unwrap();
+    assert_eq!(steps(&s), n);
+    // Basic Shape makes the open copy whole, with its slice closed.
+    s.execute("addon.pathtools.shape.basicShape", &json!({"ids": [copy.0]})).unwrap();
+    assert_eq!((slice_open(&s, copy), path(&s, copy).anchor_count()), (Some(false), 4));
+    refuses(&mut s, "addon.pathtools.shape.set", &[json!({"id": id.0, "sliceOpen": "yes"}), json!({"id": id.0, "sliceOpen": null})]);
+}
+
+#[test]
+fn an_open_ring_slice_is_two_open_paths() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "ring", "center": [200, 150], "width": 100, "height": 100, "sliceStart": 0, "sliceEnd": 90, "sliceOpen": true}),
+        )
+        .unwrap();
+    let ring = path(&s, id_of(&r));
+    assert_eq!(ring.subpaths.iter().map(|sp| sp.closed).collect::<Vec<_>>(), [false, false]);
+}
+
+#[test]
+fn a_straight_open_slice_stays_a_shape_when_it_is_moved_turned_and_scaled() {
+    let mut s = session();
+    let r = s
+        .execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind": "rectangle", "center": [200, 150], "width": 100, "height": 60, "sliceStart": 330, "sliceEnd": 30, "sliceOpen": true}),
+        )
+        .unwrap();
+    let id = id_of(&r);
+    s.execute("object.move", &json!({"dx": 10, "dy": 20})).unwrap();
+    let shape = shape_of(&s, id).expect("moved, it is still the shape");
+    assert!(shape.center.distance(Point::new(210.0, 170.0)) < 1e-9, "{shape:?}");
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let shape = shape_of(&s, id).expect("turned and scaled, it is still the shape");
+    assert!((shape.width - 200.0).abs() < 1e-6 && (shape.height - 120.0).abs() < 1e-6, "{shape:?}");
+    // Made whole, it is the turned and scaled rectangle.
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 0, "sliceEnd": 0})).unwrap();
+    let b = path(&s, id).bounds().unwrap();
+    assert!((b.width() - 120.0).abs() < 1e-6 && (b.height() - 200.0).abs() < 1e-6, "{b:?}");
+    // The whole shape is closed and keeps the setting for its next slice.
+    assert!(path(&s, id).subpaths[0].closed);
+    assert_eq!(slice_open(&s, id), Some(true));
+    s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 90})).unwrap();
+    assert!(!path(&s, id).subpaths[0].closed);
+    refuses(&mut s, "addon.pathtools.shape.create", &[json!({"center": [50, 50], "sliceOpen": "yes"})]);
+}
+
+#[test]
+fn opening_a_slice_in_global_edit_keeps_the_matching_slice_a_shape() {
+    let mut s = session();
+    let slice = |s: &mut Session, x: i32| {
+        let params = json!({"kind": "ellipse", "center": [x, 100], "width": 80, "height": 80, "sliceStart": 0, "sliceEnd": 90});
+        id_of(&s.execute("addon.pathtools.shape.create", &params).unwrap())
+    };
+    let (a, b) = (slice(&mut s, 100), slice(&mut s, 250));
+    select(&mut s, &[a]);
+    let edit = s.execute("select.globalEdit", &json!({"size": true})).unwrap();
+    assert_eq!(edit["ids"], json!([a.0, b.0]));
+    s.execute("addon.pathtools.shape.set", &json!({"id": a.0, "sliceOpen": true})).unwrap();
+    assert!(!path(&s, b).subpaths[0].closed);
+    assert_eq!(slice_open(&s, b), Some(true));
+    let peer = shape_of(&s, b).unwrap();
+    assert!(peer.center.distance(Point::new(250.0, 100.0)) < 1e-6, "{peer:?}");
+}
+
 #[test]
 fn duplicate_and_reverse_slice_adds_the_other_part_above_each_shape_in_one_step() {
     let mut s = session();
@@ -901,6 +1104,48 @@ fn corner_set_cuts_live_corners_as_one_undo_step() {
     assert_eq!(steps(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!((path(&s, id), live(&s, id)), (plain, None));
+}
+
+/// Extending a path or sharpening a rounded corner is refused when it takes the path past the canvas,
+/// also on a path that is not selected.
+#[test]
+fn edits_of_an_unselected_path_keep_the_path_within_the_canvas() {
+    let mut s = session();
+    let open = line(&mut s, &[(3_999_800.0, 0.0), (3_999_900.0, 0.0)], false);
+    // The rounded tip is drawn inside the canvas, and the corner it is cut from lies outside.
+    let tip = line(&mut s, &[(3_999_890.0, 0.0), (3_999_990.0, 100.0), (3_999_890.0, 200.0)], true);
+    s.execute("addon.pathtools.cornerSet", &json!({"ids": [tip.0], "anchors": [1], "radius": 30})).unwrap();
+    s.execute("object.move", &json!({"dx": 15, "dy": 0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, n) = ((path(&s, open), path(&s, tip)), steps(&s));
+    for (command, params) in [
+        ("addon.pathtools.extend", json!({"id": open.0, "end": "end", "length": 200})),
+        ("addon.pathtools.cornerSet", json!({"ids": [tip.0], "anchors": [1], "radius": 1})),
+        ("addon.pathtools.cornerRemove", json!({"items": [{"id": tip.0, "anchors": [1]}]})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!(((path(&s, open), path(&s, tip)), steps(&s)), (before.clone(), n), "{command}");
+    }
+}
+
+/// A selected clipping group measures as its mask. An edit that bends a path it clips past the canvas
+/// is refused too.
+#[test]
+fn edits_of_a_clipped_path_keep_the_path_within_the_canvas() {
+    for (command, params) in [("addon.pathtools.smooth", json!({})), ("addon.pathtools.close", json!({"mode": "handles"}))] {
+        let mut s = session();
+        // The handle before the first anchor ends past the canvas, and only a closing segment follows it.
+        let anchors = json!([{"x": 3_999_800, "y": 0, "in": [4_001_000, 0]}, {"x": 3_999_999, "y": 50}, {"x": 3_999_999, "y": 300}]);
+        let clipped = id_of(&s.execute("path.create", &json!({"anchors": anchors})).unwrap());
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 3_999_700, "y": 0, "width": 50, "height": 50})).unwrap());
+        select(&mut s, &[clipped, mask]);
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        let (before, n) = (path(&s, clipped), steps(&s));
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("coordinates out of range"), "{command}: {error}");
+        assert_eq!((path(&s, clipped), steps(&s)), (before, n), "{command}");
+    }
 }
 
 #[test]
@@ -1580,6 +1825,131 @@ fn the_tangent_circle_tool_adding_points_draws_behind_the_selection() {
     let at = |id| st.doc.position(id).map(|(parent, index, _)| (parent, index));
     let (Some((p, c)), Some((q, o))) = (at(circle), at(other)) else { panic!("not placed") };
     assert!(p == q && c + 1 == o, "the circle is right behind the selected line: {c} and {o}");
+}
+
+/// The Tangent Circle tool draws on the current layer, also when Add Points to Existing Paths puts
+/// back a selection on another layer, and shows the warning of an anchor point that expands Live
+/// Corners.
+#[test]
+fn the_tangent_circle_tool_adding_points_keeps_the_layer_and_shows_the_warning() {
+    let mut s = session();
+    let selected = line(&mut s, &[(100.0, 280.0), (300.0, 280.0)], false);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    s.execute("object.setLiveShape", &json!({"radius": 40})).unwrap();
+    line(&mut s, &[(250.0, 20.0), (250.0, 200.0)], false);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let top = s.doc().unwrap().doc.layers[1].id;
+    select(&mut s, &[selected]);
+    s.execute("layer.setCurrent", &json!({"id": top.0})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    // The middle of the top right corner's curve, 40 pt from (160, 140), and the line beside it.
+    let reach = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = (160.0 + reach, 140.0 - reach);
+    let mut shown = vec![];
+    for (kind, x, y) in [(PointerKind::Down, x, y), (PointerKind::Up, x, y), (PointerKind::Down, 250.0, 86.0), (PointerKind::Up, 250.0, 86.0)] {
+        shown = s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    let st = s.doc().unwrap();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert_eq!((st.doc.layer_containing(circle), st.current_layer()), (Some(top), Some(top)));
+    assert_eq!(st.highlighted_rows(), [top]);
+    assert!(shown.iter().any(|r| matches!(r, crate::UiRequest::Status(w) if w.contains("Live Corners"))), "{shown:?}");
+}
+
+/// Add Points to Existing Paths splits a path just drawn on a locked artboard, and Draw Behind still puts the circle
+/// behind it: the selection put back keeps it editable.
+#[test]
+fn the_tangent_circle_tool_adding_points_splits_new_art_on_a_locked_artboard() {
+    let mut s = session();
+    let below = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    s.execute("artboard.setProps", &json!({"index": 0, "height": 120})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    assert!(s.doc().unwrap().selection.new_art.contains(&new));
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    let undo = steps(&s);
+    for (kind, x, y) in
+        [(PointerKind::Down, 150.0, 101.0), (PointerKind::Up, 150.0, 101.0), (PointerKind::Down, 200.0, 139.0), (PointerKind::Up, 200.0, 139.0)]
+    {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    assert_eq!((path(&s, new).anchor_count(), path(&s, below).anchor_count(), steps(&s)), (3, 3, undo + 1));
+    let st = s.doc().unwrap();
+    let order: Vec<NodeId> = st.doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert_eq!(order, [below, circle, new]);
+}
+
+/// A batch step that puts the selection back keeps only the art editable on a locked artboard that was new when the
+/// batch started. Anywhere else `restoredNewArt` is an unknown parameter.
+#[test]
+fn a_batch_restores_only_art_that_was_new_when_it_started() {
+    let mut s = session();
+    let old = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    let step = |id: NodeId| json!({"command": "select.set", "params": {"ids": [id.0], "restoredNewArt": [id.0]}});
+    let restore = |id: NodeId| {
+        let mut step = step(id);
+        step["restoredSelection"] = json!(true);
+        json!({"commands": [{"command": "select.none", "params": {}}, step]})
+    };
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.selection.objects.clone(), st.doc.is_editable(old), st.doc.is_editable(new))
+    };
+
+    for (command, params) in [("command.batch", json!({"commands": [step(new)]})), ("select.set", step(new)["params"].clone())] {
+        match s.execute(command, &params) {
+            Err(crate::EngineError::BadParams { cmd, msg }) => {
+                assert_eq!((cmd.as_str(), msg.as_str()), ("select.set", "unknown parameter `restoredNewArt`; the command takes: ids"));
+            }
+            other => panic!("{command}: {other:?}"),
+        }
+        assert_eq!(state(&s), (vec![new], false, true), "{command}");
+    }
+
+    s.execute("command.batch", &restore(new)).unwrap();
+    assert_eq!(state(&s), (vec![new], false, true));
+    // Other art fails the batch, and so does a malformed list before the first step runs: nothing is left of either.
+    let journaled = s.journal.len();
+    let refused = s.execute("command.batch", &restore(old)).unwrap_err().to_string();
+    assert!(refused.ends_with(&format!("object {} was not new art when the batch started", old.0)), "{refused}");
+    let mut malformed = restore(new);
+    malformed["commands"][1]["params"]["restoredNewArt"] = json!(["new"]);
+    let error = s.execute("command.batch", &malformed).unwrap_err();
+    assert!(matches!(&error, crate::EngineError::BadParams { cmd, .. } if cmd == "select.set"), "{error:?}");
+    assert_eq!((state(&s), s.journal.len()), ((vec![new], false, true), journaled));
+
+    // A type selection that adds to the current one restores nothing.
+    let adding = json!({"commands": [
+        {"command": "select.typePath", "params": {"ids": [new.0], "mode": "add", "restoredNewArt": [new.0]}, "restoredSelection": true}
+    ]});
+    let error = s.execute("command.batch", &adding).unwrap_err().to_string();
+    assert!(error.contains("unknown parameter `restoredNewArt`"), "{error}");
+}
+
+/// Revert keeps a document's id, but its art is no longer the art that was new when the batch started.
+#[test]
+fn a_batch_restores_no_new_art_after_a_revert() {
+    let mut s = session();
+    let dir = vectorcraft_testkit::TempDir::new("restored-new-art-revert");
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    s.execute("document.save", &json!({"path": dir.join("new.vectorcraft").to_string_lossy()})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [new.0], "name": "Changed after the save"})).unwrap();
+    assert!(s.doc().unwrap().selection.new_art.contains(&new));
+    let revert = json!({"commands": [
+        {"command": "file.revert", "params": {}},
+        {"command": "select.set", "params": {"ids": [new.0], "restoredNewArt": [new.0]}, "restoredSelection": true}
+    ]});
+    let refused = s.execute("command.batch", &revert).unwrap_err().to_string();
+    assert!(refused.ends_with(&format!("object {} was not new art when the batch started", new.0)), "{refused}");
 }
 
 #[test]

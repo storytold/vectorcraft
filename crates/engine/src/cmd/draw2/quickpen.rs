@@ -6,11 +6,10 @@ use vectorcraft_tools::quickpen::{self as qp, Piece, Stroke};
 
 use super::common::{path_kind, path_mut, point_entry, usize_opt, within_input_bound};
 use super::{
-    Color, Document, Node, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param,
-    switch_or,
+    Color, Document, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or,
 };
 use crate::cmd::f64_req;
-use crate::cmd::path::{compound_or_self, join_pair, join_step};
+use crate::cmd::path::{JoinKind, compound_or_self, join_pair, join_step};
 
 const C: &str = "path.quickPen";
 /// The most pieces one request takes.
@@ -73,9 +72,7 @@ fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<Open
         return Err(bad(C, "the path to connect is a guide"));
     }
     // The join removes the other path, and a group without its clipping path would clip to other art.
-    let compound = |id| d.parent_of(id).filter(|up| d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
-    let whole = compound(id).filter(|up| compound(from.0) != Some(*up));
-    if id != from.0 && [Some(id), whole].into_iter().flatten().any(|id| d.node(id).is_some_and(Node::is_clipping_path)) {
+    if d.join_takes_clipping_path(from.0, id) {
         return Err(bad(C, "the path to connect is a clipping path"));
     }
     if !d.is_editable(id) {
@@ -139,6 +136,7 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
     let to = connect(d, p, (id, si))?;
     let out = qp::build(&base, &pieces, closed);
     let top = compound_or_self(d, id);
+    let fit = s.swatch_fit(id);
     let draw = |d: &mut Document, out: SubPath| -> Result<()> {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
@@ -160,11 +158,13 @@ pub(super) fn quick_pen(s: &mut Session, p: &Value) -> Result<Value> {
                 qp::append(&mut out, &Piece { to, stroke: Stroke::Line, turn: qp::DEFAULT_TURN, flip: false });
             }
             draw(d, out)?;
-            sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), None)?]);
+            sel.set([join_pair(d, (id, si), (other, osi), (false, at_end), JoinKind::Keep)?]);
+            fit.refit(d);
             Ok(())
         })?,
         None => s.edit("Quick Pen", |d, sel| {
             draw(d, out)?;
+            fit.refit(d);
             sel.set([top]);
             Ok(())
         })?,
@@ -218,9 +218,11 @@ pub(super) fn quick_pen_length(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": id.0, "kind": kind, "length": piece.length }));
     }
     let top = compound_or_self(d, id);
+    let fit = s.swatch_fit(id);
     s.edit("Quick Pen", |d, sel| {
         let slot = path_mut(d, id)?.subpaths.get_mut(si).ok_or_else(|| crate::EngineError::Other("no such subpath".into()))?;
         *slot = out;
+        fit.refit(d);
         sel.set([top]);
         Ok(())
     })?;

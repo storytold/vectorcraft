@@ -26,7 +26,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
-| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a see-through placeholder, a frame with a cross, and is listed as a missing link, which can be relinked. A shape with such an image inside keeps its own fill under it. A color or see-through white given to the image is left off, with a warning. As for any linked image, a photo's orientation tag turns it |
+| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a see-through placeholder, a frame with a cross, and is listed as a missing link, which can be relinked. A shape with such an image inside keeps its own fill under it. A file with black-and-white or gray pixels takes the color and the see-through white the drawing gives it once it is read. A gray file with an alpha channel leaves off a process color with a warning and shows the picture in black when its white is see-through, or keeps its own look when its white is solid. A color file keeps its own colors. Files with a palette of grays and gray PSDs have pixels stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than black is left off. As for any linked image, a photo's orientation tag turns it |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. A black-and-white or gray picture takes the color the drawing gives it, black included, and Fill can change it. Its white is see-through when the lowest bit of the 16-bit number after the picture's size (Transparent) is set, and solid otherwise. A see-through picture without a color is black. A color other than black or white is left off, with a warning, when the picture has an alpha channel. An animated picture with a palette of grays keeps its file and its own look, with a warning when the drawing gives it a color other than black or a see-through white. Other pictures keep their own colors. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
@@ -42,7 +42,7 @@ Placed images are left out when the drawing neither holds nor names their file, 
 the file in the drawing is damaged or in a format VectorCraft does not read. A shape with such an image inside shows
 its own fill and stroke. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
-it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
+it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns for each 8 MB of its file. Tile fills nested more
 than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
 shape with a transform of its own or in a group or symbol with one, opens with a warning (see Provenance). So does one with text in
 it, whose size comes from the text's frame. Text on a path that has no usable path and no stored
@@ -134,16 +134,22 @@ the header. The resource fork is not read. A `FreeHand10` or `FreeHand11` text i
 file name does not make a file FreeHand, even when the checksum or the length is wrong.
 
 When a PICT frame is also present, the engine tries FreeHand first only for a supported
-block with a dictionary and a nonempty record list. If decoding fails within the input
-limit, it tries the PICT frame. Open and Place report the format that actually loaded.
-While acquiring a file, the engine stops at the first excess byte if a supported
+block with a dictionary and a nonempty record list. If decoding fails, it tries the PICT frame, except
+after an error about the memory. Open and Place report the format that actually loaded.
+Where a file is one chunk, while acquiring a file, the engine stops at the first byte past the input limit if a supported
 FreeHand block, dictionary or type list is still incomplete. A PICT frame alone
 cannot justify reading the remaining bytes in that case.
 
+`read` takes a whole file in memory. `read_parts` takes the first bytes of a file and a function that
+reads the file from an offset on, and decompresses the record stream as it reads it, so the compressed
+file is not held beside the records. When the `AGD` header is not in the first bytes, `read_parts` reads
+the whole file. Both take the same limits and give the same drawing. A file on disk that cannot be read
+any further ends `read_parts` with the text of the reader's error.
+
 ## Errors
 
-A file that cannot be opened returns one of these sentences, with no record index and no
-decompressor diagnostic:
+A file that is damaged, unsupported or past a limit returns one of these sentences, with no record
+index and no decompressor diagnostic:
 
 * `the FreeHand file is empty`
 * `the FreeHand file is cut off in the header`
@@ -161,6 +167,7 @@ decompressor diagnostic:
 * `the FreeHand file decompresses past the safety limit`
 * `the FreeHand file's data block runs past the end of the file`
 * `the FreeHand file is larger than can be read`
+* `there isn't enough memory to read the file`
 * `the FreeHand file claims more objects than can be read`
 * `the FreeHand file claims more path geometry than can be read`
 * `the FreeHand file claims more entries than can be read`
@@ -213,6 +220,16 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **The box of a placed image.** The four numbers after the transform are the left, the bottom, the
+  width and the height, in points before the transform (`Image::size` has the last two). For a color or
+  gray picture that is the whole picture at the resolution of its file. For a black-and-white (1-bit)
+  picture it can be the bounds of the black dots, without the white border around them. In the drawings
+  checked it was the bounds for the TIFF files of FreeHand 9 and MX, and the whole picture for those of
+  FreeHand 10. The record does not say which one it is, so `vectorcraft-import` compares the size of the
+  box in pixels with both. The box of one picture was as high as its dots and 7 pixels wider. The
+  dots began and ended on the first bit of a byte, and the box is taken to reach the end of the last
+  byte. A box that fits neither, or a file without a resolution, holds the whole picture. A linked picture
+  always fills its box whole.
 * **Paint of clipping shapes.** The first child of a `ClipGroup` has a style of its own. In version 8,
   9, 10 and MX drawings with a fill or a stroke there, the art inside leaves gaps that only that
   fill covers. The preview picture stored in a version 8 drawing shows both the fill and the whole
@@ -300,13 +317,23 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 
 ## Safety limits
 
-Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
+The limits below hold for each chunk of 8 MB of a file (`CHUNK_BYTES`, `Limits::for_chunks`), so a file of
+several chunks may have each total once for each of them, and a file has no limit of its own. The number of
+dictionary names, the length of a string and the nesting depth do not grow. The web build reads every file as one
+chunk, and so does the engine where the free memory is not known.
+
+The record stream, the records and the built drawing each take up to 2 GiB before they ask for more memory
+(`Limits::unasked`, `Limits::more_memory`). The engine then answers from the memory that is free, and asks from
+the first byte for a file past the input limit of one chunk. A drawing that needs more ends
+with an error that says so.
+
+These are the limits of one chunk. Every size is checked before it is allocated (`Limits`): 512 MiB of input, 256 MiB decompressed,
 1_000_000 records, 8_192 dictionary names, 16_000_000 cumulative list and property entries, 8_000_000 path nodes,
 8_000_000 cubic segments of built path geometry, 2_000_000 visits of objects while the drawing is built, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A large file may pass 256 MiB decompressed, up to 32
-times its compressed size and at most 2 GiB. A file of less than 8 MB may have one node and one
+times its compressed size and at most 2 GiB. A file may have at most one node and one
 segment for each of its bytes, or 2_000_000 when that is more. The web build and 32-bit builds
-read at most 64 MiB of input, 256 MiB decompressed, 2_000_000 path nodes and 2_000_000 segments. Memory grows with the bytes that are really there, and
+start from 64 MiB of input, 256 MiB decompressed, 2_000_000 path nodes and 2_000_000 segments. Memory grows with the bytes that are really there, and
 the pieces of stored pictures are read in place instead of being copied, except in version 8, whose
 stream is not compressed. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
@@ -337,8 +364,8 @@ allowance as large as the segment limit. Shapes past that allowance are left out
 The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
-kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory
-is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
+kept once; finding the copies compares at most 2 GiB. An image whose joined file cannot be
+allocated is left out with a warning. The engine decodes each file once, embeds a PNG, JPEG, GIF or WebP file that
 is not turned without copying it, and the images of
 one drawing share an allowance of decoded pixels (`IMAGE_BYTES`). An image past either budget is
 left out with a warning. So is one too large to be drawn at any size, and one that is drawn at a reduced

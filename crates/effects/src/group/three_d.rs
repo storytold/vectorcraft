@@ -250,7 +250,8 @@ pub(crate) fn ends_paths_only(n: &Node) -> bool {
 
 /// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
 /// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
-/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+/// and in a symbol instance without geometry effects of its own ([`crate::reshape::has_own_effects_art`]),
+/// which those effects leave live unless they reshape its art ([`super::reaches_instances`]).
 pub fn keeps_members_three_d(n: &Node) -> bool {
     let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
     live || is_container(n) && !reshapes_three_d_members(n)
@@ -283,6 +284,27 @@ pub fn reshapes_three_d_members(n: &Node) -> bool {
 
 fn has_three_d(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
+}
+
+/// Is `n` a group or layer that only holds its members: [`holds_or_clips_members`], and no clip group or
+/// clipping layer?
+pub fn only_holds_members(n: &Node) -> bool {
+    !n.clips() && holds_or_clips_members(n)
+}
+
+/// Is `n` a group or layer that draws its members as they are, whole or inside its clipping path: no compound
+/// shape or Shaper group, and one without a Pathfinder effect, a fill or stroke of its own that paints, crop
+/// marks around its whole art or a Vector Halftone?
+pub fn holds_or_clips_members(n: &Node) -> bool {
+    is_container(n) && !n.is_compound_shape() && n.extras().shaper.is_none() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n)
+}
+
+/// Does `n`, a group or layer that only holds its members ([`only_holds_members`]), draw as the solids that a
+/// 3D effect of its own builds from them? The solids of type with a fill or stroke of its own that paints
+/// have the paint of those alone, without that of its characters ([`crate::solids::solid_paints`]). An effect
+/// that builds nothing leaves the members as they are, and a Vector Bevel draws in place of the solids.
+pub fn draws_member_solids(doc: &Document, n: &Node) -> bool {
+    has_three_d(n) && only_holds_members(n) && !crate::has_vector_bevel(n) && crate::bake::builds_three_d_art(Some(doc), n)
 }
 
 /// Does `n` have crop marks around its whole art ([`crate::has_outer_crop_marks`]) or a Vector Halftone,
@@ -362,6 +384,28 @@ fn draw_members(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom>
         draw(doc, Arc::make_mut(c), faces)?;
     }
     Ok(())
+}
+
+/// Replace the 3D effects of the members of `art`, the group of art that a symbol instance without geometry
+/// effects of its own places, by the art they draw, as [`draw_members`] does for those of a group, so that
+/// the effects around the instance reshape that art. They stay where members keep theirs ([`State::kept`]).
+/// `false`, with `art` drawn in part, when what they draw has no room.
+#[must_use]
+pub(crate) fn draw_placed_three_d(doc: &Document, art: &mut Node) -> bool {
+    let state = STATE.get();
+    if state.kept || !art_members(art).any(|c| holds_three_d(c)) || draw_members(doc, art, state.paths_only).is_ok() {
+        return true;
+    }
+    note_members_left();
+    false
+}
+
+/// Replace the 3D effects left in `art`, what [`crate::reshape`] made of a symbol instance in perspective, by
+/// the art they draw on the page. The projection leaves them, as they build from what the plane draws. A
+/// member whose art has no room keeps its effect.
+pub fn draw_three_d_on_page(doc: &Document, art: &mut Node) {
+    start_count();
+    let _fits = draw_placed_three_d(doc, art);
 }
 
 /// [`draw_members`] for `n` itself, a member that [`holds_three_d`].

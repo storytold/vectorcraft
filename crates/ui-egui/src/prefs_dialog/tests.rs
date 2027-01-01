@@ -147,6 +147,24 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A tool's settings are saved together: a refused value leaves the others as they were, in the preferences in use and in
+/// those the host writes, and asks for no save.
+#[test]
+fn a_refused_setting_of_a_tool_saves_none_of_them() {
+    let mut a = app();
+    a.prefs_changed = false;
+    let before = (a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step);
+    let written = a.ui.engine_prefs.clone();
+    let values = |step: f64| json!({"rotationAngleTicks": true, "rotationTickStep": step}).as_object().cloned().unwrap();
+    assert!(save(&mut a, values(0.0)).is_err());
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), before);
+    assert_eq!(a.ui.engine_prefs, written);
+    assert!(!a.prefs_changed);
+    save(&mut a, values(20.0)).unwrap();
+    assert_eq!((a.session.prefs.rotation_angle_ticks, a.session.prefs.rotation_tick_step), (true, 20.0));
+    assert!(a.prefs_changed, "the host is asked to save them");
+}
+
 /// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
 /// it back.
 #[test]
@@ -301,6 +319,166 @@ fn set_in_window(a: &mut VectorcraftApp, key: &str, value: craft::ui::patterns::
     a.prefs = Some(w);
 }
 
+/// What's New opens Preferences at a setting. A window that is open goes to its page and keeps the edits in it.
+#[test]
+fn opening_at_a_setting_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    assert!(open_at(&mut a, "rotationLevelGuides").is_ok());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "alignPushTogether"), json!(true), "the edit is still in the window");
+    assert!(!a.session.prefs.align_push_together, "and not applied");
+}
+
+#[test]
+fn opening_at_a_hidden_setting_leaves_the_window_alone() {
+    let mut a = app();
+    let key = "hostSaveInPlace";
+    let error = format!("Preferences has no setting {key}");
+    assert_eq!(open_at(&mut a, key), Err(error.clone()));
+    assert!(a.prefs.is_none());
+
+    open(&mut a, Some("General"));
+    assert_eq!(open_at(&mut a, key), Err(error));
+    assert_eq!(page(&a), Some("General"));
+}
+
+/// Preferences opened at a setting far down its page scrolls to the setting's row.
+#[test]
+fn opening_at_a_setting_scrolls_to_its_row() {
+    let label = spec("rotationLevelGuides").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    assert!(open_at(&mut panel.app(), "rotationLevelGuides").is_ok());
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+}
+
+/// `edit.preferences` with a setting shows its page with the keyboard focus on its control, which the search field has
+/// otherwise.
+#[test]
+fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
+}
+
+/// A page given by the command or by the `__category` field, also the page of the setting itself, cancels a move to a
+/// setting that no pass has shown yet.
+#[test]
+fn a_given_page_cancels_queued_focus_on_a_setting() {
+    use craft::ui::contract::Role;
+    for by_field in [false, true] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.frame();
+        panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+        if by_field {
+            set_field(&mut panel.app(), "__category", json!("General")).unwrap();
+        } else {
+            panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
+        }
+        for _ in 0..60 {
+            panel.frame();
+        }
+        assert_eq!(page(&panel.app()), Some("General"), "by field: {by_field}");
+        assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON), "by field: {by_field}");
+    }
+}
+
+/// A dimmed setting scrolls into view and takes no focus.
+#[test]
+fn the_command_shows_a_dimmed_setting_without_the_focus() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showToolTips", "value": false})).unwrap();
+    let label = spec("showToolCards").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "showToolCards"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+    assert!(!panel.focused(label));
+}
+
+#[test]
+fn the_command_refuses_a_setting_it_cannot_show() {
+    let mut a = app();
+    for params in [
+        json!({"setting": "nothing"}),
+        json!({"setting": "hostSaveInPlace"}),
+        json!({"setting": 7}),
+        json!({"setting": "keyboardIncrement", "category": "General"}),
+        json!({"settting": "keyboardIncrement"}),
+        json!({"category": "nothing"}),
+        json!({"category": false}),
+        json!(["keyboardIncrement"]),
+    ] {
+        assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
+        assert!(!is_open(&a), "{params}");
+    }
+}
+
+/// The command goes to a page or a setting of a window that is open and keeps the edits in it. A given page or setting
+/// clears the search. A refused call leaves the window as it is.
+#[test]
+fn the_command_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    for (params, shown, search) in [
+        (json!({"category": "units"}), "Units", ""),
+        (json!({"setting": "rotationLevelGuides"}), "Smart Guides", ""),
+        (json!({}), "Smart Guides", "rulers"),
+    ] {
+        set_field(&mut a, "__search", json!("rulers")).unwrap();
+        a.run("edit.preferences", params.clone()).unwrap();
+        assert_eq!(page(&a), Some(shown), "{params}");
+        assert_eq!(field(&a, "__search"), json!(search), "{params}");
+        assert_eq!(field(&a, "alignPushTogether"), json!(true), "{params}");
+    }
+    assert!(a.run("edit.preferences", json!({"category": "nothing"})).is_err());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "__search"), json!("rulers"));
+}
+
+/// A pick in the command search turns on or off only check boxes that no other setting dims and that act at once. With
+/// every check box off and no unit in picas, each check box that is dimmed, or whose help says that it applies at the
+/// next start, is one that opens its page instead.
+#[test]
+fn a_check_box_that_may_not_act_does_not_flip_from_the_search() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let off: Vec<(String, Value)> = switches().map(|(spec, ..)| (spec.key.to_string(), json!(false))).collect();
+    set_fields(&mut a, &off).unwrap();
+    let next_start = model::applies_at_start();
+    let mut waits = |key: &str| row_state(&mut a, key).is_some_and(|(enabled, help)| !enabled || help.is_some_and(|help| help.contains(&next_start)));
+    let waiting: Vec<&str> = switches().map(|(spec, ..)| spec.key).filter(|key| waits(key)).collect();
+    for key in ["showToolCards", "invertTextSelection", "lowLatencyDrawing"] {
+        assert!(waiting.contains(&key), "{key}: {waiting:?}");
+    }
+    let flipped: Vec<&&str> = waiting.iter().filter(|key| flips(key)).collect();
+    assert!(flipped.is_empty(), "{flipped:?}");
+    assert!(flips("showToolTips") && !flips("touchWorkspace") && !flips("keyboardIncrement"));
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
@@ -310,7 +488,7 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     use craft::ui::runtime::env::UnitKind;
     use vectorcraft_engine::cmd::prefscmds::PrefKind;
     let listed: Vec<&str> = controls::numbers().collect();
-    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.key != "uiScaling") {
+    for s in PREF_SPECS.iter().filter(|s| matches!(s.kind, PrefKind::Num { .. }) && s.control.place().is_none() && s.key != "uiScaling") {
         assert!(listed.contains(&s.key), "`{}` has its decimals", s.key);
     }
     let mut a = app();
@@ -345,7 +523,10 @@ fn number_rows_show_their_own_decimals_and_keep_untouched_values() {
     assert_eq!(a.session.prefs.to_json(), saved, "focus alone changes no value");
 
     set_field(&mut a, "keyHoldDelay", json!(0.25)).unwrap();
-    set_field(&mut a, "selectionTolerance", json!(42.0)).unwrap();
+    // OK checks the draft too: `ui.dialog.set` refuses this number, and a preferences file can hold it.
+    assert!(set_field(&mut a, "selectionTolerance", json!(42.0)).is_err());
+    assert_eq!(field(&a, "selectionTolerance"), saved["selectionTolerance"]);
+    a.prefs.as_mut().unwrap().draft.set("selectionTolerance", &42.0);
     assert!(confirm(&mut a).is_err());
     assert!(is_open(&a));
     assert_eq!(a.session.prefs.to_json(), saved, "a refused value leaves the other edit unapplied");
@@ -418,7 +599,8 @@ fn automatic_render_threads_is_a_box_over_the_threads_field() {
     reset_section(&mut a, "Performance");
     assert_eq!(threads_rows(&mut a), (true, false, in_use), "Reset Section turns Automatic back on");
 
-    set_field(&mut a, "renderThreads", json!(65)).unwrap();
+    assert!(set_field(&mut a, "renderThreads", json!(65)).is_err());
+    a.prefs.as_mut().unwrap().draft.set("renderThreads", &65);
     assert!(confirm(&mut a).is_err());
     assert_eq!(a.session.prefs.render_threads, -1);
     assert!(a.run("prefs.set", json!({"key": "renderThreads", "value": -2})).is_err());
@@ -552,7 +734,7 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
         "cmdRulerDragArtboardGuides",
     ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
-    labels.push(controls::AUTO_THREADS_LABEL);
+    labels.extend([controls::AUTO_THREADS_LABEL, controls::TITLE_BAR_LABEL]);
     for mac in [true, false] {
         for key in keys {
             let label = controls::modifier_label(key, mac).expect("a label");
@@ -1060,25 +1242,113 @@ fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() 
     );
 }
 
+/// What User Interface › Title Bar shows: the id of its choice and its help.
+fn title_bar_row(a: &mut VectorcraftApp) -> (String, String) {
+    use craft::ui::patterns::preferences::RowKind;
+    built_row(a, controls::TITLE_BAR_KEY, |r| match &r.kind {
+        RowKind::Choice { value, options, .. } => {
+            let ids: Vec<&str> = options.iter().filter_map(|o| o.value().copied()).collect();
+            assert_eq!(ids, ["automatic", "system", "app"]);
+            (value.to_string(), r.help.unwrap_or_default().to_string())
+        }
+        _ => panic!("Title Bar is a choice"),
+    })
+}
+
+/// Title Bar reads the two saved preferences, System winning as at startup, and each choice sets both. Opening the
+/// window and applying it without an edit writes neither, and the note says what Automatic does on this desktop.
+#[test]
+fn title_bar_is_one_choice_over_the_two_saved_preferences() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let saved = |a: &VectorcraftApp| (a.session.prefs.system_title_bar, a.session.prefs.app_title_bar);
+    let mut a = app();
+    assert_eq!(saved(&a), (false, false), "Automatic is the default");
+    for (stored, shown) in [((false, false), "automatic"), ((true, false), "system"), ((false, true), "app"), ((true, true), "system")] {
+        a.run("prefs.set", json!({"values": {"systemTitleBar": stored.0, "appTitleBar": stored.1}})).unwrap();
+        open(&mut a, Some("User Interface"));
+        assert_eq!(title_bar_row(&mut a).0, shown, "{stored:?}");
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored, "OK without an edit");
+    }
+    for (choice, stored) in [("app", (false, true)), ("system", (true, false)), ("automatic", (false, false))] {
+        open(&mut a, Some("User Interface"));
+        set_in_window(&mut a, controls::TITLE_BAR_KEY, PrefValue::Choice(choice.into()));
+        assert_eq!(title_bar_row(&mut a).0, choice);
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored, "{choice}");
+    }
+
+    a.run("prefs.set", json!({"values": {"systemTitleBar": true, "appTitleBar": true}})).unwrap();
+    open(&mut a, Some("User Interface"));
+    reset_section(&mut a, "User Interface");
+    assert_eq!(title_bar_row(&mut a).0, "automatic", "Reset Section");
+    for (keeps, note) in
+        [(true, "On this desktop, Automatic uses the desktop's title bar."), (false, "On this desktop, Automatic uses VectorCraft's title bar.")]
+    {
+        a.desktop_keeps_frame = keeps;
+        let help = title_bar_row(&mut a).1;
+        assert!(help.starts_with(&format!("{note}\nApplies the next time VectorCraft starts.")), "{help}");
+    }
+    confirm(&mut a).unwrap();
+    assert_eq!(saved(&a), (false, false), "Reset Section clears both saved preferences");
+}
+
+#[test]
+fn rejected_title_bar_edits_leave_both_preferences_unchanged() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    let saved = |a: &VectorcraftApp| (a.session.prefs.system_title_bar, a.session.prefs.app_title_bar);
+    let stored = (true, true);
+    a.run("prefs.set", json!({"values": {"systemTitleBar": stored.0, "appTitleBar": stored.1}})).unwrap();
+    for invalid in [PrefValue::Choice("unknown".into()), PrefValue::Text("automatic".into())] {
+        open(&mut a, Some("User Interface"));
+        set_in_window(&mut a, controls::TITLE_BAR_KEY, invalid);
+        assert_eq!((field(&a, "systemTitleBar"), field(&a, "appTitleBar")), (json!(stored.0), json!(stored.1)));
+        assert_eq!(saved(&a), stored);
+        confirm(&mut a).unwrap();
+        assert_eq!(saved(&a), stored);
+    }
+}
+
+/// Where Title Bar shows, Preferences search also finds it by either old key or label. Windows keeps the System Title
+/// Bar box.
+#[test]
+fn title_bar_takes_the_place_of_the_two_boxes() {
+    use craft::i18n::Folder;
+    use craft::i18n::matcher::Matcher;
+    use craft::ui::patterns::preferences::matches;
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    let shown = [controls::TITLE_BAR_KEY, "systemTitleBar", "appTitleBar"].map(|key| row_state(&mut a, key).is_some());
+    let choice = cfg!(not(any(target_os = "macos", target_os = "windows")));
+    assert_eq!(shown, [choice, cfg!(target_os = "windows"), false]);
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let words = model::keywords_in(de, controls::TITLE_BAR_KEY, controls::TITLE_BAR_LABEL);
+    for key in ["systemTitleBar", "appTitleBar"] {
+        let label = spec(key).expect("a preference").label;
+        let german = crate::i18n::tr(de, label);
+        assert_ne!(german, label, "German translates it");
+        for query in [key, label, german] {
+            assert!(matches(&Matcher::new(&Folder::new("de"), query), "", words, ""), "{query}: {words}");
+        }
+    }
+}
+
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
 /// not show is skipped.
 #[test]
 fn dimmed_rows_follow_the_settings_they_depend_on() {
-    // Title bars: the environment variable chooses the frame; System Title Bar takes precedence over the app's.
-    for (from_env, system) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut a = app();
-        a.titlebar_from_env = from_env;
-        open(&mut a, Some("User Interface"));
-        set_field(&mut a, "systemTitleBar", json!(system)).unwrap();
-        if let Some((enabled, help)) = row_state(&mut a, "appTitleBar") {
-            let label = format!("variable {from_env}, system {system}");
-            assert_eq!(enabled, !from_env && !system, "app title bar: {label}");
-            // The note, not the setting's sentence, which names the variable too.
-            let note = help.is_some_and(|h| h.contains("VECTORCRAFT_TITLEBAR environment variable"));
-            assert_eq!(note, from_env, "app title bar note: {label}");
-        }
-        if let Some((enabled, _)) = row_state(&mut a, "systemTitleBar") {
-            assert_eq!(enabled, !from_env, "system title bar: variable {from_env}");
+    // Title bars: the environment variable chooses the frame, and the note under the row names it.
+    for from_env in [None, Some("VECTORCRAFT_TITLEBAR"), Some("CRAFT_TITLEBAR")] {
+        for key in [controls::TITLE_BAR_KEY, "systemTitleBar"] {
+            let mut a = app();
+            a.titlebar_from_env = from_env;
+            open(&mut a, Some("User Interface"));
+            let (enabled, help) = built_row(&mut a, key, |r| (r.enabled, r.help.unwrap_or_default().to_string()));
+            assert_eq!(enabled, from_env.is_none(), "{key}: {from_env:?}");
+            // The note, not the setting's sentence, which can name the variable too.
+            let named = help.strip_prefix("The ").and_then(|h| h.split_once(" environment variable chooses")).map(|(name, _)| name);
+            assert_eq!(named, from_env, "{key}: {help}");
         }
     }
     // A switch row, the setting it depends on, and the values that enable it.
@@ -1402,14 +1672,29 @@ fn a_search_result_shows_the_icon_of_what_it_opens() {
     assert_eq!(icon("exportForScreensExtended"), Some("dc-export-for-screens"));
 }
 
+/// Puts a Keyboard Increment outside its range in the open window's draft. The field and `ui.dialog.set` do not let one
+/// in, so the window meets it when it applies its changes.
+fn hold_a_refused_increment(panel: &crate::tests::panel_harness::Panel) {
+    panel.app().prefs.as_mut().expect("open").draft.set("keyboardIncrement", &-5.0);
+}
+
+/// Preferences is still open, says that it does not take the Keyboard Increment, and did not save it.
+fn assert_kept_open_with_the_reason(panel: &crate::tests::panel_harness::Panel) {
+    let a = panel.app();
+    let window = a.prefs.as_ref().expect("the window stays open");
+    let reason = window.state.error.as_deref();
+    assert!(reason.is_some_and(|reason| reason.contains("keyboardIncrement")), "the window says why: {reason:?}");
+    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
+}
+
 /// A change that Preferences cannot apply keeps the window open, and the panel does not open.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_to_a_panel() {
-    let mut panel = searching_for_the_repeater_option(json!(-5.0));
+    let mut panel = searching_for_the_repeater_option(json!(7.0));
+    hold_a_refused_increment(&panel);
     panel.click("Open Repeater");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert!(!crate::panel_docking::showing(&a.ui, "repeater"));
 }
 
@@ -2151,16 +2436,32 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     assert!(on(&a), "the person's click");
 }
 
-/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
-/// space in its name, or where `setup` found no command.
+/// A folder for the agents of one test, removed when dropped: keep it while the app is used.
 #[cfg(not(target_arch = "wasm32"))]
-fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
-    use craft::automation::agents::{AgentSettings, AgentSwitch};
+fn agent_folder() -> vectorcraft_testkit::TempDir {
+    vectorcraft_testkit::TempDir::new("prefs-agent-setup")
+}
+
+/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
+/// space in its name, or where `problem` says why there is no command. The default agent folder is `folder`.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>, folder: &std::path::Path) -> VectorcraftApp {
+    with_agent_setup_settings(services, problem, folder, craft::automation::agents::AgentSettings::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup_settings(
+    services: Services,
+    problem: Option<crate::agents::SetupProblem>,
+    folder: &std::path::Path,
+    settings: craft::automation::agents::AgentSettings,
+) -> VectorcraftApp {
+    use craft::automation::agents::AgentSwitch;
     let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
     let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
     let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
-    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
-        .with_default_folder(None)
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings, save)
+        .with_default_folder(Some(folder.to_path_buf()))
         .with_connect_agents(true)
         .with_setup(setup);
     let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
@@ -2181,7 +2482,8 @@ fn says(a: &mut VectorcraftApp, line: &str) -> bool {
 #[test]
 fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     use egui::accesskit::Role;
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     let (_, copy_command) = the_control(&mut a, "Copy Setup Command", Role::Button);
     let tree = settled_tree(&mut a);
     let shown = tree.nodes.iter().find(|(_, n)| n.label() == Some("Setup Command")).and_then(|(_, n)| n.value()).unwrap_or_default();
@@ -2194,11 +2496,35 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
     click_at(&mut a, copy_json);
     let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
-    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    let args: Vec<&str> = json["mcpServers"]["vectorcraft"]["args"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let ["mcp", "--automation-read-root", read, "--automation-write-root", write] = args[..] else { panic!("{args:?}") };
+    for folder in [read, write] {
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), std::fs::canonicalize(&*agents).unwrap());
+    }
     assert!(says(&mut a, "JSON configuration copied."));
 
     let w = a.prefs.as_ref().unwrap();
     assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_leave_the_clipboard_when_a_folder_disappears() {
+    use egui::accesskit::Role;
+    for button in ["Copy Setup Command", "Copy JSON Configuration"] {
+        let read = tempfile::tempdir().unwrap();
+        let write = tempfile::tempdir().unwrap();
+        let mut settings = craft::automation::agents::AgentSettings::default();
+        settings.read_root = read.path().to_str().unwrap().to_owned();
+        settings.write_root = write.path().to_str().unwrap().to_owned();
+        let mut a = with_agent_setup_settings(crate::tests_sysclip::fake_clipboard_services(), None, read.path(), settings);
+        assert!(a.copy_text_now("Older words").unwrap());
+        let (_, copy) = the_control(&mut a, button, Role::Button);
+        write.close().unwrap();
+        click_at(&mut a, copy);
+        assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"), "{button}");
+        assert!(says(&mut a, crate::agents::SetupProblem::NoFolders.text()), "{button}");
+    }
 }
 
 /// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.
@@ -2207,13 +2533,14 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
 fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
     use egui::accesskit::Role;
     let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
-    let mut a = with_agent_setup(refusing, None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(refusing, None, &agents);
     let (_, copy) = the_control(&mut a, "Copy Setup Command", Role::Button);
     click_at(&mut a, copy);
     assert!(says(&mut a, "Couldn't copy to the system clipboard: "));
     assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"));
 
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     settled_tree(&mut a);
     let ctx = a.ui_ctx.clone().expect("a window context");
     let control = json!({"control": {"name": "Copy Setup Command", "role": "Button"}});
@@ -2230,7 +2557,8 @@ fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_install_without_the_tool_offers_no_setup_command() {
-    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli));
+    let agents = agent_folder();
+    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli), &agents);
     let tree = settled_tree(&mut a);
     assert!(names(&tree).iter().all(|name| !name.starts_with("Copy Setup") && !name.starts_with("Copy JSON")));
     assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
@@ -2258,7 +2586,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
     for (services, line) in
         [(crate::tests_sysclip::fake_clipboard_services(), "Setup command copied."), (refusing, "Couldn't copy to the system clipboard: ")]
     {
-        let mut panel = Panel::new(with_agent_setup(services, None), |app, ui| app.ui(ui));
+        let agents = agent_folder();
+        let mut panel = Panel::new(with_agent_setup(services, None, &agents), |app, ui| app.ui(ui));
         panel.exact_window(egui::vec2(560.0, 480.0));
         settle(&mut panel);
         panel.reveal("Copy Setup Command");
@@ -2281,7 +2610,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
 #[test]
 fn the_agent_setup_is_set_apart_from_the_settings() {
     use craft::ui::contract::Role;
-    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None), |app, ui| app.ui(ui));
+    let agents = agent_folder();
+    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None, &agents), |app, ui| app.ui(ui));
     panel.exact_window(egui::vec2(1100.0, 800.0));
     panel.frame();
     panel.frame();
@@ -2650,13 +2980,6 @@ fn preferences_footer_steps_through_the_categories() {
 
 /// The texts one frame of the whole app paints.
 fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
-    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
     let ctx = a.ui_ctx.clone().expect("a window context");
     let raw = egui::RawInput {
         time: Some(ctx.input(|i| i.time) + 0.1),
@@ -2665,9 +2988,7 @@ fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
         ..Default::default()
     };
     let out = crate::testing::app_frame(a, &ctx, raw);
-    let mut texts = Vec::new();
-    out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
-    texts
+    crate::testing::labels::text_shapes(&out).into_iter().map(|(text, _)| text.galley.text().to_string()).collect()
 }
 
 /// The four folder rows, each with its page and its label.
@@ -2761,6 +3082,108 @@ fn a_typed_folder_is_saved() {
         assert_eq!(a.session.prefs.to_json()[key], json!(typed), "{key}: OK saves it");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A folder that injected input typed is confined, also when the person's Tab puts it in the row.
+#[test]
+fn apply_confines_a_folder_typed_during_an_automated_pass() {
+    for person_tabs in [false, true] {
+        apply_a_folder_automation_typed(person_tabs);
+    }
+}
+
+/// Apply on a folder outside the roots that injected input typed, left with the person's Tab or an injected one, and then
+/// on the person's folder.
+fn apply_a_folder_automation_typed(person_tabs: bool) {
+    use egui::accesskit::{Action, Role};
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let (a, _picker) = with_picker("File Handling");
+    let base = temp_folder("automated-folder-input");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    let mine = base.join("mine");
+    for dir in [&root, &outside, &mine] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let roots = AutomationRoots::new(&[&root], &[&root]).unwrap();
+    let mut a = a.with_automation_roots(roots);
+    let key = "templatesFolder";
+    let before = a.session.prefs.to_json()[key].clone();
+    let (_, input) = folder_row(&mut a, key, "Templates Folder");
+    act(&mut a, input, Action::Focus);
+    let outside = outside.to_string_lossy().into_owned();
+    a.ui.answering_control = true;
+    app_tree(&mut a, vec![egui::Event::Text(outside.clone())]);
+    a.ui.answering_control = !person_tabs;
+    // The text waits in the field: frames without input do not commit it.
+    for _ in 0..3 {
+        app_tree(&mut a, vec![]);
+    }
+    app_tree(
+        &mut a,
+        vec![egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+    );
+    settled_tree(&mut a);
+    a.ui.answering_control = false;
+    assert_eq!(field(&a, key), json!(outside));
+
+    let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+    act(&mut a, apply, Action::Click);
+    assert_eq!(a.session.prefs.to_json()[key], before);
+    assert_eq!(field(&a, key), json!(outside));
+    let error = a.prefs.as_ref().unwrap().state.error.as_deref().unwrap();
+    assert!(error.contains("outside the write root"), "{error}");
+
+    let mine = mine.to_string_lossy().into_owned();
+    set_field(&mut a, key, json!(mine)).unwrap();
+    let (apply, _) = the_control(&mut a, "Apply", Role::Button);
+    act(&mut a, apply, Action::Click);
+    assert_eq!(a.session.prefs.to_json()[key], json!(mine));
+    assert_eq!(a.prefs.as_ref().unwrap().state.error, None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A folder that automation gave stays confined while the person leaves it alone. Once the person picks a folder in the
+/// row, also the same one, the row is theirs until automation sets it again.
+#[test]
+fn a_folder_the_person_picks_after_automation_gave_it_is_theirs() {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let base = temp_folder("given-then-picked");
+    let [root, given, other] = ["root", "given", "other"].map(|name| base.join(name));
+    for dir in [&root, &given, &other] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let (given, other) = (text(&given), text(&other));
+    let key = "templatesFolder";
+    for picks in [vec![], vec![given.as_str()], vec![other.as_str(), given.as_str()]] {
+        let (a, picker) = with_picker("File Handling");
+        let mut a = a.with_automation_roots(AutomationRoots::new(&[&root], &[&root]).unwrap());
+        let before = a.session.prefs.to_json()[key].clone();
+        let give = |a: &mut VectorcraftApp| {
+            a.ui.answering_control = true;
+            set_field(a, key, json!(given)).unwrap();
+            a.ui.answering_control = false;
+        };
+        give(&mut a);
+        let (browse, _) = folder_row(&mut a, key, "Templates Folder");
+        for pick in picks.iter().copied() {
+            act(&mut a, browse, egui::accesskit::Action::Click);
+            picker.answer(&[pick]);
+            settled_tree(&mut a);
+        }
+        assert_eq!(field(&a, key), json!(given), "{picks:?}");
+        let (apply, _) = the_control(&mut a, "Apply", egui::accesskit::Role::Button);
+        act(&mut a, apply, egui::accesskit::Action::Click);
+        let saved = a.session.prefs.to_json()[key].clone();
+        assert_eq!(saved, if picks.is_empty() { before } else { json!(given) }, "{picks:?}");
+
+        give(&mut a);
+        assert!(a.prefs.as_ref().unwrap().given_folders[key].contains(&given), "{picks:?}: automation set the row again");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
@@ -3509,12 +3932,12 @@ fn warn_type_over_artboard_edge_turns_the_export_warning_on_and_off() {
 /// A change that Preferences cannot apply keeps the window open, and a panel that is not in view stays closed.
 #[test]
 fn a_refused_change_keeps_the_window_open_when_a_result_leads_elsewhere() {
-    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(-5.0));
+    let mut panel = searching_for("wireframesTraceStrokesAsLines", json!(7.0));
+    hold_a_refused_increment(&panel);
     let before = crate::panel_docking::showing(&panel.app().ui, "threeD");
     panel.click("Open 3D and Materials");
+    assert_kept_open_with_the_reason(&panel);
     let a = panel.app();
-    assert!(is_open(&a));
-    assert!(a.prefs.as_ref().is_some_and(|w| w.state.error.is_some()), "the window says why");
     assert_eq!(crate::panel_docking::showing(&a.ui, "threeD"), before);
 }
 
@@ -3546,6 +3969,18 @@ fn a_result_whose_dialog_needs_a_document_is_dimmed_without_one() {
     };
     assert!(row(true));
     assert!(!row(false));
+}
+
+/// The log has the keys of the saved preferences that can't be read and how many entries each left out, without the
+/// names the user gave them.
+#[test]
+fn the_log_of_unread_preferences_has_no_names_of_entries() {
+    let unread = |key: &str, entries: &[&str]| vectorcraft_engine::UnreadPreference {
+        key: key.into(),
+        entries: entries.iter().map(|e| (*e).to_string()).collect(),
+    };
+    let log = runtime::unread_preferences_log(&[unread("printPresets", &["Client", "Proof"]), unread("lockGuidesByDefault", &[])]);
+    assert_eq!(log, "printPresets (2 left out), lockGuidesByDefault");
 }
 
 /// Preferences open with a changed Keyboard Increment, searching for the name of preference `key`.

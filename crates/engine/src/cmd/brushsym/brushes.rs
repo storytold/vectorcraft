@@ -3,6 +3,11 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
+use crate::cmd::newart::NewArt;
+use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
+use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
+use vectorcraft_doc::ClippingPathAt;
+use vectorcraft_doc::text::wrap_outline_units;
 
 // ---------- brushes ----------
 
@@ -55,23 +60,28 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
+/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]), with
+/// each clipping path first, as a brush keeps its art ([`brush::store`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
     let art = selection_art(s, p, "brush.selectionArt")?;
     Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
-/// The stroke paint a brush gives paths without one: the current stroke colour, else black.
-pub(crate) fn stroke_paint(s: &Session) -> Paint {
-    if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() }
+/// The stroke a brush gives paths without one: the current stroke, with the shape its swatch gives
+/// it, else black.
+pub(crate) fn brush_stroke(s: &Session) -> NewArt {
+    let paint = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
+    NewArt::plain_stroke(&s.paint, paint, 1.0)
 }
 
-/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes `stroke`).
-pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &Paint) {
+/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes the one of `stroke`,
+/// fitted to its own box).
+pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &NewArt) {
     for id in ids {
         let Some(n) = d.node_mut(*id) else { continue };
-        if n.appearance.stroke().is_none_or(|st| st.paint.is_none()) {
-            n.appearance.set_stroke(stroke.clone());
+        let unpainted = n.appearance.stroke().is_none_or(|st| st.paint.is_none());
+        if unpainted {
+            n.appearance.set_stroke(stroke.appearance.stroke_paint());
         }
         if let Some(st) = n.appearance.stroke_mut() {
             if st.width <= 0.0 {
@@ -80,6 +90,9 @@ pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: 
             st.brush = Some(name.to_string());
             // The path's own brush settings (Options of Selected Object) go with the brush they set.
             st.clear_brush_options();
+        }
+        if unpainted {
+            stroke.fit_stroke(n);
         }
     }
 }
@@ -91,7 +104,7 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no brush named `{name}`")));
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    let stroke = stroke_paint(s);
+    let stroke = brush_stroke(s);
     crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);
@@ -165,6 +178,21 @@ fn merge(base: &mut Value, patch: &Value) {
             }
         }
     }
+}
+
+/// The brush fields `params` with the key color of their `colorization` read as the Brush Options dialog
+/// reads it ([`stored_color_value`]) and held as a color object. A key left out or null stays as it is,
+/// and a key that gives no color is an error, except in a saved step, which keeps it as given.
+fn with_key_color(params: &Value, cmd: &str) -> Result<Value> {
+    let mut params = params.clone();
+    if let Some(key) = params.get_mut("colorization").and_then(|c| c.get_mut("key")).filter(|key| !key.is_null()) {
+        match stored_color_value(key) {
+            Some(color) => *key = json!(color),
+            None if is_reading_saved_step() => {}
+            None => return Err(bad(cmd, format!("bad color {key}"))),
+        }
+    }
+    Ok(params)
 }
 
 /// Sets brush `to` on the strokes in `items` that paint with brush `from`. A renamed brush keeps
@@ -275,6 +303,66 @@ fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(S
     })
 }
 
+/// [`save_library`] with new art in the brush at `at`, which was `was` ([`own_symbol_sets`]).
+fn save_brush_art(
+    s: &mut Session,
+    label: &str,
+    mut lib: Vec<Brush>,
+    (at, was): (usize, Option<&Brush>),
+    renames: &[(String, Option<String>)],
+) -> Result<()> {
+    s.edit(label, |d, _| {
+        if let Some(b) = lib.get_mut(at) {
+            own_symbol_sets(d, b, was);
+        }
+        store_library(d, &mut lib, renames);
+        Ok(())
+    })
+}
+
+/// Gives the symbol sets in the art that `b` did not have as `was` ids of their own. The art of a new brush has
+/// the ids of the objects it was made of, whose sets keep their Symbol Set Densities under those ids; the
+/// brush's sets take the densities they have then. The densities of all art are found before a set takes a new
+/// id, which can be the id of a set in art after it.
+fn own_symbol_sets(d: &mut Document, b: &mut Brush, was: Option<&Brush>) {
+    let kept = was.map(Brush::art).unwrap_or_default();
+    let new_art = b.art_mut().into_iter().filter(|art| !kept.contains(&&**art));
+    let new_art: Vec<_> = new_art.map(|art| (d.set_densities_for_brush(art), art)).collect();
+    for (densities, art) in new_art {
+        if let Some(own) = d.with_own_symbol_sets(art, &densities) {
+            *art = own;
+        }
+    }
+}
+
+/// Gives `b`, the brush `was` of `d` with other options, the art of `was` where its art differs in ids only: a
+/// pattern chosen again as a tile has the ids that [`own_symbol_sets`] replaced in the tile. Art whose symbol
+/// sets have other densities stays.
+fn keep_same_art(d: &Document, b: &mut Brush, was: &Brush) {
+    let had = was.art();
+    for art in b.art_mut() {
+        if had.contains(&&*art) {
+            continue;
+        }
+        let densities = d.set_densities_for_brush(art);
+        let same = had.iter().find(|had| same_brush_art(had, art) && d.has_set_densities([(**had, &*art)], &densities));
+        if let Some(same) = same {
+            *art = Node::clone(same);
+        }
+    }
+}
+
+/// Is `had`, the art of a brush, what the brush would store for `art`, whatever ids the objects of each have? Both
+/// draw the same, and their effects have the same settings once the symbol sets of `art` have the values that
+/// [`own_symbol_sets`] gives them. A Transform effect with Random off is not the same as a random one that draws
+/// with its values.
+fn same_brush_art(had: &Node, art: &Node) -> bool {
+    use crate::cmd::clipboard::resources::{same_but_ids, same_definition, same_wrapped_now};
+    let [had, art] = [had, art].map(|n| [Arc::new(n.clone())]);
+    let same_settings = |art: &[Arc<Node>]| same_but_ids(&had, art) || same_wrapped_now(&had, art, same_but_ids);
+    same_definition(&had, &art) && (same_settings(&art) || same_settings(&vectorcraft_doc::with_settled_symbol_sets(&art)))
+}
+
 /// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.
 fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)]) {
     for (from, to) in renames {
@@ -301,7 +389,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked for a brush that takes no art from the document too.
     given_objects(s, p, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
-    let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty());
+    let given = trimmed_param(p, "name", C)?;
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
     let name = brush::unique_name(&lib, &base_name);
     if ty == "bristle" {
@@ -309,7 +397,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut v = json!({"name": name, "type": ty});
     if let Some(params) = p.get("params") {
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         v["name"] = json!(name);
         v["type"] = json!(ty);
     }
@@ -323,7 +411,8 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         v[k] = brush::art_json(art);
     }
     lib.push(parse_brush(C, v)?);
-    save_library(s, "New Brush", lib, &[])?;
+    let at = lib.len() - 1;
+    save_brush_art(s, "New Brush", lib, (at, None), &[])?;
     Ok(json!({ "name": name }))
 }
 
@@ -376,6 +465,7 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
     let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
     // Pixels are drawn when an object with raster effects expands.
     let (expanded, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+        // test-lint: allow kept-box the strokes of objects in an envelope do not expand
         s.edit("Delete Brush", |d, _| {
             let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
             let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
@@ -456,18 +546,22 @@ pub(super) fn brush_move(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn brush_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.duplicate";
     let names = names_param(p, C)?;
+    let given = trimmed_param(p, "newName", C)?.filter(|_| p.get("names").is_none());
     let before = brush::library(&s.doc()?.doc);
     let mut lib = before.clone();
     let mut out = vec![];
     for name in &names {
         let mut b = before.iter().find(|b| &b.name == name).cloned().ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
-        let given = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && p.get("names").is_none());
         let new_name = given.map_or_else(|| format!("{} copy", name.trim()), str::to_string);
         b.name = brush::unique_name(&lib, &new_name);
         out.push(b.name.clone());
         lib.push(b);
     }
-    save_library(s, "Duplicate Brush", lib, &[])?;
+    s.edit("Duplicate Brush", |d, _| {
+        lib.iter_mut().skip(before.len()).for_each(|b| own_symbol_sets(d, b, None));
+        store_library(d, &mut lib, &[]);
+        Ok(())
+    })?;
     Ok(if p.get("names").is_some() { json!({ "names": out }) } else { json!({ "name": out.first() }) })
 }
 
@@ -587,7 +681,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut v = serde_json::to_value(&lib[i]).unwrap_or_default();
     if let Some(params) = p.get("params") {
         let original = v.clone();
-        merge(&mut v, params);
+        merge(&mut v, &with_key_color(params, C)?);
         if lib[i].kind.type_id() == "pattern" {
             let tiles = [
                 ("side_tile", "side"),
@@ -658,7 +752,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && *n != name).map(str::to_string);
+    let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
     if let Some(nn) = &new_name {
         if lib.iter().any(|b| &b.name == nn) {
             return Err(bad(C, format!("a brush named `{nn}` exists")));
@@ -672,15 +766,16 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(name);
     }
     v["type"] = json!(lib[i].kind.type_id());
-    let edited = parse_brush(C, v)?;
+    let mut edited = parse_brush(C, v)?;
+    keep_same_art(&s.doc()?.doc, &mut edited, &lib[i]);
     let out = edited.name.clone();
     // Options that leave the brush as it is change nothing and add no undo step.
     if new_name.is_none() && edited == lib[i] {
         return Ok(json!({ "name": out }));
     }
-    lib[i] = edited;
+    let was = std::mem::replace(&mut lib[i], edited);
     let rename = new_name.map(|nn| (name, Some(nn)));
-    save_library(s, "Brush Options", lib, rename.as_slice())?;
+    save_brush_art(s, "Brush Options", lib, (i, Some(&was)), rename.as_slice())?;
     Ok(json!({ "name": out }))
 }
 
@@ -689,9 +784,9 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// own settings, `reset` clears them; without either, nothing changes and the settings are given.
 pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.objectOptions";
-    let params = match p.get("params") {
+    let params = match p.get("params").map(|params| with_key_color(params, C)).transpose()? {
         None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(o)) => o.clone(),
+        Some(Value::Object(o)) => o,
         Some(_) => {
             let key = "params";
             return Err(bad(C, format!("`{key}` must be an object")));
@@ -968,12 +1063,31 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let b = brush::find(d, &name).ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
     let symbols = d.symbol_boxes();
     let mut art = placed_art(&b, &symbols).ok_or_else(|| bad(C, no_art(&name)))?;
+    // Art in the document: each clip's clipping path on top, marked.
+    art.put_clipping_paths(ClippingPathAt::Top);
     if let Some(r) = art.geometric_bounds_with(&symbols) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
+    let densities = b.art().into_iter().flat_map(|art| d.set_densities_for_brush(art)).collect();
     let parent = s.doc()?.target_parent()?;
+    let tiles = matches!(b.kind, BrushKind::Pattern(_));
     let id = s.edit("Place Brush Art", |d, sel| {
-        let art = d.reid(&art);
+        // The copied symbol sets take the densities of those in the brush.
+        let copy = |d: &mut Document, art: &Node| {
+            let copy = d.reid_with_connectors(art);
+            d.carry_set_densities(art, &copy, &densities);
+            copy
+        };
+        if tiles {
+            // Tiles made of the same art have the same ids, which each tile's connectors name.
+            for tile in art.children_mut().into_iter().flatten() {
+                *tile = Arc::new(copy(d, tile));
+            }
+            d.set_fresh_id(&mut art);
+        } else {
+            art = copy(d, &art);
+        }
+        art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         crate::cmd::intertwine::check_placed(d, &[id], C)?;
@@ -1084,14 +1198,15 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let used = !brush_unused_in(d, &lib).contains(&name);
     if apply || !used {
-        lib[i] = b;
-        save_library(s, "Replace Brush Art", lib, &[])?;
+        let was = std::mem::replace(&mut lib[i], b);
+        save_brush_art(s, "Replace Brush Art", lib, (i, Some(&was)), &[])?;
         return Ok(json!({ "name": name }));
     }
     b.name = brush::unique_name(&lib, &format!("{} copy", name.trim()));
     let copy = b.name.clone();
-    lib.insert(i + 1, b);
     s.edit("Replace Brush Art", |d, _| {
+        own_symbol_sets(d, &mut b, None);
+        lib.insert(i + 1, b);
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(copy));
         brush::store(d, &lib);
         Ok(())
@@ -1106,7 +1221,7 @@ fn active_brushed_row(item: &AppearanceItem) -> bool {
 /// Paint rows run from back to front. One editable base can sit on either side of the brush art,
 /// but cannot preserve a stack that alternates between brushed and other paint more than once.
 fn compound_brush_below_paint(n: &Node) -> Result<bool> {
-    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::paints(item));
+    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::draws(item));
     let Some(first) = rows.next() else { return Ok(false) };
     let first_brushed = active_brushed_row(first);
     let mut previous = first_brushed;
@@ -1128,7 +1243,7 @@ fn compound_brush_below_paint(n: &Node) -> Result<bool> {
 
 /// `n`, a compound shape's evaluated art, whose paths each paint one fill or stroke, with each
 /// brushed path in it, at any depth, replaced by its brush art. Paths whose fill or stroke is hidden
-/// stay, hidden ([`keeps_hidden_row`]); the other paths that paint nothing are left out. A path whose
+/// stay, hidden ([`keeps_hidden_row`]); the other paths that draw nothing are left out. A path whose
 /// fill or stroke has a random Transform effect becomes the art it draws ([`random_row_art`]).
 fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if brush::has_brush(n)
@@ -1143,7 +1258,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     if let NodeKind::Group { children, .. } = &mut out.kind {
         children.retain(|c| {
             !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::paints(item) || keeps_hidden_row(item))
+                || c.appearance.items.iter().any(|item| vectorcraft_render::effects::draws(item) || keeps_hidden_row(item))
         });
         for c in children {
             *c = Arc::new(expand_brushes_within(d, c)?);
@@ -1152,7 +1267,7 @@ fn expand_brushes_within(d: &Document, n: &Node) -> Result<Node> {
     Ok(out)
 }
 
-/// `n`, a path with one fill or stroke, as the art it draws when that row paints with a Transform
+/// `n`, a path with one fill or stroke, as the art it draws when that row draws with a Transform
 /// effect with Random on: the object's id seeds Random, and each expanded path gets an id of its
 /// own. An error when the row's effects cannot be applied in full. Any other path stays as it is, a
 /// hidden row's included.
@@ -1160,7 +1275,7 @@ fn random_row_art(d: &Document, n: &Node) -> Result<Node> {
     use crate::cmd::expand;
     use vectorcraft_render::effects;
 
-    if !n.appearance.items.iter().any(effects::paints) || !expand::has_seeded(n) {
+    if !n.appearance.items.iter().any(effects::draws) || !expand::has_seeded(n) {
         return Ok(n.clone());
     }
     effects::try_whole_effects(|| expand::bake_seeded(d, n)).ok().flatten().ok_or_else(|| {
@@ -1186,7 +1301,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     if !n.appearance.items.iter().any(keeps_hidden_row) {
         return Ok(evaluated.clone());
     }
-    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
+    let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::draws(item) || keeps_hidden_row(item));
     effects::try_whole_effects(evaluate).ok().flatten().and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
@@ -1279,7 +1394,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         // Object transparency belongs to the whole replacement, once, including its brush art.
         super::super::object::copy_transparency(&mut group, n);
         if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
-            super::super::object::copy_transparency(Arc::make_mut(base), &Node::group(NodeId(0), vec![]));
+            let base = Arc::make_mut(base);
+            super::super::object::copy_transparency(base, &Node::group(NodeId(0), vec![]));
+            // The replacement takes the text wrap options too.
+            base.extras_mut().wrap = None;
         }
         // Clear the base's transparency and transfer effects while it is still first, then put
         // the whole editable base above brush art that originally painted below its rows.
@@ -1356,14 +1474,22 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Replace the target brush strokes with their brush art.
 fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
+    let mut checked = roots(s, p)?;
+    let ids = brush_targets(&s.doc()?.doc, &checked);
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("Expand: no brush strokes selected".into()));
     }
+    let d = &s.doc()?.doc;
+    if crate::cmd::named_ids(p)?.is_some() {
+        // A named object of a compound that expands is checked itself, along with the compound.
+        let expanding: BTreeSet<NodeId> = ids.iter().copied().collect();
+        checked.retain(|id| d.node(*id).is_some_and(|n| expanding.contains(&appearance_owner(d, n).id)));
+        checked.extend(&ids);
+        crate::cmd::edit::check_editable(d, &checked, "object.expandBrush")?;
+    }
     // A compound keeps one editable base, and its brush pieces do not evaluate stroke-row effects.
     // Check every target before editing, even when a preceding target could expand successfully.
-    let d = &s.doc()?.doc;
     let lib = brush::library(d);
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         for item in &n.appearance.items {
@@ -1387,23 +1513,46 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
-    let out = s.edit("Expand", |d, sel| {
-        let mut out = vec![];
-        for id in &ids {
-            let Some(n) = d.node(*id).cloned() else { continue };
-            let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
-            let Some(g) = expanded else { continue };
-            let g = d.reid(&g);
-            let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-            let gid = g.id;
-            d.remove(*id)?;
-            d.insert(par, idx, g)?;
-            out.push(gid);
-        }
-        sel.set(out.iter().copied());
-        Ok(out)
+    let (out, wrap_dropped) = with_dropped(|| {
+        s.edit("Expand", |d, sel| {
+            let before = d.clone();
+            let out = d.keep_envelope_sources(&ids, |d| replace_with_brush_art(d, &ids))?;
+            fit_made_wraps(&before, d, out.iter().copied())?;
+            sel.set(out.iter().copied());
+            Ok(out)
+        })
     })?;
-    Ok(json!({ "ids": ids_json(&out) }))
+    let mut reply = json!({ "ids": ids_json(&out) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// Replaces each brushed object with a group of its expanded art and returns the group IDs.
+/// The group keeps the text wrap options when its pieces can wrap type as the original object did.
+/// Otherwise, the replacement loses its options and the command warns.
+fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId>> {
+    let mut out = vec![];
+    for id in ids {
+        let Some(n) = d.node(*id).cloned() else { continue };
+        let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
+        let Some(g) = expanded else { continue };
+        let mut g = brush::reid_drawn(d, g);
+        let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+        crate::cmd::object::mark_replacement(d, &[*id], &mut g);
+        if let Some(wrap) = n.extras().wrap
+            && !pieces_keep(wrap, g.children().map(Vec::as_slice).unwrap_or_default(), wrap_outline_units(&n))
+        {
+            set_wrap_alone(&mut g, None);
+            note_dropped(true);
+        } else {
+            note_dropped(g.take_text_wrap(&n));
+        }
+        let gid = g.id;
+        d.remove(*id)?;
+        d.insert(par, idx, g)?;
+        out.push(gid);
+    }
+    Ok(out)
 }
 
 /// Paints a `path.freehand` stroke with the brush `brush` names, in one undo step with the path.

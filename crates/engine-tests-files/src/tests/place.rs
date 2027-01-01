@@ -338,38 +338,18 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(none.prepare_place(&p).err().map(|e| e.to_string()), err(none.execute("file.place", &p)));
     let q = json!({"files": [p]});
     assert_eq!(none.prepare_place_queue(&q).err().map(|e| e.to_string()), err(none.execute("file.place.queue", &q)));
-}
-
-/// A read image that is larger than the room it is given is made smaller, a smaller one keeps its size, and a place with
-/// a position of its own keeps that. A replay of the journal places the same.
-#[test]
-fn a_file_read_apart_from_the_session_is_only_ever_made_smaller() {
-    let room = Rect::new(0.0, 0.0, 400.0, 300.0);
-    let placed = |bytes: &[u8], extra: Value| {
-        let mut s = session();
-        let read = s.prepare_place(&with(file("Picture", bytes), extra)).unwrap().read().unwrap();
-        s.place_read(read.shrunk_into(room)).unwrap();
-        let (id, params) = s.journal.last().cloned().unwrap();
-        let mut again = session();
-        again.execute(&id, &params).unwrap();
-        let bounds = |s: &Session| {
-            let st = s.doc().unwrap();
-            let node = st.doc.node(st.selection.objects[0]).unwrap();
-            assert_eq!(node.name.as_deref(), Some("Picture"));
-            node.geometric_bounds().unwrap()
-        };
-        assert_eq!(bounds(&again), bounds(&s), "the replay");
-        bounds(&s)
-    };
-    // 800×100 fits at half its size, and 200×600 at half of its own; both centered.
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({})), Rect::new(0.0, 125.0, 400.0, 175.0));
-    assert_eq!(placed(&png(200, 600, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 0.0, 250.0, 300.0));
-    // At 144 pixels per inch, 700 pixels are 350 points wide, which fits. The file keeps whole pixels per meter.
-    let wide = placed(&png(700, 100, [9, 9, 9, 255], Some(144.0)), json!({})).width();
-    assert!((wide - 350.0).abs() < 0.1, "{wide}");
-    assert_eq!(placed(&png(100, 60, [9, 9, 9, 255], None), json!({})), Rect::new(150.0, 120.0, 250.0, 180.0));
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"rect": [0, 0, 80, 80]})), Rect::new(0.0, 35.0, 80.0, 45.0));
-    assert_eq!(placed(&png(800, 100, [9, 9, 9, 255], None), json!({"at": [200, 100]})), Rect::new(-200.0, 50.0, 600.0, 150.0));
+    let mut s = session();
+    let wrong_paths = json!({"paths": "red.png", "files": [p]});
+    let wrong_files = json!({"paths": ["red.png"], "files": p});
+    for (q, message) in [(wrong_paths, "`paths` must be a list"), (wrong_files, "`files` must be a list")] {
+        let expected = s.execute("file.place.queue", &q).unwrap_err().to_string();
+        assert!(expected.contains(message), "{expected}");
+        assert_eq!(s.prepare_place_queue(&q).err().map(|e| e.to_string()), Some(expected));
+    }
+    let q = json!({"path": "red.png", "dataBase64": 5});
+    let expected = s.execute("file.place", &q).unwrap_err().to_string();
+    assert!(expected.contains("`dataBase64` must be a string"), "{expected}");
+    assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
 /// Replace swaps the object selected when Place started, even when another one is selected by the
@@ -476,10 +456,11 @@ fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
 }
 
 /// An undo, a canceled or replaced preview and symbol editing left with no change take back the group
-/// or layer they made: a file read for it goes nowhere, even when a new group has its id.
+/// or layer they made: a file read for it goes nowhere, even when a new group has its id, or when the
+/// layer that shows the symbol in a later edit of it does.
 #[test]
 fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
-    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing"] {
+    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing", "symbol editing entered again"] {
         let mut s = session();
         let parent = match made_by {
             "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
@@ -496,14 +477,23 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
             "a replaced preview" => {}
             _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
         }
-        let next = if made_by == "a replaced preview" {
-            let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
-            s.commit_interaction().unwrap();
-            group
-        } else {
-            s.execute("object.newGroup", &json!({})).unwrap()["id"].clone()
+        let next = match made_by {
+            "a replaced preview" => {
+                let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+                s.commit_interaction().unwrap();
+                group
+            }
+            "symbol editing entered again" => {
+                // The second entry joins the undo group's step, which a move of the instance began.
+                s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+                s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+                let layer = s.execute("symbol.edit", &json!({"name": "Box"})).unwrap()["layer"].clone();
+                s.execute("edit.undoGroup.end", &json!({})).unwrap();
+                layer
+            }
+            _ => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
         };
-        assert_eq!(next, parent, "{made_by}: the next group takes the id");
+        assert_eq!(next, parent, "{made_by}: the next group or layer takes the id");
         let before = snapshot(&s);
         let err = s.place_read(read).unwrap_err();
         assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
@@ -512,10 +502,9 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
 }
 
 /// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
-/// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
-/// even when a new group has its id.
+/// Leaving symbol editing keeps that group: a file read for it goes into it.
 #[test]
-fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_placed_after_leaving() {
+fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_goes_into_it_after_leaving() {
     for previewed in [false, true] {
         let mut s = session();
         s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
@@ -535,13 +524,9 @@ fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_
         }
         s.execute("symbol.exitEditing", &json!({})).unwrap();
         s.execute("edit.undoGroup.end", &json!({})).unwrap();
-        assert!(s.doc().unwrap().doc.node(NodeId(parent.as_u64().unwrap())).is_none(), "previewed {previewed}: the group is gone");
-        let taken = (0..10).any(|_| s.execute("object.newGroup", &json!({})).unwrap()["id"] == parent);
-        assert!(taken, "previewed {previewed}: a new group takes the id");
-        let before = snapshot(&s);
-        let err = s.place_read(read).unwrap_err();
-        assert!(err.to_string().contains("the id may name another layer or group"), "previewed {previewed}: {err}");
-        assert!(snapshot(&s) == before, "previewed {previewed}: nothing placed, selected or journaled");
+        assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "previewed {previewed}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "previewed {previewed}");
     }
 }
 
@@ -768,7 +753,7 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
     let pdf = serialize(&mut src, "pdf");
     let native = serialize(&mut src, "vectorcraft");
     let mut s = session();
-    for (name, bytes) in [("two.pdf", &pdf), ("two.vectorcraft", &native)] {
+    for (name, bytes, count) in [("two.pdf", &pdf, "has 2"), ("two.vectorcraft", &native, "has 2 artboards")] {
         let r = place(&mut s, name, bytes, json!({"page": 2}));
         assert!(close(r["width"].as_f64().unwrap(), 40.0) && close(r["height"].as_f64().unwrap(), 50.0), "{name}: {r}");
         let g = node(&s, &r["ids"][0]);
@@ -776,8 +761,14 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
         let r = place(&mut s, name, bytes, json!({"page": 2, "crop": "bounding"}));
         assert!((r["width"].as_f64().unwrap() - 20.0).abs() < 1.5, "{name}: the art's bounds: {r}");
         let err = s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes), "page": 3})).unwrap_err();
-        assert!(err.to_string().contains("has 2"), "{name}: {err}");
+        assert!(err.to_string().contains(count), "{name}: {err}");
     }
+
+    let native = serialize(&mut session(), "vectorcraft");
+    let mut params = file("one.vectorcraft", &native);
+    params["page"] = json!(2);
+    let err = s.execute("file.place", &params).unwrap_err();
+    assert!(err.to_string().ends_with("has 1 artboard"), "{err}");
 }
 
 /// Place and Set Bounds use the layout of native point type, including its alignment.
@@ -1454,14 +1445,17 @@ fn hpgl_cursor_click_reports_canvas_edge_warning() {
 
     entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
     let result = session().execute("file.place", &entry).unwrap();
-    let warnings = result["warnings"].as_array().unwrap();
-    assert!(!warnings.is_empty(), "{result}");
-    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+    let warnings: Vec<String> = result["warnings"].as_array().unwrap().iter().map(|warning| warning.as_str().unwrap().to_string()).collect();
+    let expected = match &warnings[..] {
+        [] => panic!("no warnings: {result}"),
+        [one] => UiRequest::Status(one.clone()),
+        _ => UiRequest::Warnings(warnings),
+    };
 
     let view = ViewInfo::default();
     s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
     let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
-    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+    assert!(requests.contains(&expected), "{requests:?}");
 }
 
 /// A plot detected by content keeps native path sizes when clicked without a file extension.
@@ -1640,6 +1634,22 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_as_file_place_
     let read = c.prepare_place_queue(&none).unwrap().read().unwrap();
     assert!(c.place_queue_read(read).unwrap_err().to_string().contains("not a format"));
     assert_eq!(c.tool_id(), "selection");
+}
+
+/// A saved `file.place.queue` step plays with a key the command does not read, whatever its type. The same step run now
+/// is refused.
+#[test]
+fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
+    let dir = vectorcraft_testkit::TempDir::new("place-queue-saved-key");
+    let path = dir.join("image.png");
+    std::fs::write(&path, png(40, 20, [9, 9, 9, 255], None)).unwrap();
+    let step = json!({"paths": [path.to_string_lossy()], "path": []});
+    let mut s = session();
+    let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
+    assert!(refused.contains("`path` must be a string"), "{refused}");
+    s.replay("file.place.queue", &step).unwrap();
+    assert_eq!(s.tool_id(), "place");
+    assert_eq!(s.tool_options()["names"], json!(["image.png"]));
 }
 
 #[test]

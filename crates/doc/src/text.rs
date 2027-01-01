@@ -18,6 +18,7 @@ mod object;
 mod para_style;
 mod runs;
 mod source_lines;
+mod source_spacing;
 mod style_layers;
 mod tabs_lists;
 mod wrap;
@@ -46,8 +47,10 @@ pub use para_style::{
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
 };
 pub use runs::PATH_LEAD_MAX;
+pub(crate) use runs::reverse_from_end;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
 pub use source_lines::SourceLines;
+pub use source_spacing::{OpticalSpacing, SourceSpacing};
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
@@ -55,9 +58,10 @@ pub use tabs_lists::{
 };
 pub(crate) use wrap::outline_units_together;
 pub use wrap::{
-    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, overlap_masks_in, resolve_symbol_wrap,
     resolve_symbol_wrap_with_context, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources,
-    wrap_copy_units, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
+    wrap_copy_units, wrap_ids_with_area_type_below, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
+    wrapped_area_type,
 };
 
 /// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek
@@ -98,14 +102,15 @@ pub struct TextObject {
     /// Threaded text: the first paragraph continues from the frame before this one in its thread,
     /// so its first line here has no first-line indent and no list marker. The engine sets it for
     /// every frame of a thread when the story flows through them and when a file opens, and clears
-    /// it on a frame that leaves its thread and on a copy. Not saved.
-    #[serde(skip)]
+    /// it on a frame that leaves its thread and on a copy. A copy in the art of a symbol, a pattern or
+    /// an opacity mask keeps it, so the file saves it when it is on.
+    #[serde(default, rename = "firstParaContinues", skip_serializing_if = "crate::skip::is_default")]
     pub first_para_continues: bool,
     /// Threaded text whose first paragraph continues ([`TextObject::first_para_continues`]): the
     /// last character of that paragraph in the frames before that a repeat mark could stand for
     /// (Kurikaeshi Moji Shori), or None. The engine sets it with `first_para_continues`; layout
-    /// reads it only while `first_para_continues` is on. Not saved.
-    #[serde(skip)]
+    /// reads it only while `first_para_continues` is on. Saved like that one.
+    #[serde(default, rename = "firstParaLead", skip_serializing_if = "Option::is_none")]
     pub first_para_lead: Option<char>,
     /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
     /// counting the parts of them that other frames hold. The engine sets it for every frame of a
@@ -179,10 +184,26 @@ pub struct TextObject {
     /// which draw it until its text is edited ([`FileFonts`]); `None` for other type.
     #[serde(default, rename = "fileFonts", skip_serializing_if = "Option::is_none")]
     pub file_fonts: Option<Box<FileFonts>>,
+    /// Composite fonts used by temporary text expanded from a linked file for flattening.
+    #[serde(skip)]
+    pub placed_composite_fonts: Option<crate::Shared<Vec<CompositeFont>>>,
     /// The lines the file this area type came from laid it out in, which it keeps until what decides
     /// them is edited ([`SourceLines`]); `None` for other type.
     #[serde(default, rename = "sourceLines", skip_serializing_if = "Option::is_none")]
     pub source_lines: Option<Box<SourceLines>>,
+    /// Area type in a frame that isn't a rectangle: a horizontal line is as wide as the frame is from
+    /// nine tenths of its cap height above its baseline down to the baseline, not across the font's
+    /// full ascent and descent. On for area type made in a new frame ([`Self::set_new_frame`]) or
+    /// read from an `.ai` file, off for documents from before it, and saved only when on. Editing
+    /// the type keeps it. A line beside a wrap object is measured across its full height either way.
+    /// Even without `capHeightLines`, lines kept from an `.ai` file (`sourceLines`) are measured by
+    /// their cap height until the type is edited.
+    #[serde(default, rename = "capHeightLines", skip_serializing_if = "crate::skip::is_default")]
+    pub cap_height_lines: bool,
+    /// The spacing the file this type came from set its characters with, which it keeps until its
+    /// text or what shapes it is edited ([`SourceSpacing`]); `None` for other type.
+    #[serde(default, rename = "sourceSpacing", skip_serializing_if = "Option::is_none")]
+    pub source_spacing: Option<Box<SourceSpacing>>,
     /// Threaded text: as [`Self::list_count`], the counts the earlier frames carry into this frame
     /// at list levels 2 on, level 2 first ([`ListCounts::from_parts`]). Empty when they are all 0,
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.
@@ -197,6 +218,12 @@ pub struct TextObject {
     /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
     #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
     pub type_path_paint: Option<Box<Appearance>>,
+    /// Type › Fit Text to Path (type on a path only): the object whose path the type path runs
+    /// along, and how far from it ([`crate::fitted_text`]). The engine puts the type path back along
+    /// it after each edit, and clears this when that object leaves the type's group. `None` for
+    /// other type, and saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted: Option<Box<crate::fitted_text::FittedPath>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,

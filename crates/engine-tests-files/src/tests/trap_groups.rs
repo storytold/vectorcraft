@@ -13,7 +13,7 @@ use crate::*;
 
 include!("../../../engine/src/tests/support/trap_groups.rs");
 
-const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+const RED: Color = Color::Cmyk { c: 0.0, m: 1.0, y: 0.2, k: 0.0 };
 
 /// The ids of the objects directly in the first layer, bottom first.
 fn top(s: &Session) -> Vec<NodeId> {
@@ -49,7 +49,7 @@ fn the_traps_of_a_clip_group_are_clipped_and_as_see_through_as_the_group() {
 
     let new = trap(&mut s, &[group]);
     assert_eq!(top(&s), [group], "nothing is added outside the clip group");
-    assert_eq!(members(&s, group), [mask, yellow, blue, new[0]], "above the topmost member");
+    assert_eq!(members(&s, group), [yellow, blue, new[0], mask], "above the topmost member, under the clipping path");
     let strip = traps(&s, new[0]);
     assert_eq!(strip.len(), 1);
     assert_eq!(strip[0].opacity, 1.0, "the group's opacity applies once");
@@ -61,7 +61,7 @@ fn the_traps_of_a_clip_group_are_clipped_and_as_see_through_as_the_group() {
     assert_ne!(after.pixel(52, 50), before.pixel(52, 50));
 
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(members(&s, group), [mask, yellow, blue]);
+    assert_eq!(members(&s, group), [yellow, blue, mask]);
 }
 
 /// Members selected on their own get their traps in the clip group too, and above the see-through
@@ -77,7 +77,7 @@ fn traps_of_selected_members_go_in_the_clip_group_around_them() {
 
     let new = trap(&mut s, &[yellow, blue]);
     assert_eq!(top(&s), [group]);
-    assert_eq!(members(&s, group), [mask, blue, faint, new[0]]);
+    assert_eq!(members(&s, group), [blue, faint, new[0], mask]);
     assert_eq!(members(&s, faint), [yellow]);
     assert_eq!(traps(&s, new[0])[0].opacity, 0.25);
 }
@@ -95,7 +95,7 @@ fn traps_across_the_edge_of_a_clip_group_follow_its_clipping_path() {
 
     let new = trap(&mut s, &[ground, group]);
     assert_eq!(new.len(), 2, "one group of traps inside the clip group and one above it");
-    assert_eq!(members(&s, group), [mask, yellow, red, new[0]]);
+    assert_eq!(members(&s, group), [yellow, red, new[0], mask]);
     assert_eq!(top(&s), [ground, group, new[1]]);
     assert_eq!(history(&s).0, undo + 1);
     let inner = traps(&s, new[0]);
@@ -147,7 +147,7 @@ fn art_in_front_of_a_clip_group_leaves_the_traps_inside_it_whole() {
     let front = rect(&mut s, Rect::new(10.0, 50.0, 90.0, 90.0), RED);
 
     let new = trap(&mut s, &[group, front]);
-    assert_eq!(members(&s, group), [mask, art[0], art[1], new[0]]);
+    assert_eq!(members(&s, group), [art[0], art[1], new[0], mask]);
     let inner = traps(&s, new[0]);
     assert_eq!(inner.len(), 1);
     assert_whole(&inner[0]);
@@ -167,8 +167,8 @@ fn traps_in_nested_clip_groups_are_cut_by_the_clipping_paths_they_are_outside_of
     let new = trap(&mut s, &[outer]);
     assert_eq!(new.len(), 2);
     assert_eq!(top(&s), [outer]);
-    assert_eq!(members(&s, inner), [mask, art[0], art[1], new[0]]);
-    assert_eq!(members(&s, outer), [window, ground, inner, new[1]]);
+    assert_eq!(members(&s, inner), [art[0], art[1], new[0], mask]);
+    assert_eq!(members(&s, outer), [ground, inner, new[1], window]);
     let strip = traps(&s, new[0]);
     assert_eq!(strip.len(), 1);
     assert_whole(&strip[0]);
@@ -194,6 +194,53 @@ fn traps_go_above_a_selected_group_without_shapes() {
 
 fn effect(g: &mut Node, id: &str, params: serde_json::Value) {
     g.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+}
+
+/// An instance of a symbol that holds more art than the effects of a group take, 262,144 objects.
+fn vast_instance(s: &mut Session) -> NodeId {
+    let square = rect(s, Rect::new(200.0, 20.0, 210.0, 30.0), RED);
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Vast"})).unwrap());
+    s.edit("Change", |d, _| {
+        let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let squares = (0..262_144).map(|_| std::sync::Arc::new(Node::path(d.alloc_id(), path.clone(), Default::default()))).collect();
+        let art = Node::group(d.alloc_id(), squares);
+        d.symbols.iter_mut().find(|symbol| symbol.name == "Vast").unwrap().art = std::sync::Arc::new(art);
+        Ok(())
+    })
+    .unwrap();
+    instance
+}
+
+/// Shapes in a group with a Transform effect trap with each other where the effect shows them, whatever art
+/// the symbol instances beside them hold. A compound shape takes the art of the instances in it, so there
+/// the limit on that art stops Trap.
+#[test]
+fn symbols_past_the_limit_stop_trap_only_for_a_combined_shape() {
+    for combined in [false, true] {
+        let mut s = session();
+        let instance = vast_instance(&mut s);
+        let [yellow, blue] = pair(&mut s);
+        let back = if combined {
+            let more = rect(&mut s, Rect::new(5.0, 20.0, 20.0, 80.0), YELLOW);
+            self::made(&mut s, "object.compoundShape.make", &[more, yellow])
+        } else {
+            yellow
+        };
+        let group = self::made(&mut s, "object.group", &[instance, back, blue]);
+        change(&mut s, group, |g| {
+            effect(g, "distort.transform", json!({"moveH": 5.0}));
+            g.knockout = Knockout::On;
+        });
+        if combined {
+            select(&mut s, &[back, blue]);
+            let error = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).unwrap_err().to_string();
+            assert!(error.ends_with("select fewer objects"), "{error}");
+            continue;
+        }
+        let new = trap(&mut s, &[back, blue]);
+        let made: Vec<Rect> = new.iter().flat_map(|g| traps(&s, *g)).filter_map(|t| t.geometric_bounds()).collect();
+        assert!(made.iter().any(|b| b.x0 < 55.1 && b.x1 > 54.9), "no trap at the moved edge: {made:?}");
+    }
 }
 
 /// A group whose own stroke would be drawn round the traps, whose effect would trap or reshape them
@@ -234,6 +281,123 @@ fn traps_go_inside_a_group_with_a_transform_or_raster_effect() {
         assert_eq!(members(&s, group), [art[0], art[1], new[0]], "{name}");
         assert_eq!(traps(&s, new[0])[0].opacity, 1.0, "{name}");
     }
+}
+
+/// The box around all the traps in `groups`.
+fn reach(s: &Session, groups: &[NodeId]) -> Rect {
+    groups.iter().flat_map(|g| traps(s, *g)).filter_map(|t| t.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap()
+}
+
+/// Is `b` the box of a trap along a vertical edge at `x`, not much wider than its reach?
+#[track_caller]
+fn assert_along(b: Rect, x: f64) {
+    assert!(b.x0 < x + 0.1 && b.x1 > x - 0.1 && b.width() < REACH + 0.1, "no trap along the edge at {x}: {b:?}");
+}
+
+/// Traps inside a group with a Transform effect follow its shapes without the effect, which moves the traps
+/// too. Those between its shapes and art outside it follow the shapes where the effect shows them.
+#[test]
+fn traps_beside_a_group_with_a_transform_follow_what_it_shows() {
+    let mut s = session();
+    let [yellow, blue] = pair(&mut s);
+    let group = made(&mut s, "object.group", &[yellow, blue]);
+    change(&mut s, group, |g| effect(g, "distort.transform", json!({"moveH": 10})));
+    let beside = rect(&mut s, Rect::new(90.0, 20.0, 120.0, 80.0), YELLOW);
+
+    let new = trap(&mut s, &[group, beside]);
+    assert_eq!(new.len(), 2);
+    assert_eq!(members(&s, group), [yellow, blue, new[0]]);
+    assert_eq!(top(&s), [group, beside, new[1]]);
+    assert_along(reach(&s, &new[..1]), 50.0);
+    assert_along(reach(&s, &new[1..]), 90.0);
+}
+
+/// Traps that stay out of a group with geometry effects follow its shapes as the effects show them, when
+/// the group or its members are selected, at the group's opacity.
+#[test]
+fn traps_above_a_reshaped_group_follow_what_it_shows() {
+    let looks: [(&str, Look); 2] = [
+        ("knockout", |g| {
+            g.knockout = Knockout::On;
+            effect(g, "distort.transform", json!({"moveH": 10}));
+        }),
+        ("offset path", |g| {
+            effect(g, "distort.transform", json!({"moveH": 10}));
+            effect(g, "path.offsetPath", json!({"offset": 0.01}));
+        }),
+    ];
+    for (name, look) in looks {
+        for inside in [false, true] {
+            let mut s = session();
+            let (art, group, outer) = nested(&mut s, look);
+            let new = if inside { trap(&mut s, &art) } else { trap(&mut s, &[outer]) };
+            assert_eq!(members(&s, group), art, "{name}");
+            assert_eq!(new.len(), 1, "{name}");
+            assert_along(reach(&s, &new), 60.0);
+            assert_eq!(traps(&s, new[0])[0].opacity, 0.5, "{name}");
+        }
+    }
+}
+
+/// The copies that a Transform effect of a group makes get traps with the art below the group.
+#[test]
+fn traps_follow_the_copies_of_a_groups_transform() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(0.0, 10.0, 100.0, 90.0), BLUE);
+    let yellow = rect(&mut s, Rect::new(10.0, 20.0, 20.0, 80.0), YELLOW);
+    let group = made(&mut s, "object.group", &[yellow]);
+    change(&mut s, group, |g| effect(g, "distort.transform", json!({"moveH": 40, "copies": 1})));
+
+    let new = trap(&mut s, &[ground, group]);
+    assert_eq!(top(&s), [ground, group, new[0]]);
+    let b = reach(&s, &new);
+    assert!((b.x0 - (10.0 - REACH)).abs() < 0.1 && (b.x1 - (60.0 + REACH)).abs() < 0.1, "around the path and its copy: {b:?}");
+}
+
+/// The copies of one path in a group that traps stay out of trap with each other where a gradient gives them
+/// other colors at the edge between them.
+#[test]
+fn copies_beside_each_other_in_a_group_without_traps_inside_trap() {
+    let mut s = session();
+    let art = rect(&mut s, Rect::new(10.0, 20.0, 30.0, 80.0), YELLOW);
+    let stops = vec![GradientStop::new(0.0, YELLOW), GradientStop::new(1.0, BLUE)];
+    let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    change(&mut s, art, |n| n.appearance.set_fill(Paint::Gradient(Box::new(ramp))));
+    let group = made(&mut s, "object.group", &[art]);
+    change(&mut s, group, |g| {
+        g.knockout = Knockout::On;
+        effect(g, "distort.transform", json!({"moveH": 20, "copies": 1}));
+    });
+    let apart = rect(&mut s, Rect::new(200.0, 20.0, 220.0, 80.0), RED);
+
+    let new = trap(&mut s, &[group, apart]);
+    assert_eq!(members(&s, group), [art]);
+    assert_eq!(top(&s), [group, apart, new[0]]);
+    assert_along(reach(&s, &new), 30.0);
+}
+
+/// Traps across the edge of a clip group with a Transform effect follow its clipping path where the effect
+/// moves it.
+#[test]
+fn traps_across_the_edge_of_a_moved_clip_group_follow_the_moved_clipping_path() {
+    let mut s = session();
+    let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), BLUE);
+    let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+    let red = rect(&mut s, Rect::new(50.0, 20.0, 80.0, 80.0), RED);
+    let [mask, group] = clipped(&mut s, &[yellow, red]);
+    change(&mut s, group, |g| effect(g, "distort.transform", json!({"moveH": 15})));
+
+    let new = trap(&mut s, &[ground, group]);
+    assert_eq!(new.len(), 2);
+    assert_eq!(members(&s, group), [yellow, red, new[0], mask]);
+    let inner = traps(&s, new[0]);
+    assert_eq!(inner.len(), 1);
+    assert_whole(&inner[0]);
+    assert_along(inner[0].geometric_bounds().unwrap(), 50.0);
+    let (b, shown) = (reach(&s, &new[1..]), Rect::new(MASK.x0 + 15.0, MASK.y0, MASK.x1 + 15.0, MASK.y1));
+    let around = shown.inflate(REACH, REACH);
+    let off = [b.x0 - around.x0, b.x1 - around.x1, b.y0 - around.y0, b.y1 - around.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+    assert!(off < 0.1, "{b:?}, not {around:?}");
 }
 
 /// A compound path that clips has no traps, though it has a fill, nor have the source shapes of a

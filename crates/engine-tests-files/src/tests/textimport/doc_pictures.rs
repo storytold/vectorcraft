@@ -272,6 +272,12 @@ fn pictures_of_a_doc_that_cant_be_read_are_left_out() {
         ("only linked, with an FBSE", one(Stored { mm: 0x66, name: "C:\\logo.png", ..Stored::of(record(6, 0xF007, &[0; 36])) }), LINKED),
         ("an FBSE without a BLIP", one(Stored::of(record(6, 0xF007, &[0; 36]))), DAMAGED),
         ("linked by its flags", one(Stored { props: vec![PIB, (0x0106, 0xC)], files: vec![], ..good.clone() }), LINKED),
+        ("only linked, without a pib", one(Stored { mm: 0x66, name: "C:\\logo.png", props: vec![], files: vec![], ..good.clone() }), LINKED),
+        ("linked by its flags, without a pib", one(Stored { props: vec![(0x0106, 0xC)], files: vec![], ..good.clone() }), LINKED),
+        // A picture that fills a shape, stretched or in tiles, with no fillBlip.
+        ("a linked fill", one(Stored { props: vec![(0x0180, 3), (0x0188, 9), FILLED], files: vec![], ..good.clone() }), LINKED),
+        ("linked tiles", one(Stored { props: vec![(0x0180, 2), (0x0188, 9), FILLED], files: vec![], ..good.clone() }), LINKED),
+        ("a fill that isn't linked", one(Stored { props: vec![(0x0180, 3), FILLED], files: vec![], ..good.clone() }), SHAPES),
         ("another kind of PICF", one(Stored { mm: 8, ..good.clone() }), FORMAT),
         ("a PDF file", one(Stored::of(png_blip(b"%PDF-1.4"))), FORMAT),
         ("an SVG file", one(Stored::of(png_blip(br#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#))), FORMAT),
@@ -289,8 +295,15 @@ fn pictures_of_a_doc_that_cant_be_read_are_left_out() {
     let unmarked = Word97 { chpx: vec![(1, 2, prls(&[(0x6A03, &[0; 4])]))], ..one(good.clone()) };
     let (t, warnings) = place(&mut s, &unmarked);
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
-    // The embedded copy of a linked picture is the one placed.
-    let (t, warnings) = place(&mut s, &one(Stored { mm: 0x66, name: "C:\\logo.png", ..good }));
+    // The embedded copy of a linked picture is the one placed, and so is the picture that fills a shape whose
+    // own picture has no pib.
+    let filled = Stored { props: vec![(0x0106, 0xC), (0x0180, 3), (0x4186, 1), FILLED], ..good.clone() };
+    for picture in [Stored { mm: 0x66, name: "C:\\logo.png", ..good }, filled] {
+        let (t, warnings) = place(&mut s, &one(picture));
+        assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
+    }
+    let shape = shape(1025, 0, &[(0x0106, 0xC), (0x0180, 3), (0x4186, 1), FILLED], &[]);
+    let (t, warnings) = place(&mut s, &floating("a\u{8}b\r", &[png_blip(&png(20, 10, RED))], &[shape]));
     assert_eq!((t.plain_text(), warnings), (format!("a{ART}b"), vec![]));
 }
 
@@ -788,6 +801,28 @@ fn a_picture_that_fills_a_text_box_of_a_doc_is_placed_with_its_text() {
     let (t, warnings) = place(&mut session(), &doc);
     assert_eq!(t.plain_text(), format!("a{ART}b\nBox"));
     assert_eq!(warnings, ["the Word document's text boxes were placed after its text"]);
+}
+
+#[test]
+fn a_blank_word_text_box_with_a_visible_shape_reports_that_the_shape_was_left_out() {
+    let visible = shape(1025, 0, &[FILLED], &[]);
+    let hidden = shape(1025, 0, &[FILLED, (0x03BF, 0x2_0002)], &[]);
+    for (name, drawing_shape, hide_anchor, warns) in
+        [("visible", visible.clone(), false, true), ("hidden shape", hidden, false, false), ("hidden anchor", visible, true, false)]
+    {
+        let chpx = if hide_anchor { vec![(1, 2, prls(&[(0x083C, &[1])]))] } else { vec![] };
+        let doc = Word97 {
+            ccp_text: Some(4),
+            stories: [0, 0, 0, 0, 2, 0],
+            box_cps: vec![0, 1, 2],
+            boxes: vec![(0, 1025), (1, 0)],
+            chpx,
+            ..floating("a\u{8}b\r\r\r", &[], &[drawing_shape])
+        };
+        let (text, warnings) = place(&mut session(), &doc);
+        assert_eq!(text.plain_text(), "ab", "{name}");
+        assert_eq!(warnings.iter().any(|note| note == SHAPES), warns, "{name}: {warnings:?}");
+    }
 }
 
 /// A text box keeps its text and warns when its shape is damaged or isn't in the document's drawings.

@@ -22,7 +22,7 @@ use craft::text::ui::character::{
 use craft::text::ui::type_options::TextAntiAlias;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Lazy, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, Lazy, LeastWidth, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field as FormField;
 use craft::ui::layout_components::{Row, Stack};
@@ -42,6 +42,7 @@ use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, Document, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, Selection, SymbolPart, TextKind, TextObject};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::clipboard::Clipboard;
+use vectorcraft_engine::cmd::type_selection::{CARET_KERNING, TYPE_SELECTION};
 use vectorcraft_tools::{Mods, ToolKey};
 
 // PLAN: assumed crate::edits::{apply_event, EditPath} (wg.A16, widgets-w13).
@@ -135,6 +136,59 @@ pub(crate) fn font_field_style(app: &VectorcraftApp) -> Option<CharStyle> {
         Some(vectorcraft_text::edit::insertion_style(&text.runs, a, b))
     };
     preview().or_else(|| char_style(app))
+}
+
+/// The family and the style the font fields show for `style`, the one typed text takes ([`char_style`],
+/// [`font_field_style`]): its own, and after Select All in a threaded story with no text, `None` (a mixed value) for
+/// each of the two that the frames differ in.
+pub(crate) fn shown_font(app: &VectorcraftApp, style: &CharStyle) -> (Option<String>, Option<String>) {
+    let frames = empty_story_frames(app);
+    let shared = |name: fn(&CharStyle) -> &String| {
+        let differs = frames.iter().flat_map(|t| &t.runs).any(|run| name(&run.style) != name(style));
+        (!differs).then(|| name(style).clone())
+    };
+    (shared(|s| &s.font_family), shared(|s| &s.font_style))
+}
+
+/// The font styles offered for `style`, the one typed text takes: its family's, and while [`shown_font`] shows a mixed
+/// family, those that every frame's family has, since a chosen style leaves each frame its family. A style that every
+/// frame has stays listed, so that the select shows it.
+pub(crate) fn style_choices(app: &VectorcraftApp, style: &CharStyle) -> Vec<String> {
+    let db = vectorcraft_text::FontDb::global();
+    let mut styles = db.styles(&style.font_family);
+    let (family, shown) = shown_font(app, style);
+    if family.is_none()
+        && let Some(shared) = shown.as_ref().filter(|shared| !styles.contains(shared))
+    {
+        styles.push(shared.clone());
+    }
+    for family in empty_story_families(app).iter().filter(|family| **family != style.font_family) {
+        let own = db.styles(family);
+        styles.retain(|name| shown.as_ref() == Some(name) || own.iter().any(|s| s.eq_ignore_ascii_case(name)));
+    }
+    styles
+}
+
+/// The font families of the frames of the empty story Select All has selected, each once; empty for any other
+/// selection. With the shown font they decide [`style_choices`].
+pub(crate) fn empty_story_families(app: &VectorcraftApp) -> Vec<String> {
+    let frames = empty_story_frames(app);
+    let mut seen = HashSet::new();
+    let families = frames.iter().flat_map(|t| &t.runs).map(|run| &run.style.font_family);
+    families.filter(|family| seen.insert(*family)).cloned().collect()
+}
+
+/// The frames of the story Select All has selected ([`text_story`]) as the fields read them, while none holds text;
+/// else empty.
+fn empty_story_frames(app: &VectorcraftApp) -> Vec<&TextObject> {
+    let (Some(state), Some(story)) = (app.session.active(), text_story(app)) else { return Vec::new() };
+    let doc = field_range_doc(app, state);
+    let text = |id: NodeId| match &doc.node(id)?.kind {
+        NodeKind::Text(t) => Some(t.as_ref()),
+        _ => None,
+    };
+    let frames: Vec<&TextObject> = story.into_iter().filter_map(text).collect();
+    if frames.iter().any(|t| t.runs.iter().any(|run| !run.text.is_empty())) { Vec::new() } else { frames }
 }
 
 /// The first selected text descendant, shared by Character and Paragraph controls.
@@ -523,6 +577,7 @@ pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static s
         FormatTarget::Objects(ids, part) => {
             if part.is_none() && !ids.is_empty() {
                 p["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+                p[TYPE_SELECTION] = json!(true);
             }
             ("text.setFormat", p)
         }
@@ -530,11 +585,13 @@ pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static s
             if let Some(first) = frames.first() {
                 p["id"] = json!(first.0);
                 p["story"] = json!(true);
+                p[TYPE_SELECTION] = json!(true);
             }
             ("text.setRangeStyle", p)
         }
         FormatTarget::Range(id, a, b) => {
             p["id"] = json!(id.0);
+            p[TYPE_SELECTION] = json!(true);
             if b > a {
                 p["start"] = json!(a);
                 p["end"] = json!(b);
@@ -612,11 +669,15 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     }
     let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| command_text_doc(st).node(id)).map(|n| &n.kind) else { return };
     let Some((target, before)) = vectorcraft_text::edit::caret_kerning_target(&t.plain_text(), a) else { return };
-    let params = if before {
-        json!({"id": id.0, "start": target.start, "end": target.end, "kerningBefore": value.as_f64().unwrap_or(0.0)})
+    let mut params = json!({"id": id.0, "start": target.start, "end": target.end});
+    if before {
+        params["kerningBefore"] = json!(value.as_f64().unwrap_or(0.0));
+        if value.is_string() {
+            params[CARET_KERNING] = value;
+        }
     } else {
-        json!({"id": id.0, "start": target.start, "end": target.end, "kerning": value})
-    };
+        params["kerning"] = value;
+    }
     run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
@@ -973,8 +1034,10 @@ pub(crate) fn command_text_doc(st: &DocState) -> &Document {
 }
 
 /// Runs `cmd` with `params` on the text the Type tool edits: as the preview of the gesture whose value
-/// [`apply_text_event`] applies, else as a command, whose result it returns.
-pub(crate) fn run_on_text(app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
+/// [`apply_text_event`] applies, else as a command, whose result it returns. An action that records the command changes
+/// the text selected when it plays ([`TYPE_SELECTION`]).
+pub(crate) fn run_on_text(app: &mut VectorcraftApp, cmd: &str, mut params: Value) -> Result<Value, String> {
+    params[TYPE_SELECTION] = json!(true);
     if std::mem::take(&mut app.text_preview) {
         return super::try_live_run(app, GESTURE_LABEL, cmd, params, Live::Dragging).map(|()| Value::Null);
     }
@@ -1143,7 +1206,7 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
     }
     font_menu::dismiss_preview(app);
     let gesture = text_field_preview_gesture(app);
-    if gesture.is_some() || app.session.active().and_then(gesture_base).is_some() {
+    if shows_field_preview(app) {
         let kept = commit_panel_preview(app, gesture).map_err(|e| e.to_string());
         app.sync_views();
         match kept {
@@ -1160,6 +1223,31 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
         return Err(e.into());
     }
     command_text_editing(app).inspect_err(|e| app.status(e.clone()))
+}
+
+/// [`text_editing_kept`] for an edit that puts text at the caret or in place of the selection. A field's preview can
+/// move the selected characters of threaded type to another frame; once it is kept, the Type tool edits the frame that
+/// holds them. When the preview shows them in more than one frame, that is an error, also in the status bar, and the
+/// preview stays open.
+pub(crate) fn text_editing_kept_in_story(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
+    let refuse = |app: &mut VectorcraftApp| {
+        let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned();
+        app.status(message.clone());
+        Err(message)
+    };
+    font_menu::dismiss_preview(app);
+    let story = app.session.preview_text_place();
+    if story.is_some_and(|story| shows_field_preview(app) && app.session.text_place_on_show(story).is_none()) {
+        return refuse(app);
+    }
+    let editing = text_editing_kept(app)?;
+    let Some(story) = story.filter(|_| editing.is_some() && !app.session.in_interaction()) else { return Ok(editing) };
+    if app.session.move_text_place_to_story(story) { Ok(text_editing(app)) } else { refuse(app) }
+}
+
+/// Whether a field's gesture previews on the open interaction, which [`text_editing_kept`] keeps as an undo step.
+fn shows_field_preview(app: &VectorcraftApp) -> bool {
+    text_field_preview_gesture(app).is_some() || app.session.active().and_then(gesture_base).is_some()
 }
 
 /// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
@@ -1312,6 +1400,7 @@ pub(crate) fn target_selected_stories(app: &VectorcraftApp, p: &mut Value) {
         && !ids.is_empty()
     {
         params.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+        params.insert(TYPE_SELECTION.into(), json!(true));
     }
 }
 
@@ -1321,6 +1410,7 @@ fn story_style(app: &mut VectorcraftApp, first: NodeId, mut p: Value) -> Result<
     end_typing(app);
     p["id"] = json!(first.0);
     p["story"] = json!(true);
+    p[TYPE_SELECTION] = json!(true);
     app.run("text.setRangeStyle", p)
 }
 
@@ -1376,8 +1466,9 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
     {
         match app.session.preview(&cmd, &p) {
             Ok(v) => {
-                if let Some(warning) = v.get("warning").and_then(Value::as_str) {
-                    app.status(warning);
+                let warnings = super::primary_warnings(&v);
+                if !warnings.is_empty() {
+                    app.status_with_command_warnings(&warnings);
                 }
             }
             Err(e) => {
@@ -1411,7 +1502,7 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
         return Ok(false);
     };
     let range = text_story(app).is_none().then_some(a..b);
-    let Some(clip) = Clipboard::of_type_in(doc, st.uid, id, range) else { return Ok(false) };
+    let Some(clip) = Clipboard::of_type_in(doc, Some(st), id, range) else { return Ok(false) };
     if cut {
         let before = Arc::clone(doc);
         text_key_result(app, ToolKey::Delete, Mods::default())?;
@@ -1426,6 +1517,7 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
     if app.clipboard.readable_any_time() {
         app.publish_clipboard(cut);
     } else if let Some(ctx) = app.ui_ctx.clone() {
+        // Such a host can't tell whose text a paste brings, so a forced line break goes out as it is.
         ctx.copy_text(app.session.clipboard.text().unwrap_or_default());
     }
     Ok(true)
@@ -1472,7 +1564,7 @@ pub(crate) fn type_paste_into(params: &Value) -> Value {
 /// edited.
 fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Option<Value> {
     let (id, start, end) = text_editing_shown(app)?;
-    let selection = picked_keys(&app.session.tool_options(), &TYPE_SELECTION);
+    let selection = picked_keys(&app.session.tool_options(), &SELECTION_OPTIONS);
     let mut params = json!({"id": id.0, "start": start, "end": end, "clear": [], "asked": {"selection": selection}});
     // After Select All in threaded text, the other frames' text goes too.
     let doc = &app.session.active()?.doc;
@@ -1487,7 +1579,7 @@ fn type_paste_params(app: &VectorcraftApp, answers: &Map<String, Value>) -> Opti
 }
 
 /// The tool options that hold the Type tool's selection, as its `textSelection` option takes them.
-const TYPE_SELECTION: [&str; 4] = ["editing", "anchor", "caret", "story"];
+const SELECTION_OPTIONS: [&str; 4] = ["editing", "anchor", "caret", "story"];
 
 /// The plain text of each type object of `doc` that the paste with `params` changes; null for one that is gone.
 fn type_paste_texts(doc: &Document, params: &Value) -> Value {
@@ -1514,7 +1606,7 @@ pub(crate) fn answered_type_paste(app: &mut VectorcraftApp, params: &Value) -> R
     if app.session.active().is_none_or(|st| type_paste_texts(&st.doc, params) != params["asked"]["texts"]) {
         return Err(changed());
     }
-    if Value::Object(picked_keys(&options, &TYPE_SELECTION)) != *selection {
+    if Value::Object(picked_keys(&options, &SELECTION_OPTIONS)) != *selection {
         app.session.set_tool_option("textSelection", selection);
     }
     let mut answers = picked_keys(params, &PASTE_ANSWERS);
@@ -1604,7 +1696,16 @@ fn pasted_text(app: &mut VectorcraftApp, s: Option<String>) -> Result<String, St
 /// [`text_paste`] with `answers` to the questions it asks (`swatchConflict`, `profileMismatch`).
 fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool, answers: &Map<String, Value>) -> Result<Value, String> {
     check_panel_preview_text_range(app)?;
-    let s = pasted_text(app, s)?;
+    let mut s = pasted_text(app, s)?;
+    // The system clipboard holds a forced line break as a line feed: our own copy goes back as it was. A host that
+    // can't tell whether the copy is still ours holds the break itself, and its line feeds stay.
+    if app.clipboard.readable_any_time()
+        && let Some(own) = app.session.clipboard.text().filter(|own| own.contains('\u{2028}'))
+        && app.session.clipboard.plain_text().is_some_and(|plain| plain == s.replace("\r\n", "\n"))
+        && (app.placing.takes_internal_clipboard() || app.type_paste_has_our_clipboard())
+    {
+        s = own;
+    }
     // A paste owns the fragment for this input only, including an empty clipboard.
     app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
@@ -1730,6 +1831,7 @@ fn set_anti_alias(app: &mut VectorcraftApp, m: TypeAntiAlias) {
     if let Some((id, _, _)) = text_editing(app) {
         end_typing(app);
         p["ids"] = json!([id.0]);
+        p[TYPE_SELECTION] = json!(true);
     } else {
         target_selected_stories(app, &mut p);
     }
@@ -1834,11 +1936,11 @@ fn unit_scale(unit: DocUnit) -> f64 {
 pub(crate) fn face_axes(app: &VectorcraftApp) -> Option<(Vec<FontAxis>, Vec<NamedInstance>)> {
     let s = char_style(app)?;
     let face = vectorcraft_text::FontDb::global().face_version(&s.font_family, &s.font_style, s.font_version.as_deref())?;
-    let axes = craft::font_manager::axes::read_axes(face.file_data(), face.face_index());
+    let axes = craft::font_manager::axes::read_axes(face.metadata_data(), face.face_index());
     if axes.iter().all(|a| a.hidden) {
         return None;
     }
-    Some((axes, craft::font_manager::axes::read_named_instances(face.file_data(), face.face_index())))
+    Some((axes, craft::font_manager::axes::read_named_instances(face.metadata_data(), face.face_index())))
 }
 
 /// A variation axis's tag and value.
@@ -1912,10 +2014,8 @@ fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
         shared(app, |s| s.language.clone()).map(|l| char_language_name(l.as_deref()).map_or_else(|| l.unwrap_or_default(), str::to_string));
     let mut values = CharacterValues::default();
     // The font shows as the type takes it: the insertion style while editing, else the first selected text's first run,
-    // else new type's.
-    let font = char_style(app).map(|s| (s.font_family, s.font_style));
-    values.family = font.as_ref().map(|(family, _)| family.clone());
-    values.style = font.map(|(_, style)| style);
+    // else new type's. Empty frames of a story selected whole that differ show a mixed value.
+    (values.family, values.style) = char_style(app).map(|s| shown_font(app, &s)).unwrap_or_default();
     values.size = single(shared_effective(app, |s| s.size));
     values.leading = leading;
     values.kerning = kerning;
@@ -1968,18 +2068,23 @@ fn rows(app: &VectorcraftApp) -> CharacterRows {
 fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
     use CharacterChange as C;
     let max_diacritic = vectorcraft_doc::text::MAX_DIACRITIC_POSITION;
+    let max_shift = vectorcraft_doc::text::MAX_BASELINE_SHIFT;
+    // The tracking, kerning and scales stop at the ends of the ranges the commands take.
+    let within = |v: f32, range: std::ops::RangeInclusive<f64>| number(v).clamp(*range.start(), *range.end());
+    let spacing = |v: f32| within(v, vectorcraft_doc::text::CHAR_SPACING);
+    let scale = |v: f32| within(v, vectorcraft_doc::text::CHAR_SCALE);
     match change {
         C::Style(s) => style(app, json!({"style": s})),
         C::Size(v) => style(app, json!({"size": number(*v)})),
         C::Leading(Leading::Auto) => style(app, json!({"leading": "auto"})),
-        C::Leading(Leading::Fixed(v)) => style(app, json!({"leading": number(*v)})),
-        C::Tracking(v) => style(app, json!({"tracking": number(*v)})),
+        C::Leading(Leading::Fixed(v)) => style(app, json!({"leading": within(*v, vectorcraft_doc::text::LEADING)})),
+        C::Tracking(v) => style(app, json!({"tracking": spacing(*v)})),
         C::Kerning(Kerning::Metrics) => set_kerning(app, json!("auto")),
         C::Kerning(Kerning::Optical) => set_kerning(app, json!("optical")),
-        C::Kerning(Kerning::Manual(v)) => set_kerning(app, json!(number(*v))),
-        C::VerticalScale(v) => format(app, json!({"vScale": number(*v)})),
-        C::HorizontalScale(v) => format(app, json!({"hScale": number(*v)})),
-        C::BaselineShift(v) => format(app, json!({"baselineShift": number(*v)})),
+        C::Kerning(Kerning::Manual(v)) => set_kerning(app, json!(spacing(*v))),
+        C::VerticalScale(v) => format(app, json!({"vScale": scale(*v)})),
+        C::HorizontalScale(v) => format(app, json!({"hScale": scale(*v)})),
+        C::BaselineShift(v) => format(app, json!({"baselineShift": number(*v).clamp(-max_shift, max_shift)})),
         C::Rotation(v) => format(app, json!({"rotation": number(*v)})),
         // The fields stop at the largest value the commands take.
         C::AkiLeft(v) => format(app, json!({"akiLeft": number(*v).min(vectorcraft_doc::text::MAX_AKI)})),
@@ -2024,16 +2129,34 @@ fn apply(app: &mut VectorcraftApp, change: &CharacterChange) {
     }
 }
 
+/// Runs edits in order, pairing a family event with an immediately following style pick in one undo step.
+fn apply_character_events(app: &mut VectorcraftApp, edits: Vec<EditEvent<CharacterChange>>) {
+    let mut edits = edits.into_iter().peekable();
+    while let Some(event) = edits.next() {
+        let row_style = if matches!(event.value(), Some(CharacterChange::Family(_)))
+            && let Some(EditEvent::Set { after: CharacterChange::Style(style), .. } | EditEvent::Commit { after: CharacterChange::Style(style), .. }) =
+                edits.peek()
+        {
+            let style = style.clone();
+            let _ = edits.next();
+            Some(style)
+        } else {
+            None
+        };
+        apply_character_event(app, event, row_style);
+    }
+}
+
 /// Runs one edit event of the controls, each gesture as one undo step: a family pick goes to the
-/// font menu's own path.
-fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterChange>) {
+/// font menu's own path, with the style `row_style` of the picked row.
+fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterChange>, row_style: Option<String>) {
     if matches!(event.value(), Some(CharacterChange::Family(_))) {
         let family = event.filter_map(|change| match change {
             CharacterChange::Family(f) => Some(f),
             _ => None,
         });
         if let Some(family) = family {
-            font_menu::apply_family(app, family, None);
+            font_menu::apply_family(app, family, row_style);
         }
         return;
     }
@@ -2058,7 +2181,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
 /// [`controls`] showing `values`, which the caller read with [`values`] or [`shown_values`] from `app` as it is.
 pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows, values: CharacterValues) {
     let Some(current) = char_style(app) else { return };
-    let styles = vectorcraft_text::FontDb::global().styles(&current.font_family);
+    let styles = style_choices(app, &current);
     let face = face_axes(app);
     let languages: Option<Vec<(String, String)>> =
         rows.contains(CharacterRows::STYLE_TOGGLES).then(|| LANGUAGES.iter().map(|(name, _, _)| (name.to_string(), name.to_string())).collect());
@@ -2080,6 +2203,10 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     if let Some(text) = &sample {
         source = source.preview_text(text);
     }
+    // With previews on, the Style select raises one event for the accepted choice. A gesture that begins from a mixed
+    // value does not name the setting it changes, so [`apply_character_event`] could not keep it local to the list: a
+    // mixed style takes the one event too, and its previews are left out below.
+    let previews = app.session.prefs.font_preview;
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
         .leading_unit(input_unit(app, app.session.east_asian_type_unit()))
@@ -2087,7 +2214,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
         .axes_optical_size(OpticalSize::Slider)
-        .preview_font_choices(app.session.prefs.font_preview)
+        .preview_font_choices(previews || values.style.is_none())
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
     if let Some(languages) = &languages {
@@ -2110,15 +2237,13 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     if let Some(owner) = picker {
         font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
-    if let Some(owner) = size_picker {
+    if let Some(owner) = size_picker.filter(|_| previews) {
         font_menu::apply_style_preview(app, owner, preview_size.map(|size| json!({"size": number(size)})));
     }
-    if let Some(owner) = style_picker {
+    if let Some(owner) = style_picker.filter(|_| previews) {
         font_menu::apply_style_preview(app, owner, preview_face_style.map(|style| json!({"style": style})));
     }
-    for event in edits {
-        apply_character_event(app, event);
-    }
+    apply_character_events(app, edits);
 }
 
 /// Whether the panel has type to set: a text-editing caret, selected type (in groups too), or the
@@ -2143,7 +2268,7 @@ fn ruby_visible(app: &VectorcraftApp) -> bool {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !has_text(app) {
         app.character_focus = None;
-        super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
+        super::empty_state(ui, "dc-character-panel", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
         controls(app, ui, rows(app));
         // The Highlight commands' request is a signal the framework resolves once the field exists.
@@ -2571,9 +2696,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     Divider::vertical().show(ui);
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
-    Popover::new(tl!("Character options"), Bind::kept())
-        .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
-        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    Popover::new(tl!("Character options"), Bind::kept()).overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(ui, |ui, _| {
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
+    });
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));
@@ -3092,7 +3217,7 @@ fn ruby_sync_key(uid: u64, reverts: u64, id: NodeId, a: usize, b: usize, span: O
 
 /// The `type.ruby` params of the section: set the reading over `a..b`, or `remove` it.
 fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> Value {
-    let mut p = json!({"id": id.0, "start": a, "end": b});
+    let mut p = json!({"id": id.0, "start": a, "end": b, TYPE_SELECTION: true});
     if remove {
         p["remove"] = json!(true);
         return p;
@@ -3108,7 +3233,7 @@ fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> 
 /// The `type.ruby` params of an option edit: the one option changed and `optionsOnly`, so every
 /// reading under `a..b` takes it without a reading being replaced or merged into another.
 fn ruby_option_params(id: NodeId, a: usize, b: usize, option: RubyOption) -> Value {
-    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true});
+    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true, TYPE_SELECTION: true});
     match option {
         RubyOption::Position(value) => p["position"] = json!(value),
         RubyOption::Align(value) => p["align"] = json!(value),

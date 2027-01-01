@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::AutomationRoots;
 
 use crate::background::SharedWriteFn;
@@ -97,6 +98,42 @@ fn the_steps_of_an_action_stay_inside_the_roots_after_the_request() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A request's OK that unlocks a PDF being placed succeeds, and the next request reaches the pages the dialog then shows.
+/// A `path` outside the read root is refused as it is set, and the dialog stays locked.
+#[test]
+fn a_confirm_that_unlocks_a_placed_pdf_leaves_its_pages_to_the_next_request() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("unlock-pdf");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(200.0, 100.0, "0 g 0 0 30 30 re f")];
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for (path, password) in [(&read, "first"), (&other, "second"), (&outside, "second")] {
+        std::fs::write(path, pdf(&pages, Some(password))).unwrap();
+    }
+    crate::place::run_for_user(&mut app, &json!({"path": read})).unwrap();
+    let before = objects(&app);
+    let name = |app: &mut VectorcraftApp, path: &str| {
+        let fields = json!([{"field": "path", "value": path}, {"field": "password", "value": "second"}]);
+        request(app, &tx, "ui.dialog.set", json!({ "fields": fields }))
+    };
+    let r = name(&mut app, &outside);
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    let fields = dialog_fields(&app).unwrap();
+    assert_eq!((&fields["__locked"], &fields["path"]), (&json!(true), &json!(read)));
+
+    let r = name(&mut app, &other);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before, "the dialog asks for the page first");
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "page", "value": 2}));
+    assert_eq!(r["result"]["fields"]["page"], 2, "{r}");
+    let r = request(&mut app, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(objects(&app), before + 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
 /// request sent by its file name only, as a reply sent at once does.
 #[test]
@@ -115,6 +152,27 @@ fn a_held_confirm_hides_the_paths_outside_the_read_root() {
     assert!(!r.to_string().contains(&s(base.join("outside"))), "{r}");
     assert!(r["error"].as_str().is_some_and(|e| e.contains("b.svg")), "{r}");
     assert!(app.held_confirms.is_empty(), "no confirm waits");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A request can't name a file outside the read root in Import PDF, which a person's OK would then open.
+#[test]
+fn a_request_names_no_pdf_outside_the_read_root_to_open() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let (mut app, tx, base) = confined("import-pdf-path");
+    let pages = pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(200.0, 100.0, "")], None);
+    let [read, other, outside] = ["in/read.pdf", "in/other.pdf", "outside/c.pdf"].map(|name| s(base.join(name)));
+    for path in [&read, &other, &outside] {
+        std::fs::write(path, &pages).unwrap();
+    }
+    crate::io::open_path(&mut app, &read).unwrap();
+    let name = |path: &str| json!({"field": "path", "value": path});
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&outside));
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(read));
+    let r = request(&mut app, &tx, "ui.dialog.set", name(&other));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(dialog_fields(&app).unwrap()["path"], json!(other));
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -187,6 +245,76 @@ fn shortcut_sets_are_read_only_inside_the_read_root() {
     let r = request(&mut app, &tx, "engine.execute", execute("ui.shortcutImportDialog", base.join("in/a.kys")));
     assert_eq!(r["ok"], true, "{r}");
     assert!(app.shortcuts_dialog.is_some(), "Keyboard Shortcuts opens to review the set");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A control request whose file or folder is of the wrong type is an error. No dialog opens, and no document is opened or
+/// saved.
+#[test]
+fn a_file_of_the_wrong_type_is_refused_and_opens_no_picker() {
+    let (mut app, tx, base) = confined("path-types");
+    let own = s(base.join("out/doc.vectorcraft"));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("file.saveAs", json!({"path": own})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let list = json!([s(base.join("in/a.svg"))]);
+    let execute = |command: &str, params: Value| ("engine.execute", json!({"command": command, "params": params}));
+    let text = "`path` must be a string";
+    for ((method, params), says) in [
+        (execute("file.open", json!({"path": list})), text),
+        (execute("file.save", json!({"path": list})), text),
+        (execute("file.newFromTemplate", json!({"path": list})), text),
+        (execute("file.export.png", json!({"path": list})), text),
+        (execute("file.print", json!({"path": list})), text),
+        (execute("docInfo.save", json!({"path": list})), text),
+        (execute("ui.installPlugin", json!({"path": list})), text),
+        (execute("ui.installPlugin", json!({"dataBase64": list})), "`dataBase64` must be a string"),
+        (execute("ui.findFontsInFolder", json!({"folder": list})), "`folder` must be a string"),
+        (execute("file.place", json!({"paths": s(base.join("in/a.svg"))})), "`paths` must be a list"),
+        (execute("file.place", json!({"paths": [s(base.join("in/a.svg")), 5]})), "paths must be strings"),
+        (execute("file.place", json!({"path": s(base.join("in/a.svg")), "paths": [5]})), "paths must be strings"),
+        (execute("file.place", json!({"path": s(base.join("in/a.txt")), "name": 5})), "`name` must be a string"),
+        (("app.open", json!({"path": list})), text),
+        (("app.save", json!({"path": list})), text),
+        (("ui.render", json!({"path": list})), text),
+        (("ui.screenshot", json!({"path": list})), text),
+    ] {
+        let r = request(&mut app, &tx, method, params.clone());
+        assert!(r["error"].as_str().is_some_and(|e| e.contains(says)), "{method} {params}: {r}");
+        assert!(open_dialogs(&app).is_empty(), "{method} {params}: no dialog opens");
+    }
+    // Check file validation with full parameter checking disabled, then exercise the app entry point.
+    for (command, params) in [("file.open", json!({"path": list})), ("file.save", json!({"path": list})), ("file.print", json!({"path": list}))] {
+        let e = crate::menus::check_call(&app.session, command, &params, false).unwrap_err();
+        assert_eq!(e, text, "{command}");
+        assert!(crate::menus::check_call(&app.session, command, &json!({"path": null, "noSuchKey": 1}), false).is_ok(), "{command}");
+        let error = app.run(command, params).unwrap_err();
+        assert!(error.contains(text), "{command}: {error}");
+        assert!(open_dialogs(&app).is_empty(), "{command}: no dialog opens");
+    }
+    assert_eq!(app.session.documents().len(), 1);
+    assert!(app.session.active().unwrap().is_dirty(), "nothing is saved over the document's own file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The files that the app writes itself, such as a set of shortcuts or a picture of an artboard, do not
+/// replace the open drawing through a link to it.
+#[test]
+fn a_file_the_app_writes_itself_keeps_the_open_drawing_behind_a_link() {
+    let (mut app, tx, base) = confined("data-file-link");
+    let (own, link) = (base.join("out/doc.vectorcraft"), base.join("out/notes.txt"));
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("file.saveAs", json!({"path": s(own.clone())})).unwrap();
+    std::fs::hard_link(&own, &link).unwrap();
+    let before = std::fs::read(&own).unwrap();
+    let execute = |command: &str| ("engine.execute", json!({"command": command, "params": {"path": s(link.clone())}}));
+    for (method, params) in
+        [execute("docInfo.save"), execute("shortcuts.export"), execute("shortcuts.exportText"), ("ui.render", json!({"path": s(link.clone())}))]
+    {
+        let r = request(&mut app, &tx, method, params.clone());
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("the file of an open document")), "{method} {params}: {r}");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "{method} {params}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -800,7 +928,12 @@ fn changed_document(app: &mut VectorcraftApp, path: &Path) {
     let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("shape.rectangle", rect.clone()).unwrap();
-    app.run("file.saveAs", json!({"path": s(path.to_path_buf())})).unwrap();
+    let mut save = json!({"path": s(path.to_path_buf())});
+    if path.extension().is_some_and(|ext| ext == "svg") {
+        // With an option given, the save doesn't ask for them.
+        save["svg"] = json!({"preserveEditing": true});
+    }
+    app.run("file.saveAs", save).unwrap();
     later_frames(app);
     app.run("shape.rectangle", rect).unwrap();
 }
@@ -833,43 +966,179 @@ fn record(seen: &Access) -> impl FnOnce(&mut VectorcraftApp) -> Result<Value, St
     }
 }
 
-/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does.
+/// Package's OK, given by a request, writes no package outside the write root. The person's OK of the same dialog does so
+/// only once the person has put another folder in place of the one the request gave.
 #[test]
-fn a_package_a_request_confirms_stays_inside_the_write_root() {
-    let (mut app, tx, base) = confined("confirm-package");
+fn a_package_a_request_fills_stays_inside_the_write_root_until_the_person_gives_the_folder() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-package");
+        changed_document(&mut app, &base.join("out/doc.vectorcraft"));
+        app.run("file.save", json!({})).unwrap();
+        later_frames(&mut app);
+        app.run("ui.packageDialog", json!({})).unwrap();
+        let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
+        let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+        assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
+        assert!(r.to_string().contains("outside the write root"), "{r}");
+        assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+
+        let own = base.join("outside/own");
+        std::fs::create_dir_all(&own).unwrap();
+        let folder = [("folder", json!(s(own.clone())))];
+        person_confirms(&mut app, if by_person { &folder[..] } else { &[] });
+        assert!(!base.join("outside/pack").exists(), "the request's folder stays unwritten, by the person: {by_person}");
+        assert_eq!(own.join("pack/doc.vectorcraft").is_file(), by_person, "the person's folder is not confined");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does so only
+/// once the person has put other folders in place of those the request gave.
+#[test]
+fn a_batch_a_request_fills_stays_inside_the_write_root_until_the_person_gives_the_folders() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-batch");
+        let step = json!(["shape.rectangle", {"x": 1, "y": 1, "width": 5, "height": 5}]);
+        app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
+        crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
+        let fields = json!([
+            {"field": "folder", "value": s(base.join("in"))},
+            {"field": "destination", "value": "folder"},
+            {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
+        ]);
+        let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
+        assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
+        assert!(r.to_string().contains("outside the write root"), "{r}");
+
+        std::fs::create_dir_all(base.join("person")).unwrap();
+        std::fs::copy(base.join("in/a.svg"), base.join("person/a.svg")).unwrap();
+        let folders = [("folder", json!(s(base.join("person")))), ("destinationFolder", json!(s(base.join("outside/own"))))];
+        person_confirms(&mut app, if by_person { &folders[..] } else { &[] });
+        assert!(!base.join("outside/batch").exists(), "the request's folder stays unwritten, by the person: {by_person}");
+        assert_eq!(base.join("outside/own").is_dir(), by_person, "the person's folder is not confined");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A path from automation confines the answer to its dialog and follows the path into a new dialog.
+#[test]
+fn a_path_automation_gave_a_dialog_confines_the_persons_answer_until_it_is_replaced() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let (mut app, tx, base) = confined("given-path");
     changed_document(&mut app, &base.join("out/doc.vectorcraft"));
     app.run("file.save", json!({})).unwrap();
     later_frames(&mut app);
-    app.run("ui.packageDialog", json!({})).unwrap();
-    let fields = json!([{"field": "folder", "value": s(base.join("outside"))}, {"field": "name", "value": "pack"}]);
-    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
-    assert!(!base.join("outside/pack").exists(), "no package outside the write root: {r}");
-    assert!(r.to_string().contains("outside the write root"), "{r}");
-    assert_eq!(open_dialogs(&app).len(), 1, "Package stays open with the reason");
+    let confined_now = |app: &mut VectorcraftApp| {
+        let mut seen = false;
+        app.with_dialog_origin(|_| seen = vectorcraft_engine::file_access::current().is_some());
+        seen
+    };
+    let top = |app: &VectorcraftApp| open_dialogs(app).pop().expect("an open dialog").id;
+    let person_types = |app: &mut VectorcraftApp, folder: &str| {
+        let id = top(app);
+        answer_dialog(app, id, &[("folder", json!(s(base.join(folder))))], false);
+    };
+    let request_sets = |app: &mut VectorcraftApp, field: &str, value: String| {
+        let r = request(app, &tx, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let r = request(&mut app, &tx, "engine.execute", json!({"command": "ui.packageDialog", "params": {}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!confined_now(&mut app), "the folder is the app's own");
 
-    person_confirms(&mut app, &[]);
-    assert!(base.join("outside/pack/doc.vectorcraft").is_file(), "the person's OK is not confined");
+    person_types(&mut app, "outside/person");
+    request_sets(&mut app, "name", "pack".into());
+    assert!(!confined_now(&mut app), "the request gave no path");
+
+    request_sets(&mut app, "folder", s(base.join("outside")));
+    assert!(confined_now(&mut app), "the dialog still holds the request's folder");
+    assert!(confined_now(&mut app), "a later pump can still act on the request's folder");
+    let (ctx, host) = (app.ui_ctx.clone().unwrap(), app.dialogs().unwrap());
+    let package = top(&app);
+    let other = HostedParamDialog::new(&ctx, "testOtherAnswer", DialogFields::new(), |_| ParamDialog::new("testOtherAnswer", "Other dialog", vec![]))
+        .held_ok();
+    let other = host.with(|h| h.open(other));
+    assert_eq!(top(&app), other);
+    host.with(|h| h.confirm_by_id(&ctx, other));
+    assert_eq!(host.with(|h| h.held_state(other)), Some(HeldOk::Waiting));
+    assert!(!confined_now(&mut app), "the other dialog's held OK uses the person's access");
+    assert!(host.with(|h| h.cancel_by_id(&ctx, other)));
+    assert!(!confined_now(&mut app), "the other dialog's closing answer uses the person's access");
+    assert!(confined_now(&mut app), "the underlying dialog still holds the request's folder");
+
+    host.with(|h| h.confirm_by_id(&ctx, package));
+    assert_eq!(host.with(|h| h.held_state(package)), Some(HeldOk::Waiting));
+    assert!(confined_now(&mut app), "the dialog's own held OK uses the roots");
+    host.with(|h| h.get_mut_by_id::<HostedParamDialog>(package).unwrap().answer_ok(Err("Try again".into())));
+    let mut save_confined = true;
+    app.with_dialog_origin(|app| save_confined = app.answered_access().0.is_confined());
+    assert!(!save_confined, "the answer to a save's own question is the person's");
+    person_types(&mut app, "outside/person");
+    assert!(!confined_now(&mut app), "the person's folder took its place");
+
+    app.ui.answering_control = true;
+    person_types(&mut app, "outside/typed");
+    app.ui.answering_control = false;
+    assert!(confined_now(&mut app), "injected input typed the folder");
+
+    assert!(host.with(|h| h.cancel_by_id(&ctx, package)));
+    let mut question = None;
+    app.with_dialog_origin(|_| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the closed dialog's answer uses the roots");
+        let mut fields = DialogFields::new();
+        fields.set("folder", s(base.join("outside/typed")));
+        let dialog = HostedParamDialog::new(&ctx, "testFollowUp", fields, |_| ParamDialog::new("testFollowUp", "Continue?", vec![]));
+        question = Some(host.with(|h| h.open(dialog)));
+    });
+    let question = question.expect("the follow-up question opened");
+    assert_eq!(top(&app), question);
+    app.with_dialog_origin(|_| {
+        assert!(vectorcraft_engine::file_access::current().is_some(), "the follow-up question keeps the roots");
+        assert!(host.with(|h| h.confirm_by_id(&ctx, question)));
+    });
+    assert!(!confined_now(&mut app), "the previous pump finished the follow-up answer");
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// Batch's OK, given by a request, saves nothing outside the write root. The person's OK of the same dialog does.
 #[test]
-fn a_batch_a_request_confirms_stays_inside_the_write_root() {
-    let (mut app, tx, base) = confined("confirm-batch");
-    let step = json!(["shape.rectangle", {"x": 1, "y": 1, "width": 5, "height": 5}]);
-    app.ui.actions = action_list(json!([{"name": "Set", "actions": [{"name": "Draw", "steps": [step]}]}]));
-    crate::dialogs::action_batch::open(&mut app, 0, 0).unwrap();
-    let fields = json!([
-        {"field": "folder", "value": s(base.join("in"))},
-        {"field": "destination", "value": "folder"},
-        {"field": "destinationFolder", "value": s(base.join("outside/batch"))},
-    ]);
-    let r = request(&mut app, &tx, "ui.dialog.set", json!({"fields": fields, "action": "confirm"}));
-    assert!(!base.join("outside/batch").exists(), "nothing saved outside the write root: {r}");
-    assert!(r.to_string().contains("outside the write root"), "{r}");
+fn preferences_confine_the_folders_a_request_supplied() {
+    use crate::prefs_dialog;
 
-    person_confirms(&mut app, &[]);
-    assert!(base.join("outside/batch").is_dir(), "the person's OK is not confined");
+    let (mut app, tx, base) = confined("preferences-folders");
+    let before = app.session.prefs.to_json();
+    let outside = s(base.join("outside"));
+    let mine = base.join("outside/mine");
+    std::fs::create_dir(&mine).unwrap();
+    let mine = s(mine);
+    let inside = s(base.join("in"));
+    prefs_dialog::open(&mut app, Some("File Handling"));
+    let set = |app: &mut VectorcraftApp, fields: Value| request(app, &tx, "ui.dialog.set", json!({"dialog": "preferences", "fields": fields}));
+    let reply = set(
+        &mut app,
+        json!([
+            {"field": "templatesFolder", "value": outside},
+            {"field": "fontsFolder", "value": inside},
+            {"field": "pluginsFolder", "value": inside},
+        ]),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    let error = prefs_dialog::confirm(&mut app).unwrap_err();
+    assert!(error.contains("outside the write root"), "{error}");
+    assert_eq!(app.session.prefs.to_json()["templatesFolder"], before["templatesFolder"]);
+    assert_eq!(app.session.prefs.to_json()["fontsFolder"], before["fontsFolder"]);
+    assert_eq!(app.session.prefs.to_json()["pluginsFolder"], before["pluginsFolder"]);
+    assert_eq!(prefs_dialog::fields(&app).unwrap()["templatesFolder"], json!(outside));
+
+    prefs_dialog::set_field(&mut app, "templatesFolder", json!(mine)).unwrap();
+    prefs_dialog::confirm(&mut app).unwrap();
+    let saved = app.session.prefs.to_json();
+    assert_eq!(saved["templatesFolder"], json!(mine));
+    for key in ["fontsFolderConfined", "pluginsFolderConfined"] {
+        assert_eq!(saved[key]["folder"], json!(inside));
+        assert_eq!(saved[key]["lifted"], Value::Null);
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -983,12 +1252,14 @@ fn an_engine_save_by_a_request_holds_the_documents_the_close_goes_on_to() {
         let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
         changed_document(&mut app, &first);
         changed_document(&mut app, &second);
-        let before = std::fs::read(&second).unwrap();
+        let (saved, before) = (std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
         std::fs::write(&first, "changed by another app").unwrap();
         app.run("file.closeAll", json!({})).unwrap();
         person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
         let question = open_dialogs(&app).pop().expect("the first save asks about the file that changed on disk").id;
 
+        // The other app puts the saved version back, which the engine's save replaces.
+        std::fs::write(&first, saved).unwrap();
         app.session.set_active(0);
         if by_person {
             app.run("document.save", json!({})).unwrap();
@@ -1165,6 +1436,58 @@ fn a_pump_that_panics_after_closing_a_requests_held_dialog_confines_the_next_one
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A person's pump that stops with a panic after it closed a dialog with a request's path leaves the next pump confined,
+/// and none after that.
+#[test]
+fn a_persons_pump_that_panics_keeps_the_given_path_for_the_next_one() {
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+    const KEY: &str = "testGivenPathPanic";
+    let (mut app, _tx, base) = confined("given-path-panic");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let host = app.dialogs().unwrap();
+    let mut fields = DialogFields::new();
+    fields.set("folder", String::new());
+    let rows = || vec![Param::new("folder", "Folder", ParamKind::text(""))];
+    let id = host.with(|h| h.open(HostedParamDialog::new(&ctx, KEY, fields, move |_| ParamDialog::new(KEY, "Test dialog", rows()))));
+    answer_dialog(&mut app, id, &[], false);
+    app.ui.answering_control = true;
+    answer_dialog(&mut app, id, &[("folder", json!(s(base.join("outside"))))], false);
+    app.ui.answering_control = false;
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app.with_dialog_origin(|_| {
+            assert!(host.with(|h| h.cancel_by_id(&ctx, id)));
+            panic!("the rest of the pump does not run");
+        });
+    }));
+    assert!(stopped.is_err(), "the pump stopped with a panic");
+    assert!(!app.answered_access().0.is_confined(), "the person's own access is back");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A parameter dialog that a request opened with a file in its fixed parameters writes that file only inside the roots,
+/// also when the person answers it. The person's own dialog writes where the person wants.
+#[test]
+fn a_file_in_a_requests_fixed_parameters_stays_inside_the_write_root() {
+    for by_request in [true, false] {
+        let (mut app, tx, base) = confined("fixed-params");
+        app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+        let copy = base.join("outside/copy.vectorcraft");
+        let params = json!({"command": "file.saveCopy", "label": "Save a Copy", "params": {"__params": {"path": s(copy.clone())}}});
+        if by_request {
+            let r = request(&mut app, &tx, "engine.execute", json!({"command": "ui.paramDialog", "params": params}));
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            app.run("ui.paramDialog", params).unwrap();
+        }
+        person_confirms(&mut app, &[]);
+        assert_eq!(copy.is_file(), !by_request, "opened by a request: {by_request}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A dialog request that is refused leaves nothing for a pump, so what the person answers next keeps the person's access,
 /// also when the window drew no frame in between.
 #[test]
@@ -1297,6 +1620,546 @@ fn a_save_a_request_let_go_on_opens_no_save_panel_later() {
         assert_eq!(told, if by_person { vec![] } else { vec!["injected refusal"] }, "the message gives the reason alone");
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+/// Requests in the window leave a version of the document's file that another program wrote as it is,
+/// whichever command writes it. The app's own writes, in the background too, are no such version.
+#[test]
+fn requests_keep_another_programs_version_of_the_documents_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("other-version", Some(shared));
+    let own = base.join("out/doc.svg");
+    changed_document(&mut app, &own);
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    let path = json!({"path": own});
+    let writes = [
+        ("app.save", json!({"wait": true})),
+        ("app.save", json!({"path": base.join("in/../out/doc.svg"), "wait": true})),
+        ("app.export", json!({"path": own, "wait": true})),
+        engine("document.save", json!({})),
+        engine("document.export", path.clone()),
+        engine("document.exportPdf", path.clone()),
+        engine("file.exportAs", path.clone()),
+        engine("document.exportForWeb", path.clone()),
+        engine("file.saveForWeb", path),
+    ];
+    for background in [false, true] {
+        app.session.prefs.background_save = background;
+        app.session.prefs.background_export = background;
+        // Each write replaces the one before.
+        for (method, params) in &writes {
+            let r = request(&mut app, &tx, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params}: {r}");
+        }
+        crate::background::wait_all(&mut app);
+        std::fs::write(&own, "another program's version").unwrap();
+        // The refusal comes before the question whether to replace a file.
+        let exists = app.services.exists.replace(std::sync::Arc::new(|path: &str| Path::new(path).exists()));
+        for (method, params) in &writes {
+            let r = request(&mut app, &tx, method, params.clone());
+            assert!(r["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {r}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version", "{method} {params}");
+        }
+        app.services.exists = exists;
+        std::fs::remove_file(&own).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_streamed_save_keeps_a_version_written_during_encoding() {
+    use std::io::Write;
+
+    const OTHER: &[u8] = b"another program's version";
+
+    struct ChangesDestination<'a> {
+        destination: Option<&'a str>,
+        staged: &'a mut std::fs::File,
+    }
+
+    impl Write for ChangesDestination<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(path) = self.destination.take() {
+                std::fs::write(path, OTHER)?;
+            }
+            self.staged.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.staged.flush()
+        }
+    }
+
+    let (mut app, tx, base) = confined("streamed-other-version");
+    let path = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        vectorcraft_format::write_atomic_with(Path::new(path), |staged| fill(&mut ChangesDestination { destination: Some(path), staged }))
+            .map_err(|e| e.to_string())
+    }));
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// The typed writer that the desktop saves with tells of a version written during the encoding by the documented prefix.
+#[test]
+fn a_save_that_meets_another_version_during_encoding_fails_with_the_stable_prefix() {
+    let (mut app, tx, base) = confined("typed-other-version");
+    let path = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    app.services.save_stream = Some(std::sync::Arc::new(|path, fill| {
+        fileio::write_save_file_with(path, &mut |w| {
+            std::fs::write(path, "another program's version")?;
+            fill(w)
+        })
+    }));
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "another program's version");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Another program writes the file once the bytes are encoded and compared, while they are flushed to the disk: a save and
+/// an export, streamed or not, leave its version as it is.
+#[test]
+fn requests_keep_a_version_written_just_before_the_file_is_replaced() {
+    const OTHER: &str = "another program's version";
+
+    fn written_late(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<(), String> {
+        let written = fileio::write_file_with(path, &mut |w| {
+            fill(w)?;
+            std::fs::write(path, OTHER)
+        });
+        written.map_err(|e| e.to_string())
+    }
+
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| written_late(p, &mut |w| w.write_all(b)));
+    let (mut app, tx, base) = confined_with("late-other-version", None);
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    for name in ["doc.vectorcraft", "doc.svg"] {
+        let own = base.join("out").join(name);
+        app.services.write_shared = None;
+        app.services.stream_shared = None;
+        changed_document(&mut app, &own);
+        // Each request finds the saved version again, with its time.
+        let (saved, time) = (std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap());
+        let direct = shared.clone();
+        app.services.write = Some(Box::new(move |p, b| direct(p, b)));
+        app.services.write_shared = Some(shared.clone());
+        app.services.stream_shared = Some(std::sync::Arc::new(written_late));
+        for (method, params) in [
+            ("app.save", json!({"wait": true})),
+            ("app.export", json!({"path": own, "wait": true})),
+            engine("document.exportSelection", json!({"path": own})),
+            engine("file.export.pdf", json!({"path": own})),
+        ] {
+            std::fs::write(&own, &saved).unwrap();
+            std::fs::File::options().write(true).open(&own).unwrap().set_modified(time).unwrap();
+            let reply = request(&mut app, &tx, method, params);
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{name} {method}: {reply}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{name} {method}");
+            close_messages(&mut app);
+        }
+        let write: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+        app.services.write = Some(Box::new(move |p, b| write(p, b)));
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// An export that is in place when its writer fails is the app's own version: the next save replaces it.
+#[test]
+fn an_export_that_fails_once_it_is_in_place_is_no_other_programs_version() {
+    fn fails_late(written: vectorcraft_engine::Result<()>) -> Result<(), String> {
+        written.unwrap();
+        Err("the folder could not be flushed".into())
+    }
+
+    let (mut app, tx, base) = confined("export-in-place");
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    for (name, id) in [("a.vectorcraft", "document.exportSelection"), ("a.svg", "document.exportSelection"), ("b.svg", "file.export.pdf")] {
+        let own = base.join("out").join(name);
+        changed_document(&mut app, &own);
+        let saved = std::fs::read(&own).unwrap();
+        let write = app.services.write.replace(Box::new(|p, b| fails_late(fileio::write_file_with(p, &mut |w| w.write_all(b)))));
+        app.services.stream_shared = Some(std::sync::Arc::new(|p, fill| fails_late(fileio::write_file_with(p, fill))));
+        let (method, params) = engine(id, json!({"path": own}));
+        let reply = request(&mut app, &tx, method, params);
+        assert_eq!(reply["ok"], false, "{name}: {reply}");
+        assert_ne!(std::fs::read(&own).unwrap(), saved, "{name}");
+        close_messages(&mut app);
+        app.services.write = write;
+        app.services.stream_shared = None;
+        let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A save and exports through a hard link to the document's file leave the file that another program puts
+/// in the link's place as the writing starts.
+#[test]
+fn writes_through_a_hard_link_keep_another_programs_file_in_its_place() {
+    const OTHER: &str = "another program's version";
+
+    let (mut app, tx, base) = confined("replaced-hard-link");
+    let own = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &own);
+    let saved = std::fs::read(&own).unwrap();
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        let path = Path::new(path);
+        std::fs::remove_file(path).and_then(|()| std::fs::write(path, OTHER)).map_err(|e| e.to_string())?;
+        vectorcraft_format::write_atomic_with(path, |staged| fill(staged)).map_err(|e| e.to_string())
+    }));
+    let link = base.join("out/link.vectorcraft");
+    let engine = |id: &str| ("engine.execute", json!({"command": id, "params": {"path": link, "format": "vectorcraft"}}));
+    for (method, params) in [
+        engine("document.exportSelection"),
+        engine("file.exportAs"),
+        ("app.export", json!({"path": link, "wait": true})),
+        ("app.save", json!({"path": link, "wait": true})),
+    ] {
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&own, &link).unwrap();
+        let reply = request(&mut app, &tx, method, params.clone());
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {reply}");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER, "{method} {params}");
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "{method} {params}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Exports whose files are encoded before the host's writer runs leave the file that another program puts in the
+/// place of a hard link to the document's file while that writer runs. The link can also have a name that the
+/// export gives an artboard's file or a page's image. A person's export replaces the file.
+#[test]
+fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
+    const OTHER: &str = "another program's version";
+
+    fn put_other(path: &str) -> Result<(), String> {
+        let path = Path::new(path);
+        if path.exists() { std::fs::remove_file(path).and_then(|()| std::fs::write(path, OTHER)).map_err(|e| e.to_string()) } else { Ok(()) }
+    }
+
+    fn write_late(path: &str, bytes: &[u8]) -> Result<(), String> {
+        put_other(path)?;
+        fileio::write_atomic(Path::new(path), bytes).map_err(|e| e.to_string())
+    }
+
+    /// A link to the drawing takes an export in another format only when reading the drawing left something out
+    /// and the export accepts that loss.
+    fn left_out(app: &mut VectorcraftApp, own: &Path, what: &[&str]) {
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(own.to_string_lossy().into_owned());
+        st.import_losses = what.iter().map(ToString::to_string).collect();
+    }
+
+    let (mut app, tx, base) = confined("replaced-encoded-link");
+    app.session.prefs.background_export = false;
+    app.session.prefs.background_save = false;
+    let own = base.join("out/doc.svg");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "useArtboards": true, "range": "all"});
+    let files = app.run("file.exportAs", boards.clone()).unwrap()["files"].clone();
+    let board = PathBuf::from(files[1].as_str().expect("a file per artboard"));
+    std::fs::create_dir_all(base.join("out/images")).unwrap();
+    let saved = std::fs::read(&own).unwrap();
+    app.services.write = Some(Box::new(write_late));
+    app.services.write_shared = Some(std::sync::Arc::new(write_late));
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        put_other(path)?;
+        fileio::write_file_with(path, fill).map_err(|e| e.to_string())
+    }));
+    let at = |name: &str| base.join("out").join(name);
+    let exports = [
+        ("file.exportAs", json!({"path": at("link.png"), "format": "png"}), at("link.png")),
+        ("file.exportAs", boards, board),
+        ("document.exportSelection", json!({"path": at("part.png"), "format": "png"}), at("part.png")),
+        ("file.export.pdf", json!({"path": at("link.pdf")}), at("link.pdf")),
+        ("file.saveForWeb", json!({"path": at("link.gif")}), at("link.gif")),
+        ("file.saveForWeb", json!({"path": at("page.html"), "output": "html"}), at("images/page.gif")),
+    ]
+    .map(|(id, mut params, link)| {
+        params["acknowledgeLoss"] = json!(true);
+        (id, params, link)
+    });
+    let mut replaced = Vec::new();
+    left_out(&mut app, &own, &["hidden layers"]);
+    for (id, params, link) in &exports {
+        let _ = std::fs::remove_file(link);
+        std::fs::hard_link(&own, link).unwrap();
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": id, "params": params}));
+        close_messages(&mut app);
+        let refused = reply["error"].as_str().is_some_and(|e| {
+            if *id == "file.saveForWeb" {
+                e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)
+            } else {
+                e.contains(vectorcraft_engine::CHANGED_ON_DISK)
+            }
+        });
+        if !refused || std::fs::read(link).unwrap() != OTHER.as_bytes() {
+            replaced.push(format!("{id} {params}: {reply}"));
+        }
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "{id} {params}");
+    }
+    assert_eq!(replaced, Vec::<String>::new(), "these exports replaced the file");
+    left_out(&mut app, &own, &[]);
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "an encoded save: {reply}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "an encoded save");
+    close_messages(&mut app);
+    std::fs::write(&own, &saved).unwrap();
+    left_out(&mut app, &own, &["hidden layers"]);
+    for (id, params, link) in &exports {
+        std::fs::remove_file(link).unwrap();
+        std::fs::hard_link(&own, link).unwrap();
+        app.run(id, params.clone()).unwrap();
+        let written = std::fs::read(link).unwrap();
+        assert!(written != OTHER.as_bytes() && written != saved, "{id} {params}: a person's export");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A new document with two artboards, and the names an export to `out/doc.svg` in `base` gives their files.
+fn two_artboards(app: &mut VectorcraftApp, base: &Path) -> [PathBuf; 2] {
+    app.run("file.new", json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let names = fileio::artboard_file_names(&app.session.active().unwrap().doc, &[0, 1]);
+    <[String; 2]>::try_from(names).unwrap().map(|name| base.join(format!("out/doc-{name}.svg")))
+}
+
+/// An export of several artboards checks the files it writes, not the path that names them. One that writes the file at the
+/// path is refused, whichever option picks its artboard.
+#[test]
+fn an_export_of_several_artboards_checks_the_files_it_writes() {
+    const OTHER: &str = "another program's version";
+
+    let (mut app, tx, base) = confined("own-artboards");
+    let own = base.join("out/doc.svg");
+    let files = two_artboards(&mut app, &base);
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    assert!(app.session.active().unwrap().own_file().is_some(), "the document has the file");
+    std::fs::write(&own, OTHER).unwrap();
+    let export = |params: Value| json!({"command": "file.exportAs", "params": params});
+    for params in [json!({"path": own}), json!({"path": own, "artboards": [1]}), json!({"path": own, "useArtboards": true})] {
+        let reply = request(&mut app, &tx, "engine.execute", export(params.clone()));
+        assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{params}: {reply}");
+        close_messages(&mut app);
+    }
+    assert_eq!(files.each_ref().map(|file| file.exists()), [false, false]);
+    let reply = request(&mut app, &tx, "engine.execute", export(json!({"path": own, "artboards": [0, 1]})));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(files.each_ref().map(|file| file.exists()), [true, true]);
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A file of an automated export that is the document's own and that another program changed: the export writes no file while
+/// nobody can be asked. The person's OK of the question replaces the file, but not a version written after the OK.
+#[test]
+fn an_approved_file_of_an_export_is_replaced_and_a_later_version_is_kept() {
+    const OTHER: &str = "another program's version";
+    const LATER: &str = "a later version of the other program";
+
+    for (asks, later) in [(false, false), (true, false), (true, true)] {
+        let (mut app, tx, base) = confined("own-approved");
+        let [first, own] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+        later_frames(&mut app);
+        assert!(app.session.active().unwrap().own_file().is_some(), "the document has the file");
+        std::fs::write(&own, OTHER).unwrap();
+        if asks {
+            app.services.exists = Some(std::sync::Arc::new(|p: &str| Path::new(p).exists()));
+        }
+        if later {
+            let (first, own) = (first.clone(), own.clone());
+            app.services.write = Some(Box::new(move |p, b| {
+                vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
+                if Path::new(p) == first { std::fs::write(&own, LATER).map_err(|e| e.to_string()) } else { Ok(()) }
+            }));
+        }
+        let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{reply}");
+        assert!(!first.exists(), "no part of the export is written: {reply}");
+        if asks {
+            assert_eq!(reply["result"]["pending"], crate::dialogs::confirm::REPLACE_FILES, "{reply}");
+            person_confirms(&mut app, &[]);
+            assert!(first.exists(), "{}", app.ui.status);
+            let there = std::fs::read_to_string(&own).unwrap();
+            assert_eq!((there == LATER, there == OTHER), (later, false), "{there}");
+        } else {
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+/// An engine save waits for a job that still writes the document's file, a save as well as a copy or an export over it, and
+/// not for an export to another file.
+#[test]
+fn an_engine_save_follows_the_background_write_of_its_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, _tx, base) = confined_with("own-write-running", Some(shared));
+    let [_, own] = two_artboards(&mut app, &base);
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    app.session.prefs.background_save = true;
+    app.session.prefs.background_export = true;
+    let uid = app.session.active().unwrap().uid;
+    for (id, params, over_own) in [
+        ("file.save", json!({}), true),
+        ("file.saveCopy", json!({"path": own, "options": {}}), true),
+        ("file.exportAs", json!({"path": own}), true),
+        ("file.exportAs", json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]}), true),
+        ("file.exportAs", json!({"path": base.join("out/other.svg"), "artboards": [0, 1]}), false),
+    ] {
+        let reply = crate::file_asks::as_automated(&mut app, true, |app| app.run(id, params.clone())).unwrap();
+        assert_eq!(reply["background"], true, "{id} {params}: {reply}");
+        assert_eq!(app.background.writes_own_file(uid), over_own, "{id} {params}");
+        app.run("document.save", json!({})).unwrap();
+        // A job counts as running until its result is applied, which only the wait does here.
+        assert_eq!(app.background.writes_for(uid), !over_own, "{id} {params}");
+        crate::background::wait_all(&mut app);
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// An automated export to the file that a running Save As makes the document's own waits for that save and compares the
+/// version it wrote: one that another program put there since stays, and no other file of the export is written.
+#[test]
+fn an_export_to_the_file_of_a_running_save_as_keeps_a_later_version() {
+    const OTHER: &str = "another program's version";
+
+    for (background_export, several) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("in the background: {background_export}, several files: {several}");
+        let shared: SharedWriteFn = std::sync::Arc::new(|p, b| {
+            vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
+            std::fs::write(p, OTHER).map_err(|e| e.to_string())
+        });
+        let (mut app, _tx, base) = confined_with("own-save-as-running", Some(shared));
+        let [first, next] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": first, "options": {}})).unwrap();
+        later_frames(&mut app);
+        let saved = std::fs::read(&first).unwrap();
+        std::fs::write(&next, "an earlier file").unwrap();
+        app.session.prefs.background_save = true;
+        app.session.prefs.background_export = background_export;
+        let saving = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveAs", json!({"path": next, "options": {}}))).unwrap();
+        assert_eq!(saving["background"], true, "{what}: {saving}");
+        let uid = app.session.active().unwrap().uid;
+        assert!(app.background.own_files().any(|(saved, file)| saved == uid && Path::new(file) == next), "{what}");
+
+        let params = if several { json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]}) } else { json!({"path": next}) };
+        let exported = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.exportAs", params));
+        crate::background::wait_all(&mut app);
+        let refused = exported.map_or_else(|refused| refused, |_| app.ui.status.clone());
+        assert!(refused.contains(vectorcraft_engine::CHANGED_ON_DISK), "{what}: {refused}");
+        assert_eq!(std::fs::read_to_string(&next).unwrap(), OTHER, "{what}");
+        assert_eq!(std::fs::read(&first).unwrap(), saved, "{what}");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+/// A file of an automated export of several artboards is a hard link to the document's file. Another program puts its file
+/// in the link's place while the file before it is written: that file stays.
+#[test]
+fn an_export_of_several_artboards_keeps_a_file_put_in_the_place_of_a_hard_link() {
+    const OTHER: &str = "another program's version";
+
+    let (mut app, tx, base) = confined("own-artboard-link");
+    let [first, link] = two_artboards(&mut app, &base);
+    let own = base.join("out/own.svg");
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    std::fs::hard_link(&own, &link).unwrap();
+    let saved = std::fs::read(&own).unwrap();
+    let (written, replaced) = (first.clone(), link.clone());
+    app.services.write = Some(Box::new(move |p, b| {
+        fileio::write_atomic(Path::new(p), b).map_err(|e| e.to_string())?;
+        if Path::new(p) == written {
+            std::fs::remove_file(&replaced).and_then(|()| std::fs::write(&replaced, OTHER)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }));
+    let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
+    let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert!(first.exists(), "the export wrote the file before the link");
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER);
+    assert_eq!(std::fs::read(&own).unwrap(), saved);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// An automated export stops at a file that another program just created, and asks. The answer is about that file: a
+/// version of the document's file that another program wrote before the answer stays, although an earlier answer
+/// allowed the export to replace that file. The refused export does not replace the new file either.
+#[test]
+fn an_answer_about_another_file_does_not_replace_a_later_version() {
+    const CREATED: &str = "another program's new file";
+    const LATER: &str = "a later version of the other program";
+
+    for changed in [false, true] {
+        let (mut app, tx, base) = confined("own-approved-late");
+        let [first, own] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+        later_frames(&mut app);
+        let saved = std::fs::read(&own).unwrap();
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| Path::new(p).exists()));
+        let created = first.clone();
+        app.services.write = Some(Box::new(move |p, b| {
+            if Path::new(p) == created && !created.exists() {
+                std::fs::write(&created, CREATED).map_err(|e| e.to_string())?;
+            }
+            fileio::write_file_with(p, &mut |w| w.write_all(b)).map_err(|e| e.to_string())
+        }));
+        let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));
+        assert_eq!(reply["result"]["pending"], crate::dialogs::confirm::REPLACE_FILES, "{reply}");
+        assert!(!first.exists(), "the first question is about the document's file");
+        person_confirms(&mut app, &[]);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), CREATED, "the export stops at the new file");
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "the document's file is not written yet");
+        if changed {
+            std::fs::write(&own, LATER).unwrap();
+        }
+        person_confirms(&mut app, &[]);
+        assert_eq!(std::fs::read_to_string(&first).unwrap() == CREATED, changed, "{}", app.ui.status);
+        let there = std::fs::read(&own).unwrap();
+        assert_eq!((there == LATER.as_bytes(), there == saved), (changed, false), "{}", app.ui.status);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+/// Queued work of another document that asks something comes to the front while a command waits for the files of its own
+/// document. The command still runs for the document that was in front.
+#[test]
+fn a_command_that_waits_for_its_files_keeps_its_document_in_front() {
+    use crate::background::{Kind, Waits, queue_for};
+    const OTHER: &str = "another program's version";
+
+    let (mut app, _tx, base) = confined("own-wait-front");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    let asking = app.session.active().unwrap().uid;
+    let own = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &own);
+    let front = app.session.active().unwrap().uid;
+    std::fs::write(&own, OTHER).unwrap();
+    queue_for(&mut app, asking, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({"pending": "question"})));
+    queue_for(&mut app, front, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({})));
+    let saved = app.run("document.save", json!({}));
+    assert!(!app.background.writes_for(front), "the command waited");
+    assert_eq!(app.session.active().unwrap().uid, front);
+    assert!(saved.as_ref().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{saved:?}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump

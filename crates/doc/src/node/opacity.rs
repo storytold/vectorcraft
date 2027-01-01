@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::kind::NodeKind;
 use super::{Arc, Color, Deserialize, Node, Paint, Serialize, yes};
-use crate::{Appearance, Shared};
+use crate::{Appearance, Effect, Shared};
 
 /// Opacity mask: the luminance of the mask art sets the object's opacity (white = opaque).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +60,27 @@ impl OpacityMask {
     }
 }
 
+/// The art of the opacity masks that one pass over some trees has changed: the objects that shared a
+/// mask share the changed one, so the pass makes one copy of it however many objects have it. By the
+/// address of the art before the change, which is kept here so that no other art gets that address.
+/// One value serves one pass, whose change gives equal art the same result.
+#[derive(Debug, Default)]
+pub struct ChangedMasks(HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>);
+
+impl ChangedMasks {
+    /// What `change` makes of `art`, the art of an opacity mask: `None` when it makes nothing new.
+    /// `change` runs once for each art, and gets this value for the masks in the art. Art with one owner is
+    /// kept too: trees can share the object that has the mask.
+    pub fn changed(&mut self, art: &Arc<Node>, change: impl FnOnce(&Arc<Node>, &mut Self) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+        if let Some((_, made)) = self.0.get(&Arc::as_ptr(art)) {
+            return made.clone();
+        }
+        let made = change(art, self);
+        self.0.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
+        made
+    }
+}
+
 /// An opacity mask by the address of its art and how it applies ([`OpacityMask::id`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MaskId {
@@ -68,11 +89,26 @@ pub struct MaskId {
     invert: bool,
 }
 
-/// Every paint of `n` (and its children) white, opacities kept: an alpha mask's art as an opacity
-/// mask's, whose luminance over the black outside the art is then the art's alpha.
+/// Every paint, shadow and glow of `n` (and its children) white, opacities kept: an alpha mask's art
+/// as an opacity mask's, whose luminance over the black outside the art is then the art's alpha.
+/// Images, patterns, symbols and SVG filters keep their colors.
 /// A child that shares its parent's appearance (a subpath of a compound path) goes on sharing it.
 pub fn whiten(n: &mut Node) {
     whiten_in(n, None);
+}
+
+/// The shadows and glows of `effects` white, a shadow with Darkness too. They blend normally: some
+/// modes, as Difference, make white over white dark.
+fn whiten_effects(effects: &mut [Effect]) {
+    for e in effects {
+        if matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow") {
+            let mut params = e.params.as_object().cloned().unwrap_or_default();
+            params.insert("color".into(), Color::WHITE.to_hex().into());
+            params.insert("shade".into(), "color".into());
+            params.insert("mode".into(), "normal".into());
+            e.params = params.into();
+        }
+    }
 }
 
 /// [`whiten`] for `n` in a parent whose appearance, before and after, is `parent`.
@@ -91,7 +127,14 @@ fn whiten_in(n: &mut Node, parent: Option<(&Shared<Appearance>, &Shared<Appearan
     let before = n.appearance.clone();
     match parent {
         Some((was, now)) if Shared::ptr_eq(&before, was) => n.appearance = now.clone(),
-        _ => n.appearance.items.iter_mut().for_each(|item| white(item.paint_mut())),
+        _ => {
+            let look = &mut *n.appearance;
+            whiten_effects(&mut look.effects);
+            for item in &mut look.items {
+                white(item.paint_mut());
+                whiten_effects(item.effects_mut());
+            }
+        }
     }
     match &mut n.kind {
         NodeKind::Mesh(m) => m.points.iter_mut().for_each(|p| p.set_paint(&Paint::solid(Color::WHITE))),

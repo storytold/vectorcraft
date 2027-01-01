@@ -1,7 +1,8 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
-use vectorcraft_doc::{AppearanceItem, Node};
+use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::{AppearanceItem, FillLayer, Node, StrokeLayer};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -39,6 +40,116 @@ fn halftone_turns_a_stroked_line_into_dots_in_its_stroke() {
     assert!(r["dots"].as_u64().is_some_and(|dots| dots > 0), "{r}");
     let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
     assert!((b.height() - 12.0).abs() < 0.5 && (b.width() - 60.0).abs() < 0.5, "{b:?}");
+}
+
+/// An outward contour gradient paints around the square and the type that have it: the dots go as far
+/// as the paint does, and Clip to Art does not remove them.
+#[test]
+fn halftone_keeps_the_dots_of_an_outward_gradient() {
+    let type_at = json!({"x": 40, "y": 60, "text": "Hi", "size": 40});
+    for (create, params) in [("shape.rectangle", json!({"x": 40, "y": 40, "width": 40, "height": 40})), ("text.create", type_at)] {
+        let mut s = session();
+        let id = NodeId(s.execute(create, &params).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+        let own = node(&s, id).geometric_bounds().unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+        assert!(r["dots"].as_u64().is_some_and(|dots| dots > 0), "{create}: {r}");
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0, "{create}: {b:?} around {own:?}");
+        let most = own.inflate(12.5, 12.5);
+        assert!(b.x0 >= most.x0 && b.y0 >= most.y0 && b.x1 <= most.x1 && b.y1 <= most.y1, "{create}: {b:?} around {own:?}");
+    }
+}
+
+/// Letters keep the dots around them when their type has a graphic between them.
+#[test]
+fn halftone_keeps_the_dots_around_type_with_an_inline_graphic() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+    s.execute("text.insertInline", &json!({"id": id, "at": 1, "symbol": "Mark"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // The type's own effect moves the letters and what they paint.
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 90}})).unwrap();
+    let own = node(&s, NodeId(id)).geometric_bounds().unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0 && b.y1 > own.y1 + 80.0, "{b:?} around {own:?}");
+}
+
+/// A graphic in moved type keeps the dots around it when no letter has such a gradient, also when the
+/// graphic is a symbol that places the one with the gradient.
+#[test]
+fn halftone_keeps_the_dots_around_a_moved_inline_graphic() {
+    for graphic in ["Mark", "Around"] {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let kind = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = std::sync::Arc::new(Node::new(doc.alloc_id(), kind));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Around".into(), art, dynamic: false });
+        let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": graphic})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 150}})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        // The moved baseline is at 210, where the letters and the graphic end.
+        assert!(b.y0 > 150.0 && b.y1 > 214.0, "{graphic}: {b:?}");
+    }
+}
+
+/// The gradient of scaled type is scaled with it, and its dots reach as far.
+#[test]
+fn halftone_keeps_the_dots_of_scaled_type_with_an_outward_gradient() {
+    let mut s = session();
+    let id = NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "H", "size": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 10}}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+    t.xf *= craft_geom::Affine::scale(3.0);
+    let own = node(&s, id).geometric_bounds().unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!(b.x0 < own.x0 - 20.0 && b.x1 > own.x1 + 20.0, "{b:?} around {own:?}");
+}
+
+#[test]
+fn halftone_samples_outward_gradients_where_geometry_effects_move_them() {
+    for case in ["type fill row", "type stroke row", "path fill row", "path stroke row", "path object", "group member paint", "group own paint"] {
+        let mut s = session();
+        let id = if case.starts_with("type") {
+            NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "text": "H", "size": 40})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            red_rect(&mut s)
+        };
+        let target = if case.starts_with("group") { NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()) } else { id };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(if case == "group own paint" { target } else { id }).unwrap();
+        let contour = ContourGradient { distance: 12.0, direction: ContourDirection::Outward, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint {
+            contour: Some(contour),
+            ..GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Default::default() })
+        }));
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs[0].style.fill = Paint::None;
+        }
+        n.appearance.items = vec![if case.contains("stroke") {
+            AppearanceItem::Stroke(StrokeLayer::new(paint, 4.0))
+        } else {
+            AppearanceItem::Fill(FillLayer::new(paint))
+        }];
+        let item = if case.ends_with("row") { json!(0) } else { serde_json::Value::Null };
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "item": item, "params": {"moveH": 150}})).unwrap();
+        let own = node(&s, target).geometric_bounds().unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap_or_else(|err| panic!("{case}: {err}"));
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        assert!(b.x1 > own.x1 + 150.0, "{case}: {b:?} around {own:?}");
+    }
 }
 
 #[test]
@@ -136,6 +247,28 @@ fn halftone_keeps_a_white_stroke_as_a_stroke() {
     s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
     let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
     assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
+}
+
+/// Two frames with white strokes in a knockout group, and a white object outside it: nothing is dark
+/// enough for dots, and the strokes stay strokes.
+#[test]
+fn halftone_keeps_the_white_strokes_of_a_knockout_group_beside_other_art() {
+    let mut s = session();
+    let ids = [(10, false), (60, false), (110, true)].map(|(x, filled)| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
+        let (fill, stroke) =
+            if filled { (json!({"color": "#ffffff"}), json!({"none": true})) } else { (json!({"none": true}), json!({"color": "#ffffff"})) };
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &stroke).unwrap();
+        made["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": ids[..2]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().knockout = vectorcraft_doc::Knockout::On;
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert_eq!(r["dots"], 0);
+    assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff", "#ffffff"]);
 }
 
 #[test]
@@ -967,7 +1100,7 @@ fn halftone_cmyk_inks_take_their_own_angles_and_can_be_hidden() {
 #[test]
 fn halftone_unchanged_ink_settings_record_no_undo_step() {
     let mut s = session();
-    red_rect(&mut s);
+    let id = red_rect(&mut s);
     s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk", "magentaAngle": 15}})).unwrap();
     let applied = s.doc().unwrap().doc.clone();
     let undo = s.doc().unwrap().history.undo.len();
@@ -982,6 +1115,17 @@ fn halftone_unchanged_ink_settings_record_no_undo_step() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "repeating the effect's visibility recorded an undo step");
     s.execute("effect.setParams", &json!({"index": 0, "params": {"blackVisible": false}})).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    // A file can store the angle as text and the switch as a number: they are the values that are drawn too.
+    let stored = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params;
+    stored["magentaAngle"] = json!("15 deg");
+    stored["blackVisible"] = json!(0);
+    let loaded = s.doc().unwrap().doc.clone();
+    let r = s.execute("effect.setParams", &json!({"index": 0, "params": {"magentaAngle": 15, "blackVisible": false}})).unwrap();
+    assert_eq!((r["ids"].clone(), s.doc().unwrap().history.undo.len()), (json!([]), undo + 1));
+    assert_eq!(s.doc().unwrap().doc, loaded, "the stored values stay");
+    // An edit of another value is not refused for the stored switch.
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"frequency": 30}})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2);
 }
 
 #[test]
@@ -1044,20 +1188,42 @@ fn halftone_inks_refuse_bad_values_and_all_four_hidden() {
 #[test]
 fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() {
     use vectorcraft_render::effects::addons::halftone::Halftone;
-    let hidden = json!({"mode": "cmyk", "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
-    for (edit, want) in [
-        (json!({"frequency": 30}), [true, true, true, true]),
-        (json!({"cyanVisible": false}), [false, true, true, true]),
-        (json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+    // A file can store the switch as a number.
+    for (off, edit, want) in [
+        (json!(false), json!({"frequency": 30}), [true, true, true, true]),
+        (json!(false), json!({"cyanVisible": false}), [false, true, true, true]),
+        (json!(false), json!({"magentaVisible": true, "blackVisible": false}), [true, true, true, false]),
+        (json!(0), json!({"cyanVisible": false}), [false, true, true, true]),
     ] {
+        let hidden = json!({"mode": "cmyk", "cyanVisible": off, "magentaVisible": off, "yellowVisible": off, "blackVisible": off});
         let mut s = session();
         let id = red_rect(&mut s);
         s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
-        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden;
         s.execute("effect.setParams", &json!({"index": 0, "params": edit})).unwrap_or_else(|e| panic!("{edit}: {e}"));
         let inks = Halftone::of(&node(&s, id)).unwrap().inks;
         assert_eq!(inks.map(|i| i.visible), want, "{edit}");
     }
+}
+
+/// Repeating a value of a stored CMYK halftone with every ink hidden, or showing an ink that it draws anyway, changes
+/// nothing: no undo step, and the stored settings stay.
+#[test]
+fn repeating_a_value_of_stored_cmyk_with_every_ink_hidden_records_no_step() {
+    let hidden =
+        json!({"mode": "cmyk", "frequency": 30, "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    let mut s = session();
+    let id = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = steps(&s);
+    for same in [json!({"frequency": 30}), json!({"cyanVisible": true})] {
+        s.execute("effect.setParams", &json!({"index": 0, "params": same})).unwrap();
+        assert_eq!((steps(&s), &node(&s, id).appearance.effects[0].params), (n, &hidden), "{same}");
+    }
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"cyanVisible": false}})).unwrap();
+    assert_eq!(steps(&s), n + 1, "hiding an ink that is drawn is a change");
 }
 
 /// `effect.setParams` with `params: {}` and a `visible` across several effects keeps the stored inks

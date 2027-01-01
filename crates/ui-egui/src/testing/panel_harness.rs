@@ -35,6 +35,28 @@ pub fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// One frame of `panel`: how many times it draws a texture with a name starting with `name`, and how many times one of
+/// any name that is already freed.
+pub fn drawn_pictures(panel: &mut Panel, name: &str) -> (usize, usize) {
+    vectorcraft_ui_dialogs::graphics::begin_frame();
+    let shapes = panel.clipped_shapes();
+    let textures = panel.ctx().tex_manager();
+    let textures = textures.read();
+    let (mut named, mut freed) = (0, 0);
+    for (_, shape) in &shapes {
+        // The default texture is the font atlas.
+        let egui::Shape::Mesh(mesh) = shape else { continue };
+        if mesh.texture_id == egui::TextureId::default() {
+            continue;
+        }
+        match textures.meta(mesh.texture_id) {
+            Some(meta) => named += usize::from(meta.name.starts_with(name)),
+            None => freed += 1,
+        }
+    }
+    (named, freed)
+}
+
 /// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
 /// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
 pub fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
@@ -277,7 +299,7 @@ impl Panel {
     }
 
     /// The names the latest frame shows.
-    fn names(&self) -> Vec<String> {
+    pub fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
     }
@@ -346,6 +368,15 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks the control named `name` with input the control channel injects, as an agent's click is.
+    pub fn click_injected(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        let window = craft::ui::runtime::windows::WindowHost::of(self.fixture.ctx());
+        window.inject_click(egui::ViewportId::ROOT, at, craft::behavior::PointerButton::Primary, 1, Default::default(), false);
+        self.fixture.run_injected();
+        self.after();
+    }
+
     /// The item named `name` of the open menu in the latest frame, where a control of the panel may have the same name.
     /// A row whose command has a checked state is a check box or radio item, checked or not. A picker's list
     /// (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
@@ -391,6 +422,11 @@ impl Panel {
     /// Whether the item named `name` of the open menu ([`Panel::menu_item`]) takes input.
     pub fn menu_item_enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.menu_item(name).node)
+    }
+
+    /// The shortcut of the named item in the open menu.
+    pub fn menu_item_shortcut(&self, name: &str) -> Option<String> {
+        self.fixture.tree().shortcut_of(self.menu_item(name).node).map(str::to_owned)
     }
 
     /// Clicks the control of `role` named `name`, where nodes of other roles share the name (a section's region,
@@ -854,6 +890,14 @@ impl Panel {
         self.look(name).rect
     }
 
+    /// Where each control named `name` is, where several share the name.
+    pub fn rects(&self, name: &str) -> Vec<Rect> {
+        let tree = self.fixture.tree();
+        let found: Vec<Rect> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).filter_map(|key| tree.bounds_of(key)).collect();
+        assert!(!found.is_empty(), "no {name:?} in {:?}", self.names());
+        found
+    }
+
     /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
     /// uploads, whole or in part.
     pub fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
@@ -1157,6 +1201,16 @@ impl Shown {
         let found: Vec<Rect> = self.nodes.iter().filter(|(label, _)| label == shown).map(|(_, r)| *r).collect();
         assert!(!found.is_empty(), "the panel shows no {shown:?}");
         found
+    }
+
+    /// The nodes named by each caption of `captions` (catalog strings asked for, such as `Spread:`), each with its rect:
+    /// a field and its control, whose name is the caption's translation without the colon.
+    pub fn captioned(&self, captions: &[&str]) -> Vec<(String, Rect)> {
+        let of = |caption: &&str| {
+            let name = self.shown(caption).trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}']).to_owned();
+            self.rects(&name).into_iter().map(move |r| (name.clone(), r))
+        };
+        captions.iter().flat_map(of).collect()
     }
 
     /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point

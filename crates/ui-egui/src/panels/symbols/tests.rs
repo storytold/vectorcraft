@@ -74,6 +74,23 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// Don't Fill Open Paths takes the fills of the open paths in a symbol's preview, so an unchanged symbol
+/// gets a new thumbnail key.
+#[test]
+fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    let mut off = Document::new(100.0, 100.0);
+    let art = Node::group(off.alloc_id(), vec![]);
+    off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
+    let mut on = off.clone();
+    // The keys hold the active color settings, which another test can change.
+    vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), || {
+        assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+        on.setup.dont_fill_open_paths = true;
+        assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    });
+}
+
 /// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
 /// the preview of a 3D object's surface that draws it.
 #[test]
@@ -97,6 +114,7 @@ fn a_variant_has_a_picture_key() {
 fn symbol_thumbnails_follow_the_document_color_mode() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut rgb = Document::new(100.0, 100.0);
     let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let art = Node::path(rgb.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
@@ -380,6 +398,57 @@ fn drop_to_command() {
             check(&mut p, undo, &format!("{what}, {view}"));
         }
     }
+}
+
+/// Art dropped in the blank space of the panel makes a symbol of it in one undo step: beside a thumbnail, below the
+/// last symbol in both views, and beside and below the message of a document without symbols.
+#[test]
+fn art_dropped_in_the_blank_space_around_the_symbols_makes_a_symbol() {
+    const EMPTY: &str = "No symbols in this document";
+    // What the drop is next to, whether it lands at the panel's end edge, and whether it lands halfway to the footer.
+    let cases: [(&str, Setup, &str, &str, bool, bool); _] = [
+        ("beside a thumbnail", drop_doc, "thumbnail", "Dot", true, false),
+        ("below the thumbnails", drop_doc, "thumbnail", "Dot", false, true),
+        ("below the rows", drop_doc, "smallList", "Dot", false, true),
+        ("beside the empty message", art_only, "thumbnail", EMPTY, true, false),
+        ("below the empty message", art_only, "thumbnail", EMPTY, false, true),
+    ];
+    for (what, setup, view, anchor, beside, below) in cases {
+        let mut app = setup();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let undo = undo_len(&app);
+        let before = symbols(&mut app);
+        let mut p = harness(app, art_and_symbols);
+        // A name or a title as it is painted, whose control is as wide as the panel; a thumbnail paints no name.
+        let near = p.painted(anchor).first().copied().unwrap_or_else(|| p.rect(anchor));
+        let footer = p.rect("New Symbol");
+        let x = if beside { footer.center().x } else { near.center().x };
+        let y = if below { near.bottom().midpoint(footer.top()) } else { near.center().y };
+        assert!(!near.contains(egui::pos2(x, y)), "{what}: the drop is clear of {near:?}");
+        p.drag_to("Art", egui::pos2(x, y), Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), [before, vec!["New Symbol".to_string()]].concat(), "{what}");
+        assert_eq!(art(&app, "New Symbol"), (1, 0), "{what}: the art became an instance");
+        assert_eq!(undo_len(&app), undo + 1, "{what}: one undo step");
+    }
+}
+
+/// Art dragged from contents that File › Revert replaced during the drag makes no symbol in the blank space.
+#[test]
+fn stale_art_dropped_below_the_symbols_makes_no_symbol() {
+    let mut p = harness(drop_doc(), art_and_symbols);
+    let undo = undo_len(&p.app());
+    let (near, footer) = (p.rect("Dot"), p.rect("New Symbol"));
+    let to = egui::pos2(near.center().x, near.bottom().midpoint(footer.top()));
+    let from = p.rect("Art").center();
+    p.drag_hold_between(from, to);
+    p.app().session.active_mut().unwrap().reverts += 1;
+    p.frame();
+    assert!(craft::ui::runtime::drag::active::<PanelDrag>(p.ctx()).is_some(), "the art is still dragged");
+    p.release();
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot"]);
+    assert_eq!(undo_len(&app), undo);
 }
 
 /// The panel's footer buttons, a click and a double click on a symbol, its item menu, the panel
@@ -1041,9 +1110,10 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     app.run("document.open", json!({"name": "star.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
     let name = symbols(&mut app).into_iter().next().expect("the imported symbol");
     let st = app.session.active().unwrap();
-    let key = document_symbols(&st.doc, st.revision).key(&name).expect("the symbol's thumbnail key");
+    let keys = document_symbols(&st.doc, st.revision);
+    let key = keys.key(&name).expect("the symbol's thumbnail key");
     // The tile's picture, as the thumbnail store has the panel's picture source render it.
-    let pictures = SymbolPictures { doc: &st.doc, name: &name };
+    let pictures = SymbolPictures { doc: &st.doc, keys: &keys, name: &name };
     let ThumbRender::Ready(thumb) = pictures.render(&SymbolThumb::Symbol { key }, &ThumbRequest::for_cell(40.0, 1.0)) else {
         panic!("the thumbnail renders at once")
     };
@@ -1058,6 +1128,31 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     assert!(orange(inset_x, inset_y) && orange(w - 1 - inset_x, h - 1 - inset_y), "{w} × {h}");
 }
 
+/// A stored picture of a symbol holds the symbol's art and that of a symbol it nests, which its key counts by address,
+/// after the keys of the document are gone: no other art gets one of the addresses.
+#[test]
+fn a_stored_symbol_picture_holds_the_art_its_key_counts() {
+    use vectorcraft_doc::{Appearance, Symbol};
+    let mut doc = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let dot = Arc::new(Node::path(doc.alloc_id(), shape, Appearance::default_art()));
+    let nested = NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY };
+    let badge = Arc::new(Node::new(doc.alloc_id(), nested));
+    for (name, art) in [("Dot", &dot), ("Badge", &badge)] {
+        doc.symbols.push(Symbol { name: name.into(), art: art.clone(), dynamic: false });
+    }
+    let keys = Thumbs::of(&doc);
+    let thumb = SymbolThumb::Symbol { key: keys.key("Badge").expect("the symbol's key") };
+    let request = ThumbRequest::for_cell(40.0, 1.0);
+    let guard = SymbolPictures { doc: &doc, keys: &keys, name: "Badge" }.revision_guard(&thumb, &request);
+    drop(keys);
+    let held = [&badge, &dot].map(Arc::weak_count);
+    drop(guard);
+    let left = [&badge, &dot].map(Arc::weak_count);
+    assert!(held[0] > left[0], "the symbol's art: {held:?}, {left:?}");
+    assert!(held[1] > left[1], "the nested symbol's art: {held:?}, {left:?}");
+}
+
 /// Both pictures of a symbol become images in the pixels they were rendered into.
 #[test]
 fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
@@ -1067,7 +1162,7 @@ fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
     s.execute("symbol.new", &json!({"name": "Wide"})).unwrap();
     let doc = &*s.doc().unwrap().doc;
     let art = vectorcraft_effects::graphic_bounds(doc, "Wide").expect("the art's bounds");
-    let pictures = SymbolPictures { doc, name: "Wide" };
+    let pictures = SymbolPictures { doc, keys: &Thumbs::of(doc), name: "Wide" };
     for (what, key) in [
         ("the symbol", SymbolThumb::Symbol { key: 1 }),
         ("its art", SymbolThumb::Art { key: 1, w: 40, h: 30, art: [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits) }),
@@ -1320,6 +1415,49 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(p.enabled("Reset"));
     p.click("Reset");
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
+}
+
+#[test]
+fn symbol_bar_reset_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    app.run("select.set", json!({"ids": [leaf.0]})).unwrap();
+    app.run("object.rotate", json!({"angle": 30})).unwrap();
+    let mut panel = harness(app, symbol_bar);
+    panel.app().run("shortcuts.set", json!({"id": "symbol.instance.resetTransform", "shortcut": "Shift+F11", "force": true})).unwrap();
+    panel.hover("Reset");
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    let named = crate::keymap::with_keys("Reset Transformation", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    assert_eq!(panel.painted(&named).len(), 1, "{:?}", panel.texts());
+}
+
+/// The Control bar's Edit Symbol names the shortcut of its command in its hover text, and names none while a symbol
+/// nested in a dynamic instance is selected, which the shortcut does not edit.
+#[test]
+fn edit_symbol_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [card]})).unwrap();
+    let mut p = harness(app, symbol_bar);
+    p.app().run("shortcuts.set", json!({"id": "symbol.edit", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let named = crate::keymap::with_keys("Edit Symbol", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    for (part, wanted) in [(false, [1, 0]), (true, [0, 1])] {
+        if part {
+            p.app().run("symbol.instance.selectPart", json!({"id": card, "path": [0]})).unwrap();
+            p.frame();
+        }
+        p.hover("Edit Symbol");
+        p.advance(2.0);
+        p.frame();
+        p.frame();
+        assert_eq!([named.as_str(), "Edit Symbol"].map(|text| p.painted(text).len()), wanted, "a nested part {part}: {:?}", p.texts());
+    }
 }
 
 /// While a symbol nested in a dynamic instance's art is selected, the Control bar's Replace shows

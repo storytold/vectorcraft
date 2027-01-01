@@ -17,12 +17,13 @@ use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::recovery::{self, Hold, RecoveryStore};
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::i18n;
-use vectorcraft_ui_egui::place::{DropTarget, PlaceArrival, PlaceInbox};
-use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::place::{DropTarget, FontDrop, FontInbox, PlaceArrival, PlaceInbox};
+use vectorcraft_ui_egui::print::{PrintFailure, PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::sysclip::PasteOrigin;
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
+use crate::drop_order::DropOrder;
 use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
@@ -30,7 +31,7 @@ use crate::read_budget::{ReadBudget, UnreadFiles};
 
 pub(crate) type Inbox = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// The files waiting to open, by where they came from (`Services::inbox` and `page_inbox`). The
+/// The files waiting to open, by where they came from (`Services::inbox`, `page_inbox` and `font_inbox`). The
 /// browser's file chooser answers through the host's file service ([`BrowserFiles`]), not here.
 #[derive(Clone, Default)]
 struct OpenInboxes {
@@ -38,6 +39,8 @@ struct OpenInboxes {
     dropped: Inbox,
     /// Handed over by the page's script (`window.vectorcraft.openFile`).
     page: Inbox,
+    /// Dropped on Create Font.
+    fonts: FontInbox,
 }
 
 /// Where the pointer was over the canvas during the last file drag (CSS px from its top-left) and
@@ -123,7 +126,7 @@ pub fn start() {
 
 /// An app whose graphics were lost, on its way to new ones.
 struct Moving {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// Its unsaved changes are kept in recovery copies ([`VectorcraftApp::graphics_lost`]).
     kept: bool,
 }
@@ -147,7 +150,6 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
             web_options(),
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;
-                crate::fonts::spawn_background_fonts(ctx.clone());
                 let loss = GraphicsLoss::default();
                 watch_canvas(&page, &loss, ctx);
                 if let Some(rs) = &cc.wgpu_render_state {
@@ -157,6 +159,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 }
                 host.pasted.borrow_mut().ctx = Some(ctx.clone());
                 *host.ctx.borrow_mut() = Some(ctx.clone());
+                crate::fonts::spawn_background_fonts(host.ctx.clone());
                 if let Some(bridge) = &host.bridge {
                     bridge.set_context(ctx.clone());
                 }
@@ -170,11 +173,10 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let spec =
                     vectorcraft_ui_egui::stylus::share_pen(InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)), &mut services, Some(pen));
                 // The interface faces the page serves are fetched by the stack as text needs them.
-                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
+                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, |app| app.ui_language());
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
                 vectorcraft_ui_egui::panels::properties::install_tool_draft_input(ctx);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let files = {
                     let ctx = ctx.clone();
                     let files = BrowserFiles::new(move || ctx.request_repaint());
@@ -206,7 +208,11 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                         if let Err(e) = crate::api::install() {
                             log::error!("vectorcraft-web: couldn't install window.vectorcraft: {}", js_err(e));
                         }
-                        VectorcraftApp::new(Session::new(), services).with_control(control_rx)
+                        let mut session = Session::new();
+                        session.use_print_region(&craft::i18n::Region::system());
+                        let mut app = VectorcraftApp::boxed(session, services);
+                        app.set_control(control_rx);
+                        app
                     }
                 };
                 app.adopt_context(ctx);
@@ -380,7 +386,7 @@ fn fresh_canvas(old: &web_sys::HtmlCanvasElement) -> Result<web_sys::HtmlCanvasE
 /// The graphics are lost for good: the dead canvas goes (it would show a stale picture), the app
 /// (if still here) lets go of its recovery copies so the reloaded page offers them at once, and
 /// the page says what to do.
-fn give_up(app: Option<VectorcraftApp>, kept: bool, bridge: Option<&crate::host::Bridge>) {
+fn give_up(app: Option<Box<VectorcraftApp>>, kept: bool, bridge: Option<&crate::host::Bridge>) {
     // Recovery is let go first, so a host that reloads on hearing `failed` finds the copies free.
     if let Some(mut app) = app {
         recovery::leave(&mut app.session);
@@ -442,7 +448,7 @@ fn notice(lines: &[&str]) {
 /// When the graphics are lost it hands the app to a new runner on a new canvas.
 struct WebShell {
     /// `None` once handed on.
-    app: Option<VectorcraftApp>,
+    app: Option<Box<VectorcraftApp>>,
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,
@@ -477,6 +483,9 @@ impl eframe::App for WebShell {
             self.restart(&why);
         }
         let Some(app) = &mut self.app else { return };
+        if crate::fonts::take_document_font_refresh() {
+            app.note_document_fonts_changed();
+        }
         app.tick(ctx);
         embed::logic(ctx, || app.close_decision());
         // A hidden tab runs no UI pass, but its control requests and the host's files still
@@ -510,43 +519,53 @@ impl eframe::App for WebShell {
                 app.paste_from_host(&ctx, f, held, origin);
             }
             if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
-                let mut reads = Vec::new();
+                let order = Rc::new(RefCell::new(DropOrder::default()));
                 for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     // The size the browser reports is checked before any byte is read; the files of a drop and the
                     // reads still running share one cap.
                     let size = f.web_file().map_or(f64::NAN, |file| file.size());
-                    if app.refuse_large_font(&name, size) {
-                        continue;
-                    }
+                    let font = match app.font_drop(&name, size) {
+                        FontDrop::Refused => continue,
+                        FontDrop::Reads(row) => Some(row),
+                        FontDrop::Other => None,
+                    };
                     let reserved = match self.host.reads.reserve(size) {
                         Ok(reserved) => reserved,
                         Err(why) => {
                             unread.push(&name, why);
+                            if let Some(row) = font {
+                                app.font_unread(row);
+                            }
                             continue;
                         }
                     };
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
-                    reads.push((f, name, reserved, target));
-                }
-                if !reads.is_empty() {
-                    let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
+                    let (inbox, place_inbox, repaint) = (self.host.inbox.clone(), self.host.place_inbox.clone(), ctx.clone());
+                    // Each file is read on its own. A font has its row in the list, so it waits for no other
+                    // file; the others reach their inbox, to place or to open, in the order of the drop.
+                    let order = order.clone();
+                    let turn = font.is_none().then(|| order.borrow_mut().turn());
                     wasm_bindgen_futures::spawn_local(async move {
-                        for (f, name, reserved, target) in reads {
-                            let read = f.bytes_async().await;
+                        let read = f.bytes_async().await;
+                        let bytes = read.inspect_err(|e| log::error!("couldn't read dropped file {name}: {e}")).ok();
+                        if let Some(row) = font {
                             drop(reserved);
-                            match read {
-                                Ok(bytes) => {
-                                    match target {
-                                        DropTarget::Place(d) => {
-                                            place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
-                                        }
-                                        DropTarget::Open => inbox.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
-                                    }
-                                    repaint.request_repaint();
+                            inbox.fonts.lock().unwrap_or_else(|e| e.into_inner()).push((row, bytes));
+                            repaint.request_repaint();
+                            return;
+                        }
+                        let Some(turn) = turn else { return };
+                        // A file that waits for an earlier one keeps its bytes reserved.
+                        let ready = order.borrow_mut().finish(turn, bytes.map(|bytes| (name, bytes, target, reserved)));
+                        for (name, bytes, target, _reserved) in ready {
+                            match target {
+                                DropTarget::Place(d) => {
+                                    place_inbox.lock().unwrap_or_else(|e| e.into_inner()).push(PlaceArrival { name, bytes, drop: d })
                                 }
-                                Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
+                                DropTarget::Open => inbox.dropped.lock().unwrap_or_else(|e| e.into_inner()).push((name, bytes)),
                             }
+                            repaint.request_repaint();
                         }
                     });
                 }
@@ -572,9 +591,11 @@ fn services(inbox: OpenInboxes, place_inbox: PlaceInbox, locks: Option<WebLocks>
         download: Some(Box::new(|name: &str, bytes: &[u8]| download(name, bytes).inspect_err(|e| log::error!("couldn't save {name}: {e}")))),
         inbox: Some(inbox.dropped),
         page_inbox: Some(inbox.page),
+        font_inbox: Some(inbox.fonts),
         // Files dropped on the canvas to place.
         place_inbox: Some(place_inbox),
         recovery_store: Some(Arc::new(BrowserStore { locks })),
+        kept_fonts: Some(Rc::new(crate::font_store::BrowserFonts)),
         // File → Print: the browser's print dialog.
         print: Some(Box::new(BrowserPrint)),
         ..Default::default()
@@ -638,10 +659,7 @@ impl RecoveryStore for BrowserStore {
 /// ([`BrowserFiles::page_saves`], installed when hosted) come here, so the page's script takes
 /// either first.
 fn page_save(path: &str, bytes: &[u8], save_as: bool) -> Option<Result<(), String>> {
-    if crate::api::capture(path, bytes) {
-        return Some(Ok(()));
-    }
-    craft_web_host::files::page_save(path, bytes, save_as)
+    crate::api::capture(path, bytes).or_else(|| craft_web_host::files::page_save(path, bytes, save_as))
 }
 
 /// Save `bytes` as the file named by the last component of `path`: kept by the page first
@@ -696,12 +714,46 @@ impl PrintService for BrowserPrint {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        print_pdf(job.pdf)?;
+        print_pdf(job.pdf, job.title)?;
         Ok(format!("Printing “{}”: pick the printer in the browser's print dialog", job.title))
+    }
+
+    fn opens_dialog(&self) -> bool {
+        true
+    }
+
+    fn take_failures(&mut self) -> Vec<PrintFailure> {
+        PRINT_FAILURES.with(RefCell::take)
     }
 }
 
-fn print_pdf(pdf: &[u8]) -> Result<(), String> {
+thread_local! {
+    /// The jobs whose print dialog the browser did not open. They outlive the services, which a graphics restart replaces.
+    static PRINT_FAILURES: RefCell<Vec<PrintFailure>> = const { RefCell::new(Vec::new()) };
+    /// The title of the job whose frame is still loading, so its print dialog has not been asked for.
+    static PRINT_LOADING: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Take the job that is still loading, if any, and report it as failed when `result` is an error.
+fn settle_print(result: Result<(), String>) {
+    let title = PRINT_LOADING.with(RefCell::take);
+    if let (Some(title), Err(error)) = (title, result) {
+        log::error!("printing failed: {error}");
+        PRINT_FAILURES.with(|failures| failures.borrow_mut().push(PrintFailure { title, error }));
+        crate::api::repaint();
+    }
+}
+
+/// Ask for the browser's print dialog for the PDF in `frame`.
+fn open_print_dialog(frame: &web_sys::HtmlIFrameElement) -> Result<(), String> {
+    let window = frame.content_window().ok_or("the browser did not load the print job")?;
+    window.focus().ok();
+    window.print().map_err(js_err)
+}
+
+/// Load `pdf` in a hidden frame, which asks for the print dialog once it has loaded. A failure then, or a later
+/// job that takes the frame's place first, goes to [`PRINT_FAILURES`] under `title`.
+fn print_pdf(pdf: &[u8], title: &str) -> Result<(), String> {
     let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
     // The previous job's frame and its blob go first.
     if let Some(old) = document.get_element_by_id(PRINT_FRAME_ID) {
@@ -709,6 +761,7 @@ fn print_pdf(pdf: &[u8]) -> Result<(), String> {
             web_sys::Url::revoke_object_url(&url).ok();
         }
         old.remove();
+        settle_print(Err("another print job replaced it before the print dialog opened".into()));
     }
     let url = blob_url(pdf, "application/pdf")?;
     let frame: web_sys::HtmlIFrameElement = document.create_element("iframe").map_err(js_err)?.dyn_into().map_err(|_| "not a frame")?;
@@ -719,16 +772,11 @@ fn print_pdf(pdf: &[u8]) -> Result<(), String> {
         style.set_property(k, v).map_err(js_err)?;
     }
     let loaded = frame.clone();
-    let onload = wasm_bindgen::closure::Closure::once_into_js(move || {
-        if let Some(w) = loaded.content_window() {
-            w.focus().ok();
-            if let Err(e) = w.print() {
-                log::error!("printing failed: {e:?}");
-            }
-        }
-    });
+    let onload = wasm_bindgen::closure::Closure::once_into_js(move || settle_print(open_print_dialog(&loaded)));
     frame.set_onload(Some(onload.unchecked_ref()));
     frame.set_src(&url);
     document.body().ok_or("no body")?.append_child(&frame).map_err(js_err)?;
+    // The frame loads later, so its handler finds the title.
+    PRINT_LOADING.with(|loading| loading.replace(Some(title.to_string())));
     Ok(())
 }

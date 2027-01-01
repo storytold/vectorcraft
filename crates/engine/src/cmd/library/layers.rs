@@ -1,8 +1,9 @@
-//! The layers of a graphic's art. Area type flows only around the wrap objects of its own top-level
-//! layer, so art of several layers that would flow another way on one layer is stored on several, and
-//! is placed on one layer without the text wrap options that would change its lines there.
+//! The layers of art that goes into one layer or one piece of art: a library's graphic, a placed file, a
+//! symbol or a pattern tile. Area type flows only around the wrap objects of its own top-level layer, so
+//! art of several layers is put together without the text wrap options that would change its lines
+//! there. A graphic of several layers that would flow another way on one layer is stored on several.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::text::{MAX_WRAP_WORK, wrap_sources, wrap_work};
@@ -12,9 +13,9 @@ use vectorcraft_text::{FontDb, layout};
 use crate::cmd::textwrap::set_wrap;
 use crate::cmd::textwrap_results::set_wrap_alone;
 
-/// The warning of a placed graphic whose type flows around a wrap object that was on another layer
+/// The warning of art whose type flows around a wrap object that was on another layer
 /// ([`put_on_one_layer`]).
-pub(super) const FLOWS_BETWEEN_LAYERS: &str = "Area type in the graphic can flow around a wrap object that was on another layer, because the graphic is placed on one layer. To change that, release the text wrap of that object.";
+pub(in crate::cmd) const FLOWS_BETWEEN_LAYERS: &str = "Area type can flow around a wrap object that was on another layer, because the art of several layers is now on one layer. To change that, release the text wrap of that object.";
 
 /// Area type that flows around a wrap object.
 struct Flow {
@@ -167,6 +168,57 @@ pub(super) fn put_on_one_layer(doc: &mut Document) -> bool {
     }
     release_inner(doc, &released);
     kept
+}
+
+/// `objects` of `d`, bottom first, as they go together into one piece of art, such as that of a symbol:
+/// without the text wrap options that [`put_on_one_layer`] takes. The second value is whether type can
+/// flow around a wrap object of another layer there.
+pub(in crate::cmd) fn join(d: &Document, objects: Vec<Node>) -> (Vec<Node>, bool) {
+    join_from(d, objects, |objects| {
+        let paths = d.index_paths(objects.iter().map(|n| n.id));
+        paths.into_iter().filter_map(|(id, path)| Some((id, *path.first()?))).collect()
+    })
+}
+
+/// [`join`] for `objects` that are `layers`, or objects directly in them, which are not in `d` anymore.
+pub(in crate::cmd) fn join_layers(d: &Document, layers: &[Arc<Node>], objects: Vec<Node>) -> (Vec<Node>, bool) {
+    if layers.len() < 2 {
+        return (objects, false);
+    }
+    join_from(d, objects, |_| {
+        let ids = |l: &Node| std::iter::once(l.id).chain(l.children().into_iter().flatten().map(|c| c.id)).collect::<Vec<_>>();
+        layers.iter().enumerate().flat_map(|(i, l)| ids(l).into_iter().map(move |id| (id, i))).collect()
+    })
+}
+
+/// [`join`] with the places of the layers that the objects are in, by the objects' ids, from `places_of`.
+fn join_from(d: &Document, objects: Vec<Node>, places_of: impl FnOnce(&[Node]) -> HashMap<NodeId, usize>) -> (Vec<Node>, bool) {
+    if objects.len() < 2 || !objects.iter().any(Node::holds_text_wrap) {
+        return (objects, false);
+    }
+    let places = places_of(&objects);
+    let mut doc = d.clone();
+    doc.layers = vec![];
+    let mut last = None;
+    for n in objects {
+        let from = places.get(&n.id).copied();
+        if doc.layers.is_empty() || from != last {
+            let layer = Node::layer(doc.alloc_id(), "", LayerColor::Preset(0));
+            doc.layers.push(Arc::new(layer));
+            last = from;
+        }
+        if let Some(children) = doc.layers.last_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+            children.push(Arc::new(n));
+        }
+    }
+    let flows_between_layers = put_on_one_layer(&mut doc);
+    let mut joined = vec![];
+    for layer in std::mem::take(&mut doc.layers) {
+        if let Some(children) = Arc::unwrap_or_clone(layer).children_mut() {
+            joined.extend(std::mem::take(children).into_iter().map(Arc::unwrap_or_clone));
+        }
+    }
+    (joined, flows_between_layers)
 }
 
 /// Takes the text wrap options off the objects in the objects `released` that change the lines of type

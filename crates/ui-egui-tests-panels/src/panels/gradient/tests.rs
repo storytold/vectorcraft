@@ -5,6 +5,7 @@ use vectorcraft_ui_egui::testing::steps::AppSteps;
 use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, Pos2, pos2, vec2};
+use vectorcraft_color::ContourCorners;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
@@ -24,6 +25,24 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let paint = current(&rig.app()).unwrap().contour().unwrap();
     assert_eq!(paint.direction, ContourDirection::Outward);
     assert!(rig.number("Distance").is_some());
+}
+
+/// An outward contour offers round and sharp corners, and an inward one, which has the same corners
+/// either way, neither. The choice is kept while the ramp runs inward.
+#[test]
+fn only_an_outward_contour_offers_its_corners() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour"}})));
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    rig.click("Outward");
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!((on(&rig, "Round Corners"), on(&rig, "Sharp Corners")), (Some(Mixed::Same(true)), Some(Mixed::Same(false))));
+    rig.click("Sharp Corners");
+    let corners = |rig: &Rig| current(&rig.app()).unwrap().contour().unwrap().corners;
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
+    assert_eq!(on(&rig, "Sharp Corners"), Some(Mixed::Same(true)));
+    rig.click("Inward");
+    assert!(rig.fixture.by_label("Sharp Corners").is_none());
+    assert_eq!(corners(&rig), ContourCorners::Sharp);
 }
 
 /// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
@@ -740,6 +759,79 @@ fn a_midpoint_location_outside_its_range_goes_to_the_nearer_end() {
     assert_eq!(offsets, [0.0, 5.0, 100.0], "the stop moves to 5 %");
 }
 
+#[test]
+fn a_midpoint_edit_preserves_the_ramps_of_two_selected_objects() {
+    for drag in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#a02020"}, {"offset": 1, "color": "#2020a0"}
+        ]}}));
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run(
+            "paint.setFill",
+            json!({"ids": [second], "gradient": {"stops": [
+                {"offset": 0, "color": "#206020"}, {"offset": 0.6, "color": "#803080"}, {"offset": 1, "color": "#a0a020"}
+            ]}}),
+        )
+        .unwrap();
+        let ramps = |app: &VectorcraftApp| {
+            [first, second].map(|id| {
+                let state = app.session.doc().unwrap();
+                let paint = state.doc.node(NodeId(id)).unwrap().proxy_paint_only(false, None).unwrap();
+                let Paint::Gradient(paint) = paint else { panic!("the object keeps its gradient") };
+                paint.gradient.stops.clone()
+            })
+        };
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        let mut expected = ramps(&app);
+        for stops in &mut expected {
+            stops[0].midpoint = 0.7;
+        }
+        let mut rig = Rig::new(app);
+        if drag {
+            let from = rig.at("Midpoint 1");
+            let first = rig.fixture.by_label("Color stop 1 of 2").or_else(|| rig.fixture.by_label("Color stop 1 of 3")).unwrap().center();
+            // The initial midpoint is centered in the first interval of whichever ramp is displayed.
+            rig.drag(from, from + vec2((from.x - first.x) * 0.4, 0.0));
+        } else {
+            rig.click("Midpoint 1");
+            rig.type_into("Location", "70");
+        }
+        let mut actual = ramps(&rig.app());
+        for (actual, expected) in actual.iter_mut().zip(expected) {
+            assert!((actual[0].midpoint - expected[0].midpoint).abs() < 0.025);
+            actual[0].midpoint = expected[0].midpoint;
+            assert_eq!(*actual, expected, "the midpoint edit keeps the target's own stops");
+        }
+    }
+}
+
+/// Midpoint Location joins a ramp preview without losing the earlier edits to that ramp.
+#[test]
+fn a_midpoint_location_keeps_a_joined_stop_preview() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.begin_interaction("Ramp edit").unwrap();
+    app.session
+        .preview(
+            "paint.editGradient",
+            &json!({"stops": [
+                {"offset": 0, "color": "#ff0000"},
+                {"offset": 0.4, "color": "#00ff00"},
+                {"offset": 1, "color": "#000000"},
+            ]}),
+        )
+        .unwrap();
+
+    let mut expected = fill(&app).gradient.stops;
+    expected[0].midpoint = 0.8;
+    let events = location_gesture(50.0, &[60.0, 80.0]);
+    apply_location(&mut app, &events, true);
+    assert!(app.session.in_interaction(), "the ramp still owns its preview");
+    app.session.commit_interaction().unwrap();
+    assert_eq!(fill(&app).gradient.stops, expected, "the midpoint and previous edits are committed together");
+}
+
 /// A diamond dragged on the ramp past the midpoint range stops at 13 %, where the ramp draws it, and dragged back
 /// inside it in the same gesture lands where the pointer is, as one undo step.
 #[test]
@@ -789,6 +881,20 @@ fn a_diamond_click_selects_nothing_while_a_symbol_part_is_picked() {
     rig.fixture.settle();
     rig.click("Midpoint 1");
     assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the bucket's default ramp keeps its diamonds");
+}
+
+/// `gradient.selectMidpoint` refuses a freeform gradient, so its stop list, shown with nothing selected to paint, has no
+/// diamond to click.
+#[test]
+fn a_freeform_gradient_shows_no_diamonds() {
+    let mut app = app(json!({"gradient": {"kind": "freeform"}}));
+    assert!(app.run("gradient.selectMidpoint", json!({"index": 0})).is_err());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.status.clear();
+    let rig = Rig::new(app);
+    assert!(rig.fixture.by_label("Color stop 1 of 2").is_some(), "the ramp shows the gradient's stops");
+    assert!(rig.fixture.by_label("Midpoint 1").is_none(), "no diamond shows");
+    assert_eq!(rig.app().ui.status, "");
 }
 
 /// Clicking a stop in another document leaves the first document's midpoint selected.
@@ -2468,6 +2574,19 @@ fn the_aspect_field_is_dimmed_for_the_default_gradient() {
     assert!(!rig.disabled("Aspect Ratio"), "a radial gradient on the selected rectangle");
 }
 
+/// A gradient swatch chosen as the fill for new art shows the aspect that new art takes, which the
+/// field does not edit there.
+#[test]
+fn the_aspect_field_shows_the_aspect_of_the_current_swatch() {
+    let mut app = app(json!({"color": "#20965f"}));
+    app.run("swatch.new", json!({"name": "Glow", "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Glow"})).unwrap();
+    let rig = Rig::new(app);
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    assert!(rig.disabled("Aspect Ratio"));
+}
+
 /// Cmd/Ctrl-click on the Gradient Fill box gives an unpainted stroke (no paint, no weight) the
 /// White, Black gradient with the 1 pt weight, so the gradient shows.
 #[test]
@@ -2597,24 +2716,15 @@ fn the_gradient_panel_stays_inside_its_dock_column() {
 fn the_gradient_rows_wrap_in_a_narrow_panel() {
     /// How far Freeform Gradient reaches past the panel's right edge at the narrowest width.
     const TYPE_OVERFLOW: f32 = 2.0;
-    let names = [
-        "Linear Gradient",
-        "Radial Gradient",
-        "Conic Gradient",
-        "Diamond Gradient",
-        "Edit Gradient",
-        "Method",
-        "Midpoints",
-        "Spread",
-        "Repeats",
-        "Opacity",
-        "Location",
-        "Delete Stop",
-    ];
+    let names = ["Linear Gradient", "Radial Gradient", "Conic Gradient", "Diamond Gradient", "Edit Gradient", "Repeats", "Delete Stop"];
+    // These controls have the translation of their caption, "Étendue" in French.
+    let captions = ["Method:", "Midpoints:", "Spread:", "Opacity:", "Location:"];
     for lang in ["en", "fr"] {
-        let asked: Vec<&str> = names.iter().copied().chain(["Freeform Gradient"]).collect();
+        let asked: Vec<&str> = names.iter().chain(&captions).copied().chain(["Freeform Gradient"]).collect();
         let panel = shown(lang, Place::Floating(crate::panel_docking::PANEL_MIN_WIDTH), select_a_stop, &asked);
         let past = panel.past_named(&names);
+        assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
+        let past = panel.past(panel.captioned(&captions));
         assert!(past.is_empty(), "past the panel in {lang}: {past:?}");
         for freeform in panel.rects("Freeform Gradient") {
             let inside = freeform.left() >= panel.body.left() - 0.5 && freeform.right() <= panel.body.right() + TYPE_OVERFLOW + 0.5;
@@ -2623,20 +2733,18 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
     }
 }
 
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
+/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons. A
+/// name stands for the captioned field, as high as its caption and control together, and for the control in it: their
+/// middles differ when the caption is above the control.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 4] = [
-        &["Method:", "Method"],
-        &["Midpoints:", "Midpoints"],
-        &["Spread:", "Spread", "Repeats"],
-        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
-    ];
+    let rows: [&[&str]; 4] = [&["Method"], &["Midpoints"], &["Spread", "Repeats"], &["Opacity", "Location", "Delete Stop"]];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {
         let middles = panel.middles(row);
         assert!(middles.len() >= 2, "{row:?}: {middles:?}");
+        assert!(middles.len() > row.len(), "{row:?}: {middles:?}");
         assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
     }
     let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);

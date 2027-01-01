@@ -110,10 +110,12 @@ fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<Start> {
     let n = cx.doc.node(id)?;
     let tol = cx.tol(5.0);
     let opt = vectorcraft_doc::hit::HitOptions { outline: vectorcraft_doc::hit::object_outline(cx.doc, id, cx.hit_options()), ..cx.hit_options() };
-    let clips = vectorcraft_doc::hit::AncestorClips::new(cx.doc, id, cx.hit_options());
+    let clips = crate::builder::masks_around(cx.doc, id, cx.hit_options());
+    // Type in a mask inside the object clips by its letters, as type in a mask around it does.
+    let types: vectorcraft_doc::hit::TypeSource = (cx.doc, vectorcraft_effects::clip_outline);
     // The anchor of `n` nearest `p` and its distance, counted as `start_paths` counts them.
     let nearest = |n: &vectorcraft_doc::Node, transform: craft_geom::Affine| {
-        vectorcraft_doc::blend::placed_start_points(n, opt, transform, |a| (transform * a).distance(p) <= tol)
+        vectorcraft_doc::blend::placed_start_points(n, opt, Some(types), transform, |a| (transform * a).distance(p) <= tol)
             .into_iter()
             .map(|(i, a)| (i, transform * a))
             .filter(|(_, a)| clips.contains_inclusive(*a))
@@ -529,6 +531,7 @@ impl Tool for MeshTool {
                             dragged.push(g.id);
                         }
                         if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            self.edit.set_joins_selection(false);
                             let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
                             out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
                         }
@@ -627,6 +630,12 @@ impl Tool for MeshTool {
     }
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.edit.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.edit.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.edit.set_joins_selection(join);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
@@ -1103,6 +1112,34 @@ mod tests {
             c.outline = true;
             assert_eq!(anchor_at(&c, id, point), expected, "global outline also uses plain masks in isolation");
         }
+    }
+
+    /// The Blend tool picks no anchor in the hole of a letter that clips the art, for the clip group and
+    /// for a path in it.
+    #[test]
+    fn blend_anchors_follow_the_letters_of_a_mask() {
+        let (d, group, art, [hole, ink]) = doc_masked_by_a_letter(craft_geom::shapes::line);
+        let (selection, paint) = (Selection::default(), paint());
+        let c = cx(&d, &selection, &paint);
+        let outline = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+        for id in [group, art] {
+            assert_eq!([hole, ink].map(|p| anchor_at(&c, id, p)), [None, Some(Start::Object(1))]);
+            assert_eq!(anchor_at(&outline, id, hole), Some(Start::Object(0)), "Outline view keeps the frame of the type");
+        }
+    }
+
+    /// In the hole of a letter that clips art, the Blend tool picks the anchor of a path below the letter.
+    #[test]
+    fn blend_picks_an_anchor_through_the_hole_of_a_letter() {
+        vectorcraft_doc::hit::set_type_region(vectorcraft_effects::clip_outline);
+        let (mut d, group, _, [hole, ink]) = doc_masked_by_a_letter(craft_geom::shapes::line);
+        let below = d.alloc_id();
+        let path = craft_geom::shapes::line(hole, hole + craft_geom::Vec2::new(0.0, 60.0));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, vectorcraft_doc::Node::path(below, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let c = cx(&d, &selection, &paint);
+        assert_eq!([hole, ink].map(|p| pick(&c, p)), [Some((below, Some(Start::Object(0)))), Some((group, Some(Start::Object(1))))]);
     }
 
     #[test]

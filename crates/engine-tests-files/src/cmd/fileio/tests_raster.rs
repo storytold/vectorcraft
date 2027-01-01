@@ -41,6 +41,24 @@ fn png_chunk<'a>(file: &'a [u8], ty: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
+/// The warnings of an export, the bounds and the drawing need the geometry of an object's live effects. They
+/// share one cleaned outline of its scribble, and of its stroke outlined by the effect.
+#[test]
+fn an_export_cleans_up_the_outline_of_a_live_effect_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (effect, stroke) in [("stylize.scribble", json!({"none": true})), ("path.outlineStroke", json!({"color": "#204060"}))] {
+        let mut s = session(120.0, 90.0, 1);
+        s.execute("paint.setStroke", &stroke).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 15.3, "y": 9.7, "width": 90, "height": 70})).unwrap();
+        let before = regions_made();
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap();
+        for format in ["png", "jpg"] {
+            s.execute("document.export", &json!({"format": format})).unwrap();
+            assert_eq!(regions_made() - before, 1, "{effect} as {format}");
+        }
+    }
+}
+
 #[test]
 fn png_options_resolution_background_interlace_and_anti_aliasing() {
     let mut s = session(40.0, 30.0, 1);
@@ -263,19 +281,24 @@ fn rasterize_after_a_copying_transform_uses_its_own_bitmap_options() {
 
 #[test]
 fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
-    for fill_geometry in [false, true] {
+    // Each copy carries the first shadow, also when the fill has a geometry effect of its own. A shadow listed after
+    // the Transform effect stays on the parent beside Rasterize, and then the document's settings finish the image.
+    for (what, fill_geometry, later_shadow) in [("a plain fill", false, false), ("an offset fill", true, false), ("a later shadow", false, true)] {
         let mut s = session(90.0, 20.0, 1);
         s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         if fill_geometry {
-            // A fill geometry effect keeps the object-level shadow on the parent during baking.
             s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": 0, "params": {"offset": 1}})).unwrap();
         }
         let shadow = json!({"x": 22, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
         s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
         s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 44, "copies": 1}})).unwrap();
+        if later_shadow {
+            let near = json!({"x": 5, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": near})).unwrap();
+        }
         let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": bitmap})).unwrap();
 
@@ -285,21 +308,24 @@ fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
         });
         let render =
             |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(render(&mut s).get_pixel(16, 5)[3], 0, "{what}: the live effects leave the gap transparent");
         s.execute("effect.expandAppearance", &json!({})).unwrap();
-        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "Expand Appearance uses the document background in the gap");
+        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "{what}: Expand Appearance uses the document background in the gap");
 
         for (format, bytes) in files {
             let data = vectorcraft_format::base64_encode(&bytes);
             s.execute("document.open", &json!({"name": format!("copies.{format}"), "dataBase64": data})).unwrap();
             let shown = render(&mut s);
-            for x in [5, 27, 49, 71] {
-                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{format} preserves art and shadows at x={x}");
+            // The later shadow does not reach x=24 and x=68, which show the first one.
+            for x in [5, 24, 49, 68] {
+                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{what}: {format} preserves art and shadows at x={x}");
             }
             let gap = shown.get_pixel(16, 5).0;
-            if fill_geometry {
-                assert_eq!(gap, [255; 4], "{format} uses the document background when the shadow stays on the parent");
+            if later_shadow {
+                assert_eq!(shown.get_pixel(12, 5).0, [0, 0, 0, 255], "{what}: {format} preserves the shadow around the copies");
+                assert_eq!(gap, [255; 4], "{what}: {format} uses the document background when a shadow stays on the parent");
             } else {
-                assert_eq!(gap[3], 0, "{format} uses the Rasterize effect's transparent background when the shadow moves");
+                assert_eq!(gap[3], 0, "{what}: {format} uses the Rasterize effect's transparent background when the shadow moves");
             }
         }
     }
@@ -783,11 +809,11 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
         // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
-        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        // The group becomes a symbol's art, placed on the second artboard only.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let art = doc.remove(NodeId(group)).unwrap();
         doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
-        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
         s
@@ -820,18 +846,15 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
                 ("pdf", "document.exportPdf", json!({"artboard": board, "thumbnails": false, "preserveEditing": false})),
                 ("print", "file.print", json!({"format": "pdf", "settings": {"artboards": "range", "range": (board + 1).to_string()}})),
             ];
-            // EPS export makes no image past the band limits for the scaled instance.
-            for (format, command, p) in exports.into_iter().filter(|(format, ..)| art == "group" || *format != "eps") {
+            for (format, command, p) in exports {
                 let out = s.execute(command, &p).unwrap();
                 found.push((art, format, board, warnings_with(&out, BAND_FALLBACK)));
             }
         }
     }
-    let formats = |art| if art == "group" { vec!["svg", "emf", "eps", "pdf", "print"] } else { vec!["svg", "emf", "pdf", "print"] };
-    let expected: Vec<_> = ["symbol", "group"]
-        .into_iter()
-        .flat_map(|art| [0, 1].into_iter().flat_map(move |board| formats(art).into_iter().map(move |f| (art, f, board, board))))
-        .collect();
+    let formats = ["svg", "emf", "eps", "pdf", "print"];
+    let expected: Vec<_> =
+        ["symbol", "group"].into_iter().flat_map(|art| [0, 1].into_iter().flat_map(move |board| formats.map(|f| (art, f, board, board)))).collect();
     assert_eq!(found, expected, "(art, format, artboard, band warnings)");
 
     // A non-printing sublayer of a printable layer that has a Transform effect of its own: the PDF
@@ -853,6 +876,40 @@ fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
         found.push((include, warnings_with(&s.execute("document.exportPdf", &p).unwrap(), BAND_FALLBACK)));
     }
     assert_eq!(found, [(false, 0), (true, 1)], "(includeNonPrinting, band warnings) under a layer with a Transform effect");
+}
+
+/// WMF and PICT write an image that crosses the 9-slice guides of a symbol whole, in the cell of its
+/// center, and EMF draws it stretched in the middle cell too. There it is past the band limits, so only
+/// EMF gives the Rasterize band warning. So it is beside an object on another artboard that is past
+/// them in every file.
+#[test]
+fn metafiles_report_a_rasterize_band_fallback_of_the_sliced_art_they_write() {
+    let raster = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    let mut s = session(1100.0, 80.0, 2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    // The image crosses the left guide, at 25, with its center left of it. The dot gives the art its width.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 10, "width": 40, "height": 1})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 99, "y": 20, "width": 1, "height": 1})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Panel", "nineSlice": true})).unwrap();
+    s.execute("object.scale", &json!({"sx": 3000, "sy": 100, "origin": [0, 0]})).unwrap();
+    s.execute("object.move", &json!({"dx": boards[0].x0 + 30.0, "dy": boards[0].y0 + 20.0})).unwrap();
+    let (x, y) = (boards[1].x0 + 30.0, boards[1].y1 - 10.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 1000, "height": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster})).unwrap();
+    let found = ["emf", "wmf", "pict"].map(|format| {
+        let out = s.execute("document.export", &json!({"format": format, "artboard": 0})).unwrap();
+        (format, warnings_with(&out, BAND_FALLBACK))
+    });
+    assert_eq!(found, [("emf", 1), ("wmf", 0), ("pict", 0)], "(format, band warnings)");
+    let out = s.execute("document.export", &json!({"format": "wmf", "artboard": 1})).unwrap();
+    assert_eq!(warnings_with(&out, BAND_FALLBACK), 1, "the object on the other artboard");
 }
 
 /// The Rasterize band warnings of SVG, EMF, EPS, PDF and PDF print exports of artboard `board`.
@@ -1020,11 +1077,11 @@ fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for
         // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
-        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        // The group becomes a symbol's art, placed on the second artboard only.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let art = doc.remove(NodeId(group)).unwrap();
         doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
-        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
         s
@@ -1272,11 +1329,15 @@ fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
 }
 
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
-/// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
-/// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same
-/// either way.
+/// RGB PNG of a CMYK document draw pure black ink as RGB black, which is the default; Accurately
+/// shows it through the CMYK profile. `blackOnScreen` does not change the export; a rich black is
+/// the same either way.
 #[test]
 fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::tests::in_own_process("cmd::fileio::tests_raster::black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": "cmyk"})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
@@ -1286,6 +1347,10 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
         let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()));
         png.get_pixel(10, 10).0
     };
+    assert_eq!(centre(&mut s), [0, 0, 0, 255], "RGB black by default");
+    s.execute("prefs.set", &json!({"key": "blackOnScreen", "value": "accurate"})).unwrap();
+    assert_eq!(centre(&mut s), [0, 0, 0, 255], "blackOnScreen does not change exports");
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = centre(&mut s);
     let shown = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
     assert!(accurate.iter().zip(shown).all(|(a, b)| a.abs_diff(b) <= 1), "accurate: {accurate:?}");
@@ -1315,6 +1380,7 @@ fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() 
     let png =
         |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap())).get_pixel(10, 10).0;
     let cmyk = |s: &mut Session, format: &str| b64(&s.execute("document.export", &json!({"format": format, "colorModel": "cmyk"})).unwrap());
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = png(&mut s);
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     let inks = [cmyk(&mut s, "tiff"), cmyk(&mut s, "jpg")];
@@ -1575,6 +1641,28 @@ fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
     }
     // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
     for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
+}
+
+#[test]
+fn a_ppi_or_scale_under_the_limit_reports_the_written_size() {
+    let mut s = session(200.0, 100.0, 1);
+    for (key, requested) in [("ppi", 0.36), ("scale", 0.005)] {
+        let mut p = json!({"format": "png"});
+        p[key] = json!(requested);
+        let r = s.execute("document.export", &p).unwrap();
+        assert_eq!(rgba(&b64(&r)).dimensions(), (2, 1), "{p}");
+        let note = format!("{key} {requested} needs less than 0.01 pixels per point: artboard 1 was written 2 × 1 px");
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+    }
+    // Only the option that sets the size can trigger the warning.
+    for p in [
+        json!({"format": "png", "scale": 0.01}),
+        json!({"format": "png", "ppi": 72, "scale": 0.005}),
+        json!({"format": "png", "width": 2, "ppi": 0.36}),
+    ] {
         let r = s.execute("document.export", &p).unwrap();
         assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
     }

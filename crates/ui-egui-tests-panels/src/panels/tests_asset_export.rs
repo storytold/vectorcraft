@@ -62,6 +62,29 @@ fn identical_rows_download_one_asset_as_itself() {
 }
 
 #[test]
+fn a_dxf_asset_downloads_with_its_image_as_one_zip() {
+    let (mut app, log, _) = app(true);
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let placed = app
+        .run("file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png.into_inner()), "link": false}))
+        .unwrap();
+    app.run("assets.add", json!({"ids": placed["ids"], "name": "Photo"})).unwrap();
+    app.run("assets.settings.set", json!({"formats": [{"format": "dxf"}], "subfolders": false})).unwrap();
+    let mut p = panel(app);
+    p.click("Export");
+    let log = log.borrow();
+    let [(name, bytes)] = log.as_slice() else { panic!("expected one download: {}", p.app().ui.status) };
+    assert_eq!(name, "Photo.zip");
+    let zip = vectorcraft_engine::cmd::fileio::zip::Archive::open(bytes, 2).unwrap();
+    let dxf = zip.read("Photo.dxf", 1_000_000).unwrap().unwrap();
+    let dxf = std::str::from_utf8(&dxf).unwrap();
+    let image = dxf.lines().map(str::trim).find(|line| line.ends_with(".png")).unwrap();
+    let png = zip.read(image, 1_000_000).unwrap().unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+}
+
+#[test]
 fn the_panel_saves_mobile_preset_without_subfolders() {
     let (mut app, _, [a, _]) = app(true);
     app.run("assets.add", json!({"ids": [a]})).unwrap();
@@ -802,6 +825,59 @@ fn the_settings_scroll_inside_a_short_panel() {
     let add = p.rect("+ Add Scale");
     assert!(p.in_view("+ Add Scale") && add.bottom() <= 280.5, "Add Scale at {add:?} is not reachable");
     assert_eq!(p.rect("Export"), export, "Export moved while the settings scrolled");
+}
+
+/// In a short panel, the row that Add Scale adds scrolls into view with the button, and the rows a platform
+/// button sets leave the settings where they were.
+#[test]
+fn add_scale_scrolls_its_row_into_view_in_a_short_panel() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    p.room(egui::vec2(300.0, 1600.0));
+    p.frame();
+    for _ in 0..7 {
+        p.click("+ Add Scale");
+    }
+    p.room(egui::vec2(300.0, 280.0));
+    p.frame();
+    p.frame();
+    let scale = p.rect_role("Scale", Role::COMBO_BOX);
+    for _ in 0..20 {
+        p.scroll_at(scale.center(), -120.0);
+        p.frame();
+    }
+    // The frames until nothing moves, of at most 200.
+    let settled = |p: &mut Panel, name: &str| {
+        let mut last = p.rect(name);
+        for _ in 0..200 {
+            p.frame();
+            p.frame();
+            let now = p.rect(name);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        panic!("{name} still moves");
+    };
+    settled(&mut p, "+ Add Scale");
+    p.click("+ Add Scale");
+    p.frame();
+    let add = settled(&mut p, "+ Add Scale");
+    assert_eq!(settings(&p)["formats"].as_array().unwrap().len(), 9);
+    assert!(p.in_view("+ Add Scale") && add.bottom() <= 280.5, "Add Scale at {add:?} left the view");
+
+    // From the top, iOS sets three rows and stays in view.
+    for _ in 0..20 {
+        p.scroll_at(scale.center(), 120.0);
+        p.frame();
+    }
+    let ios = settled(&mut p, "iOS");
+    p.click("iOS");
+    p.frame();
+    assert_eq!(settled(&mut p, "iOS"), ios, "the platform button moved");
 }
 
 /// Encoding both halves precedes the final collision check, so a late picture can be canceled.

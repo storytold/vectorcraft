@@ -13,6 +13,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, spec};
+use vectorcraft_ui_dialogs::prefs_dialog::controls::{TITLE_BAR_LABEL, TITLE_BARS, title_bar, title_bar_prefs};
 
 use crate::doc_windows::views::view_by_id_mut;
 use crate::state::{UiState, ViewFlags};
@@ -20,6 +21,11 @@ use crate::{VectorcraftApp, menus};
 
 /// The command of a row of the Preferences tab, with the preference as `key`.
 pub(crate) const TOGGLE: &str = "ui.preferences.toggle";
+
+/// What the key of preference `key`'s row of the Preferences tab runs.
+pub(crate) fn toggle_command(key: &str) -> CommandRef {
+    CommandRef::with_params(TOGGLE, json!({ "key": key }))
+}
 
 /// The command of a row of the While Held tab, with the setting as `command` or `preference`.
 pub(crate) const WHILE_HELD: &str = "ui.whileHeld";
@@ -29,6 +35,10 @@ pub(crate) const WHILE_HELD_LABEL: &str = tl_later!("While Held");
 
 /// The Preferences tab's name and the first part of its rows' menu path.
 pub(crate) const PREFERENCES_LABEL: &str = tl_later!("Preferences");
+
+/// Title Bar choices and their existing shortcut keys. Each shortcut alternates its choice with Automatic.
+const TITLE_BAR_SHORTCUTS: [(&str, &str, &str); 2] =
+    [("systemTitleBar", "system", tl_later!("Title Bar (System)")), ("appTitleBar", "app", tl_later!("Title Bar (VectorCraft)"))];
 
 /// A view command whose setting a held key can invert.
 #[derive(Debug)]
@@ -44,7 +54,7 @@ const fn view(command: &'static str, label: &'static str, flag: fn(&mut ViewFlag
     ViewSwitch { command, label, flag: Some(flag) }
 }
 
-static VIEW_SWITCHES: [ViewSwitch; 22] = [
+static VIEW_SWITCHES: [ViewSwitch; 23] = [
     view("view.smartGuides", tl_later!("Smart Guides"), |v| &mut v.smart_guides),
     view("view.snapToGrid", tl_later!("Snap to Grid"), |v| &mut v.snap_to_grid),
     view("view.snapToPoint", tl_later!("Snap to Point"), |v| &mut v.snap_to_point),
@@ -65,6 +75,7 @@ static VIEW_SWITCHES: [ViewSwitch; 22] = [
     view("view.gradientAnnotator", tl_later!("Gradient Annotator"), |v| &mut v.gradient_annotator),
     view("view.livePaintGaps", tl_later!("Live Paint Gaps"), |v| &mut v.live_paint_gaps),
     view("view.curvatureComb", tl_later!("Curvature Comb"), |v| &mut v.curvature_comb),
+    view("view.objectCenters", tl_later!("Object Centers"), |v| &mut v.object_centers),
     view("view.template", tl_later!("Template"), |v| &mut v.templates),
     view("type.hiddenCharacters", tl_later!("Hidden Characters"), |v| &mut v.hidden_chars),
 ];
@@ -107,9 +118,14 @@ pub(crate) fn rows() -> &'static [Row] {
     ROWS.get_or_init(|| {
         let path = |parts: [&str; 3]| parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" › ");
         let toggles = crate::prefs_dialog::switches().map(|(spec, page, section)| Row {
-            command: CommandRef::with_params(TOGGLE, json!({ "key": spec.key })),
+            command: toggle_command(spec.key),
             label: spec.label,
             group: path([PREFERENCES_LABEL, page, section]),
+        });
+        let title_bars = TITLE_BAR_SHORTCUTS.iter().filter(|_| crate::prefs_dialog::TITLE_BAR_CHOICE).map(|&(key, _, label)| Row {
+            command: toggle_command(key),
+            label,
+            group: path([PREFERENCES_LABEL, "User Interface", "Window"]),
         });
         let views = VIEW_SWITCHES.iter().map(|switch| Row {
             command: CommandRef::with_params(WHILE_HELD, json!({ "command": switch.command })),
@@ -121,7 +137,7 @@ pub(crate) fn rows() -> &'static [Row] {
             label: spec.label,
             group: path([WHILE_HELD_LABEL, page, section]),
         });
-        toggles.chain(views).chain(held).collect()
+        toggles.chain(title_bars).chain(views).chain(held).collect()
     })
 }
 
@@ -152,6 +168,22 @@ pub(crate) fn run_command(app: &mut VectorcraftApp, id: &str, params: &Value) ->
 fn toggle(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     menus::run::only_params(params, &["key"])?;
     let key = params.get("key").and_then(Value::as_str).ok_or("`key` must be the key of an on/off preference")?;
+    if crate::prefs_dialog::TITLE_BAR_CHOICE
+        && let Some(&(_, choice, _)) = TITLE_BAR_SHORTCUTS.iter().find(|&&(stored, ..)| stored == key)
+    {
+        let prefs = &app.session.prefs;
+        let on = title_bar(prefs.system_title_bar, prefs.app_title_bar) != choice;
+        let next = if on { choice } else { "automatic" };
+        let (system, integrated) = title_bar_prefs(next).ok_or("unknown Title Bar choice")?;
+        crate::prefs_dialog::save(app, Map::from_iter([("systemTitleBar".into(), json!(system)), ("appTitleBar".into(), json!(integrated))]))?;
+        if let Some(ctx) = &app.ui_ctx
+            && let Some(&(_, label)) = TITLE_BARS.iter().find(|&&(id, _)| id == next)
+        {
+            let text = tl!("{setting} is set to {value}");
+            announce(ctx, crate::i18n::fmt(text, &[("setting", tl!(TITLE_BAR_LABEL)), ("value", tl!(label))]), Politeness::Polite);
+        }
+        return Ok(json!(on));
+    }
     let spec = spec(key).ok_or_else(|| format!("unknown preference `{key}`"))?;
     if !matches!(spec.kind, PrefKind::Bool) {
         return Err(format!("`{key}` is not an on/off preference"));
@@ -185,13 +217,24 @@ fn say_state(app: &VectorcraftApp, label: &str, on: bool) {
     }
 }
 
+/// The preference that `command` turns on or off ([`TOGGLE`]).
+pub(crate) fn toggled(command: &CommandRef) -> Option<&str> {
+    (command.id == TOGGLE).then(|| command.params.get("key")?.as_str()).flatten()
+}
+
 /// Whether the on/off preference `key` is on.
 fn preference(app: &VectorcraftApp, key: &str) -> Option<bool> {
-    // Every session of the process draws with one value of this setting.
-    if key == "trimInnerStrokeLobes" {
-        return Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally());
+    preferences(app)(key)
+}
+
+/// Whether each on/off preference is on now, by its key. The preferences are read once.
+pub(crate) fn preferences(app: &VectorcraftApp) -> impl Fn(&str) -> Option<bool> + use<> {
+    let values = app.session.prefs.to_json();
+    move |key| match key {
+        // Every session of the process draws with one value of this setting.
+        "trimInnerStrokeLobes" => Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally()),
+        _ => values.get(key).and_then(Value::as_bool),
     }
-    app.session.prefs.to_json().get(key).and_then(Value::as_bool)
 }
 
 // ---------- held keys ----------
@@ -227,6 +270,8 @@ pub(crate) struct HeldSwitches {
     list: Vec<HeldSwitch>,
     /// A key's press or release hid the guides, which leave the selection once no gesture runs.
     guides_hidden: bool,
+    /// A command ends holds: [`after_command`] says the state it leaves them in.
+    quiet: bool,
 }
 
 /// Runs the press, repeat or release of a key with a While Held shortcut, and says whether `fired` was one.
@@ -333,11 +378,42 @@ pub(crate) fn end(app: &mut VectorcraftApp) {
 }
 
 /// Before command `id` runs with `params`: a command that writes or replaces settings, or saves them somewhere, finds
-/// their own values, and one that sets an inverted setting sets it for good.
-pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value) {
+/// their own values, and one that sets an inverted setting sets it for good. Returns the holds this ended, for
+/// [`after_command`].
+pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Vec<String> {
     if app.held_switches.list.is_empty() {
+        return Vec::new();
+    }
+    settle(app);
+    let mut ended: Vec<String> = app.held_switches.list.iter().filter(|held| !held.over).map(|held| held.command.clone()).collect();
+    app.held_switches.quiet = true;
+    end_for(app, id, params);
+    app.held_switches.quiet = false;
+    ended.retain(|command| app.held_switches.list.iter().any(|held| held.over && held.command == *command));
+    ended
+}
+
+/// After a command for which [`before_command`] ended the holds `ended`. When it was `refused`, each of their settings
+/// that still has its own value is inverted again while its key is down, as if nothing had happened. The state of every
+/// other one is announced.
+pub(crate) fn after_command(app: &mut VectorcraftApp, ended: &[String], refused: bool) {
+    if ended.is_empty() {
         return;
     }
+    let mut list = std::mem::take(&mut app.held_switches.list);
+    for held in list.iter_mut().filter(|held| held.over && ended.contains(&held.command)) {
+        let now = read(app, held.setting);
+        if refused && now == Some(held.own) && write(app, held.setting, !held.own).is_ok() {
+            held.over = false;
+        } else if let Some(on) = now {
+            say_state(app, held.label, on);
+        }
+    }
+    app.held_switches.list = list;
+}
+
+/// Ends the holds of the settings that command `id` with `params` reads or writes.
+fn end_for(app: &mut VectorcraftApp, id: &str, params: &Value) {
     match id {
         "prefs.set" => {
             let given = |key: &str| {
@@ -357,12 +433,19 @@ pub(crate) fn before_command(app: &mut VectorcraftApp, id: &str, params: &Value)
         menus::snapping_presets::COMMAND if params.get("preset").and_then(Value::as_str).is_some() => {
             end_views(app, &["view.smartGuides", "view.snapToPoint", "view.snapToGrid", "view.snapToPixel", "view.snapToGlyph"]);
         }
-        // A workspace keeps whether the rulers show.
-        "window.workspace" | "window.workspace.reset" | "window.workspace.new" => end_views(app, &["view.rulers"]),
+        // A workspace keeps whether the rulers show, and can set the other settings.
+        "window.workspace" | "window.workspace.reset" | "window.workspace.new" | "window.workspace.options" => {
+            end_views(app, &crate::workspaces::options::KEPT_VIEWS);
+        }
+        "window.workspace.setOptions" => {
+            let given = |id: &str| id.strip_prefix("view.").is_some_and(|key| params.get(key).is_some());
+            let views: Vec<_> = crate::workspaces::options::KEPT_VIEWS.into_iter().filter(|id| given(id)).collect();
+            end_views(app, &views);
+        }
         "command.batch" | "action.batch" => {
             for step in params.get("commands").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(id) = step.get("command").and_then(Value::as_str) {
-                    before_command(app, id, step.get("params").unwrap_or(&Value::Null));
+                    end_for(app, id, step.get("params").unwrap_or(&Value::Null));
                 }
             }
         }
@@ -420,7 +503,7 @@ fn settle(app: &mut VectorcraftApp) {
 fn put_back(app: &mut VectorcraftApp, held: &HeldSwitch) {
     if let Err(e) = write(app, held.setting, held.own) {
         app.status(e);
-    } else {
+    } else if !app.held_switches.quiet {
         say_state(app, held.label, held.own);
     }
     if let Some(ctx) = &app.ui_ctx {

@@ -10,16 +10,17 @@ use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, ReadDocument
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{Result, bad};
 
-use super::adopt::{adopt_beside, each_mut, placed_documents};
+use super::adopt::{NamesInArt, adopt_among, each_mut, placed_documents};
 
 /// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
 /// give art that names the copy's resources; `None` when they show no placed document. The files
-/// in the opacity mask and effects of `n` itself, which stay live, are left out. No object of
-/// that art has an id in `own`, the ids `n` holds. A file that can't be read shows its
-/// preview, as on the canvas. An error when the preview of a file placed in the objects themselves
-/// can't be read either, when resources can't join the document, when the files show each other or
-/// go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested files need
-/// to be read.
+/// in the opacity mask and effects of `n` itself, which stay live, are left out. The objects of
+/// that art get new ids in place of those in `own`, the ids `n` holds, and its random Transform
+/// effects keep the results they have on the canvas ([`super::settle_random`]). A file that can't be read shows
+/// its preview, as on the canvas. An error when the preview of a file placed in the objects
+/// themselves can't be read either, when resources can't join the document, when the files show each
+/// other or go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested
+/// files need to be read.
 /// [`super::adopt::copy_added`] brings the resources that the expanded art uses into `d`.
 pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str) -> Result<Option<Document>> {
     if !crate::plates::with_brush_art(d).has_placed() {
@@ -42,7 +43,9 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
     }
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
+    let mut in_art = NamesInArt::default();
     let mut nested = 0;
+    let mut remaining = vectorcraft_doc::live::max_generated();
     // Files are read in the order of how deep they are, so a file that is placed at several depths
     // is read for the least of them.
     while let Some((p, depth)) = waiting.pop_front() {
@@ -64,14 +67,13 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
         if let Some(file) = file {
             let mut art = [(*file.art).clone()];
             let source = previews_by_content(&file.doc, &mut art[0]);
-            let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
-            adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, cmd)?;
+            adopt_among(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &mut in_art, cmd)?;
             for q in placed_documents(&doc, &art) {
                 entry.inner.push(q.key.clone());
                 waiting.push_back((q, depth + 1));
             }
-            let [mut art] = art;
-            detach(&mut doc, &mut art, own);
+            let [art] = art;
+            let art = detach(&mut doc, art, own, &mut remaining);
             entry.art = Some((file, art));
         } else if direct.contains(&p.key) {
             return Err(bad(cmd, format!("{} and its preview can't be read", p.link.name())));
@@ -132,12 +134,16 @@ fn files_below<'a>(
     if open.len() + 1 + depth > MAX_DEPTH { Err(too_deep()) } else { Ok(depth) }
 }
 
-/// Give the objects of `art` whose ids are in `own` new ids of `d`, and drop
-/// the references of connectors and dimensions to objects of the file, whose ids can name other
-/// objects in `d`. The other objects keep the ids of their file, which seed their random effects.
-fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
-    vectorcraft_render::effects::fresh_ids_with(d, art, &mut own.clone(), Some(own), &mut |_, _| {});
-    each_mut(art, &mut |n| {
+/// Settle the file's random Transform effects before giving objects new ids. Blends with random keys
+/// become groups when the remaining budget and their appearance allow it. Drop the references of
+/// connectors and dimensions to objects of the file, whose ids can name other objects in `d`.
+fn detach(d: &mut Document, art: Node, own: &HashSet<NodeId>, remaining: &mut usize) -> Node {
+    let mut parts = [Arc::new(art)];
+    super::settle_random_parts(&mut parts, remaining);
+    let [art] = parts;
+    let mut art = Arc::unwrap_or_clone(art);
+    vectorcraft_render::effects::fresh_ids_with(d, &mut art, &mut own.clone(), Some(own), &mut |_, _| {});
+    each_mut(&mut art, &mut |n| {
         if let Some(e) = n.extras_if_any() {
             e.connector = None;
             if let Some(dimension) = &mut e.dimension {
@@ -145,6 +151,7 @@ fn detach(d: &mut Document, art: &mut Node, own: &HashSet<NodeId>) {
             }
         }
     });
+    art
 }
 
 /// `d` with the previews that `art` shows stored under the keys of their content, as other images

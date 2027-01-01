@@ -316,9 +316,9 @@ font-technology	Variable	Değişken
 	Black and White	Siyah ve Beyaz
 	Black and White Logo	Siyah Beyaz Logo
 	BLANK DOCUMENT PRESETS	BOŞ BELGE ÖN AYARLARI
-	Bleed	kanama
-	Bleed:	Kanama:
-	Bleeds	Kanamalar
+	Bleed	Taşma payı
+	Bleed:	Taşma payı:
+	Bleeds	Taşma payları
 	Blend	Karışım
 	Blend Front to Back	Önden Arkaya Karıştırın
 	Blend Horizontally	Yatay Olarak Karıştır
@@ -536,7 +536,7 @@ font-technology	Variable	Değişken
 	Close All	Tümünü Kapat
 	Close Library	Kitaplığı Kapat
 	Close Path	Yolu Kapat
-	Close paths when ends are within:	Uçlar şu aralıkta olduğunda yolları kapatın:
+	Close paths when ends are within	Uçlar şu aralıkta olduğunda yolları kapatın
 	Cmd	Komut
 	CMYK	CMYK
 	CMYK Color	CMYK Rengi
@@ -787,6 +787,12 @@ font-technology	Variable	Değişken
 	Apply Color Mask	Renk Maskesini Uygula
 	Mask	Maske
 	Crop Marks	Kırpma İşaretleri
+page-box	Art	Çizim
+page-box	Bleed	Taşma payı
+page-box	Bounding Box	Sınırlayıcı kutu
+page-box	Crop	Kırpma
+page-box	Media	Ortam
+page-box	Trim	Kesim
 	Crop To	Kırpma Hedefi
 	Crystallize Tool	Kristalleştirme Aracı
 	CSS Properties	CSS Özellikleri
@@ -1075,7 +1081,9 @@ font-technology	Variable	Değişken
 	Edit Pattern	Deseni Düzenle
 	Edit PDF Preset	PDF Hazır Ayarını Düzenle
 	Edit Print Preset	Yazdırma Ön Ayarını Düzenle
-	Edit selected paths within:	Seçilen yolları şunun içinde düzenleyin:
+	Edit selected paths	Seçilen yolları düzenleyin
+	Edit selected paths within	Seçilen yolları şunun içinde düzenleyin
+	Within:	Şunun içinde:
 	Edit Selection	Seçimi Düzenle
 	Edit Selection…	Seçimi Düzenle…
 	Edit Symbol	Sembolü Düzenle
@@ -1956,7 +1964,7 @@ font-technology	Variable	Değişken
 	Inches	İnç
 	Include Artboard Fill	Çalışma Yüzeyi Dolgusunu Dahil Et
 	Include Blacks with CMY:	CMY ile Siyahları Dahil Et:
-	Include Bleed	Taşmayı Dahil Et
+	Include Bleed	Taşma Payını Dahil Et
 	Include Cmy Blacks	Cmy Black'leri dahil et
 	Include CMYK PostScript in RGB Files	CMYK PostScript'i RGB Dosyalarına Ekle
 	Include Document Thumbnails	Belge Küçük Resimlerini Ekle
@@ -2008,10 +2016,10 @@ font-technology	Variable	Değişken
 	Join Tool	Birleştirme Aracı
 	Justification…	İki Yana Yaslama…
 	Justify all lines	Tüm satırları iki yana yasla
-	Align Top	Üste hizala
-	Align Center	Dikey ortala
-	Align Bottom	Alta hizala
-	Justify Vertically	Dikey olarak iki yana yasla
+	Align Text to Top	Üste hizala
+	Center Text Vertically	Dikey ortala
+	Align Text to Bottom	Alta hizala
+	Justify Text Vertically	Dikey olarak iki yana yasla
 	Justify with last line aligned center	Son satıra hizalanmış merkeze yasla
 	Justify with last line aligned left	Son satırı sola hizalanmış şekilde iki yana yasla
 	Justify with last line aligned right	Son satırı sağa hizalayarak yasla
@@ -2240,7 +2248,7 @@ font-technology	Variable	Değişken
 	Make Mask	Maske Yap
 	Make Opacity Mask	Opaklık Maskesi Yap
 	Make Pixel Perfect	Pixel'i Mükemmelleştirin
-	Make the bleed values differ	Taşma değerlerinin farklı olmasını sağlayın
+	Make the bleed values differ	Taşma payı değerlerinin farklı olmasını sağlayın
 	Make with Mesh…	Mesh ile Yap…
 	Make with Top Object	Üst Nesneyle Yap
 	Make with Warp…	Warp ile yap…
@@ -2254,7 +2262,7 @@ font-technology	Variable	Değişken
 	Marker…	işaretleyici…
 	Marks	İşaretler
 	Marks and Bleed	İşaretler ve Taşma Payı
-	Marks and Bleeds	İşaretler ve Kanamalar
+	Marks and Bleeds	İşaretler ve Taşma Payları
 	Match User Interface Brightness	Kullanıcı Arayüzü Parlaklığını Eşleştir
 	Light Gray	Açık Gri
 	Medium Gray	Orta Gri

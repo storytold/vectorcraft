@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
@@ -9,16 +10,19 @@ use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, settle_object_pieces, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::edit::{check_named_editable, selected_roots};
 use super::super::effectcmd::draws_solids;
+use super::super::flatten::in_clipping_path;
 use super::super::oncanvas::{holding, stored_offset};
+use super::super::textwrap_results::{fit_made_wraps, warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
-    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
-    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
+    Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Selection, Session,
+    Value, bad, check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
 };
 
 // ---------- Gradient mesh ----------
@@ -26,13 +30,12 @@ use super::{
 pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.create";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let app = match str_param(p, "appearance") {
+    let app = match crate::cmd::recorded_text(p, "appearance", C)? {
         Some(a) => MeshAppearance::parse(a).ok_or_else(|| bad(C, "appearance must be flat|center|edge"))?,
         None => MeshAppearance::Flat,
     };
-    check_numbers(p, &["highlight", "tolerance"], C)?;
-    let highlight = f64_or(p, "highlight", 100.0).clamp(0.0, 100.0);
-    let tol = f64_or(p, "tolerance", 0.0).max(0.0);
+    let highlight = crate::cmd::number_in(p, "highlight", 100.0, (0.0, 100.0), C)?;
+    let tol = crate::cmd::number_at_least(p, "tolerance", 0.0, 0.0, C)?;
     let at = match super::super::given(p, "at") {
         None => None,
         Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?),
@@ -40,6 +43,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
+    check_named_editable(s, p, &roots, C)?;
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();
@@ -1171,22 +1175,34 @@ pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
 }
 
-/// A top object envelope's outline and the anchors its corners lie on.
-type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
+/// A top object envelope's outline, the anchors its corners lie on and the axes they are found in.
+type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>, Option<Affine>);
 
 /// The error of an edit of an envelope's points while its contents are edited.
 pub(super) fn contents_edited(cmd: &str) -> EngineError {
     bad(cmd, "the envelope's contents are being edited: finish Edit Contents first")
 }
 
-/// The outline of top object envelope `n`, to edit; refused while its contents are edited.
-fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
+/// The axes along the page where blends draw envelope `id` of `d`, in which the corners of a top object
+/// without axes of its own are found. `None` for the page's.
+fn drawn_axes(d: &Document, id: NodeId) -> Option<Affine> {
+    axes_drawn_at(Some(&d.corner_placement(id)))
+}
+
+/// [`drawn_axes`] of an envelope with this [`Document::corner_placements`] entry.
+fn axes_drawn_at(placement: Option<&Affine>) -> Option<Affine> {
+    live::CornerAxes::along_page(*placement?).frame()
+}
+
+/// The outline of top object envelope `n`, to edit; refused while its contents are edited. `drawn` are
+/// its [`drawn_axes`].
+fn outline_mut<'a>(n: &'a mut Node, drawn: Option<Affine>, cmd: &str) -> Result<Outline<'a>> {
     let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
-    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners, axes } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
         return Err(contents_edited(cmd));
     }
-    Ok((path, corners))
+    Ok((path, corners, axes.map_or(drawn, live::CornerAxes::frame)))
 }
 
 /// An edit of one anchor of a top object's outline, given its envelope's id.
@@ -1194,12 +1210,12 @@ type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
 
 /// Run `f` on anchors `points` of top object envelope `n`'s outline
 /// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
-/// outside the coordinate range).
-fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
+/// outside the coordinate range). `drawn` are its [`drawn_axes`].
+fn edit_anchors(n: &mut Node, drawn: Option<Affine>, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
     let id = n.id;
-    let (path, corners) = outline_mut(n, cmd)?;
+    let (path, corners, frame) = outline_mut(n, drawn, cmd)?;
     let far = far_outline_points(path);
-    live::reshape_outline(path, corners, |path| {
+    live::reshape_outline(path, corners, frame, |path| {
         let pairs = live::outline_anchor_pairs(path, points);
         if pairs.len() != points.len() {
             return Err(bad(cmd, "index out of range"));
@@ -1217,7 +1233,8 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
     if !d.is_editable(id) {
         return Err(bad(cmd, "the object is hidden or locked"));
     }
-    let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    let drawn = drawn_axes(d, id);
+    let (path, corners, frame) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, drawn, cmd)?;
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
     }
@@ -1232,7 +1249,7 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
         }
         start = end;
     }
-    if live::remove_outline_anchors(path, corners, points) {
+    if live::remove_outline_anchors(path, corners, frame, points) {
         let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
         if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
             return Err(out_of_range(cmd));
@@ -1272,10 +1289,11 @@ pub(super) fn place_outline_point(
     cmd: &str,
 ) -> Result<()> {
     let independent = switch_or(p, "independent", false, cmd)?;
+    let drawn = drawn_axes(&s.doc()?.doc, id);
     let place = |n: &mut Node| {
-        let (path, corners) = outline_mut(n, cmd)?;
+        let (path, corners, frame) = outline_mut(n, drawn, cmd)?;
         let far = far_outline_points(path);
-        live::reshape_outline(path, corners, |path| {
+        live::reshape_outline(path, corners, frame, |path| {
             let past = || bad(cmd, "index out of range");
             let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
             let sp = path.subpaths.get_mut(si).ok_or_else(past)?;
@@ -1304,6 +1322,7 @@ pub(super) fn place_outline_point(
     if edited.kind == before {
         return Ok(());
     }
+    // test-lint: allow kept-box the edit moves a point and puts no art in the place of an object
     s.edit("Move Envelope Point", |d, _| {
         place(d.node_mut(id).ok_or(EngineError::NoNode(id))?)?;
         check_edited_mesh_bounds(d, &[id], cmd)
@@ -1313,10 +1332,13 @@ pub(super) fn place_outline_point(
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
+/// A mesh or envelope with the indexes of points of it.
+pub(in crate::cmd) type PointItem = (NodeId, BTreeSet<usize>);
+
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
-    let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let one = |q: &Value| -> Result<PointItem> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
             None | Some(Value::Null) => BTreeSet::from([index_param(q, "index", cmd)?]),
@@ -1328,7 +1350,7 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
         };
         Ok((id, points))
     };
-    let items: Vec<(NodeId, BTreeSet<usize>)> = match p.get("items") {
+    let items: Vec<PointItem> = match p.get("items") {
         None | Some(Value::Null) => vec![one(p)?],
         Some(Value::Array(v)) if v.len() <= MAX_POINTS => v.iter().map(one).collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`items` must be a list of {id, points}")),
@@ -1343,13 +1365,93 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
     Ok(merged.into_iter().collect())
 }
 
+/// The mesh and envelope points the `meshPoints` of `p` lists, as [`point_items`] reads `items`. An index out of range
+/// and an object without points, locked, hidden or outside the isolated object are refused. During a drag, which a
+/// command can lock or hide an object in, that object is left out instead, there and in the journal.
+pub(in crate::cmd) fn listed_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let Some(list) = super::super::given(p, "meshPoints") else { return Ok(vec![]) };
+    if !list.is_array() {
+        return Err(bad(cmd, "`meshPoints` must be a list of {id, points}"));
+    }
+    let mut items = point_items(&json!({ "items": list }), cmd)?;
+    let count = items.len();
+    let previewing = s.previewing;
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        if previewing {
+            items.retain(|(id, _)| in_scope(*id));
+        }
+        for (id, points) in &items {
+            let n = st.doc.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if !in_scope(*id) {
+                return Err(bad(cmd, format!("meshPoints: object {id} is locked, hidden or outside the isolated object")));
+            }
+            if is_top_object(n) {
+                edit_anchors(&mut n.clone(), None, points, cmd, &|_, _| Ok(()))?;
+                continue;
+            }
+            let grid = grid_to_edit(&st.doc, *id, cmd, true)?;
+            if points.last().is_some_and(|i| *i >= grid.points.len()) {
+                return Err(bad(cmd, "index out of range"));
+            }
+        }
+    }
+    if items.len() < count {
+        let kept: Vec<Value> = items.iter().map(|(id, points)| json!({"id": id.0, "points": points})).collect();
+        s.note_journal("meshPoints", Value::Array(kept));
+    }
+    Ok(items)
+}
+
+/// Move the points `items` names of meshes and envelopes of `d`, their handles with them, by the offset `by` gives
+/// their object. A move past the canvas's coordinate range is an error.
+pub(in crate::cmd) fn move_points(d: &mut Document, items: &[PointItem], by: impl Fn(NodeId) -> Vec2, cmd: &str) -> Result<()> {
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(by(id));
+        Ok(())
+    };
+    edit_points(d, items, cmd, Some(&anchors), |id, pt| {
+        pt.p += by(id);
+        Ok(())
+    })
+}
+
+/// [`with_points`]'s edit of `d`.
+fn edit_points(
+    d: &mut Document,
+    items: &[PointItem],
+    cmd: &str,
+    anchors: Option<AnchorEdit>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
+) -> Result<()> {
+    // Taken before the first edit, which can turn the other keys of its blend.
+    let placements = d.corner_placements(items.iter().map(|(id, _)| *id).filter(|_| anchors.is_some()));
+    for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+        {
+            edit_anchors(n, axes_drawn_at(placements.get(id)), points, cmd, anchors)?;
+            continue;
+        }
+        edit_grid(d, *id, cmd, anchors.is_some(), |m| {
+            for i in points {
+                f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+            }
+            Ok(())
+        })?;
+    }
+    let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+    check_edited_mesh_bounds(d, &ids, cmd)
+}
+
 /// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
 /// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
 /// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
 /// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
-    items: &[(NodeId, BTreeSet<usize>)],
+    items: &[PointItem],
     cmd: &str,
     label: &str,
     anchors: Option<AnchorEdit>,
@@ -1358,6 +1460,7 @@ fn with_points(
     let envelopes = anchors.is_some();
     let doc = &s.doc()?.doc;
     let mut changes = false;
+    let placements = doc.corner_placements(items.iter().map(|(id, _)| *id).filter(|_| anchors.is_some()));
     for (id, points) in items {
         if let Some(anchors) = anchors
             && let Some(n) = doc.node(*id).filter(|n| is_top_object(n))
@@ -1366,7 +1469,7 @@ fn with_points(
                 return Err(bad(cmd, "the object is hidden or locked"));
             }
             let mut edited = n.clone();
-            edit_anchors(&mut edited, points, cmd, anchors)?;
+            edit_anchors(&mut edited, axes_drawn_at(placements.get(id)), points, cmd, anchors)?;
             changes |= edited.kind != n.kind;
             continue;
         }
@@ -1381,24 +1484,7 @@ fn with_points(
     if !changes {
         return Ok(());
     }
-    s.edit(label, |d, _| {
-        for (id, points) in items {
-            if let Some(anchors) = anchors
-                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
-            {
-                edit_anchors(n, points, cmd, anchors)?;
-                continue;
-            }
-            edit_grid(d, *id, cmd, envelopes, |m| {
-                for i in points {
-                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
-                }
-                Ok(())
-            })?;
-        }
-        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
-        check_edited_mesh_bounds(d, &ids, cmd)
-    })
+    s.edit(label, |d, _| edit_points(d, items, cmd, anchors, f))
 }
 
 /// The `handle` parameter (0 right, 1 left, 2 down, 3 up), if any.
@@ -1542,8 +1628,7 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.addLine";
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     crate::cmd::paint::check_keep_model(p, C)?;
-    check_numbers(p, &["tolerance"], C)?;
-    let tol = f64_or(p, "tolerance", 0.0).max(0.0);
+    let tol = crate::cmd::number_at_least(p, "tolerance", 0.0, 0.0, C)?;
     let paint = point_paint(s, p, C)?;
     let add = move |m: &mut GradientMesh| {
         let i = m.add_lines_at(q, tol).ok_or_else(|| bad(C, "point is outside the mesh"))?;
@@ -1647,10 +1732,6 @@ pub(crate) struct MeshExpansion {
 }
 
 impl MeshExpansion {
-    fn new(left: MeshBudget) -> Self {
-        Self { left: Cell::new(left), ..Self::default() }
-    }
-
     /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
     /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
     /// The files placed in it are read first.
@@ -1663,90 +1744,54 @@ impl MeshExpansion {
     }
 }
 
-/// Counts the saved art and path anchors that mesh expansion can grow.
+/// The objects and path anchors that `d` is read back with after a save, with the outlines that text in
+/// its layers will wrap around once the wraps are made again.
 fn saved_size(d: &Document) -> (usize, usize) {
-    fn anchors(path: &craft_geom::PathData) -> usize {
-        path.subpaths.iter().map(|sp| sp.anchors.len()).sum()
-    }
-
-    fn appearance_anchors(appearance: &vectorcraft_doc::Appearance) -> usize {
-        appearance
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
-                _ => None,
-            })
-            .flatten()
-            .map(|arrow| match arrow {
-                Some(vectorcraft_doc::Arrowhead::Custom(head)) => anchors(&head.path),
-                _ => 0,
-            })
-            .sum()
-    }
-
-    let mut size = (0, d.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>());
+    let (objects, anchors) = d.native_read_size();
     let mut layer_wrap_anchors = 0;
     d.visit_stored(|node, place| {
-        // Mounted art is stored in an untyped field and does not use the reader's typed budgets.
-        if matches!(place.root, vectorcraft_doc::StoredRoot::Mounted(_)) {
-            return;
+        if let NodeKind::Text(text) = &node.kind
+            && place.in_layers()
+        {
+            layer_wrap_anchors += text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>();
         }
-        let extras = node.extras();
-        size.0 += 1 + extras.intertwine_tiers.len() + extras.symbol_overrides.len();
-        size.1 += appearance_anchors(&node.appearance);
-        size.1 += extras.intertwine.as_deref().map_or(0, anchors) + extras.intertwine_tiers.iter().map(anchors).sum::<usize>();
-        size.1 += match &node.kind {
-            NodeKind::Path { path, live, .. } => {
-                let base = match live.as_deref() {
-                    Some(vectorcraft_doc::LiveShape::Path { base, .. }) => anchors(base),
-                    _ => 0,
-                };
-                anchors(path) + base
-            }
-            NodeKind::Text(text) => {
-                let frame = match &text.kind {
-                    vectorcraft_doc::text::TextKind::Area { frame } => anchors(frame),
-                    vectorcraft_doc::text::TextKind::OnPath { path, .. } => anchors(path),
-                    vectorcraft_doc::text::TextKind::Point => 0,
-                };
-                let wrap = text.wrap.iter().map(|shape| anchors(&shape.path)).sum::<usize>();
-                let stored_wrap = if place.in_layers() {
-                    layer_wrap_anchors += wrap;
-                    0
-                } else {
-                    wrap
-                };
-                frame + stored_wrap + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
-            }
-            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, anchors),
-            NodeKind::Envelope { kind, .. } => match kind.as_ref() {
-                EnvelopeKind::TopObject { path, .. } => anchors(path),
-                _ => 0,
-            },
-            _ => 0,
-        };
     });
-    let wrap_anchors = layer_wrap_anchors.max(vectorcraft_doc::text::wrap_work(d));
-    (size.0, size.1.saturating_add(wrap_anchors))
+    (objects, anchors.saturating_add(vectorcraft_doc::text::wrap_work(d).saturating_sub(layer_wrap_anchors)))
 }
 
-/// What expanding gradient meshes in `d` may make: at most [`live::MAX_GENERATED`] objects, and no
-/// more objects and anchor points than keep `d` ([`saved_size`]) within what a document is read
-/// back with ([`vectorcraft_doc::node::MAX_READ_NODES`], [`craft_geom::path::MAX_READ_ANCHORS`]).
+#[cfg(test)]
+std::thread_local! {
+    /// The limits that [`save_limits`] gives on this thread.
+    static TEST_SAVE_LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(vectorcraft_doc::node::SAVE_LIMITS) };
+}
+
+/// The most objects and anchor points a document may have to be saved
+/// ([`vectorcraft_doc::node::SAVE_LIMITS`]), or the limits a test runs with.
+fn save_limits() -> Option<(usize, usize)> {
+    #[cfg(test)]
+    return TEST_SAVE_LIMITS.get();
+    #[cfg(not(test))]
+    vectorcraft_doc::node::SAVE_LIMITS
+}
+
+/// What one command may make by expanding gradient meshes in `d`: at most [`live::MAX_GENERATED`]
+/// objects and [`craft_geom::path::MAX_READ_ANCHORS`] anchor points, and where a document has limits to be
+/// saved ([`save_limits`]), no more than keep `d` ([`saved_size`]) within them.
 pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
-    let (objects, anchors) = saved_size(d);
-    MeshBudget {
-        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
-        anchors: craft_geom::path::MAX_READ_ANCHORS.saturating_sub(anchors),
-    }
+    let (objects, anchors) = save_limits().map_or((usize::MAX, usize::MAX), |(max_objects, max_anchors)| {
+        let (objects, anchors) = saved_size(d);
+        (max_objects.saturating_sub(objects), max_anchors.saturating_sub(anchors))
+    });
+    MeshBudget { objects: live::max_generated().min(objects), anchors: craft_geom::path::MAX_READ_ANCHORS.min(anchors) }
 }
 
-/// Checks the result after expansion and any other edits in the same undo step.
+/// Checks the result after expansion and any other edits in the same undo step, where a document has
+/// limits to be saved ([`save_limits`]).
 pub(crate) fn check_mesh_document_budget(d: &Document) -> Result<()> {
-    check_saved_size(d, vectorcraft_doc::node::MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)
+    save_limits().map_or(Ok(()), |(max_objects, max_anchors)| check_saved_size(d, max_objects, max_anchors))
 }
 
+/// Fails with [`TOO_MANY_MESH_PIECES`] when `d` has more objects or anchor points than given.
 fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Result<()> {
     let (objects, anchors) = saved_size(d);
     if objects > max_objects || anchors > max_anchors {
@@ -1763,7 +1808,8 @@ fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Res
 /// mesh with a 3D effect, or in a group with one, which builds a solid of each piece: the live mesh
 /// builds its solids from meeting pieces ([`GradientMesh::pieces_within`]). Where the effect draws
 /// no solids ([`MeshExpansion::draws_solids`]), such as with too many pieces or beside a shape too
-/// complex for one, the mesh draws flat and keeps the overlap. The mesh's effects and other object attributes,
+/// complex for one, the mesh draws flat and keeps the overlap, and its visible Pathfinder effects, which
+/// would combine the pieces, are left off ([`settle_object_pieces`]). The mesh's effects and other object attributes,
 /// including its perspective plane and text wrap, stay on the group, which is one element of a knockout group around it, as the mesh was. The pieces are taken from
 /// the budget of `expansion` before any path is made.
 fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<Node> {
@@ -1791,46 +1837,165 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     left.take(&pieces)?;
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    keep_own_look(d, n, &mut g, enclosing);
+    keep_own_look(d, n, &mut g, enclosing, false);
+    settle_object_pieces(d, &mut g, in_clipping_path(d, n.id));
     fix_ids(d, &mut g);
     Ok(g)
 }
 
 /// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
-/// in its place in the stacking order and with its id. All the meshes together stay within `left`;
-/// past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. Returns how many meshes
-/// were expanded.
-pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
-    let expansion = MeshExpansion::new(left);
+/// in its place in the stacking order and with its id. All the meshes together stay within the budget
+/// of `expansion`; past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. The text wraps
+/// of the groups and of those around them are then fitted ([`fit_made_wraps`]). Returns how many meshes were
+/// expanded, and the groups whose pieces overlap because that took their text wrap off
+/// ([`overlap_unwrapped_pieces`]).
+fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExpansion) -> Result<(usize, Vec<NodeId>)> {
+    let before = d.clone();
     let mut groups = vec![];
     for id in meshes {
         let Some(n) = d.node(*id).filter(|n| is_mesh(n)).cloned() else { continue };
-        groups.push((*id, mesh_group(d, &n, &expansion)?));
+        groups.push((*id, mesh_group(d, &n, expansion)?));
     }
     let count = groups.len();
-    for (id, g) in groups {
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    let ids: Vec<NodeId> = groups.iter().map(|(id, _)| *id).collect();
+    let overlapping = d.keep_envelope_sources(&ids, |d| -> Result<Vec<NodeId>> {
+        for (id, g) in groups {
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+        }
+        fit_made_wraps(&before, d, meshes.iter().copied())?;
+        Ok(overlap_unwrapped_pieces(&before, d, meshes, expansion))
+    })?;
+    Ok((count, overlapping))
+}
+
+/// The gradient meshes that Object › Expand made groups of pieces of, for its last step to settle.
+pub(crate) struct ExpandedMeshes {
+    /// The document with the meshes.
+    before: Arc<Document>,
+    /// The meshes, without those whose pieces overlap already because their group lost its text wrap.
+    meshes: Vec<NodeId>,
+}
+
+impl ExpandedMeshes {
+    /// Expands the gradient meshes among the selected objects and in them, except those in `held`
+    /// ([`expand_meshes_within`]). `None` when there are none.
+    pub(crate) fn of_selected(s: &mut Session, held: &HashSet<NodeId>) -> Result<Option<Self>> {
+        let before = s.doc()?.doc.clone();
+        let mut meshes = meshes_under(&before, &selected_roots(s)?);
+        meshes.retain(|id| !held.contains(id));
+        if meshes.is_empty() {
+            return Ok(None);
+        }
+        let expansion = MeshExpansion::default();
+        let (_, overlapping) = s.edit("Expand", |d, _| {
+            expansion.left.set(mesh_budget(d));
+            expand_meshes_within(d, &meshes, &expansion)
+        })?;
+        let overlapping: BTreeSet<NodeId> = overlapping.into_iter().collect();
+        let meshes = meshes.into_iter().filter(|id| !overlapping.contains(id)).collect();
+        Ok(Some(Self { before, meshes }))
     }
-    Ok(count)
+
+    /// After the other steps of the command, which can take text wrap options off the art too: the pieces
+    /// overlap where they no longer wrap text ([`overlap_unwrapped_pieces`]). Then checks the saved size of
+    /// the document.
+    pub(crate) fn settle(self, s: &mut Session) -> Result<()> {
+        let Self { before, meshes } = self;
+        if !unwrapped_meshes(&before, &s.doc()?.doc, &meshes).is_empty() {
+            // Another Global Edit member can still wrap text, so it does not take the new outlines.
+            let global_edit = s.doc_mut()?.global_edit.take();
+            let settled = s.edit("Expand", |d, _| {
+                // Check 3D effects on the art as it is now, and measure what it has room for.
+                let expansion = MeshExpansion::default();
+                expansion.left.set(mesh_budget(d));
+                d.keep_envelope_sources(&meshes, |d| overlap_unwrapped_pieces(&before, d, &meshes, &expansion));
+                Ok(())
+            });
+            s.doc_mut()?.global_edit = global_edit;
+            settled?;
+        }
+        check_mesh_document_budget(&s.doc()?.doc)
+    }
+}
+
+/// The gradient meshes under `roots` in `before` that wrap text there, on their own or in a group that does,
+/// and whose groups of pieces in `d` do not.
+fn unwrapped_meshes(before: &Document, d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let wraps = |d: &Document, id: NodeId| d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| p.extras().wrap.is_some());
+    let mut unwrapped = meshes_under(before, roots);
+    unwrapped.retain(|id| wraps(before, *id) && !wraps(d, *id));
+    unwrapped
+}
+
+/// After the edit from `before` to `d` expanded the gradient meshes under `roots` and took text wrap
+/// options off some of them, or off the objects around them: the pieces of each group that no longer
+/// wraps text, on its own or in a group that does, overlap as those of a mesh without a text wrap do
+/// ([`mesh_group`]). The pieces keep their ids. A group stays as it is when the longer outlines would take
+/// more anchor points than `expansion` has left or `d` has room for ([`mesh_budget`]). Returns the groups that
+/// changed.
+pub(crate) fn overlap_unwrapped_pieces(before: &Document, d: &mut Document, roots: &[NodeId], expansion: &MeshExpansion) -> Vec<NodeId> {
+    let unwrapped = unwrapped_meshes(before, d, roots);
+    if unwrapped.is_empty() {
+        return vec![];
+    }
+    let mut budget = expansion.left.get();
+    let room = budget.anchors.min(mesh_budget(d).anchors);
+    let mut left = room;
+    let changed = overlap_pieces(before, d, unwrapped, expansion, &mut left);
+    budget.anchors -= room - left;
+    expansion.left.set(budget);
+    changed
+}
+
+/// [`overlap_unwrapped_pieces`] of the groups made of `meshes`, which wrap no text, with room for `left` more
+/// anchor points.
+fn overlap_pieces(before: &Document, d: &mut Document, meshes: Vec<NodeId>, expansion: &MeshExpansion, left: &mut usize) -> Vec<NodeId> {
+    let anchors = |n: &Node| n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>());
+    let mut changed = vec![];
+    for id in meshes {
+        let Some(NodeKind::Mesh(m)) = before.node(id).map(|n| &n.kind) else { continue };
+        if d.ancestry(id).unwrap_or_default().iter().filter_map(|i| d.node(*i)).any(|p| expansion.draws_solids(d, p)) {
+            continue;
+        }
+        let pieces = live::mesh_piece_nodes(m, m.overlapping_pieces(8));
+        let Some(g) = d.node_mut(id).filter(|g| matches!(g.kind, NodeKind::Group { .. })) else { continue };
+        let Some(children) = g.children_mut().filter(|children| children.len() == pieces.len()) else { continue };
+        let used: usize = children.iter().map(|c| anchors(c)).sum();
+        let needed: usize = pieces.iter().map(anchors).sum();
+        let Some(rest) = left.checked_sub(needed.saturating_sub(used)) else { continue };
+        *left = rest;
+        for (child, piece) in children.iter_mut().zip(pieces) {
+            if let (NodeKind::Path { path, .. }, NodeKind::Path { path: outline, .. }) = (&mut Arc::make_mut(child).kind, piece.kind) {
+                *path = outline;
+            }
+        }
+        changed.push(id);
+    }
+    changed
 }
 
 pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let meshes = selected_of(s, is_mesh);
     let session_id = s.doc()?.global_edit.as_ref().map(|ge| ge.id);
     let expansion = MeshExpansion::default();
-    let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&expansion), |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| {
         let mut out = vec![];
         expansion.left.set(mesh_budget(d));
-        for m in &meshes {
-            let Some(n) = d.node(*m).cloned() else { continue };
+        d.keep_envelope_sources_each(&meshes, |d, m| -> Result<()> {
+            let Some(n) = d.node(m).cloned() else { return Ok(()) };
             let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
-            out.extend(replace_with(d, *m, vec![expanded])?);
-        }
-        check_mesh_document_budget(d)?;
+            out.extend(replace_with(d, m, vec![expanded])?);
+            Ok(())
+        })?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    // The session fits the text wraps of the groups and of their Global Edit peers together.
+    let effect = super::super::globaledit::MeshEffect::Expand(&expansion);
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_with_mesh_effect("Expand Gradient Mesh", effect, expand))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(crate) fn expand_mesh(d: &mut Document, n: &Node, session: Option<(u64, NodeId)>, expansion: &MeshExpansion) -> Result<Node> {
@@ -2095,6 +2260,13 @@ mod tests {
 
     include!("../../tests/support/cmd/live/mesh/tests.rs");
 
+    /// How many of `meshes` [`expand_meshes_within`] expands with the budget `left`.
+    fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudget) -> Result<usize> {
+        let expansion = MeshExpansion::default();
+        expansion.left.set(left);
+        expand_meshes_within(d, meshes, &expansion).map(|(count, _)| count)
+    }
+
     /// The objects and anchor points that expanding the meshes `ids` takes.
     fn need(d: &Document, ids: &[NodeId]) -> MeshBudget {
         let mut need = MeshBudget { objects: 0, anchors: 0 };
@@ -2165,6 +2337,35 @@ mod tests {
             let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
             assert!(!expected.is_empty(), "{effect}");
             assert_eq!(made, expected, "{effect}, on the group: {on_group}");
+        }
+    }
+
+    /// The Pathfinder effect of a mesh stays on its pieces only to combine the faces of its 3D effect:
+    /// not where the mesh has more pieces than that effect takes, nor without a 3D effect.
+    #[test]
+    fn an_expanded_mesh_keeps_its_pathfinder_effect_only_for_3d_faces() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let grid = |cells: u32| GradientMesh::for_path_with(&square, cells, cells, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(grid(9).pieces(8).len() > MAX_THREE_D_MEMBERS);
+        let rows: [(u32, &[&str], &[&str]); _] = [
+            (2, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude", "pathfinder.add"]),
+            (9, &["threeD.extrude", "pathfinder.add"], &["threeD.extrude"]),
+            (2, &["pathfinder.add"], &[]),
+        ];
+        for (cells, effects, kept) in rows {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            let mut d = (*s.doc().unwrap().doc).clone();
+            let n = d.node_mut(a).unwrap();
+            n.kind = NodeKind::Mesh(grid(cells));
+            n.appearance.effects = effects.iter().map(|id| vectorcraft_render::effects::new_effect(id, &json!({})).unwrap()).collect();
+            let budget = mesh_budget(&d);
+            assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+            let made = d.node(a).unwrap();
+            let ids: Vec<&str> = made.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, kept, "{cells} by {cells}, with {effects:?}");
+            assert!(!made.extras().object_pieces, "{cells} by {cells}: a document holds no marked group");
         }
     }
 
@@ -2354,6 +2555,95 @@ mod tests {
         }
     }
 
+    /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
+    /// below around all the pieces is too much work, or the pieces are too many to join for a negative offset,
+    /// the expanded members lose their text wrap with a warning.
+    #[test]
+    fn global_edit_peers_of_an_expanded_mesh_drop_a_text_wrap_past_the_work_limit() {
+        use vectorcraft_doc::TextWrap;
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+
+        use crate::cmd::textwrap::FitLimit;
+
+        for (limit, offset, kept) in [(MAX_WRAP_WORK, 3.0, true), (30, 3.0, false), (MAX_WRAP_WORK, -2.0, false)] {
+            let wrap = TextWrap { offset, invert: false };
+            let limit_and_offset = format!("{limit}, {offset} pt");
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 12, "area": {"width": 200, "height": 100}}));
+            let [a, b] = [10, 100].map(|x| {
+                let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+                // Shading from black to white leaves each patch in all of its pieces.
+                run(&mut s, "paint.setFill", json!({"ids": [id], "color": "#000000"}));
+                id
+            });
+            run(&mut s, "select.set", json!({"ids": [a]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit_and_offset}");
+            run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let outlines = [a, b].map(|id| {
+                let d = &s.doc().unwrap().doc;
+                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit_and_offset}: object {id} is a mesh") };
+                let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines_of(&live::mesh_piece_nodes(m, pieces)));
+                assert_ne!(meeting, overlapping, "{limit_and_offset}: object {id}");
+                assert!(meeting.len() > 200, "{limit_and_offset}: object {id} has {} pieces", meeting.len());
+                if kept { meeting } else { overlapping }
+            });
+            let reply = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "object.mesh.expand", json!({}))
+            };
+            let d = &s.doc().unwrap().doc;
+            for (id, outlines) in [a, b].into_iter().zip(outlines) {
+                let n = d.node(NodeId(id)).unwrap();
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit_and_offset}: object {id}");
+                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit_and_offset}: object {id}");
+                let children: Vec<Node> = n.children().unwrap().iter().map(|c| (**c).clone()).collect();
+                assert_eq!(outlines_of(&children), outlines, "{limit_and_offset}: the pieces of object {id}");
+            }
+            assert_eq!(reply["warning"].is_string(), !kept, "{limit_and_offset}: {reply}");
+        }
+    }
+
+    /// The outline of each of `pieces`.
+    fn outlines_of(pieces: &[Node]) -> Vec<PathData> {
+        pieces.iter().filter_map(|n| n.path_data().cloned()).collect()
+    }
+
+    /// The pieces of a group without a text wrap keep the outlines that meet when the longer ones that
+    /// overlap would take more anchor points than are left, and keep their ids when they get those.
+    #[test]
+    fn pieces_overlap_within_the_anchor_points_that_are_left() {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut before = s.doc().map(|st| (*st.doc).clone()).unwrap();
+        let mut unwrapped = before.clone();
+        before.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 3.0, invert: false });
+        let budget = mesh_budget(&unwrapped);
+        expand_meshes(&mut unwrapped, &[a], budget).unwrap();
+        let mut d = before.clone();
+        expand_meshes(&mut d, &[a], budget).unwrap();
+        d.node_mut(a).unwrap().extras_mut().wrap = None;
+
+        let pieces = |d: &Document| -> Vec<Node> { d.node(a).unwrap().children().unwrap().iter().map(|c| (**c).clone()).collect() };
+        let ids = |pieces: &[Node]| pieces.iter().map(|n| n.id).collect::<Vec<_>>();
+        let (meeting, wanted) = (pieces(&d), outlines_of(&pieces(&unwrapped)));
+        let own = ids(&meeting);
+        assert_ne!(outlines_of(&meeting), wanted);
+        // The command has made all that it may.
+        let expansion = MeshExpansion::default();
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), []);
+        assert_eq!(pieces(&d), meeting);
+        expansion.left.set(budget);
+        assert_eq!(overlap_unwrapped_pieces(&before, &mut d, &[a], &expansion), [a]);
+        assert_eq!(outlines_of(&pieces(&d)), wanted);
+        let anchors = |outlines: Vec<PathData>| outlines.iter().flat_map(|p| &p.subpaths).map(|sp| sp.anchors.len()).sum::<usize>();
+        let added = anchors(wanted).saturating_sub(anchors(outlines_of(&meeting)));
+        assert_eq!(budget.anchors - expansion.left.get().anchors, added);
+        assert_eq!(ids(&pieces(&d)), own);
+    }
+
     #[test]
     fn expanding_meshes_past_the_limit_expands_none_of_them() {
         let mut s = Session::new();
@@ -2375,6 +2665,77 @@ mod tests {
         assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
     }
 
+    /// Keeps the limits that [`save_limits`] gives in place until it is dropped.
+    struct SaveLimits(Option<(usize, usize)>);
+
+    impl SaveLimits {
+        fn set(limits: Option<(usize, usize)>) -> Self {
+            Self(TEST_SAVE_LIMITS.replace(limits))
+        }
+    }
+
+    impl Drop for SaveLimits {
+        fn drop(&mut self) {
+            TEST_SAVE_LIMITS.set(self.0);
+        }
+    }
+
+    /// The document holds more anchor points than one chunk of a file, which only the web app refuses to save.
+    #[test]
+    fn meshes_expand_in_a_document_longer_than_one_chunk_of_a_file() {
+        use std::sync::Arc;
+
+        let most = craft_geom::path::MAX_READ_ANCHORS;
+        for command in ["object.mesh.expand", "object.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            // The graph designs share one path, so the test holds few anchor points in memory.
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let block = 1 << 16;
+            let path = PathData::single(craft_geom::SubPath::polyline(&vec![Point::ORIGIN; block], false));
+            let art = Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
+            for k in 0..=most / block {
+                d.graph_designs.push(vectorcraft_doc::GraphDesign { name: format!("Marker {k}"), art: art.clone() });
+            }
+            assert!(saved_size(d).1 > most);
+
+            let web = SaveLimits::set(Some((vectorcraft_doc::node::MAX_READ_NODES, most)));
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{command}: {error}");
+            assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
+            drop(web);
+
+            let _desktop = SaveLimits::set(None);
+            let budget = mesh_budget(&s.doc().unwrap().doc);
+            assert_eq!((budget.objects, budget.anchors), (live::MAX_GENERATED, most), "{command}: what one command may make");
+            run(&mut s, command, json!({}));
+            let expanded = s.doc().unwrap().doc.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }));
+            assert!(expanded, "{command}: the mesh is a group of pieces");
+        }
+    }
+
+    /// The pieces fit, but the outlines that the text then wraps around take the document past the limit.
+    #[test]
+    fn expansion_is_undone_when_text_wraps_take_the_document_past_the_save_limits() {
+        for command in ["object.mesh.expand", "object.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}));
+            let a = mesh(&mut s, 20.0);
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            let NodeKind::Mesh(m) = &d.node(a).unwrap().kind else { panic!("a mesh") };
+            let pieces = m.pieces(8).iter().map(|p| p.pts.len()).sum::<usize>();
+            let _limits = SaveLimits::set(Some((usize::MAX, saved_size(d).1 + pieces)));
+            assert_eq!(mesh_budget(d).anchors, pieces, "{command}: the pieces fit");
+
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{command}: {error}");
+            assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
+        }
+    }
+
     #[test]
     fn mesh_global_edit_expansion_rolls_back_when_peers_exceed_the_budget() {
         use std::sync::Arc;
@@ -2388,27 +2749,15 @@ mod tests {
         run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
         let (a, b) = (NodeId(a), NodeId(b));
 
-        // Stored graph designs count toward the document's anchor limit. Reuse their art
-        // in memory so the test only allocates two paths to fill the unused budget.
-        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let model = need(d, &[a]);
-        let peer = need(d, &[b]);
+        let before = s.doc().unwrap();
+        let model = need(&before.doc, &[a]);
+        let peer = need(&before.doc, &[b]);
         assert!(model.anchors > 0 && peer.anchors > 0);
-        let fill = mesh_budget(d).anchors - model.anchors;
-        let block = 1 << 16;
-        for (anchors, copies) in [(block, fill / block), (fill % block, 1)] {
-            let path = PathData::single(craft_geom::SubPath::polyline(&vec![Point::ORIGIN; anchors], false));
-            let art = Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
-            for _ in 0..copies {
-                let name = format!("Marker {}", d.graph_designs.len());
-                d.graph_designs.push(vectorcraft_doc::GraphDesign { name, art: art.clone() });
-            }
-        }
-        let budget = mesh_budget(d);
+        let _limits = SaveLimits::set(Some((usize::MAX, saved_size(&before.doc).1 + model.anchors)));
+        let budget = mesh_budget(&before.doc);
         assert_eq!(budget.anchors, model.anchors, "the selected mesh fits on its own");
         assert!(budget.objects >= model.objects + peer.objects);
 
-        let before = s.doc().unwrap();
         let doc = before.doc.clone();
         let selection = before.selection.clone();
         let (undo, redo) = (before.history.undo.len(), before.history.redo.len());

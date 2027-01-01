@@ -51,6 +51,11 @@ pub(super) struct Assets {
 }
 
 impl Assets {
+    /// The objects that the recorded assets list.
+    pub(super) fn listed_members(&self) -> impl Iterator<Item = &NodeId> {
+        self.listed.iter().filter_map(|id| self.ids.get(id)).flatten()
+    }
+
     /// The objects that the ids name.
     pub(super) fn members_mut(&mut self) -> impl Iterator<Item = &mut NodeId> {
         self.ids.values_mut().flatten()
@@ -109,6 +114,9 @@ impl Reader<'_> {
             return;
         }
         self.assets.tagged += 1;
+        if self.assets.listed.contains(&id) {
+            self.referenced.insert(node);
+        }
         self.assets.ids.entry(id).or_default().push(node);
     }
 }

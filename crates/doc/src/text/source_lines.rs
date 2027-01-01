@@ -16,6 +16,9 @@ pub struct SourceLines {
     /// Those of [`Self::ends`] that split a word with a hyphen, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hyphens: Vec<usize>,
+    /// The file gives none of the type's paragraphs a composer, so its breaks tell which one it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub composer_unset: bool,
     /// What decides the breaks, as the file had it ([`TextObject::line_break_inputs`]).
     pub inputs: u64,
 }
@@ -31,19 +34,29 @@ impl SourceLines {
         let ends = ends.iter().take_while(move |&&end| !std::mem::replace(&mut past, end >= to));
         Some(ends.map(move |&end| (end.min(to), self.hyphens.binary_search(&end).is_ok())))
     }
+
+    /// Are the plain text's bytes `from..to` (a paragraph without its `\n`) one line of the file's?
+    pub fn one_line(&self, from: usize, to: usize) -> bool {
+        let at = self.ends.partition_point(|&end| end <= from);
+        let starts = from == 0 || at.checked_sub(1).and_then(|k| self.ends.get(k)) == Some(&from);
+        starts && self.ends.get(at).is_some_and(|&end| end == to || end == to + 1)
+    }
 }
 
 /// `style` without what only paints its characters or names it: what is left decides their widths
 /// and where a line may break.
-fn setting(style: &CharStyle) -> CharStyle {
+pub(super) fn setting(style: &CharStyle) -> CharStyle {
     let plain = CharStyle::default();
     CharStyle {
         fill: plain.fill,
         fill_plate_source: plain.fill_plate_source,
         fill_source_inks: plain.fill_source_inks,
+        fill_opacity: plain.fill_opacity,
         stroke: plain.stroke,
+        stroke_opacity: plain.stroke_opacity,
         stroke_plate_source: plain.stroke_plate_source,
         stroke_source_inks: plain.stroke_source_inks,
+        outlines_darken: plain.outlines_darken,
         stroke_width: plain.stroke_width,
         stroke_cap: plain.stroke_cap,
         stroke_join: plain.stroke_join,
@@ -73,20 +86,24 @@ fn frame_shape(path: &PathData) -> String {
         let side = |v: f64, low: f64, high: f64| if on(v, low) { Some(0) } else { on(v, high).then_some(1) };
         Some((side(p.x, bounds.x0, bounds.x1)?, side(p.y, bounds.y0, bounds.y1)?))
     };
+    let one_side = |points: &[(i32, i32)]| points.windows(2).all(|p| p[0].0 == p[1].0) || points.windows(2).all(|p| p[0].1 == p[1].1);
     let mut corners = vec![];
-    let all_corners = outline.elements().iter().all(|el| {
+    let along_sides = outline.elements().iter().all(|el| {
+        // A segment starts where the one before it ended. A curve whose points turn a corner bends.
+        let start = corners.len().saturating_sub(1);
         let points: &[kurbo::Point] = match el {
             kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => &[*p],
             kurbo::PathEl::QuadTo(a, p) => &[*a, *p],
             kurbo::PathEl::CurveTo(a, b, p) => &[*a, *b, *p],
             kurbo::PathEl::ClosePath => &[],
         };
-        points.iter().all(|&p| corner(p).map(|c| corners.push(c)).is_some())
+        points.iter().all(|&p| corner(p).map(|c| corners.push(c)).is_some()) && corners.get(start..).is_none_or(one_side)
     });
     let is_box = path.subpaths.len() == 1
-        && all_corners
+        && along_sides
         && [(0, 0), (0, 1), (1, 0), (1, 1)].iter().all(|c| corners.contains(c))
-        && corners.iter().zip(corners.iter().skip(1)).all(|(a, b)| a.0 == b.0 || a.1 == b.1);
+        // The frame closes with a straight line from its last point to its first.
+        && corners.first().zip(corners.last()).is_some_and(|(&first, &last)| one_side(&[last, first]));
     if is_box {
         return format!("box {}", near(bounds.width()));
     }
@@ -140,10 +157,15 @@ impl TextObject {
         Some(text_hash(parts.iter().map(String::as_str)))
     }
 
+    /// Is this area type in a frame that isn't an upright box, so that its lines differ in width?
+    pub fn in_shaped_frame(&self) -> bool {
+        matches!(&self.kind, TextKind::Area { frame } if !frame_shape(frame).starts_with("box "))
+    }
+
     /// Keep the lines the type's file laid it out in: `ends` and `hyphens` as [`SourceLines`] has
     /// them, for the type as it is now. Nothing is kept for type that isn't horizontal area type.
     pub fn keep_source_lines(&mut self, ends: Vec<usize>, hyphens: Vec<usize>) {
-        self.source_lines = self.line_break_inputs().map(|inputs| Box::new(SourceLines { ends, hyphens, inputs }));
+        self.source_lines = self.line_break_inputs().map(|inputs| Box::new(SourceLines { ends, hyphens, composer_unset: false, inputs }));
     }
 
     /// Give area type the frame `frame`, and return the one it had. The lines its file laid it out
@@ -153,10 +175,18 @@ impl TextObject {
         let in_use = self.source_lines_in_use().is_some();
         let TextKind::Area { frame: old } = &mut self.kind else { return None };
         let old = std::mem::replace(old, frame);
-        if in_use && let Some(inputs) = self.line_break_inputs() {
-            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        if in_use {
+            self.renew_source_lines();
         }
         Some(old)
+    }
+
+    /// Take the type as it is now for the type of its file, whose lines it had in use before a change
+    /// that keeps the lines (its frame, or its size with the frame's).
+    pub(super) fn renew_source_lines(&mut self) {
+        if let Some(inputs) = self.line_break_inputs() {
+            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
     }
 
     /// The lines the file this type came from laid it out in, while what decides them is still as

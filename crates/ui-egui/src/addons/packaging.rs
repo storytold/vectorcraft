@@ -34,9 +34,11 @@ use vectorcraft_engine::doc::Document;
 use super::cleanup::Positional;
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
+use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp};
 use crate::panels::color::indicator_paint;
 use crate::panels::empty_state;
+use crate::panels::transform::selection_target;
 
 /// The panel's id (`window.panel {panel: "foldLines"}`).
 pub const ID: &str = "foldLines";
@@ -205,12 +207,15 @@ fn select_issue(app: &mut VectorcraftApp, checked: &Checked, n: usize) {
 /// clicking an issue, or Enter on it, selects its objects.
 fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
-    if Button::new(tl!("Check").to_string()).show(ui).clicked() {
+    let (mut check, mut preview) = (false, false);
+    controls_line(ui, "fold-buttons", |ui| {
+        check |= Button::new(tl!("Check").to_string()).show(ui).clicked();
+        preview |= Button::new(tl!("Fold Preview").to_string()).show(ui).clicked();
+    });
+    if check {
         run_check(app, json!({}));
     }
-    if Button::new(tl!("Fold Preview").to_string()).show(ui).clicked()
-        && let Err(e) = app.run(PREVIEW, json!({}))
-    {
+    if preview && let Err(e) = app.run(PREVIEW, json!({})) {
         app.status(e);
     }
     let Some(checked) = last_check(app) else {
@@ -246,7 +251,7 @@ fn show_check(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         if MenuItem::new(tl!("Copy Finding")).show(ui).ran {
             app.clipboard_out = Some(crate::i18n::msg(&issue.message));
-            app.status(tl!("Copied finding"));
+            app.status("Copied finding");
         }
     });
     if shown.output.closed.is_some() {
@@ -336,11 +341,13 @@ pub(crate) fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// The Fold Angle row, while the selection holds lines that fold and can be changed: the angle
 /// they all fold at (empty when they differ), which sets theirs as it is typed, as one undo step
-/// that a cancel takes back, and Reset, which takes away the angles of their own.
+/// that Escape takes back, and Reset, which takes away the angles of their own. When the selection
+/// changes, the field drops an unfinished value, and the lines keep what typing has already set.
 fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     if !kept.selection || kept.fold_lines == 0 {
         return;
     }
+    let target = selection_target(app);
     let mut edit = None;
     let mut reset = false;
     let _ = Line::new().fill_width().show(ui, |ui, _| {
@@ -350,7 +357,7 @@ fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
                 .unit_kind(UnitKind::Degrees)
                 .range(FOLD_ANGLES)
                 .max_decimals(angle_places(kept.angle));
-            edit = Some(field.id_salt("fold-angle").show(ui).edit);
+            edit = Some(field.id_salt("fold-angle").edit_target(target).show(ui).edit);
         });
         reset = clicked(&Button::new(tl!("Reset")).enabled(kept.stored_angles > 0).show(ui));
     });

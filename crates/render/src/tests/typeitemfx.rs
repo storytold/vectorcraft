@@ -152,6 +152,26 @@ fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
     }
 }
 
+#[test]
+fn snapping_type_leaves_the_shared_layout_unchanged() {
+    use crate::text_geom::{laid_out_geom, text_geom_snapped};
+    use vectorcraft_text::{FontDb, OutputLayouts, TextLayout, laid_out, test_fonts::steady_fonts};
+
+    let _steady = steady_fonts(FontDb::global());
+    let _layouts = OutputLayouts::begin();
+    let t = TextObject::point(Point::new(40.37, 80.61), "HI", CharStyle::default());
+    let before = laid_out(&t);
+    let origins = |layout: &TextLayout| layout.glyphs.iter().map(|g| g.origin).collect::<Vec<_>>();
+    let original_origins = origins(&before);
+    let outline = laid_out_geom(&t, &before).all;
+    let snapped = text_geom_snapped(&t, Some(t.xf)).all;
+    let after = laid_out(&t);
+
+    assert_ne!(snapped, outline);
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(origins(&after), original_origins);
+}
+
 /// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
 /// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
 /// shadow here is clear, so both images show the same letters.
@@ -412,6 +432,34 @@ fn the_shadow_pass_draws_the_shadow_of_a_lowest_stroke_of_no_weight() {
     assert_eq!(worst(&under_fill, &alone), 0, "the fill over it adds no shadow");
 }
 
+/// Shadows alone hold that of a stroke of no weight below the characters whose Rasterize on white
+/// draws, and not those of the fills over it. A clear Rasterize draws nothing to cast one, so the
+/// shadow of the fill over it is the lowest.
+#[test]
+fn the_object_shadow_pass_holds_the_shadow_of_a_white_image_on_a_stroke_of_no_weight() {
+    let _fonts = fonts_steady();
+    // The blue pixels that the shadow of the stroke, at the right, and that of the fill, below, leave.
+    let shadows = |background: &str, fill: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless_stroke(background);
+        row.effects_mut().push(shadow(20.0, 0.0));
+        let mut n = type_with(&mut d, TextKind::Point, Some(row), true);
+        n.appearance.items.push(red_fill(fill));
+        n.appearance.set_contents_at(2);
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let opts = RenderOptions { shadows_only: true, background: Some([255; 4]), ..Default::default() };
+        let img = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts);
+        let (over, under) = img.pixels.split_at(img.pixels.len() / 2);
+        [over, under].map(|half| half.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(80) && p[2] > p[1].saturating_add(80)).count())
+    };
+    let [plain, white, clear] = with_fonts_unchanged(|| {
+        [shadows("white", vec![]), shadows("white", vec![shadow(0.0, 80.0)]), shadows("transparent", vec![shadow(0.0, 80.0)])]
+    });
+    assert!(plain[0] > 100, "the shadow of the white image paints: {plain:?}");
+    assert_eq!(white, plain, "the shadow of the fill over it is left out");
+    assert!(clear[0] == 0 && clear[1] > 100, "the shadow of the fill alone: {clear:?}");
+}
+
 /// The view holds the shadow and leaves the characters past its left edge.
 #[test]
 fn a_shadow_on_types_own_fill_is_drawn_when_only_it_is_in_view() {
@@ -477,6 +525,36 @@ fn outline_view_draws_type_with_a_shadow_on_its_own_fill_as_live_type() {
         assert_eq!(worst(&with, &without), 0, "{what}");
         assert_eq!(worst(&both, &without), 0, "{what} with a shadow of its own as well");
     }
+}
+
+/// Preview draws the facets of a Vector Bevel on type with a shadow on its own fill outside the
+/// letters, and the shadow pass cannot draw that shadow from the facets. Outline view leaves out the
+/// bevel, as it does every effect, and draws the live type.
+#[test]
+fn a_vector_bevel_on_type_with_a_shadow_on_its_own_fill_draws_its_facets() {
+    let _fonts = fonts_steady();
+    let bevel = || fx(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 6}));
+    let drawn = |object: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(vec![shadow(25.0, 35.0)])), true);
+        n.appearance.effects = object;
+        let rows = (crate::fx::draws_type_rows(&n), casts_alone(&n, 1));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let view = |outline: bool| {
+            let opts = RenderOptions { outline, background: Some([255, 255, 255, 255]), ..Default::default() };
+            Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+        };
+        (rows, view(false), view(true))
+    };
+    let (plain, beveled) = with_fonts_unchanged(|| (drawn(vec![]), drawn(vec![bevel()])));
+    assert_eq!((plain.0, beveled.0), ((true, true), (false, false)));
+    // The rows of pixels above the baseline: the letters and the facets around them without the shadow.
+    let painted = |img: &Rendered| img.pixels[..80 * 200 * 4].as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|c| *c < 200)).count();
+    let (letters, facets) = (painted(&plain.1), painted(&beveled.1));
+    assert!(letters > 100, "the letters cover {letters} pixels");
+    assert!(facets > letters + 300, "the facets lie outside the letters: {facets} pixels with them, {letters} without");
+    assert!(plain.2.pixels.as_chunks::<4>().0.iter().any(|p| p[0] < 100), "Outline view draws the letters");
+    assert_eq!(worst(&beveled.2, &plain.2), 0, "Outline view draws the live type");
 }
 
 /// Type that holds an inline graphic leaves out the geometry effects on its own fills, beside a
@@ -621,7 +699,7 @@ fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
         (vec![raster(), cast(), moved()], vec![]),
         (vec![raster(), moved(), cast()], vec![]),
         (vec![raster(), cast()], vec![moved()]),
-        (vec![raster(), moved(), cast(), strokes_only(), blur()], vec![]),
+        (vec![raster(), moved(), blur(), cast(), strokes_only()], vec![]),
     ] {
         let what = format!("{on_fill:?}, {own:?}");
         let drawn = red_over_green(true, on_fill, own);
@@ -629,10 +707,12 @@ fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
         assert_near(drawn.pixel(190, 100), [0, 0, 255, 255], &format!("{what}: the Normal shadow covers the green"));
     }
     // A blur after the Transform effect makes one image of the shadow and the fill.
-    let on_fill = vec![raster(), cast(), moved(), blur()];
-    let drawn = red_over_green(true, on_fill.clone(), vec![]);
-    assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green under the blur");
-    assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "the blurred image multiplies as one object");
+    for on_fill in [vec![raster(), cast(), moved(), blur()], vec![raster(), moved(), cast(), strokes_only(), blur()]] {
+        let what = format!("{on_fill:?}");
+        let drawn = red_over_green(true, on_fill.clone(), vec![]);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{what}: red multiplies with green under the blur"));
+        assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "{what}: the blurred image multiplies as one object");
+    }
 }
 
 /// The area of a compound shape takes no effect from the fills of the type in it.

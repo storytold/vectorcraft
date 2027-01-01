@@ -742,6 +742,8 @@ fn duplicate_authored_glyphs_keep_occurrence_order() {
         bend: None,
         unturned: Affine::IDENTITY,
         pivot: Point::ZERO,
+        pair_rise: 0.0,
+        turn_center: Point::ZERO,
         carets: Vec::new(),
         width: 0.0,
         width_start: 0.0,

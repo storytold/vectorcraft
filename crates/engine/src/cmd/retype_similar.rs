@@ -23,7 +23,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Similar Fonts to Download",
         [],
         None,
-        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; the letters in an image's other ink (light text on a dark badge) are compared only where the loaded fonts match enough of them, as type.retype reads them; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits, skipped by the edge limit or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; an error when no closed path, compound path or readable placed image is selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
+        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts, Noto and Craft Fonts families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; the letters in an image's other ink (light text on a dark badge) are compared only where the loaded fonts match enough of them, as type.retype reads them; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (measured faces are nearest Regular and Bold, upright and italic, with duplicate letter shapes omitted) → {fonts: [{family, style (that face's own name), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], imagesNotRead (selected images not read, as type.retypeFonts lists them), truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits, skipped by the edge limit or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; an error when no closed path, compound path or readable placed image is selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
         super::fonts::has_searchable_text,
         retype_similar
     )]
@@ -95,16 +95,18 @@ impl SimilarSearch {
 
     /// The shapes compared, and whether shapes past the limits were left out. Without members, the
     /// shapes in an image's other ink count where the fonts of `db` show that they are letters, as in
-    /// the scan ([`super::fonts::rank_pieces`]).
+    /// the scan ([`super::fonts::rank_pieces`]), and a shape across the edge of the area counts whole when a
+    /// letter read from it is centered in the area.
     pub(super) fn pieces(&self, db: &FontDb) -> Result<(Vec<Piece>, bool)> {
         let (pieces, mut truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
         let read;
         let members = if !self.members.is_empty() {
             &self.members
-        } else if pieces.iter().any(|pc| pc.other.is_some()) {
+        } else if pieces.iter().any(|pc| pc.other.is_some() || !super::inks::is_centered_in(pc, self.area)) {
             let ranked = super::fonts::rank_pieces(db, &self.content, (pieces.clone(), truncated), None, false, None, self.area)?;
             truncated = ranked.limited;
-            read = ranked.from.into_iter().collect::<BTreeSet<usize>>();
+            // A shape centered in the area counts whole when none of the letters it reads as does.
+            read = ranked.from.into_iter().chain(ranked.outside).collect::<BTreeSet<usize>>();
             &read
         } else {
             return Ok((pieces, truncated));
@@ -138,7 +140,7 @@ impl SimilarSearch {
     }
 }
 
-/// The letter shapes of the Google Fonts and Noto families in the built-in font list, read once.
+/// The letter shapes of the Google Fonts, Noto and Craft Fonts families in the built-in font list, read once.
 /// `crates/text/examples/letter_shapes.rs` writes them.
 #[cfg(not(target_arch = "wasm32"))]
 fn table() -> Result<&'static LetterShapes> {
@@ -401,8 +403,9 @@ fn count_param(p: &Value) -> Result<usize> {
 fn retype_similar(s: &mut Session, p: &Value) -> Result<Value> {
     let count = count_param(p)?;
     let SimilarResult { fonts, truncated } = SimilarSearch::prepare(s)?.run(count)?;
+    let not_read = super::fonts::selected_images_not_read(s, None)?;
     let row = |f: &SimilarFont| json!({"family": f.family, "style": f.style, "source": f.source, "likeness": (f.likeness * 100.0).round() / 100.0});
-    Ok(json!({ "fonts": fonts.iter().map(row).collect::<Vec<_>>(), "truncated": truncated }))
+    Ok(json!({ "fonts": fonts.iter().map(row).collect::<Vec<_>>(), "imagesNotRead": not_read, "truncated": truncated }))
 }
 
 #[cfg(test)]

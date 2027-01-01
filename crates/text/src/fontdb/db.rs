@@ -17,6 +17,7 @@ use super::scan::{enumerate_faces, enumerate_faces_with_status};
 #[cfg(test)]
 use super::traits::faces_published;
 use super::{Arc, AtomicU64, FontDb, HashMap, Mutex, Ordering, Path, PathBuf, RwLock, StringId};
+use crate::craft_fonts::{StaticFont, font_of};
 
 /// The next [`FontDb::id`].
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -27,8 +28,8 @@ static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 /// The fonts a database starts with: the bundled fonts first, then explicitly supplied craft-fonts
 /// faces: Japanese (Mincho first), Arabic, Thai, then remaining faces in manifest order. Existing
 /// script fallback priorities stay ahead of the additional families users can now pick by name.
-fn bundled_fonts() -> impl Iterator<Item = &'static [u8]> {
-    let craft = crate::craft_fonts::document_fonts().into_iter().map(|f| f.bytes);
+fn bundled_fonts() -> impl Iterator<Item = StaticFont> {
+    let craft = crate::craft_fonts::document_fonts().into_iter().map(font_of);
     BUNDLED.iter().copied().chain(craft)
 }
 
@@ -42,6 +43,15 @@ impl FontDb {
         Self::new(font_dirs_catalog(font_dirs))
     }
 
+    /// A database with no bundled fonts and no system font directories, for tests that control
+    /// every face present.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        let db = Self::with_font_dirs(vec![]);
+        let _ = db.bundled.set(());
+        db
+    }
+
     /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
     /// for tests that hold a scan until they let it go on.
     #[cfg(any(test, feature = "test-fonts"))]
@@ -51,6 +61,14 @@ impl FontDb {
             type1_dirs: Some(font_dirs.clone()),
             ..Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
         }
+    }
+
+    /// A database with the ordinary bundled faces and the selected web craft fonts.
+    #[cfg(test)]
+    pub(crate) fn with_craft_fonts_for_test(fonts: Vec<StaticFont>) -> Self {
+        let mut db = Self::new(font_dirs_catalog(vec![]));
+        db.test_craft_fonts = Some(fonts);
+        db
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -76,7 +94,10 @@ impl FontDb {
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_craft_fonts: None,
             outlines: Mutex::new(HashMap::new()),
+            kept_glyphs: Default::default(),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
@@ -153,8 +174,9 @@ impl FontDb {
     /// The installed fonts this database finds by name, shared with the framework's font menus and
     /// pickers. Its lookups wait for its first scan ([`FontDb::scan_in_background`]).
     ///
-    /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
-    /// font pickers list them.
+    /// It holds the bundled fonts as [`Source::Bundled`] faces, so font pickers list them. It reads
+    /// them from the binary or the font folder in place, or from the one copy a packed font is
+    /// unpacked to when its data is asked for.
     pub fn catalog(&self) -> &Arc<Catalog> {
         self.load_bundled();
         &self.catalog
@@ -165,7 +187,8 @@ impl FontDb {
         self.faces.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
+    /// The loaded faces to change, with the built-in ones already among them.
+    pub(crate) fn write_faces(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Arc<FontFace>>> {
         self.load_bundled();
         self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -174,28 +197,39 @@ impl FontDb {
     fn load_bundled(&self) {
         self.bundled.get_or_init(|| {
             let mut faces = Vec::new();
-            for data in bundled_fonts() {
-                self.load_bundled_file(
-                    data,
-                    &mut faces,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    &crate::font_folder::FOLDER,
-                );
+            #[cfg(test)]
+            match &self.test_craft_fonts {
+                Some(craft) => self.load_bundled_files(BUNDLED.iter().copied().chain(craft.iter().copied()), &mut faces),
+                None => self.load_bundled_files(bundled_fonts(), &mut faces),
             }
+            #[cfg(not(test))]
+            self.load_bundled_files(bundled_fonts(), &mut faces);
             *self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner) = faces;
         });
     }
 
-    /// Loads document faces and registers the file in the catalog for font pickers.
+    fn load_bundled_files(&self, files: impl IntoIterator<Item = StaticFont>, faces: &mut Vec<Arc<FontFace>>) {
+        for font in files {
+            self.load_bundled_file(
+                font,
+                faces,
+                #[cfg(not(target_arch = "wasm32"))]
+                &crate::font_folder::FOLDER,
+            );
+        }
+    }
+
+    /// Loads document faces and registers the file in the catalog for font pickers. A packed font is not
+    /// unpacked for either.
     pub(crate) fn load_bundled_file(
         &self,
-        data: &'static [u8],
+        font: StaticFont,
         faces: &mut Vec<Arc<FontFace>>,
         #[cfg(not(target_arch = "wasm32"))] folder: &crate::font_folder::Folder,
     ) {
-        let (styles, mut unreadable) = enumerate_faces_with_status(data);
+        let (styles, mut unreadable) = enumerate_faces_with_status(font.metadata());
         for (i, spec) in styles {
-            if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
+            if let Some(f) = make_face(FontBytes::Static(font), i, spec, None) {
                 faces.push(Arc::new(f));
             } else {
                 unreadable = true;
@@ -203,11 +237,15 @@ impl FontDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if unreadable {
-            folder.warn_unreadable(data);
+            folder.warn_unreadable(font.metadata());
         }
         #[cfg(target_arch = "wasm32")]
         let _ = unreadable;
-        if let Err(e) = self.catalog.add_static(data, Source::Bundled) {
+        let added = match font {
+            StaticFont::File(bytes) => self.catalog.add_static(bytes, Source::Bundled),
+            StaticFont::Packed(packed) => self.catalog.add_unpacked_later(packed.metadata(), move || packed.bytes().ok(), Source::Bundled),
+        };
+        if let Err(e) = added {
             log::warn!("a bundled font is not in the font catalog: {e}");
         }
     }
@@ -567,9 +605,7 @@ impl FontDb {
             // either is cleared or sees the new count ([`FontDb::load_family_for_style`] checks it
             // under the record's lock, taking `sys` inside it, so `sys` is released first here).
             {
-                let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-                sys.scans = sys.scans.wrapping_add(1);
-                sys.misses.clear();
+                self.sys.lock().unwrap_or_else(|e| e.into_inner()).forget_misses();
             }
             self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -595,7 +631,8 @@ impl FontDb {
     /// found (native only). Font data is loaded when a cataloged family is first resolved. Faces
     /// loaded from files the scan no longer finds, and from files written again since they were
     /// read (another size or modification time), are dropped; the next lookup loads the file as it
-    /// is now. Returns the number of installed faces cataloged.
+    /// is now. All cached file coverage is cleared because a replacement may have the same stamp.
+    /// Returns the number of installed faces cataloged.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_system_fonts(&self) -> usize {
         // The first scan waits for nothing: a guard is made only for a database already cataloged.
@@ -638,9 +675,10 @@ impl FontDb {
         // A font installed since may cover the characters no font did: they are looked for again.
         {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.scans = sys.scans.wrapping_add(1);
-            sys.misses.clear();
+            sys.forget_misses();
+            sys.coverage.clear();
             sys.file_searches = 0;
+            sys.shaping_searches = 0;
         }
         self.changed();
         n

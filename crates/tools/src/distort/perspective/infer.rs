@@ -202,9 +202,10 @@ impl PerspectiveGrid {
         }
     }
 
-    /// Whether Automatic Plane Positioning holds a plane of the grid stored in `doc`.
+    /// Whether Automatic Plane Positioning holds a plane of the grid stored in `doc`. It holds none of a
+    /// grid that can't be read.
     pub fn positioning(doc: &Document) -> bool {
-        doc.unknown.get(DOC_KEY).and_then(|v| v.get("inferred")).is_some_and(|v| !v.is_null())
+        doc.unknown.get(DOC_KEY).and_then(|v| v.get("inferred")).is_some_and(|v| !v.is_null()) && Self::unreadable(doc).is_none()
     }
 }
 

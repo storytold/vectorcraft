@@ -274,14 +274,356 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert!(!t.waiting() && !t.editing());
     assert_eq!(t.cursor(&cx, Point::new(15.0, 10.0), Mods::default()), Cursor::ShapeBuilder);
     let m = t.shape_builder_merge().expect("the merge the command takes");
-    assert!(Arc::ptr_eq(&m.map, &t.cache.map));
+    assert!(Arc::ptr_eq(&m.map, &t.cache.built.map));
     assert_eq!((m.touched.regions.len(), m.touched.lines.len(), m.touched.edges.len()), (1, 0, 0));
-    assert!(!m.geometry.union.is_empty());
-    assert_eq!(m.geometry, merge_geometry(&m.map, &m.touched, m.gap, &m.inputs));
-    assert_eq!(m.geometry.rests.iter().flatten().count(), 2, "the two squares over the region change");
+    assert!(!m.parts.geometry.union.is_empty());
+    assert_eq!(m.parts.geometry, merge_geometry(&m.map, &m.touched, m.how.gap, &m.parts.inputs));
+    assert_eq!(m.parts.geometry.rests.iter().flatten().count(), 2, "the two squares over the region change");
+    // The style and the place of the front-most square under the click.
+    assert_eq!((m.parts.style, m.parts.place, m.parts.clip_look), (Some(1), Some(1), None));
     // The next event lets it go.
     t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
     assert!(t.shape_builder_merge().is_none());
+}
+
+/// Three selected squares, as [`square_row`] has them, in a clip group whose clipping path is a group.
+fn squares_clipped_by_a_group() -> (Document, Selection) {
+    let (mut d, _) = square_row(3);
+    let l = d.layers[0].id;
+    let outline = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 15.0)), Appearance::default());
+    let mask = Node::group(d.alloc_id(), vec![Arc::new(outline)]);
+    let mut children = vec![Arc::new(mask)];
+    children.append(d.node_mut(l).unwrap().children_mut().unwrap());
+    let clip = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    let mut s = Selection::default();
+    s.set([clip.id]);
+    d.insert(Some(l), 0, clip).unwrap();
+    (d, s)
+}
+
+fn art_reads() -> usize {
+    super::source::READS.with(std::cell::Cell::get)
+}
+
+/// The Shape Builder reads a large selection, and one clipped by a group, on another thread for its hover,
+/// its press, its release and its merge.
+#[test]
+fn shape_builder_reads_no_large_art_on_the_calling_thread() {
+    for (what, (d, s)) in [("large", square_row(40)), ("clipped by a group", squares_clipped_by_a_group())] {
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let reads = art_reads();
+        let mut t = ShapeBuilderTool::default();
+        t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+        assert!(t.waiting(), "{what}");
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 15.0, 10.0)).is_empty(), "{what}");
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, 15.0, 10.0)).is_empty(), "{what}");
+        let acts = poll_actions(&mut t, &cx);
+        assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{what}: {acts:?}");
+        let merge = t.shape_builder_merge().expect("the merge the command takes");
+        assert_eq!(merge.parts.style, merge.parts.place, "{what}");
+        let roots = sorted_roots(&d, &s.objects);
+        let leaves = merge.art.leaves_in(&d, &roots, true).expect("the art was read").len();
+        assert_eq!(leaves, merge.map.shapes.len(), "{what}");
+        assert_eq!(merge.art.leaves_in(&d, &roots, false).map(|l| l.len()), None, "{what}: with other options");
+        assert_eq!(art_reads(), reads, "{what}");
+    }
+}
+
+/// Escape drops a click made while another thread reads the art, before that thread is done, and the tool goes
+/// on answering meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn escape_drops_a_gesture_while_its_art_is_read() {
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut gate = testing::pause_next_map().unwrap();
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+    gate.wait_started().unwrap();
+    assert!(t.pointer(&cx, &ev(PointerKind::Down, 15.0, 10.0)).is_empty());
+    assert!(t.pointer(&cx, &ev(PointerKind::Up, 15.0, 10.0)).is_empty());
+    assert!(t.editing() && t.poll(&cx, false).is_empty());
+    assert_eq!(t.cursor(&cx, Point::new(15.0, 10.0), Mods::default()), Cursor::Busy);
+    assert!(t.claims_key(&cx, ToolKey::Escape));
+    // What the app does for the key over a released gesture.
+    assert!(t.cancel_edit() && !t.editing());
+    t.pointer(&cx, &ev(PointerKind::Move, 16.0, 10.0));
+    gate.release();
+    assert!(poll_actions(&mut t, &cx).is_empty(), "the dropped click merges nothing");
+    assert!(t.shape_builder_merge().is_none());
+    assert_eq!((t.hover, t.cache.builds), (Some(Hit::Region(0)), 1), "the map is there for the next gesture");
+}
+
+/// An edit elsewhere in the document keeps the map of a large selection without reading it. A new color of a
+/// selected object has the art read, on another thread, and keeps the map too.
+#[test]
+fn edits_that_change_no_input_keep_a_large_map() {
+    let (d, s) = square_row(40);
+    let p = paint();
+    let cx1 = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
+    let hover = ev(PointerKind::Move, 15.0, 10.0);
+    let reads = art_reads();
+    let mut t = ShapeBuilderTool::default();
+    t.pointer(&cx1, &hover);
+    poll_until_ready(&mut t, &cx1);
+    let map = Arc::clone(&t.cache.built.map);
+    let mut added = d.clone();
+    let other = Node::path(added.alloc_id(), shapes::rectangle(Rect::new(0.0, 300.0, 50.0, 350.0)), Appearance::default_art());
+    added.insert(Some(d.layers[0].id), 0, other).unwrap();
+    let cx2 = ToolContext { revision: (1, 2), ..cx(&added, &s, &p) };
+    t.pointer(&cx2, &hover);
+    assert!(!t.waiting() && Arc::ptr_eq(&t.cache.built.map, &map));
+    let mut colored = added.clone();
+    colored.node_mut(s.objects[0]).unwrap().appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+    let cx3 = ToolContext { revision: (1, 3), ..cx(&colored, &s, &p) };
+    t.pointer(&cx3, &hover);
+    assert!(t.waiting());
+    poll_until_ready(&mut t, &cx3);
+    assert!(Arc::ptr_eq(&t.cache.built.map, &map));
+    assert_eq!((t.cache.builds, t.cache.background, art_reads() - reads), (1, 2, 0));
+}
+
+/// A change of the fonts, plug-ins or placed files, without an edit, has the next hover read art again that a
+/// group clips, as such a clipping path can depend on them, and art of a document with a locked artboard, as
+/// what is on it can. Until then nothing is highlighted. Other art keeps its map.
+#[test]
+fn a_change_outside_the_document_reads_the_art_that_depends_on_it_again() {
+    let _held = hold_outside_inputs();
+    let p = paint();
+    let hover = ev(PointerKind::Move, 15.0, 10.0);
+    let mut beside_a_locked_artboard = square_row(40);
+    let mut locked = beside_a_locked_artboard.0.artboards[0].clone();
+    (locked.id, locked.rect, locked.locked) = (locked.id + 1, Rect::new(1000.0, 0.0, 1500.0, 500.0), true);
+    beside_a_locked_artboard.0.artboards.push(locked);
+    let cases = [
+        ("plain", square_row(40), false),
+        ("clipped by a group", squares_clipped_by_a_group(), true),
+        ("beside a locked artboard", beside_a_locked_artboard, true),
+    ];
+    for (what, (d, s), again) in cases {
+        let cx = cx(&d, &s, &p);
+        let mut t = ShapeBuilderTool::default();
+        HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+        t.pointer(&cx, &hover);
+        poll_until_ready(&mut t, &cx);
+        assert!(!t.overlays(&cx).is_empty() && t.cache.background == 1, "{what}");
+        HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+        assert_eq!(t.overlays(&cx).is_empty(), again, "{what}: before the pointer moves");
+        t.pointer(&cx, &hover);
+        assert_eq!(t.waiting(), again, "{what}");
+        poll_until_ready(&mut t, &cx);
+        assert_eq!(t.cache.background, if again { 2 } else { 1 }, "{what}");
+        assert!(!t.overlays(&cx).is_empty(), "{what}: with the art as it is now");
+    }
+}
+
+/// The Live Paint Bucket's outline of a region, and its cursor, go with the region map when the fonts,
+/// plug-ins or placed files change, and come back once the pointer moves.
+#[test]
+fn a_change_outside_the_document_takes_the_bucket_highlight_away() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = LivePaintBucketTool::default();
+    t.set_option("cursorSwatchPreview", &json!(false));
+    let mut shown = |inputs: u64, moves: bool| {
+        HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+        if moves {
+            t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+            poll_until_ready(&mut t, &cx);
+        }
+        (t.overlays(&cx).len(), t.cursor(&cx, Point::new(15.0, 10.0), Mods::default()))
+    };
+    let highlighted = (1, Cursor::LivePaintBucketFace);
+    assert_eq!([shown(1, true), shown(2, false), shown(2, true)], [highlighted, (0, Cursor::LivePaintBucket), highlighted]);
+}
+
+/// A drag keeps its map through release when the outside inputs change.
+#[test]
+fn a_drag_keeps_its_map_when_outside_inputs_change() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    let map = Arc::clone(&t.cache.built.map);
+    let reads = art_reads();
+
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 15.0, 10.0));
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    t.pointer(&cx, &ev(PointerKind::Drag, 25.0, 10.0));
+    assert!(Arc::ptr_eq(&t.cache.built.map, &map));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, 25.0, 10.0));
+    assert_eq!(art_reads(), reads);
+    assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{acts:?}");
+}
+
+/// When the map for changed outside inputs failed to build on its thread, a press builds it instead of
+/// using the map of the inputs before.
+#[test]
+fn a_press_builds_the_map_that_failed_on_its_thread() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    let closed = t.opts.open_filled_as_closed;
+    let source = t.cache.source_for(&cx, closed);
+    // A thread that panicked has dropped its end of the channel.
+    let done = std::sync::mpsc::channel().1;
+    t.cache.pending = Some(super::cache::Pending { key: RegionCache::key_for(&cx, closed), source, done });
+    let reads = art_reads();
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    assert_eq!((art_reads() - reads, t.cache.is_current(&cx, closed)), (1, true));
+}
+
+/// Art read before stands for the art of another version of the document only when the selected objects and
+/// what the groups, layers and artboards around them do to them are the same.
+#[test]
+fn art_is_the_same_only_with_the_same_objects_and_surroundings() {
+    let _held = hold_outside_inputs();
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art());
+    let (mask, art, beside, other) = (square(0.0), square(10.0), square(20.0), square(200.0));
+    let (mask_id, art_id, beside_id, other_id) = (mask.id, art.id, beside.id, other.id);
+    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: [mask, art, beside].map(Arc::new).to_vec(), clip: true });
+    let clip_id = clip.id;
+    let outer = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+    let outer_id = outer.id;
+    d.insert(Some(l), 0, outer).unwrap();
+    d.insert(Some(l), 1, other).unwrap();
+    let source = |d: &Document, live: bool, closed: bool| {
+        let mut s = Selection::default();
+        s.set([art_id]);
+        let p = paint();
+        ArtSource::new(&cx(d, &s, &p), live, closed)
+    };
+    let before = source(&d, false, true);
+    let same = |change: &dyn Fn(&mut Document)| {
+        let mut d = d.clone();
+        change(&mut d);
+        before.same_art(&source(&d, false, true))
+    };
+    let shift = |d: &mut Document, id: NodeId| d.node_mut(id).unwrap().transform(craft_geom::Affine::translate((5.0, 0.0)), false);
+    assert!(same(&|_| ()), "a copy");
+    assert!(same(&|d| shift(d, other_id)), "an object elsewhere");
+    assert!(same(&|d| shift(d, beside_id)), "another object the mask clips");
+    assert!(!same(&|d| shift(d, art_id)), "the object");
+    assert!(!same(&|d| shift(d, mask_id)), "the mask");
+    assert!(!same(&|d| d.node_mut(outer_id).unwrap().visible = false), "a group around it is hidden");
+    assert!(!same(&|d| d.node_mut(clip_id).unwrap().locked = true), "the clip group is locked");
+    assert!(!same(&|d| d.node_mut(l).unwrap().locked = true), "the layer is locked");
+    assert!(!same(&|d| d.artboards[0].locked = true), "the artboard is locked");
+    assert!(!same(&|d| d.setup.dont_fill_open_paths = !d.setup.dont_fill_open_paths), "Don't Fill Open Paths");
+    assert!(!same(&|d| d.remove(art_id).map(|_| ()).unwrap()), "the object is gone");
+    assert!(!before.same_art(&source(&d, true, true)), "Live Paint reads other inputs");
+    assert!(!before.same_art(&source(&d, false, false)), "open paths stay open");
+    // New art on a locked artboard can be edited until it is deselected, which changes the document in place.
+    d.artboards[0].locked = true;
+    d.new_art.set(Arc::new([outer_id].into()));
+    let drawn = source(&d, false, true);
+    assert!(drawn.same_art(&source(&d, false, true)), "still selected");
+    d.new_art.set(Arc::default());
+    assert!(!drawn.same_art(&source(&d, false, true)), "deselected");
+}
+
+/// A group that holds a symbol instance comes to lie on a locked artboard when the symbol's art grows onto
+/// it. The art read before then does not stand for the group, which gives no inputs any more.
+#[test]
+fn art_beside_an_instance_that_grows_onto_a_locked_artboard_is_read_again() {
+    let _held = hold_outside_inputs();
+    let mut d = Document::new(100.0, 100.0);
+    let far =
+        vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: Rect::new(300.0, 0.0, 400.0, 100.0), locked: true, ..d.artboards[0].clone() };
+    d.artboards.push(far);
+    let art = |d: &mut Document, width: f64| {
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, width, 20.0)), Appearance::default_art()))
+    };
+    let narrow = art(&mut d, 20.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: narrow });
+    let path = art(&mut d, 50.0);
+    let bar = NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY };
+    let bar = Arc::new(Node::new(d.alloc_id(), bar));
+    let group = Node::group(d.alloc_id(), vec![Arc::clone(&path), bar]);
+    let mut s = Selection::default();
+    s.set([group.id]);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let p = paint();
+    let source = |d: &Document| ArtSource::new(&cx(d, &s, &p), false, true);
+    let before = source(&d);
+    let mut renamed = d.clone();
+    renamed.title = "Other".into();
+    assert!(before.same_art(&source(&renamed)), "the symbols are as they were");
+    let mut grown = d.clone();
+    grown.symbols[0].art = art(&mut grown, 350.0);
+    let after = source(&grown);
+    assert_eq!([before.read().leaves, after.read().leaves], [vec![path.id], vec![]], "the group is on the locked artboard afterward");
+    assert!(!before.same_art(&after));
+}
+
+/// A change of the fonts, plug-ins or placed files makes plain art another one only while an artboard is
+/// locked, as they decide which objects are on it.
+#[test]
+fn outside_inputs_change_plain_art_only_with_a_locked_artboard() {
+    let _held = hold_outside_inputs();
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let same = |locked: bool, later: u64| {
+        let mut d = d.clone();
+        d.artboards[0].locked = locked;
+        let source = |inputs: u64| {
+            HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+            ArtSource::new(&cx(&d, &s, &p), false, true)
+        };
+        source(1).same_art(&source(later))
+    };
+    assert_eq!([same(false, 2), same(true, 1), same(true, 2)], [true, true, false]);
+}
+
+/// Another thread reads the art with the composite fonts of its document, whatever the session has.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn art_is_read_with_the_composite_fonts_of_its_document() {
+    let name = "Shape Builder Test Composite";
+    let mut d = Document::new(100.0, 100.0);
+    d.composite_fonts.push(vectorcraft_doc::CompositeFont::new(name, "Source Sans 3", "Regular"));
+    let fonts = || vectorcraft_text::FontDb::global().composite_font(name).map(|f| (*f).clone());
+    assert_eq!(super::source::ReadSettings::here().run(&d, fonts), Some(d.composite_fonts[0].clone()));
+    assert_eq!(fonts(), None, "only while it reads");
+}
+
+/// A Fill Area hover over a large document, or over art clipped by a group, reads the paths on another thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_area_hover_reads_no_large_art_on_the_calling_thread() {
+    for (what, (d, s)) in [("large", square_row(40)), ("clipped by a group", squares_clipped_by_a_group())] {
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let reads = art_reads();
+        let mut gate = testing::pause_next_search().unwrap();
+        let mut t = FillAreaTool::new();
+        t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+        gate.wait_started().unwrap();
+        assert!(t.waiting() && t.overlays(&cx).is_empty(), "{what}");
+        gate.release();
+        t.poll(&cx, true);
+        assert_eq!((t.overlays(&cx).len(), art_reads() - reads), (1, 0), "{what}");
+    }
 }
 
 #[test]
@@ -339,7 +681,7 @@ fn shape_builder_keeps_its_work_over_a_new_revision_of_the_same_art() {
     assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{acts:?}");
     assert_eq!(merges_computed(), computed, "the merge computed on another thread");
     let m = t.shape_builder_merge().expect("the merge the command takes");
-    assert!(Arc::ptr_eq(&m.map, &t.cache.map), "the map the merge was computed over");
+    assert!(Arc::ptr_eq(&m.map, &t.cache.built.map), "the map the merge was computed over");
     assert_eq!(t.cache.key.as_ref().map(|k| k.1), Some((1, 2)));
     assert_eq!(t.cache.builds, 1, "no map built again");
     // Finishing it before a command too.
@@ -671,7 +1013,7 @@ fn shape_builder_erase_drag_into_regions_shows_the_regions_not_the_edges_it_cros
     t.pointer(&cx, &ev(PointerKind::Drag, 75.0, 75.0).with_mods(alt));
     assert_eq!(t.touched.regions.len(), 2);
     assert!(!t.touched.edges.is_empty(), "the drag crossed B's outline");
-    assert!(t.cache.map.erased_edges(&t.touched).is_empty(), "which goes with the regions");
+    assert!(t.cache.built.map.erased_edges(&t.touched).is_empty(), "which goes with the regions");
     // Two regions (mesh + outline each) and the drag's trail, all red.
     assert_eq!(colors(&t.overlays(&cx)), [HIGHLIGHT_RED; 5]);
 }
@@ -696,6 +1038,48 @@ fn rects(rs: &[Rect]) -> (Document, Selection) {
 
 fn map_of(d: &Document, s: &Selection) -> BuilderMap {
     BuilderMap::new(d, &sorted_roots(d, &s.objects), true, true).0
+}
+
+/// A map of closed paths holds the sweep it was made from, whichever constructor makes it, and
+/// merges its regions the same after it lets go of the sweep. An open path leaves the map without one.
+#[test]
+fn shape_builder_map_holds_the_sweep_its_merges_take() {
+    let square = |x: f64, key| po::Shape::new(shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), FillRule::NonZero, key);
+    let squares = [square(0.0, 0), square(50.0, 1)];
+    for mut map in [BuilderMap::of_shapes(squares.to_vec(), true, 0.0), BuilderMap::checked(squares.to_vec(), true, 0.0)] {
+        assert!(map.holds_sweep());
+        let touched = map.merge_touched(&[Point::new(25.0, 50.0), Point::new(75.0, 50.0)], None, None);
+        let inputs: Vec<MergeInput> = squares.iter().map(|s| MergeInput { outline: Some(s.path.clone()), fill_closes: true }).collect();
+        let merged = merge_geometry(&map, &touched, 0.0, &inputs);
+        assert_eq!(merged.union.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        map.release_sweep();
+        assert!(!map.holds_sweep());
+        assert_eq!(merge_geometry(&map, &touched, 0.0, &inputs), merged);
+    }
+    let line = PathData::single(SubPath::polyline(&[Point::new(-10.0, 50.0), Point::new(160.0, 50.0)], false));
+    let cut = [square(0.0, 0), po::Shape::new(line, FillRule::NonZero, 1)];
+    let map = BuilderMap::of_shapes(cut.to_vec(), true, 0.0);
+    assert_eq!(map.regions.len(), 2);
+    assert!(!map.holds_sweep());
+}
+
+/// An option that puts the tool's map away takes its sweep too, unless a merge still has the map.
+#[test]
+fn shape_builder_option_releases_the_sweep_of_the_old_map() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    for shared in [false, true] {
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert!(t.cache.built.map.holds_sweep());
+        let merge = shared.then(|| Arc::clone(&t.cache.built.map));
+        t.set_option("highlightFill", &json!(true));
+        assert_eq!(t.cache.built.map.holds_sweep(), shared);
+        drop(merge);
+    }
 }
 
 /// Each closed path a merge changes keeps its lines outside the merged region where its curves
@@ -1166,7 +1550,7 @@ fn shape_builder_alt_hover_over_a_narrow_overlap_highlights_it() {
     let mut t = ShapeBuilderTool::default();
     let alt = Mods { alt: true, ..Default::default() };
     t.pointer(&cx, &ev(PointerKind::Move, 99.0, 50.0).with_mods(alt));
-    let strip = t.cache.map.region_at(Point::new(99.0, 50.0));
+    let strip = t.cache.built.map.region_at(Point::new(99.0, 50.0));
     assert_eq!(t.hover, strip.map(Hit::Region));
     // Beside a wide region, the edge.
     t.pointer(&cx, &ev(PointerKind::Move, 50.0, 99.0).with_mods(alt));
@@ -1185,7 +1569,7 @@ fn shape_builder_alt_drag_highlights_an_overlap_it_crosses_over_two_moves() {
     t.pointer(&cx, &ev(PointerKind::Drag, 99.0, 50.0).with_mods(alt));
     t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 50.0).with_mods(alt));
     assert_eq!(t.touched.regions.len(), 3, "{:?}", t.touched);
-    assert!(t.cache.map.erased_edges(&t.touched).is_empty());
+    assert!(t.cache.built.map.erased_edges(&t.touched).is_empty());
     let acts = t.pointer(&cx, &ev(PointerKind::Up, 150.0, 50.0).with_mods(alt));
     let Action::Exec(id, v) = &acts[0] else { panic!("{acts:?}") };
     assert_eq!((id.as_str(), &v["erase"], &v["tolerance"]), ("shapeBuilder.merge", &json!(true), &json!(4.0)));
@@ -1224,7 +1608,7 @@ fn shape_builder_shift_drag_highlights_and_merges_every_region_in_its_marquee() 
     t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 150.0));
     t.pointer(&cx, &ev(PointerKind::Drag, 50.0, 50.0));
     assert_eq!(t.touched.regions.len(), 9, "{:?}", t.touched);
-    assert_eq!(t.touched.regions[0], t.cache.map.region_at(Point::new(250.0, 250.0)).unwrap(), "where the drag started comes first");
+    assert_eq!(t.touched.regions[0], t.cache.built.map.region_at(Point::new(250.0, 250.0)).unwrap(), "where the drag started comes first");
     assert_eq!(paths_and_marquees(&t.overlays(&cx)), (18, vec![Rect::new(50.0, 50.0, 250.0, 250.0)]), "nine regions, no trail");
     let acts = t.pointer(&cx, &ev(PointerKind::Up, 50.0, 50.0));
     let Action::Exec(id, v) = &acts[0] else { panic!("{acts:?}") };
@@ -1385,7 +1769,7 @@ fn shape_builder_map_arriving_after_hover_ended_highlights_nothing() {
 
 /// Marks the map the tool has as one whose gap search passed its work limit.
 fn limit_gaps(t: &mut ShapeBuilderTool) {
-    Arc::get_mut(&mut t.cache.map).expect("only the tool holds its map").gaps_limited = std::sync::OnceLock::from(true);
+    Arc::get_mut(&mut t.cache.built.map).expect("only the tool holds its map").gaps_limited = std::sync::OnceLock::from(true);
 }
 
 /// Holds back the map `t` has on another thread, however soon it is built: it arrives when the
@@ -1396,9 +1780,9 @@ fn hold_map(t: &mut ShapeBuilderTool) -> impl FnOnce() + use<> {
     let pending = t.cache.pending.as_mut().expect("the map is built on another thread");
     let built = std::mem::replace(&mut pending.done, done);
     move || {
-        let mut map = built.recv().unwrap();
-        map.gaps_limited = std::sync::OnceLock::from(true);
-        assert!(send.send(map).is_ok());
+        let mut built = built.recv().unwrap();
+        Arc::get_mut(&mut built.map).expect("only the result holds its map").gaps_limited = std::sync::OnceLock::from(true);
+        assert!(send.send(built).is_ok());
     }
 }
 
@@ -1689,8 +2073,9 @@ fn shape_builder_stroke_options_round_trip_and_pick_the_side_under_the_pointer()
     assert_eq!(t.cursor(&cx, Point::new(-1.0, 25.0), Mods::default()), Cursor::ShapeBuilder);
     t.set_option("clickStrokeSplitsPath", &json!(true));
     t.set_option("highlightColor", &json!("#00ff00"));
-    // A value that is not a color or not a switch is ignored.
+    // A value that is not a color, a color with an alpha part and a value that is not a switch are ignored.
     t.set_option("highlightColor", &json!("nope"));
+    t.set_option("highlightColor", &json!("#ff000080"));
     t.set_option("highlightStroke", &json!("off"));
     let o = t.options();
     assert_eq!((&o["clickStrokeSplitsPath"], &o["highlightStroke"], &o["highlightColor"]), (&json!(true), &json!(true), &json!("#00ff00")));
@@ -2624,6 +3009,47 @@ fn bucket_hover_ended_drops_the_swatch_preview_and_highlight() {
     assert!(t.overlays(&cx).is_empty());
 }
 
+/// Zoomed out so far that 4 screen px are more than the 1000 pt the commands accept, the Shape
+/// Builder's split and erase clicks and the Live Paint Bucket's stroke clicks send 1000 pt.
+#[test]
+fn a_line_tolerance_stays_in_the_commands_range_at_the_smallest_zoom() {
+    let p = paint();
+    let click = |t: &mut dyn Tool, cx: &ToolContext, at: Point, mods: Mods| {
+        let mut acts = t.pointer(cx, &ev(PointerKind::Down, at.x, at.y).with_mods(mods));
+        acts.extend(t.pointer(cx, &ev(PointerKind::Up, at.x, at.y).with_mods(mods)));
+        acts.into_iter().find_map(|a| match a {
+            Action::Exec(id, v) | Action::Preview(id, v) => Some((id, v["tolerance"].clone())),
+            _ => None,
+        })
+    };
+    let (d, s) = corner_rects();
+    let mut far = cx(&d, &s, &p);
+    far.zoom = 0.001;
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    let side = Point::new(0.0, 25.0);
+    let merge = Some(("shapeBuilder.merge".to_owned(), json!(1000.0)));
+    assert_eq!(click(&mut t, &far, side, Mods::default()), merge, "split");
+    assert_eq!(click(&mut t, &far, side, Mods { alt: true, ..Default::default() }), merge, "erase");
+
+    let (d, ..) = live_group_doc();
+    let s = Selection::default();
+    let mut far = cx(&d, &s, &p);
+    far.zoom = 0.001;
+    let mut t = LivePaintBucketTool::default();
+    t.set_option("paintFills", &json!(false));
+    t.set_option("paintStrokes", &json!(true));
+    let edge = Some(("livePaint.strokeEdge".to_owned(), json!(1000.0)));
+    assert_eq!(click(&mut t, &far, Point::new(1550.0, 25.0), Mods::default()), None);
+    assert_eq!(click(&mut t, &far, Point::new(50.0, 25.0), Mods::default()), edge);
+    let acts = t.pointer(&far, &ev(PointerKind::DoubleClick, 50.0, 25.0));
+    assert!(
+        matches!(&acts[..], [Action::Exec(id, v)] if id == "livePaint.strokeEdge"
+        && v["scope"] == json!("connected") && v["tolerance"] == json!(1000.0)),
+        "{acts:?}"
+    );
+}
+
 #[test]
 fn bucket_options_choose_what_a_click_paints() {
     let (d, gid, ..) = live_group_doc();
@@ -2827,6 +3253,8 @@ fn bucket_options_set_the_highlight() {
     t.set_option("color", &json!("light blue"));
     t.set_option("width", &json!("wide"));
     assert_eq!(highlight(&mut t), Some(([0x4f, 0x80, 0xff], 9.0)));
+    t.set_option("color", &json!("#ff000080"));
+    assert_eq!(t.options()["color"], "#4f80ff");
     t.set_option("width", &json!(100));
     assert_eq!(t.options()["width"], json!(LP_BUCKET_WIDTH_RANGE.1));
     t.set_option("width", &json!(0));
@@ -3943,6 +4371,73 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     // On the other group, a triple-click selects that group's parts alone.
     assert_eq!(tri(&d, &mut t, 250.0, 50.0, Mods::default()), set(&[other_face]));
     assert_eq!(tri(&d, &mut t, 250.0, 1.0, Mods::default()), set(&[other_top]));
+    // Where a gradient lies on each face is not compared, and its aspect is.
+    let glow = |b: Rect, aspect: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.pin(b);
+        g.geom.as_mut().unwrap().aspect = aspect;
+        g
+    };
+    for (id, x, aspect) in [(a, 0.0, 0.5), (b, 50.0, 0.5), (c, 100.0, 0.25)] {
+        let n = d.node_mut(id).unwrap();
+        n.visible = true;
+        n.appearance.set_fill(Paint::Gradient(Box::new(glow(Rect::new(x, 0.0, x + 50.0, 50.0), aspect))));
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
+    assert_eq!(tri(&d, &mut t, 125.0, 25.0, Mods::default()), set(&[c]));
+    // A gradient turned with its face runs in another direction, so it is another paint.
+    let mut turned = glow(Rect::new(50.0, 0.0, 100.0, 50.0), 0.5);
+    turned.transform(craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2));
+    d.node_mut(b).unwrap().appearance.set_fill(Paint::Gradient(Box::new(turned)));
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a]));
+    // Focal points at the same place in ellipses of different sizes match, at another place not.
+    let focal = |x: f64, size: f64, at: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        g.pin(Rect::new(x, 0.0, x + size, size));
+        let geom = g.geom.as_mut().unwrap();
+        geom.focal = Some(geom.start.lerp(geom.end, at));
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.5)));
+    assert!(!same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.25)));
+    // A radial's negative aspect from a file draws as its size.
+    let oval = |aspect: f64, across: f64| {
+        let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
+        g.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        let geom = g.geom.as_mut().unwrap();
+        (geom.start, geom.end) = (Point::new(25.0, 25.0), Point::new(50.0, 25.0));
+        geom.focal = Some(Point::new(30.0, 25.0 + across));
+        g
+    };
+    let paint = |g: vectorcraft_color::GradientPaint| Paint::Gradient(Box::new(g));
+    assert!(same_lp_paint(&paint(oval(0.5, 5.0)), &paint(oval(-0.5, 5.0))));
+    assert!(!same_lp_paint(&paint(oval(0.5, 5.0)), &paint(oval(-0.5, -5.0))));
+    // One without a vector is compared by the aspect and focal point it takes to each box.
+    let fitted = |aspect: f64| {
+        let g = oval(aspect, 5.0);
+        paint(vectorcraft_color::GradientPaint { geom: None, shape: g.own_shape(), ..g })
+    };
+    assert!(same_lp_paint(&fitted(0.5), &paint(oval(0.5, 5.0))));
+    assert!(!same_lp_paint(&fitted(0.5), &fitted(0.25)));
+    let conic = |aspect| {
+        let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
+        g.gradient.kind = vectorcraft_color::GradientKind::Conic;
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(!same_lp_paint(&conic(0.0), &conic(-0.0)));
+    let ramp = glow(Rect::new(0.0, 0.0, 50.0, 50.0), 0.5);
+    let mut collapsed = ramp.clone();
+    let geom = collapsed.geom.as_mut().unwrap();
+    collapsed.angle = geom.angle_deg();
+    geom.end = geom.start;
+    assert!(!same_lp_paint(&Paint::Gradient(Box::new(collapsed)), &Paint::Gradient(Box::new(ramp))));
+    // Where a pattern lies is not compared either.
+    for (id, x) in [(a, 0.0), (b, 50.0)] {
+        let xf = craft_geom::Affine::translate((x, 0.0));
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf });
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
     // Select Fills off: the triple-click picks the edge nearest the pointer; both off: nothing.
     t.set_option("selectFills", &json!(false));
     assert_eq!(tri(&d, &mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b, bottom]));
@@ -4348,6 +4843,52 @@ fn live_paint_selection_skips_locked_groups_and_art_outside_isolation() {
     assert_eq!(lp_drag(&mut t, &cx, (-10.0, -10.0), (200.0, 200.0), Mods::default()), none);
 }
 
+/// The Live Paint Bucket takes no locked group: it highlights and paints the editable group behind one,
+/// and nothing over a locked group alone or on a locked layer.
+#[test]
+fn live_paint_bucket_skips_locked_groups() {
+    let mut d = Document::new(500.0, 500.0);
+    let (back, _) = live_square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let (front, _) = live_square(&mut d, Rect::new(50.0, 0.0, 150.0, 100.0));
+    d.node_mut(front).unwrap().locked = true;
+    let s = Selection::default();
+    let p = paint();
+    let shift = Mods { shift: true, ..Default::default() };
+    let begin = || Action::Begin("Live Paint Bucket".into());
+    let highlight = |ov: &[Overlay]| match ov {
+        [] => None,
+        [Overlay::Path { path, .. }] => Some(path.bounding_box()),
+        _ => panic!("{ov:?}"),
+    };
+    let bucket = || {
+        let mut t = LivePaintBucketTool::default();
+        t.set_option("cursorSwatchPreview", &json!(false));
+        t
+    };
+    {
+        let cx = cx(&d, &s, &p);
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let fill = Action::Preview("livePaint.fill".into(), json!({ "group": back.0, "point": [75.0, 50.0] }));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 75.0, 50.0)), vec![begin(), fill]);
+        // The front group's left side is nearer, 1 pt away, and the back group's right side is out of reach.
+        assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 51.0, 50.0).with_mods(shift)), vec![]);
+        // Over the locked group alone.
+        let mut t = bucket();
+        t.pointer(&cx, &ev(PointerKind::Move, 125.0, 50.0));
+        assert_eq!(highlight(&t.overlays(&cx)), None);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, 125.0, 50.0)), vec![]);
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            assert_eq!(bucket().pointer(&cx, &ev(kind, 125.0, 50.0)), vec![], "{kind:?}");
+        }
+    }
+    let layer = d.layers[0].id;
+    d.node_mut(layer).unwrap().locked = true;
+    let cx = cx(&d, &s, &p);
+    assert_eq!(bucket().pointer(&cx, &ev(PointerKind::Down, 25.0, 50.0)), vec![]);
+}
+
 #[test]
 fn live_paint_edges_outside_the_faces_come_from_the_nearest_visible_group() {
     let mut d = Document::new(500.0, 500.0);
@@ -4505,6 +5046,8 @@ fn live_paint_selection_options_set_the_highlight() {
     assert_eq!(highlight(&mut t), ([0x4f, 0x80, 0xff], 9.0));
     t.set_option("color", &json!("nope"));
     assert_eq!(t.options()["color"], "#4f80ff");
+    t.set_option("color", &json!("#ff000080"));
+    assert_eq!(t.options()["color"], "#4f80ff");
     // The width stays within its range.
     t.set_option("width", &json!(100));
     assert_eq!(t.options()["width"], json!(LP_SELECT_WIDTH_RANGE.1));
@@ -4610,7 +5153,7 @@ fn fill_area_press_does_not_search_a_hover_position_it_passed() {
 fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     let unit = Rect::new(0.0, 0.0, 100.0, 100.0);
     let clip = |shape: PathData, mask: &PathData, rule: FillRule| {
-        super::fill_area::clip_to(po::Shape::new(shape, FillRule::NonZero, 1), false, mask, rule, &mut vec![])
+        super::fill_area::clip_to(po::Shape::new(shape, FillRule::NonZero, 1), false, &super::mask::Area::new(mask.clone(), rule), &mut vec![])
     };
     let kept = clip(shapes::rectangle(unit), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
@@ -4629,6 +5172,28 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
 }
 
+/// A fill whose outline crosses itself too often to be cut to a clipping mask is not taken for one that the
+/// mask hides: its outline goes to the ones that could not be cut.
+#[test]
+fn fill_area_clip_reports_a_fill_too_complex_to_cut() {
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bars = (0..1100)
+        .map(|i| f64::from(i) * 0.5)
+        .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+        .flat_map(|r| shapes::rectangle(r).subpaths)
+        .collect();
+    let bars = PathData::new(bars);
+    let mask = super::mask::Area::new(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), FillRule::NonZero);
+    let mut unresolved = vec![];
+    assert!(super::fill_area::clip_to(po::Shape::new(bars.clone(), FillRule::NonZero, 1), true, &mask, &mut unresolved).is_none());
+    assert!(unresolved == [bars], "{} outlines", unresolved.len());
+    let mut unresolved = vec![];
+    let square = shapes::rectangle(Rect::new(150.0, 150.0, 300.0, 300.0));
+    let kept = super::fill_area::clip_to(po::Shape::new(square, FillRule::NonZero, 1), true, &mask, &mut unresolved);
+    let kept = kept.and_then(|shape| shape.path.bounds()).expect("the part inside the mask");
+    assert!((kept.x1 - 200.0).abs() < 1e-6 && (kept.y1 - 200.0).abs() < 1e-6 && unresolved.is_empty(), "{kept:?}");
+}
+
 /// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
 /// filled band.
 #[test]
@@ -4640,11 +5205,11 @@ fn fill_area_clip_preserves_narrow_mask_bands() {
             let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
             let mut ring = outer.clone();
             ring.subpaths.extend(inner.subpaths.clone());
+            let ring = super::mask::Area::new(ring, FillRule::EvenOdd);
             for edge in [&outer, &inner] {
                 let mut unresolved = vec![];
-                let kept =
-                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
-                        .expect("both contours beside the narrow band stay");
+                let kept = super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, &mut unresolved)
+                    .expect("both contours beside the narrow band stay");
                 assert!(
                     (kept.path.length() - edge.length()).abs() < 1e-6,
                     "the whole outline remains: round {round}, band {band}, kept {}, original {}",

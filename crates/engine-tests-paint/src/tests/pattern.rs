@@ -1352,6 +1352,116 @@ fn size_tile_to_art_fits_the_art_of_a_symbol_instance() {
     assert_eq!(tile(&s, "Cards"), Rect::new(110.0, 47.0, 150.0, 83.0), "the stored art");
 }
 
+/// Draw symbol "Card" as a rectangle `width` wide and 30 high from its origin, at opacity `opacity`.
+fn redraw_card(s: &mut Session, width: f64, opacity: f32) {
+    s.edit("Redraw", |d, _| {
+        let card = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, 30.0));
+        let mut art = Node::path(d.alloc_id(), card, vectorcraft_doc::Appearance::default_art());
+        art.opacity = opacity;
+        d.symbols[0].art = Arc::new(art);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A new document with symbol "Card" and pattern "Cards", whose tile shows it from (100, 50) and has Size Tile to
+/// Art on.
+fn cards_tile() -> Session {
+    let mut s = session();
+    card_instance(&mut s, 100.0, 50.0);
+    s.execute("object.pattern.make", &json!({"name": "Cards", "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Cards", "sizeTileToArt": true, "hSpacing": 4, "vSpacing": 6})).unwrap();
+    s
+}
+
+/// Widening the art of a symbol in symbol editing mode fits the tile of a pattern that shows it, and Undo brings the
+/// old tile back.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_edited_in_symbol_editing_mode() {
+    let mut s = cards_tile();
+    let before = doc(&s).pattern("Cards").unwrap().tile;
+    s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+    let layer = doc(&s).symbol_edit.as_ref().unwrap().layer;
+    let art = doc(&s).node(layer).unwrap().children().unwrap()[0].id;
+    s.execute("object.transform", &json!({"ids": [art.0], "matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    let now = doc(&s).pattern("Cards").unwrap().tile;
+    // The art is 40 wide before and 80 wide after, with a spacing of 4.
+    assert!((before.width() - 44.0).abs() < 1e-6 && (now.width() - 84.0).abs() < 1e-6, "{before:?} {now:?}");
+    assert!((now.height() - before.height()).abs() < 1e-6, "{before:?} {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, before);
+}
+
+/// The tile of a pattern that shows a symbol inside another one fits it once it changes when Size Tile to Art is
+/// on. With the option off the tile stays.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_inside_the_one_it_shows() {
+    for sized in [true, false] {
+        let mut s = session();
+        let shown = card_instance(&mut s, 100.0, 50.0);
+        let d = doc_mut(&mut s);
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Frame".into(), art: Arc::new(inner), dynamic: false });
+        d.node_mut(shown).unwrap().kind = NodeKind::SymbolInstance { symbol: "Frame".into(), xf: Affine::translate((100.0, 50.0)) };
+        s.execute("object.pattern.make", &json!({"name": "Cards", "edit": false})).unwrap();
+        s.execute("pattern.options", &json!({"name": "Cards", "sizeTileToArt": sized})).unwrap();
+        assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(100.0, 50.0, 140.0, 80.0));
+        redraw_card(&mut s, 80.0, 1.0);
+        let right = if sized { 180.0 } else { 140.0 };
+        assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(100.0, 50.0, right, 80.0), "sized: {sized}");
+    }
+}
+
+/// A tile with Size Tile to Art on that has another rectangle than its art, as one from a file can, stays as it is
+/// while the symbol it shows keeps its size, and fits the symbol once that has another size.
+#[test]
+fn a_tile_stays_while_the_symbol_it_shows_keeps_its_size() {
+    let mut s = cards_tile();
+    let other = Rect::new(90.0, 40.0, 150.0, 90.0);
+    doc_mut(&mut s).pattern_mut("Cards").unwrap().tile = other;
+    redraw_card(&mut s, 40.0, 0.5);
+    assert_eq!(doc(&s).symbols[0].art.opacity, 0.5);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, other);
+    redraw_card(&mut s, 80.0, 0.5);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(98.0, 47.0, 182.0, 83.0));
+}
+
+/// A tile of type that shows a symbol inline fits the type once the symbol has another size.
+#[test]
+fn a_tile_sized_to_its_art_fits_type_that_shows_a_changed_symbol_inline() {
+    let mut s = session();
+    card_instance(&mut s, 100.0, 50.0);
+    let id = id_of(&s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Card", "size": 20})).unwrap());
+    s.edit("Insert Card", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not type") };
+        let style = t.runs[0].style.clone();
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Card"), style));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Line", "edit": false})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Line", "sizeTileToArt": true})).unwrap();
+    let before = doc(&s).pattern("Line").unwrap().tile;
+    redraw_card(&mut s, 80.0, 1.0);
+    let now = doc(&s).pattern("Line").unwrap();
+    let mut fitted = now.clone();
+    fitted.fit_tile_to_art(doc(&s));
+    assert!(now.tile.width() > before.width() + 5.0, "{before:?} {:?}", now.tile);
+    assert_eq!(now.tile, fitted.tile);
+}
+
+/// The pattern that canceling pattern editing brings back fits a symbol that changed during the editing.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_that_fits_a_changed_symbol() {
+    let mut s = cards_tile();
+    s.execute("object.pattern.edit", &json!({"name": "Cards"})).unwrap();
+    let editing = doc(&s).pattern("Cards").unwrap().tile;
+    redraw_card(&mut s, 80.0, 1.0);
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, editing, "the edited tile fits when the editing ends");
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert_eq!(doc(&s).pattern("Cards").unwrap().tile, Rect::new(98.0, 47.0, 182.0, 83.0));
+}
+
 /// Replace Pattern Art moves the tile to where a symbol instance draws its art, or with Size Tile
 /// to Art on fits the tile to that art.
 #[test]
@@ -1636,26 +1746,47 @@ fn paint_on_type_of_a_tiny_scale_is_placed_in_the_document() {
 }
 
 /// Type flattened to a line at an angle has no space of its own that can be undone, though rounding can
-/// leave its determinant a little off 0: the pattern keeps the matrix it was given.
+/// leave its determinant a little off 0: a pattern given with its place in the document is refused, on
+/// the whole type, on selected characters and on type in a symbol instance. A swatch goes on it.
 #[test]
-fn a_pattern_on_flattened_type_keeps_its_matrix() {
-    let mut s = session();
-    make_dots(&mut s);
-    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
-    let flat = Affine::new([0.6, 0.8, 0.3, 0.4 + 1e-16, 20.0, 300.0]);
-    assert!(flat.determinant() != 0.0, "rounding leaves a little");
-    s.edit("Flatten", |d, _| {
-        let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) else { panic!("type") };
-        text.xf = flat;
-        Ok(())
-    })
-    .unwrap();
+fn a_placed_pattern_on_flattened_type_is_refused() {
     let m = [2.0, 0.0, 0.0, 2.0, 5.0, 7.0];
-    s.execute("paint.setFill", &json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": m})).unwrap();
-    let n = node(&s, t);
-    let NodeKind::Text(text) = &n.kind else { panic!("type") };
-    let Paint::Pattern { xf, .. } = &text.runs[0].style.fill else { panic!("a pattern") };
-    assert_eq!(*xf, Affine::new(m));
+    let placed = json!({"pattern": "Dots", "patternMatrix": m});
+    let why = "`patternMatrix` is out of range in the type's own space".to_string();
+    let angled = Affine::new([0.6, 0.8, 0.3, 0.4 + 1e-16, 20.0, 300.0]);
+    assert!(angled.determinant() != 0.0, "rounding leaves a little");
+    for flat in [angled, Affine::new([1.0, 0.0, 0.0, 1e-13, 20.0, 300.0])] {
+        let mut s = session();
+        make_dots(&mut s);
+        let r = rect(&mut s, 20.0, 200.0, 50.0, 50.0);
+        let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
+        edit_node(&mut s, t, |n| {
+            let NodeKind::Text(text) = &mut n.kind else { panic!("type") };
+            text.xf = flat;
+        });
+        let whole = json!({"ids": [r.0, t.0], "pattern": "Dots", "patternMatrix": m});
+        refused(&mut s, vec![("paint.setFill", whole.clone(), why.clone()), ("paint.setStroke", whole, why.clone())]);
+
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": 0, "caret": 1}));
+        refused(&mut s, vec![("paint.setFill", placed.clone(), why.clone()), ("paint.setStroke", placed.clone(), why.clone())]);
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+
+        s.execute("paint.setFill", &json!({"ids": [t.0], "swatch": "Dots"})).unwrap();
+        let n = node(&s, t);
+        let NodeKind::Text(text) = &n.kind else { panic!("type") };
+        assert_eq!(text.runs[0].style.fill, pattern_paint("Dots"));
+
+        let inst = id_of(&s.execute("symbol.new", &json!({"name": "Label", "ids": [r.0, t.0], "type": "dynamic"})).unwrap());
+        let part = |key: &str| {
+            let mut p = json!({"id": inst.0, "path": [1]});
+            p[key] = placed.clone();
+            ("symbol.instance.setAppearance", p, why.clone())
+        };
+        refused(&mut s, vec![part("fill"), part("stroke")]);
+        s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+        refused(&mut s, vec![("paint.setFill", placed.clone(), why.clone()), ("paint.setStroke", placed.clone(), why.clone())]);
+    }
 }
 
 /// A placement given for type in a symbol instance is in the symbol's coordinates, with
@@ -1686,7 +1817,10 @@ fn paint_on_type_in_a_symbol_instance_is_placed_in_the_symbol() {
             }
             let n = node(&s, inst);
             let o = n.extras().symbol_overrides.iter().find(|o| o.path == [path]).cloned().unwrap();
-            match (if key == "fill" { o.fill } else { o.stroke }).unwrap() {
+            let painted = (if key == "fill" { o.fill } else { o.stroke }).unwrap();
+            // A command that left the paint of the one before it would show another kind here.
+            assert_eq!(matches!(painted, Paint::Pattern { .. }), paint.get("pattern").is_some(), "{key} of {path}, selected {selected}: {painted:?}");
+            match painted {
                 Paint::Pattern { xf, .. } => {
                     for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
                         assert!(close(own * (xf * p), m * p), "{key} of {path}, selected {selected}: {xf:?}");
@@ -1803,6 +1937,7 @@ fn a_paint_names_a_pattern_and_places_it() {
         (json!({"pattern": "Dots", "patternMatrix": [1, 1, 1, 1, 0, 0]}), matrix),
         // The determinant is 0.1, but the inverse overflows.
         (json!({"pattern": "Dots", "patternMatrix": [1e-309, 0, 0, 1e308, 0, 0]}), matrix),
+        (json!({"pattern": "Dots", "patternMatrix": [1e-305, 0, 0, 1, 10000, 0]}), matrix),
         (json!({"pattern": "Dots", "patternMatrix": "identity"}), matrix),
         (json!({"pattern": "Dots", "patternMatrix": null}), matrix),
     ];
@@ -3316,6 +3451,8 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
             ("object.repeat.grid", json!({"vSpacing": [1]}), number("vSpacing", json!([1]))),
             ("object.repeat.grid", json!({"rows": "3"}), number("rows", json!("3"))),
             ("object.repeat.grid", json!({"cols": false}), number("cols", json!(false))),
+            ("object.repeat.grid", json!({"rows": 2.5, "cols": 4}), "`rows` must be a whole number from 1 to 500, not 2.5".into()),
+            ("object.repeat.grid", json!({"rows": -1}), "`rows` must be from 1 to 500, not -1".into()),
             ("object.repeat.mirror", json!({"angle": "45"}), number("angle", json!("45"))),
             ("object.repeat.mirror", json!({"offset": {}}), number("offset", json!({}))),
         ],
@@ -3333,8 +3470,8 @@ fn repeat_commands_refuse_a_param_of_the_wrong_type() {
         assert!(t.execute(cmd, &null).is_err(), "{cmd} {null}");
         assert_eq!(*doc(&t), before, "{cmd} {null}");
     }
-    // A grid's rows and cols take any number, as Repeat Options does: 2.5 rows are 2.
-    let id = id_of(&s.execute("object.repeat.grid", &json!({"rows": 2.5, "cols": 4})).unwrap());
+    // A grid's rows and cols are whole numbers.
+    let id = id_of(&s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 4})).unwrap());
     assert!(matches!(node(&s, id).kind, NodeKind::Repeat(ref r) if matches!(r.kind, RepeatKind::Grid { rows: 2, cols: 4, .. })));
     // `brickOffset` alone sets the offset of a brick grid, and leaves a plain grid as it is.
     let grid_type = |s: &Session| match node(s, id).kind {

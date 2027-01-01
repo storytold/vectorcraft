@@ -673,10 +673,14 @@ fn raster_box(h: &Host, a: &[Data]) -> Answer {
 
 /// The header of the raster item's encoded pixels.
 fn header(h: &Host, a: &[Data], f: impl FnOnce(&craft_image_codecs::RasterInspection) -> Data) -> Answer {
-    read_image(h, a, "RasterItem", |st, _, im| match craft_image_codecs::inspect_raster(&blob_of(st, im)?.bytes) {
-        Ok(Some(i)) => Ok(f(&i)),
+    read_image(h, a, "RasterItem", |st, _, im| raster_header(blob_of(st, im)?).map(|header| f(&header)))
+}
+
+fn raster_header(blob: &crate::doc::ImageBlob) -> Result<craft_image_codecs::RasterInspection, HostError> {
+    match craft_image_codecs::inspect_raster(&blob.bytes) {
+        Ok(Some(header)) => Ok(header),
         _ => Err(HostError::Error("the image's header does not describe its pixels".into())),
-    })
+    }
 }
 
 /// The encoded pixels of `im`.
@@ -694,25 +698,35 @@ fn raster_channels(h: &Host, a: &[Data]) -> Answer {
 
 fn raster_transparent(h: &Host, a: &[Data]) -> Answer {
     use craft_image_codecs::RasterColorType as T;
-    header(h, a, |i| Data::Bool(matches!(i.color_type, T::GrayAlpha | T::Rgba | T::CmykAlpha) || i.transparent_index.is_some()))
+    read_image(h, a, "RasterItem", |st, _, im| {
+        let blob = blob_of(st, im)?;
+        let header = raster_header(blob)?;
+        let alpha = matches!(header.color_type, T::GrayAlpha | T::Rgba | T::CmykAlpha) || header.transparent_index.is_some();
+        // The header leaves out the one transparent color a gray or RGB PNG can name.
+        let png = blob.bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+        Ok(Data::Bool(alpha || (png && crate::doc::decode::png_transparency(&blob.bytes))))
+    })
 }
 
 fn raster_color_space(h: &Host, a: &[Data]) -> Answer {
     use craft_image_codecs::RasterColorType as T;
-    let space = header(h, a, |i| {
-        text(match i.color_type {
+    read_image(h, a, "RasterItem", |st, _, im| {
+        let blob = blob_of(st, im)?;
+        // Separated images store named ink plates beside a process-color preview.
+        let plates = blob.ink_plates();
+        if plates.iter().any(|(name, _)| !PROCESS_PLATES.contains(&name.as_str())) {
+            return Ok(text(if plates.len() == 1 { "ImageColorSpace.Separation" } else { "ImageColorSpace.DeviceN" }));
+        }
+        let name = match raster_header(blob)?.color_type {
             T::Bitmap | T::Gray | T::GrayAlpha => "ImageColorSpace.Grayscale",
             T::Rgb | T::Rgba => "ImageColorSpace.RGB",
             T::Cmyk | T::CmykAlpha => "ImageColorSpace.CMYK",
             T::Indexed => "ImageColorSpace.Indexed",
             T::Lab => "ImageColorSpace.LAB",
-            T::Other => "",
-        })
-    })?;
-    match space {
-        Data::String(s) if s.is_empty() => Err(HostError::Error("the image's header does not describe its color space".into())),
-        d => Ok(d),
-    }
+            T::Other => return Err(HostError::Error("the image's header does not describe its color space".into())),
+        };
+        Ok(text(name))
+    })
 }
 
 /// The color image `im` of node `n` is drawn in, when it is a colorized grayscale or 1-bit image.

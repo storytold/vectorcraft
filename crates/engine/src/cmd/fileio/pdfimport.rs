@@ -11,10 +11,19 @@ use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
 use super::super::place::document;
-use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
+use super::super::{Result, Session, bad, number_in, parse_range, text_param};
 use super::load::FileBytes;
+use super::reader::{Reading, Source};
 use super::{err, source};
 use crate::EngineError;
+
+/// The parts of a PDF, `.ai` or `.ait` file that a read of the pages its options pick needs
+/// ([`vectorcraft_pdf::excerpt`]). `None`, for the whole file, when they pick none.
+pub(super) fn excerpt(file: Source<'_>, reading: &Reading<'_>) -> Result<Option<Vec<u8>>> {
+    let Some(range) = &reading.options.pages else { return Ok(None) };
+    // The read of the whole file reports a range that is wrong.
+    Ok(vectorcraft_pdf::excerpt(file, |count| parse_range(range, count).ok())?)
+}
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
 /// layers) and the DXF and SVG options are ignored by other formats.
@@ -53,6 +62,9 @@ pub struct LoadOptions {
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
     pub dxf: vectorcraft_cad::ImportOptions,
+    /// How a text file is decoded (the `text` param). [`Self::from_params`] leaves it at its default:
+    /// the param is checked only for a text file.
+    pub text: vectorcraft_text_import::text::TextOptions,
     /// Sizing of SVG art read through the standard SVG parser.
     pub svg_sizing: vectorcraft_svg::ImportSizing,
     /// An Illustrator EPS or `.ai` that carries the editing copy of its art opens from it (its
@@ -104,6 +116,7 @@ impl Default for LoadOptions {
             layer_comp: None,
             import_slices: true,
             dxf: Default::default(),
+            text: Default::default(),
             svg_sizing: Default::default(),
             editing_data: true,
             trust_editing_data: false,
@@ -223,6 +236,7 @@ impl LoadOptions {
             layer_comp,
             import_slices,
             dxf,
+            text: Default::default(),
             svg_sizing,
             editing_data,
             trust_editing_data,
@@ -323,8 +337,10 @@ pub(super) fn import(
     opened: &vectorcraft_pdf::Opened,
     o: &LoadOptions,
     editor_document: bool,
+    original_len: Option<u64>,
 ) -> Result<vectorcraft_pdf::ImportReport> {
-    let options = o.import_options(opened, editor_document)?;
+    let mut options = o.import_options(opened, editor_document)?;
+    options.original_len = original_len;
     vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
 }
 
@@ -342,6 +358,15 @@ fn import_error(e: PdfError) -> EngineError {
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
+}
+
+/// [`page_document`] of a file the caller shares, read without a copy of the whole file.
+pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_shared_pdf(bytes, o.password.as_deref());
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    opened_page_document(bytes, &opened, page, o)
 }
 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
@@ -363,11 +388,35 @@ fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
     }
 }
 
-/// Whether `document.open`'s `linkPages` takes the file `name` holding `bytes`: a PDF or a
+/// Whether `document.open`'s `linkPages` takes the file `name` (`file`): a PDF or a
 /// PDF-compatible `.ai` or `.ait` of at most [`document::MAX_FILE`] bytes. Its path, a password
 /// and `textAs` are checked apart ([`linked_pages`]).
-pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
-    bytes.len() <= document::MAX_FILE && document::is_pdf(name, bytes)
+pub fn pages_can_link(name: &str, file: Source<'_>) -> bool {
+    file.len() <= document::MAX_FILE as u64 && document::is_pdf(name, file.head())
+}
+
+/// Whether each of the `pages` (0-based; `None`: every page) of the PDF `bytes`, read as `opened`, holds
+/// art of its own: `document.open`'s `linkPages` refuses the notice that a `.ai` or `.ait` saved without PDF
+/// compatibility shows instead ([`linked_pages`]). A page that may be that notice is imported to tell.
+pub fn pages_hold_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, pages: Option<&[usize]>) -> bool {
+    let holds_art = |page: usize| page_holds_art(bytes, opened, page);
+    super::load::editing_only_attachment(opened).is_none()
+        && match pages {
+            Some(pages) => pages.iter().copied().all(holds_art),
+            None => (0..opened.page_count()).all(holds_art),
+        }
+}
+
+/// Whether a page of the PDF `bytes`, read as `opened`, holds art of its own ([`pages_hold_art`]).
+pub fn any_page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened) -> bool {
+    // The boxes of every page are looked at before any page is imported.
+    super::load::editing_only_attachment(opened).is_none()
+        && (!opened.may_be_placeholder(None) || (0..opened.page_count()).any(|page| page_holds_art(bytes, opened, page)))
+}
+
+/// Whether page `page` (0-based) shows art, as far as its boxes tell or else its import.
+fn page_holds_art(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize) -> bool {
+    !opened.may_be_placeholder(Some(&[page])) || opened_page_document(bytes, opened, page, &LoadOptions::default()).is_ok()
 }
 
 /// `document.open` with `linkPages`: the pages `o` picks of the PDF (or PDF-compatible `.ai` or
@@ -403,7 +452,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
     // The file is read once: every page is read from it, and every page's object keeps the same one
     // copy of it.
     vectorcraft_doc::cancel::check()?;
-    let shared = input.kept().ok_or_else(|| err(format!("can't open `{file}`: there isn't enough memory for the file")))?;
+    let shared = input.kept().ok_or_else(|| super::load::no_memory_for(name))?;
     let opened = vectorcraft_pdf::open_shared_pdf(&shared, None);
     vectorcraft_doc::cancel::check()?;
     let opened = opened.map_err(import_error)?;
@@ -491,6 +540,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
         doc.artboards.push(Artboard { id: i as u32 + 1, name: format!("Artboard {}", i + 1), rect, ..board.clone() });
         x = rect.x1 + doc_right.max(right) + gap;
     }
+    doc.recenter_canvas();
     // Pages painted mostly in CMYK read as CMYK documents, as opening them as art does: the
     // document opens in CMYK (with the CMYK default swatches) when most of its pages do.
     if cmyk_pages * 2 > picked.len() {
@@ -507,10 +557,10 @@ const INFO: &str = "document.pdfInfo";
 pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
     let bytes = Arc::new(source(p, INFO)?.bytes);
     let o = LoadOptions::from_params(INFO, p)?;
-    check_numbers(p, &["thumbnailSize"], INFO)?;
+    let size = number_in(p, "thumbnailSize", 160.0, (16.0, 1024.0), INFO)?;
     // Programs whose header is only `%!` are PostScript too, as `clipboard.importEps` reads them.
     if bytes.starts_with(b"%!") || vectorcraft_pdf::is_postscript(&bytes) {
-        return postscript_info(&bytes, p);
+        return postscript_info(&bytes, p, size);
     }
     // The file is read once, for its pages and the thumbnail.
     let opened = match vectorcraft_pdf::open_shared_pdf(&bytes, o.password.as_deref()) {
@@ -533,7 +583,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({"pages": pages.len(), "needsPassword": false, "pageInfo": pages});
     if let Some(page) = thumbnail_page(p, info.pages.len(), "PDF")? {
         let (doc, _) = opened_page_document(&bytes, &opened, page, &o)?;
-        out["thumbnail"] = json!(thumbnail(&doc, p)?);
+        out["thumbnail"] = json!(thumbnail(&doc, size)?);
     }
     Ok(out)
 }
@@ -550,24 +600,25 @@ fn thumbnail_page(p: &Value, count: usize, what: &str) -> Result<Option<usize>> 
 /// `document.pdfInfo` of a PostScript file (an EPS, a `.ps` file, a `.ai` in PostScript form): one
 /// page, the page [`vectorcraft_eps::page`] reads, with no PDF boxes. Its thumbnail is the file as
 /// the EPS reader reads it without any editing data it carries: what the page prints, or the
-/// file's preview when its PostScript can't be read.
-fn postscript_info(bytes: &[u8], p: &Value) -> Result<Value> {
+/// file's preview when its PostScript can't be read, `size` px on its longer side. Pure CMYK black
+/// shows as it does on the canvas.
+fn postscript_info(bytes: &[u8], p: &Value, size: f64) -> Result<Value> {
     let page = vectorcraft_eps::page(bytes).map_err(err)?;
     let info = json!({"width": page.width(), "height": page.height(), "rotation": 0, "boxes": {}});
     let mut out = json!({"pages": 1, "needsPassword": false, "pageInfo": [info]});
     if thumbnail_page(p, 1, "file")?.is_some() {
         let _fonts = super::load::own_fonts_only();
         let doc = vectorcraft_eps::import_with(bytes, false).map_err(err)?.document;
-        out["thumbnail"] = json!(thumbnail(&doc, p)?);
+        out["thumbnail"] = json!(thumbnail(&doc, size)?);
     }
     Ok(out)
 }
 
-/// A PNG of `doc`'s first artboard, `thumbnailSize` px (default 160, from 16 to 1024) on its longer
-/// side, base64.
-fn thumbnail(doc: &Document, p: &Value) -> Result<String> {
-    let size = number_or(p, "thumbnailSize", 160.0, INFO)?.clamp(16.0, 1024.0);
+/// A PNG of `doc`'s first artboard, `size` px on its longer side, base64, with pure CMYK black as the
+/// canvas shows it.
+fn thumbnail(doc: &Document, size: f64) -> Result<String> {
     let r = doc.artboards.first().map(|a| a.rect).ok_or_else(|| err("the page has no area"))?;
-    let png = super::encode(doc, "png", &json!({"scale": size / r.width().max(r.height()).max(1.0)}))?;
+    let scale = size / r.width().max(r.height()).max(1.0);
+    let png = super::encode(doc, "png", &json!({"scale": scale, "richBlack": vectorcraft_render::rich_black_on_screen()}))?;
     Ok(vectorcraft_format::base64_encode(&png))
 }

@@ -1813,8 +1813,123 @@ fn datasets_csv_reads_tab_separated_files() {
     let imp = one.execute("dataset.import", &json!({"csv": csv})).unwrap();
     assert_eq!(imp["defined"], json!([]), "{imp}");
     assert_eq!(value(&one, "Data Set 1", "Tab\tName"), text_value("v"));
-    let unclosed = s.execute("dataset.import", &json!({"csv": "Title\t\"Show\nx\ttrue"})).unwrap_err().to_string();
-    assert!(unclosed.contains("unclosed quote"), "{unclosed}");
+    for csv in [
+        "Title\t\"Show\nx\ttrue",
+        "Title;\"Show\nx;true",
+        "Title;Show\nx;y\n\"open",
+        "sep=;\nTitle;Show\nx;\"open",
+        "Name;City\nAnn;Paris\nBob;\"Oslo",
+    ] {
+        let unclosed = s.execute("dataset.import", &json!({"csv": csv})).unwrap_err().to_string();
+        assert!(unclosed.contains("unclosed quote"), "{unclosed}");
+    }
+}
+
+/// The names and values of the data sets that importing `csv` into a new document gives, and the reply.
+fn imported_rows(csv: &str) -> (Value, Vec<Vec<(String, String)>>) {
+    let mut s = session();
+    let reply = s.execute("dataset.import", &json!({"csv": csv})).unwrap();
+    let text = |v: &vectorcraft_doc::DataValue| match v {
+        vectorcraft_doc::DataValue::Text(t) => t.clone(),
+        other => panic!("not a text value: {other:?}"),
+    };
+    let sets = &s.doc().unwrap().doc.variables.datasets;
+    let rows = sets.iter().map(|d| d.values.iter().map(|(name, v)| (name.clone(), text(v))).collect()).collect();
+    (reply, rows)
+}
+
+/// A file is split at the separator its header and rows use, or at the one a first line `sep=;`
+/// names, and the reply gives it.
+#[test]
+fn datasets_csv_finds_the_separator() {
+    let row = |cells: &[(&str, &str)]| cells.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())).collect::<Vec<_>>();
+    for (csv, separator, first) in [
+        ("Name;City\nAnna;Paris, France\n", ";", row(&[("City", "Paris, France"), ("Name", "Anna")])),
+        ("Name;City\n;;\nAnna;Paris\n", ";", row(&[("City", "Paris"), ("Name", "Anna")])),
+        ("Name;Price\nAnna;1,5\n", ";", row(&[("Name", "Anna"), ("Price", "1,5")])),
+        ("Name;City\n\"a;b\";c\n", ";", row(&[("City", "c"), ("Name", "a;b")])),
+        ("sep=;\r\nName;City\r\nAnna;Paris\r\n", ";", row(&[("City", "Paris"), ("Name", "Anna")])),
+        ("sep=|\nA, B|C\n1|2\n", "|", row(&[("A, B", "1"), ("C", "2")])),
+        ("Name,City;Zip\nAnna,Paris;1\n", ",", row(&[("City;Zip", "Paris;1"), ("Name", "Anna")])),
+        ("Name\tCity\nAnna\tParis\n", "\t", row(&[("City", "Paris"), ("Name", "Anna")])),
+        ("Name; full\nAnna\nBob\n", ",", row(&[("Name; full", "Anna")])),
+        ("Name\nAnna; Bob\n", ",", row(&[("Name", "Anna; Bob")])),
+    ] {
+        let (reply, rows) = imported_rows(csv);
+        assert_eq!(reply["separator"], json!(separator), "{csv:?}: {reply}");
+        assert_eq!(rows[0], first, "{csv:?}");
+    }
+}
+
+/// A legacy one-column export keeps its semicolons when the header names an existing variable.
+/// An explicit separator takes precedence.
+#[test]
+fn datasets_csv_keeps_a_legacy_semicolon_in_an_existing_header() {
+    let mut s = session();
+    let name = "Product;Variant";
+    s.execute("variable.define", &json!({"name": name, "kind": "text"})).unwrap();
+    let csv = "Product;Variant\nBlue;Large\n";
+    for rows in [csv.to_string(), format!("\n \t\r\n{csv}")] {
+        let reply = s.execute("dataset.import", &json!({"csv": rows})).unwrap();
+        assert_eq!(reply["separator"], ",");
+        assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values[name], vectorcraft_doc::DataValue::Text("Blue;Large".into()));
+    }
+
+    s.execute("variable.define", &json!({"name": "Photo;Variant", "kind": "image"})).unwrap();
+    let reply = s.execute("dataset.import", &json!({"csv": "@Photo;Variant\nBlue;Large.png\n"})).unwrap();
+    assert_eq!(reply["separator"], ",");
+    assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values["Photo;Variant"], vectorcraft_doc::DataValue::Image("Blue;Large.png".into()));
+
+    let reply = s.execute("dataset.import", &json!({"csv": format!("sep=;\n{csv}")})).unwrap();
+    assert_eq!(reply["separator"], ";");
+    assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values["Variant"], vectorcraft_doc::DataValue::Text("Large".into()));
+}
+
+/// An older one-column export of a variable named like a separator line fills that variable. In a
+/// document without the variable the line names the separator.
+#[test]
+fn datasets_csv_keeps_a_legacy_header_that_looks_like_a_separator_line() {
+    let csv = "sep=;\nName;City\nAnna;Paris\n";
+    let mut s = session();
+    s.execute("variable.define", &json!({"name": "sep=;", "kind": "text"})).unwrap();
+    let reply = s.execute("dataset.import", &json!({"csv": csv})).unwrap();
+    assert_eq!((&reply["separator"], &reply["imported"], &reply["defined"]), (&json!(","), &json!(2), &json!([])), "{reply}");
+    let values: Vec<_> = s.doc().unwrap().doc.variables.datasets.iter().map(|d| d.values["sep=;"].clone()).collect();
+    assert_eq!(values, ["Name;City", "Anna;Paris"].map(|v| vectorcraft_doc::DataValue::Text(v.into())));
+    // An export of one column writes neither a comma nor a quote outside quotes.
+    for (row, price) in [("Anna;1,5", "1,5"), ("Anna;\"15\"", "15")] {
+        let mut s = session();
+        s.execute("variable.define", &json!({"name": "sep=;", "kind": "text"})).unwrap();
+        let reply = s.execute("dataset.import", &json!({"csv": format!("sep=;\nName;Price\n{row}\n")})).unwrap();
+        assert_eq!((&reply["separator"], &reply["defined"]), (&json!(";"), &json!(["Name", "Price"])), "{row}: {reply}");
+        assert_eq!(s.doc().unwrap().doc.variables.datasets[0].values["Price"], vectorcraft_doc::DataValue::Text(price.into()));
+    }
+
+    let (reply, rows) = imported_rows(csv);
+    assert_eq!(reply["separator"], ";", "{reply}");
+    assert_eq!(rows, [[("City", "Paris"), ("Name", "Anna")].map(|(n, v)| (n.to_string(), v.to_string())).to_vec()]);
+}
+
+/// The line that names the separator counts in the line an error gives.
+#[test]
+fn datasets_csv_errors_count_the_separator_line() {
+    let mut s = session();
+    let error = s.execute("dataset.import", &json!({"csv": "sep=;\n#Shown;Name\ntrue;a\nmaybe;b\n"})).unwrap_err().to_string();
+    assert!(error.contains("line 4: "), "{error}");
+}
+
+/// A variable whose name holds a semicolon, or reads as a line that names the separator, comes back
+/// from an exported file.
+#[test]
+fn datasets_csv_exports_headers_that_look_like_separators_in_quotes() {
+    for name in ["A;B", "sep=;", "sep=|"] {
+        let mut s = session();
+        s.execute("variable.define", &json!({"name": name, "kind": "text"})).unwrap();
+        s.execute("dataset.new", &json!({"name": "One", "values": {name: "x;y"}})).unwrap();
+        let csv = s.execute("dataset.export", &json!({})).unwrap()["csv"].as_str().unwrap().to_string();
+        assert_eq!(csv, format!("\"{name}\"\nx;y\n"));
+        assert_eq!(imported_rows(&csv).1, [vec![(name.to_string(), "x;y".to_string())]]);
+    }
 }
 
 /// Every header cell is a variable, whatever its case: a file laid out as the set-up page shows
@@ -2286,12 +2401,49 @@ fn graph_data_carriage_returns_preserve_cell_contents() {
     assert_eq!(grid[0], vec!["Row, \"one", "two\""]);
 }
 
-/// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
+/// A semicolon-separated graph data file, or one whose first line names its separator, keeps its
+/// labels and gives its values a decimal point. A comma-separated file stays one.
 #[test]
-fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
-    let grid = crate::cmd::graph_grid_from_text("Size,\"large\t12\nOther\t3");
-    let cells: Vec<Vec<&str>> = grid.iter().map(|r| r.iter().map(String::as_str).collect()).collect();
-    assert_eq!(cells, vec![vec!["Size,\"large", "12"], vec!["Other", "3"]]);
+fn a_semicolon_separated_graph_data_file_reads_decimal_commas() {
+    let data = |text: &str| crate::cmd::graph_data_from_grid(&crate::cmd::graph_grid_from_text(text));
+    let want = json!({"series": ["2,5", "B"], "categories": ["Q1", "1,5"], "rows": [[1.5, -20.25], [3.0, null]]});
+    assert_eq!(data("sep=;\n;2,5;B\nQ1;1,5;-20,25\n1,5;3;a,b\n"), want);
+    let plain = json!({"series": ["A", "B"], "categories": ["Q1"], "rows": [[1.5, 2.0]]});
+    assert_eq!(data(";A;B\nQ1;1,5;2\n"), plain);
+    assert_eq!(data(",A,B\nQ1,1.5,2\n"), plain);
+    let exponent = json!({"series": ["A", "B"], "categories": ["Q1"], "rows": [[1500.0, 0.0015]]});
+    assert_eq!(data(";A;B\nQ1;1,5e3;1,5E-3\n"), exponent);
+}
+
+/// A line of semicolons is a header of unnamed series in a graph sheet.
+#[test]
+fn a_semicolon_separated_graph_data_file_keeps_an_empty_series_header() {
+    let grid = crate::cmd::graph_grid_from_text(";;\nQ1;1,5;2,5");
+    assert_eq!(grid, [vec!["", "", ""], vec!["Q1", "1.5", "2.5"]]);
+}
+
+/// A tab outside quotes anywhere in a sheet with semicolons rules out guessing semicolons.
+#[test]
+fn a_tab_separated_graph_data_file_keeps_semicolons_in_its_labels() {
+    for earlier in [0, 11] {
+        let text = format!("Quarter; Region\n{}Q1; West\t1.5\nQ2; East\t2.5", "Q0; Central\n".repeat(earlier));
+        let grid = crate::cmd::graph_grid_from_text(&text);
+        assert_eq!(grid[0], ["Quarter; Region"]);
+        assert_eq!(grid[earlier + 1], ["Q1; West", "1.5"]);
+        assert_eq!(grid[earlier + 2], ["Q2; East", "2.5"]);
+    }
+    let grid = crate::cmd::graph_grid_from_text("Category;\"Q1\tActual\"\nNorth;1,5");
+    assert_eq!(grid, [vec!["Category", "Q1 Actual"], vec!["North", "1.5"]]);
+}
+
+/// An unclosed quote after a comma or semicolon stays literal in a tab-separated graph data file.
+#[test]
+fn a_graph_data_file_with_an_unclosed_quote_stays_tab_separated() {
+    for sep in [',', ';'] {
+        let label = format!("Size{sep}\"large");
+        let grid = crate::cmd::graph_grid_from_text(&format!("{label}\t12\nOther\t3"));
+        assert_eq!(grid, [vec![label.as_str(), "12"], vec!["Other", "3"]]);
+    }
 }
 
 /// A `%` column's file that is missing, a folder, larger than 1 MB, or gives a graph value longer
@@ -2737,9 +2889,9 @@ fn variable_import_reads_a_data_source_by_its_extension() {
     assert_eq!(names, ["Row 1"]);
 
     // `path` is required, and the command takes no other parameter.
-    for bad in [json!({}), json!({"path": 3})] {
+    for (bad, says) in [(json!({}), "missing `path`"), (json!({"path": 3}), "`path` must be a string")] {
         let e = s.execute("variable.import", &bad).unwrap_err().to_string();
-        assert!(e.contains("missing `path`"), "{bad}: {e}");
+        assert!(e.contains(says), "{bad}: {e}");
     }
     let e = s.execute("variable.import", &json!({"path": dir.file("rows.csv"), "csv": "Name\nX\n"})).unwrap_err().to_string();
     assert!(e.contains("unknown parameter `csv`"), "{e}");
@@ -3169,6 +3321,13 @@ fn saved_graph_values_and_file_urls_load_back_at_their_edges() {
     let xml = s.execute("variable.saveLibrary", &json!({})).unwrap()["xml"].as_str().unwrap().to_string();
     assert_eq!(xml.matches("<row>").count(), 1_001);
     assert!(xml.contains("<data numDataColumns=\"256\">"));
+    let mut other = session();
+    other.execute("variable.loadLibrary", &json!({"xml": xml})).unwrap();
+    // A hundred more rows fit in the library, and they would load as more than 262,144 bytes of graph data.
+    let more = (0..100).fold(csv.clone(), |csv, i| format!("{csv}\n{i}"));
+    s.execute("dataset.set", &json!({"name": "A", "values": {"Chart": more}})).unwrap();
+    let e = s.execute("variable.saveLibrary", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("graph value for `Chart` longer than 262144 bytes with every row as long as the longest"), "{e}");
     // Rows that make the library larger than 8 MiB are refused as each is written.
     for i in 1_000..9_000 {
         csv += &format!("\n{i}");
@@ -3176,6 +3335,58 @@ fn saved_graph_values_and_file_urls_load_back_at_their_edges() {
     s.execute("dataset.set", &json!({"name": "A", "values": {"Chart": csv}})).unwrap();
     let e = s.execute("variable.saveLibrary", &json!({})).unwrap_err().to_string();
     assert!(e.contains("larger than 8388608 bytes"), "{e}");
+}
+
+/// Graph data with more series names than columns of numbers is saved with rows as long as its numbers
+/// and loads back as it was: no blank series is added.
+#[test]
+fn a_saved_graph_value_with_more_series_than_numbers_loads_back_the_same() {
+    for (csv, last) in [
+        (",North,South,East\nQ1,1\nQ2,2", "<row><value key=\"name\" type=\"string\">Q2</value><value>2</value></row>"),
+        (",North,South,East\nQ1,1,2\nQ2,3,", "<row><value key=\"name\" type=\"string\">Q2</value><value>3</value><value></value></row>"),
+    ] {
+        let mut s = session();
+        s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+        s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": csv}})).unwrap();
+        let xml = s.execute("variable.saveLibrary", &json!({})).unwrap()["xml"].as_str().unwrap().to_string();
+        assert!(xml.contains("<data numDataColumns=\"4\">"), "{xml}");
+        assert!(xml.contains(last), "{xml}");
+        let mut other = session();
+        other.execute("variable.loadLibrary", &json!({"xml": xml})).unwrap();
+        assert_eq!(other.doc().unwrap().doc.variables.datasets, s.doc().unwrap().doc.variables.datasets, "{csv:?}");
+    }
+}
+
+/// A data set whose graph value has blank rows and blank series names at its end matches the art once it
+/// is shown, though the graph keeps neither, and stops matching when the graph's data changes.
+#[test]
+fn a_data_set_with_blank_rows_in_a_graph_value_matches_the_graph_that_shows_it() {
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 200, "height": 100, "csv": ",North\nQ1,9"});
+    let chart = s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [chart]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": ",North,South,,\nQ1,3,2\n,,\nQ2,5,4"}})).unwrap();
+    assert!(!matches(&mut s, "A"));
+    s.execute("dataset.select", &json!({"name": "A"})).unwrap();
+    assert!(matches(&mut s, "A"));
+    s.execute("graph.setData", &json!({"id": chart, "csv": ",North,South\nQ1,3,2\nQ2,5,1"})).unwrap();
+    assert!(!matches(&mut s, "A"));
+}
+
+/// A data set whose graph value has more series than a graph keeps matches the art once it is shown.
+#[test]
+fn a_data_set_with_more_series_than_a_graph_keeps_matches_the_graph_that_shows_it() {
+    let mut s = session();
+    let p = json!({"type": "column", "x": 10, "y": 10, "width": 200, "height": 100, "csv": ",North\nQ1,9"});
+    let chart = s.execute("graph.create", &p).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Chart", "kind": "graph"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Chart", "ids": [chart]})).unwrap();
+    let wide = format!("{}\nQ1{}", ",S".repeat(257), ",1".repeat(257));
+    s.execute("dataset.new", &json!({"name": "A", "values": {"Chart": wide}})).unwrap();
+    assert!(!matches(&mut s, "A"));
+    s.execute("dataset.select", &json!({"name": "A"})).unwrap();
+    assert!(matches(&mut s, "A"));
 }
 
 /// The library is the XML of the public grammar: a document type declaration with the namespace
@@ -3667,6 +3878,46 @@ fn an_svg_with_variable_data_opens_with_its_variables_data_sets_and_bindings() {
         let mut lib = session();
         lib.execute("variable.loadLibrary", &json!({"xml": svg})).unwrap();
         assert_eq!(lib.doc().unwrap().doc.variables.datasets, text_only, "{opts}");
+    }
+}
+
+/// Type that an effect moves, or that has crop marks, is a group in the SVG, and its text variable is
+/// bound to the type in it. Type that an effect copies or turns into paths is written unbound, with a
+/// warning.
+#[test]
+fn an_svg_binds_the_type_that_effects_put_in_a_group() {
+    const REPEATED: &str =
+        "Type that its effects draw more than once is written as several objects: its text variables were written unbound in the SVG's variable data";
+    const OUTLINED: &str = "Type written as outlines opens as art: its text variables were written unbound in the SVG's variable data";
+    for (effect, params, warning) in [
+        ("distort.transform", json!({"moveH": 15, "copies": 0}), None),
+        ("cropMarks", json!({}), None),
+        ("distort.transform", json!({"moveH": 200, "copies": 1}), Some(REPEATED)),
+        ("distort.roughen", json!({"size": 4}), Some(OUTLINED)),
+    ] {
+        let mut s = session();
+        let t = text(&mut s, "Alice");
+        s.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Name", "ids": [t.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Row", "values": {"Name": "Bob"}})).unwrap();
+        let effect = vectorcraft_doc::Effect { id: effect.into(), params, visible: true };
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(t).unwrap().appearance.effects.push(effect.clone());
+        }
+
+        let (svg, warnings) = svg_export(&mut s, json!({"variableData": true}));
+        let given: Vec<&str> = [REPEATED, OUTLINED].into_iter().filter(|w| warnings.contains(&json!(w))).collect();
+        assert_eq!(given, Vec::from_iter(warning), "{effect:?}: {warnings:?}");
+        assert_eq!(svg.matches("docRef=\"id('").count(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+
+        let (mut o, _) = svg_opened(&svg, "vars.svg");
+        let bound = o.doc().unwrap().doc.variables.objects_of("Name");
+        assert_eq!(bound.len(), usize::from(warning.is_none()), "{effect:?}: {svg}");
+        o.execute("dataset.select", &json!({"name": "Row"})).unwrap();
+        for id in bound {
+            assert_eq!(plain(&o, id), "Bob", "{effect:?}");
+        }
     }
 }
 

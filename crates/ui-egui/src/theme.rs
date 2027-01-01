@@ -2,6 +2,7 @@
 
 use craft::theme::{AppSizes, Contrast, ContrastChoice, ModeChoice, Rgba, ThemeId};
 use craft::ui::buttons::ActiveLook;
+use craft::ui::contract::PanelRules;
 use craft::ui::runtime::env::system_appearance;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,17 @@ pub(crate) fn contrast_choice(prefs: &Prefs) -> ContrastChoice {
         "high" => ContrastChoice::High,
         "system" => ContrastChoice::System,
         _ => ContrastChoice::Standard,
+    }
+}
+
+/// User Interface › Panel Dividers: the look of the lines between the sections of a panel and between the groups of the
+/// toolbars, the Control bar, the Document Bar and the status bar, where Accent Glow is the plain line of Accent Tint.
+/// Any saved value that is not one of its choices is Gray.
+pub(crate) fn panel_rules(prefs: &Prefs) -> PanelRules {
+    match prefs.panel_dividers.as_str() {
+        "tint" => PanelRules::Accent,
+        "glow" => PanelRules::AccentGlow,
+        _ => PanelRules::Neutral,
     }
 }
 

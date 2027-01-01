@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use craft::font_store::Error;
+use craft::ui::dialog::dialog_id;
 use egui::accesskit::TreeUpdate;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use vectorcraft_engine::Session;
 
 use super::super::tests::{answer_cancel, answer_ok, app_for, family, fields, folder, is_open, open, pump, save_doc, set_field};
 use super::*;
+use crate::dialogs::confirm::{Message, tell_over};
 use crate::font_downloads::{Store, tests::Fake};
 
 /// An app whose downloads go to `store`.
@@ -60,7 +62,9 @@ fn the_dialog_lists_what_can_be_downloaded_and_requests_nothing() {
     dialog_on(&mut app, &["Fetchme Sans3", "No Such Font Family", "Zz Book"]);
     assert_eq!(
         field(&app, "downloadable"),
-        json!([{"family": "Fetchme Sans3", "style": "Regular", "source": "Google Fonts", "license": "OFL-1.1", "size": 1000}])
+        json!([{
+            "family": "Fetchme Sans3", "style": "Regular", "source": "Google Fonts", "addedSource": false, "license": "OFL-1.1", "size": 1000,
+        }])
     );
     assert_eq!((field(&app, "downloadAccess"), field(&app, "downloadState")), (json!("notChosen"), json!("")));
     for wrong in [json!("all"), json!([]), json!([{"family": "No Such Font Family", "style": "Regular"}]), json!([{"family": "Fetchme Sans3"}])] {
@@ -147,16 +151,95 @@ fn a_refused_batch_restores_the_unset_download_fields() {
     }
 }
 
+/// The open dialog looks its fonts up again when the font list has another source, and says that the person added it.
+#[test]
+fn a_font_of_a_source_added_meanwhile_is_offered_with_that_source() {
+    use crate::font_downloads::tests::{one_file_family, with_added};
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("added-source"), &store);
+    dialog_on(&mut app, &["Studio Only"]);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 40)]));
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    let offered = field(&app, "downloadable");
+    assert_eq!((&offered[0]["source"], &offered[0]["addedSource"]), (&json!("Studio Fonts"), &json!(true)), "{offered}");
+
+    // The list gives the font another file before the download that was asked for is confirmed.
+    set_field(&app, "download", json!(true)).unwrap();
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 41)]));
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    answer_ok(&mut app);
+    assert_eq!(field(&app, "downloadError"), font_downloads::OFFER_CHANGED);
+    assert!(installed(&store).is_empty());
+
+    let panel = crate::tests::panel_harness::Panel::showing(app, |_, ui| {
+        for (source, added) in [("Studio Fonts", true), ("Google Fonts", false)] {
+            let offer = Offer { source: source.into(), added, license: "OFL-1.1".into(), ..Offer::default() };
+            Text::new(details(ui, &offer)).show(ui);
+        }
+    });
+    let texts: Vec<String> = panel.texts().into_iter().map(|(text, _)| text).collect();
+    let says = |source: &str| texts.iter().any(|text| text.starts_with(&format!("Can be downloaded from {source} (license")));
+    assert!(says("Studio Fonts, a source you added") && says("Google Fonts"), "{texts:?}");
+}
+
+#[test]
+fn a_failed_font_list_refresh_clears_offers_and_pending_downloads() {
+    use crate::font_downloads::tests::test_index;
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("failed-font-list-refresh"), &store);
+    dialog_on(&mut app, &["Zz Static"]);
+    assert_eq!(families(&field(&app, "downloadable")), ["Zz Static"]);
+    set_field(&app, "download", json!(true)).unwrap();
+
+    store.fail_index("Can't read the font list");
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+    assert_eq!(field(&app, "downloadError"), "Can't read the font list");
+    assert_eq!(field(&app, "download"), false);
+    assert!(set_field(&app, "download", json!(true)).is_err());
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(families(&field(&app, "downloadable")), ["Zz Static"]);
+    assert!(field(&app, "downloadError").is_null());
+}
+
+#[test]
+fn confirming_a_download_after_its_only_source_is_removed_reports_the_refusal() {
+    use crate::font_downloads::tests::{one_file_family, test_index, with_added};
+    let store = Fake::new(Access::On);
+    store.set_index(with_added(&[one_file_family("Studio Only", "studio", 40)]));
+    let mut app = app_with(&folder("removed-source"), &store);
+    dialog_on(&mut app, &["Studio Only"]);
+    set_field(&app, "download", json!(true)).unwrap();
+
+    store.set_index(test_index());
+    app.font_downloads.list_changed();
+    listed(&mut app);
+    assert_eq!(field(&app, "downloadable"), json!([]));
+
+    assert!(answer_ok(&mut app));
+    downloaded(&mut app);
+    assert_eq!(field(&app, "downloadError"), "Studio Only Regular can't be downloaded");
+    assert_eq!((store.access(), installed(&store)), (Access::On, vec![]));
+}
+
 #[test]
 fn a_download_request_names_the_style_even_when_it_is_empty() {
-    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), size: 1000 };
+    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), ..Offer::default() };
     let font = Font { family: "Zz Static".into(), style: String::new() };
-    let mut part = Part { offers: vec![(font.clone(), offer)], ..Part::default() };
+    let mut part = Part { offers: vec![(font.clone(), offer.clone())], ..Part::default() };
     let refused = part.set("download", &json!([{"family": "Zz Static", "weight": "Bold"}])).unwrap();
     assert!(refused.is_err(), "`style` is missing");
     assert!(part.wanted.is_empty());
     part.set("download", &json!([{"family": "Zz Static", "style": ""}])).unwrap().unwrap();
-    assert_eq!(part.wanted, [font]);
+    assert_eq!(part.wanted, [(font, offer)]);
 }
 
 #[test]
@@ -325,6 +408,45 @@ fn a_font_that_fails_stays_listed_with_the_reason() {
     assert_eq!(installed(&store), ["Partial Sans3", "Refused Sans3"]);
 }
 
+/// The font list gives the font another file while the first one downloads, or after that failed.
+#[test]
+fn a_failed_download_leaves_no_error_at_an_offer_that_replaced_its_own() {
+    use crate::font_downloads::tests::{one_file_family, with_craft_fonts};
+    for replaced_while_running in [true, false] {
+        let store = Fake::new(Access::On);
+        let change = |app: &mut VectorcraftApp, file| {
+            store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", file)]));
+            app.font_downloads.list_changed();
+        };
+        store.set_index(with_craft_fonts(&[one_file_family("Craft Only", "craft", 40)]));
+        store.fail("Craft Only", Error::Download { what: "font.ttf".into(), reasons: vec!["no route to host".into()] });
+        let gate = store.gated();
+        let mut app = app_with(&folder("replaced-offer"), &store);
+        dialog_on(&mut app, &["Craft Only"]);
+        set_field(&app, "download", json!(true)).unwrap();
+        answer_ok(&mut app);
+        gate.wait_for_an_install();
+        if replaced_while_running {
+            change(&mut app, 41);
+            pump(&mut app);
+            app.font_downloads.join_list();
+            pump(&mut app);
+        }
+        gate.go_on();
+        downloaded(&mut app);
+        assert!(app.ui.status.contains("Craft Only Regular"), "the status bar says which download failed: {}", app.ui.status);
+        if !replaced_while_running {
+            change(&mut app, 40);
+            listed(&mut app);
+            assert_eq!(families(&field(&app, "downloadErrors")), ["Craft Only"], "the same file is still offered");
+            change(&mut app, 41);
+            listed(&mut app);
+        }
+        assert_eq!(field(&app, "downloadErrors"), json!([]), "replaced while running: {replaced_while_running}");
+        assert_eq!(families(&field(&app, "downloadable")), ["Craft Only"]);
+    }
+}
+
 /// A running script holds the documents, so they take up the downloaded font once it ended.
 #[test]
 fn a_download_that_ends_during_a_script_waits_for_it() {
@@ -345,6 +467,138 @@ fn a_download_that_ends_during_a_script_waits_for_it() {
     assert!(!app.session.script_running());
     pump(&mut app);
     assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
+}
+
+/// The filter applies its result under Missing Fonts once the message above it closes. Then the document takes
+/// up the downloaded font.
+#[test]
+fn a_download_that_ends_during_a_filter_waits_for_its_result() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_download_that_ends_during_a_filter_waits_for_its_result") {
+        return;
+    }
+
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("during-filter"), &store);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Scripts Sans3"})).unwrap();
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let before = steps(&app);
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Scripts Sans3"]);
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"), "the dialog still lists the font");
+    assert!(app.font_downloads.progress().is_some(), "the ended download is kept");
+
+    tell_over(&mut app, dialog_id(super::super::KIND), "Wait for this message", "");
+    jobs.run_all();
+    crate::plugin_runs::poll(&mut app);
+    assert!(crate::plugin_runs::any_running(&app), "the message above Missing Fonts holds the filter");
+    assert_eq!(steps(&app), before);
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.dialogs().unwrap().with(|host| host.confirm::<Message>(&ctx)));
+
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app), "the open dialog does not hold the filter");
+    assert_eq!(steps(&app), before + 1, "the filter's result is applied: {}", app.ui.status);
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
+    assert_eq!(steps(&app), before + 1, "the new layout is not an edit");
+}
+
+#[test]
+fn a_failed_download_is_reported_while_a_filter_runs() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_failed_download_is_reported_while_a_filter_runs") {
+        return;
+    }
+
+    let store = Fake::new(Access::On);
+    store.fail("Refused Sans3", Error::Download { what: "font.ttf".into(), reasons: vec!["no route to host".into()] });
+    let mut app = app_with(&folder("failed-during-filter"), &store);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Refused Sans3"})).unwrap();
+    let before = app.session.active().unwrap().history.undo.len();
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    app.font_downloads.join();
+
+    jobs.run_all();
+    crate::plugin_runs::poll(&mut app);
+    assert!(crate::plugin_runs::any_running(&app), "the failed download does not let the filter apply under the dialog");
+    pump(&mut app);
+    let errors = field(&app, "downloadErrors");
+    assert_eq!(families(&errors), ["Refused Sans3"]);
+    assert!(errors[0]["error"].as_str().unwrap().contains("internet connection"), "{errors}");
+    assert!(app.font_downloads.progress().is_none());
+
+    answer_cancel(&mut app);
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1, "the filter's result is applied after Close");
+}
+
+#[test]
+fn a_download_that_ends_during_a_font_menu_preview_waits_for_it() {
+    use craft::behavior::Preview;
+
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_download_that_ends_during_a_font_menu_preview_waits_for_it") {
+        return;
+    }
+
+    let store = Fake::new(Access::On);
+    let gate = store.gated();
+    let mut app = app_with(&folder("during-preview"), &store);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let text = app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Scripts Sans3"})).unwrap();
+    app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+    set_field(&app, "download", json!(true)).unwrap();
+    assert!(answer_ok(&mut app));
+    gate.wait_for_an_install();
+    let picker = egui::Id::unique("download-preview");
+    crate::font_menu::apply_preview(&mut app, picker, Preview::Shows("Source Serif 4".into()), None);
+    assert!(crate::font_menu::owns_preview(&app));
+
+    gate.go_on();
+    downloaded(&mut app);
+    assert!(crate::font_menu::owns_preview(&app));
+    assert!(app.font_downloads.progress().is_some(), "the ended download is kept");
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"));
+
+    crate::font_menu::apply_preview(&mut app, picker, Preview::Ended, None);
+    pump(&mut app);
+    assert!(app.font_downloads.progress().is_none());
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
+}
+
+/// Without fonts that wait for it, a filter's result waits until the dialog closes.
+#[test]
+fn a_filter_that_ends_under_the_dialog_waits_for_it() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_filter_that_ends_under_the_dialog_waits_for_it") {
+        return;
+    }
+
+    let mut app = app_with(&folder("filter-alone"), &Fake::new(Access::On));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Filters Alone"})).unwrap();
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+
+    jobs.run_all();
+    crate::plugin_runs::poll(&mut app);
+    assert!(crate::plugin_runs::any_running(&app), "the result waits");
+    answer_cancel(&mut app);
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app));
 }
 
 /// A file that installs but doesn't have the style the document names is not reported as a success.
@@ -493,6 +747,20 @@ fn files_found_for_a_downloaded_font_are_no_longer_chosen() {
     // The search that still runs reports the file again.
     super::super::update(&mut state, &json!({"state": "searching", "fonts": [row("A Sans", "/f/a.otf"), row("B Sans", "/f/b.otf")]}));
     assert_eq!((state.fonts, state.chosen, state.found), (vec![b], vec![json!("/f/b.otf")], vec![row("B Sans", "/f/b.otf")]));
+}
+
+/// A file found for a font that is available now stays chosen while another missing font lists it.
+#[test]
+fn a_file_two_fonts_share_stays_chosen_until_both_are_available() {
+    let font = |style: &str| json!({"family": "A Sans", "style": style});
+    let row = |style: &str| json!({"family": "A Sans", "style": style, "files": ["/f/a.ttc"]});
+    let mut state = State::new(1, vec![font("Regular"), font("Bold")], String::new(), false);
+    state.found = vec![row("Regular"), row("Bold")];
+    state.chosen = vec![json!("/f/a.ttc")];
+    set_fonts(&mut state, vec![font("Bold")]);
+    assert_eq!((&state.chosen, &state.found), (&vec![json!("/f/a.ttc")], &vec![row("Bold")]));
+    set_fonts(&mut state, vec![]);
+    assert_eq!((state.chosen.len(), state.found.len()), (0, 0));
 }
 
 /// One frame of the whole app → its accessibility tree.

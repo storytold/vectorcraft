@@ -17,18 +17,22 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
-    Sizing, ToggleColumn, TooltipSpec, announce, clicked,
+    Bind, CollectionEvent, ColumnSpec, Entry, FieldLayout, Lazy, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, ToggleColumn, TooltipSpec, announce, clicked,
 };
-use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
+use craft::ui::list::{LabelLeast, List, ListRow, ThumbSize, ToggleCell};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
+#[cfg(not(target_arch = "wasm32"))]
+use craft::{
+    behavior::Proposal,
+    ui::{runtime::env::Env, style::StyleCx},
+};
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Policy, ProfileKind};
@@ -66,7 +70,7 @@ fn act(app: &mut VectorcraftApp, id: &str, p: Value) -> Option<Value> {
     match app.run(id, p) {
         Ok(v) => Some(v),
         Err(e) => {
-            app.ui.status = e;
+            app.status(e);
             None
         }
     }
@@ -303,6 +307,32 @@ fn announce_added_plates(ctx: &egui::Context, names: &[String]) {
     announce(ctx, text, Politeness::Polite);
 }
 
+/// The list row of `row` with what its name column holds: the name, the chip and the menu of a plate.
+fn named_row(row: &PlateRow) -> ListRow<'static> {
+    let named = ListRow::new(row.shown.clone()).label_least(LabelLeast::Short);
+    let Some(ink) = row.chip else { return named };
+    named.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
+        painter.painter.rect_filled(rect, 2.0, ink);
+    })
+}
+
+/// The widths of the name and the Ink Coverage columns for `rows` in the room of `ui`. The names take the width they
+/// need, and Ink Coverage takes the rest. Names too wide for the room are cut there, beside a column that still holds a
+/// percentage.
+#[cfg(not(target_arch = "wasm32"))]
+fn column_widths(ui: &Ui, rows: &[PlateRow]) -> (ColumnWidth, ColumnWidth) {
+    let control = StyleCx::of_env(ui.ctx(), &Env::of(ui)).control();
+    // The eye's column is a control and its gap wide, and a list's columns are at least two controls wide. A second gap
+    // allows for rounding.
+    let others = 3.0 * control.height + 2.0 * control.gap;
+    let names = rows.iter().map(|row| named_row(row).measure_in(ui, Proposal::Ideal).x).fold(0.0, f32::max);
+    if names + others <= ui.available_width() {
+        (ColumnWidth::Content, ColumnWidth::fill(1.0))
+    } else {
+        (ColumnWidth::fill(1.0), ColumnWidth::fill(0.0))
+    }
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut v = proof::view();
@@ -345,17 +375,21 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         visible: v.shows_plate(&p.name),
     }));
     let rows = Plates(rows);
-    let columns = vec![
-        ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
-        ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
-        #[cfg(not(target_arch = "wasm32"))]
-        ColumnSpec::new(COVERAGE, tl!("Ink Coverage"), ColumnWidth::Content),
-    ];
+    let eye = ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye"));
+    #[cfg(target_arch = "wasm32")]
+    let columns = vec![eye, ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+    #[cfg(not(target_arch = "wasm32"))]
+    let columns = {
+        let (name, coverage) = column_widths(ui, &rows.0);
+        // The heading can be cut, so its tooltip shows it whole.
+        let coverage = ColumnSpec::new(COVERAGE, tl!("Ink Coverage"), coverage).tip(tl!("Ink Coverage"));
+        vec![eye, ColumnSpec::new(NAME, Label::Empty, name), coverage]
+    };
     // Disabled while the preview is off: the eyes then take no press and the rows read dim.
     let out = List::new(tl!("Plates"))
         .id(ui.scope_id().with(("plates", document)))
         .select(SelectMode::None)
-        .sizing(Sizing::Content)
+        .sizing(Sizing::FillWidth)
         .natural_height(true)
         .enabled(on)
         .columns(columns)
@@ -363,12 +397,8 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             let Some(row) = rows.0.get(item.at) else { return ListRow::new(Label::Empty) };
             let tooltip =
                 if key.is_none() { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
-            let mut list_row = ListRow::new(row.shown.clone()).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
-            if let Some(ink) = row.chip {
-                list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
-                    painter.painter.rect_filled(rect, 2.0, ink);
-                });
-            }
+            #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the web build has no Ink Coverage cell to add"))]
+            let mut list_row = named_row(row).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(percent) = item.at.checked_sub(1).and_then(|i| coverage.as_ref()?.get(i).copied().flatten()) {
                 list_row = list_row.cell(COVERAGE, format!("{percent:.0}%"));
@@ -501,20 +531,21 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     // Profile Mismatches and Missing Profiles: what opening and pasting ask about.
-    let asks: [(&str, &str, &'static str, bool); 3] = [
-        ("askMismatchOpen", tl!("Profile Mismatches:"), tl!("Ask When Opening"), st.ask_mismatch_open),
-        ("askMismatchPaste", "", tl!("Ask When Pasting"), st.ask_mismatch_paste),
-        ("askMissingOpen", tl!("Missing Profiles:"), tl!("Ask When Opening"), st.ask_missing_open),
-    ];
-    for (key, heading, label, on) in asks {
-        if !heading.is_empty() {
-            Text::new(heading).show(ui);
-        }
-        // The two "Ask When Opening" boxes share a label: the key tells them apart.
-        let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
-        if let Some(on) = value {
-            act(app, "edit.colorSettings", json!({ key: on }));
-        }
+    let mismatches =
+        [("askMismatchOpen", tl!("Ask When Opening"), st.ask_mismatch_open), ("askMismatchPaste", tl!("Ask When Pasting"), st.ask_mismatch_paste)];
+    let missing = [("askMissingOpen", tl!("Ask When Opening"), st.ask_missing_open)];
+    for (caption, boxes) in [(tl!("Profile Mismatches:"), &mismatches[..]), (tl!("Missing Profiles:"), &missing[..])] {
+        Field::new(caption).layout(FieldLayout::Above).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for &(key, label, on) in boxes {
+                    // The two "Ask When Opening" boxes share a label: the key tells them apart.
+                    let value = Checkbox::new(Bind::given(on)).label(label).id_salt(key).show(ui).value().copied();
+                    if let Some(on) = value {
+                        act(app, "edit.colorSettings", json!({ key: on }));
+                    }
+                }
+            });
+        });
     }
     Row::new().show(ui, |ui, _| {
         let load = tl!("Load Profile…");
@@ -552,7 +583,7 @@ fn load_profile(app: &mut VectorcraftApp) {
 fn gamut_check(app: &mut VectorcraftApp) {
     if let Some(r) = act(app, "color.gamutCheck", json!({})) {
         let n = r["outOfGamut"].as_array().map_or(0, Vec::len);
-        app.ui.status = gamut_check_status(n);
+        app.status(gamut_check_status(n));
     }
 }
 
@@ -622,18 +653,20 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
         vectorcraft_doc::ColorMode::Cmyk => tl!("Working CMYK: {name}"),
     };
     let working = crate::i18n::fmt(working, &[("name", &row.working)]);
-    let mut listed = None;
-    Text::new(tl!("Assign:")).show(ui);
-    let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
-        Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
-        Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
-        Row::new().show(ui, |ui, _| {
-            Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
-            let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
-            listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+    let (mut listed, mut chosen) = (None, None);
+    Field::new(tl!("Assign:")).layout(FieldLayout::Above).show(ui, |ui, _| {
+        let group = RadioGroup::new(tl!("Assign:"), Bind::given(choice)).show(ui, |ui, _| {
+            Radio::new(AssignChoice::None).label(tl!("Don't Color Manage This Document")).show(ui);
+            Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
+            Row::new().show(ui, |ui, _| {
+                Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
+                let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
+                listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
+            });
         });
+        chosen = group.output.value().copied();
     });
-    let radio = group.output.value().copied().and_then(|c| row.params(c, shown));
+    let radio = chosen.and_then(|c| row.params(c, shown));
     if let Some(p) = listed.and_then(|n| row.params(AssignChoice::Profile, Some(&n))).or(radio) {
         act(app, "edit.assignProfile", p);
     }
@@ -844,6 +877,54 @@ mod tests {
         };
         assert!(shown(&after), "a sample taken after the read is shown");
         assert!(!shown(&before), "the percentages of the saved preview are not");
+    }
+
+    /// In a docked panel's default width every plate name is whole, and so are the percentages beside them. The names
+    /// take their room before the Ink Coverage heading does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plate_names_are_whole_beside_the_ink_coverage() {
+        // Plate visibility belongs to the process-wide proof view.
+        if !crate::testing::in_own_process("panels::separations::tests::plate_names_are_whole_beside_the_ink_coverage") {
+            return;
+        }
+        const ROOM: egui::Vec2 = egui::vec2(234.0, 600.0);
+        const PROCESS: [&str; 5] = ["CMYK", "Cyan", "Magenta", "Yellow", "Black"];
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        panel.room(ROOM);
+        panel.frame();
+        panel.frame();
+        panel.assert_whole(&PROCESS, ROOM.x);
+        panel.assert_whole(&["Ink Coverage"], ROOM.x);
+
+        // Adds spot ink `name`, shows a sample with 60% of it and 100% of each other ink, and checks the row of `name`.
+        let with_spot = |panel: &mut Panel, name: &str| {
+            let ink = json!({"name": name, "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true});
+            panel.app().run("swatch.new", ink).unwrap();
+            panel.app().hover_doc = Some(craft_geom::Point::new(10.0, 10.0));
+            let point = ink_point(&panel.app(), &proof::view()).unwrap();
+            let sample = point.plates.iter().map(|plate| Some(if plate == name { 60.0 } else { 100.0 })).collect();
+            let id = ink_readout_id(panel.ctx());
+            panel.ctx().data_mut(|data| data.insert_temp(id, InkReadout::Sampled(point, Arc::new(sample))));
+            panel.frame();
+            panel.frame();
+            panel.assert_whole(&PROCESS, ROOM.x);
+            panel.assert_whole(&["100%", "60%"], ROOM.x);
+            let (row, percent) = (panel.painted(&format!("{name} (spot)")), panel.painted("60%"));
+            assert_eq!((row.len(), percent.len()), (1, 1), "one row of {name}: {:?}", panel.texts());
+            assert!((row[0].center().y - percent[0].center().y).abs() < 4.0, "the percentage is on the row of {name}: {row:?} {percent:?}");
+        };
+        with_spot(&mut panel, "Gloss");
+        panel.assert_whole(&["Gloss (spot)"], ROOM.x);
+
+        // A name longer than the panel is cut beside its percentage.
+        let long = "Transparent High Gloss Overprint Varnish 2";
+        with_spot(&mut panel, long);
+        assert!(panel.elided(&format!("{long} (spot)")), "the long name is cut: {:?}", panel.texts());
+        panel.assert_whole(&["Gloss (spot)"], ROOM.x);
     }
 
     #[test]
@@ -1090,6 +1171,39 @@ mod tests {
         assert_eq!(row(Some("B")).params(AssignChoice::Profile, Some("B")), None);
         let none = AssignRow { others: vec![], ..row(None) };
         assert_eq!(none.params(AssignChoice::Profile, None), None, "no other profile to pick");
+    }
+
+    /// Each Ask box sets its own setting, and the first two Assign buttons clear and assign the working space.
+    #[test]
+    fn the_ask_boxes_and_the_assign_buttons_reach_their_settings() {
+        use craft::ui::contract::Role;
+
+        if !crate::testing::in_own_process("panels::separations::tests::the_ask_boxes_and_the_assign_buttons_reach_their_settings") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": null, "cmyk": null})).unwrap();
+        let working = AssignRow::of(&app.session.active().unwrap().doc).working;
+        let mut panel = Panel::new(app, show);
+        let asks = || {
+            let st = cms::working_settings();
+            [st.ask_mismatch_open, st.ask_mismatch_paste, st.ask_missing_open]
+        };
+        let mut want = asks();
+        for (at, name, nth) in [(0, "Ask When Opening", 0), (1, "Ask When Pasting", 0), (2, "Ask When Opening", 1)] {
+            panel.click_role_nth(name, Role::CHECK_BOX, nth);
+            panel.frame();
+            want[at] = !want[at];
+            assert_eq!(asks(), want, "{name} {nth}");
+        }
+        let rgb = |panel: &Panel| vectorcraft_engine::cmd::colormgmt::doc_profiles(&panel.app().session.active().unwrap().doc).0;
+        panel.click_role(&format!("Working RGB: {working}"), Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), Some(working));
+        panel.click_role("Don't Color Manage This Document", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(rgb(&panel), None);
     }
 
     /// A profile highlighted in the Assign rows' Profile list assigns nothing, Escape leaves the document as it was,

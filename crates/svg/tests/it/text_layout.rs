@@ -7,7 +7,7 @@ use skrifa::raw::TableProvider;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
@@ -663,6 +663,29 @@ fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
     assert_eq!(svg.matches("liga").count(), 1, "{svg}");
 }
 
+/// Live text preserves separate letters from the source layout.
+#[test]
+fn source_layout_keeps_letters_apart_in_live_text() {
+    let st = CharStyle { features: vec!["liga".into(), "dlig".into()], ..tracked("Source Serif 4", 0.0) };
+    let mut t = TextObject::point(Point::new(20.0, 50.0), "fi", st);
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(vectorcraft_text::layout(db, &t).glyphs.len(), 1);
+    t.keep_source_spacing(None, true);
+
+    let mut doc = Document::new(300.0, 200.0);
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    let svg = export(&doc, &ExportOptions::default());
+    assert!(svg.contains("<text"), "{svg}");
+    for tag in ["liga", "clig", "dlig"] {
+        assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{svg}");
+        assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{svg}");
+    }
+    let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
+    assert_eq!(opened.plain_text(), "fi");
+    assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{svg}");
+}
+
 /// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it
 /// was saved with. In a font that also has standard ones, a setting for `clig` alone leaves those.
 #[test]
@@ -801,9 +824,21 @@ fn underlined_type_writes_the_thickness_and_place_of_its_line() {
     let hebrew = bidi_doc("\u{5D0}\u{5D1}\u{5D2} abc", |t| t.runs[0].style.underline = true);
     assert!(text_tag(&export(&hebrew, &ExportOptions::default())).contains(" direction=\"rtl\""));
     assert_underlines_written("right to left", &hebrew);
-    let turned = line_svg("gypsy", lined(CharStyle { rotation: 30.0, ..style(20.0) }));
-    let given = ["text-decoration=\"underline\"", "thickness", "underline-offset"].map(|part| turned.contains(part));
-    assert_eq!(given, [true, false, false], "turned characters: {turned}");
+}
+
+#[test]
+fn turned_characters_with_decorations_are_outlined() {
+    for (underline, strikethrough) in [(true, false), (false, true), (true, true)] {
+        let st = CharStyle { rotation: 30.0, underline, strikethrough, ..style(20.0) };
+        let d = area_doc(vec![run("gypsy", st)], 280.0, Justify::Left);
+        for fewer_tspans in [false, true] {
+            let out = vectorcraft_svg::export_full(&d, &ExportOptions { fewer_tspans, ..Default::default() }, None);
+            assert!(!out.svg.contains("<text") && !out.svg.contains("text-decoration"), "{}", out.svg);
+            assert!(out.svg.contains("<path") && out.svg.contains("aria-label=\"gypsy\""), "{}", out.svg);
+            assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+            assert!(out.warnings[0].contains("preserve straight bars"), "{:?}", out.warnings);
+        }
+    }
 }
 
 /// Every styling writes the lines' thickness and place as CSS, which SVG has no attributes for. SVG
@@ -1352,6 +1387,51 @@ fn type_on_a_path_is_written_as_drawn() {
     assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None; 4], "{}", out.svg);
 }
 
+/// The layout adds tracking once after a character that All Caps shows as several, and a viewer draws
+/// each capital where the canvas does.
+#[test]
+fn tracked_capitals_of_one_character_are_drawn_where_the_canvas_draws_them() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(20.0) };
+    let d = area_doc(vec![run("H\u{df}n n", caps)], 280.0, Justify::Left);
+    let t = the_text(&d);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let canvas: Vec<Point> = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * g.xf * Point::ZERO).collect();
+    assert_eq!(canvas.len(), 5, "H, the two capitals and the two others");
+    let (_, faces) = canvas_glyph_positions(&d);
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let viewer: Vec<Point> = viewer_glyph_positions(&svg, &faces).into_iter().map(|(_, at, _)| at).collect();
+        assert_eq!(viewer.len(), canvas.len(), "{svg}");
+        assert!(viewer.iter().zip(&canvas).all(|(a, b)| a.distance(*b) < 0.05), "{viewer:?} vs {canvas:?}: {svg}");
+    }
+}
+
+/// On a path and beside right-to-left characters, the capitals before the last of one character are
+/// written without letter spacing too.
+#[test]
+fn tracked_capitals_of_one_character_have_one_letter_space() {
+    let caps = CharStyle { all_caps: true, tracking: 200.0, ..style(12.0) };
+    let on_path = path_doc(vec![run("a\u{df}b", caps.clone())], &level_path());
+    let bidi = area_doc(vec![run("\u{5d0}\u{5d1} ", style(12.0)), run("a\u{df}b", caps)], 280.0, Justify::Left);
+    // The spacing a `<tspan>` gives itself: the `<text>` has that of its first run.
+    for (d, expected) in [
+        (on_path, vec![("A", None), ("S", Some(0.0)), ("SB", None)]),
+        (bidi, vec![("\u{5d0}\u{5d1} ", None), ("A", Some(2.4)), ("S", None), ("SB", Some(2.4))]),
+    ] {
+        let svg = export(&d, &ExportOptions::default());
+        let written: Vec<(&str, Option<f64>)> = svg
+            .split("<tspan")
+            .skip(1)
+            .filter_map(|s| {
+                let (tag, rest) = s.split_once('>')?;
+                Some((rest.split_once("</tspan>")?.0, attr(tag, "letter-spacing")))
+            })
+            .filter(|(text, _)| !text.contains('<'))
+            .collect();
+        assert_eq!(written, expected, "{svg}");
+    }
+}
+
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the
 /// default glyph.
 #[test]
@@ -1423,6 +1503,75 @@ fn justified_lines_place_each_word() {
     assert!(words >= 3, "{svg}");
 }
 
+#[test]
+fn rotated_characters_round_trip_at_their_drawn_pens() {
+    let runs = [0.0, 30.0, 90.0, -20.0, 0.0]
+        .into_iter()
+        .zip(["A", "B", "V", "Y", "Z"])
+        .map(|(rotation, src)| run(src, CharStyle { rotation, ..style(20.0) }))
+        .collect();
+    let d = area_doc(runs, 260.0, Justify::Center);
+    let pens = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| t.xf * (g.xf * g.pivot)).collect::<Vec<_>>()
+    };
+    let expected = pens(&the_text(&d));
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        assert!(!svg.contains("text-anchor="), "{svg}");
+        assert_eq!(svg.matches(" rotate=").count(), 3, "{svg}");
+        let viewer = viewer_glyph_positions(&svg, &[]);
+        assert_eq!(viewer.len(), expected.len(), "{svg}");
+        assert!(viewer.iter().zip(&expected).all(|((_, p, _), q)| p.distance(*q) < 0.02), "{viewer:?} vs {expected:?}");
+        let back = the_text(&vectorcraft_svg::import(&svg).unwrap());
+        assert_eq!(back.plain_text(), "ABVYZ");
+        let actual = pens(&back);
+        assert_eq!(expected.len(), actual.len());
+        assert!(expected.iter().zip(&actual).all(|(a, b)| a.distance(*b) < 0.02), "{expected:?} vs {actual:?}: {svg}");
+    }
+}
+
+#[test]
+fn the_hyphen_after_turned_letters_is_written_where_it_is_drawn() {
+    for (rotation, h_scale) in [(90.0, 100.0), (30.0, 150.0)] {
+        let turned = CharStyle { rotation, h_scale, ..style(20.0) };
+        let d = area_doc(vec![run("tele\u{ad}phone", turned)], 130.0, Justify::Left);
+        let svg = export(&d, &ExportOptions::default());
+        let (canvas, faces) = canvas_glyph_positions(&d);
+        let viewer = viewer_glyph_positions(&svg, &faces);
+        let hyphen = |drawn: &[Drawn]| drawn.iter().find(|(s, _, _)| s == "-").map(|(_, at, scale)| (*at, *scale)).expect("the word breaks");
+        let ((v, v_scale), (c, c_scale)) = (hyphen(&viewer), hyphen(&canvas));
+        assert!(v.distance(c) < 0.05 && (v_scale - c_scale).abs() < 1e-4, "{v:?} vs {c:?}: {svg}");
+    }
+}
+
+#[test]
+fn a_half_turned_first_character_round_trips_on_the_same_line() {
+    let turned = CharStyle { rotation: 180.0, ..style(40.0) };
+    let d = area_doc(vec![run("H", turned.clone()), run("ELLO", style(40.0))], 260.0, Justify::Left);
+    let (expected, faces) = canvas_glyph_positions(&d);
+    let dy = expected[0].1.y - expected[1].1.y;
+    assert!(-dy > turned.effective_leading() * 0.5, "the turned pen would look like a separate line");
+    for fewer_tspans in [false, true] {
+        let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });
+        let tags = tspans(&svg);
+        let first = tags.iter().position(|tag| attr(tag, "rotate") == Some(-180.0)).expect("a positioned turned character");
+        let y = attr(tags[first], "y").expect("the turned character's baseline");
+        assert_eq!(Some(y), attr(tags[first + 1], "y"), "{svg}");
+        assert!((attr(tags[first], "dy").expect("the turned pen's offset") - dy).abs() < 0.02, "{svg}");
+        let viewer = viewer_glyph_positions(&svg, &faces);
+        assert_eq!(viewer.len(), expected.len(), "{svg}");
+        assert!(viewer.iter().zip(&expected).all(|((_, p, _), (_, q, _))| p.distance(*q) < 0.02), "{viewer:?} vs {expected:?}");
+
+        let imported = vectorcraft_svg::import(&svg).unwrap();
+        let t = the_text(&imported);
+        assert_eq!(t.plain_text(), "HELLO");
+        assert_eq!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.len(), 1);
+        let (actual, _) = canvas_glyph_positions(&imported);
+        assert_eq!(actual.len(), expected.len(), "{svg}");
+        assert!(actual.iter().zip(&expected).all(|((_, p, _), (_, q, _))| p.distance(*q) < 0.02), "{actual:?} vs {expected:?}");
+    }
+}
+
 /// The only type in `d`.
 fn the_text(d: &Document) -> TextObject {
     d.layers[0].children().unwrap().iter().find_map(|n| if let NodeKind::Text(t) = &n.kind { Some((**t).clone()) } else { None }).unwrap()
@@ -1437,7 +1586,8 @@ type Drawn = (String, Point, f64);
 /// tabs are left out.
 fn viewer_glyph_positions(svg: &str, faces: &[Arc<vectorcraft_text::FontFace>]) -> Vec<Drawn> {
     let mut db = usvg::fontdb::Database::new();
-    db.load_font_data(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap());
+    let sans = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
+    db.load_font_data(std::fs::read(sans).unwrap());
     for f in faces {
         db.load_font_data(f.file_data().to_vec());
     }
@@ -1500,14 +1650,43 @@ fn canvas_glyph_positions(d: &Document) -> (Vec<Drawn>, Vec<Arc<vectorcraft_text
 /// Asserts that a viewer draws every character of `d`'s live SVG text where the canvas draws it,
 /// as wide as the canvas draws it.
 fn assert_drawn_in_place(d: &Document) {
+    let (svg, canvas, viewer) = assert_placed(d);
+    for ((s, _, vs), (_, _, cs)) in viewer.iter().zip(&canvas) {
+        assert!((vs / cs - 1.0).abs() < 0.002, "{s}: the viewer scales it by {vs}, the canvas by {cs}: {svg}");
+    }
+}
+
+/// Asserts that a viewer draws every character of `d`'s live SVG text at the point where the canvas
+/// draws it. Returns the SVG and the characters as the canvas and as the viewer draw them.
+fn assert_placed(d: &Document) -> (String, Vec<Drawn>, Vec<Drawn>) {
     let svg = export(d, &ExportOptions::default());
     let (canvas, faces) = canvas_glyph_positions(d);
     let viewer = viewer_glyph_positions(&svg, &faces);
     let chars = |v: &[Drawn]| v.iter().map(|(s, _, _)| s.as_str()).collect::<String>();
     assert_eq!(chars(&viewer), chars(&canvas), "{svg}");
-    for ((s, v, vs), (_, c, cs)) in viewer.iter().zip(&canvas) {
+    for ((s, v, _), (_, c, _)) in viewer.iter().zip(&canvas) {
         assert!((v.x - c.x).abs() < 0.05 && (v.y - c.y).abs() < 0.05, "{s}: the viewer draws it at {v:?}, the canvas at {c:?}: {svg}");
-        assert!((vs / cs - 1.0).abs() < 0.002, "{s}: the viewer scales it by {vs}, the canvas by {cs}: {svg}");
+    }
+    (svg, canvas, viewer)
+}
+
+/// [`assert_drawn_in_place`] for tracked type of `size` points whose characters are each written in a
+/// `<tspan>` with a `textLength`. That length holds the letter spacing after the character
+/// (<https://www.w3.org/TR/SVG2/text.html#TextElementTextLengthAttribute>). usvg divides it by the
+/// character's own width alone, so the width comes from the file and the font's advance instead.
+fn assert_tracked_in_place(d: &Document, size: f64) {
+    let (svg, canvas, _) = assert_placed(d);
+    let (_, faces) = canvas_glyph_positions(d);
+    let [face] = faces.as_slice() else { panic!("one face draws the type") };
+    let spacing = attr(&svg, "letter-spacing").expect("the type is tracked");
+    let tags = tspans(&svg);
+    assert_eq!(tags.len(), canvas.len(), "{svg}");
+    let unit = size / face.units_per_em();
+    for (tag, (s, _, scale)) in tags.iter().zip(&canvas) {
+        assert!(tag.contains(" lengthAdjust=\"spacingAndGlyphs\""), "{s}: the length stretches the character: {svg}");
+        let advance = face.advance(face.glyph_for(s.chars().next().unwrap())) * unit + spacing;
+        let stretched = attr(tag, "textLength").expect("a length to stretch to") / advance * unit;
+        assert!((stretched / scale - 1.0).abs() < 0.002, "{s}: the file scales it by {stretched}, the canvas by {scale}: {svg}");
     }
 }
 
@@ -1548,7 +1727,13 @@ fn bullets_are_written_as_their_characters_where_they_are_drawn() {
     let (tag, _) = pieces.iter().find(|(_, text)| text.starts_with('\u{2022}')).expect("the bullet's tspan");
     assert!(!tag.contains("dy=") && !tag.contains("rotate="), "{svg}");
     assert!(
-        pieces.iter().any(|(tag, text)| text.starts_with('R') && tag.contains("dy=") && tag.contains("rotate=")),
+        pieces.iter().any(|(tag, text)| {
+            text.starts_with('R')
+                && attr(tag, "x").is_some()
+                && attr(tag, "y").is_some()
+                && attr(tag, "dy").is_some_and(|dy| dy < 0.0)
+                && attr(tag, "rotate") == Some(-20.0)
+        }),
         "the R keeps its shift and rotation: {svg}"
     );
     // Horizontally scaled type: a viewer stretches the bullet to the bullet's own width, not to the
@@ -1786,6 +1971,144 @@ fn spacing_in_uniformly_scaled_type_takes_the_scale() {
     }
 }
 
+/// A named setting of a type object.
+type Setting = (&'static str, fn(&mut TextObject));
+
+/// The spacing that is the layout's own on every line: whole-point advances, also ones that Scale Text
+/// Attributes made another width, and Optical kerning.
+const LAYOUT_SPACING: [Setting; 5] = [
+    ("System Layout", |t| t.system_layout = true),
+    ("Fractional Widths off", |t| t.fractional_widths = false),
+    ("wider points", |t| (t.fractional_widths, t.whole_width) = (false, 1.3)),
+    ("Optical kerning", |t| t.runs.iter_mut().for_each(|r| r.style.optical_kerning = true)),
+    ("Optical kerning in whole points", |t| {
+        t.system_layout = true;
+        t.runs.iter_mut().for_each(|r| r.style.optical_kerning = true);
+    }),
+];
+
+/// `d` with its only type changed by `edit`.
+fn with_type(mut d: Document, edit: impl FnOnce(&mut TextObject)) -> Document {
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+        edit(t);
+    }
+    d
+}
+
+/// Whole-point advances and Optical kerning are the layout's own: a viewer sets the font's widths and
+/// kerning. Live text puts each character where the canvas draws it, in lines aligned each way, in
+/// type scaled horizontally and in list markers.
+#[test]
+fn layout_spacing_places_each_character() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    let wide = CharStyle { h_scale: 150.0, ..style(9.0) };
+    let mut docs = vec![("scaled", area_doc(vec![run("AVA To waltz", wide)], 280.0, Justify::Left))];
+    for justify in [Justify::Left, Justify::Center, Justify::Right, Justify::JustifyLeft] {
+        docs.push(("aligned", area_doc(vec![run("AVA To waltz, Yes ", style(9.0)), run("Tomorrow", style(8.3))], 60.0, justify)));
+    }
+    let list = area_doc(vec![run("alpha To\nbeta\ngamma", style(9.0))], 120.0, Justify::Left);
+    docs.push((
+        "list",
+        with_type(list, |t| {
+            t.para.list = Some(ParaList::numbered(NumberStyle::UpperRoman));
+            t.para.left_indent = 18.0;
+            t.para.first_line_indent = -18.0;
+        }),
+    ));
+    for (name, edit) in LAYOUT_SPACING {
+        for (kind, plain) in &docs {
+            let d = with_type(plain.clone(), edit);
+            let (before, after) = (canvas_glyph_positions(plain).0, canvas_glyph_positions(&d).0);
+            let moved = before.iter().zip(&after).any(|((_, a, _), (_, b, _))| (*a - *b).hypot() > 0.1);
+            assert!(moved, "{name}, {kind}: the setting moves characters");
+            assert_drawn_in_place(&d);
+        }
+    }
+
+    for tracking in [0.0, 80.0] {
+        let wide = CharStyle { tracking, h_scale: 150.0, ..style(9.0) };
+        let d = with_type(area_doc(vec![run("internationalization", wide)], 75.0, Justify::Left), |t| {
+            t.para.hyphenate = true;
+            t.fractional_widths = false;
+        });
+        let hyphens = canvas_glyph_positions(&d).0.iter().filter(|(text, _, _)| text == "-").count();
+        assert_eq!(hyphens, 1, "tracking {tracking}: the layout adds a hyphen");
+        if tracking == 0.0 {
+            assert_drawn_in_place(&d);
+        } else {
+            assert_tracked_in_place(&d, 9.0);
+        }
+    }
+}
+
+/// Characters placed one by one would each draw a piece of the underline, with gaps between them: type
+/// in whole points keeps its unbroken lines as outlines, with a warning. With Fewer `<tspan>` Elements,
+/// whose lines are not split, it stays live, and so does type whose underlined characters a viewer
+/// spaces as the layout does.
+#[test]
+fn underlined_type_with_layout_spacing_is_outlined() {
+    let optical = run("AVA To\n", CharStyle { optical_kerning: true, ..style(9.0) });
+    let underlined = CharStyle { underline: true, ..style(9.0) };
+    let runs = vec![optical.clone(), run("Tomorrow", underlined.clone())];
+    let out = vectorcraft_svg::export_full(&area_doc(runs, 280.0, Justify::Left), &ExportOptions::default(), None);
+    assert!(out.svg.contains(">Tomorrow</tspan>") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
+    let runs = vec![optical, run("aa bb", underlined.clone())];
+    let justified = with_type(area_doc(runs, 280.0, Justify::Left), |t| {
+        let spread = vectorcraft_doc::ParaStyle { justify: Justify::JustifyAll, ..t.para.clone() };
+        t.set_paragraph_styles(vec![t.para.clone(), spread]);
+    });
+    let out = vectorcraft_svg::export_full(&justified, &ExportOptions::default(), None);
+    assert!(out.svg.contains("<text") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
+    let whole = LAYOUT_SPACING.into_iter().filter(|(name, _)| !name.starts_with("Optical"));
+    for (name, edit) in whole {
+        for (underline, strikethrough) in [(true, false), (false, true), (false, false)] {
+            let st = CharStyle { underline, strikethrough, ..style(9.0) };
+            let d = with_type(area_doc(vec![run("Tomorrow", st)], 280.0, Justify::Left), edit);
+            for fewer_tspans in [false, true] {
+                let out = vectorcraft_svg::export_full(&d, &ExportOptions { fewer_tspans, ..Default::default() }, None);
+                let live = fewer_tspans || !(underline || strikethrough);
+                assert_eq!((out.svg.contains("<text"), out.warnings.len()), (live, usize::from(!live)), "{name}: {:?} {}", out.warnings, out.svg);
+            }
+        }
+    }
+
+    // At 9 pt, the advance of o rounds up from 4.878 pt to 5 pt, leaving a gap before the tab.
+    let tab = area_doc(vec![run("o\tT", underlined.clone())], 280.0, Justify::Left);
+    let mut inline = area_doc(
+        vec![run("i", underlined.clone()), TextRun::inline(vectorcraft_doc::InlineArt::new("Square"), style(9.0)), run("T", underlined)],
+        280.0,
+        Justify::Left,
+    );
+    let art = Node::path(
+        inline.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    inline.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    for (separator, plain, first) in [("tab", tab, "o"), ("inline graphic", inline, "i")] {
+        let d = with_type(plain, |t| t.fractional_widths = false);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let drawn = viewer_glyph_positions(&out.svg, &[]);
+        assert_eq!(drawn.iter().map(|(text, _, _)| text.as_str()).collect::<Vec<_>>(), [first, "T"], "{separator}: {}", out.svg);
+        assert!(out.warnings.is_empty(), "{separator}: {:?}", out.warnings);
+    }
+
+    // At 9 pt, the advance of Y rounds from 4.284 pt down to 4 pt, so the two bars only overlap.
+    let stops = [0.0, 1.0].map(|at| GradientStop { opacity: 0.5, ..GradientStop::new(at, Color::BLACK) });
+    let translucent = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+    for (fill, live) in [(Paint::solid(Color::BLACK), true), (translucent, false)] {
+        let st = CharStyle { underline: true, fill, ..style(9.0) };
+        let d = with_type(area_doc(vec![run("YY", st)], 280.0, Justify::Left), |t| t.fractional_widths = false);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert_eq!(out.svg.contains("<text"), live, "{:?} {}", out.warnings, out.svg);
+        assert_eq!(out.svg.matches(">Y</tspan>").count(), if live { 2 } else { 0 }, "{}", out.svg);
+        assert_eq!(out.warnings.len(), usize::from(!live), "{:?}", out.warnings);
+    }
+}
+
 /// Type scaled horizontally before a tab is stretched to its own width, not to the tab's gap.
 #[test]
 fn scaled_type_before_a_tab_keeps_its_width() {
@@ -1865,7 +2188,8 @@ fn japanese_composition_keeps_its_spacing() {
 /// user space.
 fn viewer_outlines(svg: &str) -> Vec<BezPath> {
     let mut db = usvg::fontdb::Database::new();
-    db.load_font_data(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap());
+    let sans = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
+    db.load_font_data(std::fs::read(sans).unwrap());
     let opt = usvg::Options { fontdb: Arc::new(db), ..Default::default() };
     let tree = usvg::Tree::from_str(svg, &opt).unwrap();
     fn walk(g: &usvg::Group, out: &mut Vec<BezPath>) {
@@ -2007,26 +2331,28 @@ fn a_drawn_repeat_mark_in_scaled_type_keeps_the_width_of_its_character() {
     use vectorcraft_text::test_fonts::{RARE_REPEAT_MARK_FAMILY, rare_repeat_mark_font};
     vectorcraft_text::FontDb::global().add_font(rare_repeat_mark_font().unwrap());
     // The test font draws 龘 and 々 with glyphs of different widths.
-    let st = CharStyle { font_family: RARE_REPEAT_MARK_FAMILY.into(), h_scale: 50.0, ..style(12.0) };
-    let mut t = TextObject::point(Point::new(20.0, 40.0), "龘\u{2028}々", st);
-    t.para.kurikaeshi_moji_shori = true;
-    let mut d = Document::new(300.0, 200.0);
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, n).unwrap();
-    let svg = export(&d, &ExportOptions::default());
-    // The textLength of each `<tspan>` that holds 龘 alone: the one on the first line and the one
-    // the mark is drawn as on the second.
-    let lengths: Vec<&str> = svg
-        .match_indices(">龘<")
-        .map(|(at, _)| {
-            let tag = &svg[svg[..at].rfind('<').unwrap_or(0)..at];
-            let from = tag.find("textLength=\"").unwrap_or_else(|| panic!("{tag}: {svg}")) + "textLength=\"".len();
-            &tag[from..from + tag[from..].find('"').unwrap_or(0)]
-        })
-        .collect();
-    assert_eq!(lengths.len(), 2, "{svg}");
-    assert_eq!(lengths[0], lengths[1], "{svg}");
+    for rotation in [0.0, 30.0] {
+        let st = CharStyle { font_family: RARE_REPEAT_MARK_FAMILY.into(), h_scale: 50.0, rotation, ..style(12.0) };
+        let mut t = TextObject::point(Point::new(20.0, 40.0), "龘\u{2028}々", st);
+        t.para.kurikaeshi_moji_shori = true;
+        let mut d = Document::new(300.0, 200.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        // The textLength of each `<tspan>` that holds 龘 alone: the one on the first line and the one
+        // the mark is drawn as on the second.
+        let lengths: Vec<&str> = svg
+            .match_indices(">龘<")
+            .map(|(at, _)| {
+                let tag = &svg[svg[..at].rfind('<').unwrap_or(0)..at];
+                let from = tag.find("textLength=\"").unwrap_or_else(|| panic!("{tag}: {svg}")) + "textLength=\"".len();
+                &tag[from..from + tag[from..].find('"').unwrap_or(0)]
+            })
+            .collect();
+        assert_eq!(lengths.len(), 2, "{svg}");
+        assert_eq!(lengths[0], lengths[1], "{svg}");
+    }
 }
 
 /// Kurikaeshi Moji Shori: a `<textPath>` cannot draw a character in another character's width, so

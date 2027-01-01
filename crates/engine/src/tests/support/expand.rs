@@ -44,7 +44,7 @@ fn apply(s: &mut Session, id: NodeId, effect: &str) {
 fn region(group: &Node) -> (craft_geom::Rect, f64) {
     use craft_geom::Shape;
     assert!(group.clips(), "{:?}", group.kind);
-    let (path, _) = vectorcraft_render::effects::clip_outline(&group.children().unwrap()[0]).expect("a region to clip to");
+    let (path, _) = vectorcraft_render::effects::clip_outline(group.clipping_path().unwrap()).expect("a region to clip to");
     (path.bounding_box(), path.area().abs())
 }
 

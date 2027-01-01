@@ -408,6 +408,7 @@ fn rich_black_reaches_the_files() {
             .get_pixel(10, 10)
             .0
     };
+    s.execute("prefs.set", &json!({"key": "blackOutput", "value": "accurate"})).unwrap();
     let accurate = px(&export(&mut s, p.clone()));
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
@@ -738,6 +739,89 @@ fn a_second_file_with_a_taken_name_is_numbered() {
     assert_eq!(size(&files(&r)[1].1), (80, 60));
 }
 
+/// Distinct raster scales that display the same rounded suffix still need distinct files.
+#[test]
+fn distinct_exact_scales_with_the_same_label_export_two_files() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 4000, "height": 20})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let p = json!({"formats": [
+        {"format": "png", "scale": "1.2341x"},
+        {"format": "png", "scale": "1.2344x"},
+        {"format": "png", "scale": "1.2341x"}
+    ]});
+    let expected = ["Artboard-1@1.234x.png", "Artboard-1@1.234x-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    assert_eq!(size(&f[0].1), (4936, 25));
+    assert_eq!(size(&f[1].1), (4938, 25));
+}
+
+/// Fractional pixel-size requests can straddle a whole-pixel rounding boundary.
+#[test]
+fn distinct_exact_widths_and_heights_with_the_same_label_export_separate_files() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "scale": "100.4999w"},
+        {"format": "png", "scale": "100.5001w"},
+        {"format": "png", "scale": "50.4999h"},
+        {"format": "png", "scale": "50.5001h"},
+        {"format": "png", "scale": "100.4999w"},
+        {"format": "png", "scale": "50.4999h"}
+    ]});
+    let expected = ["Artboard-1@100.5w.png", "Artboard-1@100.5w-2.png", "Artboard-1@50.5h.png", "Artboard-1@50.5h-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    assert_eq!((size(&f[0].1).0, size(&f[1].1).0), (100, 101));
+    assert_eq!((size(&f[2].1).1, size(&f[3].1).1), (50, 51));
+}
+
+/// Scale and ppi aliases with the same effective resolution still denote one file.
+#[test]
+fn equivalent_scale_and_ppi_rows_still_export_one_file() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "scale": "2x"},
+        {"format": "png", "scale": "144ppi"},
+        {"format": "png", "scale": "2x"}
+    ]});
+    let expected = ["Artboard-1@2x.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    assert_eq!(size(&files(&r)[0].1), (80, 60));
+    // 72 × 0.3 is not exactly 21.6 in floating point.
+    let p = json!({"formats": [{"format": "png", "scale": "0.3x"}, {"format": "png", "scale": "21.6ppi"}]});
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@0.3x.png"]);
+}
+
+#[test]
+fn out_of_range_resolutions_are_clamped_and_scales_are_refused() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 160, "height": 8})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 4, "height": 4})).unwrap();
+
+    let p = json!({"formats": [{"format": "png", "scale": "7200ppi"}, {"format": "png", "scale": "100x"}]});
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@100x.png", "Artboard-1@100x-2.png"]);
+
+    let r = export(&mut s, json!({"formats": [{"format": "png", "scale": "0.36ppi"}]}));
+    assert_eq!(size(&files(&r)[0].1), (2, 1));
+    assert_eq!(warned(&r, "ppi 0.36").len(), 1, "{}", r["warnings"]);
+
+    let r = export(&mut s, json!({"formats": [{"format": "png", "scale": "7200ppi"}]}));
+    assert_eq!(size(&files(&r)[0].1), (10240, 512));
+    assert_eq!(warned(&r, "ppi 7200").len(), 1, "{}", r["warnings"]);
+
+    for scale in ["100x", "0.005x"] {
+        let p = json!({"formats": [{"format": "png", "scale": scale}]});
+        assert!(s.execute("document.exportForScreens", &p).is_err(), "{scale}");
+    }
+}
+
 /// Names and folders that differ only in case match when a letter's lower case depends on where
 /// it stands: Greek `ΟΣ` lower-cases to `ος`, which a case-insensitive file system treats as `οσ`.
 #[test]
@@ -1065,6 +1149,7 @@ fn listed(text: &str, start: &str, end: char) -> Vec<String> {
 /// can't have list exactly the formats a row writes.
 #[test]
 fn the_params_and_the_refusal_list_every_format_a_row_writes() {
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(1);
     let (mut written, mut refusals) = (vec![], vec![]);
     for f in FORMATS.iter().filter(|f| f.write) {
@@ -1079,8 +1164,14 @@ fn the_params_and_the_refusal_list_every_format_a_row_writes() {
     }
     written.sort();
     let params = crate::cmd::find_command("document.exportForScreens").unwrap().params;
-    assert_eq!(listed(params, "[{format: ", ','), written, "a row's format");
-    assert_eq!(listed(params, "settings?: {", ':'), written, "the keys of settings");
+    // The text is the same in builds that can't write DWG.
+    let named = |before: &str, end: char| {
+        let mut ids = listed(params, before, end);
+        ids.retain(|id| vectorcraft_cad::dwg::DECODES || id != "dwg");
+        ids
+    };
+    assert_eq!(named("[{format: ", ','), written, "a row's format");
+    assert_eq!(named("settings?: {", ':'), written, "the keys of settings");
     assert!(!refusals.is_empty());
     for msg in refusals {
         let list = msg.strip_prefix("Export for Screens writes ").unwrap_or_else(|| panic!("{msg}"));
@@ -1172,6 +1263,171 @@ fn a_cancel_after_the_last_file_keeps_a_finished_folder_export() {
     assert_eq!(written.len(), 1, "{written:?}");
     assert_eq!(r["files"], json!(written));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A format row and the settings of a format refuse a value of the wrong type in an export, a saved
+/// export preset and the document's settings. Null counts as left out.
+#[test]
+fn a_row_or_format_setting_of_the_wrong_type_is_refused() {
+    let mut s = session(1);
+    let preset_count = |s: &mut Session| s.execute("document.exportPresets.list", &json!({})).unwrap()["presets"].as_array().unwrap().len();
+    let presets = preset_count(&mut s);
+    for (p, want) in [
+        (json!({"formats": [{"format": 5}]}), "`format`"),
+        (json!({"formats": [{"format": "png", "suffix": 2}]}), "`suffix`"),
+        (json!({"formats": [{"format": "png", "folder": ["a"]}]}), "`folder`"),
+        (json!({"settings": "transparent"}), "`settings`"),
+        (json!({"settings": {"png": "transparent"}}), "`settings.png`"),
+        (json!({"formats": [{"format": "dxf", "suffix": 2}]}), "`suffix`"),
+        (json!({"formats": [{"format": "emf", "folder": 3}]}), "`folder`"),
+        (json!({"formats": [{"format": "hpgl"}], "settings": {"hpgl": 1}}), "`settings.hpgl`"),
+        (json!({"formats": [{"format": "dxf", "selectedOnly": "yes"}]}), "`selectedOnly`"),
+        (json!({"formats": [{"format": "cmx", "useArtboards": 1}]}), "useArtboards"),
+        (json!({"formats": [{"format": "eps", "flattener": 5}]}), "`flattener`"),
+        // The settings of a format are checked without a row of it too.
+        (json!({"formats": [{"format": "png"}], "settings": {"pdf": {"flattener": "high"}}}), "`flattener`"),
+    ] {
+        for (command, p) in [
+            ("document.exportForScreens", p.clone()),
+            ("document.exportPresets.save", json!({"name": "Wrong", "settings": p})),
+            ("assets.settings.set", p.clone()),
+        ] {
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains(want), "{command} {p}: {error}");
+        }
+    }
+    assert_eq!(preset_count(&mut s), presets, "no preset is saved");
+    assert!(s.doc().unwrap().doc.export_settings.is_empty(), "the document keeps no settings");
+    let nulls = json!({"formats": [{"format": null, "suffix": null, "folder": null}], "settings": {"png": null}});
+    assert_eq!(names(&export(&mut s, nulls)), ["Artboard-1.png"]);
+    assert_eq!(names(&export(&mut s, json!({"settings": null}))), ["Artboard-1.png"]);
+}
+
+/// Settings that an older version kept with a value of the wrong type, in a saved export preset or in
+/// the document, still export, with that value left out.
+#[test]
+fn kept_settings_of_the_wrong_type_still_export() {
+    let mut s = session(1);
+    let old = json!({"formats": [{"format": "png", "suffix": 2, "folder": 3}], "settings": {"png": "transparent", "jpg": {"quality": 80}}});
+    let old = old.as_object().unwrap().clone();
+    s.prefs.screen_export_presets.push(crate::cmd::fileio::ScreenExportPreset { name: "Old".into(), settings: old.clone() });
+    assert_eq!(names(&export(&mut s, json!({"exportPreset": "Old"}))), ["Artboard-1.png"]);
+    let error = s.execute("document.exportForScreens", &json!({"exportPreset": "Old", "settings": {"png": 1}})).unwrap_err().to_string();
+    assert!(error.contains("`settings.png`"), "{error}");
+    let read = json!({"formats": [{"format": "png"}], "settings": {"jpg": {"quality": 80}}});
+    let error = s.execute("document.exportPresets.export", &json!({"path": 5})).unwrap_err().to_string();
+    assert!(error.contains("`path` must be a string"), "{error}");
+    let exported = s.execute("document.exportPresets.export", &json!({"path": null})).unwrap();
+    let file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    assert_eq!(file["presets"][0]["settings"], read);
+    let legacy_file = json!({"format": "vcexportpresets", "presets": [{"name": "Imported", "settings": old}]}).to_string();
+    let imported = s.execute("document.exportPresets.import", &json!({"data": legacy_file})).unwrap();
+    assert_eq!(imported["imported"], json!(["Imported"]));
+    assert_eq!(&s.prefs.screen_export_presets[1].settings, read.as_object().unwrap());
+    assert_eq!(names(&export(&mut s, json!({"exportPreset": "Imported"}))), ["Artboard-1.png"]);
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).export_settings = old;
+    assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap()["settings"], read);
+    s.execute("assets.settings.set", &json!({"prefix": "p-"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings["settings"], read["settings"]);
+}
+
+/// Options of a row and of a format's settings that are kept with a value of the wrong type are left out: EPS
+/// transparency flattening and the choices of a drawing.
+#[test]
+fn kept_row_options_of_the_wrong_type_still_export() {
+    for (format, wrong, file) in
+        [("eps", json!({"flattener": 5}), "Artboard-1.eps"), ("dxf", json!({"useArtboards": "all", "selectedOnly": 1}), "Artboard-1.dxf")]
+    {
+        let mut row = wrong.clone();
+        row["format"] = json!(format);
+        let old = json!({"formats": [row], "settings": {format: wrong}});
+        let mut s = session(1);
+        s.prefs.screen_export_presets.push(crate::cmd::fileio::ScreenExportPreset { name: "Old".into(), settings: old.as_object().unwrap().clone() });
+        assert_eq!(names(&export(&mut s, json!({"exportPreset": "Old"}))), [file]);
+        let st = s.doc_mut().unwrap();
+        std::sync::Arc::make_mut(&mut st.doc).export_settings = old.as_object().unwrap().clone();
+        let read = json!({"formats": [{"format": format}], "settings": {format: {}}});
+        assert_eq!(s.execute("document.exportSettings", &json!({})).unwrap()["settings"], read, "{format}");
+    }
+}
+
+/// The import of an export presets file leaves out a `flattener` that older versions did not read, and refuses the
+/// options of a drawing that they refused too, without adding any preset of the file.
+#[test]
+fn an_import_refuses_drawing_options_of_the_wrong_type() {
+    let mut s = session(1);
+    let file = |rows: Value| {
+        let presets = json!([{"name": "Good", "settings": {}}, {"name": "Other", "settings": {"formats": rows}}]);
+        json!({"data": json!({"format": "vcexportpresets", "presets": presets}).to_string()})
+    };
+    for (row, key) in
+        [(json!({"format": "dxf", "selectedOnly": "yes"}), "`selectedOnly`"), (json!({"format": "cmx", "useArtboards": 1}), "useArtboards")]
+    {
+        let error = s.execute("document.exportPresets.import", &file(json!([row]))).unwrap_err().to_string();
+        assert!(error.contains("`Other`") && error.contains(key), "{error}");
+        assert_eq!(s.prefs.screen_export_presets.len(), 0, "{row}");
+    }
+    s.execute("document.exportPresets.import", &file(json!([{"format": "eps", "flattener": 5}]))).unwrap();
+    assert_eq!(s.prefs.screen_export_presets[1].settings, *json!({"formats": [{"format": "eps"}]}).as_object().unwrap());
+}
+
+/// A saved step plays without the row values that are refused now, as it did when it was recorded.
+#[test]
+fn a_saved_export_step_plays_without_values_of_the_wrong_type() {
+    let mut s = session(1);
+    for (step, file) in [
+        (json!({"formats": [{"format": "png", "suffix": 2, "folder": 3}], "settings": {"png": "transparent"}}), "Artboard-1.png"),
+        (json!({"formats": [{"format": 5}], "settings": "transparent"}), "Artboard-1.png"),
+        (json!({"formats": [{"format": "eps", "flattener": 5}]}), "Artboard-1.eps"),
+    ] {
+        let live = s.execute("document.exportForScreens", &step);
+        assert!(matches!(live, Err(EngineError::BadParams { .. })), "{step}");
+        assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), [file], "{step}");
+    }
+    // PNG does not read `flattener`, but it still makes the second row a file of its own.
+    let step = json!({"formats": [{"format": "png"}, {"format": "png", "flattener": 5}]});
+    let live = names(&export(&mut s, step.clone()));
+    assert_eq!(live.len(), 2, "{live:?}");
+    assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), live);
+}
+
+/// An EPS or PDF row of a saved step whose `flattener` has the wrong type is a file of its own, as when the
+/// step was recorded. Rows with the same value, from the row or from the format's settings, are one file.
+#[test]
+fn a_flattener_of_the_wrong_type_in_a_saved_step_still_tells_two_rows_apart() {
+    let mut s = session(1);
+    for format in ["eps", "pdf"] {
+        let plain = json!({"format": format});
+        let wrong = json!({"format": format, "flattener": 5});
+        let settings = json!({format: {"flattener": 5}});
+        let object = json!({format: {"flattener": {"balance": 0}}});
+        for (step, files) in [
+            (json!({"formats": [plain, wrong]}), 2),
+            (json!({"formats": [wrong, {"format": format, "flattener": "high"}]}), 2),
+            (json!({"formats": [plain, wrong], "settings": object}), 2),
+            (json!({"formats": [wrong, wrong]}), 1),
+            (json!({"formats": [plain, wrong], "settings": settings}), 1),
+        ] {
+            assert!(matches!(s.execute("document.exportForScreens", &step), Err(EngineError::BadParams { .. })), "{step}");
+            let expected = [format!("Artboard-1.{format}"), format!("Artboard-1-2.{format}")];
+            assert_eq!(names(&s.replay("document.exportForScreens", &step).unwrap()), expected[..files], "{step}");
+        }
+        let live = export(&mut s, json!({"formats": [plain, plain]}));
+        assert_eq!(names(&live), [format!("Artboard-1.{format}")]);
+    }
+}
+
+/// A null among the format settings of a saved export preset leaves the document's own settings of that
+/// format as they are.
+#[test]
+fn a_presets_null_format_settings_keep_the_documents_own() {
+    let mut s = session(1);
+    s.execute("document.exportPresets.save", &json!({"name": "Null", "settings": {"formats": [{"format": "png"}], "settings": {"png": null}}}))
+        .unwrap();
+    s.execute("assets.settings.set", &json!({"settings": {"png": {"background": "black"}}})).unwrap();
+    s.execute("assets.settings.set", &json!({"exportPreset": "Null"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings["settings"], json!({"png": {"background": "black"}}));
 }
 
 #[test]
@@ -1342,6 +1598,47 @@ fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
     assert_eq!(size(png), (167, 125), "the 40 × 30 pt artboard at 300 ppi");
     let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
     assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
+}
+
+/// The displayed scale and the pixel dimensions can agree while raster resolution metadata differs.
+#[test]
+fn distinct_exact_ppi_rows_keep_metadata_even_with_equal_pixel_dimensions() {
+    let mut s = session(1);
+    let p = json!({"formats": [
+        {"format": "png", "ppi": 74.0},
+        {"format": "png", "scale": "74.02ppi"},
+        {"format": "png", "scale": "74ppi"}
+    ]});
+    let expected = ["Artboard-1@1.028x.png", "Artboard-1@1.028x-2.png"];
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), expected);
+    let r = export(&mut s, p);
+    assert_eq!(names(&r), expected);
+    let f = files(&r);
+    for (_, png) in &f {
+        assert_eq!(size(png), (41, 31));
+    }
+    let ppm = |png: &[u8]| {
+        let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
+        (vectorcraft_doc::ppi::pixels_per_metre(x), vectorcraft_doc::ppi::pixels_per_metre(y))
+    };
+    assert_eq!(ppm(&f[0].1), (2913, 2913));
+    assert_eq!(ppm(&f[1].1), (2914, 2914));
+}
+
+/// Open Location set on its own keeps the last export's folder per format, and an asset export then writes into it. One
+/// that turns Create Sub-folders off itself writes no folder.
+#[test]
+fn an_asset_export_keeps_a_saved_folder_per_format() {
+    let mut s = session(1);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("assets.add", &json!({"multiple": false})).unwrap();
+    s.keep_screen_export(json!({"folders": "format", "subfolders": false, "formats": []}).as_object().cloned().unwrap());
+    s.execute("assets.settings.set", &json!({"openLocation": false})).unwrap();
+    let mut name = |params: Value| files(&s.execute("assets.export", &params).unwrap())[0].0.clone();
+    let sorted = name(json!({"formats": [{"format": "svg"}]}));
+    let flat = name(json!({"formats": [{"format": "svg"}], "subfolders": false}));
+    assert_eq!(sorted, format!("svg/{flat}"));
+    assert!(!flat.contains('/'), "{flat}");
 }
 
 /// The Asset Export panel's export notes the options of its request, not those of the settings

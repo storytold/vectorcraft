@@ -8,14 +8,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Rect};
+use craft_geom::{Point, Rect};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, cms};
-use vectorcraft_doc::open_fills::fills_only_closed;
+use vectorcraft_doc::open_fills::{fills_nothing, fills_only_closed};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, StrokeLayer,
-    SymbolBoxes, TextObject, TextRun,
+    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, PlacedDocument, SliceKind, SliceOptions, SliceSource,
+    StrokeLayer, SymbolBoxes, TextObject, TextRun,
 };
 
 use super::jpeg::{self, ColorModel};
@@ -479,7 +479,11 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile);
+        let boxes = doc
+            .symbol_boxes()
+            .with_brush_check(vectorcraft_brush::is_brush)
+            .with_drawn_tiles(vectorcraft_brush::drawn_tile)
+            .with_drawn_files(draws_file);
         let brushes = BrushBlends::default();
         let symbols = blending_symbols(doc, &boxes, &brushes);
         let mut parts = Parts {
@@ -533,8 +537,8 @@ const SLICES: u16 = 1050;
 /// The image resource that holds the XMP packet, as UTF-8 (ISO 16684-3).
 const XMP: u16 = 1060;
 
-/// The most slices one file holds (as many as `document.open` reads).
-pub(crate) const MAX_SLICES: usize = 10_000;
+/// The most slices one file holds in the web app (as many as `document.open` reads there).
+const MAX_SLICES: usize = 10_000;
 
 /// The longest text of a slice, in UTF-16 units (as long as `document.open` reads).
 pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
@@ -548,8 +552,9 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
 /// rectangle and options. Auto slices aren't written; a reader lays them out again. An HTML Text
 /// slice is written as No Image with its type's text as HTML. Text alignment is written as the
-/// default. An error when a slice's bounds aren't finite, or there are more than [`MAX_SLICES`]
-/// slices, a text longer than [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]).
+/// default. An error when a slice's bounds aren't finite, or there is a text longer than
+/// [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]), and in the web app for more than
+/// [`MAX_SLICES`] slices.
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
@@ -590,7 +595,7 @@ fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Resul
     if found.is_empty() {
         return Ok(None);
     }
-    if found.len() > MAX_SLICES {
+    if cfg!(target_family = "wasm") && found.len() > MAX_SLICES {
         let count = found.len();
         return Err(format!("the document has {count} slices, more than the {MAX_SLICES} a PSD file holds"));
     }
@@ -652,7 +657,7 @@ fn html_text(n: &Node) -> String {
     let NodeKind::Text(t) = &n.kind else { return String::new() };
     t.plain_text()
         .replace("\r\n", "\n")
-        .split(['\n', '\r', '\u{2029}'])
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map(|l| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
         .collect::<Vec<_>>()
         .join("<br>")
@@ -724,8 +729,9 @@ struct Parts<'a> {
 pub struct LayerReport {
     /// The objects whose pixels no longer blend with the layers below them.
     pub lost: Vec<LostBlend>,
-    /// The art that the records draw, bottom first, each part visible as its record draws it (a
-    /// hidden layer's record holds its pixels) and holding the hidden objects its pixels leave out.
+    /// The art that the records draw, bottom first, each part visible and at full opacity as its record
+    /// draws it (the record of a hidden or see-through layer holds its pixels) and holding the hidden
+    /// objects its pixels leave out.
     /// The merged image draws the visible art of the document besides.
     pub art: Vec<Arc<Node>>,
 }
@@ -817,9 +823,10 @@ impl Parts<'_> {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
+        let _kept = (!n.visible).then(vectorcraft_doc::placed_document::KeptReads::begin);
         if !n.visible {
             // The merged image doesn't draw it, so the files placed in it are read here, before what
-            // blends in it is measured ([`Self::over`]).
+            // blends in it is measured ([`Self::over`]), and stay read for that.
             self.base.layers = vec![Arc::new(Node { visible: true, ..n.clone() })];
             crate::placed_document::read_drawn_files(&super::template_sublayers_drawn(&self.base));
         }
@@ -977,9 +984,10 @@ impl Parts<'_> {
 
     /// `n` drawn alone, visible, at full opacity in normal blending (its record carries those).
     fn draw(&mut self, n: &Node) -> Record {
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         let name = n.display_name();
         let mut part = n.clone();
-        self.art.push(Arc::new(Node { visible: true, ..n.clone() }));
+        self.art.push(Arc::new(Node { visible: true, opacity: 1.0, ..n.clone() }));
         (part.visible, part.opacity, part.blend) = (true, 1.0, BlendMode::Normal);
         let layer = if part.is_layer() {
             part
@@ -996,7 +1004,9 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         // `base` is drawn as it is held.
-        let bounds = if whole { Some(self.canvas()) } else { super::read_output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
+        // The layer is cropped to the pixels it paints, so bounds that hold more are not approximate.
+        let read = || super::without_opened_sizes(|| super::read_output_bounds_as_held(&self.base));
+        let bounds = if whole { Some(self.canvas()) } else { read().and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);
@@ -1152,6 +1162,13 @@ impl BrushBlends {
     }
 }
 
+/// Whether the layers show placed document `p` of `doc`, which is placed in `depth` files, with the art
+/// of its file. A file that cannot be read is drawn as its saved preview, a picture, or not at all.
+fn draws_file(doc: &Document, p: &PlacedDocument, depth: usize) -> bool {
+    let art = doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, depth));
+    matches!(art, Some(ExactPlacedArt::Document { saved_preview: false, .. }))
+}
+
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
 /// already written.
 fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
@@ -1203,18 +1220,61 @@ fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
 /// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
 /// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
 /// effect builds its own. A fill that Don't Fill Open Paths limits to closed subpaths
-/// ([`fills_only_closed`]) needs one among the members.
+/// ([`fills_only_closed`]) needs one in the art it paints ([`paints_closed_shape`]).
 fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
     if effects::has_solid(n) || effects::has_revolve(n) {
         return true;
     }
-    let closed = |(path, _): &(PathData, _)| path.subpaths.iter().any(|sp| sp.closed);
-    if fills_only_closed(i) && !effects::member_shapes(Some(doc), n).iter().any(closed) {
-        return false;
+    if fills_only_closed(i) {
+        return paints_closed_shape(doc, n, i);
     }
     let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
     let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
     effects::member_shapes(Some(doc), art.as_ref().unwrap_or(n)).iter().any(|(path, _)| !path.is_empty())
+}
+
+/// Does fill `i` of layer or group `n`, limited to closed subpaths, paint one? The evaluation of `n`
+/// tells which subpaths count: a member that a Pathfinder effect of its own closes does, and an open one
+/// that a geometry effect closes afterward does not. When a generation limit refuses the evaluation,
+/// each closed member counts.
+fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
+    // Art whose subpaths are settled no longer has the limit on its fill.
+    let paints = |c: &Node| c.appearance.items.iter().any(|i| !fills_nothing(c, i)) && c.geometric_bounds().is_some();
+    painted_art_has(doc, n, i, &paints)
+        .unwrap_or_else(|| effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed)))
+}
+
+/// Does `holds` hold for an object of the art that fill or stroke `i` of layer or group `n` paints? `None`
+/// when a generation limit refuses that art.
+fn painted_art_has(doc: &Document, n: &Node, i: &AppearanceItem, holds: &dyn Fn(&Node) -> bool) -> Option<bool> {
+    let mut own = n.clone();
+    own.appearance.items = vec![i.clone()];
+    own.appearance.contents_index = None;
+    let art = effects::evaluate_container(Some(doc), &own)?;
+    let mut found = false;
+    effects::each_own_paint_art_in(Some(doc), &own, &art, &mut |_, painted| painted.walk(&mut |c| found = found || holds(c)));
+    Some(found)
+}
+
+/// Does the brush art of a stroke that layer or group `n` paints its members with blend with what is below `n`?
+/// The strokes are looked at in the art that `n` paints with them: a translucent one over several shapes is a
+/// translucent group of opaque strokes there, whose brush art still blends. That art is made only for a brush
+/// that has blending tiles. Every tile counts for a 3D effect, which builds shapes of its own, and when a
+/// generation limit refuses the art.
+fn own_brush_blends(n: &Node, by: Blending) -> bool {
+    let Some(brushes) = by.brushes else { return false };
+    n.appearance.items.iter().any(|i| {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        let draws = s.blend == BlendMode::Normal && s.opacity > 0.0 && effects::paints(i);
+        if !draws || !brushes.stroke_blends(s, by, BrushPath::Changed) {
+            return false;
+        }
+        if effects::has_solid(n) || effects::has_revolve(n) {
+            return true;
+        }
+        let blends = |c: &Node| brush_blends(&c.appearance, by, BrushPath::Temporary(c));
+        painted_art_has(by.doc, n, i, &blends).unwrap_or(true)
+    })
 }
 
 /// Does fill or stroke `i` of `n` paint in a blend mode, given a shape? One with no paint or at no
@@ -1229,7 +1289,8 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 /// renderer paints counts:
 /// - The fills and strokes of paths, compound paths and type paint them, and those of a type path
 ///   paint the path.
-/// - Those of a layer or group paint the shapes in it ([`has_shape`]).
+/// - Those of a layer or group paint the shapes in it ([`has_shape`], and [`own_brush_blends`] for the
+///   brushes of its strokes).
 /// - Those of an image paint only with an effect that gives them a shape.
 /// - Those of a symbol instance only stain its art, and other live objects don't draw theirs.
 ///
@@ -1253,14 +1314,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
                 || n.type_path_shape().is_some_and(type_path)
                 || inline_blends(t, by)
         }
-        NodeKind::PlacedDocument(p) => {
-            // A file that is not read is drawn as its saved preview, a picture, or not at all.
-            let read = || match by.doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, 0)) {
-                Some(ExactPlacedArt::Document { saved_preview, .. }) => !saved_preview,
-                _ => false,
-            };
-            (by.boxes.document().mounted_placement(p).is_some() || read()) && by.boxes.shown_art_blends(n)
-        }
+        NodeKind::PlacedDocument(_) => by.boxes.shown_art_blends(n),
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => by.symbols.contains(symbol) || by.boxes.overrides_blend(n, symbol),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
@@ -1268,9 +1322,10 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             // as one area in its own fills and strokes, unless they are too many to combine.
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
-            let by = by.in_group(n);
+            let (outer, by) = (by, by.in_group(n));
             members.any(|c| inside(c, by)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
-                || items().any(|i| effects::paints(i) && has_shape(by.doc, n, i))
+                || items().any(|i| effects::draws(i) && has_shape(by.doc, n, i))
+                || own_brush_blends(n, outer)
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => {
@@ -1312,7 +1367,7 @@ fn inline_blends(t: &TextObject, by: Blending) -> bool {
     let mut placed = by.placed.borrow_mut();
     let runs = placed.entry(std::ptr::from_ref(t)).or_insert_with(|| {
         let t = by.doc.inline_resolved(t);
-        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.iter().map(|g| g.run).collect()
+        vectorcraft_text::laid_out(&t).inlines.iter().map(|g| g.run).collect()
     });
     runs.iter().any(|run| t.runs.get(*run).is_some_and(blends))
 }

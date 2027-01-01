@@ -10,7 +10,7 @@ mod tests {
 
     include!("../../../../engine/src/tests/support/cmd/live/mesh/tests.rs");
 
-    /// Making a mesh from untagged pixels keeps their displayed color and opacity,
+    /// Making a mesh from pixels marked as sRGB keeps their displayed color and opacity,
     /// even when the document stores RGB colors in a wider working space.
     #[test]
     fn image_mesh_preserves_display_rgb_in_working_space() {
@@ -21,6 +21,7 @@ mod tests {
         }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
+        let png = vectorcraft_render::encode::png::with_srgb(png);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
             cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
@@ -32,7 +33,7 @@ mod tests {
                 let id = before.selection.objects[0];
                 let n = before.doc.node(id).unwrap();
                 let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
-                assert!(before.doc.images[&im.key].grid_samples_with_profile(1, 1).unwrap().1.is_none(), "untagged source");
+                assert!(before.doc.images[&im.key].grid_samples_with_profile(1, 1).unwrap().1.is_none(), "no profile");
                 let bounds = n.geometric_bounds().unwrap();
                 let undo = before.history.undo.len();
                 if profile == cms::PROPHOTO_RGB {
@@ -61,11 +62,17 @@ mod tests {
 
     #[test]
     fn image_mesh_preserves_tagged_working_rgb() {
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_tagged_working_rgb") {
+            return;
+        }
         image_mesh_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
     }
 
     #[test]
     fn image_mesh_uses_displayed_colors_of_other_rgb_profiles() {
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_uses_displayed_colors_of_other_rgb_profiles") {
+            return;
+        }
         image_mesh_tagged_rgb(vectorcraft_color::cms::SRGB);
         image_mesh_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
     }
@@ -110,9 +117,6 @@ mod tests {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
-        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_tagged_working_rgb") {
-            return;
-        }
         let [r, g, b] = TAGGED_INK;
         let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
         let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
@@ -173,7 +177,7 @@ mod tests {
     #[test]
     fn both_expand_commands_keep_the_mesh_groups_object_attributes() {
         let plane = vectorcraft_doc::PerspectiveAttachment::new("right", 5.0);
-        let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
+        let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: false };
         for command in ["object.expand", "object.mesh.expand"] {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200}));

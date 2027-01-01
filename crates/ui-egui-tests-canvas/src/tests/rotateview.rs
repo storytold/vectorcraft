@@ -117,9 +117,11 @@ fn control_rotate_view_keeps_press_coordinates_and_shift_snapping_across_request
     for _ in 0..2 {
         send(&mut app, &ctx, "ui.pointer", json!({"mods": {"shift": true}, "events": [{"kind": "drag", "x": x, "y": y}]}));
         assert_eq!(app.view().unwrap().rotation, 45.0, "the same document point does not turn again as the view changes");
+        // A `leave`, which needs no position, keeps the press.
+        send(&mut app, &ctx, "ui.pointer", json!({"events": [{"kind": "leave"}]}));
     }
-    // Null `mods` keep the default, as an omitted value does.
-    send(&mut app, &ctx, "ui.pointer", json!({"mods": null, "events": [{"kind": "up", "x": x, "y": y, "mods": null}]}));
+    // Null `mods` and `space` keep the default, as an omitted value does.
+    send(&mut app, &ctx, "ui.pointer", json!({"mods": null, "events": [{"kind": "up", "x": x, "y": y, "mods": null, "space": null}]}));
     assert_eq!(app.view().unwrap().rotation, 45.0);
 }
 
@@ -256,6 +258,22 @@ fn rotate_view_without_an_angle_asks_for_one() {
     menus::invoke(&mut empty, "view.rotate", json!({}));
     assert!(!empty.any_dialog_open());
     assert_eq!(empty.ui.status, "no document");
+}
+
+/// A shortcut given to Rotate View without an angle opens its dialog with the view's angle filled in, and the view
+/// keeps that angle.
+#[test]
+fn a_bare_rotate_view_shortcut_opens_the_dialog_at_the_current_angle() {
+    let mut w = Window::new();
+    let angle = 30.0;
+    w.app.run("view.rotate", json!({ "angle": angle })).unwrap();
+    w.app.run("shortcuts.set", json!({"id": "view.rotate", "shortcut": "F11", "force": true})).unwrap();
+    w.after(0.0, vec![]);
+    w.after(0.0, key(egui::Key::F11, false));
+    w.after(0.0, vec![]);
+    let dialog = super::picks::open_dialogs(&w.app).pop().expect("the Rotate View dialog");
+    assert_eq!(dialog.fields.expect("Rotate View fields")["angle"].as_f64(), Some(angle));
+    assert_eq!(w.rotation(), angle);
 }
 
 /// Selects the object `id` alone and turns it by `angle` degrees.

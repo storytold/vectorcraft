@@ -1,9 +1,11 @@
-use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
+use super::run::{normalize_panel, opt_bool, opt_text, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
+use crate::panels::action_studio;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
+use std::sync::Arc;
 
 /// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
 /// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
@@ -81,6 +83,11 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(option) = super::smart_guides::option(id) => option.is_on(&app.session.prefs),
         // With no set named, as on a toolbar button, the command asks for one and has no check.
         super::smart_guides::ANGLES if p.get("angles").is_some() => super::smart_guides::is_angle_set(&app.session.prefs, p),
+        id if p.get("angle").is_some()
+            && let Some(step) = super::smart_guides::step(id) =>
+        {
+            super::smart_guides::is_step(&app.session.prefs, step, p)
+        }
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
@@ -91,8 +98,10 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Object › Align's Align To items: the choice the Align panel shows.
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
+        "window.statusBar" => app.ui.status_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
+        super::window_menu::ONE_LIST => app.session.prefs.window_panels_in_one_list,
         crate::application_frame::FRAME => app.ui.application_frame,
         // With the frame on, the bar is part of the window.
         crate::application_frame::BAR => app.ui.application_frame || app.ui.application_bar,
@@ -200,9 +209,10 @@ fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
-/// Fonts… and Type › Kinsoku Shori Settings….
+/// Fonts…, Type › Kinsoku Shori Settings… and Type › Mojikumi Settings….
 fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
-    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND].contains(&id) && !app.session.prefs.show_east_asian_options
+    [crate::dialogs::composite_fonts::COMMAND, crate::dialogs::kinsoku_sets::COMMAND, crate::dialogs::mojikumi_sets::COMMAND].contains(&id)
+        && !app.session.prefs.show_east_asian_options
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
@@ -222,11 +232,13 @@ pub(crate) fn shown_state_with(
     why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
 ) -> Option<(bool, Option<bool>)> {
     let en = why_off(id).is_none()
+        && (id != crate::dialogs::guide_grid::CMD || guide_grid_opens(app))
         && (id != "ui.menuDialog"
-            || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
-                why_off("addon.arrange.artboardGuides").is_none()
-            } else {
-                app.session.active().is_some_and(|d| !d.selection.is_empty())
+            || match opt_text(p, "command") {
+                Err(_) => false,
+                Ok(Some("addon.arrange.artboardGuides")) => why_off("addon.arrange.artboardGuides").is_none(),
+                Ok(Some(crate::dialogs::guide_grid::CMD)) => guide_grid_opens(app),
+                Ok(_) => app.session.active().is_some_and(|d| !d.selection.is_empty()),
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && !super::snapping_presets::is_status(id, p)
@@ -261,9 +273,33 @@ pub fn shortcut_of(app: &VectorcraftApp, key: &str) -> Option<Chord> {
     command_shortcuts(app)(&crate::keymap::command_of(key))
 }
 
+/// Every shortcut of entry `key`, as its hover text lists them: the one [`shortcut_of`] gives, then the others. Empty
+/// before the window's first frame.
+pub(crate) fn all_shortcuts_of(app: &VectorcraftApp, key: &str) -> Arc<[Chord]> {
+    command_chords(app)(&crate::keymap::command_of(key))
+}
+
+/// `name` with every shortcut of command `id`, for the hover text of a button that runs it.
+pub(crate) fn name_with_keys(app: &VectorcraftApp, name: &str, id: &str) -> String {
+    crate::keymap::with_keys(name, &all_shortcuts_of(app, id))
+}
+
+/// The hover text of a button named `name` that runs `command` and explains it with `help`: `help` alone while the
+/// command has no shortcut, else the name with every shortcut on a line above it.
+pub(crate) fn help_with_keys(app: &VectorcraftApp, name: &str, help: &str, command: &CommandRef) -> String {
+    let chords = command_chords(app)(command);
+    if chords.is_empty() { help.to_owned() } else { format!("{}\n{help}", crate::keymap::with_keys(name, &chords)) }
+}
+
 /// The shortcut each command shows, as [`shortcut_of`] reads it, for a caller that asks for many: the
 /// keymap is read once. `None` for every command before the window's first frame.
 pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Option<Chord> + '_ {
+    let chords = command_chords(app);
+    move |command| chords(command).first().copied()
+}
+
+/// Every shortcut of each command, as [`all_shortcuts_of`] lists them; the keymap is read once.
+pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Arc<[Chord]> + '_ {
     let ctx = app.ui_ctx.as_ref();
     let window = ctx.and_then(commands::keymap);
     // The window's keymap takes a change of the set (`shortcuts.set`) from its next frame; the set is read until then.
@@ -277,10 +313,10 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         Some(keymap)
     });
     move |command| {
-        let ctx = ctx.filter(|_| window.is_some())?;
+        let Some(ctx) = ctx.filter(|_| window.is_some()) else { return Arc::default() };
         match &pending {
-            None => commands::chord(ctx, command),
-            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
+            None => commands::chords(ctx, command),
+            Some(keymap) => keymap.shown_chords(command),
         }
     }
 }
@@ -308,6 +344,11 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
     shown_document(app).is_some()
+}
+
+/// Whether the Guide Grid dialog can open: a document shows, and Trim View does not hide its guides.
+fn guide_grid_opens(app: &VectorcraftApp) -> bool {
+    document_shown(app) && !app.ui.view.trim_view
 }
 
 /// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
@@ -401,7 +442,7 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 /// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
 pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match vectorcraft_engine::find_command(id) {
-        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        Some(c) if home_covers_document(app) => c.offered(&app.session).is_ok(),
         _ => enabled(app, id),
     }
 }
@@ -452,8 +493,12 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if id == "path.join" {
         return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
     }
+    // The paired export needs a native folder picker. Engine commands return before ui_enabled.
+    if cfg!(target_arch = "wasm32") && id == crate::dialogs::paired_pdf::CMD {
+        return Some(None);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
-        return match (c.enabled)(&app.session) {
+        return match c.offered(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
                 let has_graph = *graph_selection.get_or_insert_with(|| {
                     #[cfg(test)]
@@ -471,6 +516,9 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     }
     if id == "ui.expandDialog" {
         return expand_dialog_off(app);
+    }
+    if id == action_studio::REPLAY && document_shown(app) {
+        return action_studio::replay_off_reason(app).map(Some);
     }
     (!ui_enabled(app, id, || document_shown(app))).then_some(None)
 }
@@ -507,7 +555,9 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" | action_studio::OPEN_PANEL => app.ui.screen_mode < 3,
+        action_studio::PLAY_ENTRY => document_shown() && !action_studio::still_playing(app),
+        action_studio::REPLAY | action_studio::TOGGLE_RECORDING | action_studio::LIMIT => document_shown(),
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         // Also with no type selected, for new type.
@@ -526,7 +576,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown() && crate::panels::character::text_style(app).is_some()
         }
         id if let Some(v) = crate::panels::align::align_to_command(id) => document_shown() && crate::panels::align::can_choose(app, v),
-        "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
+        "file.reveal" => crate::io::can_reveal(app) && app.session.active().is_some_and(|d| d.path.is_some()),
         // A package that waits for its document's save can be canceled before it runs.
         "file.cancelExport" if crate::io::save::followed(app) => true,
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
@@ -586,7 +636,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
             document_shown()
                 && app.last_pathfinder.as_ref().is_some_and(|op| {
                     let min = crate::panels::pathfinder::minimum_operands(op);
-                    crate::panels::pathfinder::operands(app) >= min
+                    crate::panels::pathfinder::operands_for(app, op) >= min
                 })
         }
         "file.export.pdf" | "ui.savePdfDialog" | "ui.fileInfoDialog" => app.session.active().is_some(),
@@ -642,7 +692,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
-        "type.addSessionFonts" => crate::io::is_web(app),
+        "type.addSessionFonts" | crate::dialogs::added_fonts::COMMAND => crate::io::is_web(app),
         "file.exportSelection" | "file.exportSelectionMultiple" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

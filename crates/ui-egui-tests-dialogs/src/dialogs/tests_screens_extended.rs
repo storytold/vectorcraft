@@ -3,6 +3,7 @@
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
 
+use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::{Value, json};
 
@@ -255,6 +256,249 @@ fn each_folders_mode_writes_its_folders() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Export for Screens open on a document whose layers are, from the front: Hidden (off), Second with a square and the
+/// sublayer Inner with another, and Layer 1 with an ellipse → the dialog, and the ids of Second, Inner and Layer 1.
+fn layered(extended: bool) -> (Panel, [u64; 3]) {
+    let mut panel = panel(extended);
+    let ids = {
+        let app = &mut *panel.app();
+        tests_export::cancel(app);
+        let layer = |app: &mut VectorcraftApp, id: &str, name: &str| app.run(id, json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+        let square = |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 25, "width": 6, "height": 6})).unwrap();
+        let first = app.session.active().unwrap().doc.layers[0].id.0;
+        let second = layer(app, "layer.new", "Second");
+        square(app, 40);
+        let inner = layer(app, "layer.newSublayer", "Inner");
+        app.run("layer.setCurrent", json!({"id": inner})).unwrap();
+        square(app, 50);
+        app.run("layer.setCurrent", json!({"id": second})).unwrap();
+        let hidden = layer(app, "layer.new", "Hidden");
+        square(app, 10);
+        app.run("layer.setProps", json!({"id": hidden, "visible": false})).unwrap();
+        // A layer of a group whose objects are hidden has nothing to export either.
+        let hollow = layer(app, "layer.new", "Hollow");
+        let ids = [20, 28].map(|x| square(app, x)["id"].clone());
+        app.run("object.group", json!({"ids": ids})).unwrap();
+        app.run("object.setProps", json!({"ids": ids, "visible": false})).unwrap();
+        let outline = layer(app, "layer.new", "Mask Only");
+        let art = square(app, 10)["id"].clone();
+        let mask = square(app, 20)["id"].clone();
+        let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        app.session
+            .edit("Leave the clipping path alone", |doc, _| {
+                let group = doc.node_mut(vectorcraft_doc::NodeId(group)).unwrap();
+                let clip = group.clipping_path().unwrap().id;
+                group.children_mut().unwrap().retain(|n| n.id == clip);
+                Ok(())
+            })
+            .unwrap();
+        for (id, name) in [(hollow, "Hollow"), (outline, "Mask Only")] {
+            let e = app.session.execute("document.exportForScreens", &json!({"layers": [id], "formats": [{"format": "png"}]})).unwrap_err();
+            assert!(e.to_string().contains(&format!("layer `{name}` has no art to export")), "{e}");
+        }
+        app.run("file.exportForScreens", json!({})).unwrap();
+        [second, inner, first]
+    };
+    panel.frame();
+    panel.frame();
+    (panel, ids)
+}
+
+/// With More Options, the Layers tab lists the visible layers with art, and OK writes a file of each checked one at the
+/// size of its artboard.
+#[test]
+fn the_layers_tab_writes_a_file_of_each_checked_layer() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    let checked = |fields: Value| [second, inner, first].map(|id| fields["layers"].as_array().unwrap().contains(&json!(id)));
+    assert_eq!(checked(fields(&panel)), [true, false, true], "the layers that are not sublayers are checked");
+    panel.click_role("Layers", Role::TAB);
+    panel.frame();
+    assert_eq!(fields(&panel)["tab"], "layers");
+    for name in ["Second", "Second / Inner", "Layer 1", "Use Artboard Size"] {
+        assert!(panel.shows(name), "{name} shows");
+    }
+    for name in ["Hidden", "Hollow", "Mask Only"] {
+        assert!(!panel.shows(name), "{name} writes no file");
+    }
+    assert!(!panel.shows("Select:"), "Select chooses artboards");
+    let dir = folder("layers");
+    set(&panel, "folder", json!(dir.to_string_lossy()));
+    set(&panel, "folders", json!("none"));
+    set(&panel, "layers", json!([inner, first]));
+    panel.click_role("Use Artboard Size", Role::CHECK_BOX);
+    panel.frame();
+    assert_eq!(fields(&panel)["artboardSize"], true);
+    panel.click("Export Layer");
+    panel.frame();
+    assert_eq!(files_under(&dir), ["Inner.png", "Layer-1.png"]);
+    for name in ["Inner.png", "Layer-1.png"] {
+        let png = std::fs::read(dir.join(name)).unwrap();
+        let decoded = craft_image_codecs::decode(&png).unwrap();
+        assert_eq!(decoded.dimensions(), (60, 40), "{name} has the size of the artboard");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The next window opens on the tab and the setting, with the layers checked anew.
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    let opened = fields(&panel);
+    assert_eq!([&opened["tab"], &opened["artboardSize"]], [&json!("layers"), &json!(true)]);
+    assert_eq!(checked(opened), [true, false, true]);
+    // The checked layers without art are left out, so the others export.
+    let dir = folder("layers-anew");
+    set(&panel, "folder", json!(dir.to_string_lossy()));
+    set(&panel, "folders", json!("none"));
+    panel.frame();
+    panel.click("Export Layer");
+    panel.frame();
+    assert_eq!(files_under(&dir), ["Layer-1.png", "Second.png"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    // Without More Options there is no Layers tab to open on.
+    tests_export::cancel(&mut panel.app());
+    panel.app().run("prefs.set", json!({"key": "exportForScreensExtended", "value": false})).unwrap();
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    assert_eq!(fields(&panel)["tab"], "artboards");
+}
+
+/// Repainting the Layers tab uses its measured rows until the document changes.
+#[test]
+fn the_layers_tab_measures_again_only_after_the_document_changes() {
+    let (mut panel, [second, _, _]) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    set(&panel, "layers", json!([second]));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    let before = vectorcraft_doc::visual_boxes_measured();
+    panel.frame();
+    panel.frame();
+    assert_eq!(vectorcraft_doc::visual_boxes_measured(), before, "a repaint uses the cached layer crops");
+
+    panel.app().run("layer.setProps", json!({"id": second, "visible": false})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("Second"));
+    assert!(!panel.enabled("Export Layer"), "the checked layer became hidden");
+}
+
+/// Clear Selection unchecks the layers, and Export Layer is then off.
+#[test]
+fn clear_selection_unchecks_the_layers() {
+    let (mut panel, _) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    assert!(panel.enabled("Export Layer"));
+    panel.click("Clear Selection");
+    panel.frame();
+    assert_eq!(fields(&panel)["layers"], json!([]));
+    assert!(!panel.enabled("Export Layer"), "nothing is checked");
+}
+
+/// All Layers shows whether every layer, some or none are checked, and a click checks the listed layers or unchecks them
+/// without changing the checked assets.
+#[test]
+fn all_layers_checks_every_layer_or_none() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    assert!(!panel.shows("All Layers"), "the Artboards tab has Select");
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    let assets = fields(&panel)["assets"].clone();
+    assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Mixed), "the sublayer starts unchecked");
+    for (checked, shown) in [(json!([second, inner, first]), true), (json!([]), false)] {
+        panel.click_role("All Layers", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["layers"], checked);
+        assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Same(shown)));
+        assert_eq!(panel.enabled("Export Layer"), shown);
+    }
+    assert_eq!(fields(&panel)["assets"], assets);
+}
+
+/// All Layers, Clear Selection and Select announce how many items are then selected and how many files the export writes.
+#[test]
+fn a_bulk_pick_announces_the_new_counts() {
+    let (mut panel, _) = layered(false);
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    let counts = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        panel.take_said().into_iter().filter(|line| line.contains("Selected: ")).collect::<Vec<_>>()
+    };
+    for (role, name, said) in [
+        (Role::CHECK_BOX, "All Layers", "Selected: 3, Total number of files to export: 3"),
+        (Role::BUTTON, "Clear Selection", "Selected: 0, Total number of files to export: 0"),
+    ] {
+        panel.focus_role(name, role);
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(counts(&mut panel), [said], "{name}");
+        assert!(panel.focused_role(name, role), "{name} keeps the focus");
+    }
+    // Select's All does the same for the artboards.
+    set(&panel, "tab", json!("artboards"));
+    panel.click("Clear Selection");
+    assert_eq!(counts(&mut panel), ["Selected: 0, Total number of files to export: 0"]);
+    panel.click_role("All", Role::RADIO_BUTTON);
+    assert_eq!(counts(&mut panel), ["Selected: 2, Total number of files to export: 2"]);
+}
+
+/// With every layer hidden while the dialog is open, All Layers is unchecked and disabled, although the hidden layers
+/// were checked.
+#[test]
+fn all_layers_is_off_without_layers_to_list() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    set(&panel, "layers", json!([second, inner, first]));
+    panel.frame();
+    assert!(panel.enabled_role("All Layers", Role::CHECK_BOX));
+    for id in [second, first] {
+        panel.app().run("layer.setProps", json!({"id": id, "visible": false})).unwrap();
+    }
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Same(false)));
+    assert!(!panel.enabled_role("All Layers", Role::CHECK_BOX), "there is nothing to check");
+}
+
+/// A drag from All Layers over Use Artboard Size, or back, changes neither.
+#[test]
+fn a_drag_does_not_set_all_layers_with_use_artboard_size() {
+    for extended in [true, false] {
+        let (mut panel, _) = layered(extended);
+        set(&panel, "tab", json!("layers"));
+        set(&panel, "layers", json!([]));
+        panel.frame();
+        panel.frame();
+        let [all, size] = ["All Layers", "Use Artboard Size"].map(|name| panel.rect_role(name, Role::CHECK_BOX));
+        // Each drag ends past the second check box.
+        for (from, to) in [(all.center(), size.center_bottom()), (size.center(), all.center_top())] {
+            let past = (to - from).normalized() * 4.0;
+            panel.drag_hold_between(from, to + past);
+            panel.release();
+            panel.frame();
+            let now = fields(&panel);
+            assert_eq!([&now["layers"], &now["artboardSize"]], [&json!([]), &json!(false)], "more options {extended}: {from:?} to {to:?}");
+        }
+    }
+}
+
+/// Use Artboard Size takes the place of Select on the Assets tab, also without More Options, and a saved preset keeps it.
+#[test]
+fn the_assets_tab_has_use_artboard_size_and_presets_keep_it() {
+    let (mut panel, _) = layered(false);
+    assert!(!panel.shows("Use Artboard Size"), "the Artboards tab has Select");
+    panel
+        .app()
+        .run("document.exportPresets.save", json!({"name": "Framed", "settings": {"formats": [{"format": "png"}], "artboardSize": true}}))
+        .unwrap();
+    set(&panel, "tab", json!("assets"));
+    panel.frame();
+    assert!(panel.shows_role("Use Artboard Size", Role::CHECK_BOX));
+    assert_eq!(fields(&panel)["artboardSize"], false);
+    set(&panel, "exportPreset", json!("Framed"));
+    panel.frame();
+    assert_eq!(fields(&panel)["artboardSize"], true, "the preset turns it on");
 }
 
 /// Insert adds its tokens to the end of the pattern, Start at sets the counter's first value, and the example names
@@ -528,4 +772,77 @@ fn the_preset_list_sets_the_platform_rows() {
     choose(&mut panel, "Preset:", "Custom");
     assert_eq!(fields(&panel)["preset"], "");
     assert_eq!(fields(&panel)["formats"], f["formats"], "Custom keeps the rows");
+}
+
+/// The labels of the options pane share one column, so the controls after them start at one edge, in Format Settings too.
+#[test]
+fn the_controls_of_the_options_pane_start_at_one_edge() {
+    let mut panel = panel(true);
+    set(&panel, "__savePreset", json!("Digital"));
+    let mut lefts = |settings: &str, controls: &[(&str, Role)]| -> Vec<f32> {
+        set(&panel, "__settings", json!(settings));
+        for _ in 0..4 {
+            panel.frame();
+        }
+        controls.iter().map(|(name, role)| panel.rect_role(name, *role).left()).collect()
+    };
+    let options = [("Export Preset:", Role::COMBO_BOX), ("Folders:", Role::COMBO_BOX), ("Preset:", Role::COMBO_BOX), ("Name:", Role::TEXT_INPUT)];
+    let pdf = [("Format:", Role::COMBO_BOX), ("PDF Preset:", Role::COMBO_BOX)];
+    let png = [("Format:", Role::COMBO_BOX), ("Anti-aliasing", Role::COMBO_BOX)];
+    for (settings, controls) in [("", &options[..]), ("pdf", &pdf[..]), ("png", &png[..])] {
+        let lefts = lefts(settings, controls);
+        let first = lefts[0];
+        for left in &lefts[1..] {
+            assert!((left - first).abs() <= 0.5, "{settings:?}: {controls:?} start at {lefts:?}");
+        }
+    }
+}
+
+/// The options stand beside the items in a wide window and under them, inside the window, in a narrow one.
+#[test]
+fn the_options_go_under_the_items_in_a_narrow_window() {
+    let widths = [(1100.0, true), (480.0, false), (420.0, false)];
+    for (extended, (width, beside)) in [true, false].into_iter().flat_map(|extended| widths.map(|at| (extended, at))) {
+        let mut panel = panel(extended);
+        panel.exact_window(egui::vec2(width, 1000.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        let items = panel.rect_role("Filename Pattern", Role::TEXT_INPUT);
+        let (name, role) = if extended { ("Export Preset:", Role::COMBO_BOX) } else { ("Export to:", Role::TEXT_INPUT) };
+        let options = panel.rect_role(name, role);
+        assert!(options.left() >= 0.0 && options.right() <= width, "{options:?} is inside the {width} pt window");
+        assert_eq!(options.left() >= items.right(), beside, "{options:?} beside {items:?} at {width} pt");
+        assert_eq!(options.top() >= items.bottom(), !beside, "{options:?} under {items:?} at {width} pt");
+        let clear = panel.painted_runs("Clear Selection");
+        assert!(clear.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "Clear Selection is whole at {width} pt: {clear:?}");
+        assert!(is_whole(&panel, "Prefix:", Role::TEXT_INPUT), "the Prefix field is whole at {width} pt");
+        let [bleed, fill] = ["Include Bleed", "Include Artboard Fill"].map(|caption| panel.painted(caption)[0].height());
+        assert!((fill - bleed).abs() < 1.0, "Include Artboard Fill is on one line at {width} pt: {fill} and {bleed}");
+    }
+}
+
+/// Whether the control of `role` named `name` shows with no part cut.
+fn is_whole(panel: &Panel, name: &str, role: Role) -> bool {
+    let whole = panel.rect_role(name, role);
+    panel.seen_rect_role(name, role).is_some_and(|seen| (seen.size() - whole.size()).length() < 1.0)
+}
+
+/// In a small window the dialog scrolls down to the last of the options, the Save button of a new preset.
+#[test]
+fn a_small_window_scrolls_to_the_last_option() {
+    for extended in [true, false] {
+        let mut panel = panel(extended);
+        set(&panel, "__savePreset", json!("Digital"));
+        panel.exact_window(egui::vec2(420.0, 360.0));
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(!is_whole(&panel, "Save", Role::BUTTON), "Save is below the window, more options {extended}");
+        panel.reveal("Save");
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert!(is_whole(&panel, "Save", Role::BUTTON), "the dialog scrolls to Save, more options {extended}");
+    }
 }

@@ -5,6 +5,8 @@
 //! Frames are ordinary text objects holding their slice of the story; the document lists the
 //! thread order. After every edit, threads whose frames changed are re-flowed ([`reflow`]).
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, TextKind, TextObject, TextRun, TypeFragment};
@@ -175,7 +177,8 @@ pub(crate) fn story_part<'a>(before: &'a Document, doc: &'a Document, id: NodeId
 
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
-/// frame that is now point type leaves its thread with the text it holds.
+/// frame that is now point type leaves its thread with the text it holds. The frames of a story that
+/// had no text and gets none keep their own character styles ([`own_empty_runs`]).
 pub(crate) fn reflow(before: &Document, doc: &mut Document) {
     // A frame is in one thread, once: a file that lists it again (in its thread or another) would
     // copy its text into the story each time, and write the grown story back for the next thread
@@ -192,6 +195,11 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             (t, lost)
         })
         .collect();
+    // The thread of `before` that each frame was in, listed when a story with no text needs it.
+    let old_threads = std::cell::LazyCell::new(|| {
+        let threads = before.text_threads.iter().enumerate();
+        threads.flat_map(|(i, thread)| thread.iter().map(move |id| (*id, i))).collect::<std::collections::HashMap<NodeId, usize>>()
+    });
     let mut kept = vec![];
     for (thread, lost) in threads {
         let changed = lost || frames_changed(before, doc, &thread);
@@ -213,26 +221,31 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         // The story: live frames' runs, plus the text of frames deleted by this edit.
         let mut story: Vec<TextRun> = vec![];
         let mut sources: Vec<TextObject> = vec![];
+        let mut source_ids = vec![];
         let mut later_wins = vec![];
         let mut earlier_wins = vec![];
         let mut live = vec![];
         for id in &thread {
             if let Some(t) = text_of(doc, *id) {
                 let old = text_of(before, *id);
-                story.extend(t.runs.iter().cloned());
+                let source = story_source(t);
+                story.extend(source.runs.iter().cloned());
                 // A frame whose first paragraph was just restyled gives the paragraph it
                 // shares with the frame before it that style.
                 later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
                 // A frame whose last paragraph was just restyled keeps that style in the
                 // paragraph it shares with the frame after it, even when it is empty.
                 earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
-                sources.push(t.clone());
+                sources.push(source);
+                source_ids.push(*id);
                 live.push(*id);
             } else if let Some(old) = deleted_frame(before, doc, *id) {
-                story.extend(old.runs.iter().cloned());
+                let source = story_source(old);
+                story.extend(source.runs.iter().cloned());
                 later_wins.push(false);
                 earlier_wins.push(false);
-                sources.push(old.clone());
+                sources.push(source);
+                source_ids.push(*id);
             }
         }
         if live.is_empty() {
@@ -244,6 +257,7 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         if styles.holds_chars() {
             story = story_runs(&sources, &paras, styles);
         }
+        let own = own_empty_runs(before, &old_threads, &source_ids, &live, &story);
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
@@ -276,7 +290,9 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
             .collect();
         let refs: Vec<&TextObject> = frames.iter().collect();
         let fragment = TypeFragment { runs: story, paras, ruby: vectorcraft_text::thread::story_ruby(&source_refs) };
-        for (id, (part, lead)) in live.iter().zip(fitted_slices(&refs, &fragment, &[])) {
+        // The type a frame gets from another keeps its patterns and placed gradients where they are on the page.
+        let spaces: Vec<_> = frames.iter().map(|t| t.xf).collect();
+        for (id, (part, lead)) in live.iter().zip(with_own_runs(fitted_slices(&refs, &fragment, &[], (&source_refs, &spaces)), own)) {
             if let Some(t) = text_of(doc, *id)
                 && let Some(next) = fitted_frame(t, part, lead, optical.unwrap_or(t.optical_margin), vertical.unwrap_or(t.vertical))
                 && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
@@ -289,6 +305,66 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
     }
     doc.text_threads = kept;
+}
+
+/// The frame `t` as [`reflow`] takes its text: with no text it has one run, in its first style. A frame without runs
+/// has no style to give the story and stays without.
+fn story_source(t: &TextObject) -> TextObject {
+    let mut t = t.clone();
+    if !t.runs.is_empty() && t.runs.iter().all(|run| run.text.is_empty()) {
+        vectorcraft_text::edit::normalize(&mut t.runs);
+    }
+    t
+}
+
+/// One run for each of `frames`, in its first style, when none of them holds text; else nothing.
+pub(super) fn empty_runs(frames: &[&TextObject]) -> Vec<TextRun> {
+    let run = |t: &&TextObject| t.runs.first().filter(|_| t.runs.iter().all(|run| run.text.is_empty())).cloned();
+    frames.iter().map(run).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+/// The run that each of the `live` frames keeps when [`reflow`] flows a story with no text, whose runs are `story`,
+/// one for each frame of `sources`. The story gives every frame its first style, which would undo an edit that left
+/// frames in different styles as they were. Nothing when an edit emptied the story or linked its frames, and when the
+/// frames had one style in `before`: then they share the first frame's. `old_threads` has the thread of `before` that
+/// each frame was in.
+fn own_empty_runs(
+    before: &Document,
+    old_threads: &impl std::ops::Deref<Target = std::collections::HashMap<NodeId, usize>>,
+    sources: &[NodeId],
+    live: &[NodeId],
+    story: &[TextRun],
+) -> Vec<TextRun> {
+    if story.len() != sources.len() || story.iter().any(|run| !run.text.is_empty()) {
+        return vec![];
+    }
+    let old: Option<Vec<&TextObject>> = sources.iter().map(|id| text_of(before, *id)).collect();
+    let old = empty_runs(&old.unwrap_or_default());
+    if old.windows(2).all(|pair| pair[0] == pair[1]) {
+        return vec![];
+    }
+    let mut was_in = sources.iter().map(|id| old_threads.get(id));
+    let first = was_in.next().flatten();
+    if first.is_none() || was_in.any(|thread| thread != first) {
+        return vec![];
+    }
+    let live: std::collections::HashSet<&NodeId> = live.iter().collect();
+    sources.iter().zip(story).filter(|(id, _)| live.contains(id)).map(|(_, run)| run.clone()).collect()
+}
+
+/// The slices of a story with no text, each with its frame's run of `own` ([`own_empty_runs`], [`empty_runs`]). With
+/// no `own`, the slices as they are.
+pub(super) fn with_own_runs(
+    slices: impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)>,
+    own: Vec<TextRun>,
+) -> impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)> {
+    let mut own = own.into_iter();
+    slices.map(move |(mut part, lead)| {
+        if let Some(run) = own.next() {
+            part.runs = vec![run];
+        }
+        (part, lead)
+    })
 }
 
 /// The runs of the story of `frames`, whose paragraphs have the attributes `paras`. A paragraph that
@@ -350,15 +426,26 @@ pub(super) fn paragraphs_shared(d: &Document, ends: &std::collections::HashMap<N
 
 /// Distribute a story with the target frames' layout settings. `source` holds the neighboring frames
 /// of a longer story that `fragment` is the text of; it is empty when `fragment` is a whole story.
+/// The patterns and placed gradients of the frames `held`, whose text `fragment` is, stay where they
+/// are ([`vectorcraft_text::thread::place_paints`]) in frames placed by `spaces`.
 pub(super) fn fitted_slices(
     frames: &[&TextObject],
     fragment: &TypeFragment,
     source: &[&TextObject],
+    (held, spaces): (&[&TextObject], &[craft_geom::Affine]),
 ) -> impl Iterator<Item = (vectorcraft_text::thread::Slice, Option<char>)> + use<> {
     let first = source.first();
     let place = vectorcraft_text::thread::StoryPlace::of(source);
     let counts = first.map(|t| t.list_counts()).unwrap_or_default();
-    let parts = vectorcraft_text::thread::distribute_fragment(vectorcraft_text::FontDb::global(), frames, fragment, place, counts);
+    let db = vectorcraft_text::FontDb::global();
+    let mut parts = match vectorcraft_text::thread::runs_to_fit(&fragment.runs, held) {
+        Cow::Borrowed(_) => vectorcraft_text::thread::distribute_fragment(db, frames, fragment, place, counts),
+        Cow::Owned(runs) => {
+            let fitted = TypeFragment { runs, paras: fragment.paras.clone(), ruby: fragment.ruby.clone() };
+            vectorcraft_text::thread::distribute_fragment(db, frames, &fitted, place, counts)
+        }
+    };
+    vectorcraft_text::thread::place_paints(&mut parts, &fragment.runs, held, spaces.iter().copied());
     let texts: Vec<String> = parts.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect()).collect();
     let leads = first_para_leads(&texts, &parts.iter().map(|p| p.continues).collect::<Vec<_>>(), first.and_then(|t| t.first_para_lead));
     parts.into_iter().zip(leads)
@@ -401,21 +488,29 @@ pub(super) fn fitted_frame(
     Some(next)
 }
 
-/// Whether `t` holds what only a frame of a thread has: numbered list paragraphs counted before it,
-/// or a first or last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]).
-fn holds_thread_state(t: &TextObject) -> bool {
-    t.list_count != 0 || !t.list_level_counts.is_empty() || t.polytonic_ends != PolytonicEnds::default()
+/// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
+/// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
+/// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
+/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none of
+/// them.
+pub(super) fn holds_frame_state(t: &TextObject) -> bool {
+    t.first_para_continues
+        || t.first_para_lead.is_some()
+        || t.list_count != 0
+        || !t.list_level_counts.is_empty()
+        || t.polytonic_ends != PolytonicEnds::default()
 }
 
-/// Type that is not a frame of a thread is a story of its own: its numbered list paragraphs count
-/// from 1, and only its own text can make a paragraph polytonic Greek. Each such type object with
-/// another [`TextObject::list_count`], [`TextObject::list_level_counts`] or
-/// [`TextObject::polytonic_ends`] (a copy of a frame, a frame taken out of its thread, a frame
-/// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and no
-/// mark, and is laid out again.
+/// Type that is not a frame of a thread is a story of its own: its first paragraph starts in it, its
+/// numbered list paragraphs count from 1, and only its own text can make a paragraph polytonic Greek.
+/// Each such type object that holds the state of a frame ([`holds_frame_state`]: a copy of a frame, a
+/// frame taken out of its thread or moved off an editing layer, a frame converted to point type, which
+/// [`reflow`] takes out of its thread) loses it and is laid out again. The art of a symbol, pattern tile
+/// or opacity mask made of a thread keeps it, also on the layer where it is edited
+/// ([`frames_of_edited_art`]).
 ///
 /// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
-/// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
+/// nodes that changed between `before` and `doc` can hold such state, and only they are looked at;
 /// otherwise every node is.
 pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::Arc<Document>) {
     let mut stale = vec![];
@@ -423,7 +518,7 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
         #[cfg(test)]
         COUNT_VISITS.with(|c| c.set(c.get() + 1));
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -433,21 +528,67 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
     } else {
         doc.walk(visit);
     }
-    let stale = unthreaded(stale, doc);
+    let mut stale = unthreaded(stale, doc);
+    if !stale.is_empty() {
+        let kept = frames_of_edited_art(before, doc);
+        stale.retain(|id| !kept.contains(id));
+    }
     if !stale.is_empty() {
         restart_counts(&stale, std::sync::Arc::make_mut(doc));
     }
 }
 
+/// The layers of `d` that hold the art of a symbol, a pattern tile or an opacity mask while it is edited.
+fn editing_layers(d: &Document) -> impl Iterator<Item = NodeId> {
+    let symbol = d.symbol_edit.as_ref().map(|e| e.layer);
+    let pattern = d.pattern_edit.as_ref().map(|e| e.layer);
+    let mask = d.mask_edit.as_ref().map(|e| e.layer);
+    [symbol, pattern, mask].into_iter().flatten()
+}
+
+/// The area type and type on a path in layer `layer` of `d` that holds what only a frame of a thread has
+/// ([`holds_frame_state`]).
+fn frames_on(d: &Document, layer: NodeId) -> std::collections::HashSet<NodeId> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(layer) = d.node(layer) {
+        layer.walk(&mut |n| {
+            if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_frame_state(t)) {
+                ids.insert(n.id);
+            }
+        });
+    }
+    ids
+}
+
+/// The type on the editing layers of `doc` ([`editing_layers`]) that keeps the state the art has from the
+/// thread it was made of: all of it in the edit that adds the layer, and then the type that had such state
+/// there in `before` without being in a thread. Type converted to point type is left out.
+fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::HashSet<NodeId> {
+    let mut all = std::collections::HashSet::new();
+    for layer in editing_layers(doc) {
+        let mut kept = frames_on(doc, layer);
+        if editing_layers(before).any(|was| was == layer) {
+            let mut had = frames_on(before, layer);
+            for id in before.text_threads.iter().flatten() {
+                had.remove(id);
+            }
+            kept.retain(|id| had.contains(id));
+        }
+        all.extend(kept);
+    }
+    all
+}
+
 /// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
 /// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
 /// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
-/// shapes it gives.
+/// shapes it gives. The type on the editing layers of `doc` ([`frames_on`]) that no thread lists stays as it
+/// is: a file saved during pattern editing holds that layer.
 pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -456,7 +597,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
         return;
     }
     // As in [`reflow`]: a frame counts in its thread's first place only, and a thread with fewer
-    // than two area or path frames left is no thread.
+    // than two area or path frames left is no thread. `seen` gets every frame that a thread lists.
     let mut seen = std::collections::HashSet::new();
     let mut threaded = std::collections::HashSet::new();
     for thread in &doc.text_threads {
@@ -465,7 +606,8 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
             threaded.extend(live);
         }
     }
-    stale.retain(|id| !threaded.contains(id));
+    let edited: std::collections::HashSet<NodeId> = editing_layers(doc).flat_map(|layer| frames_on(doc, layer)).collect();
+    stale.retain(|id| !threaded.contains(id) && (seen.contains(id) || !edited.contains(id)));
     for id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             start_story(t);
@@ -477,8 +619,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
 fn start_story(t: &mut TextObject) {
     t.list_count = 0;
     t.list_level_counts.clear();
-    t.first_para_continues = false;
-    t.first_para_lead = None;
+    t.set_first_para_continues(false);
     t.polytonic_ends = PolytonicEnds::default();
     t.cached_bounds = None;
     t.cached_baselines.clear();
@@ -488,7 +629,7 @@ fn start_story(t: &mut TextObject) {
 /// thread and is not in `threaded` starts its own story and is left unmeasured, as a pasted copy of
 /// it does. The type in opacity-mask art, which gives an object no bounds, stays as it is.
 pub(crate) fn start_unthreaded_stories(n: &mut Node, threaded: &std::collections::HashSet<NodeId>) {
-    let mut stale = |t: &TextObject| t.first_para_continues || holds_thread_state(t);
+    let mut stale = holds_frame_state;
     if !has_text_where(n, &mut stale) {
         return;
     }
@@ -593,14 +734,11 @@ fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
     stale
 }
 
-/// Give each type object of `stale` 0 at every list level and no mark of polytonic Greek from a
-/// thread, and lay it out again.
+/// Make each type object of `stale` the start of a story ([`start_story`]), and lay it out again.
 fn restart_counts(stale: &[NodeId], doc: &mut Document) {
     for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.list_count = 0;
-            t.list_level_counts.clear();
-            t.polytonic_ends = PolytonicEnds::default();
+            start_story(t);
             refresh_bounds(t);
         }
     }
@@ -868,51 +1006,6 @@ pub(crate) fn with_threads(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
-/// The later frames of `doc`'s threads whose story an import gave whole to the first frame, and whose
-/// text space isn't the first frame's (one of them is turned, for example), each with the map from
-/// the first frame's space to its own. A pattern or gradient of the story is placed in the first
-/// frame's space, so [`keep_paint_places`] maps it once the story has flowed ([`reflow`]).
-pub(crate) fn frames_in_other_spaces(doc: &Document) -> Vec<(NodeId, craft_geom::Affine)> {
-    let mut out = vec![];
-    // As in [`reflow`], only a frame's first place in the threads counts.
-    let mut seen = Ids::default();
-    for thread in &doc.text_threads {
-        let frames: Vec<(NodeId, &TextObject)> =
-            thread.iter().filter(|id| seen.insert(**id)).filter_map(|id| Some((*id, text_of(doc, *id)?))).collect();
-        let Some(((_, first), later)) = frames.split_first() else { continue };
-        if later.iter().any(|(_, t)| t.runs.iter().any(|r| !r.text.is_empty())) {
-            continue;
-        }
-        let maps = later.iter().filter(|(_, t)| t.xf != first.xf).map(|(id, t)| (*id, t.xf.inverse() * first.xf));
-        out.extend(maps.filter(|(_, m)| m.is_finite()));
-    }
-    out
-}
-
-/// Keep the patterns and placed gradients of the type of `frames` ([`frames_in_other_spaces`]) where
-/// the document has them, now that their story has flowed into them.
-pub(crate) fn keep_paint_places(doc: &mut Document, frames: &[(NodeId, craft_geom::Affine)]) {
-    use vectorcraft_color::Paint;
-    let placed = |p: &Paint| match p {
-        Paint::Pattern { .. } => true,
-        Paint::Gradient(g) => g.geom.is_some(),
-        _ => false,
-    };
-    for (id, to_frame) in frames {
-        if !text_of(doc, *id).is_some_and(|t| t.runs.iter().any(|r| placed(&r.style.fill) || placed(&r.style.stroke))) {
-            continue;
-        }
-        let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
-        for p in t.runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]).filter(|p| placed(p)) {
-            match p {
-                Paint::Pattern { xf, .. } => *xf = *to_frame * *xf,
-                Paint::Gradient(g) => g.transform(*to_frame),
-                _ => {}
-            }
-        }
-    }
-}
-
 /// Every frame of `d`'s threads with its type, for [`leave_threads`] after an edit that may turn
 /// some of them into other art.
 pub(crate) fn frames(d: &Document) -> Vec<(NodeId, TextObject)> {
@@ -981,7 +1074,7 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         if text_of(d, id).is_some_and(|t| t.first_para_continues != on || t.polytonic_ends != ends)
             && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = on;
+            t.set_first_para_continues(on);
             t.polytonic_ends = ends;
             refresh_bounds(t);
         }
@@ -1065,11 +1158,52 @@ fn take_overflow(d: &mut Document, to: NodeId, from: &TextObject) {
     tail.runs = rest.runs;
     tail.ruby = rest.ruby;
     tail.set_paragraph_styles(rest.paras);
-    if let Some(NodeKind::Text(t)) = d.node_mut(to).map(|n| &mut n.kind) {
-        let head = (**t).clone();
-        t.runs = vectorcraft_text::thread::story(&[&head, &tail]);
-        t.ruby = vectorcraft_text::thread::story_ruby(&[&head, &tail]);
-        t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&[&head, &tail], &[]));
+    // The fonts a file carries for the frame draw this part of its text too.
+    let in_use = !from.file_fonts_in_use().is_empty();
+    tail.file_fonts = tail.file_fonts.filter(|_| in_use);
+    let text = tail.plain_text();
+    if let Some(fonts) = &mut tail.file_fonts {
+        fonts.text = vectorcraft_doc::text::text_hash([text.as_str()]);
+    }
+    if let Some(head) = text_of(d, to).cloned() {
+        hold_story(d, to, &[&head, &tail], head.first_para_continues);
+    }
+}
+
+/// Give frame `id` the text of `parts`, frames of its thread in order, in the fonts that `d` carries
+/// for it ([`super::fileio::in_story_fonts`]). `continues`: whether that text continues a paragraph of
+/// the frames before `parts`.
+fn hold_story(d: &mut Document, id: NodeId, parts: &[&TextObject], continues: bool) {
+    let Some(was) = text_of(d, id) else { return };
+    let mut next = was.clone();
+    next.runs = vectorcraft_text::thread::story_placed(parts, was.xf);
+    next.ruby = vectorcraft_text::thread::story_ruby(parts);
+    next.set_paragraph_styles(vectorcraft_text::thread::story_paras(parts, &[]));
+    next.set_first_para_continues(continues);
+    let mut next = super::fileio::in_story_fonts(d, parts, was, next);
+    refresh_bounds(&mut next);
+    if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+        **t = next;
+    }
+}
+
+/// Take the text out of the frames `ids`, whose thread's story `parts` hold. Typing there has the
+/// attributes at the start of the story, or at its end (`at_end`).
+fn empty_of_story<'a>(d: &mut Document, ids: impl IntoIterator<Item = &'a NodeId>, parts: &[&TextObject], at_end: bool) {
+    let mut runs = parts.iter().flat_map(|t| t.runs.iter().map(move |r| (&r.style, t.xf, !r.text.is_empty())));
+    let first = runs.clone().next();
+    let edge = if at_end { runs.rfind(|(.., has_text)| *has_text) } else { runs.find(|(.., has_text)| *has_text) };
+    let (style, xf) = edge.or(first).map(|(style, xf, _)| (style.clone(), xf)).unwrap_or_default();
+    let mut paras = vectorcraft_text::thread::story_paras(parts, &[]);
+    let para = if at_end { paras.pop() } else { paras.into_iter().next() }.unwrap_or_default();
+    for id in ids {
+        let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
+        let mut style = style.clone();
+        vectorcraft_text::thread::map_paints(&mut style, xf, t.xf);
+        t.runs = vec![TextRun { text: String::new(), style, inline: None }];
+        t.ruby.clear();
+        t.set_all_paras(para.clone());
+        t.set_first_para_continues(false);
         refresh_bounds(t);
     }
 }
@@ -1086,7 +1220,7 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
 fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
-    t.kind = TextKind::Area { frame: path.clone() };
+    t.set_new_frame(path.clone());
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
@@ -1269,6 +1403,7 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.ruby.clear();
     t.set_all_paras(src.para_at(0).clone());
     t.dynamic_text = false;
+    t.fitted = None;
     // Paint is stored in document coordinates even though the frame is in text space.
     let placement = craft_geom::Affine::translate(xf.translation() - src.xf.translation());
     t.transform_type_path_paint(placement, &vectorcraft_doc::Scaling::default());
@@ -1280,6 +1415,8 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
         }
     }
     t.kind = kind;
+    // The frame is new, whichever way the lines of `src` are measured.
+    t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
     t.xf = xf;
     refresh_bounds(&mut t);
     t
@@ -1310,7 +1447,7 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
         if !d.text_threads.iter().any(|t| t.contains(id))
             && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
         }
         touch(d, *id);
     }
@@ -1335,41 +1472,15 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
             if out.is_empty() {
                 continue;
             }
-            let mut story: Vec<TextRun> = vec![];
             let sources: Vec<TextObject> = thread.iter().filter_map(|id| text_of(d, *id).cloned()).collect();
-            for t in &sources {
-                story.extend(t.runs.iter().cloned());
-            }
-            let paras = vectorcraft_text::thread::story_paras(&sources.iter().collect::<Vec<_>>(), &[]);
-            let style = story.first().map(|r| r.style.clone()).unwrap_or_default();
-            let first_para = paras.first().cloned().unwrap_or_default();
-            for id in &out {
-                if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                    t.runs = vec![TextRun { text: String::new(), style: style.clone(), inline: None }];
-                    t.set_all_paras(first_para.clone());
-                    t.first_para_continues = false;
-                    refresh_bounds(t);
-                }
-            }
+            let parts: Vec<&TextObject> = sources.iter().collect();
+            empty_of_story(d, &out, &parts, false);
             // The first frame that stays holds the whole story, and the others none, for the
             // re-flow to share it out among them once.
-            let end_style = story.last().map_or_else(|| style.clone(), |r| r.style.clone());
-            let last_para = paras.last().cloned().unwrap_or_default();
-            for id in keep.iter().skip(1) {
-                if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                    t.runs = vec![TextRun { text: String::new(), style: end_style.clone(), inline: None }];
-                    t.set_all_paras(last_para.clone());
-                }
-            }
-            if let Some(first) = keep.first()
-                && let Some(NodeKind::Text(t)) = d.node_mut(*first).map(|n| &mut n.kind)
-            {
-                vectorcraft_text::edit::normalize(&mut story);
-                t.runs = story;
-                t.set_paragraph_styles(paras);
+            empty_of_story(d, keep.iter().skip(1), &parts, true);
+            if let Some(first) = keep.first() {
                 // It starts the story, also when it is left alone and so out of a thread.
-                t.first_para_continues = false;
-                refresh_bounds(t);
+                hold_story(d, *first, &parts, false);
             }
             d.text_threads[i] = keep;
         }
@@ -1390,7 +1501,7 @@ fn remove(s: &mut Session, _: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
         }
@@ -1419,26 +1530,12 @@ fn break_thread(s: &mut Session, p: &Value) -> Result<Value> {
     let (head, tail) = (thread[..at].to_vec(), thread[at..].to_vec());
     s.edit("Break Thread", |d, _| {
         let sources: Vec<TextObject> = thread.iter().filter_map(|id| text_of(d, *id).cloned()).collect();
-        let mut story: Vec<TextRun> = sources.iter().flat_map(|t| t.runs.iter().cloned()).collect();
-        let paras = vectorcraft_text::thread::story_paras(&sources.iter().collect::<Vec<_>>(), &[]);
-        let end_style = story.last().map(|r| r.style.clone()).unwrap_or_default();
-        let last_para = paras.last().cloned().unwrap_or_default();
+        let parts: Vec<&TextObject> = sources.iter().collect();
         // Every frame but the first holds nothing, for the re-flow to share the story out among
         // the first part's frames once.
-        for id in head.iter().skip(1).chain(&tail) {
-            if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                t.runs = vec![TextRun { text: String::new(), style: end_style.clone(), inline: None }];
-                t.set_all_paras(last_para.clone());
-                t.first_para_continues = false;
-                refresh_bounds(t);
-            }
-        }
-        if let Some(NodeKind::Text(t)) = head.first().and_then(|id| d.node_mut(*id)).map(|n| &mut n.kind) {
-            vectorcraft_text::edit::normalize(&mut story);
-            t.runs = story;
-            t.set_paragraph_styles(paras);
-            t.first_para_continues = false;
-            refresh_bounds(t);
+        empty_of_story(d, head.iter().skip(1).chain(&tail), &parts, true);
+        if let Some(first) = head.first() {
+            hold_story(d, *first, &parts, false);
         }
         if let Some(i) = d.text_threads.iter().position(|t| *t == thread) {
             d.text_threads.splice(i..=i, [head, tail]);
@@ -1519,7 +1616,7 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = tail.first().and_then(|f| d.node_mut(*f)).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
             Ok(())

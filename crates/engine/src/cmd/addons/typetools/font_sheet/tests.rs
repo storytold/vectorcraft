@@ -358,6 +358,18 @@ fn coverage_checks_the_capitals_small_caps_draws() {
 }
 
 #[test]
+fn coverage_uses_composed_letters_in_the_sample() {
+    const FAMILY: &str = "Composed Sheet Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "ComposedSheetTest-Regular", "eé").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let mut s = session();
+    for (text, fallback) in [("e\u{301}", json!([])), ("e\u{302}", json!([FAMILY]))] {
+        let r = s.execute(COMMAND, &json!({"families": [FAMILY], "labels": false, "text": text})).unwrap();
+        assert_eq!(r["fallback"], fallback, "{text:?}");
+    }
+}
+
+#[test]
 fn bad_params_are_refused_without_a_change() {
     let mut s = session();
     let before = steps(&s);
@@ -410,6 +422,8 @@ fn fonts_left_out_are_named_in_a_warning() {
         super::skipped_warning(&names(7)).as_deref(),
         Some("7 font(s) could not be loaded and were left out: Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more")
     );
+    let fallback = super::fallback_warning(&names(7)).unwrap();
+    assert!(fallback.starts_with("7 font(s) ") && fallback.ends_with(": Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more"), "{fallback}");
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"families": ["Inter"]})).unwrap();
     assert!(r.get("warning").is_none(), "nothing left out: no warning");
@@ -448,11 +462,49 @@ fn fonts_that_do_not_load_are_left_out_and_named() {
     assert_eq!(steps(&s), before);
 }
 
+/// A sheet that leaves a font out and keeps one without glyphs for the sample gives each warning by itself beside the
+/// two joined.
+#[test]
+fn a_sheet_lists_each_of_its_warnings() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let dir = vectorcraft_testkit::temp_dir("font-sheet-warnings");
+    let file = dir.join("SheetLost-Regular.ttf");
+    std::fs::write(&file, named_copy(false, ("Sheet Lost", "Regular", "Version 1.000", "SheetLost-Regular")).unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert!(db.menu_family_list().iter().any(|f| f == "Sheet Lost"));
+    std::fs::write(&file, b"not a font").unwrap();
+    let mut s = session();
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Lost", "Inter"], "text": "\u{5d0}\u{5d1}"}), &db).unwrap();
+    assert_eq!((&r["skipped"], &r["fallback"]), (&json!(["Sheet Lost"]), &json!(["Inter"])), "{r}");
+    let details = [super::skipped_warning(&["Sheet Lost".into()]).unwrap(), super::fallback_warning(&["Inter".into()]).unwrap()];
+    assert_eq!(r["warningDetails"], json!(details), "{r}");
+    assert_eq!(r["warning"], details.join("; "));
+}
+
 /// Where the ink of `t` starts and ends down the page.
 fn ink_rows(t: &TextObject) -> (f64, f64) {
     let (_, y) = origin(t);
     let b = vectorcraft_text::layout(FontDb::global(), t).ink_bounds().unwrap();
     (y + b.y0, y + b.y1)
+}
+
+/// The stroke that [Normal Character Style] gives new type counts as ink: it stays inside the
+/// margin, off the entry below and off the sample's own label.
+#[test]
+fn rows_leave_room_for_the_stroke_of_the_normal_character_style() {
+    let mut s = session();
+    let attrs = json!({"stroke": {"type": "solid", "color": {"model": "gray", "k": 1.0}}, "stroke_width": 40.0});
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": attrs})).unwrap();
+    let p = json!({"families": ["Inter", "Source Serif 4"], "columns": 1, "size": 12, "gap": 10, "margin": 20, "text": "Hamburg"});
+    let r = s.execute(COMMAND, &p).unwrap();
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let e = entries(&group(&s, &r));
+    let sample = &e[0].1.runs[1].style;
+    assert!((sample.stroke_outset() - 20.0).abs() < 1e-9, "the sample has the stroke: {}", sample.stroke_outset());
+    let label = e[0].1.runs[0].style.stroke_outset();
+    let ((top0, bottom0), (top1, _)) = (ink_rows(&e[0].1), ink_rows(&e[1].1));
+    assert!(top0 - label >= board.y0 + 20.0 - 1e-6, "the first entry reaches into the margin: {top0}");
+    assert!(top1 - label >= bottom0 + 20.0 - 1e-6, "the second entry overlaps the first: {top1} < {bottom0}");
 }
 
 /// A composite font whose Roman part sets the sample at four times its size gets rows as tall as

@@ -41,10 +41,10 @@ const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
 
 /// A colour glyph as VectorCraft draws it.
 #[derive(Clone)]
-pub(crate) enum ColourContent {
-    /// Its layers as document nodes in font units (y down): a group.
+pub enum ColourContent {
+    /// Its COLR layers or the art of its SVG document, as a document node in font units (y down).
     Art(Arc<Node>),
-    /// Its picture, for paints VectorCraft has no form for.
+    /// Its picture: a colour bitmap, or paints VectorCraft has no form for.
     Image(Arc<GlyphImage>),
 }
 
@@ -75,7 +75,7 @@ fn art_draws(n: &Node, clip: Rect) -> bool {
     match &n.kind {
         NodeKind::Group { children, clip: false } => children.iter().any(|c| art_draws(c, clip)),
         NodeKind::Group { children, clip: true } => {
-            children.first().and_then(|mask| meet(mask.geometric_bounds()?, clip)).is_some_and(|clip| children.iter().any(|c| art_draws(c, clip)))
+            n.clipping_path().and_then(|mask| meet(mask.geometric_bounds()?, clip)).is_some_and(|clip| children.iter().any(|c| art_draws(c, clip)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             let shows = |i: &AppearanceItem| {
@@ -699,7 +699,7 @@ fn raster(
     ctx.render(&mut pm, &mut vello_cpu::Resources::new());
     let png = pm.into_png().ok()?;
     let xf = Affine::new([1.0 / s, 0.0, 0.0, 1.0 / s, b.x0, -b.y1]);
-    Some(GlyphImage { blob: ImageBlob::png(png), width: u32::from(w), height: u32::from(h), xf })
+    Some(GlyphImage { blob: ImageBlob::png(png), width: u32::from(w), height: u32::from(h), xf, from_other_glyph: false })
 }
 
 /// A [`ColorPainter`] drawing a colour glyph with vello_cpu.

@@ -9,9 +9,9 @@
 //! - `ui.menu.list`: flattened menu tree
 //! - `ui.contextMenu.list`: the canvas context menu for the current selection, flattened
 //! - `ui.tool.select {tool}`, `ui.tool.list`
-//! - `ui.pointer {events:[{kind: down|drag|up|move|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
-//!   drive the active tool through the same path as the mouse; the reply waits for an edit the
-//!   gesture started on another thread
+//! - `ui.pointer {events:[{kind: down|drag|up|move|leave|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
+//!   drive the active tool through the same path as the mouse (`leave`, which needs no `x` and `y`, is the pointer
+//!   leaving the canvas); the reply waits for an edit the gesture started on another thread
 //! - `ui.key`, `ui.type` (`ui.text`), `ui.move`, `ui.click`, `ui.wheel`, `ui.release`, `ui.ime`,
 //!   `ui.capsLock`: real input queued on the window host ([`synthetic::input_method`]), answered
 //!   once it was processed; `ui.drag {x, y, toX, toY, steps?}` is a held click, moves and a release
@@ -37,8 +37,7 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
-//!   Generate Image panel is being made or not private yet, and only the person quits then)
+//!   without saving)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -62,8 +61,11 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::fileio::check_data_file;
+use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+pub(crate) use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
 
@@ -140,6 +142,30 @@ fn ok(v: Value) -> Reply {
 pub(crate) fn err(e: impl std::fmt::Display) -> Reply {
     Reply::from_result(Err(e.to_string()))
 }
+/// Why a request in [`ANY_FILE_METHOD`] is refused while the window still shows something from another agent.
+pub(crate) const ANY_FILE_HELD: &str = "a dialog or a field in the VectorCraft window may hold a file from an agent that is kept to its folders: close it in the window first, then try again; nothing was run";
+
+/// Takes the request in `req` out of [`ANY_FILE_METHOD`] and says whether it was in one. A wrong one stays as it is, and
+/// is then refused as an unknown method.
+pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
+    if req.method != ANY_FILE_METHOD {
+        return false;
+    }
+    let Some(given) = req.params.as_object() else { return false };
+    let known = given.keys().all(|key| matches!(key.as_str(), "method" | "params")) && given.get("params").is_none_or(Value::is_object);
+    let Some(method) = given.get("method").and_then(Value::as_str).filter(|method| known && *method != ANY_FILE_METHOD).map(str::to_owned) else {
+        return false;
+    };
+    req.method = method;
+    req.params = req.params.get_mut("params").map_or_else(|| json!({}), Value::take);
+    true
+}
+
+/// Whether `req` closes an undo group, as the last request of an atomic batch does.
+pub(crate) fn closes_undo_group(req: &ControlRequest) -> bool {
+    req.method == "engine.execute" && req.params["command"] == "edit.undoGroup.end"
+}
+
 /// How the error of a request that stopped with a panic starts.
 pub(crate) const INTERNAL_ERROR: &str = "internal error: ";
 /// The reply to a request that stopped with the panic `msg`.
@@ -156,7 +182,20 @@ fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> 
     let mut open = craft::automation::dialogs::inspect(host);
     crate::dialogs::javascript_files::show_selected(app, &mut open);
     crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    show_export_folder(&mut open);
     open
+}
+
+/// Empties the folder of an open Export for Screens in the list of open `dialogs` a reply shows when the request may not
+/// read it: the window opens on a folder the document or the last export kept.
+fn show_export_folder(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == crate::dialogs::export_for_screens::KIND) {
+        if let Some(Value::String(folder)) = dialog.pointer_mut("/fields/folder")
+            && !readable(folder.trim())
+        {
+            folder.clear();
+        }
+    }
 }
 
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
@@ -209,6 +248,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
         open.push(options);
     }
+    // Until the first frame of a document is drawn, the canvas holds the last one of another.
+    let active = app.session.active().map(|st| st.uid as usize);
+    let own_frame = app.canvas.key.as_ref().is_some_and(|key| Some(key.doc) == active);
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -223,9 +265,12 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "taskBar": {"pinned": app.ui.task_bar_place.place.pinned},
         // The Quick Pen toolbar: pinned (not saved either); `ui.locate` finds where it shows.
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
+        // The checkboxes of the Asset Export panel and its menu, as they show for the active document (null without one).
+        "assetExport": crate::panels::asset_export::inspected(app),
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
-        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
+        "contourGradientFallback": own_frame && app.canvas.contour_fallback,
+        "contourGradientReduced": own_frame && app.canvas.contour_reduced,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -285,8 +330,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
         // Files still being read off the UI thread for Place (the Place dialog's OK, drops): their
-        // names, in the order they are placed.
-        "placing": app.placing.pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        // names, in the order they are placed. Linked files that changed on disk follow them, without those
+        // that only try again a file that could not be read.
+        "placing": app.placing.busy().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         // The screen color sampler is shown, waiting for the person at the computer
         // (`ui.sampleScreenColor`).
         // PLAN: assumed `ScreenPick::busy(&self) -> bool` on `app.screen_pick` (shell C2)
@@ -1033,8 +1079,8 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
 
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), the page background images of Save for Web's settings and presets, and
-/// paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, the
+/// folders of the export presets and of the last Export for Screens, and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1055,6 +1101,7 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
         vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
+        vectorcraft_engine::cmd::prefscmds::leave_out_hidden_export_folders(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1110,15 +1157,6 @@ pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Opt
     }
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(m) if !m.is_object() => Err("`mods` must be an object of true or false values".to_string()),
-        Some(m) => serde_json::from_value(m.clone()).map(Some).map_err(|e| format!("`mods` must be an object of true or false values: {e}")),
-    }
-}
-
 /// The params that name a library or a library panel, at any depth of a request (`ui.set {panel}`,
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
@@ -1147,7 +1185,9 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
     app.held_before = Hiding::default();
     // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
     crate::dialogs::save_pdf::observe(app);
-    let reply = handle_observed(app, ctx, req);
+    // A request writes the paths given to it, and a name that an open dialog holds stays noted as free. The save or
+    // export of a dialog whose OK the request presses runs in the dialogs' pump, outside this call.
+    let reply = vectorcraft_engine::cmd::fileio::NewNames::apart(|| handle_observed(app, ctx, req));
     crate::dialogs::save_pdf::observe(app);
     reply
 }
@@ -1441,6 +1481,19 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// `ui.menu.invoke` of Other Angle Tick Step… or Other Shift Step While Rotating…, whose command is `id`: opens the dialog
+/// that asks for the step, or says why it is dimmed; `None` for any other command.
+fn invoke_step_row(app: &mut VectorcraftApp, id: &str) -> Option<Reply> {
+    use crate::menus::smart_guides::{dialog, off_reason, step};
+    step(id)?;
+    let prefs = &app.session.prefs;
+    if let Some(why) = off_reason(prefs, id) {
+        return Some(err(why));
+    }
+    let dialog = dialog(prefs, id)?;
+    Some(wrap(app.run("ui.paramDialog", dialog)))
+}
+
 /// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
 /// command as `engine.execute` does.
 fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
@@ -1453,9 +1506,13 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
-    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    // A set of construction guide angles or a step of the angle ticks is refused while its row is dimmed. Other commands
+    // with params run as they are.
     if !params.as_object().is_some_and(serde_json::Map::is_empty) {
         return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    if let Some(reply) = invoke_step_row(app, id) {
+        return Some(reply);
     }
     // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
     // still computing.
@@ -1472,83 +1529,18 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
-/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
-fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(target_arch = "wasm32")]
-    let _ = app;
+/// The control a `ui.find` request asks for.
+fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
         Some(r) => wrap(r),
         None => err(format!("unknown method `{method}`")),
     }
 }
 
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
-    #[cfg(not(target_arch = "wasm32"))]
-    if (method == "ui.find" || INPUT_METHODS.contains(&method))
-        && let Some(answer) = without_library(app, ctx, method, p)
-    {
-        return answer;
+    if let Err(e) = crate::menus::check_request_path(method, p) {
+        return err(e);
     }
-    dispatch_known(app, ctx, method, p)
-}
-
-/// What a request for a control of the ArtCraft Library panel asks for instead: a name, or the number of an id, that no
-/// control has.
-#[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_CONTROL: &str = "no-such-control-7d1f0c52";
-#[cfg(not(target_arch = "wasm32"))]
-const NO_SUCH_ID: u64 = 7_310_552_904_416_623_981;
-
-/// The answer to a request whose control matches one of the ArtCraft Library panel, as if the panel's were not there. A
-/// control outside the panel is reached. For no control, the request runs with [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in
-/// place of the one it names, so that it gets the error of that. `None` when no control of the panel matches.
-#[cfg(not(target_arch = "wasm32"))]
-fn without_library(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Option<Reply> {
-    use crate::artcraft_account::Reach;
-    let nested = method != "ui.find" && p.get("control").is_some_and(Value::is_object);
-    let target = if nested { &p["control"] } else { p };
-    let mut request = p.clone();
-    match crate::artcraft_account::library_reach(app, ctx, target, method == "ui.click")? {
-        Reach::Refused(error) => return Some(err(error)),
-        Reach::Outside(outside) if nested => request["control"] = outside,
-        Reach::Outside(outside) => request = outside,
-        Reach::Missing => {
-            let asked = name_no_control(if nested { &mut request["control"] } else { &mut request });
-            return Some(naming_again(dispatch_known(app, ctx, method, &request), &asked));
-        }
-    }
-    Some(dispatch_known(app, ctx, method, &request))
-}
-
-/// Puts [`NO_SUCH_CONTROL`] or [`NO_SUCH_ID`] in place of the control that `target` names, and gives what it named.
-#[cfg(not(target_arch = "wasm32"))]
-fn name_no_control(target: &mut Value) -> String {
-    let mut named = None;
-    for field in ["name", "label", "id"] {
-        let Some(asked) = target.get_mut(field).filter(|asked| asked.is_string() || asked.is_u64()) else { continue };
-        let text = asked.as_str().map_or_else(|| asked.to_string(), str::to_owned);
-        let numbered = field == "id" && text.parse::<u64>().is_ok();
-        *asked = if numbered { json!(NO_SUCH_ID.to_string()) } else { json!(NO_SUCH_CONTROL) };
-        named.get_or_insert(text);
-    }
-    named.unwrap_or_default()
-}
-
-/// `reply` with `asked` in its error where [`NO_SUCH_CONTROL`], quoted or not, or [`NO_SUCH_ID`] stands.
-#[cfg(not(target_arch = "wasm32"))]
-fn naming_again(mut reply: Reply, asked: &str) -> Reply {
-    if let Reply::Done(done) = &mut reply
-        && let Some(Value::String(error)) = done.get_mut("error")
-    {
-        let named = error.replace(&format!("{NO_SUCH_CONTROL:?}"), &format!("{asked:?}")).replace(NO_SUCH_CONTROL, asked);
-        *error = named.replace(&NO_SUCH_ID.to_string(), asked);
-    }
-    reply
-}
-
-fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1608,8 +1600,9 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => find_control(app, ctx, method, p),
+        "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
+        "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
             // moves by the canvas as it is now.
@@ -1836,10 +1829,12 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             opts.trace_views = trace_views == Some(true);
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+            let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
             let edges = app.session.prefs.warn_type_over_artboard_edge;
-            let (img, warnings) =
-                checking_type_edges(edges, || with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts)));
+            let (img, warnings) = checking_type_edges(edges, || {
+                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+            });
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
@@ -1852,7 +1847,7 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(w(path, &png).map(|_| {
+                    Some(w) => wrap(check_data_file(&app.session, path).and_then(|()| w(path, &png)).map(|_| {
                         out["path"] = json!(path);
                         with_data(out, data.then_some(png.as_slice()))
                     })),
@@ -1895,9 +1890,8 @@ fn dispatch_known(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
-        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
-        // host closes the window (#830).
+        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
+        // about; otherwise null, and the host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }
@@ -2038,28 +2032,15 @@ fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: cr
     Ok(())
 }
 
-/// A Rotate View packet accepts only the documented boolean modifier fields.
-fn validate_rotate_view_mods(value: Option<&Value>) -> Result<(), String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(()) };
-    let Some(fields) = value.as_object() else { return Err("Rotate View `mods` must be an object of booleans".into()) };
-    if fields.iter().any(|(key, value)| !matches!(key.as_str(), "shift" | "alt" | "cmd" | "ctrl" | "space") || !value.is_boolean()) {
-        return Err("Rotate View `mods` accepts only boolean shift, alt, cmd, ctrl and space".into());
-    }
-    Ok(())
-}
-
-/// Reject malformed coordinates and modifiers before any event can change the angle or press.
-fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), String> {
-    validate_rotate_view_mods(params.get("mods"))?;
+/// Reject malformed coordinates before any event can change the angle or press.
+fn validate_rotate_view_events(events: &[Value]) -> Result<(), String> {
     for event in events {
-        for axis in ["x", "y"] {
+        // A `leave` needs no position.
+        let axes = if event.get("kind").and_then(Value::as_str) == Some("leave") { [].as_slice() } else { ["x", "y"].as_slice() };
+        for axis in axes {
             if event.get(axis).and_then(Value::as_f64).filter(|value| value.is_finite()).is_none() {
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
-        }
-        validate_rotate_view_mods(event.get("mods"))?;
-        if event.get("space").is_some_and(|space| !matches!(space.as_str(), Some("doc" | "screen"))) {
-            return Err("Rotate View `space` must be doc or screen".into());
         }
     }
     Ok(())
@@ -2081,30 +2062,35 @@ fn pointer_events(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> R
     outcome
 }
 
+/// Refuses a pointer event whose screen position is beyond [`synthetic::MAX_SCREEN_POINT`], as the real input methods
+/// do: a screen point has 32-bit coordinates, which a larger number can overflow to infinity.
+fn check_screen_position(event: &Value) -> Result<(), String> {
+    let limit = synthetic::MAX_SCREEN_POINT;
+    match ["x", "y"].into_iter().find(|axis| event.get(axis).and_then(Value::as_f64).is_some_and(|v| !(-limit..=limit).contains(&v))) {
+        Some(axis) => Err(format!("`{axis}` must be from -{limit} to {limit} on the screen")),
+        None => Ok(()),
+    }
+}
+
 /// Apply a pointer packet after Rotate View validation; other tools retain their existing routing.
 fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
     let rotating = app.session.tool_id() == "rotateView";
-    if rotating && let Err(error) = validate_rotate_view_events(p, events) {
+    if rotating && let Err(error) = validate_rotate_view_events(events) {
         return err(error);
     }
+    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
     // Every event is read before any is sent, so a malformed packet sends none of them.
-    let read = packet_mods(p.get("mods")).and_then(|base| {
+    let read = PointerEvent::json_mods(p).and_then(|base| {
         let base = base.unwrap_or_default();
         events
             .iter()
             .map(|e| {
-                let kind = match e.get("kind").and_then(Value::as_str).unwrap_or("") {
-                    "down" => PointerKind::Down,
-                    "drag" => PointerKind::Drag,
-                    "up" => PointerKind::Up,
-                    "move" => PointerKind::Move,
-                    "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-                    "tripleclick" => PointerKind::TripleClick,
-                    other => return Err(format!("unknown pointer kind `{other}`")),
-                };
-                PointerEvent::json_check(e)?;
-                Ok((kind, PointerEvent::json_position(e)?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                let step = PointerEvent::json_step(e)?;
+                if screen(e) {
+                    check_screen_position(e)?;
+                }
+                Ok((step, PointerEvent::json_mods(e)?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2114,8 +2100,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     };
     let view = app.view_info();
     let canvas = app.canvas_view();
-    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
-    if !rotating && canvas.is_none() && events.iter().any(screen) {
+    if !rotating && canvas.is_none() && events.iter().zip(&read).any(|(e, (step, _))| step.is_some() && screen(e)) {
         return err("no canvas yet");
     }
     let from = app.session.input_count();
@@ -2125,8 +2110,12 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, at, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (step, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
+        let Some((kind, at)) = step else {
+            app.session.pointer_left(view);
+            continue;
+        };
         if rotating {
             if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);

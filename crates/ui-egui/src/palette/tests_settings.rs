@@ -9,7 +9,6 @@ use vectorcraft_engine::Session;
 use super::super::tests::{Window, app_on, built_for, entry, fire, id_of, ranked};
 use super::super::{Built, command_matches, kept_build};
 use super::*;
-use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
 /// An app that lists the settings inside windows, with a selected rectangle.
@@ -126,6 +125,17 @@ fn the_repeaters_resize_option_opens_its_panel_by_either_name() {
         pick(&mut app, &built, &id);
         assert!(crate::panel_docking::showing(&app.ui, "repeater"), "{name}: {}", app.ui.status);
         assert!(!crate::prefs_dialog::is_open(&app));
+    }
+}
+
+/// The Repeater panel's flip buttons and the settings it shares with Repeat Options are found by the panel's labels.
+#[test]
+fn the_repeaters_settings_are_found_by_the_panels_labels() {
+    let built = built_for(&listing());
+    for name in ["Flip", "Rotation", "Minimum Scale", "Maximum Scale", "Tone Rotation"] {
+        let id = format!("panel:repeater#{name}");
+        assert_eq!(label(&built, &id), format!("{name}, in Repeater"));
+        assert!(ranked(&built, &format!("{name} repeater")).contains(&id), "{name}");
     }
 }
 
@@ -365,12 +375,88 @@ fn a_preferences_setting_opens_its_page() {
     assert_eq!(fields["__category"], json!("General"));
 }
 
+/// A check box that another setting can dim, and the one that changes the whole layout, open their page and keep their
+/// values.
+#[test]
+fn a_check_box_that_needs_its_page_opens_it() {
+    for key in ["showToolCards", "animatedZoom", "touchWorkspace"] {
+        let mut app = listing();
+        let built = built_for(&app);
+        let page = vectorcraft_ui_dialogs::prefs_dialog::placement::place(key).expect("a row of Preferences").0.id;
+        let id = format!("preferences:{page}#{}", spec(key).expect("a preference").label);
+        assert_eq!(entry(&built.entries, &id).command(), &CommandRef::with_params("edit.preferences", json!({ "setting": key })));
+        let before = app.session.prefs.to_json();
+        pick(&mut app, &built, &id);
+        assert_eq!(crate::prefs_dialog::page(&app), Some(page), "{key}: {}", app.ui.status);
+        assert_eq!(app.session.prefs.to_json(), before, "{key}");
+    }
+}
+
+/// The buttons that share the row Preferences File open its page, so that no pick gives another button the focus.
+#[test]
+fn a_button_that_shares_its_row_opens_the_page() {
+    let built = built_for(&listing());
+    let page = entry(&built.entries, "preferences:General").command();
+    for name in ["Export Preferences", "Reset All Preferences"] {
+        assert_eq!(entry(&built.entries, &format!("preferences:General#{name}")).command(), page, "{name}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_language_packs_setting_uses_its_page_command() {
+    if !crate::testing::in_own_process("palette::settings::tests::a_language_packs_setting_uses_its_page_command") {
+        return;
+    }
+    vectorcraft_engine::packs::use_font_store();
+    let built = built_for(&listing());
+    let page = entry(&built.entries, "preferences:Language Packs");
+    let setting = entry(&built.entries, "preferences:Language Packs#Refresh List");
+    assert_eq!(setting.command(), page.command());
+}
+
+/// A setting that opens its Preferences page is recorded as a pick of the page.
+#[test]
+fn a_preferences_setting_is_a_recent_pick_of_its_page() {
+    let mut window = Window::new();
+    window.app.run("prefs.set", json!({"key": "searchFindsSettings", "value": true})).unwrap();
+    let query = "Keyboard Increment, in Preferences › General";
+    let built = built_for(&window.app);
+    assert_eq!(ranked(&built, query).first().map(String::as_str), Some("preferences:General#Keyboard Increment"));
+    window.pick_typed(query, 0);
+    let page = entry(&built.entries, "preferences:General").command();
+    assert_eq!(window.app.ui.recent_commands, std::slice::from_ref(page));
+    assert_eq!(window.app.ui.command_uses.count_of(&page.key_text()), 1);
+    assert_eq!(crate::prefs_dialog::page(&window.app), Some("General"));
+}
+
+/// The old names of the two boxes find the one Title Bar setting, on the systems that show it.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
+#[test]
+fn title_bar_search_aliases_open_the_combined_setting_page() {
+    let mut app = listing();
+    let built = built_for(&app);
+    let id = "preferences:User Interface#Title Bar";
+    let de = Lang::from_code("de").unwrap();
+    let localized = super::super::entries(&app, de);
+    for old_key in ["systemTitleBar", "appTitleBar"] {
+        let old_name = vectorcraft_engine::cmd::prefscmds::spec(old_key).unwrap().label;
+        assert!(!built.by_id.contains_key(&format!("preferences:User Interface#{old_name}")));
+        assert!(entry(&localized, id).ids().iter().any(|alias| alias == tr(de, old_name)));
+        let results = ranked(&built, old_name);
+        let found = results.iter().find(|found| found.as_str() == id).expect("the old name finds Title Bar");
+        pick(&mut app, &built, found);
+        assert_eq!(crate::prefs_dialog::page(&app), Some("User Interface"));
+        crate::prefs_dialog::cancel(&mut app);
+    }
+}
+
 /// The scratch disks and the older clipboard format are stored but not shown, and a test session has no program to edit
 /// placed files with, so Edit Original with has no row either.
 #[test]
 fn rows_that_preferences_does_not_show_are_not_listed() {
     let app = listing();
-    let names: Vec<String> = crate::prefs_dialog::setting_names(&app, Lang::EN).map(|(_, english, _)| english).collect();
+    let names: Vec<String> = crate::prefs_dialog::setting_names(&app, Lang::EN).map(|setting| setting.english).collect();
     let listed = |name: &str| names.iter().any(|n| n == name);
     assert!(listed("Show Tool Tips") && listed("Export Preferences…"), "{names:?}");
     for hidden in ["Legacy Vector Clipboard (No Transparency)", "Edit Original with:"] {
@@ -388,11 +474,13 @@ fn the_agent_settings_listed_are_the_ones_the_page_shows() {
         let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), switch, AgentSettings::default(), Box::new(|_, _| Ok(())));
         let app = listing().with_agents(agents);
         let built = built_for(&app);
+        let command = entry(&built.entries, "preferences:AI Integrations").command();
+        assert_eq!(entry(&built.entries, "preferences:AI Integrations#Control Port").command(), command);
         let page = |setting: &str| built.by_id.contains_key(&format!("preferences:AI Integrations#{setting}"));
-        ["Control Port", "Allow Agent Control", "Folder agents can save to"].map(page)
+        ["Control Port", "Allow Agent Control", "Folder agents can save to", "Let agents use files outside their folders"].map(page)
     };
-    assert_eq!(of(false), [true, true, false]);
-    assert_eq!(of(true), [true, false, true]);
+    assert_eq!(of(false), [true, true, false, true]);
+    assert_eq!(of(true), [true, false, true, true]);
 }
 
 /// The kept entries follow the preference both ways, without a change to anything else they are built from.
@@ -454,24 +542,6 @@ fn indic_and_extended_export_options_rebuild_the_kept_entries() {
     assert_eq!(listed(true), [true, true, true, false]);
 }
 
-/// The kept results have AI Enlarge while Image Trace offers it.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn ai_enlarge_is_found_while_image_trace_offers_it() {
-    let mut app = listing();
-    crate::artcraft_account::stand_in::person(&mut app, true);
-    crate::ai_enlarge::tests::stand(&mut app, crate::ai_enlarge::tests::Does::Enlarges);
-    let ctx = crate::testing::ui_context();
-    let mut listed = |on| {
-        app.ui.artcraft.on = on;
-        let mut built = None;
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(&mut app, ui)));
-        out.textures_delta.clear();
-        built.expect("the pass ran").by_id.contains_key("panel:imageTrace#AI Enlarge")
-    };
-    assert_eq!([false, true, false].map(&mut listed), [false, true, false]);
-}
-
 /// A host that saves by downloading has no folder to pick in Package or Export for Screens.
 #[test]
 fn a_host_that_downloads_lists_no_folder_rows() {
@@ -517,6 +587,16 @@ fn a_row_shown_only_for_some_values_is_listed() {
     let built = built_for(&listing());
     let id = format!("effect:{}#Cyan Angle", vectorcraft_effects::addons::halftone::HALFTONE);
     assert!(built.by_id.contains_key(&id));
+}
+
+/// Guide Grid shows these rows only for some ways to make columns, rows and gutters.
+#[test]
+fn guide_grid_lists_the_rows_it_shows_only_for_some_choices() {
+    let built = built_for(&listing());
+    let rows = ["Columns", "Column Width", "Align Columns", "Rows", "Row Height", "Align Rows", "Units Across and Down", "Units per Gutter"];
+    for row in rows {
+        assert_eq!(label(&built, &format!("guide.grid#{row}")), format!("{row}, in Guide Grid"));
+    }
 }
 
 /// Free Distort's one row has the dialog's own name, so the effect's result stands for it.
@@ -641,6 +721,37 @@ fn a_setting_is_named_in_the_interface_language_and_found_in_english() {
     let ridges = entry(&entries, "effect:distort.zigZag#Ridges per segment");
     assert!(ridges.label().as_str().starts_with("Crêtes par segment"), "{}", ridges.label().as_str());
     assert_eq!(ridges.english().map(|l| l.as_str()), Some("Ridges per segment, in Zig Zag"), "an effect's own label, not its parameter");
+}
+
+/// A setting of a live-effect plug-in names its window by the plug-in's whole name, also when the name has ` › ` in it,
+/// and by the manifest's own name in English. Two plug-ins with one name are told apart by their items' ids.
+#[test]
+fn a_plugins_setting_names_the_whole_plugin() {
+    use vectorcraft_plugins::wat as tpl;
+    let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let [glow, one, two] = ["test.ui.setting_glow", "test.ui.setting_twin_one", "test.ui.setting_twin_two"];
+    let translated = |name: &str| format!(r#","translations":{{"en":{{"name":"{name}"}}}}"#);
+    for (id, name, more) in
+        [(glow, "Batch › Glow", translated("Set › Shine")), (one, "Soft › Haze", translated("Twin › Haze")), (two, "Twin › Haze", String::new())]
+    {
+        let params = r#"{"wiggle":{"type":"number","min":0,"max":10,"default":2}}"#;
+        let manifest = format!(r#"{{"id":"{id}","name":"{name}","version":"1","kind":"effect","params":{params}{more}}}"#);
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap()).unwrap();
+    }
+    crate::i18n::set_current(Lang::EN);
+    let entries = super::super::entries(&listing(), Lang::EN);
+    for id in [glow, one, two] {
+        vectorcraft_plugins::registry::remove(id);
+    }
+    let names = |id: &str| {
+        let setting = entry(&entries, &format!("effect:plugin.{id}#Wiggle"));
+        (setting.label().as_str().to_string(), setting.english().map(|l| l.as_str().to_string()).unwrap_or_default())
+    };
+    assert_eq!(names(glow), ("Wiggle, in Set › Shine".to_string(), "Wiggle, in Batch › Glow".to_string()));
+    for (id, own) in [(one, "Soft › Haze"), (two, "Twin › Haze")] {
+        let keyed = |name: &str| format!("Wiggle, in {name}… (effect:plugin.{id})");
+        assert_eq!(names(id), (keyed("Twin › Haze"), keyed(own)));
+    }
 }
 
 /// Danish translates the menu item and the plain title of Area Type Options differently, and the dialog shows the

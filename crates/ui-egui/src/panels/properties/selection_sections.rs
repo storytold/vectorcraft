@@ -118,7 +118,9 @@ fn transform_body(p: &mut SectionProps<'_, TransformInputs>, ui: &mut Ui) {
     super::transform_section::corner_rows(p.app, ui);
 }
 
-/// The Align section reads only command states, which its view follows, besides the interface language of its labels.
+/// The Align section reads only command states, which its view follows, besides the interface language of its labels. The
+/// menu of More Align options also reads whether the Align panel shows, only while the menu is open: the click that opens
+/// it runs the section.
 #[derive(MemoProps)]
 struct Language {
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -137,8 +139,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
     super::section(tl!("Align")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             panels::align::align_buttons(p.app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            super::more_options(ui, "align", tl!("More Align options"));
+            panels::align::more_options(p.app, ui);
         });
     });
 }
@@ -146,12 +147,12 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
 /// What can change the Pathfinder section from outside it, besides command states.
 #[derive(MemoProps)]
 struct PathfinderInputs {
-    /// How many shapes the Shape Modes combine ([`panels::pathfinder::operands`]).
+    /// The count that the Shape Mode buttons are on by ([`panels::pathfinder::button_operands`]).
     operands: usize,
     /// A generation of the modes of the selected compound-shape members.
     modes: u64,
-    /// The Compound Shapes setting.
-    compound: bool,
+    /// A generation of the Shape Mode shortcut inputs.
+    shortcuts: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
 }
@@ -160,9 +161,9 @@ struct PathfinderInputs {
 pub(super) fn pathfinder(app: &mut VectorcraftApp, ui: &mut Ui) {
     let modes = vectorcraft_engine::cmd::selected_member_modes(&app.session);
     let inputs = PathfinderInputs {
-        operands: panels::pathfinder::operands(app),
+        operands: panels::pathfinder::button_operands(app, ui),
         modes: inputs::generation(ui.ctx(), "properties-pathfinder", modes),
-        compound: app.ui.shape_modes_compound,
+        shortcuts: inputs::generation(ui.ctx(), "properties-shape-mode-shortcuts", panels::pathfinder::shortcut_inputs(app, ui.ctx())),
         lang: crate::i18n::current(),
     };
     memoized_with_layout("properties-pathfinder", SectionProps { app, inputs }, None, pathfinder_body, ui);
@@ -179,7 +180,7 @@ fn pathfinder_body(p: &mut SectionProps<'_, PathfinderInputs>, ui: &mut Ui) {
 struct QuickActionsInputs {
     /// Whether the Image Trace button shows.
     is_image: bool,
-    /// A generation of AI Enlarge, the buttons listed, the trace presets and the Global Edit row.
+    /// A generation of the buttons listed, the trace presets and the Global Edit row.
     shown: u64,
     /// Whether the section runs in every pass: while the Global Edit Options popover is open ([`Live`]).
     live: Live,
@@ -192,10 +193,10 @@ impl QuickActionsInputs {
         let actions = super::shown_quick_actions(app);
         let images = crate::place::SeveralImages::selected(app).map(|images| (images.shown(app), images));
         let global_edit = (crate::menus::enabled(app, "select.globalEdit"), app.session.active().is_some_and(|st| st.global_edit.is_some()));
-        let enlarge = is_image.then(|| panels::image_trace::enlarge::row_of_selection(app)).flatten();
+        let unite_tip = super::quick_actions::unite_tip(app, ctx, &actions);
         let shown = (
-            enlarge,
             actions,
+            unite_tip,
             images,
             global_edit,
             app.session.trace_presets_revision(),
@@ -225,7 +226,6 @@ fn quick_actions_body(p: &mut SectionProps<'_, QuickActionsInputs>, ui: &mut Ui)
     super::section(tl!("Quick Actions")).show(ui, |ui, _| {
         if is_image {
             panels::image_trace::trace_button(app, ui);
-            panels::image_trace::enlarge::show_for_selection(app, ui);
         }
         super::quick_action_buttons(app, ui);
         super::appearance_section::global_edit_row(app, ui);

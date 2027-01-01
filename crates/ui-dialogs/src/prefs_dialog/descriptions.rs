@@ -19,7 +19,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     (
         "searchFindsSettings",
-        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it, or turns a Preferences check box on or off.",
     ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
@@ -47,7 +47,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
-        "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
+        "Includes strokes and visible effects such as shadows, glows and blurs when measuring objects for size, position and alignment. Text measured by glyph bounds excludes raster effects.",
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
@@ -63,6 +63,11 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
+    ("showClippedArtInIsolation", "In isolation mode, the art that a clipping mask hides shows dimmed around the mask."),
+    (
+        "isolateActiveLayerWhenNothingSelected",
+        "Enter Isolation Mode with nothing selected isolates the active layer, when the document has more than one layer and no isolation mode is active. When off, it asks for a selection instead.",
+    ),
     ("ungroupKeepsClippingMasks", "Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask."),
     (
         "transformPatternTiles",
@@ -98,6 +103,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "When two or more objects are selected, prefixes the Control bar's object label with the number of selected objects in parentheses, and shows selected anchor point, closed path, and open path counts on hover.",
     ),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
+    ("rotatedViewCrossGuide", "While you drag with the Rotate View tool, shows a red cross guide centered on the canvas."),
     ("panWithSpaceWithoutClick", "Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
     ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
@@ -131,7 +137,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
     (
         "boundingBoxStaysSquare",
-        "The bounding box and its handles stay square to the page after you rotate an object, and the Scale and Reflect tools act along the page. Turn this off to see the rotated boxes again.",
+        "The bounding box and its handles stay square to the page after you rotate an object, and the Shear tool acts along the page. Turn this off to see the rotated boxes again.",
     ),
     ("japaneseCropMarks", "Create Trim Marks draws Japanese-style marks instead of Roman ones."),
     ("newArtBasic", "New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance."),
@@ -286,8 +292,16 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),
     (
+        "arrowKeysMoveHandles",
+        "The arrow keys move direction handles picked with the Direct Selection or Shared Points tool by the Keyboard Increment. Shift moves ten times as far and Cmd/Ctrl moves a tenth as far. With this preference off, with no handle picked, or with Alt/Option held, the arrow keys work on the selection.",
+    ),
+    (
         "altDragKeepsCopy",
         "Once an Alt/Option-drag on the canvas shows a copy, letting go of Alt/Option before the mouse button keeps the copy; Escape still cancels the drag. When off, the drag copies only if Alt/Option is down when you release the mouse button. On or off, an Alt/Option-drag that starts on one of several selected width points stays a copy.",
+    ),
+    (
+        "reflectDragDrawsAxis",
+        "With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -298,7 +312,15 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "showHandlesMultipleAnchors",
-        "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
+        "Shows direction handles when more than one anchor is selected; off, only the handles of selected segments show, and those of an anchor selected on its own with the ones that face it.",
+    ),
+    (
+        "hideAnchorsWithSelectionAndShapeTools",
+        "With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.",
+    ),
+    (
+        "markPathStart",
+        "Draws a red ring around the first anchor of each selected path, with any tool. While a tool draws on from an end of an open path, the ring marks its other end even if the path is unselected.",
     ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),
@@ -319,6 +341,14 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
+    (
+        "transformUnitSteps",
+        "X, Y, W and H step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters with the arrow keys, the wheel or a drag on the label. When off, they step by 1, as in the other units. The position of ruler guides and the lengths in Artboard Options step as if this were always on.",
+    ),
+    (
+        "sizeUnitMenu",
+        "Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick. The choice ends when you select something else, pick the General unit, change the General unit, or turn this off. The document's units do not change.",
+    ),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
     (
@@ -352,6 +382,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("gridsInBack", "Draws the grid behind the artwork; off, the grid is drawn over it."),
     ("showPixelGrid", "In Pixel Preview at 600% zoom or more, the active view shows a line at the edge of every document pixel over the artwork."),
     ("patternTileEdgeColor", "The color of the tile edge and the dashed swatch bounds shown while you edit a pattern."),
+    ("transparencyGridByDefault", "Show the transparency grid in documents without their own View menu setting."),
     ("transparencyGridOverride", "Use these colors and size in every document that shows the transparency grid."),
     ("transparencyGridSize", "The size of each transparency grid square on screen."),
     ("transparencyGridColor1", "The first transparency grid color. Set both colors the same for a solid background."),
@@ -376,7 +407,13 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "rotationAngleTicks",
-        "While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.",
+        "While you rotate art or guides by dragging, shows angle ticks around the pivot and snaps the turn to a tick the pointer comes near.",
+    ),
+    ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
+    ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
+    (
+        "rotationCtrlAxisLock",
+        "While you drag with the Rotate tool, hold Ctrl to lock the line from the reference point to the pointer to the nearest horizontal or vertical direction. With this off, Ctrl does not change the rotation.",
     ),
     (
         "rotationLevelGuides",
@@ -465,6 +502,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
+        "panelDividers",
+        "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
+    ),
+    (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
@@ -477,6 +518,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus; the View menu and the shortcuts still change snapping.",
     ),
     (
+        "showStatusBarTimings",
+        "The status bar shows how long the last canvas render and the last interface frame took, and the frame rate, when it has room for them. You can also turn this on or off in the menu you get by right-clicking an empty part of the status bar.",
+    ),
+    (
         "hidePropertiesSnapOptions",
         "The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.",
     ),
@@ -487,14 +532,15 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "addToolSubmenus",
-        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+        "The Add Tool… menu of a toolbar you made lists the tools in an Add Tool submenu, with a submenu for each heading, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
-    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (
         "toolIconSize",
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
     ),
     ("menuToggleCheckmarks", "Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled."),
+    ("windowPanelsInOneList", "Show grouped panels, bars, and library menus directly in the Window menu, including Fonts and Retype from Type."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
@@ -502,6 +548,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
     ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
+    (
+        "titleBar",
+        "What draws the window's title bar from the next start: System uses the desktop's, VectorCraft uses its own on every desktop, and Automatic uses its own only where the desktop draws none.",
+    ),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",

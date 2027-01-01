@@ -13,6 +13,31 @@ fn thread_scans() -> usize {
     super::THREAD_SCANS.with(|c| c.get())
 }
 
+/// A run drawn by an embedded face uses no composite parts, even when its family names a composite.
+#[test]
+fn embedded_faces_leave_composite_parts_unused() {
+    use craft_geom::{Rect, Shape};
+    use vectorcraft_doc::{CharStyle, CompositeFont, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    const FAMILY: &str = "Embedded Composite Cleanup";
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = [CompositeFont::new(FAMILY, "No Such Composite Part", "Regular")];
+    let _fonts = db.lend_document_composite_fonts(&font);
+    let style = CharStyle { font_family: FAMILY.into(), ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "x", style);
+    assert!(!super::part_fonts(&db, &t)[0].is_empty());
+
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 600.0, 700.0).to_path(0.1), advance: 700.0 };
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+    let file = FileFont { family: FAMILY.into(), style: "Regular".into(), key: "carried".into() };
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![file], "x")));
+    assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)));
+    assert!(db.file_faces(&t)[0].is_some());
+    assert!(super::part_fonts(&db, &t)[0].is_empty());
+}
+
 /// Threaded frames in the selection stay as they are and are reported as skipped; the other type
 /// is broken. The document's threads are gone through once for the whole selection, not once
 /// per object.
@@ -101,10 +126,12 @@ fn remove_breaks_goes_through_a_partly_named_story_once() {
     }
 }
 
-/// The export warning about missing fonts for the type `s`'s document writes.
+/// The export warning about missing fonts for the type `s`'s document writes; `None` without one.
 fn substitution_warning(s: &Session) -> Option<String> {
     let d = &s.doc().unwrap().doc;
-    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
+    let warnings = crate::cmd::fonts::export_font_warnings(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted);
+    assert!(warnings.len() < 2, "{warnings:?}");
+    warnings.into_iter().next()
 }
 
 #[test]
@@ -206,6 +233,42 @@ fn hyphenated_lines_keep_their_hyphens_as_point_type() {
     }
 }
 
+/// The text that does not fit the frame starts a line of the point type, also where the last line that fits
+/// ends in a hyphen that layout draws.
+#[test]
+fn text_past_the_frame_starts_a_line_as_point_type() {
+    let original = "Internationalization of typography requires extraordinary consideration";
+    let (mut in_words, mut at_spaces) = (0, 0);
+    for lines in 1..5 {
+        let mut s = session();
+        let height = 20.0 * f64::from(lines);
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": height}, "text": original}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "hyphenate": true})).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let Some(last) = lay.lines.last().filter(|_| lay.overflow) else { continue };
+        let left = original[last.end..].trim_start();
+        let in_word = !original[..original.len() - left.len()].ends_with(' ');
+        *(if in_word { &mut in_words } else { &mut at_spaces }) += 1;
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let converted = obj(&s, id).plain_text();
+        assert!(converted.ends_with(&format!("{}\u{2028}{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
+        assert_eq!(converted.replace("-\u{2028}", "").replace('\u{2028}', " "), original, "{height} pt");
+    }
+    assert!(in_words > 0 && at_spaces > 0, "{in_words} frames end inside a word, {at_spaces} at a space");
+    // A break of the text's own is the only one there, and the spaces after it stay.
+    for original in ["First\u{2028}  second", "First\n  second"] {
+        let mut s = session();
+        let id = text(&mut s, json!({"x": 40, "y": 40, "size": 16, "area": {"width": 120, "height": 30}, "text": original}));
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &obj(&s, id));
+        let held: Vec<_> = lay.lines.iter().map(|l| l.start..l.end).collect();
+        assert!(lay.overflow && held.len() == 1, "{original:?}: one line fits, not {held:?}");
+        select(&mut s, &[id]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        assert_eq!(obj(&s, id).plain_text(), original);
+    }
+}
+
 #[test]
 fn written_hyphens_take_no_aki_or_tsume_and_leave_glyph_choices() {
     let original = "Internationalization of typography requires extraordinary consideration";
@@ -297,6 +360,6 @@ fn a_wrap_after_an_inline_graphic_keeps_the_next_glyph_choice() {
     select(&mut s, &[id]);
     s.execute("type.convertToPointType", &json!({})).unwrap();
     let t = obj(&s, id);
-    assert_eq!(t.plain_text(), format!("{graphic}\nM"));
+    assert_eq!(t.plain_text(), format!("{graphic}\u{2028}M"));
     assert!(t.runs.iter().any(|r| r.text == "M" && r.style.glyph_alternate.is_some()), "{:?}", t.runs);
 }

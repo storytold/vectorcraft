@@ -34,6 +34,24 @@ pub(crate) fn with_threads<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// The job keeps a shared buffer with little spare room and trims excess capacity regardless of
+/// who holds the buffer.
+#[test]
+fn a_read_trims_excess_capacity_even_if_the_buffer_is_shared() {
+    let compact = Arc::new(b"<svg/>".to_vec());
+    assert!(Arc::ptr_eq(&trimmed(Arc::clone(&compact)), &compact));
+
+    let mut bytes = Vec::with_capacity(4096);
+    bytes.extend_from_slice(b"<svg/>");
+    let roomy = Arc::new(bytes);
+    let shared = trimmed(Arc::clone(&roomy));
+    assert_eq!(shared.as_slice(), roomy.as_slice());
+    assert_eq!(shared.capacity(), shared.len());
+    let alone = trimmed(roomy);
+    assert_eq!(alone.as_slice(), b"<svg/>");
+    assert_eq!(alone.capacity(), alone.len());
+}
+
 /// Files picked together and read off the UI thread are read one at a time, the next once the one
 /// before it has opened, so they open in the order picked (#11373).
 #[test]
@@ -423,6 +441,64 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// A document saved to a file while that file is read to open: the read one does not open as a second document of the
+/// file, and the saved one comes to the front.
+#[test]
+fn a_file_saved_to_while_it_is_read_opens_as_the_saved_document() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-saved-meanwhile");
+    let read = bytes("Read");
+    let file = dir.file("Poster.vectorcraft", &read);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    start(&mut app, &file, read);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let saved = app.session.active().unwrap().uid;
+    app.run("document.save", json!({"path": file})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    open_ready(&mut app);
+    let documents: Vec<_> = app.session.documents().iter().map(|st| (st.uid, st.path.clone())).collect();
+    assert_eq!(documents, [(saved, Some(file)), (front, None)]);
+    assert_eq!(app.session.active().unwrap().uid, saved);
+}
+
+/// A read opens the original file when the save to that path fails.
+#[test]
+fn a_file_read_while_a_save_to_it_is_running_opens_when_the_save_fails() {
+    let dir = crate::tests_folder::Folder::new("ui-opening-failed-save");
+    let read = bytes("Original");
+    let file = dir.file("Poster.vectorcraft", &read);
+    let services = Services { write_shared: Some(Arc::new(|_, _| Err("write failed".into()))), ..Services::default() };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    crate::testing::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({"path": file})).unwrap()["background"], true);
+    start(&mut app, &file, read);
+    open_ready(&mut app);
+
+    assert!(app.background.own_files().next().is_none());
+    assert_eq!(app.session.documents().len(), 2);
+    assert!(app.session.documents()[0].path.is_none());
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(file.as_str()));
+}
+
+/// A page of a PDF opens as an untitled document, also when another document was saved to the PDF while it was read.
+#[test]
+fn a_page_of_a_pdf_saved_to_while_it_is_read_opens() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+    let read = pdf_with(&[PdfPage::new(100.0, 100.0, "0 0 10 10 re f")], &[], None);
+    let dir = crate::tests_folder::Folder::new("ui-opening-page-saved-meanwhile");
+    let file = dir.file("Pages.pdf", &read);
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 30, "height": 30})).unwrap();
+    start_with(&mut app, &file, read, json!({"page": 1}));
+    app.run("document.save", json!({"path": file})).unwrap();
+    open_ready(&mut app);
+    let files: Vec<_> = app.session.documents().iter().map(|st| st.path.clone()).collect();
+    assert_eq!(files, [Some(file), None]);
+}
+
 /// The steps the open documents have to undo.
 fn undo_steps(app: &VectorcraftApp) -> Vec<usize> {
     app.session.documents().iter().map(|d| d.history.undo.len()).collect()
@@ -733,6 +809,51 @@ fn the_opening_window_is_drawn_in_the_interface_language() {
     }
 }
 
+/// A drawing file that changed before it was read is reported as changed, also where it can't be read.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_changed_drawing_that_cannot_be_read_is_reported_as_changed() {
+    use vectorcraft_doc::source::{OpenFile, SourceError};
+
+    let dir = crate::tests_folder::Folder::new("opening-changed-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, "not a drawing\n").unwrap();
+    let file = Held::OnDisk(Arc::new(OpenFile::open(&path).unwrap()));
+    let changed = SourceError::Changed.to_string();
+    let error = |file: &Held| read_drawing(file, false).err().unwrap();
+    assert_ne!(error(&file), changed, "the file is as it was opened");
+    std::fs::write(&path, "no drawing here either\n").unwrap();
+    assert_eq!(error(&file), changed);
+}
+
+/// Cancel stops a drawing read that has started in the background for Place.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cancel_stops_an_in_flight_drawing_read() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let (reading, started) = channel();
+    let (resume, wait) = channel();
+    let file = Held::Bytes(Arc::new(b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n".to_vec()));
+    convert_drawing_with(&mut app, "plan.dxf", file, (None, ReadOrigin::default()), Some(json!({})), move |file, _| {
+        let mut chunks = file.source().chunks(1);
+        chunks.next().unwrap().map_err(|e| e.to_string())?;
+        reading.send(()).unwrap();
+        wait.recv().unwrap();
+        for chunk in chunks {
+            chunk.map_err(|e| e.to_string())?;
+        }
+        Ok((vectorcraft_cad::info_of(file.source())?, None))
+    });
+    let (_, unused) = channel();
+    let done = std::mem::replace(&mut app.opening.converting[0].done, unused);
+    started.recv().unwrap();
+    assert_eq!(cancel_all(&mut app)["cancelled"], 1);
+    resume.send(()).unwrap();
+    let (_, result) = done.recv().unwrap();
+    assert_eq!(result.err(), Some(cancel::Cancelled.to_string()));
+}
+
 /// The titles of a file being opened and a drawing being converted keep the file's name, also one
 /// that reads like a message with a translation of its own.
 #[test]
@@ -785,6 +906,22 @@ fn a_pdf_being_opened_counts_its_pages_in_the_progress_window() {
     progress(&mut app, &ctx);
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && !texts.contains("Page "), "{texts}");
+    open_ready(&mut app);
+}
+
+/// A file read in parts fills the bar as its bytes are read. Once they all are, the bar moves until the
+/// document made of them is ready.
+#[test]
+fn a_file_read_in_parts_fills_the_bar_of_the_progress_window() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    wait_read(&mut app);
+    let report = PageCount::sink(&app.opening.pending[0].pages);
+    report(256, 1024, READ_STEP);
+    let window = shown(&mut app).unwrap();
+    assert_eq!((window.fraction, window.counts), (Some(0.25), None));
+    report(1024, 1024, READ_STEP);
+    assert_eq!(shown(&mut app).unwrap().fraction, None);
     open_ready(&mut app);
 }
 

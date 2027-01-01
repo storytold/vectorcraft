@@ -9,8 +9,8 @@
 //! - A path filled with a pattern, hatched, texture or gradient brush is filled with a pattern
 //!   whose art is one image, the brush's tile, repeating from where the file starts it. Brushes
 //!   with the same tile at the same size share a pattern. A tile of one color is a solid fill, and
-//!   past [`MAX_PATTERNS`] patterns or [`MAX_TILE_PIXELS`] pixels of tiles in one file a brush
-//!   fills with the average color of its tile.
+//!   a brush fills with its tile's average color past [`MAX_PATTERNS`] patterns per file or
+//!   [`MAX_TILE_PIXELS`] tile pixels per chunk.
 //! - A bitmap becomes an image (its pixels as PNG) placed where the picture draws it, turned or
 //!   skewed with it.
 //! - Text becomes point type in the font the file names, underlined or struck through as the font
@@ -18,7 +18,8 @@
 //!   for are spaced by them: tracking on each character, with pair kerning off. On a single left
 //!   to right line, the characters after an advance that tracking can't give (further than its
 //!   range reaches, or a tab) are point type of their own, and an underline or strikethrough is carried across the space between.
-//!   It is also carried on to the end of the last character's advance. Type on more than one line
+//!   It is also carried on to the end of the last character's advance. Underlined or struck-through
+//!   spaces without other characters are a path of their bars. Type on more than one line
 //!   is placed a line at a time: each line is aligned by its own advances and split as a single
 //!   line is. A character cell runs from the font's OS/2 usWinAscent above the baseline to its
 //!   usWinDescent below it, and top or bottom aligned text has the top or the bottom of its cells
@@ -40,23 +41,33 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathEl, Point, Rect, Shape, shapes};
-use craft_metafile::{Cap, ClipPath, HAlign, Item, Join, LineStyle, Seg, VAlign};
-use vectorcraft_color::Paint;
+use craft_metafile::{Cap, ClipPath, EmfPhysicalSize, HAlign, Item, Join, LineStyle, Seg, UnitFacts, VAlign};
+use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::clipnest::{Clip, Drawn, MAX_NEST, deep_clips, nest};
+use vectorcraft_doc::source::{Chunks, Source, SourceError, need_memory};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, Justify, LayerColor, LineCap, LineJoin, Node, NodeId,
     NodeKind, PatternDef, StrokeLayer, TextObject, TextRun, miter_limit_in_range,
 };
 
 use super::cut::{cut_to, wide};
-use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, rgb, sane};
+use super::{BAD_IMAGE, FAR_AWAY, HAIRLINE, LIMIT, MAX_NODES, around, chunks, rgb, sane};
 use crate::dib::Rgba;
-use crate::{Imported, Kind};
+use crate::{Imported, Kind, ReadError};
 
 /// Most patterns made for one file. An object finds its pattern by name among all of them.
 const MAX_PATTERNS: usize = 1000;
-/// Most pixels of brush tiles read into patterns in one file, tiles that share a pattern included.
+/// Most pixels of brush tiles read into patterns for each chunk of a file, tiles that share a pattern
+/// included.
 const MAX_TILE_PIXELS: usize = 1 << 24;
+/// Past the objects of one chunk, how many times the import checks the free memory while it makes as
+/// many again.
+const MEMORY_CHECKS: usize = 8;
+/// The memory of an object's own parts, with its clips.
+const OBJECT_BYTES: usize = size_of::<(Vec<Arc<Clip>>, Node)>();
+/// How many items are made into objects between looks at whether the work is canceled.
+const CANCEL_CHECK: usize = 1024;
 /// Most positions a fill may give a pattern: `PatternDef::offsets_covering` gives none past them.
 const MAX_POSITIONS: f64 = 250_000.0;
 /// Most colors of a tile whose pixels keep hard edges: a hatch or a bitmap of a few colors. One of
@@ -66,9 +77,9 @@ const HARD_COLORS: usize = 16;
 
 const PATTERNS: &str = "pattern brushes that can't be kept as patterns are filled with their average color";
 const ENDS_EARLY: &str = "the file ends early: what it held was imported";
-const TOO_MANY: &str = "objects past the most one file may hold were left out";
+const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
 const AT_LIMIT: &str = "the file or a picture inside it reached a limit on what one file may hold: what came after the limit was not read";
-const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
+pub(crate) const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
 
 /// Points a unit of a WMF without a placeable header (1440 units an inch).
 const WMF_UNIT: f64 = 72.0 / 1440.0;
@@ -80,10 +91,9 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 /// Points a picture unit across and down. `craft_metafile` gives a placeable WMF with a box and an
 /// EMF with a frame in points, and other files in their logical units (WMF; pixels in a metric map
 /// mode) or device units (EMF). The file's frame and unit facts come from
-/// [`craft_metafile::unit_facts`]; the fallback scales here are VectorCraft's policy.
-fn unit(bytes: &[u8]) -> (f64, f64) {
-    use craft_metafile::{EmfPhysicalSize, UnitFacts};
-    match craft_metafile::unit_facts(bytes) {
+/// [`craft_metafile::PartReader::unit_facts`]; the fallback scales here are VectorCraft's policy.
+fn unit(facts: Option<UnitFacts>) -> (f64, f64) {
+    match facts {
         Some(UnitFacts::WmfPlaceableFrame) => (1.0, 1.0),
         // `craft_metafile` plays the metric map modes at 96 pixels an inch, whatever the window.
         Some(UnitFacts::WmfMetricMap) => (PT_PER_PX, PT_PER_PX),
@@ -143,6 +153,42 @@ struct Lost {
     rops: u32,
 }
 
+impl Lost {
+    /// The warnings, one for each kind that was counted. The forms for one and for more are whole
+    /// sentences, which a translation can match.
+    fn warnings(&self) -> Vec<String> {
+        let mut out = vec![];
+        match self.skipped {
+            0 => {}
+            n @ 1 => out.push(format!("{n} record of kinds VectorCraft doesn't read was skipped")),
+            n => out.push(format!("{n} records of kinds VectorCraft doesn't read were skipped")),
+        }
+        match self.images {
+            0 => {}
+            n @ 1 => out.push(format!("{n} image or pattern brush that couldn't be read was left out")),
+            n => out.push(format!("{n} images or pattern brushes that couldn't be read were left out")),
+        }
+        match self.clips {
+            0 => {}
+            n @ 1 => {
+                out.push(format!("{n} clip couldn't be applied as the file sets it: what is drawn after it may show more or less than the file does"))
+            }
+            n => out.push(format!(
+                "{n} clips couldn't be applied as the file sets them: what is drawn after them may show more or less than the file does"
+            )),
+        }
+        match self.rops {
+            0 => {}
+            n @ 1 => {
+                out.push(format!("{n} raster operation VectorCraft doesn't play (such as inverting what is below) was drawn another way or left out"))
+            }
+            n => out
+                .push(format!("{n} raster operations VectorCraft doesn't play (such as inverting what is below) were drawn another way or left out")),
+        }
+        out
+    }
+}
+
 /// Clip paths already made, by address (the `Arc` keeps the address from being reused); None for
 /// one that clips nothing in the picture.
 type MadeClips = HashMap<*const ClipPath, (Arc<ClipPath>, Option<Arc<Clip>>)>;
@@ -168,12 +214,22 @@ struct Mapper {
     paths: MadeClips,
     region: Option<MadeRegion>,
     pending: Option<Pending>,
+    /// How the objects being added, the strokes waiting included, mix with those below.
+    blend: BlendMode,
     fills: TileFills,
     /// The names of the patterns made, by the key of their image, the size of its pixels (the bits
     /// of the width and height in points) and whether the pixels keep hard edges.
     patterns: HashMap<(String, [u64; 2], bool), String>,
     /// Pixels of brush tiles that may still be read into patterns.
     tile_pixels: usize,
+    /// The pixels past those of one chunk, which are read only while memory is free for them.
+    more_tile_pixels: usize,
+    /// Most objects that one chunk of the file may make: [`MAX_NODES`], or fewer in a test.
+    chunk_nodes: usize,
+    /// Most objects that all the chunks of the file may make.
+    most_nodes: usize,
+    /// The free memory ran out: nothing more is made, and [`Mapper::finish`] fails.
+    no_memory: bool,
 }
 
 fn color(c: [u8; 4]) -> Paint {
@@ -236,10 +292,23 @@ impl Mapper {
             paths: HashMap::new(),
             region: None,
             pending: None,
+            blend: BlendMode::Normal,
             fills: HashMap::new(),
             patterns: HashMap::new(),
             tile_pixels: MAX_TILE_PIXELS,
+            more_tile_pixels: 0,
+            chunk_nodes: MAX_NODES,
+            most_nodes: MAX_NODES,
+            no_memory: false,
         }
+    }
+
+    /// Allows the file the limits of one chunk for each of its `chunks`.
+    fn in_chunks(mut self, chunks: Chunks) -> Self {
+        self.tile_pixels = chunks.count(MAX_TILE_PIXELS);
+        self.more_tile_pixels = self.tile_pixels - MAX_TILE_PIXELS;
+        self.most_nodes = chunks.count(self.chunk_nodes);
+        self
     }
 
     fn warn(&mut self, w: &str) {
@@ -317,14 +386,27 @@ impl Mapper {
     }
 
     fn push(&mut self, clips: Vec<Arc<Clip>>, mut node: Node) {
-        if self.out.len() >= MAX_NODES {
+        if self.no_memory {
+            return;
+        }
+        if self.out.len() >= self.most_nodes {
             return self.warn(TOO_MANY);
         }
         if !node.visual_bounds().is_none_or(sane) {
             return self.warn(FAR_AWAY);
         }
         node.id = self.doc.alloc_id();
-        self.out.push((clips, node));
+        node.blend = self.blend;
+        // Past the objects of one chunk, the free memory is checked now and then, and when the objects move
+        // to a buffer for twice as many.
+        let made = self.out.len();
+        let grown = if made == self.out.capacity() { 2 * made } else { 0 };
+        if made >= self.chunk_nodes && (grown > 0 || made.is_multiple_of(self.chunk_nodes / MEMORY_CHECKS)) {
+            self.no_memory = need_memory(grown.saturating_mul(OBJECT_BYTES) as u64).is_err();
+        }
+        if !self.no_memory {
+            self.out.push((clips, node));
+        }
     }
 
     /// Add the strokes waiting to be joined.
@@ -383,6 +465,15 @@ impl Mapper {
             *rule = if even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
         }
         Some(n)
+    }
+
+    /// Add an item that mixes with those below it by `blend`.
+    fn blended(&mut self, item: Item, blend: BlendMode) {
+        if blend != self.blend {
+            self.flush();
+            self.blend = blend;
+        }
+        self.item(item);
     }
 
     fn item(&mut self, item: Item) {
@@ -517,6 +608,11 @@ impl Mapper {
         }
         let pixels = (width as usize).checked_mul(height as usize).filter(|n| *n <= self.tile_pixels)?;
         self.tile_pixels -= pixels;
+        // The tile's pixels and the image file made of them, each up to 4 bytes a pixel.
+        if self.tile_pixels < self.more_tile_pixels && need_memory(8 * pixels as u64).is_err() {
+            self.no_memory = true;
+            return None;
+        }
         let blob = ImageBlob::new("image/png", Rgba { width, height, pixels: tile.rgba.clone() }.to_png().ok()?);
         let key = blob.content_key();
         let hard = !tile.sampled && few_colors(&tile.rgba);
@@ -593,10 +689,13 @@ impl Mapper {
         let first = lead;
         // Type that draws nothing still fills its character cells on an opaque background.
         let background = t.background.filter(|c| c[3] > 0);
-        let shows = !s.trim().is_empty() && t.color[3] > 0;
+        let blank = s.trim().is_empty();
+        let shows = !blank && t.color[3] > 0;
+        // Blanks draw their underline and strikethrough alone.
+        let bars = blank && !s.is_empty() && t.color[3] > 0 && (t.font.underline || t.font.strike);
         // A string of NULs only fills the cells across its advances.
         let nuls = s.is_empty() && first.reach.0 < first.reach.1 && background.is_some();
-        if (s.is_empty() && !nuls) || !(shows || background.is_some()) {
+        if (s.is_empty() && !nuls) || !(shows || bars || background.is_some()) {
             return;
         }
         // Text space → document without the move: its vertical scale gives the type size, and what
@@ -606,67 +705,7 @@ impl Mapper {
         let [_, _, c, d, ..] = linear.as_coeffs();
         let k = c.hypot(d);
         let shape = if k > 1e-12 && k.is_finite() && linear.determinant().abs() > 1e-24 { Affine::scale(1.0 / k) * linear } else { Affine::IDENTITY };
-        let f = &t.font;
-        let h = f64::from(f.height);
-        let mut style = CharStyle { fill: color(t.color), stroke: Paint::None, ..CharStyle::default() };
-        if !f.family.trim().is_empty() {
-            style.font_family = f.family.trim().to_string();
-        }
-        style.font_style = match (f.weight >= 600, f.italic) {
-            (true, true) => "Bold Italic",
-            (true, false) => "Bold",
-            (false, true) => "Italic",
-            (false, false) => "Regular",
-        }
-        .into();
-        // The face the font maps to (the fallback face for a font that isn't installed). Characters
-        // it has no glyph for are drawn from other faces at the same size and Horizontal Scale.
-        let face = vectorcraft_text::FontDb::global().style_face(&style);
-        // A negative height is the em. A positive height is the character cell, and the em is
-        // the cell times unitsPerEm divided by the face's OS/2 usWinAscent plus usWinDescent at
-        // its instance of a variable font (its own ascent plus descent when it has no OS/2 table).
-        let cell_em = face.as_ref().and_then(|face| {
-            let (a, d) = face.vertical_metrics();
-            Some(face.units_per_em() / face.win_cell_height().unwrap_or(a + d)).filter(|r| r.is_finite() && *r > 0.0)
-        });
-        let em = if h < 0.0 { -h } else { h * cell_em.unwrap_or(0.85) };
-        let sized = em > 0.0 && (em * k).is_finite();
-        let size = if sized { (em * k).clamp(0.5, 5000.0) } else { 12.0 };
-        style.size = size;
-        // An average character width, negative or positive, becomes Horizontal Scale: the face's
-        // own average width (OS/2 xAvgCharWidth) at the type size is stretched or narrowed to it,
-        // also when the size was held to its range. A width is ignored when the height is 0.
-        let width = f64::from(f.width).abs();
-        if width > 0.0
-            && sized
-            && let Some(avg) = face.as_ref().and_then(|face| Some(face.average_char_width()? / face.units_per_em()))
-        {
-            let h_scale = width * k / (avg * size) * 100.0;
-            if h_scale.is_finite() {
-                style.h_scale = h_scale.clamp(1.0, 10000.0);
-            }
-        }
-        style.underline = f.underline;
-        style.strikethrough = f.strike;
-        let db = vectorcraft_text::FontDb::global();
-        // Characters placed by their advances take no pair kerning: the advances place them.
-        if !dx.is_empty() {
-            style.kerning = Some(0.0);
-        }
-        // The character cell above and below the baseline (points): the face's OS/2 usWinAscent
-        // and usWinDescent at the type size (its own ascent and descent when it has no OS/2
-        // table), as tall as a positive height asks.
-        let cell = face
-            .as_ref()
-            .map(|face| {
-                let (a, d) = face.win_ascent_descent().unwrap_or_else(|| face.vertical_metrics());
-                (a / face.units_per_em() * size, d / face.units_per_em() * size)
-            })
-            .filter(|(a, d)| a.is_finite() && d.is_finite() && *a >= 0.0 && *d >= 0.0 && a + d > 0.0)
-            .unwrap_or_else(|| {
-                let c = if h > 0.0 { size / 0.85 } else { size };
-                (0.8 * c, 0.2 * c)
-            });
+        let (style, cell) = text_style(t, k, !dx.is_empty());
         // Where the baseline is below the reference point: the top or the bottom of the cell is at
         // the reference point.
         let drop = match t.v_align {
@@ -692,67 +731,38 @@ impl Mapper {
             base,
             drop,
             align: &t.h_align,
-            decorated: f.underline || f.strike,
-            shows,
+            decorated: t.font.underline || t.font.strike,
+            shows: shows || bars,
             color: t.color,
             opacity,
             background,
             cell,
             point: &point,
         };
-        // The backgrounds of every line and piece, and the type added after them so that none of
-        // them covers it.
-        let mut out = TextOut::default();
+        // The backgrounds of every line and piece are added before the type, so that none of them
+        // covers it.
         if dx.is_empty() {
-            let mut text = whole;
-            let (laid, ink) = vectorcraft_text::layout_and_ink(db, &text);
-            text.xf = base * Affine::translate((0.0, drop));
-            text.cached_bounds = Some(laid.bounds);
-            text.cached_ink = Some((laid.bounds, ink));
-            if background.is_some() {
-                // How far one line's glyphs reach each way, and the sum of their advances, its
-                // trailing blanks included.
-                let along = laid.glyphs.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(from, to, width), g| {
-                    let (a, b) = (g.origin.x, g.origin.x + g.advance);
-                    (from.min(a.min(b)), to.max(a.max(b)), width + g.advance)
-                });
-                let one = laid.lines.len() == 1 && along.0.is_finite() && along.1.is_finite() && along.2.is_finite();
-                // The cells of one line run as far as its glyphs' advances reach, or for blanks
-                // alone, which draw no type, where the alignment puts a line that long.
-                // Those of more than one line run across each line's glyphs. NULs alone span
-                // their advances, where the alignment puts them.
-                let cells = if nuls {
-                    let start = aligned(first.by * k, 0.0, &t.h_align) - first.by * k;
-                    cell_rect(start + first.reach.0 * k, start + first.reach.1 * k, 0.0, cell)
-                } else if one {
-                    let (x0, x1) = if shows {
-                        (along.0, along.1)
-                    } else {
-                        let x0 = aligned(0.0, along.2, &t.h_align);
-                        (x0, x0 + along.2)
-                    };
-                    cell_rect(x0, x1, laid.glyphs.first().map_or(0.0, |g| g.origin.y), cell)
-                } else {
-                    cells(&laid, &s, cell, &t.h_align, shows && line.decorated)
-                };
-                out.backs.extend(self.background(&line, cells, text.xf));
-            }
-            if shows {
-                let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
-                n.opacity = opacity;
-                out.texts.push(n);
-            }
+            let out = self.text_without_advances(&line, &s, whole, shows, nuls.then_some(first.scaled(k)));
             return self.add_text(&chain, out);
         }
         // Text units grow by `k` along the baseline in the text object's own space.
         let dx: Vec<f64> = dx.iter().map(|d| d * k).collect();
         let reach: Vec<(f64, f64)> = reach.iter().map(|(lo, hi)| (lo * k, hi * k)).collect();
+        let adv = Advances { dx: &dx, reach: &reach, lead: first.scaled(k) };
+        let out = self.text_with_advances(&line, &s, &whole, adv);
+        self.add_text(&chain, out);
+    }
+
+    /// The character cells, text, and bars for a record with explicit advances.
+    fn text_with_advances(&mut self, line: &Line, s: &str, whole: &TextObject, adv: Advances) -> TextOut {
+        let mut out = TextOut::default();
         let chars: Vec<char> = s.chars().collect();
         // Type on more than one line is placed a line at a time, each line aligned by its own
         // advances (layout leaves the tracking after a line's last character out of the width it
         // aligns, and each line ends with its own) and its underline carried on to its own end.
-        let laid = vectorcraft_text::layout(db, &whole);
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), whole);
         if laid.lines.len() > 1 {
+            let Advances { dx, reach, lead } = adv;
             // Where each character starts (bytes): the character a byte offset starts is found by
             // a search.
             let starts: Vec<usize> = s.char_indices().map(|(at, _)| at).collect();
@@ -762,21 +772,75 @@ impl Mapper {
                 let (from, to) = (count(l.start), count(l.end));
                 let (Some(cs), Some(dx), Some(reach)) = (chars.get(from..to), dx.get(from..to), reach.get(from..to)) else { continue };
                 // A leading NUL's advance comes before the first line only.
-                let lead = if n == 0 { first.scaled(k) } else { Lead::default() };
+                let lead = if n == 0 { lead } else { Lead::default() };
                 let down = l.baseline - top;
-                self.line(&line, cs, Advances { dx, reach, lead }, if down.is_finite() { down } else { 0.0 }, &mut out);
+                self.line(line, cs, Advances { dx, reach, lead }, if down.is_finite() { down } else { 0.0 }, &mut out);
             }
         } else {
-            self.line(&line, &chars, Advances { dx: &dx, reach: &reach, lead: first.scaled(k) }, 0.0, &mut out);
+            self.line(line, &chars, adv, 0.0, &mut out);
         }
-        self.add_text(&chain, out);
+        out
+    }
+
+    /// The character cells, text, and bars for a record that uses the font's own advances.
+    fn text_without_advances(&self, line: &Line, s: &str, mut text: TextObject, shows: bool, nuls: Option<Lead>) -> TextOut {
+        let db = vectorcraft_text::FontDb::global();
+        let (laid, ink) = if shows {
+            vectorcraft_text::layout_and_ink(db, &text)
+        } else {
+            // The bars of an all-blank line use its left-aligned widths and are aligned as paths.
+            if line.shows {
+                text.para.justify = Justify::Left;
+            }
+            (vectorcraft_text::layout(db, &text), None)
+        };
+        text.xf = line.base * Affine::translate((0.0, line.drop));
+        let mut out = TextOut::default();
+        if line.background.is_some() {
+            // How far one line's glyphs reach each way, and the sum of their advances, its
+            // trailing blanks included.
+            let along = laid.glyphs.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(from, to, width), g| {
+                let (a, b) = (g.origin.x, g.origin.x + g.advance);
+                (from.min(a.min(b)), to.max(a.max(b)), width + g.advance)
+            });
+            let one = laid.lines.len() == 1 && along.0.is_finite() && along.1.is_finite() && along.2.is_finite();
+            // The cells of one line run as far as its glyphs' advances reach, or for blanks
+            // alone, which draw no type, where the alignment puts a line that long.
+            // Those of more than one line run across each line's glyphs. NULs alone span
+            // their advances, where the alignment puts them.
+            let cells = if let Some(lead) = nuls {
+                let start = aligned(lead.by, 0.0, line.align) - lead.by;
+                cell_rect(start + lead.reach.0, start + lead.reach.1, 0.0, line.cell)
+            } else if one {
+                let (x0, x1) = if shows {
+                    (along.0, along.1)
+                } else {
+                    let x0 = aligned(0.0, along.2, line.align);
+                    (x0, x0 + along.2)
+                };
+                cell_rect(x0, x1, laid.glyphs.first().map_or(0.0, |g| g.origin.y), line.cell)
+            } else {
+                cells(&laid, s, line.cell, line.align, shows && line.decorated)
+            };
+            out.backs.extend(self.background(line, cells, text.xf));
+        }
+        if shows {
+            text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, ink));
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            n.opacity = line.opacity;
+            out.texts.push(n);
+        } else if line.shows {
+            out.texts.extend(self.laid_blank_bars(line, &text, &laid, None, text.xf));
+        }
+        out
     }
 
     /// Adds a text record's backgrounds and then its type, leaving out backgrounds when there is
     /// no room for both.
     fn add_text(&mut self, chain: &[Arc<Clip>], out: TextOut) {
         let TextOut { mut backs, texts } = out;
-        let keep = MAX_NODES.saturating_sub(self.out.len()).saturating_sub(texts.len());
+        let keep = self.most_nodes.saturating_sub(self.out.len()).saturating_sub(texts.len());
         if backs.len() > keep {
             backs.truncate(keep);
             self.warn(TOO_MANY);
@@ -806,23 +870,22 @@ impl Mapper {
         // start, which the alignment puts where it puts a line as long as its advances. A line
         // of leading NULs alone fills the cells across their advances.
         let start = aligned(lead.by, dx.iter().sum(), line.align);
+        let xf = line.base * Affine::translate((0.0, line.drop + down));
         if line.background.is_some() {
-            let (mut lo, mut hi, mut pos) = (lead.reach.0 - lead.by, lead.reach.1 - lead.by, 0.0f64);
-            for (d, r) in dx.iter().zip(reach) {
-                (lo, hi) = (lo.min(pos + r.0), hi.max(pos + r.1));
-                pos += d;
-            }
-            let xf = line.base * Affine::translate((0.0, line.drop + down));
-            out.backs.extend(self.background(line, cell_rect(start + lo, start + hi, 0.0, line.cell), xf));
+            let (lo, hi) = passed(start, dx, reach);
+            let (lo, hi) = (lo.min(start + lead.reach.0 - lead.by), hi.max(start + lead.reach.1 - lead.by));
+            out.backs.extend(self.background(line, cell_rect(lo, hi, 0.0, line.cell), xf));
         }
         let blank = |cs: &[char]| cs.iter().all(|c| c.is_whitespace());
-        // A piece's type draws when it shows: blanks only when underlined or struck through.
-        let draws = |cs: &[char]| line.shows && (!blank(cs) || line.decorated);
-        if chars.is_empty() || !draws(chars) {
+        if chars.is_empty() || !line.shows {
+            return;
+        }
+        let s: String = chars.iter().collect();
+        if blank(chars) {
+            out.texts.extend(self.blank_bars(line, &s, passed(start, dx, reach), xf));
             return;
         }
         let db = vectorcraft_text::FontDb::global();
-        let s: String = chars.iter().collect();
         let (pieces, text, laid) = pieces((line.point)(&s), db, dx);
         let split = pieces.len() > 1;
         let mut tracked = Some((text, laid));
@@ -835,7 +898,9 @@ impl Mapper {
             let cs = chars.get(from..to).unwrap_or_default();
             let piece: String = cs.iter().collect();
             let dx = dx.get(from..to).unwrap_or_default();
-            if !draws(cs) {
+            if blank(cs) {
+                let span = passed(at, dx, reach.get(from..to).unwrap_or_default());
+                out.texts.extend(self.blank_bars(line, &piece, span, xf));
                 at += dx.iter().sum::<f64>();
                 continue;
             }
@@ -870,6 +935,45 @@ impl Mapper {
                 }
             }
         }
+    }
+
+    /// The underline and strikethrough of an all-blank piece with explicit advances.
+    fn blank_bars(&self, line: &Line, s: &str, span: (f64, f64), xf: Affine) -> Option<Node> {
+        if !line.decorated || !line.shows {
+            return None;
+        }
+        let db = vectorcraft_text::FontDb::global();
+        let mut text = (line.point)(s);
+        text.para.justify = Justify::Left;
+        let laid = vectorcraft_text::layout(db, &text);
+        self.laid_blank_bars(line, &text, &laid, Some(span), xf)
+    }
+
+    /// The bars of left-aligned blanks, as one path placed by `xf`. Each bar covers `span`, or its
+    /// own width where the line's alignment places it.
+    fn laid_blank_bars(
+        &self,
+        line: &Line,
+        text: &TextObject,
+        laid: &vectorcraft_text::TextLayout,
+        span: Option<(f64, f64)>,
+        xf: Affine,
+    ) -> Option<Node> {
+        let db = vectorcraft_text::FontDb::global();
+        let mut bp = BezPath::new();
+        for (_, bar) in vectorcraft_text::decorations(laid, db, text) {
+            let bar = bar.bounding_box();
+            let (from, to) = span.unwrap_or_else(|| {
+                let from = aligned(0.0, bar.width(), line.align);
+                (from, from + bar.width())
+            });
+            let r = Rect::new(from, bar.y0, to, bar.y1).abs();
+            if r.width() > 0.0 && r.is_finite() {
+                bp.extend(shapes::rectangle(r).to_bezpath());
+            }
+        }
+        bp.apply_affine(xf);
+        self.path_node(bp, solid(line.color), None, false)
     }
 
     /// `out` with each clip in [`Mapper::wide`] cut to the box of the picture and everything it
@@ -923,55 +1027,45 @@ impl Mapper {
         kept
     }
 
-    /// The document: what was drawn on one layer, clipped art in clipping groups.
-    fn finish(mut self, kind: Kind, lost: Lost) -> Imported {
+    /// Makes the objects of `items`, each with how it mixes with those below. It stops when the memory runs
+    /// out, and fails when the work is canceled.
+    fn items(&mut self, items: impl Iterator<Item = (Item, BlendMode)>) -> Result<(), SourceError> {
+        for (i, (item, blend)) in items.enumerate() {
+            if i.is_multiple_of(CANCEL_CHECK) {
+                cancel::check()?;
+            }
+            if self.no_memory {
+                break;
+            }
+            self.blended(item, blend);
+        }
+        Ok(cancel::check()?)
+    }
+
+    /// Whether the art has room to move into the document: past the objects of one chunk, there is free
+    /// memory for a second copy of the objects' own parts.
+    fn has_room_to_finish(&self) -> bool {
+        let size = OBJECT_BYTES.saturating_mul(self.out.len());
+        !self.no_memory && (self.out.len() <= self.chunk_nodes || need_memory(size as u64).is_ok())
+    }
+
+    /// The document: what was drawn on one layer, clipped art in clipping groups. An error when there is
+    /// not enough memory for it.
+    fn finish(mut self, kind: Kind, lost: Lost) -> Result<Imported, SourceError> {
         self.flush();
+        if !self.has_room_to_finish() {
+            return Err(SourceError::Memory);
+        }
         let out = std::mem::take(&mut self.out);
         let out = self.cut_wide(out);
-        let s = |n: u32| if n == 1 { "" } else { "s" };
-        let was = |n: u32| if n == 1 { "was" } else { "were" };
-        let n = lost.skipped;
-        if n > 0 {
-            let skipped = if n == 1 {
-                format!("{n} record of kinds VectorCraft doesn't read was skipped")
-            } else {
-                format!("{n} records of kinds VectorCraft doesn't read were skipped")
-            };
-            self.warnings.push(skipped);
-        }
-        let n = lost.images;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} image{} or pattern brush{} that couldn't be read {} left out",
-                s(n),
-                if n == 1 { "" } else { "es" },
-                was(n)
-            ));
-        }
-        let n = lost.clips;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} clip{} couldn't be applied as the file sets {}: what is drawn after {} may show more or less than the file does",
-                s(n),
-                if n == 1 { "it" } else { "them" },
-                if n == 1 { "it" } else { "them" }
-            ));
-        }
-        let n = lost.rops;
-        if n > 0 {
-            self.warnings.push(format!(
-                "{n} raster operation{} VectorCraft doesn't play (such as inverting what is below) {} drawn another way or left out",
-                s(n),
-                was(n)
-            ));
-        }
+        self.warnings.extend(lost.warnings());
         let children = nest(&mut self.doc, out);
         let mut layer = Node::layer(self.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
         if let Some(c) = layer.children_mut() {
             *c = children;
         }
         self.doc.layers = vec![Arc::new(layer)];
-        Imported { document: self.doc, kind, warnings: self.warnings }
+        Ok(Imported { document: self.doc, kind, warnings: self.warnings })
     }
 }
 
@@ -996,6 +1090,71 @@ fn closed_figures(bp: &BezPath) -> BezPath {
         out.close_path();
     }
     out
+}
+
+/// The text style and the character cell above and below the baseline in points.
+fn text_style(t: &craft_metafile::Text, k: f64, explicit_advances: bool) -> (CharStyle, (f64, f64)) {
+    let f = &t.font;
+    let h = f64::from(f.height);
+    let mut style = CharStyle { fill: color(t.color), stroke: Paint::None, ..CharStyle::default() };
+    if !f.family.trim().is_empty() {
+        style.font_family = f.family.trim().to_string();
+    }
+    style.font_style = match (f.weight >= 600, f.italic) {
+        (true, true) => "Bold Italic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    }
+    .into();
+    // The face the font maps to (the fallback face for a font that isn't installed). Characters
+    // it has no glyph for are drawn from other faces at the same size and Horizontal Scale.
+    let face = vectorcraft_text::FontDb::global().style_face(&style);
+    // A negative height is the em. A positive height is the character cell, and the em is
+    // the cell times unitsPerEm divided by the face's OS/2 usWinAscent plus usWinDescent at
+    // its instance of a variable font (its own ascent plus descent when it has no OS/2 table).
+    let cell_em = face.as_ref().and_then(|face| {
+        let (a, d) = face.vertical_metrics();
+        Some(face.units_per_em() / face.win_cell_height().unwrap_or(a + d)).filter(|r| r.is_finite() && *r > 0.0)
+    });
+    let em = if h < 0.0 { -h } else { h * cell_em.unwrap_or(0.85) };
+    let sized = em > 0.0 && (em * k).is_finite();
+    let size = if sized { (em * k).clamp(0.5, 5000.0) } else { 12.0 };
+    style.size = size;
+    // An average character width, negative or positive, becomes Horizontal Scale: the face's
+    // own average width (OS/2 xAvgCharWidth) at the type size is stretched or narrowed to it,
+    // also when the size was held to its range. A width is ignored when the height is 0.
+    let width = f64::from(f.width).abs();
+    if width > 0.0
+        && sized
+        && let Some(avg) = face.as_ref().and_then(|face| Some(face.average_char_width()? / face.units_per_em()))
+    {
+        let h_scale = width * k / (avg * size) * 100.0;
+        if h_scale.is_finite() {
+            style.h_scale = h_scale.clamp(1.0, 10000.0);
+        }
+    }
+    style.underline = f.underline;
+    style.strikethrough = f.strike;
+    // Characters placed by their advances take no pair kerning: the advances place them.
+    if explicit_advances {
+        style.kerning = Some(0.0);
+    }
+    // The character cell above and below the baseline (points): the face's OS/2 usWinAscent
+    // and usWinDescent at the type size (its own ascent and descent when it has no OS/2
+    // table), as tall as a positive height asks.
+    let cell = face
+        .as_ref()
+        .map(|face| {
+            let (a, d) = face.win_ascent_descent().unwrap_or_else(|| face.vertical_metrics());
+            (a / face.units_per_em() * size, d / face.units_per_em() * size)
+        })
+        .filter(|(a, d)| a.is_finite() && d.is_finite() && *a >= 0.0 && *d >= 0.0 && a + d > 0.0)
+        .unwrap_or_else(|| {
+            let c = if h > 0.0 { size / 0.85 } else { size };
+            (0.8 * c, 0.2 * c)
+        });
+    (style, cell)
 }
 
 /// Where a line `lead + span` long (along the baseline) starts from the reference point, as
@@ -1055,6 +1214,17 @@ impl Lead {
     fn scaled(self, k: f64) -> Lead {
         Lead { by: self.by * k, reach: (self.reach.0 * k, self.reach.1 * k) }
     }
+}
+
+/// The leftmost and rightmost positions passed from `start` along the advances `dx`, each of which
+/// reaches as far as its entry of `reach`: an advance may be negative.
+fn passed(start: f64, dx: &[f64], reach: &[(f64, f64)]) -> (f64, f64) {
+    let (mut lo, mut hi, mut pos) = (start, start, start);
+    for (d, r) in dx.iter().zip(reach) {
+        (lo, hi) = (lo.min(pos + r.0), hi.max(pos + r.1));
+        pos += d;
+    }
+    (lo, hi)
 }
 
 /// The character cell from `x0` to `x1` along a baseline at `y`, `cell.0` above and `cell.1`
@@ -1265,52 +1435,74 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 }
 
 /// Read an EMF or WMF file.
-pub(crate) fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let wire_kind = craft_metafile::sniff(bytes).ok_or("not an EMF or WMF file")?;
+pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut file = crate::source::Metafile::new(source, chunks(source))?;
+    let wire_kind = file.sniff().ok_or_else(|| "not an EMF or WMF file".to_string())?;
     let kind = match wire_kind {
         craft_metafile::Kind::Emf => Kind::Emf,
         craft_metafile::Kind::Wmf => Kind::Wmf,
     };
-    let pic = craft_metafile::parse(bytes).map_err(|e| match e {
+    let pic = file.parse()?.map_err(|e| match e {
         craft_metafile::Error::NotMetafile | craft_metafile::Error::NotPict => "not an EMF or WMF file".to_string(),
         craft_metafile::Error::BadHeader => format!("the {} header is damaged", kind.id().to_uppercase()),
         craft_metafile::Error::NoRecords => format!("the {} file holds no records", kind.id().to_uppercase()),
     })?;
-    let k = unit(bytes);
-    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k);
-    if craft_metafile::ends_early(bytes, wire_kind) {
+    let k = unit(file.unit_facts()?);
+    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), k).in_chunks(chunks(source));
+    if file.ends_early(wire_kind)? {
         m.warn(ENDS_EARLY);
     }
     if pic.truncated {
         m.warn(AT_LIMIT);
     }
     let lost = Lost { skipped: pic.skipped_records, images: pic.dropped_images, clips: pic.ignored_clips, rops: pic.unplayed_raster_ops };
-    for item in pic.items {
-        m.item(item);
-    }
-    Ok(m.finish(kind, lost))
+    m.items(pic.items.into_iter().map(|item| (item, BlendMode::Normal)))?;
+    Ok(m.finish(kind, lost)?)
 }
 
-/// Turn a metafile picture into a document.
-pub(crate) fn convert(pic: craft_metafile::Picture) -> crate::Picture {
-    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), (1.0, 1.0));
+fn blend_mode(b: craft_metafile::Blend) -> BlendMode {
+    use craft_metafile::Blend;
+    match b {
+        Blend::Darken => BlendMode::Darken,
+        Blend::Lighten => BlendMode::Lighten,
+        Blend::Multiply => BlendMode::Multiply,
+        Blend::Screen => BlendMode::Screen,
+        Blend::Difference => BlendMode::Difference,
+        _ => BlendMode::Normal,
+    }
+}
+
+/// Turn a metafile picture into a document. `blends` holds how each item mixes with those below
+/// it; the items after its end draw over them. Each of the file's `chunks` gets the limits of an
+/// import. An error when the memory runs out or the work is canceled.
+pub(crate) fn convert(
+    pic: craft_metafile::Picture,
+    blends: Vec<Option<craft_metafile::Blend>>,
+    chunks: Chunks,
+) -> Result<crate::Picture, SourceError> {
+    let mut m = Mapper::new(f64::from(pic.width), f64::from(pic.height), (1.0, 1.0)).in_chunks(chunks);
     if pic.truncated {
         m.warn(PICT_TRUNCATED);
     }
     let lost = Lost { skipped: pic.skipped_records, images: pic.dropped_images, clips: pic.ignored_clips, rops: pic.unplayed_raster_ops };
-    for item in pic.items {
-        m.item(item);
-    }
-    let imported = m.finish(Kind::Wmf, lost);
+    let blends = blends.into_iter().chain(std::iter::repeat(None)).map(|blend| blend.map_or(BlendMode::Normal, blend_mode));
+    m.items(pic.items.into_iter().zip(blends))?;
+    let imported = m.finish(Kind::Wmf, lost)?;
     let mut p = crate::Picture { document: imported.document, warnings: imported.warnings };
     if p.document.layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())) {
         p.warnings.push("the picture draws nothing VectorCraft reads".to_string());
     }
-    p
+    Ok(p)
 }
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+    #[cfg(not(target_family = "wasm"))]
+    use super::super::CHUNK_BYTES;
     use super::*;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -1434,6 +1626,84 @@ mod tests {
         assert_eq!(fill.paint.color().map(|c| c.to_rgba8(1.0)), Some([128, 0, 128, 255]));
         assert_eq!(m.warnings, [PATTERNS]);
         assert_eq!((m.tile_pixels, m.doc.patterns.len()), (1, 1));
+    }
+
+    /// The tiles of the first chunk need no look at the free memory, and those past them are an error without
+    /// the memory for them.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn tiles_past_the_pixels_of_one_chunk_need_free_memory() {
+        let four = tile(&[RED, BLUE, BLUE, RED], 2, [0.0, 0.0]);
+        for (free, fits) in [(SPARE_MEMORY, false), (u64::MAX, true)] {
+            let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0)).in_chunks(Chunks::of(2 * CHUNK_BYTES, CHUNK_BYTES));
+            m.tile_pixels = m.more_tile_pixels + 4;
+            with_free(Some(free), None, || {
+                placed(&mut m, &four);
+                assert!(!m.no_memory);
+                assert_eq!(m.pattern(&four).is_some(), fits);
+            });
+            let finished = m.finish(Kind::Emf, Lost { skipped: 0, images: 0, clips: 0, rops: 0 });
+            assert_eq!(
+                finished.map(|i| i.document.patterns.len()).map_err(|e| e.to_string()),
+                if fits { Ok(1) } else { Err(SourceError::Memory.to_string()) }
+            );
+        }
+    }
+
+    /// A filled square of the picture.
+    fn square() -> Item {
+        let segs = vec![Seg::Move(0.0, 0.0), Seg::Line(9.0, 0.0), Seg::Line(9.0, 9.0), Seg::Line(0.0, 9.0), Seg::Close];
+        Item::Path { segs, fill: Some(RED), stroke: None, line: LineStyle::default(), even_odd: false, region: None, clips: vec![] }
+    }
+
+    /// Each chunk of a file gets the objects of one, and the pixels of tiles.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_object_limit_holds_for_each_chunk_of_a_file() {
+        // The objects of one chunk here: the limit of the app would take gigabytes.
+        const NODES: usize = 1 << 14;
+        // `free` while the objects are made, and `left` when they move into the document.
+        let made = |chunks: u64, free: u64, left: u64| {
+            let m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+            assert_eq!(m.chunk_nodes, MAX_NODES);
+            let mut m = Mapper { chunk_nodes: NODES, ..m }.in_chunks(Chunks::of(chunks * CHUNK_BYTES, CHUNK_BYTES));
+            assert_eq!(m.tile_pixels, chunks as usize * MAX_TILE_PIXELS);
+            let squares = std::iter::repeat_with(|| (square(), BlendMode::Normal)).take(2 * NODES + 1);
+            with_free(Some(free), None, || m.items(squares)).unwrap();
+            let made = m.out.len();
+            let lost = Lost { skipped: 0, images: 0, clips: 0, rops: 0 };
+            let finished = with_free(Some(left), None, || m.finish(Kind::Emf, lost));
+            finished.map(|i| (made, i.warnings)).map_err(|e| (made, e.to_string()))
+        };
+        let all = u64::MAX;
+        let too_many = vec![TOO_MANY.to_string()];
+        // The first chunk's objects need no look at the free memory.
+        assert_eq!(made(1, 0, 0), Ok((NODES, too_many.clone())));
+        assert_eq!(made(2, all, all), Ok((2 * NODES, too_many)));
+        assert_eq!(made(3, all, all), Ok((2 * NODES + 1, vec![])));
+        // Without the memory for more, the import stops after the first chunk's objects.
+        let memory = SourceError::Memory.to_string();
+        assert_eq!(made(3, 0, all), Err((NODES, memory.clone())));
+        // Enough to make the objects, and not enough to move them into the document.
+        assert_eq!(made(3, all, SPARE_MEMORY), Err((2 * NODES + 1, memory)));
+    }
+
+    #[test]
+    fn a_canceled_import_stops_making_objects() {
+        let token = CancelToken::new();
+        let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+        let squares = (0..3 * CANCEL_CHECK).map(|i| {
+            if i == 1 {
+                token.cancel();
+            }
+            (square(), BlendMode::Normal)
+        });
+        let read = scope(&token, None, || m.items(squares));
+        assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
+        assert_eq!(m.out.len(), CANCEL_CHECK);
+        // Canceled among the last items, too.
+        let read = scope(&token, None, || m.items(std::iter::empty()));
+        assert!(matches!(read, Err(SourceError::Cancelled)), "{read:?}");
     }
 
     #[test]

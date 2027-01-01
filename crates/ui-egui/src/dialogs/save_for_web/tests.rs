@@ -343,6 +343,10 @@ fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
     {
         assert_eq!(preview_folders::preview_name(title), name, "{title}");
     }
+    // A name some system does not allow is made valid, and a valid one with a dot stays whole.
+    for (title, name) in [("project.v2", "project.v2"), ("project.v2?", "project.v2-"), ("nul", "nul-"), ("project. ", "project")] {
+        assert_eq!(preview_folders::preview_name(title), name, "{title}");
+    }
     let dir = vectorcraft_testkit::temp_dir("sfw-browser-automation");
     let (mut app, _) = app(&dir, false);
     app.ui.answering_control = true;
@@ -426,6 +430,16 @@ fn a_browser_preview_goes_beside_a_root_that_is_not_a_folder() {
     assert!(dir.is_dir() && dir.parent() == Some(tmp.as_path()), "{}", dir.display());
     assert!(dir.file_name().unwrap().to_string_lossy().starts_with("VectorCraft Save for Web "), "{}", dir.display());
     assert_eq!(std::fs::read(&root).unwrap(), b"a file");
+}
+
+/// Outside Windows a `\` is a character of a folder's name, so the path names the folder made.
+#[cfg(not(windows))]
+#[test]
+fn a_browser_preview_goes_in_a_temp_folder_with_a_backslash_in_its_name() {
+    let tmp = vectorcraft_testkit::temp_dir("sfw-browser-backslash").join("a\\b");
+    std::fs::create_dir(&tmp).unwrap();
+    let dir = preview_folders::preview_folder_in(&tmp, std::time::Duration::ZERO).unwrap();
+    assert!(std::path::Path::new(&dir).is_dir() && std::path::Path::new(&dir).starts_with(&tmp), "{dir}");
 }
 
 /// The folders that previews made beside a root they couldn't use are removed once they are

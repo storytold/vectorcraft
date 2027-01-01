@@ -105,19 +105,24 @@ pub fn has_bars(t: &TextObject) -> bool {
     !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) && t.runs.iter().any(|r| r.style.underline || r.style.strikethrough)
 }
 
+/// Whether `n` is type that can paint more than its letters: underline or strikethrough bars, a frame or
+/// path with paint of its own, or inline graphics.
+pub fn paints_beside_letters(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if has_bars(t) || t.runs.iter().any(|r| r.inline.is_some())) || crate::has_painted_type_frame(n)
+}
+
 /// The box of type `t`'s glyphs and lines in text space (its layout bounds, else laid out now),
 /// with its underline and strikethrough bars. The bars follow a baseline shift and run under
 /// trailing spaces, so they can stand outside the layout bounds: they come from the cached ink
 /// ([`TextObject::ink`]), and type that has bars and no cached ink is laid out.
-fn laid_box(t: &TextObject) -> Rect {
-    let db = FontDb::global();
+pub(crate) fn laid_box(t: &TextObject) -> Rect {
     if !has_bars(t) {
-        return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds);
+        return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::laid_out(t).bounds);
     }
     let (bounds, ink) = match (t.cached_bounds, t.ink()) {
         (Some(bounds), Some(ink)) => (bounds, ink),
         (cached, _) => {
-            let (laid, ink) = vectorcraft_text::layout_and_ink(db, t);
+            let (laid, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), t);
             (cached.unwrap_or(laid.bounds), ink)
         }
     };
@@ -193,7 +198,7 @@ fn reaching_inlines(symbols: &SymbolBoxes, bounds: &InlineBounds, t: &TextObject
         return vec![];
     }
     let t = bounds.resolve(t);
-    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     let placed = layout.inlines.iter().filter_map(|inline| {
         let run = t.runs.get(inline.run)?;
         let art = run.inline.as_ref()?;
@@ -281,7 +286,7 @@ impl Kept {
 
     /// What is kept in `n` and its members.
     fn within(self, n: &Node) -> Self {
-        let paint = self.paint || crate::reshape::outlines_stroke(&n.appearance.effects);
+        let paint = self.paint || crate::reshape::keeps_strokes(&n.appearance.effects);
         match n.kind {
             // Its shape is placed by the box of its contents with their bars.
             NodeKind::Envelope { .. } => Self { bars: |_| true, paint },

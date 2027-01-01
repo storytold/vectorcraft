@@ -23,14 +23,14 @@
 //!   line-end codes (`\'0a`, `\'0d`) are left out, and a tab in it is a space in a table and in a
 //!   right-aligned or right-to-left paragraph.
 //!
-//! A list counts its paragraphs in the document's text, in the footnotes and in the endnotes by
-//! themselves, so a note doesn't change the numbers after it, and the numbering of `\pn` is one of a
-//! single note. The lists of a header or footer are its own, and the list tables are not read for it,
-//! so that its markers are those of `\pn`, `\listtext` and `\pntext`.
+//! A list counts its paragraphs in the document's text and in each footnote and endnote by
+//! themselves, as in a Word document, so a note doesn't change the numbers after it. The lists of a
+//! header or footer are its own, and the list tables are not read for it, so that its markers are
+//! those of `\pn`, `\listtext` and `\pntext`.
 //!
 //! The markers of lists are counted, written and placed as those of a Word document are
 //! ([`Lists`](docx::Lists)), and the same limits hold. A file with more than [`text::MAX_TEXT`]
-//! bytes of markers is refused. One whose list definitions are past the most that are kept is placed
+//! bytes of markers for each chunk of it is refused. One whose list definitions are past the most that are kept is placed
 //! without the ones after that, with a warning.
 
 use std::collections::HashMap;
@@ -40,6 +40,7 @@ use craft_rtf::TextDecoder;
 use vectorcraft_doc::text::{LIST_LEVELS, NumberStyle};
 
 use super::super::docx::{self, Format, Legal, Level, MAX_MARKER, ParaProps, RunProps, symbol_font};
+use super::super::limits::past;
 use super::{Chars, Dest, Justify, MAX_RUNS, MAX_TABLE, Para, Reader, Script, text};
 
 /// The most bytes and characters read of a `\leveltext` group: its length and up to 255 UTF-16 code
@@ -331,6 +332,8 @@ pub(super) struct FileLists {
     /// The `\pn` of paragraphs, which [`Para::pn`] numbers.
     pns: Vec<Pn>,
     older: Older,
+    /// The notes read so far.
+    notes: u32,
     /// The font table's number and the name of each font of a marker or paragraph mark, and the
     /// place of each number there.
     font_numbers: Vec<i32>,
@@ -363,16 +366,12 @@ impl FileLists {
         self.older.level_id = None;
     }
 
-    /// A footnote starts. Gives the numberings of `\pn` of the text around it; the note has none yet.
+    /// A footnote or endnote starts, whose lists count by themselves. Gives the numberings of `\pn` of
+    /// the text around it; the note has none yet.
     pub(super) fn start_note(&mut self) -> Older {
-        self.lists.set_story(1);
+        self.notes = self.notes.saturating_add(1);
+        self.lists.set_story(self.notes);
         std::mem::take(&mut self.older)
-    }
-
-    /// The note being read is an endnote. The lists of endnotes, of footnotes and of the text count
-    /// by themselves.
-    pub(super) fn in_endnote(&mut self) {
-        self.lists.set_story(2);
     }
 
     /// The note has ended, and the text's lists and `older`, its numberings of `\pn`, go on.
@@ -1067,10 +1066,11 @@ impl Reader {
         format!("{}%{}{}", pieces(&pn.before), pn.index + 1, pieces(&pn.after)).into()
     }
 
-    /// Counts `bytes` of a marker; false when the markers are more than [`text::MAX_TEXT`].
+    /// Counts `bytes` of a marker; false when the markers are more than [`text::MAX_TEXT`] for each chunk
+    /// of the file.
     fn count_marker(&mut self, bytes: usize) -> bool {
         self.lists.marker_bytes = self.lists.marker_bytes.saturating_add(bytes);
-        if self.lists.marker_bytes > text::MAX_TEXT {
+        if past(self.lists.marker_bytes, text::MAX_TEXT) {
             (self.lists.too_long, self.full) = (true, true);
         }
         !self.lists.too_long
@@ -1385,7 +1385,7 @@ impl Reader {
             let Some((to, start)) = place((*run, bytes.start)) else { break };
             (*run, *bytes) = (to, start..start + bytes.len());
         }
-        self.full |= self.total(|f| f.spans.len()) > MAX_RUNS;
+        self.full |= past(self.total(|f| f.spans.len()), MAX_RUNS);
     }
 
     /// Adds `text` in formatting `chars` at the end of the text being read, and gives its place there.
@@ -1986,7 +1986,7 @@ mod tests {
             r"\pard\ls1 three{\footnote\pard\ls1 c}\par"
         );
         let (story, _) = read(&file(&[nested()], "", body));
-        assert_eq!(shown(&story), ["1. one", "2. two", "3. three", "1. a", "2. b", "3. c", "1. d"]);
+        assert_eq!(shown(&story), ["1. one", "2. two", "3. three", "1. a", "2. b", "1. c", "1. d"]);
         // Simple numbering goes on after a note, also one with a paragraph without it.
         let pn = r"\pard{\*\pn\pnlvlbody\pndec{\pntxta .}}";
         let body = format!(r"{pn}one{{\footnote{pn}a\par\pard b}}\par{pn}two\par");

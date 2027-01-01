@@ -761,13 +761,14 @@ struct Shown<'a, K: LibraryKind> {
     thumbs: K::Thumbs,
 }
 
-/// By the build of the rows (each names its library and item, whose look a library keeps) and what the thumbnails
-/// paint with.
+/// By the build of the rows (each names its library and item, whose look a library keeps), what the thumbnails
+/// paint with, and the color settings and plug-ins the pictures are drawn with.
 impl<K: LibraryKind> MemoProps for Shown<'_, K> {
     fn key(&self, key: &mut MemoKey) {
         self.build.key(key);
         self.rows.len().key(key);
         self.thumbs.key(key);
+        super::picture_key().key(key);
     }
 }
 
@@ -809,6 +810,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .collection_body()
         .footer(|ui, _| *footer_out.borrow_mut() = Some(footer_bar::<K>(any).show_footer(ui)))
         .show(ui, |ui, _| {
+            crate::graphics::note_drawing(ui.ctx(), PresetBrowser::<LibraryKey>::list_id(ui.scope_id()));
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
                 .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
                 .cell_shape(cell_shape)
@@ -888,9 +890,15 @@ fn footer<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, names
 fn missing<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let Some(file) = missing_file(app, kind_of::<K>(), id) else { return };
     let text = crate::i18n::fmt(tl!("Missing: {path}"), &[("path", &file)]);
-    let locate = NoticeAction::new(tl!("Locate Library…")).enabled(file_asks::can(app, PickKind::Open));
-    let out = Notice::new(Tone::Neutral, text).layout(NoticeLayout::Centred).action(locate).show(ui);
-    if out.action == Some(0)
+    let name = missing_name(app, kind_of::<K>(), id).unwrap_or_else(|| file.clone());
+    let can_locate = file_asks::can(app, PickKind::Open);
+    let mut picked = None;
+    // The frame scrolls, so the button can be reached in a short panel.
+    Panel::new(name).show(ui, |ui, _| {
+        let locate = NoticeAction::new(tl!("Locate Library…")).enabled(can_locate);
+        picked = Notice::new(Tone::Neutral, text.clone()).layout(NoticeLayout::Centred).action(locate).show(ui).action;
+    });
+    if picked == Some(0)
         && let Err(e) = app.run("ui.libraryPanel.locate", json!({ "panel": panel_id(K::KIND, id) }))
     {
         app.status(e);

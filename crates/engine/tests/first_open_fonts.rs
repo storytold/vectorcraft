@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use craft_geom::{Affine, Point};
 use serde_json::json;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{self, CancelToken};
 use vectorcraft_doc::dimension::{Dimension, DimensionMode, DimensionOptions};
 use vectorcraft_doc::{
     CharStyle, ColorMode, CompositeFont, CompositePart, CompositeParts, Document, LinkInfo, Node, NodeKind, PlacedDocument, TextObject,
     placed_document,
 };
 use vectorcraft_engine::cmd::{clipboard, fileio};
-use vectorcraft_engine::{DocState, Session, waits_for_fonts};
+use vectorcraft_engine::{DocState, EngineError, Session, waits_for_fonts};
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 use vectorcraft_testkit::wait_until;
 use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
@@ -215,6 +216,29 @@ fn a_file_opened_during_the_font_scan_is_laid_out_again_when_the_scan_ends() {
             wait_until(what, || loading.load(Ordering::Acquire) || thread.is_finished());
             assert!(loading.load(Ordering::Acquire), "{what} did not wait for the scan");
         }
+        // Work that is canceled meanwhile stops waiting, without a change to its document.
+        let (asked, token) = (Arc::new(AtomicBool::new(false)), CancelToken::new());
+        let window = FontWait::default().not_waiting().noting(asked.clone());
+        let canceled = threads.spawn({
+            let token = token.clone();
+            move || {
+                window.run(|| {
+                    let mut s = Session::new();
+                    let uid = open(&mut s, "canceled.vectorcraft", &type_file());
+                    let commands = [("document.serialize", json!({"format": "svg"})), ("layer.new", json!({}))];
+                    let ends = cancel::scope(&token, None, || {
+                        commands.map(|(id, params)| s.execute(id, &params).map_err(|e| matches!(e, EngineError::Cancelled)).map(drop))
+                    });
+                    (ends, document(&s, uid).is_dirty())
+                })
+            }
+        });
+        wait_until("the canceled write", || asked.load(Ordering::Acquire) || canceled.is_finished());
+        assert!(asked.load(Ordering::Acquire), "the write did not wait for the scan");
+        token.cancel();
+        wait_until("the canceled commands to end", || canceled.is_finished());
+        assert_eq!(canceled.join().unwrap(), ([Err(true); 2], false));
+        assert!(!db.installed_fonts_ready());
         let release = threads.spawn(|| {
             wait_until("the write", || loading.load(Ordering::Acquire) || written.load(Ordering::Acquire));
             let waited = !written.load(Ordering::Acquire);

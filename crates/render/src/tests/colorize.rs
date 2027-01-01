@@ -1218,6 +1218,52 @@ fn tiled_opaque_image() -> (Document, NodeId, (u32, u32)) {
     (d, id, (w, h))
 }
 
+/// A colorized image past the memory one image may take draws the tiles in view of its file in the
+/// colors of the whole image, at its own size and at half of it with and without
+/// [`RenderOptions::image_mips`], opaque or not.
+#[test]
+fn a_colorized_image_past_the_limit_draws_its_own_pixels() {
+    for (opaque, scale, image_mips) in [(true, 2.0, true), (true, 1.0, true), (false, 2.0, true), (false, 1.0, true), (false, 1.0, false)] {
+        let opts = RenderOptions { smooth_images: false, image_mips, ..Default::default() };
+        // Every call gives another image, which differs in its last pixels, out of view.
+        let render = || {
+            let (mut d, id, _) = tiled_opaque_image();
+            d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+            Renderer::new().render(&d, 60, 60, Affine::translate((-1000.0, -5.0)) * Affine::scale(scale), &opts)
+        };
+        let decodes = crate::paint::image_decodes();
+        let tiles = super::with_allowance(2_000_000, render);
+        assert_eq!(crate::paint::image_decodes(), decodes + 1 + u64::from(image_mips), "one pass, and one for the smaller copy");
+        let whole = render();
+        let off = (0..60 * 60).map(|i| (i % 60, i / 60)).find(|&(x, y)| !near(tiles.pixel(x, y), whole.pixel(x, y), 3));
+        assert_eq!(off, None, "opaque {opaque}, scale {scale}, mips {image_mips}");
+    }
+}
+
+/// A black-and-white image mask past the memory one image may take keeps hard edges where it is
+/// magnified, as a smaller one does. One with a gray pixel, also out of view, is smoothed.
+#[test]
+fn a_magnified_image_mask_past_the_limit_has_hard_edges() {
+    let mask = |last: u8| {
+        let mut img = image::GrayImage::from_fn(1201, 1201, |x, y| image::Luma([if (x + y) % 2 == 0 { 0 } else { 255 }]));
+        img.put_pixel(1200, 1200, image::Luma([last]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc_of(ImageBlob::png(png), Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), (1201, 1201), 1.0)
+    };
+    let render = |d: &Document, hard_image_masks: bool| {
+        let opts = RenderOptions { hard_image_masks, ..Default::default() };
+        let r = Renderer::new().render(d, 60, 60, Affine::translate((-3000.0, -3000.0)) * Affine::scale(3.0), &opts);
+        (0..60 * 60).map(|i| r.pixel(i % 60, i / 60)).collect::<Vec<_>>()
+    };
+    let past = mask(0);
+    let (hard, soft) = super::with_allowance(600_000, || (render(&past, true), render(&past, false)));
+    assert_eq!(hard, render(&mask(255), true));
+    assert_ne!(hard, soft, "smoothed without hard_image_masks");
+    let gray = mask(127);
+    assert_eq!(super::with_allowance(600_000, || render(&gray, true)), soft);
+}
+
 /// Cold opaque mips convert visible aligned blocks only, and reuse their derived tiles.
 #[test]
 fn opaque_tint_mips_convert_only_visible_source_tiles() {
@@ -2641,9 +2687,9 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
             }
             let _restore = Restore;
             crate::paint::TEST_ALLOWANCE.with(|v| v.set(Some(800 * 800)));
-            let refused = crate::paint::with_decode_room(0, || crate::paint::decode_reduced_tinted(&bytes, &tint));
+            let refused = crate::paint::with_decode_room(0, || crate::paint::decode_reduced_tinted(&bytes, &tint, None));
             assert_eq!(refused.err(), Some(crate::paint::Undecoded::NoRoom));
-            let pm = crate::paint::decode_reduced_tinted(&bytes, &tint).unwrap();
+            let pm = crate::paint::decode_reduced_tinted(&bytes, &tint, None).unwrap();
             assert!(pm.width() < 800 && pm.height() < 800, "the decode allowance still reduces the image");
             let endpoint = color.to_rgb();
             let want = endpoint.map(|v| ((v + 1.0) * f32::from(alpha) / 2.0).round() as u8);
@@ -2653,7 +2699,7 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
                 "tinted source samples must be averaged: {px:?} vs {want:?}"
             );
             let failures = crate::paint::decode_failures();
-            assert!(crate::paint::decode_reduced_tinted(&[1, 2, 3], &tint).is_err());
+            assert!(crate::paint::decode_reduced_tinted(&[1, 2, 3], &tint, None).is_err());
             assert!(crate::paint::decode_failures() > failures, "failed decode is reported");
             let opts = RenderOptions { background: None, smooth_images: false, ..Default::default() };
             let shown = Renderer::new().render(&d, 40, 20, Affine::scale(1.0 / 30.0), &opts);

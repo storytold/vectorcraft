@@ -2,9 +2,11 @@
 //! one image, layer comps, vector masks, and damaged files read without a panic.
 
 use super::psdcomps::LayerComp as PsdLayerComp;
+use super::psdsource::{Part, PsdSource};
 use super::*;
 use craft_psd::path::{PsdKnot, PsdSubpath, VectorMaskBlock};
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, with_free};
 use vectorcraft_doc::{Node, NodeKind};
 
 include!("../../engine/src/tests/support/cmd/fileio/tests_psdlayers_readers.rs");
@@ -467,6 +469,48 @@ fn decoding_to_find_what_a_group_mask_hides_is_limited() {
     }
 }
 
+/// Visibility scans beyond the first chunk require free memory.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visibility_scans_check_memory_before_decoding_more_planes() {
+    // Clear where the mask shows, so that the mask hides each and the scan goes on to the next.
+    let holed = || L { alpha: Some(vec![255, 0, 255]), ..layer("Photo", [0, 0, 1, 3], [100, 100, 100, 255]) };
+    let f = file(3, 1, &in_masked_groups(1, [holed(), holed(), holed(), holed(), holed()]), 8, false, false);
+    let scan = |free| {
+        let old = psdlayers::LOOK_ALLOWANCE.replace(3);
+        psdlayers::LOOK_DECODES.set(0);
+        let imported = with_free(free, None, || psdlayers::import(&f, false, 4096, |c| [c[0], c[1], c[2]]));
+        psdlayers::LOOK_ALLOWANCE.set(old);
+        let (_, warnings) = imported.unwrap().unwrap();
+        (psdlayers::LOOK_DECODES.get(), warnings.iter().any(|w| w == psdlayers::UNCHECKED_WARNING))
+    };
+    let (enough, warned) = scan(Some(1 << 40));
+    assert!(enough > 0);
+    assert!(!warned);
+    let (limited, warned) = scan(Some(SPARE_MEMORY + 4));
+    assert!(limited < enough);
+    assert!(warned);
+    assert_eq!(scan(None), (limited, true));
+}
+
+/// A visibility scan can read a mask after the layer budget crosses its first chunk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn visibility_mask_reads_use_the_visibility_budget() {
+    let photo = layer("Photo", [0, 0, 1, 1], [100, 100, 100, 255]);
+    let mut masked = group("Masked", b"norm");
+    masked.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.5, 0.0, 1.0, 1.0)])));
+    // The first 65 layers decode 260 bytes. The visibility scan reads a 16-byte mask.
+    let mut layers = vec![photo.clone(); 65];
+    layers.extend([group_end(), group_end(), photo, masked, adjustment("Invert", b"nvrt", &[]), group("Outer", b"norm")]);
+    let f = file(32, 1, &layers, 8, false, false);
+    let (doc, warnings) = with_free(Some(SPARE_MEMORY + 8), None, || psdlayers::import(&f, false, 32, |c| [c[0], c[1], c[2]])).unwrap().unwrap();
+    let outer = doc.layers.last().unwrap();
+    assert_eq!(name(outer), "Outer");
+    assert_eq!(name(&outer.children().unwrap()[0]), "Masked");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// Whether a group's mask hides its layers is asked for the group and again for the adjustment
 /// layers kept below it: a mask whose data is cut short is read for that once, as an intact one is.
 #[test]
@@ -634,8 +678,8 @@ fn a_clipping_base_mask_is_read_once_for_its_clipped_layers() {
     assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Fill"], "{warnings:?}");
 }
 
-/// The copies of the RGB profile the layers carry take at most the memory allowed for one image:
-/// with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
+/// The copies of the RGB profile the layers of one chunk carry take at most the memory allowed for one
+/// image: with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
 #[test]
 fn layer_profiles_fit_the_allowance_for_one_image() {
     use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
@@ -662,6 +706,7 @@ fn layer_profiles_fit_the_allowance_for_one_image() {
     };
     assert_eq!(tagged(icc.len() * 5 / 2), 2);
     assert_eq!(tagged(icc.len() * 4), 4);
+    assert_eq!(with_free(Some(1 << 40), None, || tagged(icc.len() * 5 / 2)), 4, "with memory for another chunk");
 }
 
 /// Every layer kept as inks holds its own copy of the file's profile, which counts against the
@@ -682,6 +727,15 @@ fn kept_inks_count_their_profile_against_the_allowance() {
     assert_eq!(doc.layers.len(), fit);
     let e = psdlayers::import(&file(fit + 1), false, allowed, cms).err();
     assert!(e.as_deref().is_some_and(|e| e.contains("take more memory to read than allowed")), "{e:?}");
+}
+
+/// The layers of a file are read within the limit one image has now.
+#[test]
+fn layers_are_read_within_the_current_limit() {
+    let f = file(64, 64, &[layer("Art", [0, 0, 64, 64], [10, 20, 30, 255])], 8, false, false);
+    let read = |max: u64| vectorcraft_doc::with_max_raster_alloc(max, || psdlayers::import_active(&f, false, None)).map(|d| d.is_some());
+    assert_eq!(read(1 << 20), Ok(true));
+    assert_eq!(read(1 << 10), Err("a layer of the PSD file is too large to read".into()));
 }
 
 /// Inks are kept only when they, the TIFF made from them and three copies of the profile fit the
@@ -815,6 +869,29 @@ fn cmyk_transparency_is_not_read_past_the_allowance() {
     }
 }
 
+/// The CMYK transparency read checks memory past the first chunk.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cmyk_transparency_checks_free_memory_before_decoding() {
+    let layer = L { inks: Some([191, 127, 63, 223]), ..layer("Faded", [0, 0, 8, 8], [0, 0, 0, 128]) };
+    let read = |count, free| {
+        let f = cmyk_file(8, 8, &vec![layer.clone(); count], 8, &[]);
+        psdlayers::ALPHA_DECODES.set(0);
+        let imported = with_free(Some(free), None, || psdlayers::import(&f, false, 576, |c| [c[0], c[1], c[2]]));
+        (imported, psdlayers::ALPHA_DECODES.get())
+    };
+    let (first, decodes) = read(18, 0);
+    assert_eq!(first.unwrap().unwrap().0.layers.len(), 18);
+    assert_eq!(decodes, 18);
+    let (limited, decodes) = read(19, SPARE_MEMORY + 63);
+    assert_eq!(limited.err(), Some(SourceError::Memory.to_string()));
+    assert_eq!(decodes, 18);
+    // The remaining RGBA allocation is 512 bytes after the transparency plane is decoded.
+    let (enough, decodes) = read(19, SPARE_MEMORY + 512);
+    assert_eq!(enough.unwrap().unwrap().0.layers.len(), 19);
+    assert_eq!(decodes, 19);
+}
+
 /// Hide channel `index` of the first layer in synthetic PSD layer info.
 fn hide_channel(f: &mut [u8], info: &[u8], index: usize) {
     let start = f.windows(info.len()).position(|b| b == info).unwrap();
@@ -861,7 +938,7 @@ fn zipped_layer_planes_stay_within_the_sample_budget() {
     for depth in [8, 16] {
         for zip in [None, Some(false), Some(true)] {
             let data = channel(191, 1200 * 1000, 1200, depth, false, false, zip);
-            let plane = super::psdread::layer_channel(&data, 1000, 1200 * usize::from(depth / 8), false, depth).unwrap();
+            let plane = super::psdread::layer_channel(&Part::from(&data[..]), 1000, 1200 * usize::from(depth / 8), false, depth).unwrap();
             let raw = channel(191, 1200 * 1000, 1200, depth, false, false, None);
             assert_eq!(plane, raw[2..], "{depth}: {zip:?}");
             assert!(plane.capacity() <= raw.len() - 2, "the admitted sample bytes cover the retained plane: {depth} {zip:?}");
@@ -875,14 +952,14 @@ fn zipped_layer_planes_stay_within_the_sample_budget() {
 fn zipped_layer_planes_bound_output_and_reject_damaged_data() {
     for zip in [Some(false), Some(true)] {
         let data = channel(191, 4, 4, 8, false, false, zip);
-        let plane = super::psdread::layer_channel(&data, 1, 2, false, 8).unwrap();
+        let plane = super::psdread::layer_channel(&Part::from(&data[..]), 1, 2, false, 8).unwrap();
         assert_eq!(plane, [191, 191]);
         assert!(plane.capacity() <= 2);
-        let short = super::psdread::layer_channel(&data, 1, 5, false, 8).unwrap_err();
+        let short = super::psdread::layer_channel(&Part::from(&data[..]), 1, 5, false, 8).unwrap_err();
         assert!(short.contains("cut short"), "{short}");
         let mut corrupt = data;
         corrupt[2] = 0;
-        let error = super::psdread::layer_channel(&corrupt, 1, 4, false, 8).unwrap_err();
+        let error = super::psdread::layer_channel(&Part::from(&corrupt[..]), 1, 4, false, 8).unwrap_err();
         assert!(error.contains("can't be read"), "{error}");
     }
 }
@@ -903,6 +980,43 @@ fn cmyk_memory_fallback_without_a_transparency_channel() {
         assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), kept);
         assert_eq!(warnings.is_empty(), kept, "{warnings:?}");
     }
+}
+
+/// Opaque CMYK layers whose inks don't fit are read in RGB within 2 GiB at most, also where one
+/// image may take more; inks that fit get the larger allowance. The layers declare 30,000 × 20,000
+/// pixels and store one, so nothing of that size is made.
+#[test]
+fn cmyk_layers_past_the_usual_limit_are_not_read_in_rgb() {
+    const GB: u64 = 1 << 30;
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let read = |f: &[u8], max: u64| vectorcraft_doc::with_max_raster_alloc(16 * GB, || psdlayers::import(f, false, max, cms)).err();
+    let too_large = Some("a layer of the PSD file is too large to read".to_string());
+    let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+    let huge = |depth: u16| {
+        let info = layer_info(&layers, depth, false, false);
+        let mut f = cmyk_file(1, 1, &layers, depth, &[]);
+        let start = f.windows(info.len()).position(|b| b == info).unwrap();
+        hide_channel(&mut f, &info, 0);
+        // After the layer count: top, left, bottom and right.
+        f[start + 10..start + 18].copy_from_slice(&[20_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
+        f
+    };
+    // 16-bit inks take 4.8 billion bytes, which don't fit 8 GB with their TIFF, and the RGBA read 8.4
+    // billion.
+    assert_eq!(read(&huge(16), 8 * GB), too_large);
+    // 8-bit inks take 2.4 billion bytes and fit: their one stored pixel is then too short.
+    assert_eq!(read(&huge(8), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
+    // The 16-bit inks and their BigTIFF also fit in 16 GB.
+    assert_eq!(read(&huge(16), 16 * GB).as_deref(), Some(super::psdread::TRUNCATED));
+
+    // A solid color over the canvas: its inks and their TIFF don't fit 4 GB, and its RGBA takes 2.4
+    // billion bytes.
+    let mut fill = layer("Fill", [0; 4], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)])));
+    let mut f = cmyk_file(1, 1, &[fill], 8, &[]);
+    // The header's height and width.
+    f[14..22].copy_from_slice(&[20_000u32.to_be_bytes(), 30_000u32.to_be_bytes()].concat());
+    assert_eq!(read(&f, 4 * GB), too_large);
 }
 
 /// A missing ink channel takes the RGB path without a memory warning, even under a small allowance.
@@ -1008,7 +1122,7 @@ fn damaged_layer_comps_never_panic() {
     let read = |f: &[u8]| {
         let _ = super::psdcomps::comps(f);
         for id in [1, 2, 3] {
-            let _ = psdlayers::import_comp(f, true, Some(&comp(id)), 1 << 30, cms);
+            let _ = psdlayers::import_comp(&PsdSource::from(f), true, Some(&comp(id)), 1 << 30, cms);
         }
     };
     assert_eq!(super::psdcomps::comps(&good).unwrap().len(), 3);
@@ -1085,6 +1199,147 @@ fn a_vector_mask_that_cant_be_read_is_told_from_an_empty_one() {
     }
     let two = vector_mask(0, false, &[square(1, 0.0, 0.0, 0.5, 0.5), square(2, 0.25, 0.25, 0.75, 0.75)]);
     assert!(read(&two, 5).is_err() && read(&two, 100).is_ok());
+}
+
+/// The masks of a file that use up the knots one chunk may combine start another while there is
+/// memory. One mask never combines more.
+#[test]
+fn vector_masks_combine_another_chunk_of_knots_when_there_is_memory() {
+    let two = vector_mask(0, false, &[square(1, 0.0, 0.0, 0.5, 0.5), square(2, 0.25, 0.25, 0.75, 0.75)]);
+    let read = |data: &[u8], free: u64, allowance: &mut usize| {
+        with_free(Some(free), None, || psdvector::VectorMask::read(data, FRAME, 255, allowance).is_ok())
+    };
+    let mut left = 100;
+    assert!(read(&two, 0, &mut left), "the first chunk needs no look at the memory");
+    let taken = 100 - left;
+    let mut left = taken - 1;
+    assert!(!read(&two, 0, &mut left));
+    assert!(read(&two, 1 << 40, &mut left));
+    assert_eq!(left, psdvector::MAX_COMBINED - taken);
+    let before = left;
+    let many: Vec<PsdSubpath> = (0..psdvector::MAX_COMBINED / 4).map(|_| square(1, 0.0, 0.0, 0.5, 0.5)).collect();
+    assert!(!read(&vector_mask(0, false, &many), 1 << 40, &mut left));
+    assert_eq!(left, before);
+}
+
+/// The layers of a file may decode to more than one chunk's allowance when there is memory for each.
+/// Without it, the error says that memory ran out. A file has chunks only for what its data can hold.
+#[test]
+fn layers_past_one_chunk_open_with_free_memory() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let many: Vec<L> = (0..20).map(|_| layer("x", [0, 0, 8, 8], [1, 2, 3, 255])).collect();
+    let bytes = file(8, 8, &many, 8, false, false);
+    let read = |free| with_free(Some(free), None, || psdlayers::import(&bytes, false, 512, cms));
+    let (doc, warnings) = read(1 << 40).unwrap().unwrap();
+    assert_eq!((doc.layers.len(), warnings), (20, vec![]));
+    assert_eq!(read(0).err(), Some(SourceError::Memory.to_string()));
+    let held = vectorcraft_doc::most_decoded(bytes.len() as u64);
+    assert_eq!([held, held - 1].map(|limit| PsdSource::from(&bytes[..]).chunks(limit)), [Chunks::of(1, 1), Chunks::of(2, 1)]);
+}
+
+/// Discarded merges can cross the first chunk when free memory is known.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn discarded_merges_past_one_chunk_require_known_free_memory() {
+    let group_layers = [
+        group_end(),
+        layer("Clear", [0, 0, 2, 2], [255, 0, 0, 0]),
+        knockout(layer("Cut", [0, 0, 2, 2], [0, 0, 255, 255]), 1, 0),
+        group("Group", b"norm"),
+    ];
+    // Each trial spends 224 bytes. Seven trials exceed the 1,536-byte first chunk.
+    let layers: Vec<_> = (0..7).flat_map(|_| group_layers.clone()).collect();
+    let f = file(2, 2, &layers, 8, false, false);
+    let read = |free| with_free(free, None, || psdlayers::import(&f, false, 192, |c| [c[0], c[1], c[2]]));
+    assert_eq!(read(Some(1 << 40)).unwrap().unwrap().0.layers.len(), 7);
+    assert_eq!(read(None).err().as_deref(), Some("the PSD file's layers take more memory to read than allowed"));
+}
+
+/// A merged layer reports a memory error when its cropped image buffer cannot fit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn merged_layers_check_room_for_the_cropped_image() {
+    // The first 24 layers decode 768 bytes. The merge allocates a 64-byte canvas and needs
+    // another 16 bytes for the cropped image.
+    let mut layers = vec![layer("Outside", [0, 0, 2, 4], [1, 2, 3, 255]); 24];
+    layers.extend([
+        group_end(),
+        layer("Left", [0, 0, 1, 1], [1, 2, 3, 255]),
+        L { blend: b"lddg", ..layer("Right", [0, 3, 1, 4], [1, 2, 3, 255]) },
+        group("Group", b"norm"),
+    ]);
+    let f = file(4, 2, &layers, 8, false, false);
+    let read = |free| with_free(Some(SPARE_MEMORY + free), None, || psdlayers::import(&f, false, 96, |c| [c[0], c[1], c[2]]));
+    assert_eq!(read(79).err(), Some(SourceError::Memory.to_string()));
+    let (doc, _) = read(80).unwrap().unwrap();
+    assert_eq!(name(&doc.layers.last().unwrap().children().unwrap()[0]), "Left + Right");
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn raster_opacity_masks_check_room_for_rgba_past_the_first_chunk() {
+    let mut masked = layer("Masked", [0, 0, 4, 4], [1, 2, 3, 255]);
+    masked.mask = Some(([0, 0, 10, 10], 0, 0, vec![128; 100]));
+    let bytes = file(10, 10, &vec![masked; 26], 8, false, false);
+    let read = |free| with_free(Some(SPARE_MEMORY + free), None, || psdlayers::import(&bytes, false, 512, |c| [c[0], c[1], c[2]]));
+
+    assert_eq!(read(499).err(), Some(SourceError::Memory.to_string()));
+    assert_eq!(read(800).unwrap().unwrap().0.layers.len(), 26);
+}
+
+/// Canceling a layer comp read stops the import.
+#[test]
+fn canceled_layer_comp_settings_stop_the_import() {
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+
+    let one = with_comps(layer("One", [0, 0, 4, 4], [255, 0, 0, 255]), vec![comp_setting(&[1], vec![("enab", D::Bool(false))])]);
+    let f = file_in(4, 4, &[one], 8, (false, false), 3, &comps_resource(&[(1, "Hide One", "", 1)]));
+    let comp = super::psdcomps::comps(&f).unwrap().remove(0);
+    let token = CancelToken::new();
+    token.cancel();
+    let imported = scope(&token, None, || psdlayers::import_comp(&PsdSource::from(&f), false, Some(&comp), 1 << 20, |c| [c[0], c[1], c[2]]));
+    assert_eq!(imported.err(), Some(Cancelled.to_string()));
+}
+
+fn slices_file(count: usize) -> Vec<u8> {
+    let slices = (0..count).map(|_| D::Obj(vec![("origin", D::Enum("origin", "autoGenerated"))])).collect();
+    let data = [7u32.to_be_bytes().as_slice(), &16u32.to_be_bytes(), &desc(&[("slices", D::List(slices))])].concat();
+    let mut resource = [b"8BIM".as_slice(), &1050u16.to_be_bytes(), &[0, 0], &(data.len() as u32).to_be_bytes(), &data].concat();
+    resource.resize(resource.len().next_multiple_of(2), 0);
+    file_in(1, 1, &[], 8, (false, false), 3, &resource)
+}
+
+#[test]
+fn a_canceled_slice_read_stops_import_and_counting() {
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+
+    let bytes = slices_file(1);
+    let file = PsdSource::from(&bytes);
+    let canvas = craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
+    let token = CancelToken::new();
+    token.cancel();
+    scope(&token, None, || {
+        assert_eq!(super::psdslices::over(&file, canvas).err(), Some(Cancelled));
+        assert_eq!(super::psdslices::count(&file), Err(Cancelled.to_string()));
+    });
+}
+
+/// A file lists more comps than one chunk holds when there is memory for them, and the settings that a
+/// layer has for them may hold more values together than one comp's may.
+#[test]
+fn a_file_has_more_layer_comps_than_one_chunk_when_there_is_memory_for_them() {
+    let comps: Vec<_> = (1..=10_001).map(|id| (id, "Comp", "", 1)).collect();
+    // 2,100 entries of more than 100 values each, then the one of the last comp.
+    let mut settings: Vec<D> = (0..2_100).map(|_| comp_setting(&[1; 100], vec![])).collect();
+    settings.push(comp_setting(&[10_001], vec![("enab", D::Bool(false))]));
+    let layers = [with_comps(layer("One", [0, 0, 4, 4], [255, 0, 0, 255]), settings), layer("Two", [0, 0, 4, 4], [0, 255, 0, 255])];
+    let f = file_in(16, 16, &layers, 8, (false, false), 3, &comps_resource(&comps));
+    let read = |free| with_free(Some(free), None, || super::psdcomps::comps(&f));
+    assert_eq!(read(0), Err(SourceError::Memory.to_string()));
+    let listed = read(1 << 40).unwrap();
+    assert_eq!((listed.len(), listed.last().map(|comp| comp.id)), (10_001, Some(10_001)));
+    let (doc, warnings) = psdlayers::import_comp(&PsdSource::from(&f[..]), false, listed.last(), 1 << 30, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Two"], "the comp hides One: {warnings:?}");
 }
 
 /// A closed subpath of one knot with both handles drawn out is a loop that shows what it encloses.
@@ -1317,6 +1572,35 @@ fn a_cmyk_layer_whose_rgba_read_doesnt_fit_leaves_the_merge_unmade() {
     assert_eq!(warnings, ["1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed"]);
     let inks: Vec<bool> = doc.layers.iter().map(|l| cmyk_blob(&doc, &l.children().unwrap()[0]).is_cmyk()).collect();
     assert_eq!(inks, [true, true], "each layer keeps its inks");
+}
+
+/// A layer left out or drawn without a part of its look is a loss, for one layer and for more. Type that
+/// came in as pixels and inks that came in as RGB are not.
+#[test]
+fn layer_warnings_that_change_the_picture_are_losses() {
+    let kept = ["type layer", "CMYK layer"];
+    for (one, many) in psdlayers::LAYER_WARNINGS {
+        let lost = !kept.iter().any(|k| one.contains(k));
+        for note in [one.to_string(), many.replace("{n}", "3")] {
+            assert_eq!(psdlayers::is_loss(&note), lost, "{note}");
+        }
+        assert!(!psdlayers::is_loss(many), "{many}");
+    }
+}
+
+/// Parts of the chosen layer comp that weren't applied, layers that couldn't be checked and slices that
+/// can't be read are losses. A slice without a place on the canvas is not.
+#[test]
+fn comp_check_and_slice_warnings_are_losses() {
+    for (one, many) in [psdlayers::COMP_SETTINGS_UNREAD, psdlayers::PLACED_LAYER_COMPS] {
+        for note in [one.to_string(), many.replace("{n}", "3")] {
+            assert!(psdlayers::is_loss(&note), "{note}");
+        }
+        assert!(!psdlayers::is_loss(many), "{many}");
+    }
+    assert!(psdlayers::is_loss(psdlayers::UNCHECKED_WARNING));
+    assert!(psdlayers::is_loss(&format!("{}cut short) and were left out", psdslices::SLICES_UNREAD)));
+    assert!(!psdlayers::is_loss("1 slice lies outside the canvas or has no size and was left out"));
 }
 
 /// The vector masks of the layers that show are read before those of hidden layers and of the

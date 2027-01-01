@@ -43,9 +43,8 @@ impl Open {
         }
         let (uid, _) = self.document;
         if app.session().active().is_some_and(|doc| doc.uid == uid) {
-            let reason = tl!("The document was reverted. Reopen this dialog to continue.");
-            app.status(reason);
-            Some(reason.into())
+            app.status("The document was reverted. Reopen this dialog to continue.");
+            Some(tl!("The document was reverted. Reopen this dialog to continue.").into())
         } else if app.session().documents().iter().any(|doc| doc.uid == uid) {
             Some("switch back to the document where Step and Repeat was opened".into())
         } else {
@@ -102,7 +101,7 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
     let len = |key: &str, label: &'static str| Param::number(key, label, 0.0, 1.0, 2).length(lengths);
     vec![
         Param::new("rows", tl!("Rows"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false),
-        Param::new("columns", tl!("Columns"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false),
+        Param::new("columns", tl!("Columns"), ParamKind::int(Some(1), Some(500), 2)).enabled_when("fill", false).beside_previous(),
         len("gapX", tl!("Horizontal Gap")),
         len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
@@ -120,7 +119,7 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>, strokes: Vec<(String, 
         }),
         Param::new("cutStroke", tl!("Cut Stroke Swatch"), ParamKind::choice(strokes, Some(String::new()))).enabled_when("__hasCutLayer", true),
         Param::new("fill", tl!("Fill the Artboard"), ParamKind::bool(false)),
-        len("margin", tl!("Margin")).enabled_when("fill", true),
+        len("margin", tl!("Margin")).enabled_when("fill", true).beside_previous(),
         Param::new(
             "rotate",
             tl!("Rotate 180°"),

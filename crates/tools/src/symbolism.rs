@@ -9,13 +9,15 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Shape};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, BrushLookup, Variation};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{NodeId, NodeKind, StrokeLayer};
 
-use crate::draw2::{FEEDBACK, GestureTool};
-use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at};
+use crate::draw2::GestureTool;
+use crate::{
+    Action, BrushCircle, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at,
+};
 
 /// Create a symbolism tool or the brush-aware Paintbrush (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -50,7 +52,8 @@ pub struct SymbolismTool {
     /// How many points the last preview had ([`previews_at`] thins previews of a long drag).
     previewed: usize,
     active: bool,
-    hover: Option<Point>,
+    /// The pointer is over the canvas.
+    hovers: bool,
     alt: bool,
     /// Shift was held when the drag began (the Shifter, Sizer, Stainer and Styler have a Shift form).
     shift: bool,
@@ -117,7 +120,7 @@ impl SymbolismTool {
             points: vec![],
             previewed: 0,
             active: false,
-            hover: None,
+            hovers: false,
             alt: false,
             shift: false,
             diameter: 80.0,
@@ -235,15 +238,11 @@ impl Tool for SymbolismTool {
         self.active
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
-        self.hover = None;
+        self.hovers = false;
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        match ev.kind {
-            PointerKind::Move | PointerKind::Down | PointerKind::Drag => self.hover = Some(p),
-            PointerKind::Up => self.hover = None,
-            _ => {}
-        }
+        self.hovers = true;
         let sample = (p, f64::from(ev.pressure).clamp(0.0, 1.0));
         match ev.kind {
             PointerKind::Down => {
@@ -302,17 +301,16 @@ impl Tool for SymbolismTool {
         }
         vec![]
     }
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
-        let Some(p) = self.hover.filter(|_| self.show_brush) else { return vec![] };
-        let ring = |radius: f64, dashed| Overlay::Path { path: kurbo::Circle::new(p, radius).to_path(0.1), color: FEEDBACK, width: 1.0, dashed };
-        let mut v = vec![ring(self.diameter / 2.0, false)];
-        // The intensity: a dashed ring that fills the brush at 10. A pen's pressure sets it instead
-        // with Use Pressure Pen, so no ring is drawn then. The Symbol Sprayer uses neither, so it
-        // draws no ring.
-        if self.id != "symbolSprayer" && !self.use_pressure && self.intensity < 10.0 {
-            v.push(ring(self.diameter / 2.0 * self.intensity / 10.0, true));
+    /// Show Brush Size and Intensity: the brush round the pointer, with a dashed circle for the
+    /// intensity that fills the brush at 10. A pen's pressure sets the intensity with Use Pressure
+    /// Pen, so there is no dashed circle then, and none for the Symbol Sprayer, which uses neither.
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
+        if !self.show_brush || !self.hovers {
+            return None;
         }
-        v
+        let radius = self.diameter / 2.0;
+        let shows_intensity = self.id != "symbolSprayer" && !self.use_pressure && self.intensity < 10.0;
+        Some(BrushCircle { radius, intensity: shows_intensity.then_some(radius * self.intensity / 10.0) })
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
         match self.id {
@@ -422,7 +420,7 @@ impl BrushPaintTool {
     /// hidden stroke counts: it keeps the brush and the samples for when it is shown.
     fn released_brush(&self, cx: &ToolContext, continued: Option<NodeId>) -> Option<Arc<Brush>> {
         let lookup = BrushLookup::default();
-        let chosen = self.chosen_brush(cx, &lookup);
+        let chosen = if self.inner.keeps_look() { None } else { self.chosen_brush(cx, &lookup) };
         let stroke = if let Some(id) = continued {
             // A compound's brush paints the compound, while the samples go on its member path.
             if cx.doc.parent_of(id).and_then(|p| cx.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
@@ -449,11 +447,41 @@ impl BrushPaintTool {
             }
             stroke.brush = Some(chosen.name.clone());
         }
-        let brush = lookup.stroke(cx.doc, &stroke)?;
+        Self::stroke_brush(cx, &lookup, &stroke)
+    }
+    /// The brush `stroke` draws with, with the options of its own that the stroke has.
+    fn stroke_brush(cx: &ToolContext, lookup: &BrushLookup, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
+        let brush = lookup.stroke(cx.doc, stroke)?;
         if stroke.brush_options.is_empty() {
             return Some(brush);
         }
         Some(brush.with_stroke_options(&stroke.brush_options).map(Arc::new).unwrap_or(brush))
+    }
+    /// Can Join to Open Path Ends continue a path whose own brush varies with the wheel? Such a path keeps
+    /// its brush, and which path a stroke continues is known only at the press, too late for a host that
+    /// opens the wheel for the stroke. While a stroke continues a path, only that one counts, until the
+    /// release and also with the option turned off.
+    fn continues_a_wheel_brush(&self, cx: &ToolContext) -> bool {
+        let continued = self.inner.continued();
+        if continued.is_none() && !self.inner.joins() {
+            return false;
+        }
+        let (lookup, editable) = (BrushLookup::default(), cx.doc.editable());
+        let mut found = false;
+        cx.doc.walk(|n| {
+            let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
+            let Some(stroke) = n.appearance.stroke().filter(|stroke| stroke.brush.is_some() && !stroke.paint.is_none()) else { return };
+            // The stroke's own preview can have closed the path it continues.
+            let counts = match continued {
+                Some(id) => id == n.id,
+                None => path.subpaths.iter().any(|sp| !sp.closed && !sp.anchors.is_empty()) && editable(n.id),
+            };
+            if found || !counts {
+                return;
+            }
+            found = Self::stroke_brush(cx, &lookup, stroke).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel));
+        });
+        found
     }
     /// Does the brush vary with the pen's `mode`: a Calligraphic brush with a value on
     /// it and a variation other than 0, a Scatter brush with a value on it whose two values differ,
@@ -473,6 +501,10 @@ impl BrushPaintTool {
     }
     fn map(&self, cx: &ToolContext, acts: Vec<Action>) -> Vec<Action> {
         if !acts.iter().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")) {
+            return acts;
+        }
+        // A path that Join to Open Path Ends continues or joins keeps the stroke it has.
+        if self.inner.keeps_look() {
             return acts;
         }
         let Some(b) = self.brush_name(cx) else { return acts };
@@ -562,15 +594,21 @@ impl Tool for BrushPaintTool {
     /// The brush it paints with varies with the wheel: a Calligraphic brush with a value on Stylus
     /// Wheel and a variation other than 0, a Scatter brush with a value on it whose two values
     /// differ, an Art brush whose width is on it with two different widths, or a Pattern brush
-    /// whose scale is on it with two different scales.
+    /// whose scale is on it with two different scales. With Join to Open Path Ends on, a path that a
+    /// stroke can continue with such a brush counts too.
     fn reads_wheel(&self, cx: &ToolContext) -> bool {
         self.chosen_brush(cx, &BrushLookup::default()).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel))
+            || self.continues_a_wheel_brush(cx)
     }
     fn reads_pen(&self) -> bool {
         self.inner.reads_pen()
     }
     fn busy(&self) -> bool {
         self.inner.busy()
+    }
+    /// The path end the Paintbrush stroke continues.
+    fn continued_end(&self, cx: &ToolContext) -> Option<crate::ContinuedEnd> {
+        self.inner.continued_end(cx)
     }
     fn readout(&self, cx: &ToolContext) -> Option<crate::Readout> {
         Some(crate::Readout::Brush { name: self.brush_name(cx) })
@@ -816,51 +854,39 @@ mod tests {
         assert_eq!((v["color"].clone(), v["keepModel"].clone()), (serde_json::to_value(p.fill.color().unwrap()).unwrap(), json!(true)));
     }
 
-    /// Show Brush Size and Intensity: the brush's outline with a dashed ring for the intensity
-    /// inside it; no ring with Use Pressure Pen, at intensity 10 or for the Symbol Sprayer, and
-    /// nothing with it off.
+    /// Show Brush Size and Intensity gives the pointer the brush's circle with a dashed one for the
+    /// intensity inside it, and the canvas draws neither; no intensity with Use Pressure Pen, at
+    /// intensity 10 or for the Symbol Sprayer, and nothing with it off.
     #[test]
-    fn show_brush_size_and_intensity_draws_the_brush() {
+    fn show_brush_size_and_intensity_gives_the_pointer_the_brush() {
         let (d, _) = doc_with_rect();
         let (s, p) = (Selection::default(), paint());
         let cx = cx(&d, &s, &p);
-        let mut t = SymbolismTool::new("symbolScruncher");
-        assert!(t.overlays(&cx).is_empty(), "no pointer yet");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        let rings = |t: &SymbolismTool| {
-            t.overlays(&cx)
-                .into_iter()
-                .map(|o| match o {
-                    Overlay::Path { path, dashed, .. } => (path.bounding_box().width().round(), dashed),
-                    other => panic!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
+        let circle = |t: &SymbolismTool| {
+            assert_eq!(t.overlays(&cx), vec![], "the canvas draws no circle that could trail the pointer");
+            t.pointer_circle(&cx).map(|c| (c.radius, c.intensity))
         };
-        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
-        t.hover_ended(&cx);
-        assert!(rings(&t).is_empty(), "brush and intensity rings clear when the pointer leaves the canvas");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 55.0, 50.0));
-        assert!(!rings(&t).is_empty(), "rings are visible during the stroke");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
-        assert!(rings(&t).is_empty(), "the stroke's release clears the rings");
-        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
-            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
-            assert!(rings(&t).is_empty(), "a release's multi-click event does not restore hover");
-        }
+        let mut t = SymbolismTool::new("symbolScruncher");
+        assert_eq!(circle(&t), None, "no pointer yet");
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
+        assert_eq!(circle(&t), Some((40.0, Some(20.0))));
+        t.hover_ended(&cx);
+        assert_eq!(circle(&t), None, "the pointer left the canvas");
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
+            assert_eq!(circle(&t), Some((40.0, Some(20.0))), "{kind:?}: the pointer is still on the canvas");
+        }
         t.set_option("intensity", &json!(10));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
         t.set_option("intensity", &json!(2));
         t.set_option("usePressure", &json!(true));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
         t.set_option("showBrush", &json!(false));
-        assert!(t.overlays(&cx).is_empty());
+        assert_eq!(circle(&t), None);
         // The Symbol Sprayer uses neither Intensity nor pen pressure: the outline only.
         let mut t = SymbolismTool::new("symbolSprayer");
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
     }
 
     #[test]
@@ -1057,6 +1083,56 @@ mod tests {
         t.set_option("brush", &json!("Nib"));
         d.unknown.remove(vectorcraft_brush::CURRENT_KEY);
         assert!(reads(&d, &t), "and reads the wheel");
+    }
+
+    /// With Join to Open Path Ends on, the Paintbrush reads the wheel for the brush of a path it can
+    /// continue, which keeps that brush: not for a closed or locked path, and not with the option off.
+    #[test]
+    fn the_paintbrush_reads_the_wheel_for_a_path_it_can_continue() {
+        use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
+        let nib = |name: &str, mode| {
+            let modes = Some([Variation::Fixed, Variation::Fixed, mode]);
+            let kind = BrushKind::Calligraphic(Calligraphic { variation: [0.0, 0.0, 2.0], modes, ..Calligraphic::default() });
+            Brush { name: name.into(), kind }
+        };
+        let library = [nib("Nib", Variation::StylusWheel), nib("Plain", Variation::Pressure)];
+        type Change = fn(&mut vectorcraft_doc::Node);
+        let cases: [(&str, bool, bool, Change); _] = [
+            ("Nib", true, true, |_| {}),
+            ("Nib", false, false, |_| {}),
+            ("Plain", true, false, |_| {}),
+            ("Nib", true, false, |n| n.locked = true),
+            ("Nib", true, false, |n| n.path_data_mut().unwrap().subpaths[0].closed = true),
+        ];
+        for (i, (brush, join, want, change)) in cases.into_iter().enumerate() {
+            let (mut d, id) = doc_with_rect();
+            d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(&library).unwrap());
+            let n = d.node_mut(id).unwrap();
+            n.path_data_mut().unwrap().subpaths[0].closed = false;
+            n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            change(n);
+            let (s, p) = (Selection::default(), paint());
+            let mut t = BrushPaintTool::default();
+            t.set_option("join", &json!(join));
+            let cx = cx(&d, &s, &p);
+            assert_eq!(t.reads_wheel(&cx), want, "case {i}: {brush}, join {join}");
+            if want {
+                // Turned off during the stroke, the wheel is read until the release.
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.set_option("join", &json!(false));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                assert!(t.reads_wheel(&cx), "during the stroke");
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 40.0, 60.0));
+                assert!(!t.reads_wheel(&cx), "after it");
+                // Escape ends the stroke as the release does.
+                t.set_option("join", &json!(true));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                t.set_option("join", &json!(false));
+                t.key(&cx, ToolKey::Escape, Mods::default());
+                assert!(!t.reads_wheel(&cx), "after Escape");
+            }
+        }
     }
 
     /// A Paintbrush stroke with a brush that varies with pressure says in the status bar when the

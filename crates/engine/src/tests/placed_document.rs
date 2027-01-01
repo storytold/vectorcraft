@@ -153,7 +153,7 @@ fn a_placed_file_is_read_for_drawing_without_its_template_sublayers() {
     for (sublayer, held) in [(Sublayer::Art, 1), (Sublayer::Template, 0)] {
         let src = dir.file("card.vectorcraft");
         dressed_group_source(&src, "fill", sublayer);
-        let bytes = std::fs::read(&src).unwrap();
+        let bytes = std::sync::Arc::new(std::fs::read(&src).unwrap());
         let p = PlacedDocument {
             link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(&src) },
             key: "card".into(),
@@ -247,8 +247,8 @@ fn a_read_without_the_memory_for_an_images_inks_keeps_the_preview_there_is() {
     let whole = read();
     let preview = whole.blob.proxy.clone().expect("a preview, with the memory");
     let mut host = Document::new(100.0, 100.0);
-    store(&mut host, &whole);
-    store(&mut host, &lacking);
+    store(&mut host, &whole, (&whole.key, false));
+    store(&mut host, &lacking, (&whole.key, true));
     assert_eq!(host.images[&whole.key].proxy, Some(preview), "the preview stays");
 }
 
@@ -418,7 +418,7 @@ fn ai_editing_copy_warns_about_missing_placed_files() {
     std::fs::remove_file(&src).unwrap();
     open(&mut s, &parent);
     let doc = &s.doc().unwrap().doc;
-    let (_, missing) = cmd::place::document::full_documents(doc);
+    let (_, missing) = cmd::place::document::full_documents(doc, Default::default());
     assert!(!missing.is_empty());
     for compatible in [true, false] {
         let enc = cmd::fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap();
@@ -445,19 +445,97 @@ fn opening_with_a_raised_token_skips_linked_pdf_reads() {
     }
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
-    // A size change makes each probe read the PDF regardless of its timestamp.
+    // Updating the links reads each PDF again, since its size changed.
     for path in [&a, &b] {
         let mut bytes = std::fs::read(path).unwrap();
         bytes.push(b'\n');
         write(path, &bytes);
     }
 
+    // The document is in memory, so the cancel does not end the read before its links.
+    let bytes = std::fs::read(&doc_path).unwrap();
+    let open = || crate::cmd::fileio::read_for_open(&doc_path, &bytes, Some(doc_path.clone()), &json!({}), true, false).err();
     FILES_READ.with(|r| r.borrow_mut().clear());
     let token = CancelToken::new();
     token.cancel();
-    let result = cancel::scope(&token, None, || s.execute("document.open", &json!({"path": doc_path})));
-    assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [doc_path]);
+    let error = cancel::scope(&token, None, open);
+    assert!(matches!(error, Some(EngineError::Cancelled)), "{error:?}");
+    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
+    assert!(open().is_none());
+    assert_ne!(FILES_READ.with(|r| r.take()), [""; 0], "CONTROL: without a cancel the PDFs are read");
+}
+
+/// Size and hash checks leave a placed file on disk. A link without a hash needs the whole file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_placed_files_change_is_told_without_reading_it_whole() {
+    use crate::cmd::fileio::FILES_READ;
+    use crate::cmd::links::{LinkBase, resolve};
+
+    let dir = Folder::new("placed-link-hash");
+    let source = dir.file("card.pdf");
+    let mut s = session();
+    pdf_source(&source, "pdf", &[RED], 0);
+    let id = place(&mut s, &source);
+    let bytes = std::fs::read(&source).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let check = |bytes: &[u8], keep_hash: bool| {
+        write(&source, bytes);
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(old).unwrap();
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        if !keep_hash {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(id).unwrap().kind else { panic!("the placement stays") };
+            p.link.hash = None;
+        }
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let found = resolve(&mut doc, LinkBase::default(), false, false);
+        let reads = if keep_hash { vec![] } else { vec![source.clone()] };
+        assert_eq!(FILES_READ.with(|r| r.take()), reads);
+        let NodeKind::PlacedDocument(p) = &doc.node(id).unwrap().kind else { panic!("the placement stays") };
+        (found.missing.len(), found.modified.len(), p.link.modified)
+    };
+    // The same contents under another time: the link takes the time.
+    assert_eq!(check(&bytes, true), (0, 0, Some(1_000_000_000_000)));
+    let kept = placed(&s, id).link.modified;
+    let mut rewritten = bytes.clone();
+    *rewritten.last_mut().unwrap() ^= 1;
+    assert_eq!(check(&rewritten, true), (0, 1, kept), "the same size");
+    assert_eq!(check(&bytes[1..], true), (0, 1, kept), "another size");
+    assert_eq!(check(&rewritten, false), (0, 1, kept), "without a hash");
+}
+
+/// An export reads a linked PDF that was replaced on disk once, however many of its pages are placed.
+/// The next export reads it again.
+#[test]
+fn an_export_reads_a_replaced_file_once_for_all_its_placed_pages() {
+    use crate::cmd::place::document::LINKED_TRIES;
+
+    let dir = Folder::new("placed-replaced-pages");
+    let (source, parent) = (dir.file("cards.pdf"), dir.file("parent.vectorcraft"));
+    pdf_source(&source, "pdf", &[RED, BLUE, RED], 0);
+    let mut s = session();
+    for page in 1..=3 {
+        s.execute("file.place", &json!({"path": source, "at": [200, 50 + page * 60], "page": page})).unwrap();
+    }
+    save(&mut s, &parent);
+    std::fs::remove_file(&source).unwrap();
+    let mut s = session();
+    open(&mut s, &parent);
+    pdf_source(&source, "pdf", &[BLUE, RED, BLUE], 3);
+    for export in ["first", "second", "without a command"] {
+        LINKED_TRIES.take();
+        if export == "without a command" {
+            crate::cmd::rasterfx::export_pdf_with_report(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        } else {
+            s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        }
+        let mut tried = LINKED_TRIES.take();
+        let all = tried.len();
+        tried.sort_unstable();
+        tried.dedup();
+        assert_ne!(all, 0, "{export}: the file is looked for");
+        assert_eq!(all, tried.len(), "{export}: {tried:?}");
+    }
 }
 
 #[test]
@@ -481,14 +559,13 @@ fn printing_a_recovered_placement_clips_a_never_read_raster() {
     write(&source, &bytes);
     write(&raster, &super::dcs::two_plates());
     let st = s.doc().unwrap();
-    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc);
+    let (full, warnings) = crate::cmd::place::document::full_documents(&st.doc, Default::default());
     assert!(!warnings.iter().any(|warning| warning.contains("output as its preview")), "{warnings:?}");
     let _reads = full.use_prepared_placed_reads();
     let child = read(&p, &full.images[&p.key].bytes).unwrap();
     fn file_clip(n: &Node) -> Option<(Rect, Rect)> {
         if let NodeKind::Group { children, clip: true } = &n.kind
-            && let [path, image] = children.as_slice()
-            && matches!(image.kind, NodeKind::Image(_))
+            && let (Some(path), Some(image)) = (n.clipping_path(), children.iter().find(|c| matches!(c.kind, NodeKind::Image(_))))
         {
             return Some((path.geometric_bounds()?, image.geometric_bounds()?));
         }
@@ -519,16 +596,21 @@ fn placed_eps_files_included_open_work_is_bounded() {
     assert!(drawings > 0 && checks > 0, "both read paths were exercised");
 }
 
+/// A 300×20 TIFF of the CMYK color `inks`, half transparent.
+fn see_through_inks([c, m, y, k]: [u8; 4]) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+    let data = [c, m, y, k, 128].repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
+    tiff(&image, &layout).unwrap()
+}
+
 /// Saves a document linking to an image at `card`: one that has see-through inks, which became RGB as
 /// it was read, when `inks`, and else an RGB one.
 fn card_with_image(dir: &Folder, card: &str, inks: bool) {
-    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
     let photo = dir.file(if inks { "inks.tif" } else { "rgb.png" });
     if inks {
-        let data = [0u8, 255, 0, 0, 128].repeat(300 * 20);
-        let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
-        let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
-        write(&photo, &tiff(&image, &layout).unwrap());
+        write(&photo, &see_through_inks([0, 255, 0, 0]));
     } else {
         write(&photo, &crate::tests_links::png(300, 20, RED));
     }
@@ -592,6 +674,823 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
         assert_eq!(drawn() - before, usize::from(inks), "inks {inks}: read again for other colors alone");
         assert!(Arc::ptr_eq(&new.0, &kept.0));
     }
+}
+
+/// A document that places `card` and is assigned other CMYK profile `cmyk` after that, with the key of
+/// the file, the preview made as it was placed, and the one made in the document's color settings. The
+/// profile changes the color settings of the process: a test that calls this runs in one of its own.
+fn placed_before_a_profile(card: &str, cmyk: &str) -> (Session, String, [std::sync::Arc<Vec<u8>>; 2]) {
+    let mut s = session();
+    let id = place(&mut s, card);
+    let key = placed(&s, id).key;
+    let old = s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cmyk})).unwrap();
+    let bytes = std::fs::read(card).unwrap();
+    let now = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    let source = || cmd::place::document::source(card, &bytes, Some(card), 1, false, vectorcraft_doc::PageBox::Crop, "file.place").unwrap();
+    let new = vectorcraft_color::cms::with_active(now, source).blob.proxy.unwrap();
+    (s, key, [old, new])
+}
+
+/// A save and a recovery copy store the preview of a placed file in the colors its inks have in the
+/// document, also when a profile was assigned after the file was placed. The open document keeps its own.
+#[test]
+fn a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors") {
+        return;
+    }
+    let dir = Folder::new("placed-saved-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, cmyk) in [cms::DEVICE_CMYK, cms::FOGRA52_CMYK].into_iter().enumerate() {
+        let (mut s, key, [old, new]) = placed_before_a_profile(&card, cmyk);
+        assert!(old != new, "{cmyk}: the inks show in other colors");
+        let stored = cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].proxy.clone().unwrap();
+        assert!(stored == new, "{cmyk}: what a save stores");
+        let host = dir.file(&format!("host-{i}.vectorcraft"));
+        save(&mut s, &host);
+        assert!(s.doc().unwrap().doc.images[&key].proxy.as_ref() == Some(&old), "{cmyk}: the open document's own");
+        let saved = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+        let blob = &saved.images[&key];
+        assert!(blob.is_proxy() && blob.bytes == new, "{cmyk}: the saved file's");
+        seen.insert(blob.bytes.to_vec());
+    }
+    assert_eq!(seen.len(), 2, "a preview for each profile");
+}
+
+#[test]
+fn a_save_refreshes_the_preview_of_a_placed_file_after_another_read() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ImageBlob, placed_document::prime};
+
+    if !crate::tests::in_own_process("tests::placed_document::a_save_refreshes_the_preview_of_a_placed_file_after_another_read") {
+        return;
+    }
+    let dir = Folder::new("placed-saved-new-read");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (s, key, [old, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    let d = &s.doc().unwrap().doc;
+    let stored = || cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
+    let first = stored();
+    assert!(first == new && first != old, "the save uses the document's colors");
+
+    let mut other = Document::new(100.0, 50.0);
+    // An image keeps the read apart by link folder.
+    other.images.insert("photo".into(), ImageBlob::new("image/png", crate::tests_links::png(1, 1, RED)));
+    let frame = other.artboards[0].rect;
+    let art = Node::path(other.alloc_id(), shapes::rectangle(frame), look(BLUE));
+    d.visit_placed(|_, p| {
+        cms::with_active(cmd::colormgmt::doc_cms(d), || prime(p, d.images[&key].bytes.clone(), (other.clone(), art.clone(), frame)));
+    });
+
+    let second = stored();
+    assert!(second != first && second != old, "the save uses the new read's artwork");
+}
+
+/// The preview in an opened file counts as made in the document's color settings, so a save after a
+/// profile is assigned makes it again from the file, though nothing drew the document before.
+#[test]
+fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned") {
+        return;
+    }
+    let dir = Folder::new("placed-opened-colors");
+    let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [_, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    let (mut s, unseen) = opened_with_an_unseen_preview(&mut s, &host, &key, Some(true));
+    assert!(stored_preview(&s, &key) == unseen, "the document's own color settings");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let other = stored_preview(&s, &key);
+    assert!(other != unseen && other != new, "another profile");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    assert!(stored_preview(&s, &key) == unseen, "the first profile again");
+}
+
+/// Saves `s` to `host` and opens it in a session of its own, with a red preview of placed file `key` that was never
+/// seen before and records `rich_black` when that is given → (the session, that preview).
+fn opened_with_an_unseen_preview(s: &mut Session, host: &str, key: &str, rich_black: Option<bool>) -> (Session, std::sync::Arc<Vec<u8>>) {
+    save(s, host);
+    let mut d = vectorcraft_format::load(&std::fs::read(host).unwrap()).unwrap();
+    let png = crate::tests_links::png(31, 3, RED);
+    let bytes = if let Some(rich) = rich_black { vectorcraft_render::placed_document::with_black(png, rich) } else { png };
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.to_owned(), blob.clone());
+    write(host, &vectorcraft_format::save_file(&d));
+    (opened(host), blob.bytes)
+}
+
+/// A session that opened `host` and has the bytes of its placed files at hand.
+fn opened(host: &str) -> Session {
+    let mut s = session();
+    open(&mut s, host);
+    let d = &s.doc().unwrap().doc;
+    d.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::full_bytes(p, &d.images[&p.key]).is_some()));
+    s
+}
+
+/// The preview of placed file `key` that a save of the front document of `s` stores.
+fn stored_preview(s: &Session, key: &str) -> std::sync::Arc<Vec<u8>> {
+    vectorcraft_doc::placed_document::saved_preview(&cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[key]).unwrap().clone()
+}
+
+/// The preview of a placed file shows pure CMYK black as the canvas does. After Appearance of Black › On Screen
+/// changes, a save stores a new one, also of an opened document, and so does placing the file again, unless the
+/// file was read under the previous choice. A save under rich black also replaces a preview without a record of
+/// its black while a read of the file is kept. It keeps the preview of a file that is missing.
+#[test]
+fn the_preview_of_a_placed_file_follows_the_black_on_screen() {
+    if !crate::tests::in_own_process("tests::placed_document::the_preview_of_a_placed_file_follows_the_black_on_screen") {
+        return;
+    }
+    let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let gray = ink.to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert!(!near(gray, [0; 3]), "the profile shows the ink as a dark gray: {gray:?}");
+    let shows = |preview: &[u8], black: [u8; 3]| {
+        let picture = image::load_from_memory(preview).unwrap().to_rgb8();
+        near(picture.get_pixel(picture.width() / 2, picture.height() / 2).0, black)
+    };
+    let choose = |s: &mut Session, black: &str| {
+        s.execute("prefs.set", &json!({"key": "blackOnScreen", "value": black})).unwrap();
+    };
+    let dir = Folder::new("placed-black-on-screen");
+    let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
+    let mut d = Document::new_with_mode(100.0, 50.0, vectorcraft_doc::ColorMode::Cmyk);
+    let art = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(d.artboards[0].rect), art)).unwrap();
+    let bytes = vectorcraft_format::save_file(&d);
+    write(&card, &bytes);
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    let own = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    let rich = own(&s);
+    assert!(shows(&rich, [0; 3]), "RGB black by default");
+    assert!(stored_preview(&s, &key) == rich);
+    choose(&mut s, "accurate");
+    let params = json!({"path": card, "at": [200, 150]});
+    let read = s.prepare_place(&params).unwrap().read().unwrap();
+    choose(&mut s, "rich");
+    s.place_read(read).unwrap();
+    assert!(own(&s) == rich, "the background read keeps the preview that matches the screen");
+
+    choose(&mut s, "accurate");
+    let accurate = stored_preview(&s, &key);
+    assert!(shows(&accurate, gray), "a save stores the ink's color");
+    assert!(own(&s) == rich, "the open document keeps its own");
+    place(&mut s, &card);
+    assert!(own(&s) == accurate, "placing the file again brings the new one");
+    choose(&mut s, "rich");
+    assert!(stored_preview(&s, &key) == rich);
+
+    save(&mut s, &host);
+    let mut other = opened(&host);
+    assert!(own(&other) == rich, "what the save stored");
+    choose(&mut other, "accurate");
+    assert!(stored_preview(&other, &key) == accurate, "an opened document");
+    choose(&mut other, "rich");
+    assert!(stored_preview(&other, &key) == rich);
+
+    let (mut older, unrecorded) = opened_with_an_unseen_preview(&mut s, &host, &key, None);
+    choose(&mut older, "accurate");
+    assert!(stored_preview(&older, &key) == unrecorded, "accurate black keeps the unrecorded preview");
+    choose(&mut older, "rich");
+    save(&mut older, &host);
+    let saved = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+    let preview = vectorcraft_doc::placed_document::saved_preview(&saved.images[&key]).unwrap();
+    assert!(*preview == rich, "rich black replaces the unrecorded preview from the kept read");
+
+    let mut unread = session();
+    let unread_key = "unread-placed-black".to_owned();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    blob.proxy = Some(unrecorded.clone());
+    let doc = std::sync::Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    place_from(doc, std::slice::from_ref(&unread_key), &blob, &["unread"]);
+    assert!(stored_preview(&unread, &unread_key) == unrecorded, "rich black keeps the preview when only the bytes are at hand");
+
+    let missing_key = "missing-placed-black".to_owned();
+    let tagged = vectorcraft_render::placed_document::with_black(unrecorded.to_vec(), false);
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", tagged);
+    blob.proxy = Some(blob.bytes.clone());
+    let doc = std::sync::Arc::make_mut(&mut unread.doc_mut().unwrap().doc);
+    place_from(doc, std::slice::from_ref(&missing_key), &blob, &["missing"]);
+    let missing = dir.file("missing.vectorcraft");
+    save(&mut unread, &missing);
+    let saved = vectorcraft_format::load(&std::fs::read(&missing).unwrap()).unwrap();
+    let preview = vectorcraft_doc::placed_document::saved_preview(&saved.images[&missing_key]).unwrap();
+    assert!(*preview == blob.bytes, "saving keeps the missing file's preview with its black record");
+
+    place(&mut older, &card);
+    assert!(own(&older) == rich, "placing the file replaces it");
+}
+
+/// Placing a file again after a profile was assigned gives the document the preview made then.
+#[test]
+fn placing_a_file_again_replaces_a_preview_in_other_colors() {
+    if !crate::tests::in_own_process("tests::placed_document::placing_a_file_again_replaces_a_preview_in_other_colors") {
+        return;
+    }
+    let dir = Folder::new("placed-again-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &card);
+    assert_eq!(placed(&s, id).key, key, "one file, one key");
+    let blob = &s.doc().unwrap().doc.images[&key];
+    assert!(!blob.is_proxy() && blob.proxy.as_ref() == Some(&new));
+}
+
+/// Equal files that link to images have a key and a preview for each folder: placing the second one
+/// leaves the first one's preview, and a save makes that again in the document's colors.
+#[test]
+fn equal_placed_files_in_different_folders_have_previews_of_their_own() {
+    if !crate::tests::in_own_process("tests::placed_document::equal_placed_files_in_different_folders_have_previews_of_their_own") {
+        return;
+    }
+    let dir = Folder::new("placed-colors-first");
+    let other = Folder::new("placed-colors-second");
+    let card = dir.file("card.vectorcraft");
+    let copy = other.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    std::fs::copy(&card, &copy).unwrap();
+    std::fs::copy(dir.file("inks.tif"), other.file("inks.tif")).unwrap();
+
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &copy);
+    let own = placed(&s, id).key;
+    assert_eq!(own, format!("{key} 2"), "a key for the second folder");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.images[&key].proxy.as_ref() == Some(&old), "placing keeps the stored preview");
+    assert!(d.images[&own].proxy.as_ref() == Some(&new), "the second folder's own");
+    let saved = cmd::links::with_previews_apart(d);
+    assert!(saved.images[&key].proxy.as_ref() == Some(&new), "saving makes the first folder's again");
+}
+
+/// The bytes of a document titled `title` that links to the image `photo` in its own folder, which it
+/// has a gray preview of and has never read.
+fn card_with_unread_photo(dir: &Folder, title: &str, photo: &str) -> Vec<u8> {
+    use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo};
+
+    let mut d = Document::new(100.0, 50.0);
+    d.title = title.into();
+    let mut preview = ImageBlob::new("image/png", crate::tests_links::png(4, 2, [128; 3]));
+    preview.proxy = Some(preview.bytes.clone());
+    d.images.insert("photo".into(), preview);
+    let link = LinkInfo { relative: Some(photo.into()), ..LinkInfo::new(dir.file(&format!("gone/{photo}"))) };
+    let xf = craft_geom::Affine::scale(25.0);
+    let im = ImageObject { key: "photo".into(), width: 4, height: 2, xf, link: Some(link), placement: Default::default(), pixels: None };
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    vectorcraft_format::save_file(&d)
+}
+
+/// Which of `photos` the art of placed document `id` holds, once the resources of the placed files are
+/// in the document.
+fn photos_shown(s: &Session, id: NodeId, photos: &[Vec<u8>]) -> Vec<usize> {
+    let d = &s.doc().unwrap().doc;
+    let mounted = d.with_read_resources().unwrap();
+    let read = placed(s, id).art_read(Some(&mounted)).0.unwrap();
+    (0..photos.len()).filter(|&i| read.doc.images.values().any(|blob| *blob.bytes == photos[i])).collect()
+}
+
+/// Two equal files in two folders, each with another image under the name they link to: each placed
+/// document shows the image of its own folder, a third one shares the key of its folder, and one
+/// relinked to the other folder takes that folder's key.
+#[test]
+fn equal_placed_files_show_the_images_of_their_own_folders() {
+    let dir = Folder::new("placed-equal-files");
+    let bytes = card_with_unread_photo(&dir, "equal files, own images", "photo.png");
+    let photos = [crate::tests_links::png(8, 4, RED), crate::tests_links::png(12, 6, BLUE)];
+    let cards = ["a", "b"].map(|folder| dir.file(&format!("{folder}/card.vectorcraft")));
+    for (folder, photo) in ["a", "b"].into_iter().zip(&photos) {
+        write(&dir.file(&format!("{folder}/card.vectorcraft")), &bytes);
+        write(&dir.file(&format!("{folder}/photo.png")), photo);
+    }
+    let mut s = session();
+    let [first, second, again] = [&cards[0], &cards[1], &cards[1]].map(|card| place(&mut s, card));
+    let [a, b, c] = [first, second, again].map(|id| placed(&s, id).key);
+    assert_eq!((b.as_str(), c.as_str()), (format!("{a} 2").as_str(), b.as_str()));
+    assert_eq!([first, second, again].map(|id| photos_shown(&s, id, &photos)), [vec![0], vec![1], vec![1]]);
+    let previews = [&a, &b].map(|key| s.doc().unwrap().doc.images[key].proxy.clone().unwrap());
+    assert!(previews[0] != previews[1], "a preview for each folder");
+
+    s.execute("links.relink", &json!({"ids": [second.0], "path": cards[0]})).unwrap();
+    assert_eq!([second, again].map(|id| placed(&s, id).key), [a, b]);
+    assert_eq!([second, again].map(|id| photos_shown(&s, id, &photos)), [vec![0], vec![1]]);
+}
+
+/// A document that stores one key for equal files in two folders has a key for each once it is opened,
+/// with a preview of what the file shows in that folder.
+#[test]
+fn a_document_with_one_key_for_two_folders_opens_with_a_key_for_each() {
+    let dir = Folder::new("placed-one-key");
+    let bytes = card_with_unread_photo(&dir, "one key, two folders", "photo.png");
+    let mut s = session();
+    let ids = [("a", RED), ("b", BLUE)].map(|(folder, color)| {
+        let card = dir.file(&format!("{folder}/card.vectorcraft"));
+        write(&card, &bytes);
+        write(&dir.file(&format!("{folder}/photo.png")), &crate::tests_links::png(8, 4, color));
+        place(&mut s, &card)
+    });
+    let [key, copy] = ids.map(|id| placed(&s, id).key);
+    let previews = [&key, &copy].map(|key| s.doc().unwrap().doc.images[key].proxy.clone().unwrap());
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    d.images.remove(&copy);
+    d.edit_nodes_where(
+        |n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.key == copy),
+        |n| {
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                p.key.clone_from(&key);
+            }
+        },
+    );
+    let host = dir.file("host.vectorcraft");
+    write(&host, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    open(&mut s, &host);
+    let d = &s.doc().unwrap().doc;
+    let mut shown = vec![];
+    d.visit_placed(|_, p| shown.push(p.key.clone()));
+    assert_eq!(shown, [key.clone(), format!("{key} 2")]);
+    let blobs = [&shown[0], &shown[1]].map(|key| &d.images[key]);
+    assert!(blobs[0].is_proxy() && blobs[1].is_proxy(), "previews alone are stored");
+    assert!(blobs.map(|blob| blob.bytes.clone()) == previews, "each folder's own preview");
+}
+
+/// Copies object `id` of the front document.
+fn copy(s: &mut Session, id: NodeId) {
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+}
+
+/// Pastes the one object copied and returns the placed document it holds.
+fn paste(s: &mut Session) -> (NodeId, PlacedDocument) {
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    let id = NodeId(pasted["ids"][0].as_u64().unwrap());
+    (id, placed(s, id))
+}
+
+/// Writes `bytes` as `card.vectorcraft` into folders a and b of `dir` and returns the two paths.
+fn two_cards(dir: &Folder, bytes: &[u8]) -> [String; 2] {
+    ["a", "b"].map(|folder| {
+        let card = dir.file(&format!("{folder}/card.vectorcraft"));
+        write(&card, bytes);
+        card
+    })
+}
+
+/// Places the two files `cards`, each in a new document, and pastes the second into the first's document
+/// twice. Returns the key of the placed files and the keys of the two pasted ones.
+fn pasted_from_another_folder(cards: &[String; 2]) -> (String, [String; 2]) {
+    let mut s = session();
+    let first = place(&mut s, &cards[0]);
+    let key = placed(&s, first).key;
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let second = place(&mut s, &cards[1]);
+    let copied = placed(&s, second);
+    assert_eq!(copied.key, key, "equal files");
+    let [a, b] = [0, 1].map(|i| s.docs[i].doc.images[&key].clone());
+    assert!(a == b, "the same content and preview");
+    copy(&mut s, second);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let pasted = [paste(&mut s).1, paste(&mut s).1];
+    assert_eq!([&pasted[0].link.path, &pasted[1].link.path], [&copied.link.path; 2]);
+    assert_eq!(placed(&s, first).key, key);
+    (key, pasted.map(|p| p.key))
+}
+
+/// Equal files in two folders whose linked image is missing in both have equal previews. One pasted into
+/// a document that shows the other gets a key of its own, as its links lead to another folder, and a
+/// second paste shares that key.
+#[test]
+fn a_pasted_placed_file_that_links_to_files_has_a_key_for_its_folder() {
+    let dir = Folder::new("placed-pasted-folder");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted into another folder's key", "photo.png"));
+    let (key, pasted) = pasted_from_another_folder(&cards);
+    let own = format!("{key} 2");
+    assert_eq!(pasted, [own.clone(), own]);
+}
+
+/// A placed file pasted into another document, where it gets a numbered key, and pasted back from there
+/// has the key that its first document shows the folder under.
+#[test]
+fn a_placed_file_pasted_there_and_back_shares_the_key_of_its_folder() {
+    let dir = Folder::new("placed-pasted-back");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted there and back", "photo.png"));
+    let mut s = session();
+    let first = place(&mut s, &cards[0]);
+    let key = placed(&s, first).key;
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let second = place(&mut s, &cards[1]);
+    copy(&mut s, second);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let (there, p) = paste(&mut s);
+    assert_eq!(p.key, format!("{key} 2"));
+    copy(&mut s, there);
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(paste(&mut s).1.key, key);
+    assert_eq!(s.doc().unwrap().doc.images.keys().collect::<Vec<_>>(), [&key]);
+}
+
+/// Equal files that link to no file share one key in a document they are pasted into.
+#[test]
+fn a_pasted_placed_file_without_links_shares_the_key_of_another_folder() {
+    let dir = Folder::new("placed-pasted-plain");
+    let plain = dir.file("plain.vectorcraft");
+    source(&plain, 40.0, 20.0, BLUE, 0);
+    let cards = two_cards(&dir, &std::fs::read(&plain).unwrap());
+    let (key, pasted) = pasted_from_another_folder(&cards);
+    assert_eq!(pasted, [key.clone(), key]);
+}
+
+/// A pasted symbol, pattern or brush with a placed file in its art has a key of its own for that file
+/// when the document shows an equal file from another folder.
+#[test]
+fn a_placed_file_in_a_pasted_definition_has_a_key_for_its_folder() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let dir = Folder::new("placed-pasted-definitions");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted in definitions", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[1]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].as_u64().unwrap());
+    let art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let [instance, filled] = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        vectorcraft_brush::store(
+            d,
+            &[Brush { name: "Card Dots".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) }],
+        );
+        let art = std::sync::Arc::new(art);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: art.clone() });
+        d.patterns
+            .push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 50.0), ..vectorcraft_doc::PatternDef::new("Card", vec![art]) });
+        let layer = d.layers[0].id;
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+        let fill = Appearance::basic(Paint::Pattern { pattern: "Card".into(), xf: Default::default() }, Paint::None, 0.0);
+        let filled = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), fill);
+        [instance, filled].map(|n| {
+            let id = n.id;
+            d.insert(Some(layer), 0, n).unwrap();
+            id
+        })
+    };
+    s.execute("brush.apply", &json!({"name": "Card Dots", "ids": [line.0]})).unwrap();
+
+    for (kind, copied) in [("symbol", instance), ("pattern", filled), ("brush", line)] {
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        copy(&mut s, copied);
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let first = place(&mut s, &cards[0]);
+        let path = placed(&s, first).link.path;
+        s.execute("edit.paste", &json!({})).unwrap();
+        let mut shown = std::collections::BTreeSet::new();
+        cmd::links::with_brush_art(&s.doc().unwrap().doc).visit_placed(|_, p| {
+            shown.insert((p.link.path.clone(), p.key.clone()));
+        });
+        let own = [(path, key.clone()), (link.path.clone(), format!("{key} 2"))];
+        assert_eq!(shown, std::collections::BTreeSet::from(own), "{kind}");
+    }
+}
+
+/// Writes a card into folders a and b of `dir`, each with another photo under the name the card links to.
+/// Returns the paths of the cards and the photos.
+fn two_cards_with_photos(dir: &Folder, title: &str) -> ([String; 2], [Vec<u8>; 2]) {
+    let cards = two_cards(dir, &card_with_unread_photo(dir, title, "photo.png"));
+    let photos = [crate::tests_links::png(8, 4, RED), crate::tests_links::png(12, 6, BLUE)];
+    for (folder, photo) in ["a", "b"].into_iter().zip(&photos) {
+        write(&dir.file(&format!("{folder}/photo.png")), photo);
+    }
+    (cards, photos)
+}
+
+/// A placed file pasted after the object it was copied from was relinked to an equal file in another
+/// folder and deleted has the preview it was copied with, not the one the document still stores under
+/// its key.
+#[test]
+fn a_placed_file_pasted_after_its_relinked_object_is_deleted_keeps_its_preview() {
+    let dir = Folder::new("placed-pasted-deleted");
+    let (cards, photos) = two_cards_with_photos(&dir, "pasted after a relink and a delete");
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    let preview = |s: &Session, key: &str| s.doc().unwrap().doc.images[key].proxy.clone().unwrap();
+    let copied = preview(&s, &key);
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": cards[1]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    assert!(preview(&s, &key) != copied, "the key has the preview of the other folder");
+    let (pasted, p) = paste(&mut s);
+    assert_eq!((&p.link.path, &p.key), (&link.path, &format!("{key} 2")));
+    assert!(preview(&s, &p.key) == copied, "the preview it was copied with");
+    assert_eq!(photos_shown(&s, pasted, &photos), [0]);
+    let again = paste(&mut s).1;
+    assert_eq!(again.key, p.key, "a second paste shares the key");
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.images.get_mut(&p.key).unwrap().proxy = Some(std::sync::Arc::new(crate::tests_links::png(6, 3, BLUE)));
+    let again = paste(&mut s).1;
+    assert_eq!(again.key, p.key, "also when its preview was made again since");
+}
+
+/// A placed file copied whole keeps its content when the document has only the preview of that file, under
+/// another number, by the time it is pasted.
+#[test]
+fn a_placed_file_pasted_beside_its_preview_alone_keeps_its_content() {
+    let dir = Folder::new("placed-pasted-beside-preview");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted beside a preview", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let key = placed(&s, id).key;
+    copy(&mut s, id);
+    let numbered = format!("{key} 2");
+    let whole = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let whole = d.images.remove(&key).unwrap();
+        let preview = whole.proxy.clone().unwrap();
+        let alone = vectorcraft_doc::ImageBlob { bytes: preview.clone(), proxy: Some(preview), ..whole.clone() };
+        assert!(alone.is_proxy() && !whole.is_proxy());
+        d.images.insert(numbered.clone(), alone);
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("expected a placed document") };
+        p.key = numbered;
+        whole
+    };
+    let p = paste(&mut s).1;
+    assert_eq!(p.key, key);
+    assert!(s.doc().unwrap().doc.images[&key].bytes == whole.bytes, "the whole file is stored");
+}
+
+/// A placed file pasted after a profile was assigned, the file was placed again from the same folder and
+/// both objects were deleted keeps its key, with the preview in the document's colors.
+#[test]
+fn a_placed_file_pasted_after_its_preview_was_made_again_keeps_its_key() {
+    if !crate::tests::in_own_process("tests::placed_document::a_placed_file_pasted_after_its_preview_was_made_again_keeps_its_key") {
+        return;
+    }
+    let dir = Folder::new("placed-pasted-same-folder");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    let preview = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    let copied = preview(&s);
+    copy(&mut s, id);
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::DEVICE_CMYK})).unwrap();
+    let again = place(&mut s, &card);
+    let current = preview(&s);
+    assert!(current != copied, "the inks show in other colors");
+    s.execute("edit.clear", &json!({"ids": [id.0, again.0]})).unwrap();
+    let (pasted, p) = paste(&mut s);
+    assert_eq!(p.key, key);
+    assert!(preview(&s) == current, "the preview in the document's colors");
+
+    // A copy from a document that stores only the preview.
+    s.execute("edit.clear", &json!({"ids": [pasted.0]})).unwrap();
+    let mut only_preview = vectorcraft_doc::ImageBlob::new("image/png", copied.to_vec());
+    only_preview.proxy = Some(only_preview.bytes.clone());
+    s.clipboard.images.insert(key.clone(), only_preview);
+    assert_eq!(paste(&mut s).1.key, key, "only the preview is copied");
+    assert!(!s.doc().unwrap().doc.images[&key].is_proxy(), "the document keeps the file");
+}
+
+/// A placed file copied, relinked to an equal file in another folder and pasted back shows the images of
+/// the folder it was copied with. The paste reads the file under its new key.
+#[test]
+fn a_placed_file_pasted_after_a_relink_shows_the_images_of_its_own_folder() {
+    let dir = Folder::new("placed-pasted-relinked");
+    let (cards, photos) = two_cards_with_photos(&dir, "pasted after a relink");
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let PlacedDocument { key, link, .. } = placed(&s, id);
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": cards[1]})).unwrap();
+    assert_eq!(placed(&s, id).key, key, "no other object shows the key");
+    let (pasted, p) = paste(&mut s);
+    let bytes = &s.doc().unwrap().doc.images[&p.key].bytes;
+    assert!(vectorcraft_doc::placed_document::read_cached_file(&p, bytes).is_some(), "its art is at hand");
+    assert_eq!((p.link.path, p.key), (link.path, format!("{key} 2")));
+    assert_eq!([id, pasted].map(|id| photos_shown(&s, id, &photos)), [vec![1], vec![0]]);
+}
+
+/// A placed file pasted under a key of its own after a profile was assigned still has the preview it was
+/// copied with, and a save makes that again in the document's colors.
+#[test]
+fn a_save_makes_the_preview_of_a_placed_file_pasted_under_another_key_again() {
+    if !crate::tests::in_own_process("tests::placed_document::a_save_makes_the_preview_of_a_placed_file_pasted_under_another_key_again") {
+        return;
+    }
+    let (dir, other) = (Folder::new("placed-pasted-colors-first"), Folder::new("placed-pasted-colors-second"));
+    let (card, equal) = (dir.file("card.vectorcraft"), other.file("card.vectorcraft"));
+    card_with_image(&dir, &card, true);
+    std::fs::copy(&card, &equal).unwrap();
+    std::fs::copy(dir.file("inks.tif"), other.file("inks.tif")).unwrap();
+
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let key = placed(&s, id).key;
+    copy(&mut s, id);
+    s.execute("links.relink", &json!({"ids": [id.0], "path": equal})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::DEVICE_CMYK})).unwrap();
+    let own = paste(&mut s).1.key;
+    assert_eq!(own, format!("{key} 2"));
+    let d = &s.doc().unwrap().doc;
+    let old = d.images[&own].proxy.clone().unwrap();
+    let saved = cmd::links::with_previews_apart(d);
+    assert!(saved.images[&own].proxy.as_ref().is_some_and(|new| *new != old), "made again in the document's colors");
+    assert!(saved.images[&own].proxy == saved.images[&key].proxy, "equal images in both folders");
+}
+
+/// A symbol whose placed file was relinked after its instance was copied stays the document's own: a paste
+/// of the instance adds no image.
+#[test]
+fn a_pasted_instance_of_a_relinked_symbol_adds_no_placed_file() {
+    let dir = Folder::new("placed-pasted-symbol");
+    let cards = two_cards(&dir, &card_with_unread_photo(&dir, "pasted in a symbol", "photo.png"));
+    let mut s = session();
+    let id = place(&mut s, &cards[0]);
+    let art = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let instance = {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: std::sync::Arc::new(art) });
+        let (instance, layer) = (d.alloc_id(), d.layers[0].id);
+        let kind = NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY };
+        d.insert(Some(layer), 0, Node::new(instance, kind)).unwrap();
+        d.remove(id).unwrap();
+        instance
+    };
+    copy(&mut s, instance);
+    assert_eq!(s.clipboard.symbols.len(), 1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.update_links(|link| link.path.clone_from(&cards[1]));
+    let mut paths = vec![];
+    d.visit_placed(|_, p| paths.push(p.link.path.clone()));
+    assert_eq!(paths, [cards[1].clone()]);
+    let keys: Vec<String> = d.images.keys().cloned().collect();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.images.keys().cloned().collect::<Vec<_>>(), keys);
+}
+
+/// A document in which each of `keys`, with the content `blob`, is placed from folder a and from folder b.
+fn placed_from_two_folders(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    place_from(&mut d, keys, blob, &["a", "b"]);
+    d
+}
+
+/// Places in `d` each of `keys`, with the content `blob`, from each of `folders`, which do not exist.
+fn place_from(d: &mut Document, keys: &[String], blob: &vectorcraft_doc::ImageBlob, folders: &[&str]) {
+    let layer = d.layers[0].id;
+    for key in keys {
+        d.images.insert(key.clone(), blob.clone());
+        for folder in folders {
+            let placed = PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new(format!("/no-such-folder/{folder}/card.vectorcraft")),
+                key: key.clone(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 20.0,
+                xf: craft_geom::Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        }
+    }
+}
+
+/// Pastes the files `keys`, with the content `blob`, placed from folder b into a document that has them
+/// placed from folder a. Returns that document.
+fn pasted_from_folder_b(keys: &[String], blob: &vectorcraft_doc::ImageBlob) -> Document {
+    let mut s = session();
+    place_from(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), keys, blob, &["b"]);
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    place_from(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), keys, blob, &["a"]);
+    let pasted = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(pasted["ids"].as_array().unwrap().len(), keys.len());
+    Document::clone(&s.doc().unwrap().doc)
+}
+
+/// Pasted files are checked for links up to the read limit. One past it gets a key for its folder, though
+/// it links to nothing.
+#[test]
+fn pasted_files_without_links_share_keys_up_to_the_read_limit() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+    let blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    let keys: Vec<String> = (0..=MAX_PLACED_READS).map(|i| format!("no-links-pasted-{i:04}")).collect();
+    let d = pasted_from_folder_b(&keys, &blob);
+    let added: Vec<&String> = d.images.keys().filter(|key| !keys.contains(key)).collect();
+    assert_eq!(added, [&format!("{} 2", keys[MAX_PLACED_READS])]);
+}
+
+/// A pasted file that can't be read gets a key for its folder, with the preview that was copied.
+#[test]
+fn a_pasted_file_that_cannot_be_read_has_a_key_for_its_folder() {
+    let mut preview = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(4, 2, RED));
+    preview.proxy = Some(preview.bytes.clone());
+    let d = pasted_from_folder_b(&["unreadable-pasted".into()], &preview);
+    let mut shown = std::collections::BTreeMap::new();
+    d.visit_placed(|_, p| {
+        shown.insert(p.key.clone(), p.link.path.clone());
+    });
+    let expected = [("unreadable-pasted", "a"), ("unreadable-pasted 2", "b")]
+        .map(|(key, folder)| (key.to_owned(), format!("/no-such-folder/{folder}/card.vectorcraft")));
+    assert_eq!(shown, std::collections::BTreeMap::from(expected));
+    assert!(d.images["unreadable-pasted 2"] == preview, "the preview that was copied");
+}
+
+/// A file that links to nothing keeps one key for two folders. That is checked for a limited number of
+/// files, and the ones past it get a key for each folder.
+#[test]
+fn files_without_links_keep_one_key_for_two_folders_up_to_the_read_limit() {
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let _session = session();
+    let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+    let blob = vectorcraft_doc::ImageBlob::new("application/octet-stream", bytes);
+    let keys: Vec<String> = (0..=MAX_PLACED_READS).map(|i| format!("no-links-two-folders-{i:04}")).collect();
+    let mut d = placed_from_two_folders(&keys, &blob);
+    cmd::place::document::keep_folders_apart(&mut d);
+    let added: Vec<&String> = d.images.keys().filter(|key| !keys.contains(key)).collect();
+    assert_eq!(added, [&format!("{} 2", keys[MAX_PLACED_READS])]);
+}
+
+/// A file that can't be read gets a key for each folder, each with the preview that was stored.
+#[test]
+fn a_file_that_cannot_be_read_keeps_its_preview_under_a_key_for_each_folder() {
+    let _session = session();
+    let mut preview = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(4, 2, RED));
+    preview.proxy = Some(preview.bytes.clone());
+    let mut d = placed_from_two_folders(&["unreadable-two-folders".into()], &preview);
+    cmd::place::document::keep_folders_apart(&mut d);
+    let mut shown = std::collections::BTreeMap::new();
+    d.visit_placed(|_, p| {
+        shown.insert(p.link.path.clone(), p.key.clone());
+    });
+    let keys: std::collections::BTreeSet<&str> = shown.values().map(String::as_str).collect();
+    assert_eq!(keys.into_iter().collect::<Vec<_>>(), ["unreadable-two-folders", "unreadable-two-folders 2"]);
+    let stored: Vec<_> = shown.values().map(|key| d.images[key].proxy.clone()).collect();
+    assert!(stored == [preview.proxy.clone(), preview.proxy], "both keep the stored preview");
+}
+
+/// A save makes the preview of a placed file again when no read of the file is kept any more, as an
+/// image it links to can have changed, and stores the one made last when that image is gone. A copy of
+/// the file's bytes shows the read that is kept, as on the canvas.
+#[test]
+fn a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped() {
+    use vectorcraft_doc::placed_document::{read, read_cached_same_file};
+
+    if !crate::tests::in_own_process("tests::placed_document::a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped") {
+        return;
+    }
+    let dir = Folder::new("placed-preview-dropped-read");
+    let (card, photo) = (dir.file("card.vectorcraft"), dir.file("photo.tif"));
+    write(&card, &card_with_unread_photo(&dir, "a preview made again", "photo.tif"));
+    write(&photo, &see_through_inks([0, 255, 0, 0]));
+    let (s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let stored = |d: &Document| cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
+    // Another file read under the key takes the place of the read.
+    let drop_read = |d: &Document| {
+        let mut p = None;
+        d.visit_placed(|_, placed| p = Some(placed.clone()));
+        let (p, bytes) = (p.unwrap(), &d.images[&key].bytes);
+        let other = std::sync::Arc::new(vectorcraft_format::save_file(&Document::new(100.0, 50.0)));
+        vectorcraft_color::cms::with_active(crate::cmd::colormgmt::doc_cms(d), || {
+            assert!(read_cached_same_file(&p, bytes).is_some(), "a read of the file is kept");
+            read(&p, &other).expect("the other file is read");
+            assert!(read_cached_same_file(&p, bytes).is_none(), "no read of the file is kept");
+        });
+    };
+    let first = stored(&d);
+    assert!(first == new, "the image as it was");
+    write(&photo, &see_through_inks([255, 0, 0, 0]));
+    assert!(stored(&d) == first, "the same read");
+    let blob = d.images.get_mut(&key).unwrap();
+    blob.bytes = std::sync::Arc::new(blob.bytes.to_vec());
+    assert!(stored(&d) == first, "the same read for a copy of the bytes");
+    drop_read(&d);
+    let second = stored(&d);
+    assert!(second != first && second != old, "the changed image");
+    std::fs::remove_file(&photo).unwrap();
+    drop_read(&d);
+    assert!(stored(&d) == second, "the image is gone");
 }
 
 /// A caller confined to some folders and the person at the keyboard each get reads of their own of a
@@ -1676,18 +2575,20 @@ fn flattening_regression_decorated_placed_transparency_detection() {
         };
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         write(&src, &vectorcraft_format::save_file(&d));
-        for fill in [false, true] {
-            for nested in [false, true] {
+        for nested in [false, true] {
+            // The counts of the placement without paint of its own, which is the first one.
+            let mut plain = None;
+            for own in ["none", "stroke", "fill"] {
                 let mut s = session();
                 let id = place(&mut s, &src);
-                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = Appearance::basic(
-                    if fill { Paint::solid(Color::rgb8(0, 255, 0)) } else { Paint::None },
-                    if fill { Paint::None } else { Paint::solid(Color::rgb8(0, 0, 255)) },
-                    8.0,
-                )
+                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = match own {
+                    "stroke" => Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 255)), 8.0),
+                    "fill" => look([0, 255, 0]),
+                    _ => Appearance::default(),
+                }
                 .into();
                 if nested {
-                    let outer = dir.file(&format!("outer-{resource}-{fill}.vectorcraft"));
+                    let outer = dir.file(&format!("outer-{resource}-{own}.vectorcraft"));
                     save(&mut s, &outer);
                     s = session();
                     place(&mut s, &outer);
@@ -1697,21 +2598,24 @@ fn flattening_regression_decorated_placed_transparency_detection() {
                     let expected = resource != "opaque" && (resource != "image" || pixel_alpha);
                     let got = cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &o);
                     if got != expected {
-                        missed.push((resource, fill, nested, pixel_alpha, expected));
+                        missed.push((resource, own, nested, pixel_alpha, expected));
                     }
                 }
                 if matches!(resource, "opacity" | "opaque") {
                     let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
                     let warned = |text: &str| printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
-                    // The flattener keeps the decorated placement live, so the job writes its art opaque.
-                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (false, resource == "opacity") {
-                        missed.push((resource, fill, nested, false, resource == "opacity"));
+                    // The job flattens the see-through art, so none of it is written opaque.
+                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (resource == "opacity", false) {
+                        missed.push((resource, own, nested, false, resource == "opacity"));
                     }
                 }
-                // Planning must still retain the decorated placement as one live object.
+                // A placed document draws only its file's art, so its own paint changes nothing.
                 let result = s.execute("object.flattenTransparency", &json!({})).unwrap();
-                assert_eq!(result["rasterized"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
-                assert_eq!(result["vector"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
+                let counts = (result["rasterized"].as_u64().unwrap(), result["vector"].as_u64().unwrap());
+                if matches!(resource, "opacity" | "opaque") {
+                    assert_eq!(counts.0 + counts.1 > 0, resource == "opacity", "{resource}, own paint {own}, nested {nested}: {result}");
+                }
+                assert_eq!(counts, *plain.get_or_insert(counts), "{resource}, own paint {own}, nested {nested}: {result}");
             }
         }
     }

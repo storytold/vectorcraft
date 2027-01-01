@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
 use super::state::why_off_with_graph_selection;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
+use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, recorded, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::icons::ToolIcons;
 use crate::{UiState, VectorcraftApp};
@@ -76,6 +76,11 @@ pub(crate) struct Menus {
     pub(crate) shortcut_refreshes: u64,
     /// The rows `bar` was built from, kept while what the tree lists stays the same.
     tree: Option<KeptTree>,
+    /// What the rows of Edit › Recorded Operations in `bar` were made from ([`recorded`]).
+    recorded: Option<recorded::Key>,
+    /// How many times [`place_recorded`] made the rows of Edit › Recorded Operations.
+    #[cfg(test)]
+    pub(crate) recorded_builds: u64,
     /// The menus as built, before a layout.
     pub(crate) bar: MenuBar,
     /// `bar` laid out for the shell's target: what the in-window bar shows.
@@ -85,6 +90,10 @@ pub(crate) struct Menus {
     catalog: Option<AppCatalog>,
     /// The rows `catalog` was made from, kept while what they are made from stays the same.
     rows: Option<CatalogRows>,
+    /// The answers the last rebuild got, for [`refreshed_checks`].
+    checks: Checks,
+    /// The active document's revision, a preview's included, when `checks` was answered.
+    checks_revision: Option<u64>,
 }
 
 impl Menus {
@@ -164,7 +173,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     if let Some(d) = s.active() {
         let revision = d.interaction.as_ref().map_or(d.revision, |it| it.revision);
         let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
-        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
+        let grid = d.transparency_grid_enabled(s.prefs.transparency_grid_by_default);
+        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
     crate::closed_docs::menu_key(app).for_each(|closed| closed.hash(&mut h));
@@ -189,19 +199,24 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // What the in-window labels read.
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
-    prefs.repeat_options_on_make.hash(&mut h);
+    // The second one decides whether Ungroup is on for a selected clip group.
+    (prefs.repeat_options_on_make, prefs.ungroup_keeps_clipping_masks).hash(&mut h);
     crate::application_frame::menu_key(app).hash(&mut h);
-    prefs.menu_toggle_checkmarks.hash(&mut h);
+    (prefs.menu_toggle_checkmarks, prefs.window_panels_in_one_list).hash(&mut h);
     // View › Smart Guides and View › Snapping: their checks, and the tooltip of a row that needs Smart Guides on.
     (super::smart_guides::states(prefs), super::smart_guides::angle_set(prefs), v.smart_guides).hash(&mut h);
+    super::smart_guides::steps(prefs).map(f64::to_bits).hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
-    (v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.object_centers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
+    crate::whats_new::state_key(app).hash(&mut h);
+    // Edit › Replay and Recorded Operations follow Action Studio's list and its panel's selection.
+    crate::panels::action_studio::menu_key(app).hash(&mut h);
     h.finish()
 }
 
@@ -261,6 +276,25 @@ pub(crate) fn refresh_for_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// [`refresh_for_frame`], before the frame's input.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     refresh_or_hold_back(app, ctx, false);
+}
+
+/// [`refresh`], with the answers of the commands' checks: all of them when this call rebuilt the model, else those of the
+/// last rebuild that read only the document and its selection ([`checks_the_selection`]), while the document is as it
+/// was then. Each rebuild's answers are given once. The caller asks the commands without an answer.
+pub(super) fn refreshed_checks(app: &mut VectorcraftApp, ctx: &egui::Context) -> Checks {
+    if app.menus.checks_revision == app.session.active().map(|d| d.revision) {
+        app.menus.checks.by_command.retain(|id, _| checks_the_selection(id));
+    } else {
+        app.menus.checks = Checks::default();
+    }
+    refresh(app, ctx);
+    std::mem::take(&mut app.menus.checks)
+}
+
+/// Whether the check of command `id` reads the selected objects and nothing that changes without a new revision or
+/// [`rows_key`]. These are the checks that take long with many objects selected.
+fn checks_the_selection(id: &str) -> bool {
+    id == "ui.expandDialog" || ["object.", "path.", "effect."].iter().any(|area| id.starts_with(area))
 }
 
 /// [`refresh`], or with `can_wait` and nothing that reads the states ([`nothing_reads_states`]), leaves states older
@@ -369,12 +403,15 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
     let mut patches = patches.into_iter().peekable();
     let mut replaced: Vec<(Item, Item)> = Vec::new();
     let mut at = 0;
+    // The places are those of the tree's rows, which Edit › Recorded Operations's list is not among.
+    let recorded = recorded::place_in_bar(&mut app.menus.bar, Vec::new());
     each_item_mut(&mut app.menus.bar, &mut |item| {
         if let Some((_, new)) = patches.next_if(|(place, _)| *place == at) {
             replaced.push((std::mem::replace(item, new.clone()), new));
         }
         at += 1;
     });
+    recorded::place_in_bar(&mut app.menus.bar, recorded);
     let laid = app.menus.laid.items();
     if !replaced.iter().all(|(old, _)| laid.contains(&old)) {
         return false;
@@ -387,6 +424,25 @@ fn patch_bar(app: &mut VectorcraftApp, patches: Vec<(usize, Item)>) -> bool {
         });
     });
     true
+}
+
+/// Puts the active document's list in Edit › Recorded Operations of `app.menus.bar` when the bar was built without it
+/// (`built`) or the list changed, and in `app.menus.laid` too when `laid` says that it is not laid out again after this.
+fn place_recorded(app: &mut VectorcraftApp, built: bool, laid: bool) {
+    let key = recorded::key(app);
+    if !built && app.menus.recorded == Some(key) {
+        return;
+    }
+    let rows = recorded::rows(app);
+    if laid {
+        app.menus.laid.edit(|bar| drop(recorded::place_in_bar(bar, rows.clone())));
+    }
+    recorded::place_in_bar(&mut app.menus.bar, rows);
+    app.menus.recorded = Some(key);
+    #[cfg(test)]
+    {
+        app.menus.recorded_builds += 1;
+    }
 }
 
 /// Identifies a pass across egui contexts and viewports: by the pass number [`MenuInputPass`] recorded and the input
@@ -699,13 +755,14 @@ fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_ke
     h.finish()
 }
 
-/// The catalog's generation: `base` ([`generation`]) with each row's key, label and kind, so it moves when a row comes,
-/// goes or is renamed, and not when a menu shows or hides an item the rows already had.
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths and the parts of them
+/// that are the user's own names, so it moves when a row comes, goes, is renamed or moves to another menu, and not when
+/// a menu shows or hides an item the rows already had.
 fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
     let mut h = DefaultHasher::new();
     base.hash(&mut h);
     for def in defs {
-        (def.command.key(), &def.label, &def.kind).hash(&mut h);
+        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names).hash(&mut h);
     }
     h.finish()
 }
@@ -753,8 +810,9 @@ struct TreeInputs {
     fonts_ready: bool,
     /// Font Preview, its samples on white, and font names in English.
     font_prefs: [bool; 3],
-    /// Construction Guides, which its submenu of angles is dimmed without ([`super::smart_guides::dims_submenu`]).
-    construction_guides: bool,
+    /// Construction Guides and Angle Ticks While Rotating, which their submenus of angles are dimmed without
+    /// ([`super::smart_guides::dims_submenu`]).
+    angle_guides: [bool; 2],
     overrides: Arc<craft::keymap::Overrides>,
 }
 
@@ -768,7 +826,7 @@ impl TreeInputs {
             revisions: [plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision(), fonts.generation()],
             fonts_ready: fonts.installed_fonts_ready(),
             font_prefs: [prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english],
-            construction_guides: prefs.construction_guides,
+            angle_guides: [prefs.construction_guides, prefs.rotation_angle_ticks],
             overrides: app.shortcut_overrides.clone(),
         }
     }
@@ -821,7 +879,10 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     let in_use = crate::keymap::overrides_in_use(&app.shortcut_overrides, &crate::shortcut_editor::snapshot().effects);
     if in_use != *app.shortcut_overrides {
         app.shortcut_overrides = std::sync::Arc::new(in_use);
+        crate::shortcut_editor::clean_script_paths(&mut app.ui.shortcut_sets);
     }
+    // A script with a shortcut or a button has a row in the catalog before the first listing and while its file is away.
+    crate::scripts_menu::note_saved(app);
     // The Symbols panel menu's states read the selection's instances from the walk this keeps.
     crate::panels::symbols::cache_instances(app);
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.
@@ -873,6 +934,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     toolbar_item_states(app, &mut states, &mut checks);
     quick_action_item_states(app, &mut states, &mut checks);
 
+    app.menus.checks = checks;
+    app.menus.checks_revision = app.session.active().map(|d| d.revision);
     app.menus.rows = Some(rows);
     app.menus.tree = Some(tree);
     let (tree_built, laid) = match bar {
@@ -886,7 +949,9 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
         }
         Bar::Kept(patches) => (false, patch_bar(app, patches)),
     };
-    if !laid || app.menus.target != Some(target) {
+    let laid = laid && app.menus.target == Some(target);
+    place_recorded(app, tree_built, laid);
+    if !laid {
         lay_out(app, target);
     }
     if *app.menus.states != states {
@@ -1103,13 +1168,14 @@ fn quick_action_item_states(app: &mut VectorcraftApp, states: &mut CommandStates
 /// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
 /// run their command's check once.
 #[derive(Default)]
-struct Checks {
+pub(super) struct Checks {
     by_command: std::collections::HashMap<String, Option<Option<String>>>,
     graph_selection: Option<bool>,
 }
 
 impl Checks {
-    fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    /// [`why_off`] for `id`, asked once.
+    pub(super) fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
         if let Some(why) = self.by_command.get(id) {
             return why.clone();
         }
@@ -1151,12 +1217,19 @@ fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
     defs.ok()?.into_iter().find(|def| def.command.id == command.id).map(|def| def.defaults)
 }
 
+/// What's New's state, for its command `id`: marked with a dot while it has unread entries, with a description that gives
+/// their number. `None` for another command.
+fn news_state(app: &VectorcraftApp, id: &str) -> Option<CommandState> {
+    if id == crate::whats_new::COMMAND { crate::whats_new::command_state(app) } else { None }
+}
+
 /// The state of the row `command`, named `label` in the catalog: on or dimmed with its reason, checked, and its title
 /// where the app shows another.
 fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str, checks: &mut Checks) -> CommandState {
     let state_id = crate::keymap::state_id(command);
     let (enabled, checked) = shown_state_with(app, state_id, &command.params, &mut |id| checks.why_off(app, id)).unwrap_or((false, None));
-    let mut state = CommandState::new().enabled(enabled);
+    let news = news_state(app, &command.id).filter(|_| enabled);
+    let mut state = news.unwrap_or_else(|| CommandState::new().enabled(enabled));
     if let Some(on) = checked {
         state = state.checked(on);
     }
@@ -1322,7 +1395,8 @@ impl Build<'_> {
         let (app, checks) = (self.app, &mut self.checks);
         let (enabled, checked) = shown_state_with(app, id, params, &mut |id| checks.why_off(app, id))?;
         let title = self.item_title(id, params, &source.label);
-        let mut state = CommandState::new().enabled(enabled).title(title.clone());
+        let news = news_state(app, id).filter(|_| enabled);
+        let mut state = news.unwrap_or_else(|| CommandState::new().enabled(enabled)).title(title.clone());
         if let Some(on) = checked {
             state = state.checked(on);
         }
@@ -1399,12 +1473,54 @@ mod tests {
         (app, ctx)
     }
 
+    /// The catalog's generation moves when a part of a row's menu path becomes a name of the user's own, or when the row
+    /// goes to another menu, with the same key and label.
+    #[test]
+    fn a_rows_menu_path_and_its_own_names_move_the_generation() {
+        let row = |menu: &str, own: std::ops::Range<usize>| {
+            [CommandDef::new(CommandRef::new("test.row"), "Open", Scope::app()).with_named_path(vec![menu.to_string(), "Open".to_string()], own)]
+        };
+        let before = rows_generation(0, &row("File", 0..0));
+        assert_eq!(rows_generation(0, &row("File", 0..0)), before);
+        assert_ne!(rows_generation(0, &row("File", 1..2)), before, "the label is marked as the user's own");
+        assert_ne!(rows_generation(0, &row("Object", 0..0)), before, "another menu");
+    }
+
     #[test]
     fn repeat_options_on_make_changes_the_menu_rows_key() {
         let (mut app, _) = app_with_document();
         let before = rows_key(&app, None);
         app.session.execute("prefs.set", &json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
         assert_ne!(rows_key(&app, None), before);
+    }
+
+    /// Ungroup and Release Clipping Mask are on only while the selection has a group or a clipping mask, and Ungroup
+    /// follows Ungroup Keeps Clipping Masks with the same selection.
+    #[test]
+    fn ungroup_and_release_rows_follow_the_selection_and_the_preference() {
+        let (mut app, ctx) = app_with_document();
+        let rect = |app: &mut VectorcraftApp, x: i32| {
+            app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
+        };
+        let path = rect(&mut app, 0);
+        let (a, b) = (rect(&mut app, 30), rect(&mut app, 40));
+        let group = app.run("object.group", json!({"ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+        let (art, mask) = (rect(&mut app, 70), rect(&mut app, 80));
+        let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        let rows = |app: &mut VectorcraftApp| {
+            refresh(app, &ctx);
+            ["object.ungroup", "object.clippingMask.release"].map(|id| {
+                let on = app.menus.states.get(&CommandRef::new(id)).unwrap().is_enabled();
+                assert_eq!(why_off(app, id).is_none(), on, "{id}");
+                on
+            })
+        };
+        for (id, expected) in [(path, [false, false]), (group, [true, false]), (clip, [true, true])] {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            assert_eq!(rows(&mut app), expected, "{id}");
+        }
+        app.session.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+        assert_eq!(rows(&mut app), [false, true], "Ungroup keeps the selected clip group whole");
     }
 
     /// An app with a document and its window's keymap. The fonts and plug-ins the tree lists are the whole process's, so
@@ -1479,6 +1595,42 @@ mod tests {
             assert_eq!(app.session.prefs.construction_angles, set, "the key with Construction Guides {on}");
             assert_eq!(app.ui.status.contains("turn on Construction Guides first"), !on, "{}", app.ui.status);
         }
+    }
+
+    #[test]
+    fn the_view_menu_follows_rotation_step_and_angle_ticks_preferences() {
+        use super::super::smart_guides::{SHIFT_STEP, TICK_STEP};
+
+        if !crate::testing::in_own_process("menus::model::tests::the_view_menu_follows_rotation_step_and_angle_ticks_preferences") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        app.session.prefs.rotation_angle_ticks = true;
+        refresh(&mut app, &ctx);
+        let checked = |app: &VectorcraftApp, id, angle| {
+            let command = CommandRef::with_params(id, json!({"angle": angle}));
+            app.menus.states.get(&command).and_then(CommandState::is_checked)
+        };
+        let opens = |app: &VectorcraftApp| app.menus.laid.menus.iter().find_map(|menu| submenu_opens(&menu.children, TICK_STEP));
+        assert_eq!(opens(&app), Some(true));
+        let trees = app.menus.tree_builds;
+        for (id, before) in [(TICK_STEP, 5), (SHIFT_STEP, 45)] {
+            assert_eq!(checked(&app, id, before), Some(true));
+            assert_eq!(checked(&app, id, 30), Some(false));
+            match id {
+                TICK_STEP => app.session.prefs.rotation_tick_step = 30.0,
+                _ => app.session.prefs.rotation_shift_step = 30.0,
+            }
+            refresh(&mut app, &ctx);
+            assert_eq!(checked(&app, id, before), Some(false));
+            assert_eq!(checked(&app, id, 30), Some(true));
+        }
+        assert_eq!(app.menus.tree_builds, trees);
+
+        app.session.prefs.rotation_angle_ticks = false;
+        refresh(&mut app, &ctx);
+        assert_eq!(opens(&app), Some(false));
+        assert_eq!(app.menus.tree_builds, trees + 1);
     }
 
     /// A selection change and an ordinary command read the rows' states again and leave the tree and its layout as
@@ -1658,8 +1810,18 @@ mod tests {
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": true})),
             ("prefs.set", json!({"key": "showEastAsianOptions", "value": false})),
             ("select.none", json!({})),
+            // The rows of Edit › Recorded Operations and the name in Edit › Replay.
+            ("actionStudio.setRecording", json!({"paused": false})),
+            ("ui.actionStudio.replay", json!({})),
+            ("actionStudio.clear", json!({})),
         ];
         runs.extend(commands.map(|command| vec![command]));
+        runs.push(vec![
+            ("actionStudio.setRecording", json!({"paused": false})),
+            new,
+            ("ui.actionStudio.toggleRecording", json!({})),
+            runs[0][1].clone(),
+        ]);
         let (states, trees) = (app.menus.rebuilds, app.menus.tree_builds);
         let mut ran: std::collections::BTreeMap<&str, u32> = runs.iter().flatten().map(|(id, _)| (*id, 0)).collect();
         let mut seed = 0x2545_f491_u64;
@@ -1679,6 +1841,33 @@ mod tests {
         assert!(never.is_empty(), "these commands never ran: {never:?}");
         let (states, trees) = (app.menus.rebuilds - states, app.menus.tree_builds - trees);
         assert!(trees > 0 && trees < states / 2, "{trees} tree builds in {states} state runs");
+    }
+
+    /// A recorded command puts its row in Edit › Recorded Operations without building or laying out the tree again, and
+    /// frames and commands that leave the list as it is do not make the rows again.
+    #[test]
+    fn a_recorded_command_changes_its_submenu_alone() {
+        if !crate::testing::in_own_process("menus::model::tests::a_recorded_command_changes_its_submenu_alone") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        app.run("actionStudio.setRecording", json!({"paused": false})).unwrap();
+        refresh(&mut app, &ctx);
+        let counts = |app: &VectorcraftApp| (app.menus.tree_builds, app.menus.layouts, app.menus.recorded_builds);
+        let (trees, layouts, lists) = counts(&app);
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app), (trees, layouts, lists + 1));
+        let row = crate::panels::action_studio::PLAY_ENTRY;
+        assert_eq!(labels(&app, row), [Some("Rectangle".to_string()), Some("Rectangle".to_string())]);
+
+        refresh(&mut app, &ctx);
+        app.run("select.none", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        app.run("edit.undo", json!({})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(counts(&app).2, lists + 1, "the list is the same");
+        assert_as_built_anew(&mut app, "a recorded command");
     }
 
     /// The items of the panel rows that show a chord from the window's keymap.
@@ -1719,19 +1908,19 @@ mod tests {
             catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
         };
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"), "Classic is the default");
+        assert_eq!(icon(&app, "rotate").as_deref(), Some("dc-rotate-tool"), "Classic is the default");
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
         let classic = app.menus.catalog_generation();
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("dc-rect"));
+        assert_eq!(icon(&app, "rotate").as_deref(), Some("dc-rotate"));
         assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
         assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
-        assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"));
+        assert_eq!(icon(&app, "rotate").as_deref(), Some("dc-rotate-tool"));
     }
 
     /// Edits and selection changes give the rows new states and leave the catalog's rows as they were made.

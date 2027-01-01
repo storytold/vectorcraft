@@ -3,6 +3,42 @@ use serde_json::json;
 
 include!("../../../../engine/src/tests/support/cmd/preflight/tests.rs");
 
+/// While an opacity mask is edited, the type of the mask that doesn't fit its frame is reported on the
+/// masked object alone, and not on its copy on the editing layer, which no output has.
+#[test]
+fn the_layer_of_an_edited_mask_is_not_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let masked = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 200, "height": 100})).unwrap()["id"].clone();
+    let words = "The quick brown fox jumps over the lazy dog. A second sentence follows the first one here.";
+    let mask = s.execute("text.create", &json!({"x": 40, "y": 40, "size": 12, "area": {"width": 60, "height": 20}, "text": words})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask["id"]]})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({"id": masked})).unwrap();
+    for output in ["pdf", "print", "screen"] {
+        let report = s.execute("document.preflight", &json!({"output": output})).unwrap();
+        let overflow: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "overflow").map(|f| f["ids"].clone()).collect();
+        assert_eq!(overflow, [json!([masked])], "{output}: {report}");
+    }
+}
+
+/// While a symbol without an instance is edited, its type that doesn't fit its frame is not reported on the
+/// editing layer, which no output has. The object that the symbol was made from is.
+#[test]
+fn the_layer_of_an_edited_symbol_is_not_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let words = "The quick brown fox jumps over the lazy dog. A second sentence follows the first one here.";
+    let text = s.execute("text.create", &json!({"x": 40, "y": 40, "size": 12, "area": {"width": 60, "height": 20}, "text": words})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Label", "ids": [text["id"]], "keepArt": true})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Label", "x": 200, "y": 120})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+    for output in ["pdf", "print", "screen"] {
+        let report = s.execute("document.preflight", &json!({"output": output})).unwrap();
+        let overflow: Vec<_> = report["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "overflow").map(|f| f["ids"].clone()).collect();
+        assert_eq!(overflow, [json!([text["id"]])], "{output}: {report}");
+    }
+}
+
 /// A blend step that shows a hidden linked image of a key reports the image's missing file, on the
 /// blend and with the image's own id as the source; a step that copies the other key does not.
 #[test]

@@ -11,24 +11,27 @@ use super::plan::{
     FlowedPathMatches, StoryReads, TypeNotes, blank_frame, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling,
 };
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo,
-    TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
+    Content, DREW_DIFFERENTLY, Filled, LineStrokes, MAX_LINE_WORK, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, OutOfWork,
+    SHOWN_NOT_ON_PAGE, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, fill_slots, hidden_art_note, left_out_art_note,
+    letters, see_through, text_objects, words,
 };
 use super::stored_wrap::{TOO_MUCH_WRAPPED, any_wraps, lay_out_again, made_of, wrap_stored_art};
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolSpace, SymbolType, leave_out_overprinted_fills, shows_instance_type, symbol_objects,
+    symbol_type_made, take_symbol_type, without_instance_type,
 };
-use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
+use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting, why};
+use super::tile_words::take_tile_words;
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
+use crate::import::ate::{NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, area_length_fits, box_center, linked_own_scales, tidy_style_lengths, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Swatch, recolor::ColorKey};
 use vectorcraft_doc::live::BlendSpacing;
-use vectorcraft_doc::{Appearance, ImageBlob, PatternDef, PlacedDocument, Symbol, TextKind, TextObject, WrapShape};
+use vectorcraft_doc::{Appearance, Artboard, ImageBlob, PatternDef, PlacedDocument, Symbol, SymbolBoxes, TextKind, TextObject, WrapShape};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -52,7 +55,9 @@ impl Page {
         matches!(self, Page::Art | Page::ExportedArt | Page::Program)
     }
 
-    fn includes_non_printing(self) -> bool {
+    /// Does the page draw the layers whose Print option is off? Only that of an editable EPS we
+    /// exported does.
+    pub(super) fn includes_non_printing(self) -> bool {
         matches!(self, Page::ExportedArt)
     }
 }
@@ -65,6 +70,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     keep_type_strokes: false,
     symbol_art_strokes: false,
     keep_corners: false,
+    stretch_corners: false,
     patterns: true,
     pattern_frame: None,
     keep_fit_when_flat: false,
@@ -72,6 +78,8 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
+    start_corner_axes: false,
+    keep_brush_spaces: false,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'
@@ -93,6 +101,9 @@ pub(super) struct Frame<'a> {
     pub(super) more: Vec<(Rect, Rect)>,
     /// The page draws the layers that show and don't print ([`Page::ExportedArt`]).
     pub(super) non_printing: bool,
+    /// The layers' data says which objects are hidden ([`Structure::says_hidden`]): otherwise the
+    /// page can leave out objects that the layers show.
+    pub(super) says_hidden: bool,
     /// The strokes of the outlines of lines on the page.
     pub(super) lines: LineStrokes,
 }
@@ -102,7 +113,7 @@ impl<'a> Frame<'a> {
     /// The one page of `page` on `rect`, in the same place in the layers' document.
     pub(super) fn alone(page: &'a Document, rect: Rect) -> Self {
         let pages = vec![(rect, Affine::IDENTITY)];
-        Self { page, page_rect: rect, rect, whole: false, pages, more: vec![], non_printing: false, lines: LineStrokes::new() }
+        Self { page, page_rect: rect, rect, whole: false, pages, more: vec![], non_printing: false, says_hidden: true, lines: LineStrokes::new() }
     }
 }
 
@@ -125,7 +136,7 @@ pub(super) fn build(
     // space, as its PDF part may (#2031).
     let large_canvas = page.of_art();
     let mut structure = match page {
-        Page::Program => ai::read_program(data, large_canvas, visible.is_some(), names)?,
+        Page::Program | Page::Art => ai::read_program(data, visible.is_some(), matches!(page, Page::Program), names)?,
         _ if visible.is_some() => ai::read_over_page(data, large_canvas, names)?,
         _ => ai::read_in(data, large_canvas, names)?,
     };
@@ -137,10 +148,10 @@ pub(super) fn build(
 /// (width and height, either way round) points large in units of `unit` points: the document is
 /// drawn `unit` times as large when its first artboard, or its art's box, has the page's size in
 /// those units and not in points, as [`build_from`] decides with a page; else as many times as
-/// large as its declared large canvas scale when it has the page's size at that scale. `names`: the
-/// encoding of names that aren't UTF-8.
+/// large as its declared large canvas scale when it has the page's size at that scale. Art it can't
+/// read is left out with a note, as no page has it. `names`: the encoding of names that aren't UTF-8.
 pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai::NameEncoding) -> Result<(Document, Vec<String>), String> {
-    let mut structure = ai::read_in(data, false, names)?;
+    let mut structure = ai::read_leaving_out(data, false, names)?;
     let board = structure.artboard.map(|a| structure.to_doc.transform_rect_bbox(a));
     let art = structure.bbox.map(|[a, b, c, d]| structure.to_doc.transform_rect_bbox(Rect::new(a, b, c, d)));
     let (w, h) = page;
@@ -149,14 +160,14 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     };
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
-    let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
+    let own_size = structure.symbols_own_size;
     if let Some(k) = scale {
         let s = &mut *structure;
         let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
         let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
         ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, k, own_size, &mut s.warnings);
     }
-    let (mut doc, mut notes) = build_weighing(
+    let (mut doc, notes) = build_weighing(
         structure,
         data,
         None,
@@ -170,10 +181,6 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
         &mut false,
         &mut false,
     )?;
-    if let Some(k) = scale {
-        // The graphic styles read from the file are drawn in its units too.
-        scale_read_document(&mut doc, k, styles, own_size, &mut notes);
-    }
     clear_compact_masks(&mut doc);
     Ok((doc, notes))
 }
@@ -201,17 +208,13 @@ pub(super) fn build_without_page(
     let Some(scale) = alone_scale(&structure, data, pages, unit, text) else {
         return Err(structure);
     };
-    let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
+    let own_size = structure.symbols_own_size;
     let s = &mut *structure;
     let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
     let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
     ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
-        |(mut doc, mut notes)| {
-            if scale != 1.0 {
-                // The graphic styles read from the file are drawn in its units too.
-                scale_read_document(&mut doc, scale, styles, own_size, &mut notes);
-            }
+        |(mut doc, notes)| {
             clear_compact_masks(&mut doc);
             (doc, notes)
         },
@@ -223,7 +226,7 @@ pub(super) fn build_without_page(
 /// in units of `unit` points, when it builds it without the page. `text` keeps what was read of the
 /// text of `data`.
 pub(super) fn alone_scale(structure: &Structure, data: &[u8], pages: &[(f64, f64)], unit: f64, text: &mut ReadText) -> Option<f64> {
-    page_scale_alone(structure, pages, unit).filter(|_| nothing_waits_on_page(structure) && type_all_made(structure, data, text))
+    page_scale_alone(structure, pages, unit).filter(|_| nothing_waits_on_page(structure) && type_all_made(structure, data, text, true))
 }
 
 /// The text objects' frames and the text document of an editing copy, each read the first time it
@@ -262,7 +265,7 @@ impl ReadText {
     /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
     /// when it is first read, before any of its fonts is found: each is found once, with the widths
     /// it has then. Every check and build of one open passes the same widths.
-    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
+    pub(super) fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
         self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
@@ -304,7 +307,7 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 }
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
-/// that don't show included, with at least one that shows, and none of them type that a look draws? An
+/// that don't show included, with at least one that shows (`shows`) or none, and none of them type that a look draws? An
 /// empty frame or path in data VectorCraft wrote counts as made.
 /// Neither may the type of an opacity mask's art be left out, nor that of a pattern that paints an object,
 /// nor that of a symbol with an instance that shows ([`symbol_type_made`]). The type of the key objects of
@@ -312,7 +315,7 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 /// page there or not. A story that flows from such a key object into a text object outside the keys isn't
 /// made there ([`leave_later_frames`]). The frames and the text document are read into `text` when it
 /// doesn't have them yet.
-fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
+fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText, shows: bool) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
     let of_keys = structure.typed_blends.slots();
@@ -321,19 +324,21 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let left = [structure.frames_of_left_keys.as_slice(), &mask_frames(own_art.iter().copied())].concat();
     let mut broken = stories_broken_by_keys(&infos, &left);
     infos.retain(|i| !i.key);
-    if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
+    if infos.iter().any(|i| i.shown) != shows || infos.iter().any(|i| i.look.is_some()) {
         return false;
     }
     let scanned = text.frames(data);
     place_frames(&mut infos, &structure.slot_frames, &scanned, structure.to_doc);
-    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
-    let mut read = StoryReads::of(Some(texts));
-    let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
-    // The symbols' type is made too, or their instances need no page art.
-    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, false);
-    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, (&structure.slot_frames, template), &waiting) else {
+    let texts = text.texts(data, &structure.page_widths);
+    if texts.is_none() && !infos.is_empty() {
         return false;
-    };
+    }
+    let mut read = StoryReads::of(texts);
+    let template = type_center(data, structure.template);
+    // The symbols' type is made too, or their instances need no page art.
+    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, None);
+    let space = SymbolSpace { frames: &structure.slot_frames, template: structure.template.map(box_center), scale: structure.symbol_scale };
+    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, space, &waiting) else { return false };
     broken.extend(stories_broken_by_keys(&infos, &frames));
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     let in_tiles = MaskPlaces { to_doc: Affine::FLIP_Y, ..places };
@@ -404,7 +409,8 @@ fn page_scale_alone(structure: &Structure, pages: &[(f64, f64)], unit: f64) -> O
 /// The areas left out of the comparisons with `page`: the `restyled` looks', and on a PostScript
 /// page, which draws nothing for them, the linked images' `placeholders`. A PDF part draws those
 /// images' pixels, which the placeholders don't match. Each area goes with its object in `doc`: one
-/// that draws nothing on the page ([`ai::undrawn`]) leaves no area out.
+/// that draws nothing on the page ([`ai::undrawn`]) or is on a layer that the page doesn't draw
+/// ([`without_undrawn`]) leaves no area out.
 fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId, Rect)>, placeholders: Vec<(NodeId, Rect)>) -> Vec<Rect> {
     if page.of_art() {
         restyled.extend(placeholders);
@@ -412,7 +418,8 @@ fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId
     if restyled.is_empty() {
         return vec![];
     }
-    let undrawn = ai::undrawn(doc);
+    let drawn = without_undrawn(doc, page.includes_non_printing());
+    let undrawn = ai::undrawn(drawn.as_deref().unwrap_or(doc));
     restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
 }
 
@@ -479,12 +486,13 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false, &mut false).map(
-        |(mut doc, notes)| {
-            clear_compact_masks(&mut doc);
-            (doc, notes)
-        },
-    )
+    let text = &mut ReadText::default();
+    // Changed where it is: a copy of the document would take stack while a file placed in it is read.
+    let mut built = build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, text, &mut false, &mut false);
+    if let Ok((doc, _)) = &mut built {
+        clear_compact_masks(doc);
+    }
+    built
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.
@@ -557,8 +565,9 @@ impl<'a> SlotFonts<'a> {
 
 /// The scale of the text styles no type links, and of the Normal ones, in a document drawn `unit`
 /// times as large as its data: beside its page `visible` when that was scaled down to `small`, and
-/// without a page by the caller. The type keeps its lengths and is scaled by its matrix, so the named
-/// styles it links stay in the data's units; these are at the document's size.
+/// without a page. These are at the document's size, as the type on the layers is
+/// ([`enlarged_type`]). A named style that only type at another scale links, as type in a symbol is, is
+/// at the scale of that type.
 fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f64) -> f64 {
     if visible.is_none() || small.is_some() { unit } else { 1.0 }
 }
@@ -581,8 +590,8 @@ fn wrap_offsets_to_units<'a>(nodes: impl Iterator<Item = &'a mut Node>, to_units
 /// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
 /// inks can hold for the document: some of it is the page's type or art, the layers' own art
 /// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
-/// preview, which may lack mixed inks. Without a page (`visible`), `unit` is the scale the caller
-/// draws the document at afterwards, which only the text styles take here.
+/// preview, which may lack mixed inks. Without a page (`visible`), the document is drawn `unit` times
+/// as large as the data has it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
@@ -598,6 +607,7 @@ pub(super) fn build_weighing(
     page_inks: &mut bool,
     visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
+    let complete = read_without_shown_type(&structure, data, visible, text);
     let Structure {
         mut doc,
         to_doc,
@@ -605,8 +615,10 @@ pub(super) fn build_weighing(
         artboard,
         template,
         mut hidden_unread,
+        mut left_out_kinds,
         mut unread,
         unread_elsewhere,
+        type_fills,
         slot_names,
         slot_frames,
         type_clips,
@@ -622,10 +634,13 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_scale,
+        says_hidden,
         symbol_guides,
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
+        looks_beside,
         type_left_plain,
         bindings,
         bindings_skipped,
@@ -776,7 +791,7 @@ pub(super) fn build_weighing(
             drop_guides_off_boards(&mut doc);
         }
         let non_printing = page.includes_non_printing();
-        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing, lines: line_strokes });
+        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing, says_hidden, lines: line_strokes });
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
@@ -794,7 +809,7 @@ pub(super) fn build_weighing(
         return Err(TYPE_AS_OUTLINES.into());
     }
     let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
-    let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
+    let center = type_center(data, template);
     // Match shown page text to symbol instances when no layer slot shows type. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
@@ -804,13 +819,20 @@ pub(super) fn build_weighing(
     let none_drawn = none_shown || (symbols_own_size && only_empty_shown(&infos, &mut read));
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
-    let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
+    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().map(|f| f.non_printing))
+        .leaving_out(left_out_kinds.is_some());
+    // A symbol's art, the matrices of its type's paints included, is written about the template box's center.
+    let space = SymbolSpace { frames: &slot_frames, template: template.map(box_center), scale: symbol_scale };
+    let source = SymbolSource { space, names: &slot_names, outlined, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
+    let beside = warped_type.art_beside().chain(envelopes_drawn.iter_mut().map(|(_, art)| art)).collect();
+    leave_out_overprinted_fills(&mut doc, beside, &type_fills, &mut warnings);
+    left_out.discard_removed(&mut infos, &mut typed_blends, &mut warped_type, &mut envelopes_drawn);
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
+    left_out.name_shown(&mut left_out_kinds);
     let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
     let (symbols_note, unfilled) = left_out.settle(page_objects, &unread_elsewhere, &mut unread, &mut hidden_unread)?;
     warnings.extend(symbols_note);
@@ -837,12 +859,15 @@ pub(super) fn build_weighing(
         &mut warnings,
     )?;
     let tile_type = take_tile_type(&mut doc, &mut read, in_tiles, &slot_names, &type_clips, &mut page_fonts, &mut warnings)?;
+    let unread_elsewhere = boxes_without_slot_type(unread_elsewhere, &unread, !infos.is_empty(), &shown);
     // The page's type inside an unread object's box comes in with the page's art that replaces the
     // object (see [`replace_unread`]), not in a text object.
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
-    // placed files that show it.
-    let as_outlines = page_type_elsewhere(no_slots, none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
+    // placed files, patterns' tiles or outlines that show it.
+    let mut page_type_outlined = OutlinedType::default();
+    let (type_shown, compared_with) = ((no_slots, none_shown), (frame.as_ref(), complete));
+    let as_outlines = page_type_elsewhere(type_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere, compared_with, &mut page_type_outlined)?;
     take_type_proportions(&mut doc.setup, texts);
     let template = center;
     let mut notes = warnings;
@@ -857,12 +882,20 @@ pub(super) fn build_weighing(
     read.notes.add_to(&mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
-    let (mut content, reflow, flowed_paths) =
-        slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances, symbols_own_size), &mut notes, made)?;
+    let (mut content, reflow, flowed_paths) = slot_content(
+        &infos,
+        (&stories, made),
+        (template, to_doc),
+        own,
+        ([&shown, &hidden], &instances, symbols_own_size),
+        &mut notes,
+        MAX_LINE_WORK,
+    )?;
     *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows any, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows type).
-    let reflow = reflow || (!symbol_shown.is_empty() && (none_shown || shown.is_empty()));
+    // Type of the page that the layers have as outlines differs from them as type laid out again does.
+    let reflow = reflow || (!symbol_shown.is_empty() && (none_shown || shown.is_empty())) || !page_type_outlined.objects.is_empty();
     // The glyphs left out with the rest of the page's art, and how many text objects take type of
     // the page right next to them (not counted past `MAX_PAIRS` comparisons).
     let compared = lone.len().saturating_mul(shown.iter().chain(&hidden).map(Vec::len).sum());
@@ -896,10 +929,15 @@ pub(super) fn build_weighing(
     let threads = threads_of(&made);
     let threaded_frames: BTreeSet<NodeId> = threads.iter().flat_map(|(_, ids)| ids.iter().copied()).collect();
     if !unread.is_empty() {
-        let Some(frame) = frame.as_ref() else { return Err(unread_error(&unread)) };
-        unfilled.check(&doc)?;
+        let Some(frame) = frame.as_ref() else { return Err(ai::unread_error(unread.iter().flat_map(|(_, kinds)| kinds))) };
+        let file_boxes = unfilled.check(&doc)?;
         let mut copied = BTreeSet::new();
         let kinds = replace_unread(&mut doc, frame, &unread, &unread_elsewhere, &held_frames(&infos, &stories, &threads), &mut copied)?;
+        // A placed file beside a symbol left out can be drawn outside its group's box: the art there must
+        // have come in with the group.
+        if leaves_page_art(frame, &file_boxes, &doc.artboards, &copied, MAX_OWNER_CHECKS) {
+            return Err(why(outlined).into());
+        }
         // With the text objects filled, the page art chosen can differ from the first try's: the
         // page's type set aside for it must be in it. Type drawn by layer text or symbol instances
         // stays with that art.
@@ -914,12 +952,12 @@ pub(super) fn build_weighing(
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
     let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
-    note_unwrapped(resolve_text_wrap(&mut doc)?, &mut notes);
+    note_unwrapped(resolve_wrap_around_blends(&typed_blends, &filled, &mut doc, &bindings, &xml_ids, [&text_looks, &looks_beside])?, &mut notes);
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
-    // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
-    // other live envelopes, one opens live only where the layers with it draw as the page.
+    // Waiting envelopes keep their drawn art unless the layers have a page for comparison or
+    // a previous comparison identified envelopes that can open live without a page.
     let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
@@ -955,9 +993,8 @@ pub(super) fn build_weighing(
     if as_outlines > 0 {
         notes.push(format!("{as_outlines} {PAGE_TYPE_AS_OUTLINES}"));
     }
-    if !hidden_unread.is_empty() {
-        notes.push(format!("{ART_LEFT_OUT} ({}), left out of them", few(hidden_unread)));
-    }
+    notes.extend(shown_art_note(&doc, left_out_kinds)?);
+    notes.extend(hidden_art_note(hidden_unread));
     match frame {
         Some(frame) => {
             let documents = placed_pages.iter().map(|p| p.id).chain(placed_eps.iter().map(|p| p.id)).collect();
@@ -965,6 +1002,7 @@ pub(super) fn build_weighing(
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             restyled.extend(instance_boxes(&doc, &restyled_instances, frame.non_printing));
             view.restyled(&restyled, frame.rect);
+            view.outlined(&page_type_outlined.areas, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
             // text object at the first placement may not cover it at the other.
@@ -1019,6 +1057,7 @@ pub(super) fn build_weighing(
                             // keeps its drawn art, and that is tried again.
                             None => {
                                 shown.extend(symbol_shown);
+                                shown.extend(page_type_outlined.objects);
                                 let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                                 let Some((kept, unseen, kept_notes, typed)) = found else {
                                     *visual_mismatch = true;
@@ -1037,29 +1076,30 @@ pub(super) fn build_weighing(
         }
         None => unmark(&mut doc.layers, true, true, false, &mut vec![]),
     }
+    let wrapped_as_live = typed_blends.wraps_as_live(&doc);
     let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
     // Before a graph variable binds a graph, which may be plain art after all, and before the document is
     // scaled: a graph's data keeps the file's units.
     ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
-    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
+    let redirected = [&text_looks, &retyped_ids, &looks_beside];
+    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, redirected);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
+    wrap_around_settled(wrapped_as_live, &mut doc, &mut notes)?;
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
     let gone = bound.iter().filter(|b| !is_bound(&doc, b)).count();
     notes.extend(ai::bindings_note(skipped + gone));
-    if settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps) {
-        *page_inks = true;
-        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-            notes.push(ai::LINKED_PREVIEWS.to_string());
-        }
-    }
+    settle_placed(&mut doc, &placed_elsewhere, &placed_pages, &placed_eps);
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
-    if small.is_some() {
-        scale_read_document(&mut doc, unit, styles_read, symbols_own_size, &mut notes);
+    // The graphic styles read from the file are drawn in its units too.
+    let enlarged = if small.is_some() || (visible.is_none() && unit != 1.0) {
+        let type_made = made.iter().chain(&mask_type.made).map(|(_, _, id)| *id).collect();
+        scale_read_document(&mut doc, unit, styles_read, symbols_own_size, &type_made, &mut notes)
     } else {
         // Once more for the note: art the page chose instead may take more of the limit.
         note_unwrapped(relayout_stored(&mut doc), &mut notes);
-    }
+        HashSet::new()
+    };
     if let Some(texts) = texts {
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
@@ -1067,28 +1107,33 @@ pub(super) fn build_weighing(
         let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)?, &**t))
+            Some((*id, read.own_scale(*story, *frame)?, &**t))
         });
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
-        let kept = kept.chain(in_masks.iter().copied());
-        // The type of symbols and of patterns' tiles is made without the art's scale, which the styles are
-        // defined at.
+        let (large, as_read): (Vec<_>, Vec<_>) = kept.chain(in_masks).partition(|(id, ..)| enlarged.contains(id));
+        // The symbols' type is made at their own scale and that of patterns' tiles without one, and the
+        // styles are defined at the art's. On a large canvas VectorCraft wrote, whose symbols are at
+        // their own size, the styles are in the units of the canvas whatever type in a symbol they set.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+        let styles_of_symbols = !(symbols_own_size && canvas_scale != 1.0);
+        let in_symbols = symbol_made.iter().filter(|_| styles_of_symbols).filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)?, &**t))
+            Some((read.own_scale(*story, *frame)? * symbol_scale, &**t))
         });
         let in_tiles = tile_type.in_tiles(&doc, &read);
-        let unscaled = in_symbols.chain(in_tiles.iter().copied()).map(|(own, t)| (own / scale, t));
-        let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(unscaled.clone()), true);
-        let own_scales = crate::import::ate::linked_own_scales(kept.chain(unscaled), false);
+        let unscaled = in_symbols.chain(in_tiles.into_iter().map(|(_, own, t)| (own, t))).map(|(own, t)| (own / scale, t));
+        let as_read: Vec<_> = as_read.into_iter().map(|(_, own, t)| (own, t)).chain(unscaled).collect();
+        let large: Vec<_> = large.into_iter().map(|(_, own, t)| (own, t)).collect();
+        let [character_scales, own_scales] = [true, false].map(|character| scales_of_styles(&as_read, &large, unit, character));
+        let kept = [true, false].map(|character| styles_as_read(&as_read, &large, character));
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
-        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
+        doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked, symbols_own_size, &mut notes).into();
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
-        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked).into();
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
+        tidy_scaled_styles(&mut doc, unlinked, &kept);
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -1099,7 +1144,45 @@ pub(super) fn build_weighing(
     doc.prune_assets();
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
+    doc.large_canvas |= canvas_scale != 1.0;
+    // The page may have given the artboard after the reader centered the drawing area.
+    doc.recenter_canvas();
     Ok((doc, notes))
+}
+
+/// The scales the text styles are defined at for the type in them ([`linked_own_scales`]), type given
+/// with its own scale: `as_read` has the lengths of the data, and `large` took the scale `unit` of the
+/// document into its lengths ([`enlarged_type`]), which decides over the other type of a style.
+fn scales_of_styles(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)], unit: f64, character: bool) -> HashMap<String, f64> {
+    let mut scales = linked_own_scales(as_read.iter().copied(), character);
+    scales.extend(linked_own_scales(large.iter().copied(), character).into_iter().map(|(name, own)| (name, own * unit)));
+    scales
+}
+
+/// The names of the text styles (`character` or paragraph) that only type of `as_read` has, whose
+/// lengths are not rounded, and no type of `large` ([`scales_of_styles`]). The Normal styles aren't
+/// among them: they are at the document's size, whatever type is in them.
+fn styles_as_read(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)], character: bool) -> HashSet<String> {
+    let names = |type_of: &[(f64, &TextObject)]| linked_own_scales(type_of.iter().copied(), character).into_keys().collect::<HashSet<_>>();
+    let (mut kept, rounded) = (names(as_read), names(large));
+    kept.retain(|name| !rounded.contains(name) && ![NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE].contains(&name.as_str()));
+    kept
+}
+
+/// The text styles of `doc`, defined at `scale` ([`unlinked_scale`]), without the noise of the
+/// multiplication in their lengths ([`tidy_style_lengths`]). Styles at the data's own size stay as
+/// they were read, and so do the character and the paragraph styles named in `kept`
+/// ([`styles_as_read`]), which match the lengths of their type.
+fn tidy_scaled_styles(doc: &mut Document, scale: f64, [characters, paragraphs]: &[HashSet<String>; 2]) {
+    if scale == 1.0 {
+        return;
+    }
+    let char_styles = doc.char_styles.iter_mut().filter(|style| !characters.contains(&style.name));
+    let para_styles = doc.para_styles.iter_mut().filter(|style| !paragraphs.contains(&style.name));
+    for style in char_styles.chain(para_styles) {
+        tidy_style_lengths(&mut style.attrs);
+        tidy_style_lengths(&mut style.char_attrs);
+    }
 }
 
 /// What the reader keeps beside the document that the steps of its blends need.
@@ -1122,8 +1205,7 @@ impl StepsRead<'_> {
     /// The copies `copies` in `doc` ([`ai::StepRoom::copies`]) of the images of placed files are of those
     /// files too. An included EPS file is where its image is: `before` has where the images were
     /// ([`Self::eps_places`]), and Align to Path can have turned a key about its center. A copy whose image
-    /// has no size stays a linked image. An image variable binds one object, the key's: the copies of a
-    /// bound image are placed documents all the same.
+    /// has no size stays a linked image.
     fn follow(&mut self, doc: &Document, before: &std::collections::HashMap<NodeId, Affine>, copies: &[(NodeId, NodeId)]) {
         let pages = ai::for_copies(copies, &self.pages.iter().map(|page| (page.id, *page)).collect());
         self.pages.extend(pages.into_iter().map(|(id, page)| ai::PlacedPage { id, ..page }));
@@ -1287,18 +1369,52 @@ pub(crate) fn waiting_art<'a>(warped: &'a mut ai::WarpedType, envelopes_drawn: &
     warped.waiting_art().chain(envelopes_drawn.iter_mut().map(|(_, art)| art))
 }
 
+/// The one object that the part `part` of a blend became: the text object of a text slot, unless it
+/// became several or that text object with others, or the part itself.
+fn object_of(part: NodeId, filled: &std::collections::HashMap<NodeId, Filled>) -> Option<NodeId> {
+    match filled.get(&part) {
+        Some(f) if f.text != f.objects => None,
+        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
+        None => Some(part),
+    }
+}
+
 /// Make the blends of type of `doc` live where they come out as their drawn steps
 /// ([`ai::TypedBlends::settle`]), which are what was compared with the page, with a note when
 /// one keeps its steps. A key object that is a text slot is the one text object the slot became.
 fn settle_typed_blends(blends: ai::TypedBlends, doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>, notes: &mut Vec<String>) {
-    let part_of = |slot: NodeId| match filled.get(&slot) {
-        Some(f) if f.text != f.objects => None,
-        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
-        None => Some(slot),
-    };
-    if blends.settle(doc, part_of) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+    if blends.settle(doc, |part| object_of(part, filled)) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
         notes.push(ai::BLEND_DRAWN.to_string());
     }
+}
+
+/// Once the blends have settled, lay out the area type that wrapped around their drawn steps as around
+/// live blends (`wrapped_as_live`, [`ai::TypedBlends::wraps_as_live`]) around what they became. Fails as
+/// [`resolve_text_wrap`] does, for the outlines of the drawn steps that stay.
+fn wrap_around_settled(wrapped_as_live: bool, doc: &mut Document, notes: &mut Vec<String>) -> Result<(), String> {
+    if wrapped_as_live {
+        note_unwrapped(resolve_text_wrap(doc)?, notes);
+    }
+    Ok(())
+}
+
+/// [`resolve_text_wrap`] with the drawn steps of the blends that wait as the live blends they are to
+/// become ([`ai::TypedBlends::wrap_as_live`]), so that type is laid out the same around blends of paths,
+/// which are live by then, and blends of type. Blends in layers that are too deep keep their drawn
+/// steps.
+fn resolve_wrap_around_blends(
+    blends: &ai::TypedBlends,
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    doc: &mut Document,
+    bindings: &[ai::BindingRef],
+    ids: &HashMap<String, Option<NodeId>>,
+    [text_looks, looks_beside]: [&HashMap<NodeId, NodeId>; 2],
+) -> Result<bool, String> {
+    if has_wraps(doc) && !blends.is_empty() && !doc.layers_too_deep() {
+        let (_, bound) = variable_binding_targets(doc, bindings, ids, filled, [text_looks, &HashMap::new(), looks_beside]);
+        blends.wrap_as_live(doc, bound.into_iter().flat_map(|(targets, _)| targets), |part| object_of(part, filled));
+    }
+    resolve_text_wrap(doc)
 }
 
 /// The stories that flow from a frame that only a blend's key object holds into a later frame outside
@@ -1391,6 +1507,22 @@ fn blends_left_waiting(
     ai::TypedBlends::default()
 }
 
+/// The objects on the layers of `doc` that `ids` names, that the text slots `filled` became, or that a live
+/// envelope holds in their place (`retyped`), by id. All of them are looked up in one walk of the layers.
+fn objects_on_layers<'a, 'f>(
+    doc: &'a Document,
+    mut ids: HashSet<NodeId>,
+    filled: impl Iterator<Item = &'f Filled>,
+    retyped: &HashMap<NodeId, NodeId>,
+) -> HashMap<NodeId, &'a Node> {
+    for id in filled.flat_map(|f| f.objects.iter().chain(&f.text)) {
+        ids.insert(*id);
+        ids.extend(retyped.get(id));
+    }
+    let paths = doc.index_paths(ids);
+    paths.into_iter().filter_map(|(id, path)| Some((id, doc.node_at(&path)?))).collect()
+}
+
 /// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
 /// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
 /// for it. `layers` and `symbols` have what each text slot of the layers and of the symbols' art
@@ -1409,7 +1541,9 @@ fn plain_type_note(
     let in_symbols = symbol_objects(doc);
     let in_masks = masks.objects_with(left.iter().map(|t| t.slot), doc);
     let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot)).or_else(|| masks.filled.get(slot));
-    let object = |id: &NodeId| in_symbols.get(id).or_else(|| in_masks.get(id)).copied().or_else(|| doc.node(*id));
+    let slots = left.iter().flat_map(|t| std::iter::once(&t.slot).chain(&t.beside)).filter_map(|slot| layers.get(slot));
+    let on_layers = objects_on_layers(doc, HashSet::new(), slots, retyped);
+    let object = |id: &NodeId| in_symbols.get(id).or_else(|| in_masks.get(id)).or_else(|| on_layers.get(id)).copied();
     let type_of = |id: &NodeId| object(id).filter(|n| matches!(n.kind, NodeKind::Text(_)));
     let types = |f: &Filled| -> Vec<&Node> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
     let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
@@ -1430,7 +1564,7 @@ fn plain_type_note(
 /// `Some(false)` when every fill and stroke is hidden or fully transparent, or in an object that is.
 /// The paints of type are its object's, its frame's and its characters'. An object other than type, a
 /// path, a compound path or a group shows. `n`'s own visibility and opacity don't count.
-fn paint_shows(n: &Node) -> Option<bool> {
+pub(super) fn paint_shows(n: &Node) -> Option<bool> {
     let shows = |a: &Appearance| a.items.iter().filter(|i| !i.paint().is_none()).map(|i| i.visible() && i.opacity() > 0.0).max();
     let inside = match (&n.kind, n.children()) {
         (NodeKind::Text(t), _) => {
@@ -1508,24 +1642,17 @@ fn assets_follow(doc: &mut Document, retyped: &std::collections::HashMap<NodeId,
 
 /// The linked images of `pages` and included `eps` still in `doc`, opacity-mask art and their copies
 /// ([`placed_image`]) included, as placed documents of their page and box. PDF pages keep their previews,
-/// and EPS files keep their included bytes. An image bound to an image variable, and its copies, stay linked
-/// images, the object an image variable binds. Returns whether an included EPS file stays a linked image that
-/// way, showing its preview.
-pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
+/// and EPS files keep their included bytes. An object keeps its id, so the variables bound to the image
+/// drive the placed document.
+pub(in crate::import) fn placed_documents(doc: &mut Document, pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) {
     if pages.is_empty() && eps.is_empty() {
-        return false;
+        return;
     }
-    let vars = &doc.variables;
-    let image_bound = |id: &NodeId| {
-        vars.bindings.get(id).is_some_and(|names| names.iter().any(|v| vars.variable(v).is_some_and(|v| v.kind == VariableKind::Image)))
-    };
-    let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, *p)).collect();
-    let previews = eps.iter().any(|p| image_bound(&p.id));
-    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().filter(|p| !image_bound(&p.id)).map(|p| (p.id, p)).collect();
+    let pages: std::collections::HashMap<NodeId, ai::PlacedPage> = pages.iter().map(|p| (p.id, *p)).collect();
+    let eps: std::collections::HashMap<NodeId, &ai::PlacedEps> = eps.iter().map(|p| (p.id, p)).collect();
     for layer in &mut doc.layers {
         to_placed_documents(Arc::make_mut(layer), &pages, &eps, &mut doc.images);
     }
-    previews
 }
 
 /// [`placed_documents`] in `n` and everything in it.
@@ -1580,8 +1707,9 @@ fn to_placed_documents(
 /// place of the type: the group is what is hidden or shown. A text variable binds, where that
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
-/// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// as a live envelope's type ([`settle_warped_type`]). A visibility variable also binds the look beside
+/// a text object that shares no group with it (the third map, by slot). An object is bound when it is
+/// of the variable's kind: type for a text variable, a linked file for an image variable, a graph that
 /// came in with its data for a graph variable, any object or layer for a visibility variable.
 /// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
 /// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
@@ -1593,14 +1721,39 @@ fn bind_variables<'a>(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
-    redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
+    redirected: [&std::collections::HashMap<NodeId, NodeId>; 3],
 ) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
-    let [text_looks, retyped] = redirected;
-    let mut skipped = skipped;
+    let (unmatched, mut bound) = variable_binding_targets(doc, bindings, ids, filled, redirected);
+    for (targets, variable) in &bound {
+        for id in targets {
+            doc.variables.bind(*id, variable);
+        }
+    }
+    bound.retain(|b| is_bound(doc, b));
+    (skipped + unmatched, bound)
+}
+
+/// Select the objects that each variable binds in the document as it stands.
+fn variable_binding_targets<'a>(
+    doc: &Document,
+    bindings: &'a [ai::BindingRef],
+    ids: &HashMap<String, Option<NodeId>>,
+    filled: &HashMap<NodeId, Filled>,
+    [text_looks, retyped, looks_beside]: [&HashMap<NodeId, NodeId>; 3],
+) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
+    let mut skipped = 0;
     let mut bound = vec![];
+    let target_of = |b: &ai::BindingRef| b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+    let mut named: HashSet<NodeId> = bindings.iter().filter_map(target_of).collect();
+    let mut looks: Vec<NodeId> = named.iter().filter_map(|id| text_looks.get(id).copied()).collect();
+    // The look beside is found by the slot or by the look that takes the slot's place.
+    looks.extend(named.iter().chain(&looks).filter_map(|id| looks_beside.get(id).copied()).collect::<Vec<_>>());
+    named.extend(looks);
+    let slots: Vec<&Filled> = named.iter().filter_map(|id| filled.get(id)).collect();
+    let objects = objects_on_layers(doc, named, slots.into_iter(), retyped);
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
-        let target = b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+        let target = target_of(b);
         let target = match kind {
             Some(VariableKind::Visibility) => target.map(|id| text_looks.get(&id).copied().unwrap_or(id)),
             _ => target,
@@ -1609,7 +1762,7 @@ fn bind_variables<'a>(
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
-                    [one] => vec![retyped.get(one).copied().filter(|id| doc.node(*id).is_some()).unwrap_or(*one)],
+                    [one] => vec![retyped.get(one).copied().filter(|id| objects.contains_key(id)).unwrap_or(*one)],
                     _ => vec![],
                 },
                 None => vec![id],
@@ -1617,12 +1770,14 @@ fn bind_variables<'a>(
             _ => vec![],
         };
         // Those still in the document: a part of a slot can have been taken out since.
-        let targets: Vec<NodeId> = targets.into_iter().filter(|id| doc.node(*id).is_some()).collect();
+        let beside = target.filter(|_| kind == Some(VariableKind::Visibility)).and_then(|id| looks_beside.get(&id).copied());
+        let targets: Vec<NodeId> = targets.into_iter().chain(beside).filter(|id| objects.contains_key(id)).collect();
         let fits = |id: &NodeId| {
-            doc.node(*id).is_some_and(|n| match (kind, &n.kind) {
+            objects.get(id).is_some_and(|n| match (kind, &n.kind) {
                 (Some(VariableKind::Visibility), _) => true,
                 (Some(VariableKind::Text), NodeKind::Text(_)) => true,
                 (Some(VariableKind::Image), NodeKind::Image(im)) => im.link.is_some(),
+                (Some(VariableKind::Image), NodeKind::PlacedDocument(_)) => true,
                 (Some(VariableKind::Graph), _) => n.extras().graph.is_some(),
                 _ => false,
             })
@@ -1633,12 +1788,6 @@ fn bind_variables<'a>(
             skipped += 1;
         }
     }
-    for (targets, variable) in &bound {
-        for id in targets {
-            doc.variables.bind(*id, variable);
-        }
-    }
-    bound.retain(|b| is_bound(doc, b));
     (skipped, bound)
 }
 
@@ -1839,6 +1988,13 @@ struct PageArt {
     stateful_ancestor: bool,
 }
 
+impl PageArt {
+    /// Is it inside `area` and not a clipping path?
+    fn is_in(&self, area: Rect) -> bool {
+        !matches!(self.node.kind, NodeKind::Path { clipping: true, .. }) && inside(self.bounds, area)
+    }
+}
+
 const ART_MARGIN: f64 = 1.0;
 
 pub(super) fn inside(art: Rect, bounds: Rect) -> bool {
@@ -1859,7 +2015,7 @@ pub(super) fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
 
 /// Does the page leave out `node`: hidden, at 0% opacity, a layer it doesn't draw ([`on_page`]), or
 /// a guide? `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
-fn undrawn(node: &Node, non_printing: bool) -> bool {
+pub(super) fn undrawn(node: &Node, non_printing: bool) -> bool {
     !node.visible || node.opacity <= 0.0 || !on_page(node, non_printing) || matches!(node.kind, NodeKind::Path { guide: true, .. })
 }
 
@@ -1934,6 +2090,77 @@ fn undrawn_in(doc: &mut Document, node: &Node, non_printing: bool) -> [Vec<Arc<N
     sides
 }
 
+/// The bounds of what the page draws of `node`: the art in it that the page leaves out ([`undrawn_in`])
+/// isn't in them. All of the object's bounds when the page leaves out the object itself or all of its art.
+fn drawn_bounds(node: &Node, symbols: &SymbolBoxes<'_>, non_printing: bool) -> Option<Rect> {
+    let whole = || node.visual_bounds_with(symbols);
+    if undrawn(node, non_printing) {
+        return whole();
+    }
+    let Some(drawn) = without_left_out(node, non_printing, false).filter(holds_drawn_art) else { return whole() };
+    drawn.visual_bounds_with(symbols).or_else(whole)
+}
+
+/// Does the group or layer `node` hold an object other than its clipping path, or a clipping path
+/// that draws on its own?
+fn holds_drawn_art(node: &Node) -> bool {
+    let clips = usize::from(node.clips());
+    let draws = |(i, child): (usize, &Arc<Node>)| {
+        let art = i >= clips && !child.is_clipping_path();
+        art || (child.visible && child.opacity > 0.0 && vectorcraft_effects::clip_paints(child))
+    };
+    node.children().is_some_and(|children| children.iter().enumerate().any(draws))
+}
+
+/// Do the fills and strokes of a group or layer paint along its member `node`? They do at 0% opacity too,
+/// but not along a hidden object, a layer the page doesn't draw, a guide, an image or a symbol instance.
+fn takes_container_paint(node: &Node, non_printing: bool) -> bool {
+    let unpainted = matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. });
+    node.visible && on_page(node, non_printing) && !unpainted
+}
+
+/// The group or layer `node` without the art in it that the page leaves out ([`undrawn_in`]), and without
+/// the groups and layers in it that then hold no art. Members at 0% opacity stay where the fills and
+/// strokes of `node`, or of a group or layer around it (`painted`), paint along them, and so does a clipping
+/// group, whose region they paint. `None` when nothing is taken out, for a Shaper group whose bounds leave
+/// its first member out by its place ([`Node::editing_children`]), or when the node's Crop Marks use the
+/// bounds of all its members.
+fn without_left_out(node: &Node, non_printing: bool, painted: bool) -> Option<Node> {
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else { return None };
+    let draws_marks = |e: &vectorcraft_doc::Effect| e.visible && e.id == vectorcraft_effects::CROP_MARKS;
+    if node.extras().shaper.is_some()
+        || vectorcraft_effects::has_crop_marks(node)
+        || node.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(draws_marks))
+    {
+        return None;
+    }
+    let non_printing = non_printing_in(node, non_printing);
+    let clips = usize::from(node.clips());
+    // The paint of a clipping group follows its clipping path, not its members.
+    let painted = clips == 0 && (painted || node.appearance.paints_members());
+    let mut changed = false;
+    let mut kept: Vec<Arc<Node>> = Vec::with_capacity(children.len());
+    for (i, child) in children.iter().enumerate() {
+        let takes_paint = painted && takes_container_paint(child, non_printing);
+        if i < clips || child.is_clipping_path() || (takes_paint && child.clips()) {
+            kept.push(Arc::clone(child));
+        } else if !takes_paint && undrawn(child, non_printing) {
+            changed = true;
+        } else if let Some(drawn) = without_left_out(child, non_printing, painted) {
+            changed = true;
+            kept.extend(holds_drawn_art(&drawn).then(|| Arc::new(drawn)));
+        } else {
+            kept.push(Arc::clone(child));
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut drawn = Node::clone(node);
+    *drawn.children_mut()? = kept;
+    Some(drawn)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many objects [`undrawn_in`] looked at on this thread, one looked at twice counted twice.
@@ -2004,20 +2231,58 @@ fn unpaint(node: &mut Node) {
     }
 }
 
-/// The bounds of what the page draws of `node`, the objects in `unread` left out. Art the page
-/// doesn't draw ([`undrawn`]) has no copy in the page's art. `non_printing` as in [`Frame`] for a
-/// layer ([`non_printing_in`]).
-fn collect_live(node: &Node, unread: &BTreeSet<NodeId>, non_printing: bool, live: &mut Vec<Rect>) {
+/// The bounds of the live objects that the page draws.
+#[derive(Default)]
+struct LiveArt {
+    /// Those of each object without objects in it.
+    objects: Vec<Rect>,
+    /// Those of each object that the page can draw as several, each smaller than it: a symbol instance,
+    /// type, a blend, an object with effects.
+    in_pieces: Vec<Rect>,
+}
+
+impl LiveArt {
+    fn sort(&mut self) {
+        self.objects.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    }
+
+    /// The bounds in `objects`, which are sorted ([`Self::sort`]), whose left edge is in the width of `area`.
+    fn starting_in(&self, area: Rect) -> &[Rect] {
+        let start = self.objects.partition_point(|b| b.x0 < area.x0 - ART_MARGIN);
+        let end = self.objects.partition_point(|b| b.x0 <= area.x1 + ART_MARGIN);
+        &self.objects[start..end.max(start)]
+    }
+
+    /// Is a live object inside `area`?
+    fn is_in(&self, area: Rect) -> bool {
+        self.starting_in(area).iter().any(|b| inside(*b, area))
+    }
+}
+
+/// Can the page draw `node` as several objects that aren't objects in it?
+fn draws_in_pieces(node: &Node) -> bool {
+    let as_read =
+        matches!(node.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Path { .. } | NodeKind::Image(_));
+    !as_read || !node.appearance.effects.is_empty()
+}
+
+/// Adds the bounds of what the page draws of `node` to `live`, the objects in `unread` left out, a symbol
+/// instance's by its symbol's art (`symbols`). Art the page doesn't draw ([`undrawn`]) has no copy in
+/// the page's art. `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId>, non_printing: bool, live: &mut LiveArt) {
     if undrawn(node, non_printing) || unread.contains(&node.id) {
         return;
+    }
+    if draws_in_pieces(node) {
+        live.in_pieces.extend(node.visual_bounds_with(symbols));
     }
     if let Some(children) = node.children() {
         let non_printing = non_printing_in(node, non_printing);
         for child in children {
-            collect_live(child, unread, non_printing, live);
+            collect_live(child, symbols, unread, non_printing, live);
         }
-    } else if let Some(bounds) = node.visual_bounds() {
-        live.push(bounds);
+    } else if let Some(bounds) = node.visual_bounds_with(symbols) {
+        live.objects.push(bounds);
     }
 }
 
@@ -2088,6 +2353,36 @@ pub(super) fn same_ink(have: &Swatch, ink: &Swatch) -> bool {
             have.spot && ink.spot && ColorKey::of(a).near(&ColorKey::of(b))
         }
         _ => false,
+    }
+}
+
+/// Most that a component of an RGB ink's color on the page differs from the swatch's: the page has it
+/// from a tint transform, and the editing data as it is, each rounded to as few as 4 decimals.
+const RGB_INK_ROUNDING: f32 = 1.5e-4;
+
+/// Most that an ink's color on the page differs from the swatch's (CIEDE2000) when the two are in
+/// different color models, which other color settings than the active ones may have converted.
+const CONVERTED_INK_DIFFERENCE: f32 = 5.0;
+
+/// Is `ink`, a spot swatch of the page, the document's spot swatch `have` of its name? A Separation
+/// space names the colorant it prints on (PLRM 3rd ed., §4.8.4), so inks of one name are one ink unless
+/// their colors are apart, as those of a placed file can be. The page has an ink's color as the
+/// alternate color space of its Separation space gives it: for an ink in Lab it is the CMYK or RGB
+/// equivalent, and an ink in RGB can have a CMYK one.
+fn page_shows_ink(have: &Swatch, ink: &Swatch) -> bool {
+    use vectorcraft_color::Color;
+    use vectorcraft_color::cms::delta_e2000;
+
+    if !have.spot || !ink.spot {
+        return false;
+    }
+    let (Some(own), Some(shown)) = (have.paint.color(), ink.paint.color()) else { return false };
+    match (own, shown) {
+        (Color::Rgb { r, g, b }, Color::Rgb { r: shown_r, g: shown_g, b: shown_b }) => {
+            [r - shown_r, g - shown_g, b - shown_b].iter().all(|d| d.abs() <= RGB_INK_ROUNDING)
+        }
+        _ if own.model() == shown.model() => same_ink(have, ink),
+        _ => delta_e2000(own.in_model_separated(shown.model()).to_lab(), shown.to_lab()) <= CONVERTED_INK_DIFFERENCE,
     }
 }
 
@@ -2325,7 +2620,8 @@ fn copy_page_swatches(
             None => doc.swatches.get(i),
         });
         match existing.or(built_in) {
-            Some(existing) if existing == source || same_ink(existing, source) => {}
+            // The art of an ink that the page has in another color model keeps the page's color.
+            Some(existing) if existing == source || page_shows_ink(existing, source) => {}
             // The page's ink takes a default swatch's place. The layers' art links to none: the
             // swatches of the colors it links to are global.
             Some(existing) if source.spot && is_default_swatch(doc, existing) => {
@@ -2375,16 +2671,20 @@ fn page_carries_state(editing: &Node, page: &[&Node]) -> bool {
     opacity && blend && isolate && knockout && appearance
 }
 
-/// The error for unread objects with no page art to use: what isn't read, as the reader names it.
-fn unread_error(unread: &[(NodeId, Vec<String>)]) -> String {
-    let kinds: BTreeSet<&str> = unread.iter().flat_map(|(_, kinds)| kinds.iter().map(String::as_str)).collect();
-    let (ops, other): (Vec<&str>, Vec<&str>) = kinds.into_iter().partition(|k| k.starts_with('`'));
-    let mut list: BTreeSet<String> = other.into_iter().map(String::from).collect();
-    if !ops.is_empty() {
-        list.insert(format!("operators VectorCraft doesn't know ({})", ops.join(", ")));
+/// The note on the art of layers that show that was left out of `doc`, which `kinds` name, if there is
+/// any. An error when the layers of `doc` hold no other art.
+fn shown_art_note(doc: &Document, kinds: Option<BTreeSet<String>>) -> Result<Option<String>, String> {
+    fn hold_art(nodes: &[Arc<Node>]) -> bool {
+        nodes.iter().any(|n| match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => hold_art(children),
+            _ => !n.is_ruler_guide(),
+        })
     }
-    let list: Vec<&str> = list.iter().map(String::as_str).collect();
-    format!("it has {}, which VectorCraft doesn't read from it yet", ai::join_and(&list))
+    let Some(kinds) = kinds.filter(|kinds| !kinds.is_empty()) else { return Ok(None) };
+    if !hold_art(&doc.layers) {
+        return Err(ai::unread_error(kinds.iter()));
+    }
+    Ok(Some(left_out_art_note(kinds)))
 }
 
 /// The outlines of the lines in `lines` that `page` draws in the text objects with the nodes `taken`.
@@ -2422,6 +2722,26 @@ fn outlines_for_strokes(content: &mut [Content], outlines: &LineStrokes) {
     }
 }
 
+/// The other boxes `elsewhere` of placed files, without those of files inside the `unread` objects that hold
+/// some of the page's type `shown` where the layers have text slots (`slots`): the type can be that of a
+/// slot, which is known only once the slots are filled. Where finding them takes more than [`MAX_PAIRS`]
+/// comparisons, no file inside keeps its other box.
+fn boxes_without_slot_type(
+    mut elsewhere: Vec<(NodeId, Rect)>,
+    unread: &[(NodeId, Vec<String>)],
+    slots: bool,
+    shown: &[Vec<Arc<Node>>],
+) -> Vec<(NodeId, Rect)> {
+    if !slots || elsewhere.is_empty() || shown.is_empty() {
+        return elsewhere;
+    }
+    let whole: HashSet<NodeId> = unread.iter().map(|(id, _)| *id).collect();
+    let type_boxes: Vec<Rect> = shown.iter().flatten().filter_map(|n| n.visual_bounds()).collect();
+    let too_many = elsewhere.len().saturating_mul(type_boxes.len()) > MAX_PAIRS;
+    elsewhere.retain(|(id, other)| whole.contains(id) || !(too_many || type_boxes.iter().any(|b| inside(*b, *other))));
+    elsewhere
+}
+
 /// The page's text objects in `shown` that the page objects replacing `doc`'s unread objects hold
 /// (see [`replace_unread`], tried on a copy of `doc` before its text objects are filled), taken out
 /// of `shown`.
@@ -2443,9 +2763,11 @@ fn take_unread_type(
 }
 
 /// The group of `art` that takes the place of `editing`: it has the id, name, visibility, lock, text
-/// wrap options and perspective plane of that object.
+/// wrap options and perspective plane of that object, and what [`Node::stand_in_for`] copies: its
+/// attributes (note, Show Center, URL and data among them), compound shape mode and slice options.
 fn stand_in(editing: &Node, art: Vec<Arc<Node>>) -> Node {
     let mut group = Node::group(editing.id, art);
+    group.stand_in_for(editing);
     group.name = editing.name.clone();
     group.visible = editing.visible;
     group.locked = editing.locked;
@@ -2672,10 +2994,358 @@ fn replace_unread(
     Ok(kinds)
 }
 
+/// A placed file in a group: its id, the box it has there, and another box that its page can be in.
+struct MemberBox {
+    id: NodeId,
+    own: Rect,
+    other: Rect,
+}
+
+/// The box of each placed file that shows in the groups `unread`, with each other box that `elsewhere`
+/// says its page can be in, by the group's id. What a group clips is left out: the page draws it inside
+/// the clipping path alone.
+fn member_boxes(
+    doc: &Document,
+    unread: &[(NodeId, Vec<String>)],
+    elsewhere: &[(NodeId, Rect)],
+    non_printing: bool,
+) -> HashMap<NodeId, Vec<MemberBox>> {
+    fn walk(n: &Node, others: &HashMap<NodeId, Vec<Rect>>, symbols: &SymbolBoxes<'_>, non_printing: bool, out: &mut Vec<MemberBox>) {
+        if n.clipping_path().is_some() {
+            return;
+        }
+        let non_printing = non_printing_in(n, non_printing);
+        for child in n.children().into_iter().flatten().filter(|c| !undrawn(c, non_printing)) {
+            if let Some(boxes) = others.get(&child.id)
+                && let Some(own) = child.visual_bounds_with(symbols)
+            {
+                out.extend(boxes.iter().map(|other| MemberBox { id: child.id, own, other: *other }));
+            }
+            walk(child, others, symbols, non_printing, out);
+        }
+    }
+    if elsewhere.is_empty() {
+        return HashMap::new();
+    }
+    let mut others: HashMap<NodeId, Vec<Rect>> = HashMap::new();
+    for (id, other) in elsewhere {
+        others.entry(*id).or_default().push(*other);
+    }
+    let symbols = doc.symbol_boxes();
+    let mut members = HashMap::new();
+    for (id, _) in unread {
+        let mut found = vec![];
+        if let Some(n) = doc.node(*id) {
+            walk(n, &others, &symbols, non_printing, &mut found);
+        }
+        if !found.is_empty() {
+            members.insert(*id, found);
+        }
+    }
+    members
+}
+
+/// The limit on page art comparisons. Ownership and art fit have separate budgets.
+/// When ownership checks run out, unchecked boxes are skipped.
+/// When art fit checks run out, the remaining boxes count as fit.
+const MAX_OWNER_CHECKS: usize = 1 << 26;
+
+/// The page art of `frame`, each piece moved to its artboard by the shift of its page in `moves`, and the
+/// places of the pieces in the order of their left edges.
+fn page_art(frame: &Frame<'_>, moves: &[Affine]) -> (Vec<PageArt>, Vec<usize>) {
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
+    let mut art = Vec::new();
+    for layer in &frame.page.layers {
+        if layer.visible
+            && let Some(children) = layer.children()
+        {
+            index_page(children, &pages, moves, &frame.lines, &mut art, false);
+        }
+    }
+    let mut by_x: Vec<usize> = (0..art.len()).collect();
+    by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
+    (art, by_x)
+}
+
+/// The places in `by_x`, which indexes art by its left edge, of the art whose left edge is in the width of `area`.
+fn starting_in(area: Rect, art: &[PageArt], by_x: &[usize]) -> std::ops::Range<usize> {
+    let start = by_x.partition_point(|i| art[*i].bounds.x0 < area.x0 - ART_MARGIN);
+    let end = by_x.partition_point(|i| art[*i].bounds.x0 <= area.x1 + ART_MARGIN);
+    start..end.max(start)
+}
+
+/// Returns the page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
+fn page_art_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = &'a PageArt> + 'a {
+    by_x[starting_in(area, art, by_x)].iter().map(move |i| &art[*i]).filter(move |a| a.is_in(area))
+}
+
+/// Takes `checks` from `checks_left`. Returns false, with none left, when there are fewer.
+fn spend(checks_left: &mut usize, checks: usize) -> bool {
+    let left = checks_left.checked_sub(checks);
+    *checks_left = left.unwrap_or(0);
+    left.is_some()
+}
+
+/// Does `wanted` accept a piece of page art inside `area` ([`page_art_in`])? Each piece looked at whose left
+/// edge is in the width of `area`, inside it or not, takes one of `checks_left`. `None` when they run out.
+fn finds_page_art(area: Rect, art: &[PageArt], by_x: &[usize], checks_left: &mut usize, wanted: impl Fn(&PageArt) -> bool) -> Option<bool> {
+    for a in by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]) {
+        if !spend(checks_left, 1) {
+            return None;
+        }
+        if a.is_in(area) && wanted(a) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Returns the bounds of the art that [`page_art_in`] finds.
+fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = Rect> + 'a {
+    page_art_in(area, art, by_x).map(|a| a.bounds)
+}
+
+/// Does the page have art inside one of `areas` that isn't among `copied`, the ids of the page art that
+/// replaced unread objects? Also true when finding out takes more than `checks` comparisons, or when an area is on one
+/// of the `artboards` that has no page.
+fn leaves_page_art(frame: &Frame<'_>, areas: &[Rect], artboards: &[Artboard], copied: &BTreeSet<NodeId>, mut checks: usize) -> bool {
+    if areas.is_empty() {
+        return false;
+    }
+    let pages: Vec<Rect> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    if areas.iter().any(|area| lacks_page(*area, &pages, artboards)) {
+        return true;
+    }
+    let moves: Vec<Affine> = frame.pages.iter().map(|(_, shift)| *shift).collect();
+    let (art, by_x) = page_art(frame, &moves);
+    areas.iter().any(|area| {
+        let Some(left) = checks.checked_sub(starting_in(*area, &art, &by_x).len()) else { return true };
+        checks = left;
+        page_art_in(*area, &art, &by_x).any(|a| !copied.contains(&a.node.id))
+    })
+}
+
+/// Does the group `node` have an object, with paint or without, that isn't [`undrawn`] or one of `files`?
+/// `non_printing` as in [`Frame`] for a layer ([`non_printing_in`]).
+fn draws_besides(node: &Node, files: &BTreeSet<NodeId>, non_printing: bool) -> bool {
+    let non_printing = non_printing_in(node, non_printing);
+    node.children().into_iter().flatten().any(|child| {
+        let skipped = files.contains(&child.id) || child.is_clipping_path() || undrawn(child, non_printing);
+        !skipped && (child.children().is_none() || draws_besides(child, files, non_printing))
+    })
+}
+
+/// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
+/// has some in the other outside the group's `bounds`. A box with an object in `live`, or with page art that
+/// can be a piece of one, is left out, and so is one that takes more comparisons than `checks_left`. → each box
+/// with the id of its file. `by_x`: the places of `art` in the order of their left edges.
+fn with_member_art(
+    bounds: Rect,
+    members: &[MemberBox],
+    (art, by_x): (&[PageArt], &[usize]),
+    live: &LiveArt,
+    checks_left: &mut usize,
+) -> Vec<(NodeId, Rect)> {
+    let missed = |file: &&MemberBox| {
+        !inside(file.other, bounds)
+            && spend(checks_left, live.starting_in(file.other).len())
+            && !live.is_in(file.other)
+            && finds_page_art(file.own, art, by_x, checks_left, |_| true) == Some(false)
+            && finds_page_art(file.other, art, by_x, checks_left, |a| !inside(a.bounds, bounds)) == Some(true)
+            && is_free(file.other, live.in_pieces.iter().copied(), art, by_x, checks_left)
+    };
+    members.iter().filter(missed).map(|file| (file.id, file.other)).collect()
+}
+
+/// The places in `art` of the outermost objects of page `page` inside one of `areas`, clipping paths left out.
+/// `by_x`: the places of `art` in the order of their left edges.
+fn art_in_boxes(areas: &[Rect], page: usize, art: &[PageArt], by_x: &[usize]) -> Vec<usize> {
+    // Store each matching index once and visit the indices in page-art order.
+    let mut places = BTreeSet::new();
+    for area in areas {
+        places.extend(by_x[starting_in(*area, art, by_x)].iter().copied().filter(|i| art[*i].page == page && inside(art[*i].bounds, *area)));
+    }
+    let mut covered_until = 0;
+    let mut outermost = Vec::new();
+    for i in places {
+        if i < covered_until || matches!(art[i].node.kind, NodeKind::Path { clipping: true, .. }) {
+            continue;
+        }
+        covered_until = art[i].end;
+        outermost.push(i);
+    }
+    outermost
+}
+
+/// Picks the other boxes of the placed files of groups whose page art can stand in for the files.
+struct MemberArt<'a> {
+    doc: &'a Document,
+    /// The pages, where the document has them.
+    pages: &'a [Rect],
+    live: &'a LiveArt,
+    art: &'a [PageArt],
+    /// The places of `art` in the order of their left edges.
+    by_x: &'a [usize],
+    /// The boxes that the unread objects can take page art in ([`Self::art_owners`]).
+    owners: &'a [(NodeId, Rect)],
+}
+
+impl MemberArt<'_> {
+    /// Returns the other boxes that can stand in for files in the group `id`, with their file ids.
+    /// It skips boxes that another unread object can use or that fail the art fit checks.
+    /// If `unfit_checks_left` runs out, the remaining boxes are used and block other groups as if they fit.
+    fn boxes(&self, id: NodeId, bounds: Rect, members: &[MemberBox], checks_left: &mut usize, unfit_checks_left: &mut usize) -> Vec<(NodeId, Rect)> {
+        let Some(editing) = self.doc.node(id) else { return vec![] };
+        let mut boxes = with_member_art(bounds, members, (self.art, self.by_x), self.live, checks_left);
+        boxes.retain(|(_, area)| {
+            let taken = self.owners.iter().filter(|(owner, _)| *owner != id).map(|(_, b)| *b);
+            page_of_boxes(&[bounds, *area], self.pages, &self.doc.artboards).is_ok() && is_free(*area, taken, self.art, self.by_x, checks_left)
+        });
+        // Without a box, art in the others can lose the ancestor that was taken with it.
+        while !boxes.is_empty() {
+            let areas: Vec<Rect> = std::iter::once(bounds).chain(boxes.iter().map(|(_, area)| *area)).collect();
+            let Some(unfit) = self.unfit(editing, &areas, unfit_checks_left) else { break };
+            let before = boxes.len();
+            boxes.retain(|(_, area)| !unfit.iter().any(|b| inside(*b, *area)));
+            if boxes.len() == before {
+                break;
+            }
+        }
+        boxes
+    }
+
+    /// Returns the bounds of page art that depends on an ancestor or lacks the group's state.
+    /// The boxes are on one page ([`page_of_boxes`]). Returns `None` if the scan exceeds `unfit_checks_left`.
+    fn unfit(&self, editing: &Node, areas: &[Rect], unfit_checks_left: &mut usize) -> Option<Vec<Rect>> {
+        let page = page_for(*areas.first()?, self.pages);
+        let near = areas.iter().map(|area| starting_in(*area, self.art, self.by_x).len()).sum();
+        let left = unfit_checks_left.checked_sub(near);
+        *unfit_checks_left = left.unwrap_or(0);
+        let left = left?;
+        let places = art_in_boxes(areas, page, self.art, self.by_x);
+        let art = places.iter().map(|&i| &self.art[i]);
+        let unfit: Vec<Rect> = art.filter(|a| a.stateful_ancestor || !page_carries_state(editing, &[a.node.as_ref()])).map(|a| a.bounds).collect();
+        // Each of them is compared with each of the boxes.
+        let left = left.checked_sub(unfit.len().saturating_mul(areas.len()));
+        *unfit_checks_left = left.unwrap_or(0);
+        left.map(|_| unfit)
+    }
+
+    /// Can the page art in the box `area` alone stand in for the unread object `editing`? When `unfit_checks_left`
+    /// runs out, art in the box counts as fit. `None` when finding the art takes more comparisons than `checks_left`.
+    fn fits_alone(&self, editing: &Node, area: Rect, checks_left: &mut usize, unfit_checks_left: &mut usize) -> Option<bool> {
+        let Ok(page) = page_of_boxes(&[area], self.pages, &self.doc.artboards) else { return Some(false) };
+        if !spend(checks_left, self.live.starting_in(area).len()) {
+            return None;
+        }
+        if self.live.is_in(area) || !finds_page_art(area, self.art, self.by_x, checks_left, |a| a.page == page)? {
+            return Some(false);
+        }
+        Some(self.unfit(editing, &[area], unfit_checks_left).is_none_or(|unfit| unfit.is_empty()))
+    }
+
+    /// The boxes that the `unread` objects can take page art in, with their ids: their own `bounds`, and their other
+    /// boxes in `elsewhere` when they can't take any in their own. The boxes of an object that holds no placed files
+    /// (`members`) are left out when their art can't stand in for it. A group that holds some can take the art in its
+    /// own box together with that of their boxes. `None` when finding that out takes more comparisons than
+    /// `checks_left`.
+    fn art_owners(
+        &self,
+        unread: &[(NodeId, Vec<String>)],
+        bounds: &[Option<Rect>],
+        elsewhere: &[(NodeId, Rect)],
+        members: &HashMap<NodeId, Vec<MemberBox>>,
+        checks_left: &mut usize,
+        unfit_checks_left: &mut usize,
+    ) -> Option<Vec<(NodeId, Rect)>> {
+        let mut owners = vec![];
+        // The objects whose other boxes count, with the object where the art there has to fit it alone.
+        let mut moved: HashMap<NodeId, Option<&Node>> = HashMap::new();
+        let with_others: BTreeSet<NodeId> = elsewhere.iter().map(|(id, _)| *id).collect();
+        for ((id, _), own) in unread.iter().zip(bounds) {
+            let Some(own) = *own else { continue };
+            let alone = self.doc.node(*id).filter(|_| !members.contains_key(id));
+            let (owns, moves) = match alone {
+                Some(editing) => {
+                    let fits = self.fits_alone(editing, own, checks_left, unfit_checks_left)?;
+                    (fits, !fits)
+                }
+                None => (true, with_others.contains(id) && !finds_page_art(own, self.art, self.by_x, checks_left, |_| true)?),
+            };
+            if owns {
+                owners.push((*id, own));
+            }
+            if moves {
+                moved.insert(*id, alone);
+            }
+        }
+        for (id, area) in elsewhere {
+            let takes = match moved.get(id) {
+                None => false,
+                Some(None) => true,
+                Some(Some(editing)) => self.fits_alone(editing, *area, checks_left, unfit_checks_left)?,
+            };
+            if takes {
+                owners.push((*id, *area));
+            }
+        }
+        Some(owners)
+    }
+}
+
+/// Is no page art in `area` inside one of `boxes`? Also false when the comparisons take more than
+/// `checks_left`. The page art is looked at only when one of `boxes` overlaps `area`.
+fn is_free(area: Rect, boxes: impl Iterator<Item = Rect>, art: &[PageArt], by_x: &[usize], checks_left: &mut usize) -> bool {
+    let mut near = vec![];
+    for b in boxes {
+        if !spend(checks_left, 1) {
+            return false;
+        }
+        if b.intersect(area).area() > 0.0 {
+            near.push(b);
+        }
+    }
+    if near.is_empty() {
+        return true;
+    }
+    by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]).all(|a| {
+        let inside_area = a.is_in(area);
+        let checks = if inside_area { 1 + near.len() } else { 1 };
+        spend(checks_left, checks) && !(inside_area && near.iter().any(|b| inside(a.bounds, *b)))
+    })
+}
+
+/// Is a part of `area` on one of the `artboards` that none of the `pages` covers?
+fn lacks_page(area: Rect, pages: &[Rect], artboards: &[Artboard]) -> bool {
+    let mut parts = artboards.iter().map(|a| a.rect.intersect(area));
+    parts.any(|part| pages.iter().all(|page| part.area() > page.intersect(part).area().max(0.0)))
+}
+
+/// The one of the `pages` that art in the boxes `areas` is on, or why the page's art can't stand in for it.
+fn page_of_boxes(areas: &[Rect], pages: &[Rect], artboards: &[Artboard]) -> Result<usize, &'static str> {
+    let on = areas.first().map_or(0, |area| page_for(*area, pages));
+    for area in areas {
+        // Each page has its own copy of art across artboards: one page's art can't stand in for it.
+        if page_for(*area, pages) != on || pages.iter().filter(|page| page.intersect(*area).area() > 0.0).count() > 1 {
+            return Err("an unread object lies on more than one artboard");
+        }
+        // An artboard that has no page (a PDF part saved with some of the artboards) has no art
+        // on the page for the object's part on it.
+        if let Some(page) = pages.get(on)
+            && lacks_page(*area, std::slice::from_ref(page), artboards)
+        {
+            return Err("an unread object lies on an artboard that has no page");
+        }
+    }
+    Ok(on)
+}
+
 /// Replace each of the top-level objects `unread` with painted page objects inside its readable
-/// bounds. The art in a group that the page leaves out ([`undrawn_in`]) stays in the group that
-/// replaces it. `copied` gets the ids of the copied page nodes. → the kinds of objects with their
-/// counts, and the wrap outlines that the replacements may lack.
+/// bounds, those of what the page draws of it ([`drawn_bounds`]), and those of a group with the boxes its
+/// placed files are drawn in ([`with_member_art`]). The art in a group that the page leaves out
+/// ([`undrawn_in`]) stays in the group that replaces it, a frame of threaded type (`threaded_frames`)
+/// too. One that the page's art would take the place of is an error. `copied` gets the ids of the copied
+/// page nodes. → the kinds of objects with their counts, and the wrap outlines that the replacements may lack.
 fn replace_objects(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -2684,8 +3354,10 @@ fn replace_objects(
     threaded_frames: &BTreeSet<NodeId>,
     copied: &mut BTreeSet<NodeId>,
 ) -> Result<(Vec<String>, LostWraps), String> {
-    fn holds_threaded_frame(node: &Node, frames: &BTreeSet<NodeId>) -> bool {
-        frames.contains(&node.id) || node.children().is_some_and(|children| children.iter().any(|child| holds_threaded_frame(child, frames)))
+    /// How many of `frames`, the frames of threaded type, are in `node`.
+    fn count_frames(node: &Node, frames: &BTreeSet<NodeId>) -> usize {
+        let held = node.children().into_iter().flatten().map(|child| count_frames(child, frames)).sum::<usize>();
+        held + usize::from(frames.contains(&node.id))
     }
     fn subtree(node: &Node, ids: &mut BTreeSet<NodeId>) {
         ids.insert(node.id);
@@ -2695,31 +3367,45 @@ fn replace_objects(
     }
 
     let unread_ids: BTreeSet<NodeId> = unread.iter().map(|(id, _)| *id).collect();
-    let mut live = Vec::new();
-    for layer in &doc.layers {
-        collect_live(layer, &unread_ids, frame.non_printing, &mut live);
-    }
-    live.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let mut live = LiveArt::default();
+    let unread_bounds: Vec<Option<Rect>> = {
+        let symbols = doc.symbol_boxes();
+        for layer in &doc.layers {
+            collect_live(layer, &symbols, &unread_ids, frame.non_printing, &mut live);
+        }
+        unread.iter().map(|(id, _)| doc.node(*id).and_then(|n| drawn_bounds(n, &symbols, frame.non_printing))).collect()
+    };
+    live.sort();
 
-    let source_pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
     let moves: Vec<Affine> = frame.pages.iter().map(|(_, shift)| *shift).collect();
     let destination_pages: Vec<Rect> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
-    let mut art = Vec::new();
-    for layer in &frame.page.layers {
-        if layer.visible
-            && let Some(children) = layer.children()
-        {
-            index_page(children, &source_pages, &moves, &frame.lines, &mut art, false);
-        }
-    }
-    let mut by_x: Vec<usize> = (0..art.len()).collect();
-    by_x.sort_by(|a, b| art[*a].bounds.x0.total_cmp(&art[*b].bounds.x0));
+    let (art, by_x) = page_art(frame, &moves);
+    let members = member_boxes(doc, unread, elsewhere, frame.non_printing);
     let mut claimed = std::collections::BTreeMap::<usize, usize>::new();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let mut resources = PageResources::new(frame.page);
     let mut lost_wraps = LostWraps::default();
-    for (id, kinds) in unread {
-        let Some((bounds, editing)) = doc.node(*id).and_then(|n| n.visual_bounds().map(|b| (b, n.clone()))) else {
+    let mut checks_left = MAX_OWNER_CHECKS;
+    let mut unfit_checks_left = MAX_OWNER_CHECKS;
+    // The boxes with art that can stand in for the placed files of each group, by the group's id.
+    let mut member_art: Vec<(NodeId, Vec<(NodeId, Rect)>)> = vec![];
+    let page_boxes = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
+    // Without all the owners, art that another object can use could be taken: no group gets other boxes then.
+    if !members.is_empty()
+        && let Some(owners) = page_boxes.art_owners(unread, &unread_bounds, elsewhere, &members, &mut checks_left, &mut unfit_checks_left)
+    {
+        let stand_ins = MemberArt { owners: &owners, ..page_boxes };
+        for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
+            if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
+                let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
+                if !others.is_empty() {
+                    member_art.push((*id, others));
+                }
+            }
+        }
+    }
+    for ((id, kinds), bounds) in unread.iter().zip(&unread_bounds) {
+        let Some((bounds, editing)) = (*bounds).zip(doc.node(*id).cloned()) else {
             return Err("an unread object has no readable bounds".into());
         };
         if !bounds.area().is_finite() || bounds.area() <= 0.0 {
@@ -2729,44 +3415,38 @@ fn replace_objects(
         let mut page = 0;
         let mut moved = false;
         let mut first_rejection = None;
-        'candidate: for candidate in std::iter::once(bounds).chain(elsewhere.iter().filter(|(other, _)| *other == *id).map(|(_, b)| *b)) {
-            let live_start = live.partition_point(|b| b.x0 < candidate.x0 - ART_MARGIN);
-            let live_end = live.partition_point(|b| b.x0 <= candidate.x1 + ART_MARGIN);
-            if live[live_start..live_end].iter().any(|art| inside(*art, candidate)) {
+        let mut with_files = vec![bounds];
+        if let Some((_, others)) = member_art.iter().find(|(group, _)| group == id) {
+            let mut others = others.clone();
+            others.retain(|(_, area)| {
+                let taken = member_art.iter().filter(|(group, _)| group != id).flat_map(|(_, files)| files.iter().map(|(_, b)| *b));
+                is_free(*area, taken, &art, &by_x, &mut checks_left)
+            });
+            // Without page art in the group's own box, its objects that the page art doesn't stand in for would be lost.
+            let found: BTreeSet<NodeId> = others.iter().map(|(file, _)| *file).collect();
+            if page_art_bounds_in(bounds, &art, &by_x).next().is_some() || !draws_besides(&editing, &found, frame.non_printing) {
+                with_files.extend(others.into_iter().map(|(_, area)| area));
+            }
+        }
+        // The group's own box alone is next, for when the page art of its files' boxes can't stand in for it.
+        let with_files = Some(with_files).filter(|areas| areas.len() > 1);
+        let others = elsewhere.iter().filter(|(other, _)| *other == *id).map(|(_, b)| vec![*b]);
+        for candidate in with_files.into_iter().chain(std::iter::once(vec![bounds])).chain(others) {
+            if candidate.iter().any(|area| live.is_in(*area)) {
                 first_rejection.get_or_insert("an unread object's bounds also contain live art");
                 continue;
             }
-            // Each page has its own copy of art across artboards: one page's art can't stand in for it.
-            if destination_pages.iter().filter(|page| page.intersect(candidate).area() > 0.0).count() > 1 {
-                first_rejection.get_or_insert("an unread object lies on more than one artboard");
-                continue;
-            }
-            let candidate_page = page_for(candidate, &destination_pages);
-            // An artboard that has no page (a PDF part saved with some of the artboards) has no art
-            // on the page for the object's part on it.
-            if let Some(page) = destination_pages.get(candidate_page)
-                && doc.artboards.iter().map(|a| a.rect.intersect(candidate)).any(|part| part.area() > page.intersect(part).area().max(0.0))
-            {
-                first_rejection.get_or_insert("an unread object lies on an artboard that has no page");
-                continue;
-            }
-            let start = by_x.partition_point(|i| art[*i].bounds.x0 < candidate.x0 - ART_MARGIN);
-            let end = by_x.partition_point(|i| art[*i].bounds.x0 <= candidate.x1 + ART_MARGIN);
-            let mut candidates: Vec<usize> =
-                by_x[start..end].iter().copied().filter(|i| art[*i].page == candidate_page && inside(art[*i].bounds, candidate)).collect();
-            candidates.sort_unstable();
-            let mut covered_until = 0;
-            let mut candidate_selected = Vec::new();
-            for i in candidates {
-                if i < covered_until || matches!(art[i].node.kind, NodeKind::Path { clipping: true, .. }) {
+            let candidate_page = match page_of_boxes(&candidate, &destination_pages, &doc.artboards) {
+                Ok(page) => page,
+                Err(why) => {
+                    first_rejection.get_or_insert(why);
                     continue;
                 }
-                if art[i].stateful_ancestor {
-                    first_rejection.get_or_insert("an unread object's page art depends on a clipping or appearance ancestor");
-                    continue 'candidate;
-                }
-                covered_until = art[i].end;
-                candidate_selected.push(i);
+            };
+            let candidate_selected = art_in_boxes(&candidate, candidate_page, &art, &by_x);
+            if candidate_selected.iter().any(|&i| art[i].stateful_ancestor) {
+                first_rejection.get_or_insert("an unread object's page art depends on a clipping or appearance ancestor");
+                continue;
             }
             if !candidate_selected.is_empty()
                 && !page_carries_state(&editing, &candidate_selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())
@@ -2781,18 +3461,19 @@ fn replace_objects(
             if !candidate_selected.is_empty() {
                 selected = candidate_selected;
                 page = candidate_page;
-                moved = candidate != bounds;
+                moved = candidate != [bounds];
                 break;
             }
         }
         if selected.is_empty() {
             return Err(first_rejection.unwrap_or("an unread object's page art wasn't found in its bounds").into());
         }
-        if holds_threaded_frame(&editing, threaded_frames) {
+        let [mut found, over] = undrawn_in(doc, &editing, frame.non_printing);
+        let staying: usize = found.iter().chain(&over).map(|n| count_frames(n, threaded_frames)).sum();
+        if count_frames(&editing, threaded_frames) > staying {
             return Err("an unread object holds a frame of threaded type".into());
         }
         copy_page_resources(doc, &mut resources, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
-        let [mut found, over] = undrawn_in(doc, &editing, frame.non_printing);
         for &i in &selected {
             let mut copy = Node::clone(&art[i].node);
             if let Some(shift) = moves.get(page) {
@@ -2815,11 +3496,16 @@ fn replace_objects(
     Ok((counts.into_iter().map(|(kind, count)| format!("{kind} ({count})")).collect(), lost_wraps))
 }
 
-/// Most objects of the layers that come in as the page's art where they draw differently from it.
+/// Most objects of the layers that come in as the page's art where they draw differently from it, or
+/// that stay shown though the page leaves them out, and most weighed at a time to find those.
 const MAX_DIFFERING: usize = 64;
 
+/// Most times that objects of the same bounds are weighed one by one to find the one that the page
+/// leaves out. Each time draws the layers once or twice.
+const MAX_TIED_ROUNDS: usize = 8;
+
 /// Most pairs of a patch where the layers and the page differ and a top-level object that may hold
-/// it, weighed to find the objects that come in as the page's art.
+/// it, weighed to find the objects that come in as the page's art or that the page leaves out.
 const MAX_PATCH_PAIRS: usize = 4_000_000;
 
 /// The layers as read and at the placed files' other placement (each with its count of text
@@ -2847,12 +3533,15 @@ fn closer_first<T>(
 /// one of them draws), with each of its top-level objects that holds such a difference replaced by the
 /// page's art in its bounds, when that makes the two look alike → the document and its notes: the
 /// comparison's, and how many objects were replaced on each layer (by name, in the layers' order).
-/// `None` when only edges or type differ, a difference lies outside every object, more than half
-/// of the objects (or more than [`MAX_DIFFERING`]) hold one, one of them holds a wrap object, or
-/// type other than what the page leaves out of a group (which stays in it, [`undrawn_in`]), the
-/// page's art can't replace one of them ([`replace_objects`]), the page's type of a text object that
-/// stays is copied into a replacement, or the two still differ. `shown` is the page's type drawn by
-/// the layers' shown text objects and symbol instances. `reflow` as in [`PageView::difference`].
+/// `None` when only edges or type differ, a difference can't be given to an object
+/// ([`differing_objects`]), more than half of the objects (or more than [`MAX_DIFFERING`]) hold one,
+/// one of them holds a wrap object, or type other than what the page leaves out of a group (which
+/// stays in it, [`undrawn_in`]), the page's art can't replace one of them ([`replace_objects`]), the
+/// page's type of a text object that stays is copied into a replacement, or the two still differ.
+/// An object that the page leaves out ([`left_out_of_page`]) stays as it is, shown, when the data
+/// doesn't say which objects are hidden: it is hidden while the two are compared, and the notes count
+/// it too. `shown` is the page's type drawn by the layers' shown text objects and symbol instances.
+/// `reflow` as in [`PageView::difference`].
 fn keep_differing(
     doc: &Document,
     frame: &Frame<'_>,
@@ -2863,17 +3552,18 @@ fn keep_differing(
 ) -> Option<(Document, Vec<String>)> {
     /// The top-level objects that the page draws (the outermost objects under a layer or
     /// sublayer), none at 0% opacity or in a layer at 0% opacity, with the name of that layer or
-    /// sublayer as the Layers panel shows it and their bounds. `non_printing` as in [`Frame`].
-    fn top_level(nodes: &[Arc<Node>], layer: &str, non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
+    /// sublayer as the Layers panel shows it and their bounds, a symbol instance's by its symbol's
+    /// art (`symbols`). `non_printing` as in [`Frame`].
+    fn top_level(nodes: &[Arc<Node>], symbols: &SymbolBoxes<'_>, layer: &str, non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
         for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && on_page(n, non_printing)) {
             match &n.kind {
                 NodeKind::Layer { .. } => {
                     let name = Some(n.display_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("<{}>", n.kind_label()));
-                    top_level(n.children().map_or(&[], Vec::as_slice), &name, non_printing, out);
+                    top_level(n.children().map_or(&[], Vec::as_slice), symbols, &name, non_printing, out);
                 }
                 NodeKind::Path { guide: true, .. } => {}
                 _ => {
-                    if let Some(b) = n.visual_bounds().filter(|b| b.area().is_finite() && b.area() > 0.0) {
+                    if let Some(b) = n.visual_bounds_with(symbols).filter(|b| b.area().is_finite() && b.area() > 0.0) {
                         out.push((layer.to_string(), n.id, b));
                     }
                 }
@@ -2888,25 +3578,10 @@ fn keep_differing(
         return None;
     }
     let mut objects = vec![];
-    top_level(&doc.layers, "", frame.non_printing, &mut objects);
+    top_level(&doc.layers, &doc.symbol_boxes(), "", frame.non_printing, &mut objects);
     let pages = view.regions(frame.rect);
     objects.retain(|(_, _, b)| pages.iter().any(|page| !b.intersect(*page).is_zero_area()));
-    if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
-        return None;
-    }
-    // Each patch is the smallest object's that holds it.
-    let most = MAX_DIFFERING.min(objects.len() / 2);
-    let mut targets = BTreeSet::new();
-    for region in regions {
-        let (_, id, _) = objects.iter().filter(|(_, _, b)| inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()))?;
-        targets.insert(*id);
-        if targets.len() > most {
-            return None;
-        }
-    }
-    if targets.is_empty() {
-        return None;
-    }
+    let (targets, left_out) = differing_objects(doc, frame, view, &objects, &regions, reflow)?;
     // A replaced wrap object keeps its wrap options ([`stand_in`]), and the area type is wrapped
     // around the page's art that replaces it. An object inside a replaced group can't keep them, so
     // such a group isn't replaced.
@@ -2930,6 +3605,7 @@ fn keep_differing(
         }
     }
     let mut kept = doc.clone();
+    set_shown(&mut kept, &left_out, false);
     let replace: Vec<(NodeId, Vec<String>)> = targets.iter().map(|id| (*id, vec![])).collect();
     let mut copied = BTreeSet::new();
     // Type that moves because the page's art has a smaller outline is left to the comparison below.
@@ -2950,16 +3626,238 @@ fn keep_differing(
         return None;
     }
     resolve_text_wrap(&mut kept).ok()?;
-    let note = compare(frame, view, &kept, reflow).ok()?;
-    let mut layers: Vec<(String, usize)> = vec![];
-    for (layer, _, _) in objects.iter().filter(|(_, id, _)| targets.contains(id)) {
-        match layers.iter_mut().find(|(name, _)| name == layer) {
-            Some((_, count)) => *count += 1,
-            None => layers.push((layer.clone(), 1)),
+    let mut notes: Vec<String> = compare(frame, view, &kept, reflow).ok()?.into_iter().collect();
+    set_shown(&mut kept, &left_out, true);
+    for (what, ids) in [(DREW_DIFFERENTLY, &targets), (SHOWN_NOT_ON_PAGE, &left_out)] {
+        let mut layers: Vec<(&str, usize)> = vec![];
+        for (layer, _, _) in objects.iter().filter(|(_, id, _)| ids.contains(id)) {
+            match layers.iter_mut().find(|(name, _)| name == layer) {
+                Some((_, count)) => *count += 1,
+                None => layers.push((layer.as_str(), 1)),
+            }
+        }
+        if !layers.is_empty() {
+            let layers: Vec<String> = layers.into_iter().map(|(layer, count)| format!("{layer} ({count})")).collect();
+            notes.push(format!("{what}: {}", layers.join(", ")));
         }
     }
-    let layers: Vec<String> = layers.into_iter().map(|(layer, count)| format!("{layer} ({count})")).collect();
-    Some((kept, note.into_iter().chain([format!("{DREW_DIFFERENTLY}: {}", layers.join(", "))]).collect()))
+    Some((kept, notes))
+}
+
+/// The smallest of `objects` that holds `region`, those in `hidden` left out.
+fn smallest_holder<'a>(objects: &'a [(String, NodeId, Rect)], region: Rect, hidden: &BTreeSet<NodeId>) -> Option<&'a (String, NodeId, Rect)> {
+    objects.iter().filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b)).min_by(|a, b| a.2.area().total_cmp(&b.2.area()))
+}
+
+/// Whether two boxes have the same bounds to [`ART_MARGIN`].
+fn same_bounds(a: Rect, b: Rect) -> bool {
+    inside(a, b) && inside(b, a)
+}
+
+/// The smallest of `objects` that holds `region` and the holders that share its bounds to
+/// [`ART_MARGIN`], smallest first, those in `hidden` left out.
+fn tied_holders(objects: &[(String, NodeId, Rect)], region: Rect, hidden: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    let Some((_, _, smallest)) = smallest_holder(objects, region, hidden) else { return vec![] };
+    let mut tied: Vec<(NodeId, f64)> = objects
+        .iter()
+        .filter(|(_, id, b)| !hidden.contains(id) && inside(region, *b) && same_bounds(*b, *smallest))
+        .map(|(_, id, b)| (*id, b.area()))
+        .collect();
+    tied.sort_by(|a, b| a.1.total_cmp(&b.1));
+    tied.into_iter().map(|(id, _)| id).collect()
+}
+
+/// The objects that may be left out of the page where it differs in `regions`: those mostly in a
+/// patch and smaller than its smallest holder, or else its holders ([`tied_holders`]). The smallest
+/// holder of each patch alone when those are more than [`MAX_DIFFERING`]; `None` when the holders
+/// are too.
+fn first_candidates(objects: &[(String, NodeId, Rect)], regions: &[Rect]) -> Option<BTreeSet<NodeId>> {
+    let hidden = BTreeSet::new();
+    let mut candidates = BTreeSet::new();
+    let mut holders = BTreeSet::new();
+    for &region in regions {
+        let outer = smallest_holder(objects, region, &hidden);
+        holders.extend(outer.map(|(_, id, _)| *id));
+        // Touching omitted objects can share a patch inside an unchanged background, and a solid
+        // patch can lose several points at its edges on a large page.
+        let mut inner = objects
+            .iter()
+            .filter(|(_, _, b)| region.intersect(*b).area() >= b.area() / 2.0 && outer.is_none_or(|(_, _, bounds)| b.area() < bounds.area()))
+            .map(|(_, id, _)| *id)
+            .peekable();
+        if inner.peek().is_some() {
+            candidates.extend(inner);
+        } else {
+            candidates.extend(tied_holders(objects, region, &hidden));
+        }
+    }
+    if candidates.len() > MAX_DIFFERING {
+        candidates = holders;
+    }
+    (candidates.len() <= MAX_DIFFERING).then_some(candidates)
+}
+
+/// The holders of `regions` to test next, those in `hidden` left out: with `together` every one of
+/// them ([`tied_holders`]), else one for each patch, the first that isn't in `tried` (or its
+/// smallest, so that its patch counts against no other object). Empty when no patch has one left to
+/// try. Adds to `tried` those that are tested without another of the same bounds.
+fn next_candidates(
+    objects: &[(String, NodeId, Rect)],
+    regions: &[Rect],
+    hidden: &BTreeSet<NodeId>,
+    tried: &mut BTreeSet<NodeId>,
+    together: bool,
+) -> BTreeSet<NodeId> {
+    let mut candidates = BTreeSet::new();
+    let mut fresh: BTreeSet<NodeId> = BTreeSet::new();
+    for &region in regions {
+        let tied = tied_holders(objects, region, hidden);
+        if together {
+            if let [only] = tied.as_slice() {
+                tried.insert(*only);
+            }
+            candidates.extend(tied);
+            continue;
+        }
+        let untried = tied.iter().find(|id| !tried.contains(id));
+        fresh.extend(untried);
+        candidates.extend(untried.or(tied.first()));
+    }
+    if !together && fresh.is_empty() {
+        return BTreeSet::new();
+    }
+    tried.extend(fresh);
+    candidates
+}
+
+/// Finds omitted objects and assigns each remaining difference patch to its smallest holder.
+/// Returns the replacement targets and the objects to hide for comparison.
+fn differing_objects(
+    doc: &Document,
+    frame: &Frame<'_>,
+    view: &mut PageView,
+    objects: &[(String, NodeId, Rect)],
+    regions: &[Rect],
+    reflow: bool,
+) -> Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)> {
+    let too_many_pairs = |regions: &[Rect]| regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS;
+    if regions.is_empty() || too_many_pairs(regions) {
+        return None;
+    }
+    let most = MAX_DIFFERING.min(objects.len() / 2);
+    let mut targets = BTreeSet::new();
+    let mut left_out = BTreeSet::new();
+    if frame.says_hidden {
+        for &region in regions {
+            targets.insert(smallest_holder(objects, region, &left_out)?.1);
+            if targets.len() > most {
+                return None;
+            }
+        }
+        return Some((targets, left_out));
+    }
+
+    left_out = left_out_of_page(doc, view, objects, &first_candidates(objects, regions)?, reflow);
+    if left_out.len() > most {
+        return None;
+    }
+    let mut without = doc.clone();
+    set_shown(&mut without, &left_out, false);
+    let (mut diff, mut regions) = view.solid_regions_on_every_page(&without, reflow)?;
+
+    // Test the holders of the remaining patches with the first omissions hidden: all of them at
+    // once, then those that share their bounds one at a time.
+    let mut tried = BTreeSet::new();
+    for round in 0..=MAX_TIED_ROUNDS {
+        if !diff.refused(reflow) {
+            break;
+        }
+        if too_many_pairs(&regions) {
+            return None;
+        }
+        let candidates = next_candidates(objects, &regions, &left_out, &mut tried, round == 0);
+        if candidates.is_empty() {
+            break;
+        }
+        if candidates.len() > MAX_DIFFERING {
+            continue;
+        }
+        let more = left_out_of_page(&without, view, objects, &candidates, reflow);
+        if more.is_empty() {
+            continue;
+        }
+        if left_out.len() + more.len() > most {
+            return None;
+        }
+        set_shown(&mut without, &more, false);
+        left_out.extend(more);
+        (diff, regions) = view.solid_regions_on_every_page(&without, reflow)?;
+    }
+    if diff.refused(reflow) {
+        if too_many_pairs(&regions) {
+            return None;
+        }
+        for region in regions {
+            targets.insert(smallest_holder(objects, region, &left_out)?.1);
+            if targets.len() + left_out.len() > most {
+                return None;
+            }
+        }
+    }
+    Some((targets, left_out))
+}
+
+/// Show or hide the objects `ids` of `doc`.
+fn set_shown(doc: &mut Document, ids: &BTreeSet<NodeId>, shown: bool) {
+    for id in ids {
+        if let Some(n) = doc.node_mut(*id) {
+            n.visible = shown;
+        }
+    }
+}
+
+/// Finds candidates that can be hidden without a remaining difference in their bounds.
+/// A difference contained by a smaller candidate counts only against that smaller object and others
+/// its size (to [`ART_MARGIN`]) or smaller. Objects with text wrap or descendants with text wrap
+/// stay visible.
+fn left_out_of_page(
+    doc: &Document,
+    view: &mut PageView,
+    objects: &[(String, NodeId, Rect)],
+    candidates: &BTreeSet<NodeId>,
+    reflow: bool,
+) -> BTreeSet<NodeId> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let wraps = |id: NodeId| {
+        let mut wraps = false;
+        if let Some(n) = doc.node(id) {
+            n.walk(&mut |n| wraps |= n.extras().wrap.is_some());
+        }
+        wraps
+    };
+    let mut without = doc.clone();
+    set_shown(&mut without, candidates, false);
+    let Some((_, regions)) = view.solid_regions_on_every_page(&without, reflow) else { return BTreeSet::new() };
+    let bounds: Vec<(NodeId, Rect)> = objects.iter().filter(|(_, id, _)| candidates.contains(id)).map(|(_, id, b)| (*id, *b)).collect();
+    if regions.len().saturating_mul(bounds.len()) > MAX_PATCH_PAIRS {
+        return BTreeSet::new();
+    }
+    // Record the smallest candidate that holds each difference.
+    let regions: Vec<(Rect, Option<Rect>)> = regions
+        .into_iter()
+        .map(|region| (region, bounds.iter().map(|(_, b)| *b).filter(|b| inside(region, *b)).min_by(|a, b| a.area().total_cmp(&b.area()))))
+        .collect();
+    let differs = |b: Rect| regions.iter().any(|(region, holder)| counts_against(b, *holder) && !region.intersect(b).is_zero_area());
+    bounds.iter().filter(|(id, b)| !differs(*b) && !wraps(*id)).map(|(id, _)| *id).collect()
+}
+
+/// Whether a difference whose smallest candidate is `holder` also counts against an object of
+/// `bounds`: one no larger than the holder, or of the same bounds. One that no candidate holds
+/// counts against every object.
+fn counts_against(bounds: Rect, holder: Option<Rect>) -> bool {
+    holder.is_none_or(|holder| holder.area() >= bounds.area() || same_bounds(bounds, holder))
 }
 
 /// The places (among the envelopes of type, as read) of the live envelopes of type in `places`
@@ -2991,7 +3889,8 @@ struct Placements<'a> {
 /// page with only the envelopes the page holds put back is used as it is, as one with all the live
 /// envelopes' drawn art put back would have been ([`drawn_or_trusted`]): nothing in it differs to
 /// come in as the page's art. `free` is set to the places of those the page doesn't hold against
-/// the layers as read. `shown` includes the page type that symbol instances draw.
+/// the layers as read. `shown` includes page type drawn by symbol instances or patterns' tiles, or
+/// matched to outlines.
 #[allow(clippy::too_many_arguments)]
 fn keep_differing_typed(
     frame: &Frame<'_>,
@@ -3065,6 +3964,9 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
 /// file's editing data.
 type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
 
+/// The fallback reason when matching page type to story lines runs out of work.
+const STORY_LINE_WORK_EXHAUSTED: &str = "it has too much type to match with its page";
+
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
 /// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
@@ -3080,13 +3982,14 @@ type PageType<'a> = ([&'a [Vec<Arc<Node>>]; 2], &'a InstanceType, bool);
 /// drawn by a symbol instance, or if an unmade hidden slot could take an instance's hidden type.
 fn slot_content(
     infos: &[SlotInfo],
-    stories: &[Option<Arc<Story>>],
-    (template, to_doc): (Option<(f64, f64)>, Affine),
+    (stories, made): (&[Option<Arc<Story>>], Vec<Option<super::plan::Made>>),
+    placement: (Option<(f64, f64)>, Affine),
     own: Option<impl FnOnce() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
     (mut pages, instances, own_data): PageType<'_>,
     notes: &mut Vec<String>,
-    made: Vec<Option<super::plan::Made>>,
+    line_work: usize,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
+    let (template, to_doc) = placement;
     if own_data && !hidden_slot_unread(infos, stories, &made) {
         pages[1] = &[];
     }
@@ -3113,7 +4016,7 @@ fn slot_content(
     if shows_instance_type(pages[0], instances.shown())? {
         return Err(SYMBOL_TYPE_SHARED_PAGE.into());
     }
-    let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
+    let mut content = plan(infos, stories, made, placement, pages, notes, line_work).map_err(|OutOfWork| STORY_LINE_WORK_EXHAUSTED.to_string())?;
     settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
     Ok((content, false, vec![]))
 }
@@ -3442,6 +4345,7 @@ fn held_back(frame: &Frame<'_>, view: &mut PageView, doc: &Document, drawn: &[(N
             continue;
         }
         let on = bounds.map_or(vec![], |b| pages_touched(b, &pages, 1.0));
+        let most = bounds.map_or(0.0, ai::fitted_any);
         let mut added = spent.clone();
         let mut fits = true;
         for (i, ink) in view.inked(&one, &on) {
@@ -3451,7 +4355,7 @@ fn held_back(frame: &Frame<'_>, view: &mut PageView, doc: &Document, drawn: &[(N
             let Some((a, s)) = added.get_mut(i) else { return all };
             *a += any;
             *s += solid;
-            fits &= any as f64 <= inked * ai::ENVELOPE_MAX_ANY
+            fits &= any as f64 <= inked * most
                 && solid as f64 <= inked * ai::ENVELOPE_MAX_SOLID
                 && *a as f64 <= pixels * MAX_DIFFERENCE / 2.0
                 && *s as f64 <= pixels * MAX_SOLID_DIFFERENCE / 2.0;
@@ -3553,14 +4457,13 @@ fn placed_image<'a, T>(n: &Node, list: &'a std::collections::HashMap<NodeId, T>)
 }
 
 /// [`placed_documents`] of `doc`, whose placed files are where they stay, and then the marks that
-/// [`placed_image`] reads cleared, when a list names a placed file. Returns what [`placed_documents`] does.
-fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) -> bool {
-    let previews = placed_documents(doc, pages, eps);
+/// [`placed_image`] reads cleared, when a list names a placed file.
+fn settle_placed(doc: &mut Document, placed: &[(NodeId, Affine)], pages: &[ai::PlacedPage], eps: &[ai::PlacedEps]) {
+    placed_documents(doc, pages, eps);
     if !(placed.is_empty() && pages.is_empty() && eps.is_empty()) {
         let layers = PlacedMoves { forget: true, ..PlacedMoves::new(&[]) }.layers_of(doc);
         put_layers(doc, layers);
     }
-    previews
 }
 
 /// `drawn`, the live envelopes with their drawn art (as [`drawn_or_trusted`] takes them), with that art at
@@ -3669,34 +4572,294 @@ impl PlacedMoves {
 /// page's text objects that show and that don't): how many of them the layers have as outlines.
 /// Type in the legacy format (`To` … `TO`, as files saved for Illustrator 10 and earlier keep it)
 /// is read as text objects of the layers' own, with no slot (`no_slots`) for the page's type; the
-/// page's type that their words don't hold is outlines on the layers, and the comparison with the
-/// page says whether they draw it. Without such text and with no slot that shows (`none_shown`),
-/// the page's type must all lie inside placed files, which show it.
+/// page's type that neither their words nor patterns' tiles ([`take_tile_words`]) hold is outlines on
+/// the layers, and the comparison with the page says whether they draw it. Without such text and with
+/// no slot that shows (`none_shown`), the page's type must all lie inside placed files, which show it,
+/// or, on layers that are read completely (`complete`), where patterns draw it from their tiles or the
+/// layers have the outlines of type ([`outlined_type`]). The type outside placed files is then put in
+/// `outlined`.
 fn page_type_elsewhere(
-    no_slots: bool,
-    none_shown: bool,
+    (no_slots, none_shown): (bool, bool),
     shown: &mut Vec<Vec<Arc<Node>>>,
     hidden: &mut Vec<Vec<Arc<Node>>>,
     doc: &Document,
     placed: &[(NodeId, Affine)],
+    (frame, complete): (Option<&Frame<'_>>, bool),
+    outlined: &mut OutlinedType,
 ) -> Result<usize, String> {
     let mut own = vec![];
     own_text(&doc.layers, &mut own);
     let mut as_outlines = 0;
     if no_slots && !own.is_empty() {
-        as_outlines = shown.iter().filter(|o| !in_own_text(o, &own)).count();
-        shown.clear();
+        let mut others = std::mem::take(shown);
+        take_tile_words(&mut others, doc, (frame.map(|f| f.page), frame.is_some_and(|f| f.non_printing)));
+        as_outlines = others.iter().filter(|o| !in_own_text(o, &own)).count();
         hidden.clear();
     }
     if none_shown && !shown.is_empty() && own.is_empty() {
+        // Type inside placed files is theirs, which their previews show, and needs no text object.
         if !in_placed_files(shown, doc, placed) {
-            return Err("its page has text, and its layers have no text objects to put it in".into());
+            let frame = frame.filter(|_| complete).ok_or(PAGE_TYPE_ALONE)?;
+            let mut others = outside_placed_files(shown, doc, placed);
+            let in_tiles = take_tile_words(&mut others, doc, (Some(frame.page), frame.non_printing));
+            *outlined = outlined_type(&others, doc, frame).ok_or(PAGE_TYPE_ALONE)?;
+            as_outlines = outlined.objects.len();
+            outlined.objects.extend(in_tiles);
+            outlined.areas.extend(shown.iter().filter_map(|object| extent(object)).map(|r| r.inflate(OUTLINE_REACH, OUTLINE_REACH)));
         }
-        // The page's type is all inside placed files: it is theirs, which their previews show, and
-        // needs no text object.
         shown.clear();
     }
     Ok(as_outlines)
+}
+
+/// Checks that the page has text and the editing copy was read completely, including hidden art.
+/// No text slot on the layers may show, and [`type_all_made`] must be able to fill the hidden slots.
+fn read_without_shown_type(structure: &Structure, data: &[u8], visible: Option<&Document>, text: &mut ReadText) -> bool {
+    let mut on_page = false;
+    if let Some(visible) = visible {
+        visible.walk(|n| on_page |= matches!(n.kind, NodeKind::Text(_)));
+    }
+    on_page
+        && structure.hidden_unread.is_empty()
+        && nothing_waits_on_page(structure)
+        && !structure.warped_type.has_envelopes()
+        && type_all_made(structure, data, text, false)
+}
+
+/// Minimum ratio of a contour's larger side to the font size for it to count as a glyph outline.
+const MIN_CONTOUR_EMS: f64 = 0.25;
+
+/// Maximum ratio of a contour's larger side to the font size for it to count as a glyph outline.
+const MAX_CONTOUR_EMS: f64 = 1.5;
+
+/// Extra vertical search distance above and below a text object, in multiples of its font size.
+const OUTLINES_APART_EMS: f64 = 3.0;
+
+/// Type of the page that the layers have as outlines ([`outlined_type`]) or draw from patterns' tiles
+/// ([`take_tile_words`]).
+#[derive(Default)]
+struct OutlinedType {
+    /// The page text objects matched to outlines, and then those that tiles draw.
+    objects: Vec<Vec<Arc<Node>>>,
+    /// Bounds of nearby outlines and, after matching, of all shown page text with a margin.
+    areas: Vec<Rect>,
+}
+
+/// Counts non-whitespace characters once per string and position rounded to a tenth of a point.
+/// Also finds the largest font size in document coordinates.
+fn outline_text_size(object: &[Arc<Node>]) -> (usize, f64) {
+    let mut seen = HashSet::new();
+    let (mut characters, mut size) = (0, 0.0_f64);
+    let tenths = |v: f64| (v * 10.0).round() as i64;
+    for n in object {
+        if let NodeKind::Text(t) = &n.kind {
+            let [_, _, _, _, x, y] = t.xf.as_coeffs();
+            let words = t.plain_text();
+            let count = words.chars().filter(|c| !c.is_whitespace()).count();
+            if seen.insert((words, tenths(x), tenths(y))) {
+                characters += count;
+            }
+            let scale = t.xf.determinant().abs().sqrt();
+            size = t.runs.iter().map(|r| r.style.size * scale).fold(size, f64::max);
+        }
+    }
+    (characters, size)
+}
+
+/// Finds outlined text when each text object can claim one nearby painted contour of glyph size per
+/// two non-whitespace characters, rounded up. The object's center picks its page, with the first
+/// page as a fallback. Contours must have their centers on that page. The page can have the same
+/// contours, under other art. Objects with the fewest contours to spare go first, with ties ordered by
+/// vertical then horizontal position. Each takes the available contours closest to its vertical
+/// center, and the others move to further ones when that leaves it short ([`make_room`]). The returned
+/// areas cover nearby eligible contours.
+fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, frame: &Frame<'_>) -> Option<OutlinedType> {
+    let mut contours = vec![];
+    painted_contours(&doc.layers, (None, frame.non_printing, None), &mut contours);
+    if objects.len().saturating_mul(contours.len()) > MAX_PAIRS {
+        return None;
+    }
+    let pages: Vec<_> = frame.pages.iter().map(|(page, shift)| shift.transform_rect_bbox(*page)).collect();
+    let first = *pages.first()?;
+    let mut near = vec![false; contours.len()];
+    let mut matches = vec![];
+    let mut found_type = OutlinedType::default();
+    for object in objects {
+        let (characters, size) = outline_text_size(object);
+        if characters == 0 {
+            continue;
+        }
+        let drawn = extent(object)?;
+        let page = pages.iter().copied().find(|p| p.contains(drawn.center())).unwrap_or(first);
+        let reach = drawn.inflate(OUTLINE_REACH, OUTLINE_REACH + size * OUTLINES_APART_EMS);
+        let (least, most) = (size * MIN_CONTOUR_EMS, size * MAX_CONTOUR_EMS);
+        let mut candidates = vec![];
+        for (i, contour) in contours.iter().enumerate() {
+            let side = contour.width().max(contour.height());
+            let middle = contour.center();
+            if side >= least && side <= most && reach.contains(middle) && page.contains(middle) {
+                near[i] = true;
+                candidates.push(((middle.y - drawn.center().y).abs(), i));
+            }
+        }
+        let needed = characters.div_ceil(2);
+        let spare = candidates.len().checked_sub(needed)?;
+        matches.push((spare, drawn, size, needed, candidates));
+        found_type.objects.push(object.clone());
+    }
+    matches.sort_by(|(spare_a, a, size_a, needed_a, _), (spare_b, b, size_b, needed_b, _)| {
+        spare_a
+            .cmp(spare_b)
+            .then_with(|| a.y0.total_cmp(&b.y0))
+            .then_with(|| a.x0.total_cmp(&b.x0))
+            .then_with(|| a.y1.total_cmp(&b.y1))
+            .then_with(|| a.x1.total_cmp(&b.x1))
+            .then_with(|| size_a.total_cmp(size_b))
+            .then_with(|| needed_a.cmp(needed_b))
+    });
+    let mut counts = vec![];
+    let mut candidates: Vec<Vec<usize>> = vec![];
+    for (_, _, _, needed, mut nearest) in matches {
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        counts.push(needed);
+        candidates.push(nearest.into_iter().map(|(_, i)| i).collect());
+    }
+    let mut owners = vec![None; contours.len()];
+    let mut work = MAX_PAIRS;
+    for (object, needed) in counts.into_iter().enumerate() {
+        let free: Vec<usize> = candidates[object].iter().copied().filter(|i| owners[*i].is_none()).take(needed).collect();
+        for &i in &free {
+            owners[i] = Some(object);
+        }
+        for _ in free.len()..needed {
+            make_room(object, &candidates, &mut owners, &mut work)?;
+        }
+    }
+    found_type.areas.extend(contours.into_iter().zip(near).filter_map(|(contour, near)| near.then_some(contour)));
+    Some(found_type)
+}
+
+/// Gives `object` one more of its `candidates` when all of them have `owners`: the owner of one takes
+/// another of its own instead, whose owner can do the same. `None` when no such exchange ends at a
+/// contour without an owner, or `work`, the candidates that may still be looked at, runs out.
+fn make_room(object: usize, candidates: &[Vec<usize>], owners: &mut [Option<usize>], work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(owners.len())?;
+    // The object that reached each contour, and the contour each object was reached through.
+    let mut reached_by = vec![None; owners.len()];
+    let mut reached_through = vec![None; candidates.len()];
+    let mut waiting = std::collections::VecDeque::from([object]);
+    while let Some(taker) = waiting.pop_front() {
+        *work = work.checked_sub(candidates[taker].len())?;
+        for &contour in &candidates[taker] {
+            if reached_by[contour].is_some() {
+                continue;
+            }
+            reached_by[contour] = Some(taker);
+            let Some(owner) = owners[contour] else {
+                let mut next = Some(contour);
+                while let Some(contour) = next {
+                    let taker = reached_by[contour]?;
+                    owners[contour] = Some(taker);
+                    next = reached_through[taker];
+                }
+                return Some(());
+            };
+            if owner != object && reached_through[owner].is_none() {
+                reached_through[owner] = Some(contour);
+                waiting.push_back(owner);
+            }
+        }
+    }
+    None
+}
+
+/// Can live effects draw `n` away from its path: a visible Transform or another effect that distorts
+/// or warps, on the object, or on each fill and stroke that shows of a path or a compound path? The fills
+/// and strokes of a group or a layer are drawn apart from its contents, which stay.
+pub(super) fn moved_by_effects(n: &Node) -> bool {
+    let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let mut rows = n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).peekable();
+    effects_move(&n.appearance.effects) || (outline && rows.peek().is_some() && rows.all(|i| effects_move(i.effects())))
+}
+
+/// Can `effects`, those of an object or of one of its fills and strokes, draw it away from its geometry
+/// ([`moved_by_effects`])? A Transform that leaves the geometry in place doesn't move it.
+pub(super) fn effects_move(effects: &[vectorcraft_doc::Effect]) -> bool {
+    let stays = |e: &vectorcraft_doc::Effect| {
+        if e.id != "distort.transform" {
+            return false;
+        }
+        // Whether it takes patterns along doesn't change where the geometry is.
+        let mut plain = e.clone();
+        if let Some(params) = plain.params.as_object_mut() {
+            params.insert("patterns".into(), false.into());
+        }
+        !vectorcraft_doc::random_transform::flag(&e.params, "objects", true)
+            || vectorcraft_effects::transform_translation(&plain).is_some_and(|(by, _)| by == craft_geom::Vec2::ZERO)
+    };
+    effects.iter().any(|e| {
+        let distorts = (e.id.starts_with("distort.") || e.id.starts_with("warp.")) && vectorcraft_effects::is_geometry(&e.id);
+        e.visible && distorts && !stays(e)
+    })
+}
+
+/// Does the outline of `contour` pass through `clip`, the line that closes an open contour for its fill
+/// included? Where it does not, the clip shows an even area at most, and no edge of a glyph.
+fn outline_enters(contour: &craft_geom::SubPath, clip: Rect) -> bool {
+    let corners = [(clip.x0, clip.y0), (clip.x1, clip.y0), (clip.x1, clip.y1), (clip.x0, clip.y1)];
+    let sides = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| kurbo::Line::new(corners[a], corners[b]));
+    let crosses = |segment: kurbo::PathSeg| sides.iter().any(|side| !segment.intersect_line(*side).is_empty());
+    let closing = contour.anchors.last().zip(contour.anchors.first()).filter(|_| !contour.closed);
+    contour.anchors.iter().any(|a| clip.contains(a.p))
+        || closing.is_some_and(|(last, first)| crosses(kurbo::PathSeg::Line(kurbo::Line::new(last.p, first.p))))
+        || (0..contour.segment_count()).any(|i| {
+            let curve = contour.segment(i);
+            let straight = contour.segment_is_line(i);
+            crosses(if straight { kurbo::PathSeg::Line(kurbo::Line::new(curve.p0, curve.p3)) } else { kurbo::PathSeg::Cubic(curve) })
+        })
+}
+
+/// Collects anchor bounds of visible contours painted by their path or enclosing compound path
+/// (`painted`, with how far that paints past the contour). Skips masked art, art that live effects can
+/// move ([`moved_by_effects`]) and art under clips that do not fill their bounds with a single contour.
+/// A contour's center must lie in the intersection of the clips' bounds (`clip`), and its outline or the
+/// edge of its stroke must pass through it. `non_printing` follows [`on_page`].
+fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (Option<f64>, bool, Option<Rect>), out: &mut Vec<Rect>) {
+    let shown = |n: &Node| n.visible && n.opacity > 0.0 && n.extras().mask.is_none() && on_page(n, non_printing);
+    for n in nodes.iter().filter(|n| shown(n) && !moved_by_effects(n)) {
+        let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let painted = painted.or_else(|| (outline && paint_shows(n) == Some(true)).then(|| n.appearance.outset()));
+        match (&n.kind, painted) {
+            (NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. }, _) => {}
+            (NodeKind::Path { path, .. }, Some(reach)) => {
+                out.extend(path.subpaths.iter().filter_map(|s| {
+                    let bounds = s.anchors.iter().map(|a| Rect::from_points(a.p, a.p)).reduce(|a, b| a.union(b))?;
+                    let enters = |clip: Rect| clip.contains(bounds.center()) && outline_enters(s, clip.inflate(reach, reach));
+                    clip.is_none_or(enters).then_some(bounds)
+                }));
+            }
+            _ => {
+                let Some(c) = n.children() else { continue };
+                let clip = if let Some(path) = n.clipping_path() {
+                    let Some(own) = outline_clip_bounds(path) else { continue };
+                    Some(clip.map_or(own, |clip| clip.intersect(own)))
+                } else {
+                    clip
+                };
+                painted_contours(c, (painted, non_printing_in(n, non_printing), clip), out);
+            }
+        }
+    }
+}
+
+/// Bounds of a single-contour clip whose area covers at least 99% of its bounds.
+fn outline_clip_bounds(node: &Node) -> Option<Rect> {
+    let NodeKind::Path { path, .. } = &node.kind else { return None };
+    if path.subpaths.len() != 1 {
+        return None;
+    }
+    let bounds = node.geometric_bounds()?;
+    (kurbo::Shape::area(&path.to_bezpath()).abs() >= 0.99 * bounds.area()).then_some(bounds)
 }
 
 /// Is the page's text object `object` the layers' own text (`own`, from [`own_text`]): one with its
@@ -3968,12 +5131,13 @@ pub fn scale_document(doc: &mut Document, k: f64, styles: bool, own: bool) {
 }
 
 /// Draw `n` `k` times as large, from the origin, with its strokes, effects, pattern tiles, text wrap
-/// offsets and the distances its blends are spaced by. The art of an opacity mask that doesn't move
+/// offsets, blend distances and Live Paint gap sizes. The art of an opacity mask that doesn't move
 /// with its object stays as it is. `own`: as [`data_effect_scaling`] takes it.
 pub fn scale_art(n: &mut Node, k: f64, own: bool) {
     n.transform(Affine::scale(k), document_scaling(own));
     scale_wrap_offsets(n, k);
     scale_blend_distances(n, k);
+    scale_live_paint_gaps(n, k);
 }
 
 pub(super) fn scale_style(style: &mut vectorcraft_doc::GraphicStyle, scale: f64, own: bool) {
@@ -4008,7 +5172,7 @@ fn scale_own_effect(e: &mut vectorcraft_doc::Effect, s: f64) {
 pub(super) fn transform_style_patterns(style: &mut vectorcraft_doc::GraphicStyle, transform: Affine) {
     for item in &mut style.appearance.items {
         if let vectorcraft_color::Paint::Pattern { xf, .. } = item.paint_mut() {
-            *xf = transform * *xf;
+            *xf = vectorcraft_doc::pattern::moved_placement(transform, *xf);
         }
     }
 }
@@ -4023,10 +5187,23 @@ fn document_scaling(own: bool) -> Scaling {
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
 /// layers and its symbols ([`scale_read_symbols`]), with a note in `notes` when a blend of theirs is
-/// its steps from then on. The scaled strokes are kept within the ranges a document takes
+/// its steps from then on. The type of `type_made`, the type objects made from the data, takes the
+/// scale into its lengths where it is drawn on the layers ([`enlarged_type`]); the page's type has the
+/// lengths of the page. The scaled strokes are kept within the ranges a document takes
 /// ([`Node::keep_strokes_in_range`]). `notes` also says when some type in symbols and masks was left
-/// without wrap ([`relayout_stored`]).
-fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool, notes: &mut Vec<String>) {
+/// without wrap ([`relayout_stored`]). Returns the type objects that took the scale.
+fn scale_read_document(
+    doc: &mut Document,
+    k: f64,
+    styles: bool,
+    own_size: bool,
+    type_made: &HashSet<NodeId>,
+    notes: &mut Vec<String>,
+) -> HashSet<NodeId> {
+    let mut placed = HashMap::new();
+    if !type_made.is_empty() {
+        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut placed));
+    }
     scale_document(doc, k, styles, own_size);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
@@ -4042,6 +5219,12 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
             transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size);
         }
     }
+    let enlarged = enlarged_type(doc, k, &placed);
+    if !enlarged.is_empty() {
+        for layer in &mut doc.layers {
+            put_type(Arc::make_mut(layer), &enlarged);
+        }
+    }
     for layer in &mut doc.layers {
         Arc::make_mut(layer).keep_strokes_in_range();
     }
@@ -4055,6 +5238,89 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
     }
     relayout_wrapped(doc);
     note_unwrapped(relayout_stored(doc), notes);
+    enlarged.into_keys().collect()
+}
+
+/// Adds to `areas` how many times the matrix of each type object of `type_made` in `n` (opacity masks
+/// included) enlarges areas, by the object's id. The labels of a graph are left out: the graph sets
+/// them in its own units and draws them through its transform.
+fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId, f64>) {
+    if n.extras().graph.is_some() {
+        return;
+    }
+    if let NodeKind::Text(t) = &n.kind
+        && type_made.contains(&n.id)
+    {
+        areas.insert(n.id, t.xf.determinant());
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        type_areas(&mask.art, type_made, areas);
+    }
+    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, areas));
+}
+
+/// The type on the layers of `doc` (opacity masks included) whose matrix a scale by `k` has changed
+/// since `areas` were taken ([`type_areas`]), with that scale in its lengths
+/// ([`TextObject::take_scale`]), as type made in the document has them, by its id. Type with a length
+/// that a document doesn't take at that size is left out, and so is a whole thread that has such type:
+/// type flows between the frames of one with the lengths it has.
+fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMap<NodeId, TextObject> {
+    let mut scaled: HashMap<NodeId, &TextObject> = HashMap::new();
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            let now = t.xf.determinant();
+            if areas.get(&n.id).is_some_and(|was| (now - was * k * k).abs() <= 1e-9 * now.abs()) {
+                scaled.insert(n.id, &**t);
+            }
+        });
+    }
+    // The paragraphs of a thread have the same distance between implicit tab stops in all its frames.
+    let tabbed: HashSet<NodeId> = doc
+        .text_threads
+        .iter()
+        .filter(|thread| thread.iter().any(|id| scaled.get(id).is_some_and(|t| t.uses_tab_stops())))
+        .flat_map(|thread| thread.iter().copied())
+        .collect();
+    let mut enlarged: HashMap<NodeId, TextObject> = scaled
+        .into_iter()
+        .filter_map(|(id, t)| {
+            let area = &t.area;
+            let lengths = [area.gutter, area.row_gutter.unwrap_or(0.0), area.inset, area.first_baseline_min];
+            let mut large = t.clone();
+            let fits = lengths.iter().all(|v| area_length_fits(v * k)) && large.take_scale(k, tabbed.contains(&id) || t.uses_tab_stops());
+            fits.then_some((id, large))
+        })
+        .collect();
+    for thread in &doc.text_threads {
+        if thread.iter().any(|id| !enlarged.contains_key(id)) {
+            for id in thread {
+                enlarged.remove(id);
+            }
+        }
+    }
+    enlarged
+}
+
+/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `n`,
+/// opacity masks included.
+fn put_type(n: &mut Node, enlarged: &HashMap<NodeId, TextObject>) {
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(large) = enlarged.get(&n.id)
+    {
+        **t = large.clone();
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        // The art of a mask at its own size stays shared.
+        let mut holds = false;
+        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| holds |= enlarged.contains_key(&c.id));
+        if holds {
+            put_type(Arc::make_mut(&mut mask.art), enlarged);
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        put_type(Arc::make_mut(child), enlarged);
+    }
 }
 
 /// [`scale_symbols`] of a document read from a file, with the blends that would then make another number
@@ -4121,7 +5387,9 @@ fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_o
         let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
         if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
-            scale_blend_distances(art, a.determinant().abs().sqrt());
+            let k = a.determinant().abs().sqrt();
+            scale_blend_distances(art, k);
+            scale_live_paint_gaps(art, k);
         }
         transform_unlinked_masks(art, a, scaling, compact_only);
     }
@@ -4153,10 +5421,15 @@ pub(super) fn clear_compact_masks(doc: &mut Document) {
 pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
-    if !holds {
-        return;
+    if holds {
+        place_instances_in(Arc::make_mut(n), m);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`place_instances_by`] for an object that isn't shared. The art of the instances stays where it is,
+/// so an envelope around them keeps the box it maps from, which a document measures by their transforms.
+pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
+    let source = vectorcraft_doc::live::envelope_source(n);
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf *= m;
     }
@@ -4168,6 +5441,7 @@ pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
             place_instances_by(c, m);
         }
     }
+    vectorcraft_doc::live::keep_envelope_source(n, source);
 }
 
 /// [`scale_wrap_offsets`] for the art of the opacity masks on `n` and in it that is scaled with the
@@ -4221,6 +5495,35 @@ fn scale_wrap_offsets(n: &mut Node, k: f64) {
     }
 }
 
+/// The gap sizes of the Live Paint groups in `n` and what it holds, the opacity masks that move with
+/// their objects included, times `k`, up to the widest there is. Nothing is copied where there is no
+/// such group.
+fn scale_live_paint_gaps(n: &mut Node, k: f64) {
+    use vectorcraft_doc::GapSize;
+
+    fn painted(n: &Node) -> bool {
+        n.extras().live_paint_gaps.is_some()
+            || n.children().into_iter().flatten().any(|c| painted(c))
+            || n.extras().mask.as_ref().is_some_and(|m| m.linked && painted(&m.art))
+    }
+    fn scale(n: &mut Node, k: f64) {
+        if let Some(gaps) = n.extras_if_any().and_then(|e| e.live_paint_gaps.as_mut()) {
+            let points = (gaps.size.points() * k).min(GapSize::MAX);
+            let preset = GapSize::PRESETS.iter().map(|(size, _)| *size).find(|size| (size.points() - points).abs() < 0.0005);
+            gaps.size = preset.unwrap_or(GapSize::Custom(points));
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+            scale(Arc::make_mut(&mut mask.art), k);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            scale(Arc::make_mut(c), k);
+        }
+    }
+    if k != 1.0 && painted(n) {
+        scale(n, k);
+    }
+}
+
 /// The Specified Distances of the blends in `n` and what it holds, the opacity masks that move with
 /// their objects included, times `k` ([`ai::scaled_distance`]). A [`Node::transform`] leaves them as
 /// they are, so a blend it scales makes more or fewer steps without this. Nothing is copied where
@@ -4257,14 +5560,18 @@ pub(super) const MADE: &str = "\u{1}made";
 const MAX_WEIGHED: usize = 12;
 
 /// The text objects the file keeps that the page doesn't draw.
-const UNSEEN_TEXT: &str = "text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out";
+pub(super) const UNSEEN_TEXT: &str =
+    "text objects that the file keeps but its page doesn't draw (what is left of type turned to outlines) are left out";
 
 /// The text objects that hold the page's type next to glyphs the page kept as outlines, which are
 /// left out.
 const PAGE_TYPE_WITHOUT_OUTLINES: &str = "text objects hold their type as the page draws it, without the characters the page has only as outlines";
 
+/// Why layers without type can't be used where the page has some that they don't have as outlines.
+pub(crate) const PAGE_TYPE_ALONE: &str = "its page has text, and its layers have no text objects to put it in";
+
 /// The page's text objects that the layers have as outlines, as the editing data keeps them.
-const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on the layers, as the file's editing data keeps them";
+pub(crate) const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on the layers, as the file's editing data keeps them";
 
 /// How much more of the page (0 to 1) the layers may differ without a text object and still look no worse.
 const UNSEEN_MARGIN: f64 = 5e-5;
@@ -4315,10 +5622,10 @@ pub(super) fn clip_by_type(
 }
 
 /// The note for type that clips its group and whose frame's paint has no place.
-const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
+pub(super) const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
 
 /// The note for type of the page that a group round it and its frame would take past the depth limit.
-const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
+pub(super) const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
 
 /// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
 /// or beside what takes it, where the depth limit merges that group away.
@@ -4535,7 +5842,7 @@ fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> 
     let mut painted = part.appearance.items.iter().filter(|i| !i.paint().is_none()).peekable();
     // A fill paints a subpath as closed whether or not the path closes it.
     let stroked = |n: &Node| n.appearance.items.iter().any(|i| !i.is_fill() && !i.paint().is_none());
-    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| craft_geom::SubPath { closed: true, ..s.clone() }).collect());
+    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| s.closed_for_fill()).collect());
     let (shut_a, shut_b);
     let a = if stroked(part) {
         a
@@ -4563,9 +5870,13 @@ fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> 
     }
     let close = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     // Each anchor of a subpath as its point and its two handles, forwards or traced the other way
-    // (the handles swap).
+    // (the handles swap). The handles past the ends of an open one draw nothing and count as its ends.
     let points = |s: &craft_geom::SubPath, back: bool| -> Vec<[craft_geom::Point; 3]> {
-        let all = s.anchors.iter().map(|x| if back { [x.p, x.h_out, x.h_in] } else { [x.p, x.h_in, x.h_out] });
+        let all = s.anchors.iter().enumerate().map(|(i, x)| {
+            let h_in = if s.closed || i > 0 { x.h_in } else { x.p };
+            let h_out = if s.closed || i + 1 < s.anchors.len() { x.h_out } else { x.p };
+            if back { [x.p, h_out, h_in] } else { [x.p, h_in, h_out] }
+        });
         if back { all.rev().collect() } else { all.collect() }
     };
     // A closed subpath can start at any of its anchors: each anchor of `s` near `t`'s first is tried
@@ -4774,8 +6085,8 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
             }
         }
         let clip = match &n.kind {
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if n.clips() => {
-                children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if n.clips() => {
+                n.clipping_path().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
             }
             _ => None,
         };
@@ -4917,6 +6228,341 @@ mod candidate_tests {
     use vectorcraft_doc::ImageObject;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
+
+    /// A Transform with Transform Objects off leaves the path where it is, also when the switch is stored
+    /// as a number.
+    #[test]
+    fn a_transform_moves_a_path_as_its_objects_switch_says() {
+        for (objects, moved) in [(serde_json::json!(1), true), (serde_json::json!(0), false), (serde_json::json!(false), false)] {
+            let path = PathData::single(craft_geom::SubPath::polyline(&[(0.0, 0.0), (90.0, 0.0)].map(craft_geom::Point::from), false));
+            let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let params = serde_json::json!({"moveH": 30.0, "objects": objects});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            assert_eq!(moved_by_effects(&n), moved, "{objects}");
+        }
+    }
+
+    #[test]
+    fn exhausted_story_line_work_leaves_the_file_to_its_page() {
+        use crate::import::tests_native::{native_with_text, unsplit_text_document};
+        let data = native_with_text("", &unsplit_text_document(&[("A\r", 0, (8200.0, 8200.0), (0.0, 0.0), 0.0)]));
+        let story = Texts::read(data.as_bytes()).unwrap().story(0).map(Arc::new).unwrap();
+        let template = (50.0, 50.0);
+        let lines = story.line_starts(template);
+        let [(_, (x, y))] = lines.as_slice() else { panic!("expected one story line") };
+        let text = TextObject::point(craft_geom::Point::new(*x, *y), "A", vectorcraft_doc::CharStyle::default());
+        let shown = [vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))]];
+        let infos = [SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None, key: false }];
+        let stories = [Some(story)];
+        let read = |work| {
+            slot_content(
+                &infos,
+                (&stories, vec![None]),
+                (Some(template), Affine::IDENTITY),
+                None::<fn() -> Result<Vec<Vec<Arc<Node>>>, &'static str>>,
+                ([&shown, &[]], &InstanceType::default(), false),
+                &mut vec![],
+                work,
+            )
+        };
+        // One window lookup, one line, and one byte from each string.
+        assert!(read(4).is_ok());
+        assert_eq!(read(3).err().as_deref(), Some(STORY_LINE_WORK_EXHAUSTED));
+    }
+
+    /// A fill-only open page path draws the frame it lies on also when one of the two has handles past
+    /// its ends, which its fill does not draw.
+    #[test]
+    fn handles_past_the_ends_of_a_filled_frame_do_not_tell_it_from_its_drawing() {
+        let corner = [(0.0, 0.0), (90.0, 0.0), (90.0, 90.0)].map(craft_geom::Point::from);
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
+        let frame = craft_geom::SubPath::polyline(&corner, false);
+        let mut drawing = frame.clone();
+        // Setting only `closed` keeps the same bounds but puts the closing curve's midpoint far from y = x.
+        drawing.anchors[0].h_in = craft_geom::Point::new(0.0, 90.0);
+        drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
+        let mut curved = drawing.clone();
+        curved.closed = true;
+        let frame = path(frame);
+        let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
+        assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work));
+        assert!(!draws_frame(&path(curved), &frame, 0.5, &mut work));
+    }
+
+    /// A stroked open page path matches its frame without the handles past its ends too, traced either
+    /// way, also when no work is left for the point-by-point comparison.
+    #[test]
+    fn handles_past_the_ends_of_a_stroked_frame_do_not_tell_it_from_its_drawing() {
+        let look = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let path = |sp: craft_geom::SubPath| Node::path(NodeId(1), PathData::single(sp), look());
+        let corner = [(0.0, 0.0), (90.0, 0.0), (90.0, 90.0)].map(craft_geom::Point::from);
+        let frame = path(craft_geom::SubPath::polyline(&corner, false));
+        let mut back = corner;
+        back.reverse();
+        for points in [corner, back] {
+            let mut drawing = craft_geom::SubPath::polyline(&points, false);
+            drawing.anchors[0].h_in = craft_geom::Point::new(0.0, 90.0);
+            drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
+            let mut work = FrameWork { left: 0, skipped: false };
+            assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work), "{points:?}");
+        }
+    }
+
+    /// Instances placed for art drawn twice as large show it where it was, so an envelope around one
+    /// still maps from the box it mapped from, whichever box that is.
+    #[test]
+    fn an_envelope_keeps_its_source_when_its_instances_are_placed_again() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, EnvelopeSource, WARP_NET, envelope_source, keep_envelope_source};
+        let xf = Affine::translate((100.0, 50.0));
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(instance)],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        let square = Rect::new(90.0, 40.0, 110.0, 60.0);
+        for bounds in [square, Rect::new(70.0, 45.0, 140.0, 58.0)] {
+            let mut n = Node::new(NodeId(2), envelope.clone());
+            keep_envelope_source(&mut n, Some(EnvelopeSource { bounds, edit_margin: false }));
+            place_instances_in(&mut n, Affine::scale(0.5));
+            let source = envelope_source(&n).unwrap().bounds;
+            let off = [source.x0 - bounds.x0, source.y0 - bounds.y0, source.x1 - bounds.x1, source.y1 - bounds.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{bounds:?}: {source:?}");
+            let NodeKind::SymbolInstance { xf: placed, .. } = &n.children().unwrap()[0].kind else { panic!("{n:?}") };
+            assert_eq!(*placed, xf * Affine::scale(0.5));
+        }
+    }
+
+    /// Ten letters of 8 points with their baseline at `y`, which need five outlines.
+    fn words(y: f64) -> Vec<Arc<Node>> {
+        let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(10.0, y), "Ten letters", style);
+        vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]
+    }
+
+    /// Five contours of `side` points per baseline, changed by `change`.
+    fn outlines_at(side: f64, baselines: &[f64], change: &dyn Fn(&mut Node)) -> Document {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for (y, i) in baselines.iter().copied().flat_map(|y| (0..5).map(move |i| (y, i))) {
+            let (id, x) = (doc.alloc_id(), 10.0 + 5.0 * f64::from(i));
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(x, y - side, x + side, y)), look);
+            change(&mut n);
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        doc
+    }
+
+    /// How many of `objects` have outlines in `doc`, `None` when one of them lacks its own.
+    fn outlined_in(objects: &[Vec<Arc<Node>>], doc: &Document) -> Option<usize> {
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        outlined_type(objects, doc, &frame).map(|found| found.objects.len())
+    }
+
+    /// Two lines of type share the contours between them: the first leaves the second enough of them
+    /// and takes further ones that only it can use.
+    #[test]
+    fn type_shares_the_outlines_that_two_lines_can_use() {
+        // `apart` contours that only one of the lines can use, on each side, and five between the lines.
+        let outlines = |apart: usize| {
+            outlines_at(4.0, &[78.0, 108.0, 140.0], &|n| {
+                let b = n.geometric_bounds().unwrap();
+                n.visible = b.y1 == 108.0 || b.x0 < 10.0 + 5.0 * apart as f64;
+            })
+        };
+        for (apart, found) in [(3, Some(2)), (2, None)] {
+            let doc = outlines(apart);
+            assert_eq!(outlined_in(&[words(100.0), words(120.0)], &doc), found, "{apart} apart");
+            assert_eq!(outlined_in(&[words(120.0), words(100.0)], &doc), found, "{apart} apart, the second line first");
+        }
+    }
+
+    /// Beside text objects of the layers' own, the page's text that a tile draws isn't counted as
+    /// outlines on the layers.
+    #[test]
+    fn a_tiles_words_beside_the_layers_own_text_are_not_counted_as_outlines() {
+        let typed = |spelled: &str, y: f64| {
+            let style = vectorcraft_doc::CharStyle { size: 8.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(10.0, y), spelled, style);
+            Arc::new(Node::new(NodeId(900), NodeKind::Text(Box::new(text))))
+        };
+        let mut doc = Document::new(200.0, 200.0);
+        // What is at the height 40 in the tile is drawn at 100 on the box.
+        let mut def = PatternDef::new("Words", vec![typed("Words", 40.0)]);
+        def.tile = Rect::new(0.0, 0.0, 200.0, 60.0);
+        doc.patterns.push(def);
+        let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+        let square = craft_geom::shapes::rectangle(Rect::new(5.0, 85.0, 155.0, 105.0));
+        doc.insert(Some(layer), usize::MAX, Node::path(id, square, Appearance::basic(pattern_paint("Words"), Paint::None, 0.0))).unwrap();
+        doc.insert(Some(layer), usize::MAX, Node::clone(&typed("Own", 40.0))).unwrap();
+        let mut shown = vec![vec![typed("Own", 40.0)], vec![typed("Words", 100.0)], vec![typed("Else", 160.0)]];
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        let mut outlined = OutlinedType::default();
+        let counted = page_type_elsewhere((true, true), &mut shown, &mut vec![], &doc, &[], (Some(&frame), true), &mut outlined);
+        assert_eq!((counted, shown.len()), (Ok(1), 0));
+    }
+
+    /// Contours that live effects can move away from their paths stand for no type, also where the
+    /// effect is on a group around them or on their only fill.
+    #[test]
+    fn outlines_moved_by_live_effects_are_not_those_of_the_type() {
+        let effect = |id: &str, params: serde_json::Value, visible: bool| vectorcraft_doc::Effect { id: id.into(), params, visible };
+        let away = || serde_json::json!({"moveH": 500.0});
+        for (effect, found) in [
+            (effect("distort.transform", away(), true), None),
+            (effect("warp.arc", serde_json::json!({"bend": 50.0}), true), None),
+            (effect("distort.transform", away(), false), Some(1)),
+            (effect("distort.transform", serde_json::json!({"moveH": 500.0, "objects": false}), true), Some(1)),
+            (effect("distort.transform", serde_json::json!({"scaleH": 100.0, "moveV": 0.0, "patterns": true}), true), Some(1)),
+            (effect("stylize.dropShadow", serde_json::json!({}), true), Some(1)),
+        ] {
+            let own = outlines_at(4.0, &[100.0], &|n| n.appearance.effects = vec![effect.clone()]);
+            assert_eq!(outlined_in(&[words(100.0)], &own), found, "{effect:?} on each path");
+            let on_fill = outlines_at(4.0, &[100.0], &|n| *n.appearance.items[0].effects_mut() = vec![effect.clone()]);
+            assert_eq!(outlined_in(&[words(100.0)], &on_fill), found, "{effect:?} on each fill");
+            let mut around = outlines_at(4.0, &[100.0], &|_| {});
+            Arc::make_mut(&mut around.layers[0]).appearance.effects = vec![effect.clone()];
+            assert_eq!(outlined_in(&[words(100.0)], &around), found, "{effect:?} on the layer");
+            // A fill of the layer's own is drawn apart from the paths in it.
+            let mut beside = outlines_at(4.0, &[100.0], &|_| {});
+            let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            *fill[0].effects_mut() = vec![effect.clone()];
+            Arc::make_mut(&mut beside.layers[0]).appearance.items = fill;
+            assert_eq!(outlined_in(&[words(100.0)], &beside), Some(1), "{effect:?} on the layer's own fill");
+        }
+    }
+
+    /// A contour counts under a clipping path that its outline passes through, not where the clip only
+    /// has the middle of its bounds.
+    #[test]
+    fn outlines_clipped_away_around_their_middle_are_not_those_of_the_type() {
+        // Five L shapes of 4 points with a stroke of `weight`, each clipped to a square of `side` points
+        // around its middle.
+        let clipped = |side: f64, weight: f64| {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            for x in (0..5).map(|i| 10.0 + 5.0 * f64::from(i)) {
+                let corners = [(0.0, 96.0), (0.5, 96.0), (0.5, 99.5), (4.0, 99.5), (4.0, 100.0), (0.0, 100.0)];
+                let shape = craft_geom::SubPath::polyline(&corners.map(|(across, y)| craft_geom::Point::new(x + across, y)), true);
+                let stroke = if weight > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+                let look = Appearance::basic(Paint::solid(Color::BLACK), stroke, weight);
+                let letter = Node::path(doc.alloc_id(), PathData::new(vec![shape]), look);
+                let square = craft_geom::shapes::rectangle(Rect::from_center_size((x + 2.0, 98.0), (side, side)));
+                let mut clip = Node::path(doc.alloc_id(), square, Appearance::default());
+                clip.set_clipping_path(true);
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(letter)], clip: true });
+                doc.insert(Some(layer), usize::MAX, group).unwrap();
+            }
+            doc
+        };
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(2.0, 0.0)), None);
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(3.6, 0.0)), Some(1));
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(2.0, 2.0)), Some(1), "the edge of the stroke is in the clip");
+        // One diagonal crosses the clip, with both of its ends outside.
+        let diagonal = |clip| outline_enters(&craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (10.0, 10.0).into()], false), clip);
+        assert!(diagonal(Rect::new(4.0, 3.0, 6.0, 7.0)));
+        assert!(!diagonal(Rect::new(1.0, 4.0, 3.0, 9.0)));
+        // The fill of an open triangle ends at the line between its ends.
+        let open = craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (10.0, 0.0).into(), (10.0, 10.0).into()], false);
+        assert!(outline_enters(&open, Rect::new(4.0, 4.0, 6.0, 6.0)));
+        assert!(!outline_enters(&open, Rect::new(6.0, 2.0, 8.0, 4.0)));
+    }
+
+    /// Visible painted contours of glyph size can count for nearby text. Each contour counts once,
+    /// and text with fewer contours to spare claims its outlines first.
+    #[test]
+    fn outlines_of_type_are_found_lines_away_and_counted_once() {
+        let outlines = |side: f64, change: &dyn Fn(&mut Node)| outlines_at(side, &[100.0], change);
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        let found = |objects: &[Vec<Arc<Node>>], doc: &Document| outlined_type(objects, doc, &frame).map(|found| found.objects.len());
+        let plain = outlines(4.0, &|_| {});
+        assert_eq!(found(&[words(100.0)], &plain), Some(1));
+        let mut stacked = words(100.0);
+        stacked.push(stacked[0].clone());
+        assert_eq!(found(&[stacked], &plain), Some(1), "two paint passes share one set of outlines");
+        assert_eq!(found(&[words(120.0)], &plain), Some(1), "two and a half times its size below");
+        let page_copy = Frame::alone(&plain, plain.artboards[0].rect);
+        assert!(outlined_type(&[words(100.0)], &plain, &page_copy).is_some(), "the page has the same contours");
+        let mut split = Frame::alone(&empty, Rect::new(0.0, 0.0, 200.0, 110.0));
+        split.pages.push((Rect::new(0.0, 200.0, 200.0, 290.0), Affine::translate(Vec2::new(0.0, -90.0))));
+        assert!(outlined_type(&[words(120.0)], &plain, &split).is_none());
+        let second = outlines_at(4.0, &[120.0], &|_| {});
+        assert!(outlined_type(&[words(120.0)], &second, &split).is_some());
+        let with_dots = outlines(4.0, &|n| {
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(15.0, 93.0, 16.0, 94.0)).subpaths);
+            }
+        });
+        let areas = |doc| outlined_type(&[words(100.0)], doc, &frame).map(|found| found.areas);
+        let Some(expected) = areas(&plain) else { panic!("the five glyph contours should match") };
+        assert_eq!(areas(&with_dots), Some(expected));
+        assert_eq!(found(&[words(150.0)], &plain), None, "too far below");
+        assert_eq!(found(&[words(100.0), words(110.0)], &plain), None, "five contours for twenty letters");
+        assert_eq!(found(&[words(100.0)], &outlines(1.0, &|_| {})), None, "dots are too small");
+        // The line at 100 is closest to the only contours the line at 120 can use.
+        let shared = outlines_at(4.0, &[78.0, 100.0], &|_| {});
+        assert_eq!(found(&[words(100.0), words(120.0)], &shared), Some(2));
+        assert_eq!(found(&[words(120.0), words(100.0)], &shared), Some(2));
+        assert_eq!(found(&[words(100.0)], &outlines(13.0, &|_| {})), None, "larger than glyphs");
+        assert_eq!(found(&[words(100.0)], &outlines(4.0, &|n| n.visible = false)), None, "hidden");
+        assert_eq!(found(&[words(100.0)], &outlines(4.0, &|n| n.appearance = Appearance::default().into())), None, "without paint");
+        let clipping = outlines(4.0, &|n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+        });
+        assert_eq!(found(&[words(100.0)], &clipping), None, "clipping paths");
+        let mut unprinted = plain.clone();
+        if let NodeKind::Layer { printable, .. } = &mut Arc::make_mut(&mut unprinted.layers[0]).kind {
+            *printable = false;
+        }
+        assert_eq!(found(&[words(100.0)], &unprinted), None, "a layer that doesn't print");
+        let mut masked = plain.clone();
+        let mask = vectorcraft_doc::OpacityMask::new(Node::group(masked.alloc_id(), vec![]), true);
+        Arc::make_mut(&mut masked.layers[0]).extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(found(&[words(100.0)], &masked), None);
+        // Wrap the outlines in a clip group.
+        let clipped = |shape: PathData| {
+            let mut doc = plain.clone();
+            let mut children = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
+            let mut path = Node::path(doc.alloc_id(), shape, Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut path.kind {
+                *clipping = true;
+            }
+            children.insert(0, Arc::new(path));
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            doc
+        };
+        let clip_rect = |x| craft_geom::shapes::rectangle(Rect::new(x, 90.0, x + 40.0, 110.0));
+        assert_eq!(found(&[words(100.0)], &clipped(clip_rect(0.0))), Some(1), "inside the clipping path");
+        assert_eq!(found(&[words(100.0)], &clipped(clip_rect(100.0))), None, "clipped away");
+        let mut two_contours = clip_rect(0.0);
+        two_contours.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(5.0, 95.0, 30.0, 105.0)).subpaths);
+        assert_eq!(found(&[words(100.0)], &clipped(two_contours)), None);
+        let mut triangle = kurbo::BezPath::new();
+        triangle.move_to((0.0, 90.0));
+        triangle.line_to((40.0, 90.0));
+        triangle.line_to((0.0, 110.0));
+        triangle.close_path();
+        assert_eq!(found(&[words(100.0)], &clipped(PathData::from_bezpath(&triangle))), None, "the triangle only fills half its bounds");
+        // Spaces draw nothing, so they need no outlines.
+        let mut spaces = words(20.0);
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut spaces[0]).kind {
+            t.runs[0].text = "  ".into();
+        }
+        assert_eq!(found(&[spaces], &plain), Some(0));
+    }
 
     /// Spot swatch `name` of gray `k`.
     fn ink(name: &str, k: f32) -> Swatch {
@@ -5084,6 +6730,40 @@ mod candidate_tests {
         }
     }
 
+    /// Page art in a spot ink whose color the page has converted or rounded links to the document's
+    /// swatch of that ink. An ink of its name in a color far from it gets a numbered swatch.
+    #[test]
+    fn page_art_links_to_the_ink_whose_color_the_page_converted() {
+        use vectorcraft_color::{Color, Paint};
+
+        let harbor = |color: Color| Swatch { name: "Harbor".into(), paint: Paint::solid(color), global: true, spot: true };
+        let blue = Color::lab(50.0, -5.0, -30.0);
+        let Color::Cmyk { c, m, y, k } = blue.separated() else { panic!("inks") };
+        let [r, g, b] = blue.to_rgb();
+        let rgb = Color::rgb(0.200_85, 0.4, 0.6);
+        let orange = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+        let cases = [
+            ("Lab as CMYK", blue, Color::cmyk(c, m, y, k), None),
+            ("Lab as the CMYK of other settings", blue, Color::cmyk(c - 0.02, m + 0.02, y, k), None),
+            ("Lab as RGB", blue, Color::rgb(r, g, b), None),
+            ("RGB, rounded", rgb, Color::rgb(0.2008, 0.4, 0.6), None),
+            ("Lab, another CMYK color", blue, orange, Some("Harbor 2")),
+            ("RGB, another color", rgb, Color::rgb(0.21, 0.4, 0.6), Some("Harbor 2")),
+        ];
+        for (what, own, shown, numbered) in cases {
+            let (mut doc, mut page) = (Document::new(10.0, 10.0), Document::new(10.0, 10.0));
+            doc.swatches = vec![harbor(own)].into();
+            page.swatches = vec![harbor(shown)].into();
+            let mut resources = PageResources::new(&page);
+            let art = painted(1, linked(&harbor(shown)));
+            copy_page_resources(&mut doc, &mut resources, &[&art]).unwrap();
+            assert_eq!(resources.names.inks.get("Harbor").map(String::as_str), numbered, "{what}");
+            let names: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, std::iter::once("Harbor").chain(numbered).collect::<Vec<_>>(), "{what}");
+            assert_eq!(doc.swatch("Harbor"), Some(&harbor(own)), "{what}");
+        }
+    }
+
     /// An ink of page art keeps the numbered swatch it got first for all the art copied from the page,
     /// also when the document gets another numbered swatch in its color before that one.
     #[test]
@@ -5242,7 +6922,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let held = |key_text: usize, own_text: usize, pieces: usize| {
             let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
@@ -5587,6 +7266,28 @@ mod candidate_tests {
         assert_eq!(read(&art), [at(3.0), at(3.0), at(3.0)]);
     }
 
+    /// The gap sizes of Live Paint groups scale with the art, in the masks that move with it too.
+    #[test]
+    fn scaling_art_scales_the_gap_sizes_of_its_live_paint_groups() {
+        use vectorcraft_doc::{GapOptions, GapSize, OpacityMask};
+        let group = |id: u64, size: GapSize| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size, ..GapOptions::default() }));
+            n
+        };
+        let masked = |id: u64, linked: bool| {
+            let mut n = Node::group(NodeId(id), vec![]);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(group(id + 1, GapSize::Small), true) }));
+            Arc::new(n)
+        };
+        let widest = Arc::new(group(11, GapSize::Custom(60.0)));
+        let mut art = Node::group(NodeId(1), vec![Arc::new(group(10, GapSize::Small)), widest, masked(20, true), masked(30, false)]);
+        scale_art(&mut art, 2.0, false);
+        let mut sizes = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |n| sizes.extend(n.extras().live_paint_gaps.as_ref().map(|g| g.size)));
+        assert_eq!(sizes, [GapSize::Medium, GapSize::Custom(GapSize::MAX), GapSize::Medium, GapSize::Small]);
+    }
+
     /// The wrap offsets in the opacity masks that are scaled with the document are scaled with them: all
     /// of them, on the layers and in symbols, or those linked to an object on a layer in data that has the
     /// others at their own size.
@@ -5612,7 +7313,7 @@ mod candidate_tests {
                 let art = holder(&mut doc);
                 doc.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
                 let mut notes = vec![];
-                scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
+                scale_read_document(&mut doc, 10.0, false, own_size, &HashSet::new(), &mut notes);
                 assert!(notes.is_empty(), "{notes:?}");
                 let offset = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.extras().wrap).map(|w| w.offset);
                 assert_eq!(doc.node(id).and_then(offset), Some(on_layers), "layer, own size {own_size}, linked {linked}");
@@ -5720,8 +7421,60 @@ mod candidate_tests {
         }
     }
 
+    /// A template layer in a group, in its groups and layers too, adds nothing to the box left out for
+    /// the group, also where a fill of the group is drawn along its members. A layer that only has its
+    /// Print option off does: the page draws it in a group. So does a template layer in a clipping object,
+    /// which adds to the region that object clips to.
+    #[test]
+    fn a_groups_box_leaves_out_its_template_layers() {
+        // GUARDS: the box hid a difference of other art under the template layer from the page check.
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for round in ["the group", "a group in it", "a layer in it", "a clipping object in it"] {
+            for painted in [false, true] {
+                for is_template in [true, false] {
+                    let mut doc = Document::new(100.0, 100.0);
+                    let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+                    doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+                    let xf = Affine::translate((40.0, 30.0));
+                    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+                    let alone = placed.visual_bounds_with(&doc.symbol_boxes()).unwrap();
+                    let traced = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                    let mut layer = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+                    let NodeKind::Layer { template, printable, children, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+                    (*template, *printable, *children) = (is_template, false, vec![Arc::new(traced)]);
+                    let held = match round {
+                        "a group in it" => Node::group(doc.alloc_id(), vec![Arc::new(layer)]),
+                        "a layer in it" => {
+                            let mut outer = Node::layer(doc.alloc_id(), "Outer", vectorcraft_doc::LayerColor::Preset(0));
+                            outer.children_mut().unwrap().push(Arc::new(layer));
+                            outer
+                        }
+                        "a clipping object in it" => {
+                            let clip = Node::group(doc.alloc_id(), vec![Arc::new(layer)]);
+                            let clipped = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+                            Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true })
+                        }
+                        _ => layer,
+                    };
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(held)]);
+                    if painted {
+                        let fill = vectorcraft_doc::FillLayer::new(vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK));
+                        group.appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
+                    }
+                    let id = group.id;
+                    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+                    let left_out = is_template && round != "a clipping object in it";
+                    let want = if left_out { alone } else { alone.union(far) };
+                    let boxes = super::instance_boxes(&doc, &[id], false);
+                    assert_eq!(boxes, [want], "in {round}, painted: {painted}, template: {is_template}");
+                }
+            }
+        }
+    }
+
     /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
-    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// and there is none for one in a hidden group or layer, or clipped by a path without anchors. A
+    /// clipping path with live effects, on it or
     /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
     /// hold, leave the box whole.
     #[test]
@@ -5730,6 +7483,7 @@ mod candidate_tests {
         for (case, want) in [
             ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
             ("clipped away", None),
+            ("clip of an empty path", None),
             ("clip with an effect", Some(whole)),
             ("clip with a fill's effect", Some(whole)),
             ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
@@ -5764,6 +7518,7 @@ mod candidate_tests {
                         fill.effects.push(effect());
                         Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
                     }
+                    "clip of an empty path" => clip = Arc::new(Node::path(clip.id, Default::default(), Default::default())),
                     "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
                     "clip of type on a path" | "clip of point type" => {
                         let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
@@ -5822,6 +7577,10 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+            // The boxes of looks there go the same way.
+            let looks = || [id, inner].map(|id| (id, Rect::new(0.0, 0.0, 10.0, 10.0))).to_vec();
+            let left_out = [Page::Artboard, Page::ExportedArt].map(|page| super::left_out_of_comparisons(page, &doc, looks(), vec![]).len());
+            assert_eq!(left_out, drawn, "looks, template: {is_template}, prints: {prints}");
         }
     }
 
@@ -6022,26 +7781,166 @@ mod candidate_tests {
     /// wrote, where that mask's art is at its own size.
     #[test]
     fn scaling_a_read_document_scales_unlinked_opacity_masks() {
+        use vectorcraft_doc::{GapOptions, GapSize};
+
         for own_size in [false, true] {
             let mut doc = Document::new(100.0, 100.0);
             let mut boxes = vec![];
             for linked in [true, false] {
-                let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
-                let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+                let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(1.0, 2.0, 3.0, 4.0)), Default::default());
+                let mut art = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+                art.extras_mut().live_paint_gaps = Some(Box::new(GapOptions { detect: true, size: GapSize::Small, ..GapOptions::default() }));
+                let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
                 mask.linked = linked;
                 let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
                 n.extras_mut().mask = Some(Box::new(mask));
                 boxes.push((linked, doc.insert(Some(doc.layers[0].id), 0, n).unwrap()));
             }
             let mut notes = vec![];
-            scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
+            scale_read_document(&mut doc, 10.0, false, own_size, &HashSet::new(), &mut notes);
             assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
-                let mask = doc.node(id).and_then(|n| n.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()));
-                let want = if linked || !own_size { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
-                assert_eq!(mask, Some(want), "linked {linked}, own size {own_size}");
+                let art = &doc.node(id).unwrap().extras().mask.as_ref().unwrap().art;
+                let scaled = linked || !own_size;
+                let want = if scaled { Rect::new(10.0, 20.0, 30.0, 40.0) } else { Rect::new(1.0, 2.0, 3.0, 4.0) };
+                assert_eq!(art.geometric_bounds(), Some(want), "linked {linked}, own size {own_size}");
+                assert_eq!(art.gap_options().size, if scaled { GapSize::Custom(30.0) } else { GapSize::Small });
             }
         }
+    }
+
+    /// Type made from the data takes the scale of the document into its size, on the layers and in a
+    /// mask that is scaled. Type in a mask at its own size, the page's type and type with an inset
+    /// that a document doesn't take at that size keep theirs, and so does the type threaded with it.
+    #[test]
+    fn scaling_a_read_document_gives_its_type_the_size_it_is_drawn_at() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let words = |id: NodeId, inset: f64| {
+            let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::new(2.0, 4.0), "Type", style);
+            if inset > 0.0 {
+                text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                text.area.inset = inset;
+            }
+            Node::new(id, NodeKind::Text(Box::new(text)))
+        };
+        let [large, page, inset, threaded] = [(); 4].map(|()| doc.alloc_id());
+        for (id, by) in [(large, 0.0), (page, 0.0), (inset, 2_000.0), (threaded, 1.0)] {
+            doc.insert(Some(layer), usize::MAX, words(id, by)).unwrap();
+        }
+        doc.text_threads.push(vec![threaded, inset]);
+        let masks = [true, false].map(|linked| {
+            let (id, art) = (doc.alloc_id(), doc.alloc_id());
+            let mut mask = vectorcraft_doc::OpacityMask::new(words(art, 0.0), true);
+            mask.linked = linked;
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
+            n.extras_mut().mask = Some(Box::new(mask));
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+            (id, art)
+        });
+        let type_made = HashSet::from([large, inset, threaded, masks[0].1, masks[1].1]);
+        let enlarged = scale_read_document(&mut doc, 10.0, false, true, &type_made, &mut vec![]);
+        assert_eq!(enlarged, HashSet::from([large, masks[0].1]));
+
+        let size = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("expected type: {:?}", n.kind) };
+            (t.runs[0].style.size, t.xf.determinant().sqrt())
+        };
+        let in_mask = |id: NodeId| size(&doc.node(id).unwrap().extras().mask.as_ref().unwrap().art);
+        for (what, (points, scale), want) in [
+            ("on a layer", size(doc.node(large).unwrap()), (30.0, 1.0)),
+            ("of the page", size(doc.node(page).unwrap()), (3.0, 10.0)),
+            ("with a wide inset", size(doc.node(inset).unwrap()), (3.0, 10.0)),
+            ("threaded with that", size(doc.node(threaded).unwrap()), (3.0, 10.0)),
+            ("in a linked mask", in_mask(masks[0].0), (30.0, 1.0)),
+            ("in a mask at its own size", in_mask(masks[1].0), (3.0, 1.0)),
+        ] {
+            assert!((points - want.0).abs() < 1e-9 && (scale - want.1).abs() < 1e-9, "type {what}: {points} at {scale}");
+        }
+    }
+
+    /// A style that as many objects use at half their size as at their own is defined for those at their
+    /// own size, in a document drawn larger than its data too. Type that took the scale of the document
+    /// decides over type that keeps the lengths of the data.
+    #[test]
+    fn styles_follow_the_unscaled_type_of_a_document_drawn_larger() {
+        let linked = |name: &str| {
+            let style = vectorcraft_doc::CharStyle { style_name: Some(name.into()), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+            text.para.style_name = Some(name.into());
+            text
+        };
+        let [shared, in_tile] = ["Shared", "In a tile"].map(linked);
+        for character in [true, false] {
+            let as_read = [(1.0, &shared), (1.0, &in_tile)];
+            let scales = scales_of_styles(&as_read, &[(0.5, &shared), (1.0, &shared)], 10.0, character);
+            assert_eq!(scales, HashMap::from([("Shared".to_string(), 10.0), ("In a tile".to_string(), 1.0)]), "{character}");
+        }
+    }
+
+    /// Character and paragraph styles that a scale enlarged lose the noise of the multiplication, the
+    /// character attributes of a paragraph style too. Styles at the data's own size stay as read.
+    #[test]
+    fn enlarged_text_styles_have_no_noise_in_their_lengths() {
+        let noisy = 1.1 * 3.0;
+        for (scale, want) in [(3.0, 3.3), (1.0, noisy)] {
+            let attrs = |key: &str| serde_json::Map::from_iter([(key.to_string(), serde_json::json!(noisy))]);
+            let mut body = vectorcraft_doc::TextStyleDef::new("Body", attrs("left_indent"));
+            body.char_attrs = attrs("size");
+            let mut doc = Document::new(100.0, 100.0);
+            doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Large", attrs("size"))].into();
+            doc.para_styles = vec![body].into();
+            let lengths = |doc: &Document| {
+                let (large, body) = (&doc.char_styles[0], &doc.para_styles[0]);
+                [&large.attrs["size"], &body.attrs["left_indent"], &body.char_attrs["size"]].map(|v| v.as_f64())
+            };
+            // Styles whose type keeps the lengths of the data keep them too.
+            let kept = ["Large", "Body"].map(|name| HashSet::from([name.to_string()]));
+            tidy_scaled_styles(&mut doc, scale, &kept);
+            assert_eq!(lengths(&doc), [Some(noisy); 3], "{scale}, as read");
+            tidy_scaled_styles(&mut doc, scale, &[HashSet::new(), HashSet::new()]);
+            assert_eq!(lengths(&doc), [Some(want); 3], "{scale}");
+        }
+    }
+
+    /// The styles that only type with the lengths of the data has are kept as read: not one that type
+    /// with rounded lengths has too, nor the Normal styles.
+    #[test]
+    fn styles_of_type_that_keeps_its_lengths_are_kept_as_read() {
+        let linked = |character: &str, paragraph: &str| {
+            let style = vectorcraft_doc::CharStyle { style_name: Some(character.into()), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+            text.para.style_name = Some(paragraph.into());
+            text
+        };
+        let [own, shared, normal] =
+            [linked("Own letters", "Own lines"), linked("Shared letters", "Shared lines"), linked(NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE)];
+        let kept = [true, false].map(|character| styles_as_read(&[(1.0, &own), (1.0, &shared), (1.0, &normal)], &[(1.0, &shared)], character));
+        assert_eq!(kept, ["Own letters", "Own lines"].map(|name| HashSet::from([name.to_string()])));
+    }
+
+    /// All type of a thread gets the same distance between its implicit tab stops when one of its
+    /// frames has a tab. Type in no thread that has one keeps the standard distance.
+    #[test]
+    fn a_tab_in_one_frame_scales_the_tab_distance_of_its_whole_thread() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [with_tab, threaded, single] = ["A\ttab", "without", "alone"].map(|words| {
+            let id = doc.alloc_id();
+            let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, words, style);
+            text.xf = Affine::scale(10.0);
+            doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            id
+        });
+        doc.text_threads.push(vec![with_tab, threaded]);
+        // Before the scale the matrices enlarged no area.
+        let areas = HashMap::from([with_tab, threaded, single].map(|id| (id, 1.0)));
+        let enlarged = enlarged_type(&doc, 10.0, &areas);
+        let interval = |id: NodeId| enlarged.get(&id).map(|t| (t.runs[0].style.size, t.para.default_tab_interval));
+        let wider = Some(10.0 * vectorcraft_doc::text::DEFAULT_TAB_INTERVAL);
+        assert_eq!([with_tab, threaded, single].map(interval), [Some((30.0, wider)), Some((30.0, wider)), Some((30.0, None))]);
     }
 
     /// Layers, opacity masks, graphic styles and symbols read in the units of a page scaled up to
@@ -6066,7 +7965,7 @@ mod candidate_tests {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
             let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
-            scale_read_document(&mut doc, 10.0, true, false, &mut vec![]);
+            scale_read_document(&mut doc, 10.0, true, false, &HashSet::new(), &mut vec![]);
             let n = doc.node(id).unwrap();
             let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
             let style = &doc.graphic_style("Wide").unwrap().appearance;
@@ -6434,8 +8333,8 @@ mod candidate_tests {
         assert_eq!(wrap_shapes(&doc, text), 0);
     }
 
-    /// An image variable binds the linked image its XML id names, and not an embedded image or a
-    /// path; a text variable binds the type a slot became, and not a slot that became two text
+    /// An image variable binds the linked image or placed document its XML id names, and not an
+    /// embedded image or a path; a text variable binds the type a slot became, and not a slot that became two text
     /// objects; a visibility variable binds every object that took a slot's place and is still in
     /// the document, and a layer; a graph variable binds a graph with its data, and not a path or
     /// a plain group. A locked object, one in a hidden group and objects on a locked artboard are
@@ -6455,6 +8354,18 @@ mod candidate_tests {
             id
         };
         let (linked, embedded) = (image(&mut doc, Some(LinkInfo::new("/a.png"))), image(&mut doc, None));
+        let file = doc.alloc_id();
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/a.eps"),
+            key: "e".into(),
+            bounding: false,
+            page_box: vectorcraft_doc::PageBox::Crop,
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(file, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
         doc.node_mut(locked).unwrap().locked = true;
         let hidden = doc.alloc_id();
         let inside = doc.alloc_id();
@@ -6496,6 +8407,7 @@ mod candidate_tests {
         let ids: std::collections::HashMap<String, Option<NodeId>> = [
             ("linked", Some(linked)),
             ("embedded", Some(embedded)),
+            ("file", Some(file)),
             ("path", Some(path)),
             ("locked", Some(locked)),
             ("inside", Some(inside)),
@@ -6516,6 +8428,7 @@ mod candidate_tests {
         let refs = [
             bind("v_image", "linked"),
             bind("v_image", "embedded"),
+            bind("v_image", "file"),
             bind("v_image", "path"),
             bind("v_image", "inside"),
             bind("v_text", "slot"),
@@ -6527,19 +8440,85 @@ mod candidate_tests {
             bind("v_graph", "group"),
             bind("v_graph", "graph"),
         ];
-        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
+        let none = std::collections::HashMap::new();
+        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&none; 3]);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
         };
-        assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside]));
+        assert_eq!(sorted(doc.variables.objects_of("v_image")), sorted(vec![linked, inside, file]));
         assert_eq!(doc.variables.objects_of("v_text"), [made]);
         assert_eq!(sorted(doc.variables.objects_of("v_shown")), sorted(vec![one, two, locked, layer]));
         assert_eq!(doc.variables.objects_of("v_graph"), [graph]);
-        assert_eq!((skipped, held.len()), (5 + 3, 7));
+        assert_eq!((skipped, held.len()), (5 + 3, 8));
         // Of the bindings made, one is lost with its object.
         doc.variables.bindings.remove(&made);
         assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
+        // Type with its look beside it shows and hides with the look, and its text is the type's alone.
+        let beside = std::collections::HashMap::from([(slot, path)]);
+        let refs = [bind("v_shown", "slot"), bind("v_text", "slot")];
+        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&none, &none, &beside]);
+        assert_eq!(held, [(vec![made, path], "v_shown"), (vec![made], "v_text")]);
+        assert_eq!(skipped, 0);
+    }
+
+    /// The objects of variable bindings are looked up in one walk of the document, however many bindings name
+    /// objects that aren't on its layers. A linked image, the group that a visibility variable binds in place
+    /// of its type, and the live envelope's type that a text variable binds are bound.
+    #[test]
+    fn variable_bindings_look_their_objects_up_in_one_walk() {
+        use vectorcraft_doc::{Variable, Variables};
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let typed = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let (linked, group) = (doc.alloc_id(), doc.alloc_id());
+        doc.insert(Some(layer), 1, linked_image(linked)).unwrap();
+        doc.insert(Some(layer), 2, Node::group(group, vec![])).unwrap();
+        let [slot, styled, hidden_type] = std::array::from_fn(|_| doc.alloc_id());
+        let mut ids: HashMap<String, Option<NodeId>> =
+            [("linked", linked), ("slot", slot), ("styled", styled)].map(|(name, id)| (name.to_string(), Some(id))).into();
+        ids.extend((0..20).map(|i| (format!("gone{i}"), Some(doc.alloc_id()))));
+        let var = |name: &str, kind| Variable { name: name.into(), kind };
+        doc.variables = Variables {
+            variables: vec![var("v_image", VariableKind::Image), var("v_text", VariableKind::Text), var("v_shown", VariableKind::Visibility)],
+            ..Default::default()
+        }
+        .into();
+        let bind = |variable: &str, target: &str| ai::BindingRef { variable: variable.into(), target: Some(target.into()) };
+        let mut refs = vec![bind("v_image", "linked"), bind("v_text", "slot"), bind("v_shown", "styled")];
+        refs.extend((0..20).map(|i| bind("v_image", &format!("gone{i}"))));
+        let filled = [(slot, Filled { text: vec![hidden_type], objects: vec![hidden_type] })].into();
+        let (text_looks, retyped, beside) = ([(styled, group)].into(), [(hidden_type, typed)].into(), HashMap::new());
+        let walks = vectorcraft_doc::tree_walks();
+        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&text_looks, &retyped, &beside]);
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        assert_eq!(doc.variables.objects_of("v_image"), [linked]);
+        assert_eq!(doc.variables.objects_of("v_text"), [typed]);
+        assert_eq!(doc.variables.objects_of("v_shown"), [group]);
+        assert_eq!((skipped, held.len()), (20, 3));
+    }
+
+    /// The type that lost its art style's drawing is looked for in one walk of the document, however much of it
+    /// isn't on the layers any more.
+    #[test]
+    fn type_without_its_styles_drawing_is_looked_up_in_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let there = insert_area(&mut doc, 0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let made: Vec<(NodeId, NodeId)> = (0..20).map(|_| (doc.alloc_id(), doc.alloc_id())).collect();
+        let mut filled: HashMap<NodeId, Filled> =
+            made.iter().map(|(slot, gone)| (*slot, Filled { text: vec![*gone], objects: vec![*gone] })).collect();
+        let last = doc.alloc_id();
+        let mut left: Vec<ai::TypeLeftPlain> = made.iter().map(|(slot, _)| ai::TypeLeftPlain { slot: *slot, beside: vec![last] }).collect();
+        let none = HashMap::new();
+        let note = |filled: &HashMap<NodeId, Filled>, left: &[ai::TypeLeftPlain]| {
+            let walks = vectorcraft_doc::tree_walks();
+            let note = plain_type_note(&doc, left, [filled, &none], &Default::default(), &Default::default());
+            (note.is_some(), vectorcraft_doc::tree_walks() - walks)
+        };
+        assert_eq!(note(&filled, &left), (false, 1));
+        filled.insert(last, Filled { text: vec![there], objects: vec![there] });
+        left.push(ai::TypeLeftPlain { slot: last, beside: vec![] });
+        assert_eq!(note(&filled, &left), (true, 1));
     }
 
     /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
@@ -6684,7 +8663,7 @@ mod candidate_tests {
 
         let mut moved = *moved;
         let page = ai::PlacedPage { id: image, page: 2, bounding: false, page_box: vectorcraft_doc::PageBox::Media, size: (10.0, 10.0) };
-        assert!(!settle_placed(&mut moved, &placed, &[page], &[]));
+        settle_placed(&mut moved, &placed, &[page], &[]);
         let documents = files(&moved);
         assert_eq!(documents.len(), COPIES + 2);
         for n in &documents {
@@ -6883,6 +8862,7 @@ mod candidate_tests {
             pages: vec![(first, Affine::IDENTITY), (second, Affine::IDENTITY)],
             more: vec![],
             non_printing: false,
+            says_hidden: true,
             lines: LineStrokes::new(),
         };
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
@@ -7052,6 +9032,34 @@ mod candidate_tests {
         let frame = Frame::alone(&page, rect);
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object's appearance is not identifiable in the page art");
+    }
+
+    /// The page's art that replaces an object, one that isn't read or one that the page draws in another
+    /// color, keeps the object's note, Show Center, URL and data.
+    #[test]
+    fn page_art_keeps_the_attributes_of_the_object_it_replaces() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let (mut doc, [id, ..]) = four_squares([gray, black, black, black]);
+        doc.node_mut(id).unwrap().edit_attrs(|a| {
+            a.note = "front door".into();
+            a.show_center = Some(true);
+            a.url = "https://example.com/door".into();
+            a.data.push(("part".into(), "A-12".into()));
+        });
+        let attrs = |d: &Document| d.node(id).unwrap().extras().attrs.clone();
+        let read = attrs(&doc);
+        assert!(read.is_some());
+        let page = black_page(&FOUR);
+        let frame = frame_of(&page, false);
+
+        let mut unread = doc.clone();
+        replace_unread(&mut unread, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        let mut view = PageView::new(&frame);
+        let (differing, _) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        for (what, replaced) in [("unread", &unread), ("differing", &differing)] {
+            assert!(matches!(replaced.node(id).unwrap().kind, NodeKind::Group { .. }), "{what}");
+            assert_eq!(attrs(replaced), read, "{what}");
+        }
     }
 
     /// A group that isn't read, with a wrap object above a square in it, isn't replaced where area type
@@ -7299,6 +9307,508 @@ mod candidate_tests {
             replace_unread(&mut one_box_doc, &frame, &unread, &[], &BTreeSet::new(), &mut BTreeSet::new()).unwrap_err(),
             "one page object matches more than one unread object"
         );
+    }
+
+    /// A group with a placed file that the page draws in the file's other box, outside the group, comes in
+    /// with that art too. The other box isn't used when the file's own box has page art, when the file is
+    /// hidden or clipped, or when the art there is that of a live object or another unread one.
+    #[test]
+    fn a_group_takes_page_art_from_the_other_box_of_its_placed_file() {
+        let (member, own, other) = (Rect::new(10.0, 10.0, 20.0, 20.0), Rect::new(30.0, 10.0, 40.0, 20.0), Rect::new(60.0, 10.0, 70.0, 20.0));
+        let overlap = Rect::new(65.0, 10.0, 80.0, 20.0);
+        let black = || Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        // `there` gives the bounds of an object near the other box and whether it is read.
+        for (what, own_art, hidden, clipped, there, moved) in [
+            ("its own box is empty", false, false, false, None, true),
+            ("its own box has art", true, false, false, None, false),
+            ("a hidden file", false, true, false, None, false),
+            ("a clipped file", false, false, true, None, false),
+            ("a live object in the other box", false, false, false, Some((other, true)), false),
+            ("an unread object in the other box", false, false, false, Some((other, false)), false),
+            ("an unread object overlaps the other box without holding its art", false, false, false, Some((overlap, false)), true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.layers[0].id;
+            let painted = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(member), black());
+            let mut placed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(own), black());
+            placed.visible = !hidden;
+            let placed_id = placed.id;
+            let mut inner = vec![Arc::new(placed)];
+            if clipped {
+                let mut clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(own), Appearance::default());
+                let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path: {:?}", clip.kind) };
+                *clipping = true;
+                inner.insert(0, Arc::new(clip));
+            }
+            let mut inner = Node::group(doc.alloc_id(), inner);
+            let NodeKind::Group { clip, .. } = &mut inner.kind else { panic!("a group: {:?}", inner.kind) };
+            *clip = clipped;
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(painted), Arc::new(inner)]);
+            let group_id = group.id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            // An object between the group and the other box is not in the way.
+            let between = Rect::new(45.0, 10.0, 55.0, 20.0);
+            let mut unread = vec![(group_id, vec!["placed files".to_string()])];
+            for (bounds, read) in [Some((between, true)), there].into_iter().flatten() {
+                let object = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(bounds), black());
+                if !read {
+                    unread.push((object.id, vec!["placed files".to_string()]));
+                }
+                doc.insert(Some(layer), 1, object).unwrap();
+            }
+
+            let mut page = Document::new(100.0, 100.0);
+            let overlap_art = (there == Some((overlap, false))).then_some(Rect::new(72.0, 12.0, 78.0, 18.0));
+            for bounds in [Some(member), own_art.then_some(own), Some(between), Some(other), overlap_art].into_iter().flatten() {
+                let art = Node::path(page.alloc_id(), craft_geom::shapes::rectangle(bounds), black());
+                page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
+            }
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            replace_unread(&mut doc, &frame, &unread, &[(placed_id, other)], &BTreeSet::new(), &mut BTreeSet::new())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut drawn = vec![];
+            doc.node(group_id).unwrap().walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.visible {
+                    drawn.extend(n.geometric_bounds());
+                }
+            });
+            let expected: Vec<Rect> = [Some(member), own_art.then_some(own), moved.then_some(other)].into_iter().flatten().collect();
+            assert_eq!(drawn, expected, "{what}");
+        }
+    }
+
+    /// The box of the square in [`group_with_file`].
+    const SQUARE: Rect = Rect::new(10.0, 10.0, 20.0, 20.0);
+    /// The own box of the placed file there.
+    const FILE: Rect = Rect::new(30.0, 10.0, 40.0, 20.0);
+    /// The other box of that file.
+    const ELSEWHERE: Rect = Rect::new(60.0, 10.0, 70.0, 20.0);
+
+    /// Puts a group of a square and a placed file in the first layer of `doc`. → the ids of the group and the file.
+    fn group_with_file(doc: &mut Document) -> (NodeId, NodeId) {
+        let square = filled_rect(doc, SQUARE, vectorcraft_color::Color::BLACK);
+        let file = filled_rect(doc, FILE, vectorcraft_color::Color::BLACK);
+        let file_id = file.id;
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(file)]);
+        let group_id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        (group_id, file_id)
+    }
+
+    /// A page with a black square on each of `boxes`.
+    fn page_of_squares(boxes: &[Rect]) -> Document {
+        let mut page = Document::new(100.0, 100.0);
+        for bounds in boxes {
+            let art = filled_rect(&mut page, *bounds, vectorcraft_color::Color::BLACK);
+            page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
+        }
+        page
+    }
+
+    /// The boxes of the painted paths in the object `id` of `doc`.
+    fn path_boxes(doc: &Document, id: NodeId) -> Vec<Rect> {
+        let mut boxes = vec![];
+        doc.node(id).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        boxes
+    }
+
+    /// A group doesn't take the page art in the other box of its placed file when that art is a piece of a
+    /// live symbol instance, which is inside the box or reaches out of it.
+    #[test]
+    fn a_group_leaves_the_pieces_of_a_live_instance() {
+        let pieces_inside = [Rect::new(60.0, 10.0, 64.0, 20.0), Rect::new(66.0, 10.0, 70.0, 20.0)];
+        let pieces_reaching_out = [Rect::new(61.0, 10.0, 69.0, 20.0), Rect::new(80.0, 10.0, 90.0, 20.0)];
+        for pieces in [pieces_inside, pieces_reaching_out] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            let art = pieces.map(|piece| Arc::new(filled_rect(&mut doc, piece, vectorcraft_color::Color::BLACK)));
+            let art = Arc::new(Node::group(doc.alloc_id(), art.to_vec()));
+            doc.symbols.push(Symbol { name: "Two".into(), art, dynamic: false });
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Two".into(), xf: Affine::IDENTITY });
+            doc.insert(Some(doc.layers[0].id), 1, instance).unwrap();
+            let page = page_of_squares(&[SQUARE, pieces[0], pieces[1]]);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(group, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new())
+                .unwrap_or_else(|e| panic!("{pieces:?}: {e}"));
+            assert_eq!(path_boxes(&doc, group), [SQUARE], "{pieces:?}");
+        }
+    }
+
+    /// A group leaves the page art in the other box of its placed file to an unread object that has its own
+    /// other box there and no page art in its first one.
+    #[test]
+    fn a_group_leaves_the_art_of_an_unread_object_drawn_elsewhere() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (group, file) = group_with_file(&mut doc);
+        let alone = filled_rect(&mut doc, Rect::new(80.0, 80.0, 90.0, 90.0), vectorcraft_color::Color::BLACK);
+        let alone_id = alone.id;
+        doc.insert(Some(doc.layers[0].id), 1, alone).unwrap();
+        let page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(group, vec!["placed files".into()]), (alone_id, vec!["placed files".into()])];
+        let elsewhere = [(file, ELSEWHERE), (alone_id, ELSEWHERE)];
+        replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], [vec![SQUARE], vec![ELSEWHERE]]);
+    }
+
+    /// An unread object that holds no placed file with another box, and can't take the page art in its own box since that art
+    /// lacks its opacity, leaves it to a group whose placed file can be drawn there, and takes the art of its other box. One
+    /// that fits the art keeps it.
+    #[test]
+    fn a_group_takes_the_art_in_the_box_of_an_object_that_cant_use_it() {
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for (opacity, group_last) in [(0.5, false), (0.5, true), (1.0, false), (1.0, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            let mut alone = filled_rect(&mut doc, ELSEWHERE, vectorcraft_color::Color::BLACK);
+            alone.opacity = opacity;
+            let alone_id = alone.id;
+            doc.insert(Some(doc.layers[0].id), 1, alone).unwrap();
+            let mut page = page_of_squares(&[SQUARE, ELSEWHERE]);
+            let mut faded = filled_rect(&mut page, far, vectorcraft_color::Color::BLACK);
+            faded.opacity = 0.5;
+            page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut unread = vec![(group, vec!["placed files".into()]), (alone_id, vec!["placed files".into()])];
+            if group_last {
+                unread.reverse();
+            }
+            let elsewhere = [(file, ELSEWHERE), (alone_id, far)];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            let expected = if opacity < 1.0 { [vec![SQUARE, ELSEWHERE], vec![far]] } else { [vec![SQUARE], vec![ELSEWHERE]] };
+            assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], expected, "opacity {opacity}, group last: {group_last}");
+        }
+    }
+
+    /// An unread object that can take the page art neither in its own box nor in one of its other boxes leaves the art in
+    /// that other box to a group whose placed file can be drawn there, and takes the art of its third box.
+    #[test]
+    fn a_group_takes_the_art_in_another_box_that_an_object_cant_use() {
+        let own = Rect::new(30.0, 50.0, 40.0, 60.0);
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for group_last in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            let mut alone = filled_rect(&mut doc, own, vectorcraft_color::Color::BLACK);
+            alone.opacity = 0.5;
+            let alone_id = alone.id;
+            doc.insert(Some(doc.layers[0].id), 1, alone).unwrap();
+            let mut page = page_of_squares(&[SQUARE, own, ELSEWHERE]);
+            let mut faded = filled_rect(&mut page, far, vectorcraft_color::Color::BLACK);
+            faded.opacity = 0.5;
+            page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut unread = vec![(group, vec!["placed files".into()]), (alone_id, vec!["placed files".into()])];
+            if group_last {
+                unread.reverse();
+            }
+            let elsewhere = [(file, ELSEWHERE), (alone_id, ELSEWHERE), (alone_id, far)];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            assert_eq!([path_boxes(&doc, group), path_boxes(&doc, alone_id)], [vec![SQUARE, ELSEWHERE], vec![far]], "group last: {group_last}");
+        }
+    }
+
+    /// Page art in the other boxes of the placed files of two groups comes in with neither.
+    #[test]
+    fn two_groups_leave_the_art_that_both_their_files_can_have() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (first, first_file) = group_with_file(&mut doc);
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0)];
+        let [square, file] = own.map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+        let second_file = file.id;
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(file)]);
+        let second = group.id;
+        doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+        let page = page_of_squares(&[SQUARE, own[0], ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+        let elsewhere = [(first_file, ELSEWHERE), (second_file, ELSEWHERE)];
+        replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE], vec![own[0]]]);
+    }
+
+    /// A group whose opacity the page art in the other box of its placed file doesn't have can't take that art, and
+    /// leaves it to another group with a placed file that can be drawn there.
+    #[test]
+    fn a_group_takes_the_art_that_another_group_cant_use() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (first, first_file) = group_with_file(&mut doc);
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0)];
+        let [square, file] = own.map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+        let second_file = file.id;
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(file)]);
+        group.opacity = 0.5;
+        let second = group.id;
+        doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+        let mut page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let mut faded = filled_rect(&mut page, own[0], vectorcraft_color::Color::BLACK);
+        faded.opacity = 0.5;
+        page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+        let elsewhere = [(first_file, ELSEWHERE), (second_file, ELSEWHERE)];
+        replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE, ELSEWHERE], vec![own[0]]]);
+    }
+
+    /// A group can't take page art that depends on a faded group reaching out of its placed file's other box, and
+    /// leaves it to a group whose file has a box around the faded group. It also does when it has a second file whose
+    /// box is around the faded group but holds a part of another faded group too, so that box can't be used either.
+    #[test]
+    fn a_group_leaves_art_in_a_faded_page_group_to_the_group_that_can_take_all_of_it() {
+        let rect = |x0, x1| Rect::new(x0, 70.0, x1, 80.0);
+        let (around, part, wide) = (rect(50.0, 72.0), rect(60.0, 70.0), rect(50.0, 80.0));
+        let faded = [[rect(52.0, 58.0), part], [rect(74.0, 78.0), rect(90.0, 95.0)]];
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0), Rect::new(50.0, 50.0, 60.0, 60.0)];
+        for others in [&[part][..], &[wide, part]] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (first, first_file) = group_with_file(&mut doc);
+            let members: Vec<Node> = own.iter().take(1 + others.len()).map(|b| filled_rect(&mut doc, *b, vectorcraft_color::Color::BLACK)).collect();
+            let mut elsewhere = vec![(first_file, around)];
+            elsewhere.extend(members.iter().skip(1).map(|file| file.id).zip(others.iter().copied()));
+            let group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+            let second = group.id;
+            doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+            let mut page = page_of_squares(&[SQUARE, own[0]]);
+            for boxes in faded {
+                let art = boxes.map(|b| Arc::new(filled_rect(&mut page, b, vectorcraft_color::Color::BLACK)));
+                let mut art = Node::group(page.alloc_id(), art.to_vec());
+                art.opacity = 0.5;
+                page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
+            }
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            let taken = [path_boxes(&doc, first), path_boxes(&doc, second)];
+            assert_eq!(taken, [vec![SQUARE, faded[0][0], part], vec![own[0]]], "{others:?}");
+        }
+    }
+
+    /// The other box of a placed file whose art lacks its group's opacity is left out, but kept when there are no
+    /// checks left to find that out.
+    #[test]
+    fn a_group_keeps_its_files_other_box_when_fit_checks_run_out() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Rect::new(10.0, 50.0, 20.0, 60.0);
+        let file_box = Rect::new(30.0, 50.0, 40.0, 60.0);
+        let [square_node, file] = [square, file_box].map(|bounds| filled_rect(&mut doc, bounds, vectorcraft_color::Color::BLACK));
+        let file_id = file.id;
+        let members = [MemberBox { id: file_id, own: file_box, other: ELSEWHERE }];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square_node), Arc::new(file)]);
+        group.opacity = 0.5;
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let mut faded = filled_rect(&mut page, square, vectorcraft_color::Color::BLACK);
+        faded.opacity = 0.5;
+        page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0)];
+        let frame = Frame::alone(&page, pages[0]);
+        let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
+        let live = LiveArt::default();
+        let stand_ins = MemberArt { doc: &doc, pages: &pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
+        let bounds = Rect::new(10.0, 50.0, 40.0, 60.0);
+        let mut checks_left = MAX_OWNER_CHECKS;
+        let mut unfit_checks_left = MAX_OWNER_CHECKS;
+        assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE); 0]);
+        unfit_checks_left = 0;
+        assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE)]);
+    }
+
+    /// Each piece of page art looked at for an unread object's own box takes one of the checks. When they run out, the
+    /// boxes that the objects can use aren't known, which isn't the same as no art in their own boxes. An object without
+    /// another box takes none.
+    #[test]
+    fn finding_the_boxes_of_unread_objects_spends_the_checks_for_page_art() {
+        let mut ids = Document::new(100.0, 100.0);
+        let [first, second, single] = [ids.alloc_id(), ids.alloc_id(), ids.alloc_id()];
+        // Two pieces in the width of the first object's box, both below it, and one in the second object's box.
+        let below = [50.0, 70.0].map(|y| Rect::new(10.0, y, 20.0, y + 10.0));
+        let page = page_of_squares(&[below[0], below[1], FILE]);
+        let (art, by_x) = page_art(&Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0)), &[Affine::IDENTITY]);
+        let unread = [first, second, single].map(|id| (id, vec!["placed files".to_string()]));
+        let bounds = [Some(SQUARE), Some(FILE), Some(below[0])];
+        let elsewhere = [(first, ELSEWHERE), (second, ELSEWHERE)];
+        let all = vec![(first, SQUARE), (second, FILE), (single, below[0]), (first, ELSEWHERE)];
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0)];
+        let live = LiveArt::default();
+        let page_boxes = MemberArt { doc: &ids, pages: &pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
+        // Each of them holds placed files.
+        let members: HashMap<NodeId, Vec<MemberBox>> = [first, second, single].map(|id| (id, vec![])).into();
+        for (mut checks, owners, left) in [(5, Some(all.clone()), 2), (3, Some(all), 0), (2, None, 0), (1, None, 0)] {
+            let (given, mut unfit_checks) = (checks, MAX_OWNER_CHECKS);
+            let found = page_boxes.art_owners(&unread, &bounds, &elsewhere, &members, &mut checks, &mut unfit_checks);
+            assert_eq!(found, owners, "{given} checks");
+            assert_eq!(checks, left, "{given} checks");
+        }
+    }
+
+    /// An object that holds no placed files takes one of the checks for each live object and each piece of page art in the
+    /// width of its box. When they run out, whether the art there fits the object isn't known.
+    #[test]
+    fn finding_if_page_art_fits_an_object_alone_spends_the_checks() {
+        let doc = Document::new(100.0, 100.0);
+        // A piece of page art and a live object are below the box, which has a piece of its own.
+        let below = Rect::new(30.0, 50.0, 40.0, 60.0);
+        let page = page_of_squares(&[below, FILE]);
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0)];
+        let (art, by_x) = page_art(&Frame::alone(&page, pages[0]), &[Affine::IDENTITY]);
+        let live = LiveArt { objects: vec![below], in_pieces: vec![] };
+        let page_boxes = MemberArt { doc: &doc, pages: &pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
+        let object = Node::group(NodeId(7), vec![]);
+        let found = [4, 3, 2, 0].map(|checks| {
+            let (mut left, mut unfit_checks) = (checks, MAX_OWNER_CHECKS);
+            (page_boxes.fits_alone(&object, FILE, &mut left, &mut unfit_checks), left)
+        });
+        assert_eq!(found, [(Some(true), 1), (Some(true), 0), (None, 0), (None, 0)]);
+    }
+
+    /// A group of two placed files without page art in its own box takes the art of their other boxes only when
+    /// the page has art for both.
+    #[test]
+    fn a_group_of_files_alone_takes_the_art_of_all_of_them_or_none() {
+        let boxes = [ELSEWHERE, Rect::new(80.0, 10.0, 90.0, 20.0)];
+        for drawn in [1, 2] {
+            let mut doc = Document::new(100.0, 100.0);
+            let files = [SQUARE, FILE].map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+            let elsewhere = [(files[0].id, boxes[0]), (files[1].id, boxes[1])];
+            let group = Node::group(doc.alloc_id(), files.map(Arc::new).into());
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let page = page_of_squares(&boxes[..drawn]);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(id, vec!["placed files".into()])];
+            let result = replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new());
+            assert_eq!(result.is_ok(), drawn == 2, "{drawn} drawn: {result:?}");
+            let expected = if drawn == 2 { boxes } else { [SQUARE, FILE] };
+            assert_eq!(path_boxes(&doc, id), expected, "{drawn} drawn");
+        }
+    }
+
+    /// A group is replaced by the page art in its own bounds when the art in the other box of its placed file
+    /// depends on a group that reaches out of that box.
+    #[test]
+    fn a_group_is_replaced_from_its_own_bounds_when_the_other_box_cant_be_used() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (group, file) = group_with_file(&mut doc);
+        let mut page = page_of_squares(&[SQUARE]);
+        let faded = [ELSEWHERE, Rect::new(80.0, 10.0, 90.0, 20.0)];
+        let faded = faded.map(|bounds| Arc::new(filled_rect(&mut page, bounds, vectorcraft_color::Color::BLACK)));
+        let mut faded = Node::group(page.alloc_id(), faded.to_vec());
+        faded.opacity = 0.5;
+        page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(group, vec!["placed files".into()])];
+        replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!(path_boxes(&doc, group), [SQUARE]);
+    }
+
+    /// The page art in the other box of a group's placed file is all copied when the file is drawn there or
+    /// when that box is empty. It isn't when the file's own box has art too, nor when a live object is there.
+    #[test]
+    fn page_art_that_a_group_leaves_in_the_other_box_of_its_file_is_found() {
+        for (what, drawn, live, left) in [
+            ("drawn in its own box", vec![SQUARE, FILE], false, false),
+            ("drawn in the other box", vec![SQUARE, ELSEWHERE], false, false),
+            ("art in both boxes", vec![SQUARE, FILE, ELSEWHERE], false, true),
+            ("a live object in the other box", vec![SQUARE, ELSEWHERE], true, true),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            if live {
+                let object = filled_rect(&mut doc, ELSEWHERE, vectorcraft_color::Color::BLACK);
+                doc.insert(Some(doc.layers[0].id), 1, object).unwrap();
+            }
+            let page = page_of_squares(&drawn);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut copied = BTreeSet::new();
+            let unread = [(group, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut copied).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let boards = &doc.artboards;
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, MAX_OWNER_CHECKS), left, "{what}");
+            assert!(!leaves_page_art(&frame, &[], boards, &copied, 0), "{what}");
+            // Without comparisons left, art that starts in the width of the box counts as art that stays.
+            let near = drawn.contains(&ELSEWHERE);
+            assert_eq!(leaves_page_art(&frame, &[ELSEWHERE], boards, &copied, 0), near, "{what}");
+            // The page doesn't show what is on an artboard that reaches past it.
+            let mut wide = boards.clone();
+            wide[0].rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+            let past = [Rect::new(150.0, 10.0, 160.0, 20.0)];
+            assert!(leaves_page_art(&frame, &past, &wide, &copied, MAX_OWNER_CHECKS), "{what}");
+            assert!(!leaves_page_art(&frame, &past, boards, &copied, MAX_OWNER_CHECKS), "{what}");
+        }
+    }
+
+    /// The searches for the page art of a placed file count each piece that starts in the width of a box, also
+    /// one above or below it, and each live object there. A file whose searches take more than are left has no
+    /// other box.
+    #[test]
+    fn a_files_page_art_searches_past_the_owner_checks_find_no_box() {
+        let at = |x: f64, y: f64| Rect::new(x, y, x + 10.0, y + 10.0);
+        // Two pieces are below the file's own box, and one is in its other box.
+        let page = page_of_squares(&[SQUARE, at(30.0, 40.0), at(30.0, 60.0), ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
+        // One live object is below the other box.
+        let live = LiveArt { objects: vec![at(60.0, 80.0)], in_pieces: vec![] };
+        let file = NodeId(7);
+        let members = [MemberBox { id: file, own: FILE, other: ELSEWHERE }];
+        let found = [5, 4, 3, 2].map(|checks| {
+            let mut left = checks;
+            (with_member_art(SQUARE.union(FILE), &members, (&art, &by_x), &live, &mut left).len(), left)
+        });
+        assert_eq!(found, [(1, 1), (1, 0), (0, 0), (0, 0)]);
+    }
+
+    /// Each box, each page object that starts in the width of the area, and each comparison of one in the area
+    /// with a box near it counts. Page objects don't count without a box near the area. A box that takes more
+    /// than are left isn't free.
+    #[test]
+    fn a_box_past_the_owner_checks_isnt_free() {
+        let page = page_of_squares(&[ELSEWHERE]);
+        let node = Arc::clone(&page.layers[0].children().unwrap()[0]);
+        let art = [PageArt { node, bounds: ELSEWHERE, page: 0, end: 1, stateful_ancestor: false }];
+        let owners = [SQUARE, Rect::new(65.0, 10.0, 80.0, 20.0)];
+        let free = [5, 4, 3, 2, 1].map(|checks| {
+            let mut left = checks;
+            (is_free(ELSEWHERE, owners.into_iter(), &art, &[0], &mut left), left)
+        });
+        assert_eq!(free, [(true, 1), (true, 0), (false, 0), (false, 0), (false, 0)]);
+        // The page object is above this area, and takes one check there.
+        let below = Rect::new(60.0, 30.0, 70.0, 40.0);
+        let mut left = 2;
+        assert!(is_free(below, std::iter::once(below), &art, &[0], &mut left));
+        assert_eq!(left, 0);
+        let mut left = 1;
+        assert!(is_free(ELSEWHERE, std::iter::once(SQUARE), &art, &[0], &mut left), "no box is near");
+    }
+
+    /// Where the layers have text slots, the page's type in the other box of a group's placed file can be a
+    /// slot's: the box isn't used and the type stays for the slots. A placed file that isn't in a group keeps
+    /// its other box, and so does any file where there are no slots.
+    #[test]
+    fn page_type_that_can_be_a_slots_stays_out_of_a_group() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (group, file) = group_with_file(&mut doc);
+        let page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let page_type = Arc::clone(&page.layers[0].children().unwrap()[1]);
+        let unread = [(group, vec!["placed files".to_string()])];
+        for (slots, taken) in [(true, 0), (false, 1)] {
+            let mut shown = vec![vec![Arc::clone(&page_type)]];
+            let elsewhere = boxes_without_slot_type(vec![(file, ELSEWHERE), (group, ELSEWHERE)], &unread, slots, &shown);
+            assert_eq!(elsewhere.contains(&(file, ELSEWHERE)), !slots);
+            assert!(elsewhere.contains(&(group, ELSEWHERE)), "{slots}");
+            let elsewhere = boxes_without_slot_type(vec![(file, ELSEWHERE)], &unread, slots, &shown);
+            assert_eq!(take_unread_type(&doc, Some(&frame), &unread, &elsewhere, &mut shown).len(), taken, "{slots}");
+            assert_eq!(shown.len(), 1 - taken, "{slots}");
+        }
     }
 
     /// Only the page's type in the page art that replaces an unread object is taken out of the
@@ -7762,6 +10272,307 @@ mod candidate_tests {
         assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
     }
 
+    /// Four squares on a page of 100 points.
+    const FOUR: [Rect; 4] =
+        [Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 10.0, 80.0, 30.0), Rect::new(10.0, 60.0, 30.0, 80.0), Rect::new(60.0, 60.0, 80.0, 80.0)];
+
+    /// Layers that have [`FOUR`], painted in `colors`, with their ids.
+    fn four_squares(colors: [vectorcraft_color::Color; 4]) -> (Document, [NodeId; 4]) {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        doc.node_mut(layer).unwrap().name = Some("Art".into());
+        let mut ids = [layer; 4];
+        for ((id, rect), color) in ids.iter_mut().zip(FOUR).zip(colors) {
+            let n = filled_rect(&mut doc, rect, color);
+            *id = n.id;
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        (doc, ids)
+    }
+
+    /// In data that doesn't say which objects are hidden, an object that the page leaves out stays as
+    /// it is and is noted, beside one that comes in as the page's art. One with a text wrap isn't
+    /// kept so, and in data that says what is hidden the page's art can't replace it.
+    #[test]
+    fn an_object_the_page_leaves_out_stays_where_the_data_does_not_say_what_is_hidden() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let page = black_page(&FOUR[1..]);
+        let shown = format!("{SHOWN_NOT_ON_PAGE}: Art (1)");
+        let replaced = format!("{DREW_DIFFERENTLY}: Art (1)");
+        for (second, wrapped, says_hidden, want) in [
+            (black, false, false, Some(vec![shown.clone()])),
+            (gray, false, false, Some(vec![replaced, shown])),
+            (black, true, false, None),
+            (black, false, true, None),
+        ] {
+            let (mut doc, [extra, second_id, ..]) = four_squares([black, second, black, black]);
+            if wrapped {
+                doc.node_mut(extra).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 2.0, invert: false });
+            }
+            let frame = Frame { says_hidden, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            assert!(compare(&frame, &mut view, &doc, false).is_err());
+            let found = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false);
+            let what = format!("wrapped {wrapped}, says hidden {says_hidden}");
+            assert_eq!(found.is_some(), want.is_some(), "{what}");
+            let Some((kept, notes)) = found else { continue };
+            let notes: Vec<String> = notes.into_iter().filter(|n| n.starts_with(DREW_DIFFERENTLY) || n.starts_with(SHOWN_NOT_ON_PAGE)).collect();
+            assert_eq!(Some(notes), want, "{what}");
+            assert_eq!(kept.node(extra), doc.node(extra), "{what}: the object the page leaves out stays as it was");
+            assert_eq!(kept.node(second_id) == doc.node(second_id), second == black, "{what}: only a square of another color is replaced");
+        }
+    }
+
+    /// Tests how a shared difference patch is assigned when two touching squares or their background differ.
+    #[test]
+    fn a_difference_across_two_objects_is_of_both() {
+        let squares = [Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(30.0, 10.0, 50.0, 30.0)];
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut objects = vec![];
+        for rect in squares {
+            let n = filled_rect(&mut doc, rect, vectorcraft_color::Color::BLACK);
+            objects.push((String::new(), n.id, rect));
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        let targets: BTreeSet<NodeId> = objects.iter().map(|(_, id, _)| *id).collect();
+        for (drawn, left_out) in [(&squares[..], BTreeSet::new()), (&squares[..0], targets.clone())] {
+            let page = black_page(drawn);
+            let mut view = PageView::new(&frame_of(&page, false));
+            assert_eq!(left_out_of_page(&doc, &mut view, &objects, &targets, false), left_out, "{drawn:?}");
+        }
+        // Both omitted squares stay editable when their difference is one patch.
+        let drawn = [FOUR[2], FOUR[3]];
+        for rect in drawn {
+            let n = filled_rect(&mut doc, rect, vectorcraft_color::Color::BLACK);
+            objects.push((String::new(), n.id, rect));
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        let page = black_page(&drawn);
+        for says_hidden in [false, true] {
+            let frame = Frame { says_hidden, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            let kept = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false);
+            assert_eq!(kept.is_none(), says_hidden);
+            if let Some((kept, notes)) = kept {
+                assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
+                assert_eq!(targets.iter().filter(|id| kept.node(**id) == doc.node(**id)).count(), 2);
+            }
+        }
+
+        let gray = vectorcraft_color::Color::rgb(0.5, 0.5, 0.5);
+        let background = Rect::new(5.0, 5.0, 55.0, 35.0);
+        let n = filled_rect(&mut doc, background, gray);
+        let background_id = n.id;
+        objects.push((String::new(), background_id, background));
+        doc.insert(Some(layer), 0, n).unwrap();
+
+        // The same background on both sides leaves the squares as the only difference.
+        let mut omitted_page = page;
+        let n = filled_rect(&mut omitted_page, background, gray);
+        omitted_page.insert(Some(omitted_page.layers[0].id), 0, n).unwrap();
+        let frame = Frame { says_hidden: false, ..frame_of(&omitted_page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
+        assert_eq!(objects.iter().filter(|(_, id, _)| kept.node(*id) == doc.node(*id)).count(), 5);
+
+        // A changed background is the replacement target when the page draws both squares.
+        let mut changed_page = black_page(&[squares[0], squares[1], drawn[0], drawn[1]]);
+        // A gray that the comparison tells from the bare page too: it takes 0.9 for white, which
+        // looks as if the page left the background out.
+        let n = filled_rect(&mut changed_page, background, vectorcraft_color::Color::rgb(0.75, 0.75, 0.75));
+        changed_page.insert(Some(changed_page.layers[0].id), 0, n).unwrap();
+        let frame = Frame { says_hidden: false, ..frame_of(&changed_page, false) };
+        let mut view = PageView::new(&frame);
+        let (_, regions) = view.solid_regions_on_every_page(&doc, false).unwrap();
+        let [region] = regions.as_slice() else { panic!("the background difference forms one patch") };
+        assert!(squares.iter().all(|bounds| inside(*bounds, *region)));
+        assert_eq!(differing_objects(&doc, &frame, &mut view, &objects, &regions, false), Some((BTreeSet::from([background_id]), BTreeSet::new())));
+    }
+
+    /// An object that the page leaves out stays live beside a smaller one over it that both draw,
+    /// though the document has only the two.
+    #[test]
+    fn an_omitted_rectangle_and_its_unchanged_overlap_stay_live() {
+        let small = Rect::new(21.0, 16.0, 32.0, 24.0);
+        let page = black_page(&[small]);
+        let doc = black_page(&[FOUR[0], small]);
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.layers, doc.layers);
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(1)")), "{notes:?}");
+    }
+
+    /// Of two touching objects, the page leaves one out and draws the other in another color: the
+    /// first stays live and shown, and the second comes in as the page's art.
+    #[test]
+    fn a_shared_patch_can_hold_an_omitted_object_and_a_replacement() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let (mut doc, [omitted, changed, ..]) = four_squares([black, gray, black, black]);
+        doc.node_mut(omitted).unwrap().transform(Affine::translate((30.0, 0.0)), false);
+        let page = black_page(&FOUR[1..]);
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.node(omitted), doc.node(omitted));
+        assert_ne!(kept.node(changed), doc.node(changed));
+        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+    }
+
+    /// An object that the page leaves out around a smaller one that both draw stays live and shown.
+    #[test]
+    fn a_ring_patch_can_belong_to_an_omitted_holder() {
+        let page = black_page(&[FOUR[0].inflate(-5.0, -5.0), FOUR[2], FOUR[3]]);
+        let mut doc = page.clone();
+        let large = filled_rect(&mut doc, FOUR[0], vectorcraft_color::Color::BLACK);
+        let omitted = doc.insert(Some(doc.layers[0].id), 0, large).unwrap();
+        let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert_eq!(kept.node(omitted), doc.node(omitted));
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+    }
+
+    /// On a large page a comparison pixel is some points wide, so the patch of two touching squares
+    /// that the page leaves out is smaller than the two: both are still found in it.
+    #[test]
+    fn a_patch_can_find_an_inner_object_on_a_large_page() {
+        let black = vectorcraft_color::Color::BLACK;
+        let mut page = Document::new(2000.0, 2000.0);
+        let layer = page.layers[0].id;
+        for rect in [Rect::new(200.0, 1000.0, 400.0, 1200.0), Rect::new(1000.0, 1000.0, 1200.0, 1200.0)] {
+            let n = filled_rect(&mut page, rect, black);
+            page.insert(Some(layer), 0, n).unwrap();
+        }
+        let mut doc = page.clone();
+        let omitted = [Rect::new(200.0, 200.0, 400.0, 400.0), Rect::new(400.0, 200.0, 600.0, 400.0)].map(|rect| {
+            let n = filled_rect(&mut doc, rect, black);
+            doc.insert(Some(layer), 0, n).unwrap()
+        });
+        let frame = Frame { says_hidden: false, ..Frame::alone(&page, Rect::new(0.0, 0.0, 2000.0, 2000.0)) };
+        let mut view = PageView::new(&frame);
+        let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap();
+        assert!(omitted.iter().all(|id| kept.node(*id) == doc.node(*id)));
+        assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with("(2)")), "{notes:?}");
+    }
+
+    /// A background of another color comes in as the page's art though more objects than are weighed
+    /// at a time reach out of it, and those stay as they are.
+    #[test]
+    fn a_changed_background_is_replaced_under_many_unchanged_tabs() {
+        let gray = |level| vectorcraft_color::Color::rgb(level, level, level);
+        let background = Rect::new(8.0, 20.0, 92.0, 80.0);
+        for count in [MAX_DIFFERING, MAX_DIFFERING + 1] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.layers[0].id;
+            let n = filled_rect(&mut doc, background, gray(0.9));
+            let background_id = doc.insert(Some(layer), 0, n).unwrap();
+            let mut tabs = vec![];
+            for i in 0..count {
+                let (x, y) = (10.0 + 2.4 * (i / 2) as f64, if i % 2 == 0 { 14.0 } else { 68.0 });
+                let n = filled_rect(&mut doc, Rect::new(x, y, x + 1.2, y + 18.0), vectorcraft_color::Color::BLACK);
+                tabs.push(doc.insert(Some(layer), i + 1, n).unwrap());
+            }
+            let mut page = doc.clone();
+            let n = filled_rect(&mut page, background, gray(0.5));
+            page.node_mut(background_id).unwrap().appearance = n.appearance;
+            let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            let (kept, notes) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false)
+                .unwrap_or_else(|| panic!("{count} tabs: the background comes in as the page's art"));
+            assert_ne!(kept.node(background_id), doc.node(background_id), "{count} tabs");
+            assert_eq!(tabs.iter().filter(|id| kept.node(**id) == doc.node(**id)).count(), count);
+            assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && n.ends_with("(1)")), "{notes:?}");
+            assert!(!notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE)), "{notes:?}");
+        }
+    }
+
+    /// A difference counts against its smallest holder and objects of the same bounds or smaller, not
+    /// against a larger object around the holder or over a part of a thin one.
+    #[test]
+    fn a_difference_counts_against_objects_no_larger_than_its_holder() {
+        let square = Rect::new(40.0, 40.0, 60.0, 60.0);
+        let line = Rect::new(0.0, 0.0, 100.0, 0.5);
+        for (bounds, holder, counts) in [
+            (square, None, true),
+            (square, Some(square), true),
+            (square.inflate(0.4, 0.4), Some(square), true),
+            (square.inflate(-5.0, -5.0), Some(square), true),
+            (Rect::new(0.0, 0.0, 100.0, 100.0), Some(square), false),
+            (Rect::new(10.0, -0.9, 60.0, 1.4), Some(line), false),
+        ] {
+            assert_eq!(counts_against(bounds, holder), counts, "{bounds:?} with {holder:?}");
+        }
+    }
+
+    /// Of objects with the same bounds (or a fraction of a point larger or smaller), those that the
+    /// page leaves out stay live and shown, whether the page draws the others or none.
+    #[test]
+    fn an_omitted_object_over_others_of_its_bounds_stays_live() {
+        let gray = |level| vectorcraft_color::Color::rgb(level, level, level);
+        for (drawn, omitted, larger) in [(1, 1, 0.0), (2, 1, 0.0), (0, 2, 0.0), (1, 1, 0.4), (1, 1, -0.4), (0, 2, 0.4)] {
+            let mut doc = black_page(&FOUR[1..]);
+            let layer = doc.layers[0].id;
+            for i in 0..drawn {
+                let n = filled_rect(&mut doc, FOUR[0], gray(0.5 + 0.2 * i as f32));
+                doc.insert(Some(layer), 3 + i, n).unwrap();
+            }
+            let page = doc.clone();
+            for i in 0..omitted {
+                let by = larger * (i + 1) as f64;
+                let n = filled_rect(&mut doc, FOUR[0].inflate(by, by), vectorcraft_color::Color::BLACK);
+                doc.insert(Some(layer), 3 + drawn + i, n).unwrap();
+            }
+            let what = format!("{drawn} drawn, {omitted} left out, {larger} larger");
+            let frame = Frame { says_hidden: false, ..frame_of(&page, false) };
+            let mut view = PageView::new(&frame);
+            let (kept, notes) =
+                keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false).unwrap_or_else(|| panic!("{what}: the layers stay live"));
+            assert_eq!(kept.layers, doc.layers, "{what}");
+            let count = format!("({omitted})");
+            assert!(notes.iter().any(|n| n.starts_with(SHOWN_NOT_ON_PAGE) && n.ends_with(&count)), "{what}: {notes:?}");
+        }
+    }
+
+    /// Live art is measured by the art it draws, a symbol instance's by its symbol's.
+    #[test]
+    fn a_live_symbol_instance_is_measured_by_its_symbols_art() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = filled_rect(&mut doc, Rect::new(-2.0, -1.0, 2.0, 1.0), vectorcraft_color::Color::BLACK);
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::translate((20.0, 30.0)) });
+        let mut live = LiveArt::default();
+        collect_live(&instance, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+        assert_eq!(live.objects, [Rect::new(18.0, 29.0, 22.0, 31.0)]);
+        assert_eq!(live.in_pieces, [Rect::new(18.0, 29.0, 22.0, 31.0)]);
+    }
+
+    /// A symbol instance that draws differently from the page comes in as the page's art within the
+    /// box of its symbol's art, and the rest stays.
+    #[test]
+    fn a_symbol_instance_that_draws_differently_comes_in_as_the_page_art() {
+        let (black, gray) = (vectorcraft_color::Color::BLACK, vectorcraft_color::Color::rgb(0.5, 0.5, 0.5));
+        let page = black_page(&FOUR);
+        let (mut doc, [first, rest @ ..]) = four_squares([black; 4]);
+        let art = filled_rect(&mut doc, Rect::new(-10.0, -10.0, 10.0, 10.0), gray);
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+        let xf = Affine::translate(FOUR[0].center().to_vec2());
+        *doc.node_mut(first).unwrap() = Node::new(first, NodeKind::SymbolInstance { symbol: "Box".into(), xf });
+        let frame = frame_of(&page, false);
+        let mut view = PageView::new(&frame);
+        let Some((kept, notes)) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false) else {
+            panic!("the instance comes in as the page's art");
+        };
+        assert!(notes.contains(&format!("{DREW_DIFFERENTLY}: Art (1)")), "{notes:?}");
+        assert!(matches!(kept.node(first).unwrap().kind, NodeKind::Group { .. }));
+        for id in rest {
+            assert_eq!(kept.node(id), doc.node(id));
+        }
+    }
+
     /// A group that holds type is replaced by the page's art where the type is hidden, as an
     /// envelope's source type is, and the type stays in it. It isn't where the type shows.
     #[test]
@@ -7903,6 +10714,165 @@ mod candidate_tests {
         }
     }
 
+    /// An object that the page leaves out of an unread group doesn't stretch the box its page art is looked for
+    /// in: art beside the group stays apart from it. This holds in a nested clipping group too, whose clipping
+    /// path draws nothing. Visible art stretches the box, including a clipping path's paint or Crop Marks.
+    /// A group's own Crop Marks use the bounds of hidden members, even when all its members are hidden.
+    #[test]
+    fn hidden_art_of_an_unread_group_does_not_stretch_its_box() {
+        let black = vectorcraft_color::Color::BLACK;
+        let (drawn, wide, beside) = (Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(5.0, 5.0, 95.0, 95.0), Rect::new(60.0, 60.0, 80.0, 80.0));
+        let live_art: Result<Vec<String>, String> = Err("an unread object's bounds also contain live art".to_string());
+        let cases = [
+            (None, false, Ok(vec![])),
+            (Some("unpainted"), false, Ok(vec![])),
+            (Some("painted"), false, live_art.clone()),
+            (Some("crop marks"), false, live_art.clone()),
+            (None, true, live_art),
+        ];
+        for (nested, visible, replaced) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut stretched = filled_rect(&mut doc, wide, black);
+            stretched.visible = visible;
+            let hidden = stretched.id;
+            if let Some(appearance) = nested {
+                let mut clip = filled_rect(&mut doc, wide, black);
+                if appearance != "painted" {
+                    unpaint(&mut clip);
+                }
+                if appearance == "crop marks" {
+                    clip.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: vectorcraft_effects::CROP_MARKS.into(),
+                        params: serde_json::json!({}),
+                        visible: true,
+                    });
+                }
+                clip.set_clipping_path(true);
+                let art = vec![Arc::new(clip), Arc::new(stretched)];
+                stretched = Node::new(doc.alloc_id(), NodeKind::Group { children: art, clip: true });
+            }
+            let held = filled_rect(&mut doc, drawn, black);
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(held), Arc::new(stretched)]);
+            let layer = doc.layers[0].id;
+            let group = doc.insert(Some(layer), 0, group).unwrap();
+            let neighbor = filled_rect(&mut doc, beside, black);
+            doc.insert(Some(layer), 1, neighbor).unwrap();
+            let page = black_page(&[drawn, beside]);
+            let frame = frame_of(&page, false);
+            let result = replace_unread(&mut doc, &frame, &[(group, vec![])], &[], &BTreeSet::new(), &mut BTreeSet::new());
+            assert_eq!(result, replaced, "nested: {nested:?}, visible: {visible}");
+            if !visible {
+                assert_eq!(doc.node(group).unwrap().children().unwrap().len(), 2, "nested: {nested:?}: the page's square and what it leaves out");
+                assert!(doc.node(hidden).is_some_and(|n| !n.visible), "nested: {nested:?}");
+            }
+        }
+
+        for (on_item, item_visible, effect_visible, keeps_hidden) in
+            [(false, true, true, true), (false, true, false, false), (true, true, true, true), (true, false, true, false)]
+        {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut hidden = filled_rect(&mut doc, wide, black);
+            hidden.visible = false;
+            let mut marked = Node::group(doc.alloc_id(), vec![Arc::new(hidden)]);
+            let marks =
+                vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: effect_visible };
+            if on_item {
+                let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(black));
+                fill.visible = item_visible;
+                fill.effects.push(marks);
+                marked.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            } else {
+                marked.appearance.effects.push(marks);
+            }
+            let held = filled_rect(&mut doc, drawn, black);
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(held), Arc::new(marked)]);
+            let symbols = doc.symbol_boxes();
+            let bounds = drawn_bounds(&group, &symbols, false).unwrap();
+            assert_eq!(
+                bounds.contains(beside.center()),
+                keeps_hidden,
+                "item: {on_item}, item visible: {item_visible}, effect visible: {effect_visible}"
+            );
+        }
+    }
+
+    /// The fill of a group paints along its members at 0% opacity, in groups inside it too, and over the
+    /// region of a clipping group whose art is hidden: the box of an unread group takes them in. A fill that
+    /// draws nothing doesn't, and hidden members take no paint.
+    #[test]
+    fn members_at_no_opacity_are_in_the_box_of_a_group_whose_fill_paints_them() {
+        let black = vectorcraft_color::Color::BLACK;
+        let (drawn, far) = (Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 60.0, 80.0, 80.0));
+        let filled = |opacity: f32| {
+            let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(black));
+            fill.opacity = opacity;
+            vectorcraft_doc::AppearanceItem::Fill(fill)
+        };
+        // What the group holds beside its visible square, the opacity of the fills of the group and of the
+        // group inside it, and whether the box reaches that member.
+        let cases = [
+            ("clear", None, None, false),
+            ("clear", Some(1.0), None, true),
+            ("clear", Some(0.0), None, false),
+            ("clear", None, Some(1.0), true),
+            ("in a clear group", Some(1.0), None, true),
+            ("in a clear group", None, Some(1.0), false),
+            ("hidden", Some(1.0), Some(1.0), false),
+            ("hidden in a clipping group", Some(1.0), None, true),
+            ("hidden in a clipping group", None, None, false),
+        ];
+        for (member, outer, inner, reached) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = filled_rect(&mut doc, far, black);
+            match member {
+                "clear" => art.opacity = 0.0,
+                "in a clear group" => {}
+                _ => art.visible = false,
+            }
+            let clips = member == "hidden in a clipping group";
+            let mut members = vec![Arc::new(art)];
+            if clips {
+                let mut clip = filled_rect(&mut doc, far, black);
+                unpaint(&mut clip);
+                clip.set_clipping_path(true);
+                members.insert(0, Arc::new(clip));
+            }
+            let mut nested = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: clips });
+            if member == "in a clear group" {
+                nested.opacity = 0.0;
+            }
+            nested.appearance.items.extend(inner.map(filled));
+            let held = filled_rect(&mut doc, drawn, black);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(held), Arc::new(nested)]);
+            group.appearance.items.extend(outer.map(filled));
+            let bounds = drawn_bounds(&group, &doc.symbol_boxes(), false).unwrap();
+            assert_eq!(bounds.contains(far.center()), reached, "{member}, outer fill: {outer:?}, inner fill: {inner:?}");
+        }
+    }
+
+    /// A frame of threaded type that the page leaves out of an unread group stays in the group beside the
+    /// page's art. One that the page draws keeps the group from being replaced.
+    #[test]
+    fn a_hidden_threaded_frame_stays_in_the_group_the_page_art_replaces() {
+        let black = vectorcraft_color::Color::BLACK;
+        let square = Rect::new(10.0, 10.0, 30.0, 30.0);
+        for (visible, replaced) in [(false, Ok(vec![])), (true, Err("an unread object holds a frame of threaded type".to_string()))] {
+            let mut doc = Document::new(100.0, 100.0);
+            let text = insert_area(&mut doc, 0, Rect::new(12.0, 12.0, 28.0, 28.0));
+            let mut text = Node::clone(&doc.remove(text).unwrap());
+            text.visible = visible;
+            let frame_id = text.id;
+            let held = filled_rect(&mut doc, square, black);
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(held), Arc::new(text)]);
+            let group = doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let page = black_page(&[square]);
+            let threaded = BTreeSet::from([frame_id]);
+            let result = replace_unread(&mut doc, &frame_of(&page, false), &[(group, vec![])], &[], &threaded, &mut BTreeSet::new());
+            assert_eq!(result, replaced, "visible: {visible}");
+            assert!(doc.node(frame_id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))), "visible: {visible}");
+        }
+    }
+
     /// The ids of what a group holds, its clipping path left out.
     fn held_ids(group: &Node) -> Vec<NodeId> {
         group.children().unwrap().iter().skip(usize::from(group.clips())).map(|n| n.id).collect()
@@ -8007,9 +10977,9 @@ mod candidate_tests {
             let held = if in_group { Node::group(doc.alloc_id(), vec![Arc::new(held)]) } else { held };
             let first = doc.layers[0].id;
             doc.insert(Some(first), 0, held).unwrap();
-            let mut live = vec![];
-            collect_live(&doc.layers[0], &BTreeSet::new(), false, &mut live);
-            assert_eq!(live, if drawn { vec![bounds] } else { vec![] }, "in a group {in_group}, a template layer {as_template}");
+            let mut live = LiveArt::default();
+            collect_live(&doc.layers[0], &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+            assert_eq!(live.objects, if drawn { vec![bounds] } else { vec![] }, "in a group {in_group}, a template layer {as_template}");
         }
     }
 
@@ -8458,7 +11428,7 @@ mod candidate_tests {
         let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
         assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
         assert_eq!(mask_frames(structure.typed_blends.own_art(&structure.doc)), [(0, 0)]);
-        assert!(!type_all_made(&structure, &data, &mut ReadText::default()));
+        assert!(!type_all_made(&structure, &data, &mut ReadText::default(), true));
         let built = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None);
         assert!(built.is_err(), "opened without the page");
     }
@@ -8474,7 +11444,7 @@ mod candidate_tests {
         let structure = ai::read_over_page(&data, false, ai::NameEncoding::default()).unwrap();
         assert_eq!(structure.typed_blends.slots().len(), 2, "{:?}", structure.warnings);
         assert_eq!(structure.typed_blends.slots_where(&structure.doc, masks_hold_type).len(), 2);
-        assert!(type_all_made(&structure, &data, &mut ReadText::default()));
+        assert!(type_all_made(&structure, &data, &mut ReadText::default(), true));
         let Ok(Ok((doc, notes))) = build_without_page(structure, &data, &[(100.0, 100.0)], 1.0, &mut ReadText::default(), None) else {
             panic!("didn't open without the page")
         };
@@ -8511,7 +11481,7 @@ mod candidate_tests {
             let structure = ai::read_over_page(&deep, false, ai::NameEncoding::default()).unwrap();
             assert_eq!(structure.doc.symbols.len(), 1);
             assert_eq!((structure.typed_blends.is_empty(), &structure.frames_of_left_keys[..]), (true, &[(0, 0), (1, 0)][..]));
-            assert!(!type_all_made(&structure, &deep, &mut ReadText::default()), "typed steps {typed}");
+            assert!(!type_all_made(&structure, &deep, &mut ReadText::default(), true), "typed steps {typed}");
         }
     }
 
@@ -8528,7 +11498,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
         assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);

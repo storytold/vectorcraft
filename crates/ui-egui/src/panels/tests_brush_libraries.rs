@@ -119,7 +119,7 @@ fn built_in_library_brushes_are_listed_in_the_ui_language() {
 fn the_window_menu_and_the_brushes_panel_open_brush_libraries() {
     let mut app = app();
     let entries = crate::menus::menu_entries(&app);
-    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Brush Libraries"];
+    let under = |e: &crate::menus::MenuEntry| e.path == ["Window", "Artwork Libraries", "Brush Libraries"];
     let opened: Vec<_> =
         entries.iter().filter(|e| under(e) && e.command.as_deref() == Some("window.brushLibrary")).map(|e| e.params["library"].clone()).collect();
     assert_eq!(
@@ -153,7 +153,7 @@ fn the_window_menu_and_the_brushes_panel_open_brush_libraries() {
     let enabled = |cmd: &str| entries.iter().find(|e| under(e) && e.command.as_deref() == Some(cmd)).map(|e| e.enabled);
     assert_eq!(enabled("window.brushLibrary.other"), Some(true));
     assert_eq!(enabled("ui.saveBrushLibrary"), Some(true), "a new document has the default brushes");
-    assert!(!entries.iter().any(|e| e.path == ["Window", "Brush Libraries", "User Defined"]), "empty slots are hidden");
+    assert!(!entries.iter().any(|e| e.path == ["Window", "Artwork Libraries", "Brush Libraries", "User Defined"]), "empty slots are hidden");
     // The Brushes panel's library menus list the same libraries, and each Window row opens its panel.
     let ctx = context();
     let mut menu_ids = menu_library_ids::<BrushLibraries>(&app);
@@ -225,7 +225,7 @@ fn save_brushes_writes_a_user_library_that_reopens_and_adds_to_another_document(
     let ctx = context();
     let user: Vec<(String, String)> = crate::menus::menu_entries(&app)
         .into_iter()
-        .filter(|e| e.path == ["Window", "Brush Libraries", "User Defined"])
+        .filter(|e| e.path == ["Window", "Artwork Libraries", "Brush Libraries", "User Defined"])
         .map(|e| (e.label, e.command.unwrap_or_default()))
         .collect();
     assert_eq!(user, [("Pens".to_string(), "window.userBrushLibrary1".to_string())]);
@@ -281,6 +281,7 @@ fn keyed() -> usize {
 #[test]
 fn library_panels_serialise_and_hash_their_brushes_once() {
     const MANY: usize = 300;
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let dir = std::env::temp_dir().join(format!("vc-brush-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

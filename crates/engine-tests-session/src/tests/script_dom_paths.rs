@@ -29,6 +29,54 @@ fn a_group_on_a_locked_artboard_takes_new_paths() {
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
+/// The handles that Direction Handles shows stay in view after a command selects the same art again and after a script
+/// makes a path, and go once other art is selected.
+#[test]
+fn direction_handles_stay_until_the_selection_changes() {
+    let (mut s, a, b) = doc();
+    let shown = |s: &Session| s.active().unwrap().selection.direction_handles;
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    assert!(shown(&s));
+    s.execute("select.add", &json!({"ids": [a.0]})).unwrap();
+    assert!(shown(&s), "the path was selected already");
+    log(&mut s, "app.activeDocument.pathItems.rectangle(100, 200, 20, 30);");
+    assert_eq!(s.active().unwrap().selection.objects, [a]);
+    assert!(shown(&s), "the script gives the selection back");
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    assert!(!shown(&s));
+}
+
+/// A script that ends with the same objects and anchors selected keeps the handles that Direction Handles shows, the
+/// order of the objects and the anchors, and so does playback of its commands.
+#[test]
+fn direction_handles_come_back_after_a_script_and_in_playback() {
+    let setup = || {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("select.object.directionHandles", &json!({})).unwrap();
+        s
+    };
+    for code in [
+        "app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+        "app.activeDocument.pathItems[0].zOrder(ZOrderMethod.SENDTOBACK); app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+        "app.activeDocument.pathItems[0].pathPoints.add(); app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+    ] {
+        let (mut s, mut replay) = (setup(), setup());
+        let before = s.active().unwrap().selection.clone();
+        let start = s.journal.len();
+        log(&mut s, code);
+        for (id, params) in s.journal.since(start) {
+            replay.replay(id, params).unwrap();
+        }
+        for (case, s) in [("live", &s), ("playback", &replay)] {
+            let now = &s.active().unwrap().selection;
+            assert_eq!((&now.objects, &now.anchors), (&before.objects, &before.anchors), "{case}: {code}");
+            assert!(now.direction_handles, "{case}: {code}");
+        }
+    }
+}
+
 #[test]
 fn path_creation_replays_on_top_of_the_active_layer() {
     for mode in ["behind", "inside", "isolation"] {
@@ -1392,6 +1440,69 @@ fn scaling_line_widths_alone_is_refused_for_an_empty_path() {
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(4)]);
 }
 
+/// A matrix whose numbers are too large for a scale is refused when the stroke weights are to scale by it,
+/// also for a path with no anchors, which no canvas limit stops.
+#[test]
+fn a_scale_past_the_range_of_a_number_is_refused_for_an_empty_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+    let (before, steps) = (art(&s), undo_steps(&s));
+    // The scale is 1e200, and both products of the determinant are past the range of a number.
+    let e = failure(
+        &mut s,
+        "var m = app.getIdentityMatrix(); m.mValueA = 1e200; m.mValueB = 1e200; m.mValueC = 2e200; m.mValueD = 1e200;\
+         app.activeDocument.pathItems[0].transform(m, true, true, true, true, 1e202);",
+    );
+    assert!(e.contains("a value too large for a number"), "{e}");
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+}
+
+/// The points of a path that a script shortens are selected again when the script undoes the edit, also
+/// after it undid new art, whose ids the document does not give again.
+#[test]
+fn undoing_a_point_write_after_undone_art_selects_the_points_again() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1], [0, 3]]})).unwrap();
+    let before = art(&s);
+    log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; vc.run('path.create', {anchors: [{x: 1, y: 1}, {x: 9, y: 9}]}); app.undo();\
+         p.setEntirePath([[0, 0], [10, 0]]); app.undo();",
+    );
+    assert_eq!(art(&s), before);
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1), (0, 3)]));
+}
+
+/// Assigning an RGB color again in a CMYK document changes nothing: the color is compared as the document
+/// stores it, through its own profile when it is in the back.
+#[test]
+fn an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command() {
+    if !super::in_own_process("tests::script_dom_paths::an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command") {
+        return;
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::FOGRA51_CMYK})).unwrap();
+    rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("text.create", &json!({"x": 40, "y": 140, "text": "a"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    let assign = "var d = app.documents[1], c = new RGBColor(); c.red = 200; c.green = 40; c.blue = 90;\
+         d.pathItems[0].fillColor = c; d.pathItems[0].strokeColor = c; d.textFrames[0].textRange.characterAttributes.fillColor = c;";
+    // The commands a run ran on the document in the back, apart from the switches to it.
+    let ran = |s: &mut Session| {
+        let r = run(s, assign).unwrap();
+        let mut ids: Vec<String> = r["slowestCommands"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        ids.retain(|id| id != "document.activate");
+        ids.sort();
+        ids
+    };
+    assert_eq!(ran(&mut s), ["paint.setFill", "paint.setStroke", "text.setRangeStyle"]);
+    let steps = s.documents().iter().map(|d| d.history.undo.len()).collect::<Vec<_>>();
+    assert_eq!(ran(&mut s), Vec::<String>::new());
+    assert_eq!(s.documents().iter().map(|d| d.history.undo.len()).collect::<Vec<_>>(), steps);
+}
+
 /// The paint of the fill (`fill`) or stroke of `id`.
 fn paint_of(s: &Session, id: NodeId, fill: bool) -> Paint {
     let n = node(s, id);
@@ -2236,6 +2347,42 @@ fn a_pattern_color_paints_a_path_and_reads_back() {
     }
 }
 
+/// The placement members of a `PatternColor` apply before its matrix, in the order shear, reflection,
+/// rotation, scale and shift, with angles in degrees. The color read back has the whole placement in
+/// its matrix and a new color's value in the other members, and it leaves the paint as it is.
+#[test]
+fn a_pattern_color_applies_its_placement_members_before_its_matrix() {
+    let (mut s, _) = doc_with_paints();
+    for (set, want) in [
+        ("c.reflectAngle = 30; c.shearAxis = 30; c.shiftAngle = 30;", [1, 0, 0, 1, 0, 0]),
+        ("c.rotation = 90;", [0, 1, -1, 0, 0, 0]),
+        ("c.scaleFactor = [200, 300];", [2, 0, 0, 3, 0, 0]),
+        ("c.reflect = true;", [1, 0, 0, -1, 0, 0]),
+        ("c.reflect = true; c.reflectAngle = 90;", [-1, 0, 0, 1, 0, 0]),
+        ("c.shearAngle = 45;", [1, 0, 1, 1, 0, 0]),
+        ("c.shearAngle = 18e15 + 180;", [1, 0, 0, 1, 0, 0]),
+        ("c.shearAngle = 45; c.shearAxis = 90;", [1, -1, 0, 1, 0, 0]),
+        ("c.shiftDistance = 10;", [1, 0, 0, 1, 10, 0]),
+        ("c.shiftDistance = 10; c.shiftAngle = 90;", [1, 0, 0, 1, 0, 10]),
+        ("c.shearAngle = 45; c.reflect = true;", [1, 0, 1, -1, 0, 0]),
+        ("c.reflect = true; c.rotation = 90;", [0, 1, 1, 0, 0, 0]),
+        ("c.rotation = 90; c.scaleFactor = [200, 100];", [0, 1, -2, 0, 0, 0]),
+        ("c.scaleFactor = [200, 200]; c.shiftDistance = 10;", [2, 0, 0, 2, 10, 0]),
+        ("c.scaleFactor = [200, 200]; c.shiftDistance = 10; c.matrix = app.getRotationMatrix(90);", [0, 2, -2, 0, 0, 10]),
+    ] {
+        let source = format!(
+            "var d = app.activeDocument, p = d.pathItems[0], c = new PatternColor(); c.pattern = d.patterns[0]; {set}\
+             p.fillColor = c; var r = p.fillColor, m = r.matrix;\
+             vc.log([m.mValueA, m.mValueB, m.mValueC, m.mValueD, m.mValueTX, m.mValueTY].map(function (v) {{ return Math.round(v * 1e6) / 1e6 + 0; }}));\
+             vc.log([r.reflect, r.reflectAngle, r.rotation, r.scaleFactor[0], r.shearAngle, r.shearAxis, r.shiftAngle, r.shiftDistance]);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(want), json!([false, 0, 0, 100, 0, 0, 0, 0])], "{set}");
+        let (before, steps) = (art(&s), undo_steps(&s));
+        log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "{set}: the color read back changes nothing");
+    }
+}
+
 /// A turned and skewed pattern placed by other code reads back as a matrix that leaves it in place.
 #[test]
 fn a_pattern_placed_by_other_code_keeps_its_place_when_assigned_back() {
@@ -2263,14 +2410,24 @@ fn bad_pattern_colors_throw_and_change_nothing() {
         ("c.matrix = null;", "PatternColor.matrix must be a Matrix"),
         ("c.matrix.mValueA = 0;", "PatternColor.matrix cannot be undone"),
         ("c.matrix.mValueA = 1e-309; c.matrix.mValueD = 1e308;", "PatternColor.matrix cannot be undone"),
-        ("c.reflect = true;", "PatternColor.reflect is not available yet"),
-        ("c.reflectAngle = 1;", "PatternColor.reflectAngle is not available yet"),
-        ("c.rotation = 0.5;", "PatternColor.rotation is not available yet"),
-        ("c.scaleFactor = [50, 50];", "PatternColor.scaleFactor is not available yet"),
-        ("c.shearAngle = 1;", "PatternColor.shearAngle is not available yet"),
-        ("c.shearAxis = 1;", "PatternColor.shearAxis is not available yet"),
-        ("c.shiftAngle = 1;", "PatternColor.shiftAngle is not available yet"),
-        ("c.shiftDistance = 1;", "PatternColor.shiftDistance is not available yet"),
+        (
+            "c.scaleFactor = [1, 100]; c.matrix.mValueA = 5; c.matrix.mValueB = 15; c.matrix.mValueC = 1; c.matrix.mValueD = 3;",
+            "PatternColor.matrix cannot be undone",
+        ),
+        ("c.reflect = 1;", "PatternColor.reflect must be"),
+        ("c.reflectAngle = '1';", "PatternColor.reflectAngle must be"),
+        ("c.rotation = true;", "PatternColor.rotation must be"),
+        ("c.scaleFactor = 50;", "PatternColor.scaleFactor must be"),
+        ("c.scaleFactor = [50];", "PatternColor.scaleFactor must be"),
+        ("c.scaleFactor = [50, 0];", "PatternColor.scaleFactor cannot hold 0"),
+        ("c.scaleFactor = [5e-324, 100];", "PatternColor.scaleFactor cannot hold 0"),
+        ("c.shearAngle = -270;", "PatternColor.shearAngle cannot be"),
+        ("c.shearAngle = 89.9; c.scaleFactor = [1e308, 100]; c.matrix = app.getScaleMatrix(1e-304, 100);", "PatternColor.scaleFactor is too large"),
+        ("c.shearAxis = null;", "PatternColor.shearAxis must be"),
+        ("c.shiftAngle = [];", "PatternColor.shiftAngle must be"),
+        ("c.shiftDistance = '9';", "PatternColor.shiftDistance must be"),
+        ("c.shiftDistance = Infinity;", "finite"),
+        ("c.shiftDistance = 1e308; c.matrix.mValueA = 100;", "PatternColor.matrix cannot be undone"),
     ] {
         let e = failure(
             &mut s,
@@ -2658,7 +2815,7 @@ fn polarity_keeps_the_selected_points_selected() {
 #[test]
 fn polarity_of_a_path_without_an_area_reads_positive() {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
     let out = log(
         &mut s,
         "var p = app.activeDocument.pathItems.add(); vc.log(p.polarity); p.setEntirePath([[10, 10], [90, 10]]);\

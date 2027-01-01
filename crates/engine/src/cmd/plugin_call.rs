@@ -88,6 +88,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "type.systemLayout",
     "type.fractionalWidths",
     "appearance.setNewArtBasic",
+    "object.transformEachByKey",
     "appearance.newArt",
     "perspective.widget",
     "transparency.toggleNewMasks",
@@ -307,6 +308,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("symbol.instance.selectPart", "path"),
     ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
+    ("type.fitTextToPath", "path"),
 ];
 
 /// Commands and the keys from the top of their params down to a key in [`FILE_KEYS`] that, there,
@@ -341,7 +343,7 @@ const FILES_OR_LINKS: &[(&str, &str)] = &[("svgInteractivity.addFile", "file"), 
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
 /// it? When the description doesn't say which keys it takes, any `key:` in its text counts
 /// ([`names_key`]). A word in its prose, in a nested object or in its result isn't a param.
-fn takes_param(spec: &CommandSpec, key: &str) -> bool {
+pub(crate) fn takes_param(spec: &CommandSpec, key: &str) -> bool {
     spec.schema.is_some_and(|s| s.params.iter().any(|p| p.name == key)) || described_param(spec.params, key)
 }
 
@@ -691,10 +693,11 @@ impl Transaction {
                     && let Some(st) = s.active_mut()
                     && let Some(mut it) = st.interaction.take()
                 {
-                    let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                    let transaction_replaced_doc = !Arc::ptr_eq(&it.doc, &st.doc);
+                    st.settle_unchanged_interaction(&it);
                     let repeater_last = it.repeater_last.take();
                     st.keep_interaction(it);
-                    if changed && repeater_last.is_some() {
+                    if transaction_replaced_doc && repeater_last.is_some() {
                         s.repeater_last = repeater_last;
                     }
                 }
@@ -757,7 +760,7 @@ pub(crate) struct Saved {
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
     freeform_point: Option<(usize, super::gradient::StopOwner)>,
     active_appearance_item: Option<super::appearance::ActiveItem>,
-    eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    eyedropper_sample: Option<super::appearance::Sample>,
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,

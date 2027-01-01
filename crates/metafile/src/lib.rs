@@ -26,6 +26,9 @@
 //! that can't be applied and raster operations that can't be played each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
 //! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
+//! For a file on disk, [`import_from`], [`import_pict_from`] and [`import_cgm_from`] keep a copy of
+//! its first 64 KiB. They also hold one window of 64 KiB or the size of the largest record, whichever is larger.
+//! They assemble an EMF inside a WMF and the parameters of a CGM element from multiple records.
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
@@ -38,11 +41,19 @@ mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod note_kind;
 mod pict;
 mod scene;
+mod source;
+
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::Document;
+pub use note_kind::is_loss;
+pub use source::ReadError;
+use vectorcraft_doc::source::Source;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
@@ -217,7 +228,11 @@ pub struct PaintedLayers {
     /// Visible images that could be decoded were left out (one that can't be decoded has its own
     /// warning).
     pub images: bool,
-    /// The swatches the paints name: the document's, and those of the documents it places.
+    /// The lists hold paths of a group of the document that does not clip. The groups in the art of
+    /// symbols, brushes and live objects do not count.
+    pub groups: bool,
+    /// The swatches the paints name: the document's, and those of the documents it places. Each solid
+    /// color is as the document shows it ([`vectorcraft_doc::inks::shown_solid`]).
     pub swatches: Vec<vectorcraft_color::Swatch>,
 }
 
@@ -239,11 +254,13 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
+    let mut groups = HashSet::new();
+    plain_groups(&doc.layers, &mut groups);
     let drawn = doc.with_open_fills_hidden();
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(&drawn), false, layers);
     let doc = baked.as_ref().unwrap_or(&drawn);
-    let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
-    let mut out = PaintedLayers::default();
+    let (by_layer, mut warnings, groups) = scene::Scene::new(doc, region.abs(), false).with_groups(groups).run_by_layer();
+    let mut out = PaintedLayers { groups, ..PaintedLayers::default() };
     for (layer, ops) in doc.layers.iter().zip(by_layer) {
         let mut painted = Vec::with_capacity(ops.len());
         for op in ops {
@@ -270,8 +287,30 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
     // image that can't be decoded keeps its warning: it is missing either way.
     warnings.retain(|w| !scene::IMAGE_NOTES.contains(&w.as_str()));
     out.warnings = warnings;
-    out.swatches = doc.swatches_iter().cloned().collect();
+    out.swatches = doc.swatches_iter().map(|s| shown_swatch(doc, s)).collect();
     Ok(out)
+}
+
+/// Adds the ids of the groups in `nodes` that do not clip, at any depth of layers and groups. Baking
+/// keeps the id of a group on the art it makes of it.
+fn plain_groups(nodes: &[Arc<Node>], ids: &mut HashSet<NodeId>) {
+    for n in nodes {
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind {
+            if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                ids.insert(n.id);
+            }
+            plain_groups(children, ids);
+        }
+    }
+}
+
+/// Swatch `s` with a solid color as `doc` shows it ([`vectorcraft_doc::inks::shown_solid`]).
+fn shown_swatch(doc: &Document, s: &vectorcraft_color::Swatch) -> vectorcraft_color::Swatch {
+    let mut s = s.clone();
+    if let vectorcraft_color::Paint::Solid { color, .. } = &mut s.paint {
+        *color = vectorcraft_doc::inks::shown_solid(doc, color);
+    }
+    s
 }
 
 /// A metafile read into a document.
@@ -286,7 +325,12 @@ pub struct Imported {
 /// Read an EMF or WMF file (with or without a placeable header) into a document whose one
 /// artboard is the picture's frame.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let mut i = import_to_scale(bytes)?;
+    import_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import`] of a file that is read one record at a time.
+pub fn import_from(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = to_scale(source)?;
     keep_strokes_in_range(&mut i.document);
     Ok(i)
 }
@@ -295,7 +339,11 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 /// picture's, also past the ranges a document takes. The caller keeps them in range once the art
 /// is scaled ([`vectorcraft_doc::Node::keep_strokes_in_range`]).
 pub fn import_to_scale(bytes: &[u8]) -> Result<Imported, String> {
-    let mut i = import::import(bytes)?;
+    to_scale(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+fn to_scale(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = source::finished(source, import::import(source))?;
     i.document.limit_depth_noting(&mut i.warnings);
     Ok(i)
 }
@@ -324,7 +372,12 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 /// Read a QuickDraw picture (version 1 or 2; a PICT file, or a picture on its own) into a document
 /// whose one artboard is the picture's frame.
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_pict(bytes)?;
+    import_pict_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_pict`] of a file that is read opcode by opcode.
+pub fn import_pict_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_pict(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
     keep_strokes_in_range(&mut p.document);
     Ok(p)
@@ -338,7 +391,12 @@ pub fn is_cgm(bytes: &[u8]) -> bool {
 /// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
 /// document whose one artboard is the picture's VDC extent.
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_cgm(bytes)?;
+    import_cgm_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_cgm`] of a file that is read one element at a time.
+pub fn import_cgm_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_cgm(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
     keep_strokes_in_range(&mut p.document);
     Ok(p)

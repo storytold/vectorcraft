@@ -17,12 +17,12 @@ use vectorcraft_brush::serde_json::Value;
 use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, paint_bounds, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, holds_area, paint_bounds, split, without_white_strokes,
 };
 
-use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
+use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback, without_lobe_fallback};
 use crate::live::Found;
 use crate::pattern::{Nesting, tile_depth, with_nesting};
 use crate::{RenderOptions, Renderer, region_pixels};
@@ -32,11 +32,11 @@ const KEPT: usize = 8;
 
 /// A halftone art kept: the object it was made for, what that read from the document, whether its
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
-/// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
-/// or left white strokes in the dots, the local and mounted brush libraries, with whether open paths
-/// draw without their fills in the local one and in the object, and the pattern tiles sampled, which
-/// tell where the art can be used again ([`Nesting::serves`]).
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
+/// the object draws as it is), with the trimming key, warnings from sampling, the local and mounted
+/// brush libraries, and whether open paths draw without their fills in the library and in the
+/// object. The pattern tiles sampled tell where the art can be used again ([`Nesting::serves`]).
+type Kept =
+    (Node, Found, bool, Option<Node>, u64, bool, crate::paint::DrawWarnings, (Option<Value>, bool, bool), Option<PlacedBrushIdentity>, Nesting);
 
 #[cfg(not(test))]
 static CACHE: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
@@ -141,7 +141,7 @@ impl Read {
 pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale: f64, draft: bool) -> Option<Read> {
     let placed = shown_resources(doc, &nodes);
     let doc = placed.as_deref().unwrap_or(doc);
-    let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht);
+    let (Unstroked { art, below, above, uncut, .. }, outline) = separated(doc, nodes, ht, true);
     if vectorcraft_effects::render_allowance::is_active() {
         let (width, height) = region_pixels(region, scale);
         let display_passes = 1 + u64::from(Renderer::blends_in_cmyk(doc, &RenderOptions::default()));
@@ -161,6 +161,13 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
         samples = samples.within(&coverage(doc, outline, region, scale), &paints)?;
     }
     Some(Read { samples, outline, below, above, only_strokes, uncut })
+}
+
+/// The outline that [`read`] clips the dots of `nodes` from `doc` to for the halftone `ht`. `None`
+/// when it does not clip them.
+pub fn read_outline(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> Option<(BezPath, FillRule)> {
+    let placed = shown_resources(doc, &nodes);
+    separated(placed.as_deref().unwrap_or(doc), nodes, ht, false).1
 }
 
 /// The document whose resources `nodes` are read with, when they show a placed document. Taking the
@@ -193,7 +200,7 @@ pub(crate) enum InvertedPaper {
 pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Option<InvertedPaper> {
     let nodes = vec![object];
     let placed = shown_resources(doc, &nodes);
-    let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes, ht);
+    let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes, ht, true);
     if art.is_empty() {
         return None;
     }
@@ -203,11 +210,39 @@ pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Opt
     (area.width() > 0.0 && area.height() > 0.0).then_some(InvertedPaper::Clipped(area))
 }
 
+/// Does `ht`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
+/// art that has no outline, such as a symbol instance? False when the art is only white strokes.
+pub(crate) fn leaves_dots_free(doc: &Document, n: &Node, ht: &Halftone) -> bool {
+    if holds_area(n) {
+        return !ht.clip;
+    }
+    let nodes = vec![split(n).0];
+    let measure = || {
+        let placed = shown_resources(doc, &nodes);
+        let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes.clone(), ht, true);
+        !art.is_empty() && outline.is_none()
+    };
+    crate::effects::measuring_effects(|| without_lobe_fallback(measure))
+}
+
+/// How many objects, anchors and bytes of type [`separated`] may make to measure brush art with live effects.
+/// Brush art past them counts as reaching everything, so white strokes under it stay in the dots.
+const MOST_BRUSH_PIECES: usize = 10 * crate::effects::MAX_LOOKED_AT;
+
 /// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the
-/// outline Clip to Art clips the dots to. Without one, the dots are not clipped.
-fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Option<(BezPath, FillRule)>) {
+/// outline Clip to Art clips the dots to. With `retry_unclipped`, a missing outline lets the
+/// separation run again using the rules for unclipped dots.
+fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: bool) -> (Unstroked, Option<(BezPath, FillRule)>) {
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
-    let brushes = BrushLookup::default();
+    let (brushes, brush_effects) = (BrushLookup::default(), crate::effects::BrushArtBaker::default());
+    // The brush pieces that every measurement of the separation may make together.
+    let pieces_left = Cell::new(MOST_BRUSH_PIECES);
+    let live_brush_reach = |symbols: &SymbolBoxes, n: &Node| {
+        let mut left = pieces_left.get();
+        let reach = brush_effects.reach_past_paths_within(symbols, &brushes, n, &mut left);
+        pieces_left.set(left);
+        reach.min(MAX_COORD)
+    };
     let rules = Rules {
         below: ht.clip || !ht.invert,
         fills_clips: ht.invert,
@@ -216,8 +251,9 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone) -> (Unstroked, Opt
         whole: &|s| draws_whole(doc, &brushes, s),
         brush_reach: &vectorcraft_brush::reach,
         symbol_brush_reach: vectorcraft_brush::instance_reach,
+        live_brush_reach: &live_brush_reach,
     };
-    let original = ht.clip.then(|| nodes.clone());
+    let original = (ht.clip && retry_unclipped).then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
     let brush_pieces = |path: &PathData, s: &StrokeLayer, left: &mut usize| {
         s.brush.as_ref()?;
@@ -282,14 +318,14 @@ fn coverage(doc: &Document, outline: &(BezPath, FillRule), region: Rect, scale: 
     if let NodeKind::Path { rule, .. } = &mut area.kind {
         *rule = outline.1;
     }
-    let px = Renderer::new().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
+    let px = Renderer::for_pictures().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
     px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
 }
 
 /// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
 fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
     let tmp = holding(doc, nodes);
-    let mut r = Renderer::new();
+    let mut r = Renderer::for_pictures();
     let (w, h) = region_pixels(region, scale);
     let px = if mono {
         let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };
@@ -323,10 +359,14 @@ pub(crate) fn hash_placed_reads(found: &mut Found) {
 /// draws them while a 3D and Materials panel control is dragged.
 pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node> {
     let ht = Halftone::of(n)?;
-    // Strict evaluation must see any outline failure in the source. Its dots may omit partial
+    // Strict evaluation must see any outline failure in the source, and one that requires whole
+    // geometry effects any effect left incomplete there. The dots of the first may omit partial
     // outlines the canvas draws, so they cannot replace the shared result.
     // Limited sampling must also count nested work without sharing incomplete dots.
-    if vectorcraft_effects::requires_complete_outlines() || vectorcraft_effects::render_allowance::is_active() {
+    if vectorcraft_effects::requires_complete_outlines()
+        || vectorcraft_effects::requires_whole_effects()
+        || vectorcraft_effects::render_allowance::is_active()
+    {
         return make(doc, n, &ht, draft);
     }
     let mut found = Renderer::new().live_found(&doc.symbol_boxes(), &Arc::new(n.clone()));
@@ -349,33 +389,31 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let found_art = with_cache(|cache| {
         let at = cache.iter().position(same)?;
         let kept = cache.remove(at);
-        let (_, _, _, art, _, fallback, uncut, _, _, nesting) = &kept;
-        if *fallback {
+        let (_, _, _, art, _, fallback, warnings, _, _, nesting) = &kept;
+        let found = (art.clone(), *fallback, warnings.clone(), *nesting);
+        cache.insert(0, kept);
+        Some(found)
+    });
+    if let Some((art, fallback, warnings, nesting)) = found_art {
+        if fallback {
             note_lobe_fallback();
         }
-        if *uncut {
-            add_uncut_strokes(1);
-        }
+        warnings.replay();
         nesting.note();
-        let art = art.clone();
-        cache.insert(0, kept);
-        Some(art)
-    });
-    if let Some(art) = found_art {
         return art;
     }
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
-    let uncut_before = uncut_strokes();
+    let warnings = crate::paint::DrawMark::now();
     let previews = crate::placed_document::stand_ins();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
     if crate::placed_document::stand_ins() != previews {
         // Sampled from the preview of a file that is being read: made again once it is.
         return art;
     }
-    let uncut = uncut_strokes() != uncut_before;
+    let warnings = warnings.warnings();
     let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
     with_cache(|cache| {
-        cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes, mounted, nesting));
+        cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, warnings, brushes, mounted, nesting));
         cache.truncate(KEPT);
     });
     art

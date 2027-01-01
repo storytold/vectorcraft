@@ -97,6 +97,21 @@ fn gif_transparent_index(gif: &[u8]) -> Option<u8> {
 }
 
 #[test]
+fn file_size_checks_the_rectangle_against_the_rendering() {
+    use cmd::webexport::{self, INVALID_FILE_RECT, WebSettings};
+
+    let s = two_colours();
+    let doc = &s.active().unwrap().doc;
+    let settings = WebSettings::default();
+    let r = webexport::render(doc, &settings, false).unwrap();
+    let bytes = webexport::optimize(doc, &r.rgba, r.width, r.height, &settings).unwrap().bytes;
+
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width, r.height], &settings), Ok(bytes.len()));
+    assert_eq!(webexport::file_size(doc, &r, [r.width, 0, 0, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width + 1, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+}
+
+#[test]
 fn two_colours_give_a_two_colour_palette() {
     let mut s = two_colours();
     for format in ["gif", "png8"] {
@@ -378,13 +393,71 @@ fn slices_give_one_image_each_and_a_page() {
     let one_slice = run(&mut s, "document.exportForWeb.preview", json!({"slice": layout[0]["number"]}));
     assert_eq!((one_slice["width"].as_f64(), one_slice["height"].as_f64()), (layout[0]["width"].as_f64(), layout[0]["height"].as_f64()));
     // An HTML Text slice: the type's text, escaped, with its lines joined by <br>.
-    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC"}))["id"].as_u64().unwrap();
+    let t = run(&mut s, "text.create", json!({"x": 20, "y": 150, "text": "A&B\nC\u{2028}D"}))["id"].as_u64().unwrap();
     run(&mut s, "object.slice.make", json!({"ids": [t]}));
     run(&mut s, "select.set", json!({"ids": [t]}));
     run(&mut s, "object.slice.options", json!({"kind": "htmlText"}));
     let f = files(&run(&mut s, "document.exportForWeb", json!({"output": "html"})));
     let html = String::from_utf8(f[0].1.clone()).unwrap();
-    assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
+    assert!(html.contains(">A&amp;B<br>C<br>D</div>"), "{html}");
+}
+
+/// `slices: user` saves the user and object slices without the auto slices. It is an error when none of them is in
+/// the image, and a document without slices is one image.
+#[test]
+fn user_slices_leave_out_the_auto_slices() {
+    let user = json!({"slices": "user"});
+    let names = |s: &mut Session| -> Vec<String> {
+        files(&run(s, "document.exportForWeb", json!({"slices": "user"}))).into_iter().map(|(name, _)| name).collect()
+    };
+    let mut s = session(300.0, 200.0);
+    let a = rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    assert_eq!(names(&mut s), ["Untitled-1.gif"], "no slices");
+
+    run(&mut s, "object.slice.make", json!({"ids": [a]}));
+    run(&mut s, "object.slice.options", json!({"name": "logo"}));
+    let b = run(&mut s, "object.slice.create", json!({"x": 150, "y": 100, "width": 100, "height": 50}))["id"].as_u64().unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [b]}));
+    run(&mut s, "object.slice.options", json!({"name": "banner"}));
+    run(&mut s, "object.slice.select", json!({}));
+    assert_eq!(names(&mut s), ["images/logo.gif", "images/banner.gif"]);
+    assert_eq!(run(&mut s, "document.exportForWeb.preview", user.clone())["slices"], 2);
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 400, "y": 20, "width": 50, "height": 50}));
+    let e = s.execute("document.exportForWeb", &user).unwrap_err().to_string();
+    assert!(e.contains("no user slice"), "{e}");
+}
+
+/// Exporting only a No Image slice requires an HTML page. All Slices saves the auto slices as images
+/// without a page when the No Image slice covers only part of the artboard.
+#[test]
+fn slices_without_an_image_need_a_page() {
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 50, "y": 50, "width": 100, "height": 60}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+
+    let e = s.execute("document.exportForWeb", &json!({"slices": "user"})).unwrap_err().to_string();
+    assert!(e.contains("none of the slices"), "{e}");
+    let layout = run(&mut s, "slice.list", json!({}));
+    let auto_count = layout["slices"].as_array().unwrap().iter().filter(|slice| slice["source"] == "auto").count();
+    assert!(auto_count > 0);
+    let images = files(&run(&mut s, "document.exportForWeb", json!({"slices": "all"})));
+    assert_eq!(images.len(), auto_count);
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [20.0, 20.0, 100.0, 60.0], "#ff8800");
+    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 300, "height": 200}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+    for slices in ["all", "user", "selected"] {
+        let e = s.execute("document.exportForWeb", &json!({"slices": slices})).unwrap_err().to_string();
+        assert!(e.contains("none of the slices"), "{slices}: {e}");
+        assert_eq!(run(&mut s, "document.exportForWeb.preview", json!({"slices": slices}))["slices"], 0, "{slices}");
+        let page = files(&run(&mut s, "document.exportForWeb", json!({"slices": slices, "output": "html"})));
+        assert_eq!(page.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Untitled-1.html"], "{slices}");
+    }
 }
 
 /// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
@@ -465,6 +538,23 @@ fn files_are_written_beside_the_path() {
     assert!(std::fs::read_to_string(&page).unwrap().contains("src=\"images/page.png\""));
     assert!(dir.join("images").join("page.png").exists());
     assert_eq!(r["bytes"].as_u64().unwrap(), std::fs::metadata(&page).unwrap().len() + std::fs::metadata(dir.join("images/page.png")).unwrap().len());
+}
+
+/// A page that cannot be written, here for its long name, leaves no empty images folder. A folder
+/// that was there before the export stays.
+#[test]
+fn a_page_that_cannot_be_written_leaves_no_images_folder() {
+    let mut s = two_colours();
+    for kept in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("webexport-failed-page");
+        if kept {
+            std::fs::create_dir(dir.join("images")).unwrap();
+        }
+        let page = dir.join(format!("{}.html", "a".repeat(252)));
+        s.execute("document.exportForWeb", &json!({"path": page, "output": "html"})).unwrap_err();
+        assert_eq!(dir.join("images").exists(), kept);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), usize::from(kept));
+    }
 }
 
 /// A Flatpak file chooser's answer in the document portal keeps only that one name: a page whose
@@ -570,6 +660,7 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
         img.get_pixel(10, 10).0
     };
     let rgb_black = [0, 0, 0, 255];
+    run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": "accurate"}));
     let accurate = black(&mut s, json!({"format": "png24"}));
     assert!(accurate[0] > 10, "a dark gray, not RGB black: {accurate:?}");
     run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": "rich"}));
@@ -616,6 +707,35 @@ fn a_replay_keeps_the_black_output_the_export_used() {
             run(&mut s, id, json!({"format": "gif", "richBlack": rich}));
             assert_eq!(s.journal.last().unwrap().1["richBlack"], rich, "{id}");
         }
+    }
+}
+
+/// `document.exportForScreens` and `assets.export` record the `richBlack` of the rows without their own and do not
+/// remember it, so a replay writes the same files after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_of_a_screens_export_keeps_its_black_output() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    run(&mut s, "assets.add", json!({"ids": [id], "name": "Black"}));
+    let plain = json!({"formats": [{"format": "png"}]});
+    for id in ["document.exportForScreens", "assets.export"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, plain.clone());
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, plain.clone()), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            let own = json!({"richBlack": !rich, "formats": [{"format": "png", "richBlack": rich}]});
+            assert_eq!(run(&mut s, id, own), written, "{id}: a row's own value wins");
+            assert_ne!(run(&mut s, id, plain.clone()), written, "{id}: the value is not remembered");
+        }
+        let refused = s.execute(id, &json!({"richBlack": "yes", "formats": [{"format": "png"}]})).unwrap_err().to_string();
+        assert!(refused.contains("richBlack"), "{id}: {refused}");
     }
 }
 

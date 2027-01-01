@@ -236,7 +236,7 @@ fn a_later_transform_measures_the_faces_with_their_shadow() {
         let art = if id == crate::REVOLVE { crate::revolve_art(&n) } else { super::super::solid_art(&n) }.unwrap();
         let mut drawn = art.clone();
         let fx: Vec<&Effect> = art.appearance.effects.iter().collect();
-        crate::reshape::reshape_leaves(&mut drawn, &fx, &art.appearance.effects, None);
+        crate::reshape::reshape_leaves(&mut drawn, &fx, &art.appearance.effects, crate::reshape::ArtOf::Object, None);
         // The shadow is the art's first member; the surfaces follow it.
         let surfaces: Vec<PathData> = drawn.children().unwrap().iter().skip(1).flat_map(|c| face_paths(c)).collect();
         let a = bounds(&surfaces);
@@ -759,6 +759,27 @@ fn a_solid_of_a_path_without_an_area_keeps_the_stroke_s_band() {
             assert_eq!(single(&n), three_d_wireframe_in(None, &n).unwrap(), "{id}");
         }
     }
+}
+
+#[test]
+fn only_a_stroke_that_keeps_its_band_gets_a_gap_limit() {
+    let corners = [(0.0, 0.0), (11.5, 0.0), (11.5, 100.0), (0.0, 100.0)].map(Point::from);
+    let stem = PathData::single(SubPath::polyline(&corners, true));
+    let mut with_line = stem.clone();
+    with_line.subpaths.push(SubPath::polyline(&[Point::new(50.0, 0.0), Point::new(51.0, 0.0)], false));
+    let stroke = AppearanceItem::Stroke(StrokeLayer { join: LineJoin::Round, ..StrokeLayer::new(black(), 10.0) });
+    let shapes = [Profile::new(stem, FillRule::EvenOdd, vec![stroke.clone()]), Profile::new(with_line, FillRule::EvenOdd, vec![stroke])];
+    let p = crate::merged_params(EXTRUDE, &json!({"depth": 20.0, "bevel": "classic"}));
+    let (mut parts, _) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
+    let band = parts[1].2.clone();
+
+    trace_strokes(EXTRUDE, &p, &shapes, &mut parts);
+
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].2, shapes[0].path);
+    assert_eq!(parts[0].6, 0.0);
+    assert_eq!(parts[1].2, band);
+    assert!(parts[1].6 > 0.0);
 }
 
 /// Parts of a path that run along each other cancel in the area inside it, so its strokes keep

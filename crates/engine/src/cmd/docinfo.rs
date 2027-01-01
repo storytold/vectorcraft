@@ -10,11 +10,16 @@ use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, R
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
 
-use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, has_selection, switch_or, targets};
 
 mod held_gradients;
+mod path_metrics;
 
 use held_gradients::HeldGradients;
+pub use path_metrics::PathMetrics;
+#[cfg(test)]
+pub(crate) use path_metrics::path_metrics_measured;
+use path_metrics::{PathArea, compound_members};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -23,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Document Info",
             ["Window", "Document Info"],
             None,
-            "{selectionOnly?, category?: document|objects|graphicStyles|brushes|spotColors|patterns|gradients|symbols|fonts|fontDetails|linkedImages|embeddedImages|repeats (only that one in sections and the text), pathArea?: bool (default true; false skips the paths' area pass, as a category other than objects does), format?: \"text\" (→ {text}: the report Document Info › Save… and Package write)} → {document: {…, units (English), unitId: the units' Preferences › Units id (points, millimeters, feetInches, …), rasterEffectsPpi, transparency: {gridSize: small|medium|large, gridColors: [#rrggbb, #rrggbb], gridColorsName (a preset's name or Custom), simulatePaper, flattenerPreset} (File › Document Setup's transparency settings, which the document category lists), selectedArtboards: [{index, name, width, height, x, y}] (while the Artboard tool is the current tool, the artboards it has selected, in the document's units, x and y those of the top-left corner from the ruler origin of its active artboard, which the document category lists after the artboards; else empty)}, objects: {paths, compoundPaths, groups, …}, pathLength: pt (the paths' total length, compound paths' included, guides left out), pathArea: pt² (the paths' total area, compound paths' included, guides left out; null unless the request covers the Objects category (no category, or objects) and pathArea? is not false: the area pass normalizes every closed path's geometry, so a caller showing another category can skip it), fonts (the type in opacity masks and in the art of symbols, patterns and graph designs included; with selectionOnly: the selected type's), fontUses: [{font, type: truetype|opentype|unknown, uses}] (each font of fonts, in order: truetype or opentype by the outlines (glyf, or CFF or CFF2) of the face its type is drawn in, unknown for a font not installed in the family and style it names; uses: the text objects set in it, each once however many of its runs use the font, the type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it; the fonts category's rows give them as `TrueType; 2 uses`), fontDetails: [{font, match: exact|style|missingWithFallback|missing, family, style, file, embedding: allowed|editing|previewPrint|forbidden|null}] (each font of fonts, in order: how it was found, the face shown (null when none), that face's file name (null for a built-in face) and what its license allows), images, imageObjects: [{name, width, height, linked, file, format, effectivePpi, memoryBytes, storedBytes}] (the image objects in the order Linked Images and Embedded Images list them; file: what a linked image's row shows, null for an embedded one; format: a linked image's file format by its extension, else the format of the pixels the document holds, null when unknown; effectivePpi: [x, y] pixels per inch at the size it is placed at, a distorted image measured at its middle, null when it has no area; memoryBytes: for an embedded image width × height × 4, the bytes of the 8-bit RGBA pixels it is drawn from, else null; storedBytes: for an embedded image the bytes of the encoded image the document holds, else null; a Linked Images row gives the format, the size, the resolution and the file (`PNG; 1200 × 800 px; 150 ppi — /art/photo.png`), an Embedded Images row the format, the size and the memory (`PNG; 1200 × 800 px; estimated memory 3.7 MiB`)), swatches, graphicStyleNames (with selectionOnly: the styles the selected objects are linked to), brushNames (the brushes the art's drawn strokes use, each once; with selectionOnly: those the selected objects' strokes use), brushes: [{name, type: calligraphic|scatter|art|pattern|bristle|null}] (those brushes with their types; null: not in the Brushes panel), panelBrushNames (the Brushes panel's brushes), repeatObjects: [{id, name, type: radial|grid|mirror, instances, rows?, cols?}] (the Repeat objects, those in groups and other repeats included; with selectionOnly: those in the selection), spotObjects: [{id, name, spotColors}] (the objects filled or stroked with a spot color swatch, as a solid color or in the stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a stop above opacity 0 over a stretch of some width), at a tint above 0, and grayscale images colorized with one, each once, by the rules patternObjects follows, with the spot colors they use; Registration and process colors are not spot colors; objects.spots counts them), spotColorNames and spotColors (the spot colors those objects use), patternObjects: [{id, name, patterns}] (the objects filled or stroked with a pattern, each once, those in groups and type whose drawn characters use one included, hidden fills and strokes, fills and strokes at an opacity of 0, strokes with no width, guides, compound path members' own fills and strokes, images' fills and strokes without a shape and characters that draw nothing left out, with the patterns they use, which objects.patterns counts; with selectionOnly: those in the selection), patternNames (the patterns those objects use), gradientObjects: [{id, name, gradients, kinds}] (the objects filled or stroked with a gradient, by the same rules, a gradient that draws nothing left out (a freeform gradient with points of its own, all at an opacity of 0, or any other gradient with stops of which none colors a part of it above opacity 0; one with neither points nor stops is listed), and the objects that contain such a gradient in their opacity mask, unless the mask is disabled, or in the art of a symbol they show, as an instance or inline in type, nested symbols included and each instance with its own changes to the art, except masks and symbols that do not draw (inside a compound path or compound shape, on a clipping path without paint or on a Repeater's boundary) and the fills and strokes of symbol art a Repeater paints in a sampled color, whose opacity masks and inline graphics still count; gradient meshes and the gradients that effects draw are not listed; with the gradients they use: a linked gradient swatch's name, else its kind's name, such as Linear gradient; kinds gives each one's kind, linear|radial|conic|diamond|freeform, when it is named by its kind, else null; objects.gradients counts them), gradientNames (the gradients those objects use), …, sections: [{id, title, rows: [[label, value]]}] (the panel's categories; fontDetails: each font's file and whether its license lets it be embedded)}. An image linked to a file outside the automation read roots has link null, and its Linked Images row names the file alone. brushNames, brushes, spotObjects, patternObjects and gradientObjects leave out hidden objects, objects at an opacity of 0 and the objects inside a hidden group or layer or one at an opacity of 0 (with selectionOnly too), their characters' paints and colorized images included; objects still counts them as paths, groups and the other kinds",
+            "{selectionOnly?, category?: document|objects|graphicStyles|brushes|spotColors|patterns|gradients|symbols|fonts|fontDetails|linkedImages|embeddedImages|repeats (only that one in sections and the text), pathArea?: bool (default true; false skips the paths' area pass, as a category other than objects does), format?: \"text\" (→ {text}: the report Document Info › Save… and Package write)} → {document: {…, units (English), unitId: the units' Preferences › Units id (points, millimeters, feetInches, …), rasterEffectsPpi, transparency: {gridSize: small|medium|large, gridColors: [#rrggbb, #rrggbb], gridColorsName (a preset's name or Custom), simulatePaper, flattenerPreset} (File › Document Setup's transparency settings, which the document category lists), selectedArtboards: [{index, name, width, height, x, y}] (while the Artboard tool is the current tool, the artboards it has selected, in the document's units, x and y those of the top-left corner from the ruler origin of its active artboard, which the document category lists after the artboards; else empty)}, objects: {paths, compoundPaths, groups, …}, pathLength: pt (the paths' total length, compound paths' included, guides left out), pathArea: pt² (the paths' total area, compound paths' included, guides left out; null unless the request covers the Objects category (no category, or objects) and pathArea? is not false: the area pass normalizes every closed path's geometry, so a caller showing another category can skip it), pathAreaUnmeasured: how many paths pathArea leaves out because their area could not be measured (null with pathArea), fonts (the type in opacity masks and in the art of symbols, patterns and graph designs included; with selectionOnly: the selected type's), fontUses: [{font, type: truetype|opentype|unknown, uses}] (each font of fonts, in order: truetype or opentype by the outlines (glyf, or CFF or CFF2) of the face its type is drawn in, unknown for a font not installed in the family and style it names; uses: the text objects set in it, each once however many of its runs use the font, the type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it; the fonts category's rows give them as `TrueType; 2 uses`), fontDetails: [{font, match: exact|style|missingWithFallback|missing, family, style, file, embedding: allowed|editing|previewPrint|forbidden|null}] (each font of fonts, in order: how it was found, the face shown (null when none), that face's file name (null for a built-in face) and what its license allows), images, imageObjects: [{name, width, height, linked, file, format, effectivePpi, memoryBytes, storedBytes}] (the image objects in the order Linked Images and Embedded Images list them; file: what a linked image's row shows, null for an embedded one; format: a linked image's file format by its extension, else the format of the pixels the document holds, null when unknown; effectivePpi: [x, y] pixels per inch at the size it is placed at, a distorted image measured at its middle, null when it has no area; memoryBytes: for an embedded image width × height × 4, the bytes of the 8-bit RGBA pixels it is drawn from, else null; storedBytes: for an embedded image the bytes of the encoded image the document holds, else null; a Linked Images row gives the format, the size, the resolution and the file (`PNG; 1200 × 800 px; 150 ppi — /art/photo.png`), an Embedded Images row the format, the size and the memory (`PNG; 1200 × 800 px; estimated memory 3.7 MiB`)), swatches, graphicStyleNames (with selectionOnly: the styles the selected objects are linked to), brushNames (the brushes the art's drawn strokes use, each once; with selectionOnly: those the selected objects' strokes use), brushes: [{name, type: calligraphic|scatter|art|pattern|bristle|null}] (those brushes with their types; null: not in the Brushes panel), panelBrushNames (the Brushes panel's brushes), repeatObjects: [{id, name, type: radial|grid|mirror, instances, rows?, cols?}] (the Repeat objects, those in groups and other repeats included; with selectionOnly: those in the selection), spotObjects: [{id, name, spotColors}] (the objects filled or stroked with a spot color swatch, as a solid color or in the stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a stop above opacity 0 over a stretch of some width), at a tint above 0, and grayscale images colorized with one, each once, by the rules patternObjects follows, with the spot colors they use; Registration and process colors are not spot colors; objects.spots counts them), spotColorNames and spotColors (the spot colors those objects use), patternObjects: [{id, name, patterns}] (the objects filled or stroked with a pattern, each once, those in groups and type whose drawn characters use one included, hidden fills and strokes, fills and strokes at an opacity of 0, strokes with no width, guides, compound path members' own fills and strokes, images' fills and strokes without a shape and characters that draw nothing left out, with the patterns they use, which objects.patterns counts; with selectionOnly: those in the selection), patternNames (the patterns those objects use), gradientObjects: [{id, name, gradients, kinds}] (the objects filled or stroked with a gradient, by the same rules, a gradient that draws nothing left out (a freeform gradient with points of its own, all at an opacity of 0, or any other gradient with stops of which none colors a part of it above opacity 0; one with neither points nor stops is listed), and the objects that contain such a gradient in their opacity mask, unless the mask is disabled, or in the art of a symbol they show, as an instance or inline in type, nested symbols included and each instance with its own changes to the art, except masks and symbols that do not draw (inside a compound path or compound shape, on a clipping path without paint or on a Repeater's boundary) and the fills and strokes of symbol art a Repeater paints in a sampled color, whose opacity masks and inline graphics still count; gradient meshes and the gradients that effects draw are not listed; with the gradients they use: a linked gradient swatch's name, else its kind's name, such as Linear gradient; kinds gives each one's kind, linear|radial|conic|diamond|freeform, when it is named by its kind, else null; objects.gradients counts them), gradientNames (the gradients those objects use), …, sections: [{id, title, rows: [[label, value]]}] (the panel's categories; fontDetails: each font's file and whether its license lets it be embedded)}. An image linked to a file outside the automation read roots has link null, and its Linked Images row names the file alone. brushNames, brushes, spotObjects, patternObjects and gradientObjects leave out hidden objects, objects at an opacity of 0 and the objects inside a hidden group or layer or one at an opacity of 0 (with selectionOnly too), their characters' paints and colorized images included; objects still counts them as paths, groups and the other kinds. A fill that Don't Fill Open Paths hides counts as a hidden one",
             has_doc,
             info
         ),
@@ -179,11 +184,10 @@ fn font_use(used: &super::fonts::UsedFont, uses: usize) -> (Value, (String, Stri
     (json!({ "font": label, "type": kind, "uses": uses }), (label, format!("{name}; {count}")))
 }
 
-/// Counts text object `t` once for each font its runs are drawn in, a composite font's parts in
-/// place of its name ([`super::fonts::run_fonts`]).
+/// Counts text object `t` once for each font its runs and Ruby readings are drawn in, a composite
+/// font's parts in place of its name ([`super::fonts::type_fonts`]).
 fn count_fonts(fonts: &mut BTreeMap<super::fonts::UsedFont, usize>, t: &vectorcraft_doc::TextObject) {
-    let own: BTreeSet<super::fonts::UsedFont> = t.runs.iter().flat_map(super::fonts::run_fonts).collect();
-    for font in own {
+    for font in super::fonts::type_fonts(t) {
         *fonts.entry(font).or_default() += 1;
     }
 }
@@ -454,11 +458,14 @@ fn sections(
                     if let Some(at) = rows.iter().position(|(label, _)| label == "Paths") {
                         rows.insert(at + 1, ("Path Length".into(), u.format(info["pathLength"].as_f64().unwrap_or(0.0))));
                     }
-                    let area = info["pathArea"].as_f64().unwrap_or(0.0);
-                    if area > 0.0
-                        && let Some(at) = rows.iter().position(|(label, _)| label == "Path Length")
-                    {
-                        rows.insert(at + 1, ("Path Area".into(), u.format_area(area)));
+                    let area = info["pathArea"].as_f64().filter(|area| *area > 0.0).map(|area| ("Path Area".to_string(), u.format_area(area)));
+                    // How many paths Path Area leaves out: with none measured, this row stands alone.
+                    let unmeasured =
+                        info["pathAreaUnmeasured"].as_u64().filter(|n| *n > 0).map(|n| ("Path Areas Not Measured".into(), n.to_string()));
+                    // A compound path of text alone has an area and no Paths row.
+                    let at = rows.iter().position(|(label, _)| label == "Path Length").map_or(rows.len(), |at| at + 1);
+                    for (k, row) in area.into_iter().chain(unmeasured).enumerate() {
+                        rows.insert(at + k, row);
                     }
                     rows
                 }
@@ -631,8 +638,8 @@ type PaintNames<'a> = dyn Fn(&Paint) -> Vec<String> + 'a;
 
 /// The spot colors, patterns or gradients (`label`: [`spot_labels`], [`pattern_label`] or
 /// [`gradient_label`], each paint's names) that `n`'s own fills and strokes paint, each once. A
-/// hidden fill or stroke, a fill or stroke at an opacity of 0 and a stroke with no width paint
-/// nothing, and neither does any fill or
+/// hidden fill or stroke, a fill or stroke at an opacity of 0, a stroke with no width and a fill of
+/// closed subpaths where there are none paint nothing, and neither does any fill or
 /// stroke of a guide (drawn in the guide color), of a compound path's member (`members`: the
 /// compound path's own fills and strokes paint it) or of type whose layout draws nothing
 /// (`painted_runs`). An image's fills and strokes paint only where an effect gives them a shape.
@@ -657,6 +664,10 @@ fn own_paints(
     let mut out: Vec<String> = vec![];
     for item in &n.appearance.items {
         if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0) {
+            continue;
+        }
+        // Don't Fill Open Paths leaves nothing of a group's own fill when all its members are open.
+        if vectorcraft_doc::open_fills::fills_nothing(n, item) {
             continue;
         }
         for name in label(item.paint()) {
@@ -768,46 +779,14 @@ fn object_paints(d: &Document, spots: &HashSet<&str>, members: &HashSet<*const N
     used
 }
 
-/// Filled area of a path's closed subpaths under its fill rule (holes subtracted; open subpaths left out).
-fn closed_path_area(path: &craft_geom::PathData, rule: craft_geom::FillRule) -> f64 {
-    let closed = craft_geom::PathData { subpaths: path.subpaths.iter().filter(|s| s.closed).cloned().collect() };
-    if closed.subpaths.is_empty() {
-        return 0.0;
-    }
-    let a = craft_pathops::area(&closed, rule);
-    if a.is_finite() && a > 0.0 { a } else { 0.0 }
-}
-
-/// Recursively collects non-guide subpaths from a node and its descendants for compound path area calculation.
-fn collect_compound_subpaths(n: &Node, subs: &mut Vec<craft_geom::SubPath>) {
-    if n.is_guide() {
-        return;
-    }
-    match &n.kind {
-        NodeKind::Path { path, guide: false, .. } => {
-            subs.extend(path.subpaths.clone());
-        }
-        NodeKind::Compound { children, .. } => {
-            for c in children {
-                collect_compound_subpaths(c, subs);
-            }
-        }
-        _ => {
-            if let Some((pd, _)) = super::pathops::node_path(n) {
-                subs.extend(pd.subpaths);
-            }
-        }
-    }
-}
-
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "document.info";
-    let category = str_param(p, "category");
+    let category = super::recorded_text(p, "category", C)?;
     if let Some(c) = category.filter(|c| !CATEGORIES.iter().any(|(id, _)| id == c)) {
         let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
         return Err(bad(C, format!("category `{c}`: one of {}", ids.join(", "))));
     }
-    let text = match str_param(p, "format") {
+    let text = match super::recorded_text(p, "format", C)? {
         None | Some("json") => false,
         Some("text") => true,
         Some(f) => return Err(bad(C, format!("format `{f}`: text or json"))),
@@ -815,22 +794,31 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let artboard_tool = artboard_tool_selection(s);
     let st = s.doc()?;
     let d = &st.doc;
-    let selection_only = bool_or(p, "selectionOnly", false);
-    // Each root with whether the groups and layers around it draw: a selected object inside a hidden group or layer, or one
-    // at an opacity of 0, paints nothing.
-    let roots: Vec<(&Node, bool)> = if selection_only {
-        st.selection.objects.iter().filter_map(|id| node_and_drawn(d, &d.index_path(*id)?)).collect()
+    let selection_only = switch_or(p, "selectionOnly", false, C)?;
+    // The document as it is drawn: Don't Fill Open Paths takes the fills of open paths, which then paint no color, pattern or
+    // gradient. It holds the same objects in the same places.
+    let shown = d.with_open_fills_hidden();
+    let shown = &*shown;
+    // Each root, as the document has it and as it is drawn, with whether the groups and layers around it draw: a selected
+    // object inside a hidden group or layer, or one at an opacity of 0, paints nothing.
+    let roots: Vec<(&Node, &Node, bool)> = if selection_only {
+        let root = |id: &NodeId| {
+            let path = d.index_path(*id)?;
+            let (n, drawn) = node_and_drawn(d, &path)?;
+            Some((n, node_and_drawn(shown, &path)?.0, drawn))
+        };
+        st.selection.objects.iter().filter_map(root).collect()
     } else {
-        d.layers.iter().map(|l| (&**l, true)).collect()
+        d.layers.iter().zip(&shown.layers).map(|(l, painted)| (&**l, &**painted, true)).collect()
     };
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     // The paths' total length, as Document Info › Objects shows it (the length of a cut line, a
     // strip of LEDs along the letters, #1958).
-    let path_length = super::object::paths_length(roots.iter().map(|(root, _)| *root));
-    let mut path_area = 0.0;
+    let path_length = super::object::paths_length(roots.iter().map(|(root, ..)| *root));
+    let mut path_area = PathArea::default();
     // The area normalizes every closed path's geometry, so it is worked out only for a request
     // that covers the Objects category and does not turn it off with `pathArea: false`.
-    let want_area = bool_or(p, "pathArea", true) && category.is_none_or(|c| c == "objects");
+    let want_area = switch_or(p, "pathArea", true, C)? && category.is_none_or(|c| c == "objects");
     // Each font with the number of text objects set in it.
     let mut fonts: BTreeMap<super::fonts::UsedFont, usize> = BTreeMap::new();
     let mut images: BTreeMap<String, Value> = BTreeMap::new();
@@ -872,39 +860,31 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects the walk has visited: a selection can hold a group and objects inside it, and each object counts once.
     // The set holds each object's address, so two objects that share an id (as a damaged file can hold) count as two.
     let mut seen: HashSet<*const Node> = HashSet::new();
-    // The members of the document's compound paths: the compound path's own fills and strokes paint them.
+    // The members of the drawn document's compound paths: the compound path's own fills and strokes paint them.
     let mut members: HashSet<*const Node> = HashSet::new();
-    d.walk(|n| {
+    shown.walk(|n| {
         if let NodeKind::Compound { children, .. } = &n.kind {
             members.extend(children.iter().map(|c| std::ptr::from_ref(&**c)));
         }
     });
-    let mut held_gradients = HeldGradients::new(d, &spot_swatches, &members);
+    let mut held_gradients = HeldGradients::new(shown, &spot_swatches, &members);
     // The members of the compound paths that the roots contain. Only these leave their area to the compound.
-    let mut compound_members: HashSet<*const Node> = HashSet::new();
-    for (r, _) in roots.iter().filter(|_| want_area) {
-        r.walk(&mut |n| {
-            if let NodeKind::Compound { children, .. } = &n.kind {
-                for c in children {
-                    c.walk(&mut |descendant| {
-                        compound_members.insert(std::ptr::from_ref(descendant));
-                    });
-                }
-            }
-        });
-    }
+    let compound_members = compound_members(roots.iter().filter(|_| want_area).map(|(root, ..)| *root));
     // Depth first, in paint order, as `Node::walk` visits: each object with whether it and the groups and layers around it
     // draw. An object that does not draw is still counted, and its members are visited.
-    let mut stack: Vec<(&Node, bool)> = vec![];
-    for (r, drawn) in roots {
-        stack.push((r, drawn));
-        while let Some((n, around)) = stack.pop() {
+    let mut stack: Vec<(&Node, &Node, bool)> = vec![];
+    for root in roots {
+        stack.push(root);
+        while let Some((n, painted, around)) = stack.pop() {
             if !seen.insert(std::ptr::from_ref(n)) {
                 continue;
             }
             let drawn = around && draws(n);
-            if let Some(ch) = n.children() {
-                stack.extend(ch.iter().rev().map(|c| (&**c, drawn)));
+            if let (Some(ch), Some(painted)) = (n.children(), painted.children()) {
+                stack.extend(ch.iter().zip(painted).rev().map(|(c, painted)| (&**c, &**painted, drawn)));
+            }
+            if want_area && !compound_members.contains(&std::ptr::from_ref(n)) {
+                path_area.add(n);
             }
             let k = match &n.kind {
                 // The Guides row counts paths made into guides; ruler guides are not objects.
@@ -912,22 +892,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 NodeKind::Group { clip: true, .. } => Some("clipGroups"),
                 NodeKind::Group { .. } => Some("groups"),
                 NodeKind::Path { guide: true, .. } => Some("guides"),
-                NodeKind::Path { path, rule, .. } => {
-                    if want_area && !compound_members.contains(&std::ptr::from_ref(n)) {
-                        path_area += closed_path_area(path, *rule);
-                    }
-                    Some("paths")
-                }
-                NodeKind::Compound { children, rule } => {
-                    if want_area && !compound_members.contains(&std::ptr::from_ref(n)) {
-                        let mut subs = Vec::new();
-                        for c in children {
-                            collect_compound_subpaths(c, &mut subs);
-                        }
-                        path_area += closed_path_area(&craft_geom::PathData::new(subs), *rule);
-                    }
-                    Some("compoundPaths")
-                }
+                NodeKind::Path { .. } => Some("paths"),
+                NodeKind::Compound { .. } => Some("compoundPaths"),
                 NodeKind::Text(t) => {
                     count_fonts(&mut fonts, t);
                     Some("textObjects")
@@ -961,10 +927,10 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
             // The spot colors, the patterns and the gradients this object paints, each once, and where each gradient comes from;
             // none when it does not draw.
             let [used_spots, used_patterns, mut used_gradients, mut used_sources] =
-                if drawn { object_paints(d, &spot_swatches, &members, n) } else { Default::default() };
+                if drawn { object_paints(d, &spot_swatches, &members, painted) } else { Default::default() };
             // Gradient Objects also gives the gradients the object contains in its opacity mask and in the symbols it shows.
             if drawn {
-                held_gradients.add_to(n, &mut used_gradients, &mut used_sources);
+                held_gradients.add_to(painted, &mut used_gradients, &mut used_sources);
             }
             // Objects counts the objects that Spot Color Objects, Pattern Objects and Gradient Objects list.
             if !used_spots.is_empty() {
@@ -1002,7 +968,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 styles.push(&g.name);
             }
             if drawn {
-                for b in applied_brushes(d, n, &members) {
+                for b in applied_brushes(d, painted, &members) {
                     if !brushes.contains(&b) {
                         brushes.push(b);
                     }
@@ -1047,7 +1013,8 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         "document": document_summary(d),
         "objects": counts,
         "pathLength": path_length,
-        "pathArea": want_area.then_some(path_area),
+        "pathArea": want_area.then_some(path_area.area),
+        "pathAreaUnmeasured": want_area.then_some(path_area.unmeasured),
         "fonts": font_names,
         "fontUses": font_uses,
         "fontDetails": font_entries,
@@ -1138,6 +1105,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
     ids.retain(|id| seen.insert(*id));
     let n = ids.len();
     s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1152,7 +1120,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(b) = node.geometric_bounds() {
                 let xf = snap_xf(b, odd);
-                node.transform(xf, false);
+                node.transform_with(xf, false, &mut masks);
                 record(*id, xf, Default::default());
             }
         }

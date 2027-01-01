@@ -87,8 +87,8 @@ const TEXTURE: [(&str, &str); 6] = [
     ("texture.texturizer", "{}"),
 ];
 
-/// Effect › Video (NTSC Colors leaves the striped art's legal colours as they are: see
-/// `ntsc_colors_draws_saturated_yellow_safer`).
+/// Effect › Video leaves out NTSC Colors because it hardly changes the striped art.
+/// See `ntsc_colors_draws_saturated_red_darker`.
 const VIDEO: [(&str, &str); 1] = [("video.deinterlace", r#"{"create": "interpolation"}"#)];
 
 /// A group of a red square and a darker red stripe across it; returns the group's id.
@@ -173,6 +173,18 @@ fn each_effect_changes_the_canvas_and_draws_the_same_twice() {
             s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [line]})).unwrap();
             s.execute("paint.setStroke", &json!({"none": true, "ids": [line]})).unwrap();
             s.execute("select.set", &json!({"ids": [g, line]})).unwrap();
+            g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        if id == "video.deinterlace" {
+            // Its lines run across the page: give it art that changes from one line to the next.
+            let mut ids = vec![g];
+            for y in [60, 70, 80, 90] {
+                let line = s.execute("shape.rectangle", &json!({"x": 50, "y": y, "width": 100, "height": 1})).unwrap()["id"].as_u64().unwrap();
+                s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [line]})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true, "ids": [line]})).unwrap();
+                ids.push(line);
+            }
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
             g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         }
         // Every color drawn goes through the process-wide color settings. A test that changes them
@@ -383,6 +395,9 @@ fn glass_refuses_a_texture_that_is_not_an_image() {
     let not_stored = "textureImage: give {path} or {name, dataBase64}";
     let refused = [
         (json!({"name": "a.png", "dataBase64": junk}), "not an image VectorCraft reads"),
+        (json!({"path": 5, "dataBase64": junk}), "`path` must be a string"),
+        (json!({"name": 5, "dataBase64": junk}), "`name` must be a string"),
+        (json!({"path": "C:/no/such/texture.png", "dataBase64": 5}), "`dataBase64` must be a string"),
         (json!("bm90IGEgdGV4dHVyZQ=="), not_stored),
         (json!(5), not_stored),
         (json!({"path": "C:/no/such/texture.png"}), "texture.png"),
@@ -516,21 +531,21 @@ fn expand_appearance_makes_an_image() {
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(g)).unwrap().kind, NodeKind::Image(_)));
 }
 
-/// Video › NTSC Colors on the canvas: a saturated yellow, too strong for a television signal, draws
-/// less saturated; the effect is listed and applies without options.
+/// Video › NTSC Colors on the canvas: a pure red, too strong for a television signal, draws as a
+/// darker red; the effect is listed and applies without options.
 #[test]
-fn ntsc_colors_draws_saturated_yellow_safer() {
+fn ntsc_colors_draws_saturated_red_darker() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    s.execute("paint.setFill", &json!({"color": "#ffff00", "ids": [id]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [id]})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
     let before = render(&s);
     s.execute("effect.apply", &json!({"effect": "video.ntscColors", "ids": [id]})).unwrap();
     let after = render(&s);
     let px = |r: &Rendered| r.pixel(100, 100);
     let (a, b) = (px(&before), px(&after));
-    assert_eq!(&a[..3], &[255, 255, 0]);
-    assert!(b[2] > 20 && b[0] < 255 && b[3] == 255, "less saturated: {b:?}");
+    assert_eq!(&a[..3], &[255, 0, 0]);
+    assert!((180..=182).contains(&b[0]) && b[1..] == [0, 0, 255], "darker: {b:?}");
     assert_eq!(after.pixels, render(&s).pixels, "deterministic");
 }

@@ -11,7 +11,9 @@ use vectorcraft_doc::{Node, NodeKind};
 use crate::*;
 
 mod boxes;
+mod drags;
 mod drawing;
+mod envelopes;
 mod keys;
 
 include!("../../../engine/src/tests/support/turnedkeys.rs");
@@ -591,6 +593,38 @@ fn a_join_connects_a_turned_key_where_it_is_drawn() {
     }
 }
 
+/// A line or an arc is not joined to a path of a turned key, also where the key's turn leaves the path's end
+/// in place: what it adds would be drawn turned too. Naming that end is an error.
+#[test]
+fn a_line_or_arc_joins_no_path_of_a_turned_key() {
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let large = rect(&mut s, (250.0, 250.0), (400.0, 400.0));
+    let line = id_of(&s.execute("path.create", &json!({"d": "M250 250 L290 250"})).unwrap());
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, line.0]})).unwrap());
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    assert_at(&drawn(&s, line), &[Point::new(250.0, 250.0), Point::new(250.0, 290.0)], "a quarter turn about its end");
+    let before = stored(&s, line);
+    for (command, params) in [
+        ("shape.line", json!({"x1": 250, "y1": 250, "x2": 330, "y2": 200, "join": true})),
+        ("shape.arc", json!({"x1": 250, "y1": 250, "x2": 330, "y2": 200, "join": true})),
+        ("shape.threePointArc", json!({"start": [250, 250], "end": [330, 200], "through": [300, 250], "join": true})),
+    ] {
+        let made = s.execute(command, &params).unwrap();
+        assert_eq!(made.get("joined"), None, "{command}: {made}");
+        assert_ne!(id_of(&made), line, "{command}");
+        assert_eq!(stored(&s, line), before, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        if command != "shape.threePointArc" {
+            let mut named = params.clone();
+            named["joinStart"] = json!({"id": line.0, "end": "start"});
+            let steps = undo_steps(&s);
+            assert!(s.execute(command, &named).is_err(), "{command}");
+            assert_eq!((stored(&s, line), undo_steps(&s)), (before.clone(), steps), "{command}");
+        }
+    }
+}
+
 /// The small square of a group (50, 50)–(450, 450), `dx` further right, that its blend draws turned
 /// a quarter turn, the other way with `back`. The group's large square holds its center in place
 /// while the anchors averaged stay inside it.
@@ -1033,6 +1067,17 @@ fn points_align_to_a_key_object_where_its_blend_draws_it() {
         assert_at(&drawn(&s, plain), &want, &format!("{command} {params}"));
         assert_eq!(stored(&s, bar), before, "{command} {params}");
     }
+}
+
+/// Measure Closest Distance measures a turned key where the canvas draws it: the bar drawn from
+/// x 240 is 30 pt from a path that ends at 210, and its stored outline 10 pt.
+#[test]
+fn the_closest_distance_to_a_turned_key_is_the_one_on_the_canvas() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let beside = rect(&mut s, (205.0, 250.0), (10.0, 10.0));
+    let v = s.execute("addon.pathtools.closestDistance", &json!({"ids": [bar.0, beside.0]})).unwrap();
+    assert!((v["distance"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{v}");
 }
 
 /// Align to Artboard without a named one takes the artboard under the place an object inside a

@@ -182,6 +182,7 @@ impl FontComparison {
                 || self.doc.canvas != doc.canvas
                 || self.doc.swatches != doc.swatches
                 || self.doc.swatch_groups != doc.swatch_groups
+                || self.doc.tint_sources != doc.tint_sources
                 || self.doc.spot_use_lab != doc.spot_use_lab
                 || self.doc.patterns != doc.patterns
                 || self.doc.symbols != doc.symbols
@@ -270,34 +271,42 @@ pub(crate) fn end(app: &mut VectorcraftApp) -> bool {
 pub(crate) fn cancel(app: &mut VectorcraftApp) -> bool {
     let ended = end(app);
     if ended {
-        tell(app, tl!("Compare Fonts canceled").to_owned());
+        tell(app, "Compare Fonts canceled");
     }
     ended
 }
 
-/// Shows `message` in the status bar and announces it.
-fn tell(app: &mut VectorcraftApp, message: String) {
+/// Shows `message`, an English text, in the status bar and announces its translation.
+fn tell(app: &mut VectorcraftApp, message: &str) {
     if let Some(ctx) = &app.ui_ctx {
-        announce(ctx, message.clone(), Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
     }
     app.status(message);
+}
+
+/// Shows `warnings` in the status bar and announces them, each translated by itself.
+fn tell_warnings(app: &mut VectorcraftApp, warnings: &[String]) {
+    if let Some(ctx) = &app.ui_ctx {
+        announce(ctx, crate::i18n::msg_list(warnings), Politeness::Polite);
+    }
+    app.show_warnings(warnings);
 }
 
 /// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(comparison) = &app.canvas.font_comparison else { return };
     let message = if app.ui.presenting() {
-        tl!("Compare Fonts ended because Presentation Mode started")
+        "Compare Fonts ended because Presentation Mode started"
     } else if crate::menus::home_covers_document(app) {
-        tl!("Compare Fonts ended because the Home screen opened")
+        "Compare Fonts ended because the Home screen opened"
     } else if !comparison.holds(app) {
-        tl!("Compare Fonts ended: its text, a font or its document changed")
+        "Compare Fonts ended: its text, a font or its document changed"
     } else {
         return;
     };
     end(app);
     app.status(message);
-    announce(ctx, message, Politeness::Polite);
+    announce(ctx, crate::i18n::msg(message), Politeness::Polite);
 }
 
 /// The picture of one copy: its comparison's serial and its place in it.
@@ -366,18 +375,20 @@ impl<'a> Pictures<'a> {
 }
 
 impl ThumbSource<PictureKey> for Pictures<'_> {
-    /// A copy never changes: its picture does with the view, the color settings, the monitor's profile,
-    /// stroke trimming and the text layout inputs.
+    /// A copy never changes: its picture does with the view, what pictures in the document's color settings show besides
+    /// it ([`crate::panels::picture_key_of`]), the monitor's profile, stroke trimming and the text layout inputs.
     fn revision(&self, _: &PictureKey, _: &ThumbRequest) -> Revision {
         let view = self.linear.as_coeffs().map(f64::to_bits);
-        let color = (vectorcraft_render::color_settings_key(&self.cms), self.display_key);
-        Revision::of(&(view, color, self.trim, vectorcraft_text::layout_inputs()))
+        let drawn = (crate::panels::picture_key_of(&self.cms), self.display_key);
+        Revision::of(&(view, drawn, self.trim, vectorcraft_text::layout_inputs()))
     }
 
     fn render(&self, key: &PictureKey, request: &ThumbRequest) -> ThumbRender {
         let (Some(shown), Some(copy)) = (self.shown_box(key.copy), self.comparison.copies.get(key.copy)) else { return ThumbRender::Blank };
         let (side, linear, cms, trim) = (request.side, self.linear, self.cms.clone(), self.trim & 1 != 0);
         let (doc, node, display) = (self.comparison.doc.clone(), copy.node.clone(), self.display.clone());
+        // The job shows pure black as the canvas does now.
+        let opts = vectorcraft_render::RenderOptions::for_preview();
         let canceled = tl!("Canceled");
         let failed = tl!("The text could not be drawn in this font");
         #[cfg(test)]
@@ -391,7 +402,7 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
                 return Err(LoadFailure::Message(failed.to_owned()));
             }
             let _fonts = FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
-            let draw = || draw_copy(&doc, &node, shown, linear, side);
+            let draw = || draw_copy(&doc, &node, shown, linear, side, &opts);
             let picture = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
             let mut picture = picture.ok_or_else(|| LoadFailure::Message(failed.to_owned()))?;
             let (width, paper) = (picture.width, paper(&node));
@@ -403,16 +414,23 @@ impl ThumbSource<PictureKey> for Pictures<'_> {
 }
 
 /// The picture of `node`, turned and scaled by `linear`, which puts it in `shown`: that box alone, with its
-/// longest side `side` pixels.
-fn draw_copy(doc: &Document, node: &Arc<Node>, shown: DocRect, linear: Affine, side: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
+/// longest side `side` pixels, drawn with `opts`.
+fn draw_copy(
+    doc: &Document,
+    node: &Arc<Node>,
+    shown: DocRect,
+    linear: Affine,
+    side: u32,
+    opts: &vectorcraft_render::RenderOptions,
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     thread_local! {
-        static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let scale = f64::from(side) / shown.width().max(shown.height());
     // Rounded up, so that no ink at the far edge is cut off; the longest side can come out a hair over `side`.
     let pixels = |length: f64| (length * scale - 1e-6).ceil().clamp(1.0, f64::from(u16::MAX)) as u16;
     let view = Affine::scale(scale) * Affine::translate((-shown.x0, -shown.y0)) * linear;
-    RENDERER.with(|r| r.borrow_mut().render_node_words(doc, node, pixels(shown.width()), pixels(shown.height()), view))
+    RENDERER.with(|r| r.borrow_mut().render_node_words_with(doc, node, pixels(shown.width()), pixels(shown.height()), view, opts))
 }
 
 /// Where the copies go, in screen points: `cells` in rows of equal columns, `gap` apart, to the right of
@@ -684,7 +702,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     }
     if !set {
         end(app);
-        tell(app, tl!("Compare Fonts ended because the text could not be set").to_owned());
+        tell(app, "Compare Fonts ended because the text could not be set");
         return;
     }
     let Some(font) = font else {
@@ -694,11 +712,12 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     end(app);
     match app.run("text.keepFont", font.keep_params(id)) {
         Ok(kept) => {
-            if let Some(warning) = kept["warning"].as_str() {
-                tell(app, warning.to_owned());
+            let warnings: Vec<String> = crate::panels::primary_warnings(&kept).into_iter().map(str::to_owned).collect();
+            if !warnings.is_empty() {
+                tell_warnings(app, &warnings);
             }
         }
-        Err(e) => tell(app, e),
+        Err(e) => tell(app, &e),
     }
 }
 

@@ -16,6 +16,7 @@ use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
 use vectorcraft_color::{Color, Paint};
 
 use super::paint::{Instance, ShownNames};
+use crate::ai_ops::keep_read_flat;
 use crate::import::ate::pattern_places;
 
 /// The most bytes the paints that art styles give the characters of one file take, each run's copy
@@ -57,15 +58,62 @@ pub(super) struct NewNames {
     pub(super) renamed: HashMap<String, String>,
     /// The process colors that keep a name whose spot ink took a new one.
     pub(super) process: HashMap<String, Color>,
+    /// The colors that share their name in the file with a color of the other kind, by that name.
+    pub(super) apart: HashMap<String, Apart>,
+}
+
+/// One of the two colors of a file that defines a name both as a spot ink and as a global process color:
+/// the one that the swatch of the name isn't, which has a swatch of its own.
+#[derive(Debug)]
+pub(super) struct Apart {
+    pub(super) color: Color,
+    /// The RGB color that its tints below 100% are mixed from, if they aren't tints of `color`.
+    pub(super) rgb: Option<Color>,
+    /// Is it the spot ink?
+    pub(super) spot: bool,
+    /// The name of its swatch.
+    pub(super) name: String,
+}
+
+impl Apart {
+    /// Is `color` this one at `tint`? Every color is alike at no tint.
+    fn is(&self, color: &Color, tint: f32) -> bool {
+        let mixed = self.rgb.filter(|_| tint < 1.0);
+        tint > 0.0 && (self.color.tinted(tint) == *color || mixed.is_some_and(|c| c.tinted(tint) == *color))
+    }
 }
 
 impl NewNames {
+    /// Does no color have a new name?
+    pub(super) fn is_empty(&self) -> bool {
+        self.renamed.is_empty() && self.apart.is_empty()
+    }
+
+    /// Gives `link`, of an object in `color` at `tint` of the swatch, its new name. Whether it has one.
+    pub(super) fn follow(&self, color: &Color, link: &mut Option<String>, tint: f32) -> bool {
+        let Some(new) = link.as_ref().and_then(|l| self.of(l, color, tint)) else { return false };
+        *link = Some(new.clone());
+        true
+    }
+
     /// The name that a link to `name` takes, of an object in `color` at `tint` of the swatch, if it changes.
     pub(super) fn of(&self, name: &str, color: &Color, tint: f32) -> Option<&String> {
+        if let Some(apart) = self.apart.get(name).filter(|a| a.is(color, tint)) {
+            return Some(&apart.name);
+        }
         // Every color is alike at no tint.
         let keeps = tint > 0.0 && self.process.get(name).is_some_and(|process| process.tinted(tint) == *color);
         self.renamed.get(name).filter(|_| !keeps)
     }
+}
+
+/// The state of a file's room for the paints of its type at one time ([`TypePaint::paint_room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintRoom {
+    /// The bytes left.
+    left: usize,
+    /// A run had gone without its paint for want of room.
+    left_out: bool,
 }
 
 /// What the art styles that paint a file's type are read with, and the room left for their copies.
@@ -94,6 +142,26 @@ impl FilePaints {
     /// Gives back `size` bytes that [`Self::take`] spent.
     fn give_back(&self, size: usize) {
         self.room.fetch_add(size, Relaxed);
+    }
+
+    /// What `f` makes, with the copies of the paints it takes not counted once it returns: `f` makes type
+    /// that is measured and dropped. The copies of `f` are held to the room that is left.
+    fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.paint_room();
+        let out = f();
+        self.set_paint_room(before);
+        out
+    }
+
+    /// What is left of the room, and whether a run went without its paint.
+    fn paint_room(&self) -> PaintRoom {
+        PaintRoom { left: self.room.load(Relaxed), left_out: self.left_out.load(Relaxed) }
+    }
+
+    /// Puts the room back to `room`, which [`Self::paint_room`] gave before type that is dropped was made.
+    fn set_paint_room(&self, room: PaintRoom) {
+        self.room.store(room.left, Relaxed);
+        self.left_out.store(room.left_out, Relaxed);
     }
 
     /// Spends `size` bytes of the room, when that many are left. Whether they were.
@@ -135,7 +203,7 @@ impl TypePaint {
         Arc::new(Self { kind: Kind::Gradient(Box::new(instance)), file: file.clone(), size: OnceLock::new() })
     }
 
-    /// Is it a gradient? Type in a symbol doesn't take one (`ate::Story::symbol_node`).
+    /// Is it a gradient? The later frames of a thread, which hold no text, take none.
     pub(crate) fn is_gradient(&self) -> bool {
         matches!(self.kind, Kind::Gradient(_) | Kind::Read(Paint::Gradient(_)))
     }
@@ -157,9 +225,25 @@ impl TypePaint {
     /// A named character style, which has no place of its own, can't hold one.
     pub(crate) fn is_placed(&self, to_page: Affine) -> bool {
         match &self.kind {
-            Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&(to_page * *xf)),
+            Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&keep_read_flat(*xf, to_page * *xf)),
             _ => self.is_gradient() && self.size().is_some(),
         }
+    }
+
+    /// What `f` makes, its copies of the file's paints not counted once it returns
+    /// ([`FilePaints::measured`]).
+    pub(crate) fn measured<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.file.measured(f)
+    }
+
+    /// The room that the file's paints have now.
+    pub(crate) fn paint_room(&self) -> PaintRoom {
+        self.file.paint_room()
+    }
+
+    /// Puts the file's room back to `room`, where the type made since is dropped.
+    pub(crate) fn set_paint_room(&self, room: PaintRoom) {
+        self.file.set_paint_room(room);
     }
 
     /// Has a run of the file gone without its paint for want of room ([`MAX_TYPE_PAINT`])?
@@ -175,18 +259,15 @@ impl TypePaint {
             Kind::Gradient(instance) => instance,
         };
         let mut paint = instance.paint(&self.file.gradients, &self.file.shown, self.file.to_doc)?;
-        paint.map_links(&mut |color, link, tint| {
-            let Some(new) = link.as_ref().and_then(|l| self.file.new_names.of(l, color, *tint)) else { return false };
-            *link = Some(new.clone());
-            true
-        });
+        paint.map_links(&mut |color, link, tint| self.file.new_names.follow(color, link, *tint));
         Some(Cow::Owned(paint))
     }
 
     /// A run's own copy of the paint, a pattern or gradient taken into the type's text space by
     /// `to_text`, charged to the file's room. `None` when the style gives no paint, when it can't be
-    /// placed there (a text space out of range, or a pattern whose matrix can't be inverted at the
-    /// type's size on the page), which takes no room, and past the room: the run keeps its color.
+    /// placed there (a text space out of range, or a pattern whose matrix is nearly flat at the type's
+    /// size on the page), which takes no room, and past the room: the run keeps its color. A pattern
+    /// whose matrix is flat is kept, and paints nothing.
     pub(crate) fn copy(&self, to_text: Affine) -> Option<Paint> {
         let size = self.size()?;
         if !self.file.take(size) {
@@ -205,7 +286,7 @@ impl TypePaint {
         let mut paint = self.in_art()?.into_owned();
         let placed = match &mut paint {
             Paint::Pattern { xf, .. } => {
-                *xf = to_text * *xf;
+                *xf = keep_read_flat(*xf, to_text * *xf);
                 pattern_places(xf)
             }
             Paint::Gradient(g) => {
@@ -265,7 +346,7 @@ mod tests {
             (0..stops).map(|i| GradientStop::new(f32::from(i) / f32::from(stops - 1), Color::gray(f32::from(i % 2)))).collect();
         list[0].swatch = Some("Ink".into());
         let defs = HashMap::from([("Ramp".to_string(), Gradient::new(GradientKind::Linear, list))]);
-        let new_names = NewNames { renamed: HashMap::from([("Ink".to_string(), "Ink 2".to_string())]), process: HashMap::new() };
+        let new_names = NewNames { renamed: HashMap::from([("Ink".to_string(), "Ink 2".to_string())]), ..NewNames::default() };
         Arc::new(FilePaints { room: room.into(), ..FilePaints::new(defs, ShownNames::default(), new_names, Affine::IDENTITY) })
     }
 

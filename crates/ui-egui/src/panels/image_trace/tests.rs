@@ -245,6 +245,27 @@ fn scroll_to_last_setting(panel: &mut Panel) {
     panic!("the settings still scroll after ten turns of the wheel");
 }
 
+/// Regression: between 200 and 300 points wide the panel measured its settings again in every third frame and drew
+/// without a pause, which also kept a screen reader waiting for the window's accessibility tree.
+#[test]
+fn a_settled_panel_runs_one_pass_a_frame_and_asks_for_no_other() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.ui.image_trace_advanced = true;
+    let mut panel = panel_over(app);
+    for width in [220.0, 260.0, 300.0, 360.0] {
+        panel.room(egui::vec2(width, 460.0));
+        for _ in 0..8 {
+            panel.frame();
+        }
+        let before = panel.ctx().cumulative_pass_nr();
+        for _ in 0..6 {
+            panel.frame();
+        }
+        assert_eq!(panel.ctx().cumulative_pass_nr() - before, 6, "a panel {width} wide runs one pass a frame");
+        assert!(!panel.next_frame_asked(), "a panel {width} wide asks for no frame");
+    }
+}
+
 #[test]
 fn preview_trace_and_expand_stay_reachable_in_a_compact_panel() {
     let mut app = traced_app();
@@ -1130,6 +1151,37 @@ fn selecting_an_object_traced_with_a_deleted_preset_shows_custom() {
     assert_eq!(selected_trace(&panel.app()).unwrap().0, "Sketched Art");
 }
 
+/// An object whose stored settings hold the removed `enlarge` setting shows the preset it was traced with, in the panel
+/// and in the Control bar, and the panel's settings leave the setting out.
+#[test]
+fn an_object_with_the_removed_enlarge_setting_shows_its_preset() {
+    let traced = || {
+        let mut app = traced_app_with_ink(100);
+        app.session.execute("imageTrace.presets.save", &json!({"name": "Ink", "preset": "Sketched Art"})).unwrap();
+        trace_and_open(&mut app, "Ink");
+        let id = first_selected(&app).unwrap().id;
+        let st = app.session.active_mut().unwrap();
+        let object = Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+        object.extras_mut().trace.as_mut().unwrap()["params"]["enlarge"] = json!(true);
+        st.revision += 1;
+        app.ui.image_trace_panel = Default::default();
+        app
+    };
+    let mut panel = panel_over(traced());
+    assert_eq!(shown_preset(&panel), "Ink");
+    assert_eq!(shown(&panel).params.get("enlarge"), None);
+    let steps = undo(&panel.app());
+    panel.click("Trace");
+    assert_eq!(undo(&panel.app()), steps + 1, "traced again");
+    assert_eq!(selected_trace(&panel.app()).unwrap().0, "Ink");
+    let object = first_selected(&panel.app()).unwrap();
+    assert_eq!(object.extras().trace.as_deref().unwrap()["params"].get("enlarge"), None);
+    let bar: fn(&mut VectorcraftApp, &mut Ui) = |app, ui| {
+        control_bar(app, ui);
+    };
+    assert_eq!(Panel::new(traced(), bar).value("Preset").as_deref(), Some("Ink"));
+}
+
 /// An object traced with a saved preset that was renamed since shows the new name when it is selected again, and
 /// on a later frame.
 #[test]
@@ -1475,7 +1527,6 @@ fn target_sorting_everything(app: &VectorcraftApp) -> Target {
         object: app.session.active().map(|st| (st.uid, n.id)),
         is_trace: is_trace(&n),
         is_image: matches!(n.kind, NodeKind::Image(_)),
-        size: source_image(&n).map(|image| (image.width, image.height)),
         stored: n.extras().trace.as_deref().cloned(),
         any_trace,
     }

@@ -6,10 +6,14 @@ use std::sync::Arc;
 use craft_geom::PathData;
 use kurbo::{Affine, Point};
 use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{AreaFit, CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
+use vectorcraft_doc::{
+    AreaFit, CharStyle, Dash, KinsokuSet, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, RubySpan, TabAlign, TabStop, TextKind, TextObject,
+    TextWrap, WrapShape,
+};
 
 use crate::kept::test_shelf::{FRAMES, PER_HASH, TestShelf, bytes_of, stamp};
-use crate::{FontDb, ListMarker, TextLayout, layout};
+use crate::kept::text_bytes;
+use crate::{FontDb, ListMarker, RubyReading, TextLayout, layout};
 
 const BUDGET: usize = 1 << 30;
 
@@ -31,6 +35,19 @@ fn a_kept_layout_is_taken_once() {
     assert_eq!(taken.glyphs.len(), 4);
     assert!(shelf.take(&t, at).is_none());
     assert_eq!(shelf.bytes(), 0);
+}
+
+#[test]
+fn the_ink_boxes_of_runs_and_the_repeat_marks_count_toward_the_budget() {
+    let t = object("Type");
+    let layout = laid_out(&t);
+    let bare = bytes_of(&t, &layout);
+    let mut marked = layout.clone();
+    marked.repeat_marks = vec![(0, 'a'); 100];
+    assert_eq!(bytes_of(&t, &marked) - bare, 100 * size_of::<(usize, char)>());
+    let mut boxed = layout.clone();
+    boxed.run_ink_bounds.extend([None; 100]);
+    assert_eq!(bytes_of(&t, &boxed) - bare, 100 * size_of::<Option<kurbo::Rect>>());
 }
 
 /// Type that keeps the lines its file laid it out in has its layout kept, in use or not, and is
@@ -278,6 +295,8 @@ fn the_budget_counts_frames_paths_and_markers() {
     let with_frames = bytes_of(&t, &l);
     l.markers = vec![ListMarker { glyphs: 0..0, tab: 0, text: "x".repeat(1000) }];
     let with_markers = bytes_of(&t, &l);
+    let mut read = l.clone();
+    read.ruby_readings = vec![RubyReading { base: 0..1, run: 0, byte: 0, text: "x".repeat(1000) }];
     let mut area = t.clone();
     let wide = kurbo::BezPath::from_vec(
         std::iter::once(kurbo::PathEl::MoveTo(kurbo::Point::ZERO))
@@ -319,11 +338,39 @@ fn the_budget_counts_frames_paths_and_markers() {
         ("a stroke's dashes", bytes_of(&dashed, &l) >= with_markers + 1000 * size_of::<f64>()),
         ("a tab's leader", bytes_of(&tabbed, &l) >= with_markers + 1000),
         ("ruby text", bytes_of(&with_ruby, &l) >= with_markers + 1000),
+        ("a layout's readings", bytes_of(&t, &read) >= with_markers + 1000),
         ("a file's lines", bytes_of(&from_a_file, &l) >= bytes_of(&area, &l) + 1500 * size_of::<usize>()),
         ("carets", bytes_of(&t, &with_carets) >= no_carets + 1000 * size_of::<(usize, f64)>()),
     ];
     let missed: Vec<&str> = counted.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
     assert!(missed.is_empty(), "not counted: {missed:?}");
+}
+
+#[test]
+fn custom_paragraph_sets_count_toward_the_budget() {
+    let mut t = object("Type");
+    let plain = text_bytes(&t);
+
+    let mut kinsoku = KinsokuSet { name: "Custom Kinsoku".into(), ..KinsokuSet::default() };
+    t.para.kinsoku_set = Some(Arc::new(kinsoku.clone()));
+    let empty = text_bytes(&t);
+    assert!(empty > plain);
+    kinsoku.cannot_start.push('。');
+    kinsoku.cannot_end.push('「');
+    kinsoku.hanging.push('、');
+    kinsoku.inseparable.push("……".into());
+    t.para.kinsoku_set = Some(Arc::new(kinsoku));
+    assert!(text_bytes(&t) > empty);
+
+    t.para.kinsoku_set = None;
+    let mut mojikumi = MojikumiSet::new("Custom Mojikumi".into(), Mojikumi::default());
+    t.para.mojikumi_set = Some(Arc::new(mojikumi.clone()));
+    let empty = text_bytes(&t);
+    assert!(empty > plain);
+    let spacing = MojikumiSpacing::new(0, 250, 500, 1).unwrap();
+    mojikumi.set_spacing(MojikumiClass::OpeningBracket, MojikumiClass::Hiragana, spacing);
+    t.para.mojikumi_set = Some(Arc::new(mojikumi));
+    assert!(text_bytes(&t) > empty);
 }
 
 fn wrap_shape(x: f64) -> WrapShape {

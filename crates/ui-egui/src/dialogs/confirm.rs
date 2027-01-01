@@ -436,6 +436,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
             // What follows a save that asked waits for the save that OK runs.
             run_answered(app, SaveQuestion::Losing, false, |app| match then {
                 Some(then) => then(app),
+                // The question about modified links: their files are read off the UI thread.
+                None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
                 None => app.run(&command, params),
             })
         }) {
@@ -485,7 +487,7 @@ pub(crate) fn revert_question_open(app: &VectorcraftApp) -> bool {
 }
 
 /// The message open now, if one is: its message and detail.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
     // The host opens queued messages in `enqueue` order, so the one open is the oldest told.
     app.dialogs()?.with(|host| host.is_open::<Message>()).then(|| app.told.0.first().cloned()).flatten()
@@ -498,7 +500,7 @@ pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
 }
 
 /// The text under the question about replacing files as shown, while it is open.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
     app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
 }

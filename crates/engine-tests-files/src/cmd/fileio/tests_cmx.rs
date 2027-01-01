@@ -4,6 +4,7 @@
 use super::*;
 use craft_cdr::synth_cmx::*;
 use serde_json::json;
+use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{Node, NodeKind};
 
 fn paths(nodes: &[std::sync::Arc<Node>], out: &mut Vec<Node>) {
@@ -80,7 +81,8 @@ fn what_is_left_out_is_named_in_the_warnings() {
     ]));
     children.extend(tables().into_iter().filter(|t| !t.starts_with(b"rota")));
     children.push(arrowheads(&[(1, 0)]));
-    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
+    // An arrowhead 100 outline widths long is too large for a stroke's.
+    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-100.0, 3.0, 0x44), (-100.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
     let mut s = Session::new();
     let w = warnings(&open_bytes(&mut s, "drawing.cmx", &riff(&children), None).unwrap());
     assert_eq!(
@@ -92,6 +94,31 @@ fn what_is_left_out_is_named_in_the_warnings() {
             "CMX outline arrowheads were left out",
         ]
     );
+}
+
+/// A line whose outline names an arrowhead at its end only.
+fn arrowed_line() -> Vec<u8> {
+    let mut children = vec![cont(b'4', 1e-7)];
+    children.push(page(&[begin_page(None), begin_layer("L", None), curve(&attrs(None, Some(1), false), &[(0, 0), (1_000_000, 0)], &[0x04, 0x44])]));
+    children.extend(tables().into_iter().filter(|t| !t.starts_with(b"rota")));
+    children.push(arrowheads(&[(0, 1)]));
+    children.push(arrowhead_table(&[arrowhead(&[(0.0, 0.0, 0x0c), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)], 5.0)]));
+    riff(&children)
+}
+
+/// The arrowhead an outline names opens on the end of its line.
+#[test]
+fn an_arrowhead_opens_on_the_end_of_its_line() {
+    let mut s = Session::new();
+    let r = open_bytes(&mut s, "drawing.cmx", &arrowed_line(), None).unwrap();
+    assert_eq!(warnings(&r), ["saving this file as CMX again turns its arrowheads into plain shapes"]);
+    let mut all = Vec::new();
+    paths(&s.doc().unwrap().doc.layers, &mut all);
+    let [line] = all.as_slice() else { panic!("{all:?}") };
+    let stroke = line.appearance.stroke().unwrap();
+    let Some(vectorcraft_doc::Arrowhead::Custom(head)) = &stroke.end_arrow else { panic!("{stroke:?}") };
+    assert_eq!((stroke.start_arrow.is_some(), head.stop), (false, Some(5.0)));
+    assert!((head.reach() - 45f64.sqrt()).abs() < 1e-3, "{head:?}");
 }
 
 #[test]
@@ -108,6 +135,24 @@ fn a_file_the_open_left_things_out_of_is_not_written_over_unasked() {
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);
+    std::fs::remove_dir_all(d).ok();
+}
+
+/// CMX export writes arrowheads as plain shapes, so writing over a file that opened with them asks.
+#[test]
+fn a_file_with_arrowheads_is_not_written_over_unasked() {
+    let d = std::env::temp_dir().join(format!("vc-cmx-arrows-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let src = d.join("drawing.cmx");
+    let original = arrowed_line();
+    std::fs::write(&src, &original).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+    let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "cmx" })).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "cmx", "acknowledgeLoss": true })).unwrap();
+    assert_ne!(std::fs::read(&src).unwrap(), original);
     std::fs::remove_dir_all(d).ok();
 }
 
@@ -192,7 +237,6 @@ fn an_exported_cmx_file_opens_with_its_pages_layers_colors_and_strokes() {
     }
     let fill = |n: &Node| n.appearance.fill().map(|f| f.paint.clone());
     let stroke = |n: &Node| n.appearance.stroke().cloned();
-    use vectorcraft_color::{Color, Paint};
     let cmyk = &now[0].0;
     assert!(matches!(fill(cmyk).and_then(|p| p.color()), Some(Color::Cmyk { c, .. }) if (c - 0.6).abs() < 0.006), "{:?}", fill(cmyk));
     let st = stroke(cmyk).unwrap();
@@ -212,6 +256,78 @@ fn an_exported_cmx_file_opens_with_its_pages_layers_colors_and_strokes() {
         panic!("not CMYK: {:?}", stroke(line))
     };
     assert!([c - c2, m - m2, y - y2, k - k2].iter().all(|d| d.abs() < 0.006));
+}
+
+/// Open a native CMYK document whose fills were authored directly in their own models.
+fn open_cmyk_with_fills(paints: &[Paint], spot: &Swatch) -> Session {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, ColorMode, Document};
+
+    let mut d = Document::new_with_mode(100.0, 50.0, ColorMode::Cmyk);
+    d.swatches.push(spot.clone());
+    let layer = d.layers[0].id;
+    for (i, paint) in paints.iter().enumerate() {
+        let x = 10.0 + 20.0 * i as f64;
+        let rect = shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 30.0));
+        let node = Node::path(d.alloc_id(), rect, Appearance::basic(paint.clone(), Paint::None, 0.0));
+        d.insert(Some(layer), i, node).unwrap();
+    }
+
+    let mut s = Session::new();
+    open_bytes(&mut s, "inks.vectorcraft", &vectorcraft_format::save_file(&d), None).unwrap();
+    let opened = &s.doc().unwrap().doc;
+    assert_eq!(opened.color_mode, ColorMode::Cmyk);
+    assert!(opened.swatch(&spot.name).is_some_and(|swatch| swatch.spot && swatch.paint == spot.paint));
+    let mut nodes = Vec::new();
+    paths(&opened.layers, &mut nodes);
+    assert_eq!(nodes.len(), paints.len());
+    for (node, paint) in nodes.iter().zip(paints) {
+        assert_eq!(&node.appearance.fill().unwrap().paint, paint);
+    }
+    s
+}
+
+#[test]
+fn cmyk_document_exports_lab_and_spot_looks_and_keeps_rgb_and_gray() {
+    use craft_cdr::model as cd;
+    use vectorcraft_color::cms;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    let lab = Color::lab(50.0, 60.0, 40.0);
+    let rgb = Color::rgb8(51, 102, 204);
+    let gray = Color::gray(0.37);
+    let ink = Color::rgb(0.0, 0.0, 1.0);
+    let spot = Swatch { name: "Blue ink".into(), paint: Paint::solid(ink), global: true, spot: true };
+    let paints = [Paint::solid(lab), Paint::solid(rgb), Paint::solid(gray), Paint::Solid { color: ink, swatch: Some(spot.name.clone()), tint: 1.0 }];
+    let mut s = open_cmyk_with_fills(&paints, &spot);
+
+    let (bytes, lab_look, ink_look) = cms::with_active(doc_cms(&s.doc().unwrap().doc), || {
+        let shown = |c: Color| {
+            let [r, g, b, _] = c.separated().to_rgba8(1.0);
+            [r, g, b]
+        };
+        let bytes = b64(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
+        (bytes, shown(lab), shown(ink))
+    });
+    let drawing = craft_cdr::read_cmx(&bytes, craft_cdr::Limits::default()).unwrap();
+    // The CMX model lists the objects front to back.
+    let fills: Vec<_> = drawing.pages[0].layers[0]
+        .objects
+        .iter()
+        .rev()
+        .map(|object| match object {
+            cd::Object::Shape(shape) => shape.fill.as_ref().unwrap(),
+            _ => panic!("expected a shape, got {object:?}"),
+        })
+        .collect();
+    let [cd::Color::Rgb(lab), cd::Color::Rgb(rgb), cd::Color::Gray(k), cd::Color::Spot { name, tint, look: Some(look) }] = fills.as_slice() else {
+        panic!("unexpected CMX fills: {fills:?}");
+    };
+    let rgb8 = |rgb: [f32; 3]| rgb.map(|v| (v * 255.0).round() as u8);
+    assert_eq!(rgb8(*lab), lab_look);
+    assert_eq!(rgb8(*rgb), [51, 102, 204]);
+    assert!((*k - 0.37).abs() <= 0.5 / 255.0);
+    assert_eq!((name.as_str(), *tint, rgb8(*look)), ("Blue ink", 1.0, ink_look));
 }
 
 #[test]
@@ -294,6 +410,69 @@ fn a_miter_limit_the_file_cannot_hold_is_named() {
     // The limit a stroke opens with again, and corners that are not mitered, lose nothing.
     assert!(!miter(&export("miter", 10.0)));
     assert!(!miter(&export("round", 2.0)));
+}
+
+/// A group on the page is named, also one inside a clip group. One that is off the page or hidden is not
+/// written, and a clip group alone has its own warning.
+#[test]
+fn a_group_the_file_cannot_hold_is_named() {
+    // Two rectangles, then each command on all the art. `clip`: the left edge of a clipping path for it.
+    let clipped = |x: f64, commands: &[&str], clip: Option<f64>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        for y in [20, 60] {
+            s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 30})).unwrap();
+        }
+        for command in commands {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute(command, &json!({})).unwrap();
+        }
+        if let Some(left) = clip {
+            s.execute("shape.rectangle", &json!({"x": left, "y": 0, "width": 100, "height": 100})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("object.clippingMask.make", &json!({})).unwrap();
+        }
+        let w = warnings(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
+        w.iter().any(|w| w.contains("groups are not kept"))
+    };
+    let export = |x: f64, commands: &[&str]| clipped(x, commands, None);
+    assert!(export(10.0, &["object.group"]));
+    assert!(clipped(10.0, &["object.group"], Some(0.0)), "in a clip group");
+    assert!(!clipped(10.0, &["object.group"], Some(500.0)), "its clipping path is off the page");
+    assert!(!export(10.0, &[]));
+    assert!(!export(500.0, &["object.group"]), "off the page");
+    assert!(!export(10.0, &["object.group", "object.hide"]), "hidden");
+    assert!(!export(10.0, &["object.clippingMask.make"]), "a clip group");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let png = vectorcraft_format::base64_encode(&tiny_png());
+    for x in [20, 40] {
+        s.execute("file.place", &json!({"name": "dot.png", "dataBase64": &png, "at": [x, 50]})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 30})).unwrap();
+    let w = warnings(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
+    assert!(w.iter().any(|w| w == "placed images are left out of CMX files"), "{w:?}");
+    assert!(w.iter().all(|w| !w.contains("groups are not kept")), "{w:?}");
+}
+
+#[test]
+fn a_group_of_guide_paths_does_not_count_as_exported_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    for x in [20, 40] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 2);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 30})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "cmx"})).unwrap();
+    assert!(warnings(&r).iter().all(|w| !w.contains("groups are not kept")), "{r}");
+    let doc = craft_cdr::read_cmx(&b64(&r), craft_cdr::Limits::default()).unwrap();
+    assert_eq!(doc.pages[0].layers.iter().map(|l| l.objects.len()).sum::<usize>(), 1);
 }
 
 /// A 1 x 1 PNG.

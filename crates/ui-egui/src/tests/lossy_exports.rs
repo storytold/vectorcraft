@@ -10,7 +10,7 @@ use vectorcraft_testkit::TempDir;
 
 use super::picks::{answer_dialog, answer_replace, open_dialogs, poll, scripted};
 use crate::dialogs::confirm::{open_question, open_replace_files, open_replace_note};
-use crate::io::export::stage_joint_assets;
+use crate::io::export::{OutputBatch, stage_joint_assets};
 use crate::io::export_files;
 use crate::io::save::ReplaceAsk;
 use crate::{Services, VectorcraftApp};
@@ -148,6 +148,94 @@ fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
             assert_eq!(files_under(&out), files, "{case}: OK writes every file");
         }
     }
+}
+
+/// The refusal to replace the document's own file through a link with a name of another format.
+const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+
+/// Runs `id` with `p` → the error of the command, or of the work it left to the background.
+fn refusal(app: &mut VectorcraftApp, id: &str, p: &Value) -> String {
+    let error = app.run(id, p.clone()).err().unwrap_or_default();
+    crate::background::wait_all(app);
+    if error.is_empty() { app.ui.status.clone() } else { error }
+}
+
+/// A file of an export that is a link to the open drawing under a name of another format is
+/// refused before anything is written, without a question, also when the loss is acknowledged.
+#[test]
+fn an_export_refuses_a_link_to_the_open_drawing_without_asking() {
+    for background in [false, true] {
+        for (id, name) in [("file.exportAs", "Art.png"), ("file.export.pdf", "Art.pdf")] {
+            let dir = TempDir::new("exports-drawing");
+            let (out, drawing) = (dir.join("out"), dir.join("drawing.svg"));
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(&drawing, b"the original").unwrap();
+            let mut p = json!({"path": out.join(name).to_string_lossy()});
+            if id == "file.exportAs" {
+                p["useArtboards"] = json!(true);
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let link = files.last().expect("the export wrote a file");
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            std::fs::hard_link(&drawing, link).unwrap();
+            app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+            for acknowledged in [false, true] {
+                p["acknowledgeLoss"] = json!(acknowledged);
+                let error = refusal(&mut app, id, &p);
+                let case = format!("{id}, background: {background}, acknowledged: {acknowledged}");
+                assert!(error.contains(REPLACES_DRAWING), "{case}: {error}");
+                assert!(open_replace_files(&app).is_none() && open_question(&app).is_none(), "{case}");
+                assert_eq!(files_under(&out), [link.as_path()], "{case}: nothing is written before the check");
+                assert_eq!(std::fs::read(&drawing).unwrap(), b"the original", "{case}");
+            }
+        }
+    }
+}
+
+/// A native file whose path comes to lead to the open drawing while it is written doesn't replace it.
+#[test]
+fn a_native_export_refuses_a_late_link_to_the_open_drawing() {
+    for at_start in [true, false] {
+        let dir = TempDir::new("exports-drawing-streamed");
+        let (drawing, target) = (dir.join("drawing.svg"), dir.join("Art.vectorcraft"));
+        std::fs::write(&drawing, b"the original").unwrap();
+        let mut app = app(false);
+        app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+        streaming_over(&mut app, &drawing, &target, at_start);
+        let error = refusal(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target.to_string_lossy()}));
+        assert!(error.contains(REPLACES_DRAWING), "at the start: {at_start}: {error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"the original", "at the start: {at_start}");
+    }
+}
+
+/// A staged native export checks the drawing again when the replacement answer writes it.
+#[test]
+fn a_staged_native_export_refuses_a_link_to_the_open_drawing_after_consent() {
+    const ORIGINAL: &[u8] = b"the original";
+
+    let dir = TempDir::new("exports-drawing-staged");
+    let (drawing, source, target) = (dir.join("drawing.svg"), dir.join("source.eps"), dir.join("Art.vectorcraft"));
+    std::fs::write(&drawing, ORIGINAL).unwrap();
+    std::fs::write(&source, ORIGINAL).unwrap();
+    let mut app = app(false);
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(drawing.to_string_lossy().into_owned());
+    st.format = "svg";
+    opened_with_losses(&mut app, &source);
+
+    streaming_over(&mut app, &source, &target, true);
+    export(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target}));
+    assert!(asks_about(&app, &target) && names_the_loss(&app, &target));
+    std::fs::remove_file(&target).unwrap();
+    std::fs::hard_link(&drawing, &target).unwrap();
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(REPLACES_DRAWING), "{}", app.ui.status);
+    assert!(open_replace_files(&app).is_none());
+    assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
 }
 
 /// The question about several files the document was read from says what replacing each one loses.
@@ -546,5 +634,208 @@ fn a_file_picked_in_the_save_panel_asks_with_what_is_lost() {
         pick(&mut app);
         assert!(open_replace_files(&app).is_none(), "{id}");
         assert_ne!(std::fs::read(&source).unwrap(), b"other art", "{id}: {}", app.ui.status);
+    }
+}
+
+/// Makes `link` lead to `file` with the first write that finds nothing at `link`.
+struct LinksFirst<'a> {
+    inner: &'a mut dyn std::io::Write,
+    file: &'a Path,
+    link: &'a Path,
+}
+
+impl std::io::Write for LinksFirst<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.link.exists() {
+            std::fs::hard_link(self.file, self.link)?;
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// `app` with a host that streams native files and whose writers of whole files fail, where `target`
+/// comes to lead to `source` as the writing starts (`at_start`), or else with the first bytes.
+fn streaming_over(app: &mut VectorcraftApp, source: &Path, target: &Path, at_start: bool) {
+    let whole = |p: &str, _: &[u8]| Err(format!("{p} was held whole"));
+    app.services.write = Some(Box::new(whole));
+    if app.services.write_shared.is_some() {
+        app.services.write_shared = Some(Arc::new(whole));
+    }
+    let (source, target) = (source.to_path_buf(), target.to_path_buf());
+    app.services.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        vectorcraft_engine::cmd::fileio::write_file_with(p, &mut |w| {
+            if at_start && !target.exists() {
+                std::fs::hard_link(&source, &target)?;
+            }
+            fill(&mut LinksFirst { inner: w, file: &source, link: &target })
+        })
+        .map_err(|e| e.to_string())
+    }));
+}
+
+/// How many objects and layers `doc` holds.
+fn objects(doc: &vectorcraft_doc::Document) -> usize {
+    let mut n = 0;
+    doc.walk(|_| n += 1);
+    n
+}
+
+/// The file of a native export comes to lead to the source file while it is written: the question
+/// comes before anything replaces it, Cancel keeps it, and OK writes it.
+#[test]
+fn a_native_file_that_became_the_source_while_streaming_asks_first() {
+    for (background, at_start) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("in the background: {background}, at the start: {at_start}");
+        let dir = TempDir::new("lossy-exports-streamed");
+        let (source, target) = (dir.join("source.eps"), dir.join("Art.vectorcraft"));
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(background);
+        opened_with_losses(&mut app, &source);
+        streaming_over(&mut app, &source, &target, at_start);
+        let p = json!({"format": "vectorcraft", "path": target.to_string_lossy()});
+        for proceed in [false, true] {
+            let _ = std::fs::remove_file(&target);
+            app.status("");
+            let exported = objects(&app.session.doc().unwrap().doc);
+            export(&mut app, "file.exportAs", &p);
+            assert!(asks_about(&app, &target) && names_the_loss(&app, &target), "{case}: {:?}", open_replace_note(&app));
+            app.session.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 5, "height": 5})).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"the original", "{case}: nothing is written over it while it asks");
+            assert_eq!(app.ui.status, "", "{case}: it waits for the answer");
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            let now = std::fs::read(&target).unwrap();
+            assert_eq!(now == b"the original", !proceed, "{case}, OK: {proceed}: {}", app.ui.status);
+            if proceed {
+                let written = vectorcraft_format::load(&now).unwrap();
+                assert_eq!(objects(&written), exported, "{case}: OK writes the document as it was exported");
+            }
+        }
+    }
+}
+
+/// The path of a staged file comes to lead to the source file while the file is copied there: the
+/// question comes before anything replaces it, Cancel keeps it, and OK copies the staged file.
+#[test]
+fn a_staged_file_whose_path_became_the_source_while_copying_asks_first() {
+    for at_start in [true, false] {
+        let dir = TempDir::new("lossy-exports-staged");
+        let (source, target) = (dir.join("source.eps"), dir.join("Art.vectorcraft"));
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        opened_with_losses(&mut app, &source);
+        streaming_over(&mut app, &source, &target, at_start);
+        let path = target.to_string_lossy().into_owned();
+        for proceed in [false, true] {
+            let _ = std::fs::remove_file(&target);
+            app.status("");
+            let mut batch = OutputBatch::streaming(app.services.stream_shared.clone().unwrap());
+            batch.push_with(&path, |w| w.write_all(b"staged art").map_err(|e| e.to_string())).unwrap();
+            let asking = ReplaceAsk::new(&mut app, &path);
+            let done = |app: &mut VectorcraftApp| {
+                app.status("copied");
+                Ok(Value::Null)
+            };
+            batch.write(&mut app, asking, Box::new(done)).unwrap();
+            let case = format!("at the start: {at_start}, OK: {proceed}");
+            assert!(asks_about(&app, &target) && names_the_loss(&app, &target), "{case}: {:?}", open_replace_note(&app));
+            assert_eq!(std::fs::read(&target).unwrap(), b"the original", "{case}: nothing is written over it while it asks");
+            answer_replace(&mut app, proceed);
+            assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            let expected: &[u8] = if proceed { b"staged art" } else { b"the original" };
+            assert_eq!(std::fs::read(&target).unwrap(), expected, "{case}: {}", app.ui.status);
+            assert_eq!(app.ui.status == "copied", proceed, "{case}: {}", app.ui.status);
+        }
+    }
+}
+
+/// The app's saves and exports refuse an `acknowledgeLoss` that is neither true, false nor a list of
+/// absolute paths, also for a new file. The OK of the question what replacing the source loses still
+/// writes it.
+#[test]
+fn a_wrong_acknowledge_loss_is_refused_and_the_answer_to_the_question_is_not() {
+    let dir = TempDir::new("lossy-exports-wrong");
+    for (id, name) in [("file.saveAs", "new.svg"), ("file.saveCopy", "new.svg"), ("file.exportAs", "new.svg"), ("file.export.pdf", "new.pdf")] {
+        let mut app = app(false);
+        let new = dir.join(name);
+        for answer in [json!("true"), json!([name])] {
+            let e = app.run(id, json!({"path": new.to_string_lossy(), "acknowledgeLoss": answer})).unwrap_err();
+            assert!(e.contains("`acknowledgeLoss` must be true, false or a list"), "{id} {answer}: {e}");
+            assert!(!new.exists(), "{id} {answer}: nothing is written");
+        }
+    }
+    // Without a path each of these would open a dialog or a save panel first.
+    for id in ["file.exportAs", "file.export.png", "document.exportSelection"] {
+        let e = app(false).run(id, json!({"acknowledgeLoss": "true"})).unwrap_err();
+        assert!(e.contains("`acknowledgeLoss` must be true"), "{id}: {e}");
+    }
+    for (id, name) in [("file.exportAs", "source.svg"), ("file.export.pdf", "source.pdf")] {
+        let mut app = app(false);
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &json!({"path": source.to_string_lossy()}));
+        let (_, detail, _) = open_question(&app).unwrap_or_else(|| panic!("{id} asks: {}", app.ui.status));
+        assert!(detail.contains("hidden layers"), "{id}: {detail}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}: nothing is written while it asks");
+        let question = open_dialogs(&app).pop().map(|d| d.id).expect("the question is open");
+        answer_dialog(&mut app, question, &[], true);
+        crate::background::wait_all(&mut app);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A print job saved to the source file is refused unless the request acknowledges the loss.
+#[test]
+fn a_print_job_saved_to_the_source_needs_acknowledge_loss() {
+    let dir = TempDir::new("lossy-exports-print");
+    let source = dir.join("job.pdf");
+    std::fs::write(&source, b"the original").unwrap();
+    let mut app = app(false);
+    opened_with_losses(&mut app, &source);
+    let mut p = json!({"path": source.to_string_lossy()});
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("hidden layers"), "{e}");
+    p["acknowledgeLoss"] = json!("true");
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("`acknowledgeLoss` must be true or false"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original", "nothing is written");
+    p["acknowledgeLoss"] = json!(true);
+    app.run("file.print", p).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{}", app.ui.status);
+}
+
+/// `document.exportSelection` to a path refuses the source file in every format, also when the path
+/// comes to lead to it while a native file is written, unless the request acknowledges the loss.
+#[test]
+fn a_selection_export_to_the_source_is_refused() {
+    let refused = |app: &mut VectorcraftApp, p: &Value| app.run("document.exportSelection", p.clone()).is_err_and(|e| e.contains("hidden layers"));
+    for name in ["Art.png", "Art.vectorcraft"] {
+        let dir = TempDir::new("lossy-exports-selection");
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        opened_with_losses(&mut app, &source);
+        let mut p = json!({"path": source.to_string_lossy()});
+        assert!(refused(&mut app, &p), "{name}: {}", app.ui.status);
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{name}");
+        p["acknowledgeLoss"] = json!(true);
+        app.run("document.exportSelection", p).unwrap();
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{name}");
+    }
+    for at_start in [true, false] {
+        let dir = TempDir::new("lossy-exports-selection-streamed");
+        let (source, target) = (dir.join("source.eps"), dir.join("Art.vectorcraft"));
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        opened_with_losses(&mut app, &source);
+        streaming_over(&mut app, &source, &target, at_start);
+        assert!(refused(&mut app, &json!({"path": target.to_string_lossy()})), "at the start: {at_start}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"the original", "at the start: {at_start}");
     }
 }

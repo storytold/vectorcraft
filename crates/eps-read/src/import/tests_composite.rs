@@ -25,9 +25,14 @@ pub(super) fn glyph(c: char) -> (u32, f64) {
 /// `sfnts` strings of [`FONT`]: the first of odd length, ending in a padding byte that isn't part
 /// of the font, the rest split at even lengths.
 pub(super) fn sfnts() -> String {
+    sfnts_of(FONT)
+}
+
+/// [`sfnts`] of `font`, which has more than 20000 bytes.
+pub(super) fn sfnts_of(font: &[u8]) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let mut out = format!("<{}00>\n", hex(&FONT[..20000]));
-    for chunk in FONT[20000..].chunks(40000) {
+    let mut out = format!("<{}00>\n", hex(&font[..20000]));
+    for chunk in font[20000..].chunks(40000) {
         out.push_str(&format!("<{}>\n", hex(chunk)));
     }
     out
@@ -71,6 +76,23 @@ fn type42_descendants_draw_their_own_glyphs() {
     assert!((bh.y0 - 47.2).abs() < 0.01 && (bh.y1 - 80.0).abs() < 0.01, "{bh:?}");
     assert!((bh.height() - bi.height()).abs() < 0.5, "{bh:?} {bi:?}");
     assert!(bi.x0 > 10.0 + 50.0 * wh - 1.0 && bi.x1 < 10.0 + 50.0 * (wh + wi), "{bi:?}");
+}
+
+#[test]
+fn an_unencoded_control_in_a_type42_descendant_only_moves_the_point() {
+    let fonts = fonts().replace("Encoding 2 /c02 put", "Encoding 2 /c02 put Encoding 4 /nope put");
+    let set = format!("{fonts} /Comp findfont 50 scalefont setfont 10 20 moveto");
+    for (code, want) in [("0003", 0), ("0004", 1), ("0001", 1)] {
+        let r = read(&format!("{set} <{code}> show"));
+        let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!(paths, want, "{code}: {:?}", r.warnings);
+    }
+    let width = super::type42::advance(FONT, 0);
+    assert!(width > 0.0);
+    super::tests::check(&format!(
+        "{set} gsave nulldevice 10 20 moveto <0003> show currentpoint grestore pop {} sub abs 0.01 lt",
+        10.0 + 50.0 * width
+    ));
 }
 
 #[test]

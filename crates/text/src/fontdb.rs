@@ -21,18 +21,22 @@ mod added;
 mod alternates;
 mod build;
 mod cache;
+mod candidates;
 mod composite;
 mod css_face;
 mod db;
 mod dirs;
 mod document;
 mod face;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_coverage;
 mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
 mod kern_order;
 mod lookup;
+mod mark_sets;
 mod names;
 mod opened;
 mod scan;
@@ -53,6 +57,7 @@ pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
+pub use candidates::PostscriptCandidates;
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
 #[cfg(test)]
@@ -60,7 +65,7 @@ use craft::font_catalog::LocalizedName;
 pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, SavedFontDirs, app_font_dir, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
-    set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, take_back_user_font_dirs, user_font_dirs,
+    set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs, take_back_user_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
@@ -72,7 +77,7 @@ pub use face::{DecorationMetrics, FALLBACK_FAMILY, FontFace, IcfMargins, Outline
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
-pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, LigatureText, Substitution, SubstitutionKind};
 pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,10 +87,11 @@ pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{family_names, norm, pick_native_label};
 pub use opened::OpenedFont;
+pub(crate) use scan::MAX_FACES;
+#[cfg(test)]
+use scan::enumerate_faces;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
-#[cfg(test)]
-use scan::{MAX_FACES, enumerate_faces};
 pub use scan::{is_font_file, is_suitcase};
 pub use stylistic_sets::StylisticSet;
 #[cfg(test)]
@@ -116,7 +122,12 @@ pub const MAX_FILE_FACES: usize = 4096;
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
+    /// Optional craft-font subset for tests that model the web's selected `WEB_FONTS` rows.
+    #[cfg(test)]
+    test_craft_fonts: Option<Vec<crate::craft_fonts::StaticFont>>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
+    /// The glyphs Retype has read from the loaded faces.
+    pub(crate) kept_glyphs: Mutex<crate::retype::KeptGlyphs>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
@@ -434,7 +445,7 @@ mod alias_tests {
         // An installed face whose family name shares nothing with its PostScript name: Source
         // Sans 3 Semibold as the family Honoka Gothic, its PostScript name HonokaMinch-Semibold
         // (each name as long as the one it replaces, in the name table's UTF-16 and ASCII records).
-        let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Semibold.ttf")).unwrap();
+        let mut data = std::fs::read(crate::tests::font_dir().join("SourceSans3-Semibold.ttf")).unwrap();
         for (from, to) in [("Source Sans 3", "Honoka Gothic"), ("SourceSans3", "HonokaMinch")] {
             let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
             for (from, to) in [(utf16(from), utf16(to)), (from.as_bytes().to_vec(), to.as_bytes().to_vec())] {
@@ -480,8 +491,7 @@ mod race_tests {
     fn a_family_loaded_by_another_thread_meanwhile_is_still_found() {
         // Two threads ask for the same installed family at once: each must get it, not the
         // fallback (the second one's load finds every face already added).
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![crate::tests::font_dir()])));
         // Only the catalog knows Inter (the bundled faces are dropped).
         db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();
@@ -650,17 +660,14 @@ mod bundled_catalog_tests {
         assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
         let added = bundled_in_catalog(&db.catalog);
         assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
-        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
-        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        // The catalog reads each bundled face from the file's one copy in memory, not from a copy of its own.
+        let craft = crate::craft_fonts::document_fonts().into_iter().map(crate::craft_fonts::font_of);
+        let files = super::face::BUNDLED.iter().copied().chain(craft);
+        let embedded: Vec<*const u8> = files.map(|font| font.bytes().expect("the font unpacks").as_ptr()).collect();
         for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
             let data = db.catalog.face_data(face).expect("a bundled face's bytes");
             let ptr = data.bytes().as_ptr();
-            assert!(
-                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
-                "{} {} is read from a copy of its font file",
-                face.family,
-                face.style
-            );
+            assert!(embedded.contains(&ptr), "{} {} is read from a copy of its font file", face.family, face.style);
         }
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
@@ -684,7 +691,7 @@ mod image_cache_tests {
         // budget, so they're made here.
         let image = || {
             let blob = vectorcraft_doc::ImageBlob::png(vec![0; crate::bitmap::MAX_PNG_BYTES]);
-            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY }))
+            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY, from_other_glyph: false }))
         };
         let mut cache = GlyphCache::default();
         for gid in 0..20 {

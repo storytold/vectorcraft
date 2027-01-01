@@ -5,6 +5,7 @@
 //! Everything reads `attributes.info` ([`vectorcraft_engine::Session::attributes_info`]) and acts
 //! through `attributes.set`, `path.reverse` and `path.setFillRule`.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 pub(crate) use vectorcraft_ui_dialogs::panels::attributes::side_name;
@@ -13,9 +14,9 @@ use craft::behavior::{IconId, Mixed, Value as Valued};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented};
-use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{ComboBox, Select};
@@ -25,7 +26,7 @@ use craft_geom::FillRule;
 use egui::Ui;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{ImageMap, NodeId, NodeKind};
+use vectorcraft_doc::{ImageMap, NodeKind};
 use vectorcraft_engine::cmd::{AttributesInfo, RECENT_URLS};
 
 use super::{part_hidden, selection_len, selection_target, set_part_hidden};
@@ -95,16 +96,17 @@ fn menu_urls(app: &VectorcraftApp) -> &[String] {
     &urls[..urls.len().min(app.ui.attributes_panel.shown())]
 }
 
-/// The key the memo of [`info`] is valid for: the document and revision, and the selection's size
-/// and ends.
-pub(crate) type AttrKey = (u64, u64, usize, Option<NodeId>, Option<NodeId>);
+/// The document and revision, a hash of the selected objects, whether their type paths are selected,
+/// and the active Appearance row.
+pub(crate) type AttrKey = (u64, u64, u64, bool, Option<usize>);
 
 /// The panel's values and whether the targets hold paths (direction and fill rule apply),
-/// recomputed only when the document or the selection changes.
+/// cached by [`AttrKey`].
 fn info(app: &mut VectorcraftApp) -> (Arc<AttributesInfo>, bool) {
     let Some(st) = app.session.active() else { return Default::default() };
-    let sel = &st.selection.objects;
-    let key: AttrKey = (st.uid, st.revision, sel.len(), sel.first().copied(), sel.last().copied());
+    let mut selected = DefaultHasher::new();
+    st.selection.objects.hash(&mut selected);
+    let key: AttrKey = (st.uid, st.revision, selected.finish(), st.selection.is_type_paths(), app.session.appearance_item());
     if let Some((k, v)) = &app.canvas.attributes_info
         && *k == key
     {
@@ -175,33 +177,38 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             acts.extend(rule.map(|r| ("path.setFillRule", json!({ "rule": if r == FillRule::EvenOdd { "evenOdd" } else { "nonZero" } }))));
         });
         let url = info.url.clone().filter(|u| !u.is_empty());
-        let maps = ImageMap::ALL.map(|m| Entry::new(m, m.label()));
-        let name = side_name(tl!("Image Map:"));
-        Field::new(name.clone()).show(ui, |ui, _| {
-            Row::new().wrap(true).show(ui, |ui, _| {
-                // With nothing selected the menu shows None, as for an object without an image map.
-                let map = if has { info.image_map } else { Some(ImageMap::None) };
-                let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).enabled(has).show(ui);
-                acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
-                let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
-                if browser.clicked() {
-                    acts.push(("attributes.openUrl", json!({})));
-                }
-            });
-        });
+        let maps = ImageMap::ALL.map(|m| Entry::new(m, tl!(m.label())));
         // With no recent URLs the options have nothing to list and the chevron does nothing.
         let recent: Vec<Entry<String>> = menu_urls(app).iter().map(|u| Entry::new(u.clone(), u.clone())).collect();
-        let name = side_name(tl!("URL:"));
-        Field::new(name.clone()).show(ui, |ui, _| {
-            let edit = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).enabled(has).edit_target(&target).show(ui);
-            acts.extend(edit.edit.events.committed().map(|u| ("attributes.set", json!({ "url": u }))));
+        FieldGroup::new(tl!("Options")).show(ui, |ui, _| {
+            let name = side_name(tl!("Image Map:"));
+            Field::new(name.clone()).show(ui, |ui, _| {
+                Row::new().wrap(true).show(ui, |ui, _| {
+                    // With nothing selected the menu shows None, as for an object without an image map.
+                    let map = if has { info.image_map } else { Some(ImageMap::None) };
+                    // As wide as its names, so the button stands beside it.
+                    let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).sizing(Sizing::Content).enabled(has).show(ui);
+                    acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
+                    let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
+                    if browser.clicked() {
+                        acts.push(("attributes.openUrl", json!({})));
+                    }
+                });
+            });
+            let name = side_name(tl!("URL:"));
+            Field::new(name.clone()).show(ui, |ui, _| {
+                let field = ComboBox::new(name.clone(), Bind::given(or_mixed(info.url.clone())), &recent).sizing(Sizing::FillWidth);
+                let edit = field.enabled(has).edit_target(&target).show(ui);
+                acts.extend(edit.edit.events.committed().map(|u| ("attributes.set", json!({ "url": u }))));
+            });
         });
     }
     if !part_hidden(app, NOTE_KEY) {
         Divider::horizontal().show(ui);
         let name = side_name(tl!("Note:"));
         Field::new(name.clone()).layout(FieldLayout::Above).show(ui, |ui, _| {
-            let edit = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).enabled(has).edit_target(&target).show(ui);
+            let field = TextField::new(name.clone(), Bind::given(or_mixed(info.note.clone()))).lines(3).sizing(Sizing::FillWidth);
+            let edit = field.enabled(has).edit_target(&target).show(ui);
             acts.extend(edit.events.committed().map(|n| ("attributes.set", json!({ "note": n }))));
         });
     }
@@ -308,6 +315,31 @@ mod tests {
         assert_ne!(panel.value("Note").as_deref(), Some("first note"));
         assert!(!panel.enabled("Browser"));
         assert!(open_url(&mut panel.app(), &json!({})).is_err());
+    }
+
+    #[test]
+    fn overprint_fill_follows_the_active_type_path_row() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeId};
+
+        let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+        run(&mut panel.app(), "file.new", json!({"width": 100, "height": 100}));
+        let id =
+            run(&mut panel.app(), "text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}}))["id"].as_u64().unwrap();
+        {
+            let mut app = panel.app();
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("not text") };
+            let items =
+                [true, false].map(|overprint| AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(Paint::solid(Color::BLACK)) })).to_vec();
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        }
+        run(&mut panel.app(), "select.typePath", json!({"ids": [id]}));
+        for (index, overprint) in [(0, true), (1, false)] {
+            run(&mut panel.app(), "appearance.setActiveItem", json!({"index": index}));
+            panel.frame();
+            assert_eq!(panel.toggled("Overprint Fill"), Some(Mixed::Same(overprint)));
+        }
     }
 
     /// Only web and mail URLs reach the browser.

@@ -241,7 +241,8 @@ pub fn placed(host: &Host, e: &RunError, source: u32, tag: u32) -> (RunError, Op
         // its place in that run's files: the run's script, a file it included, or a file
         // `$.evalFile` gave. A script given as text is named by that run's name.
         _ => {
-            let kept = host.kept_maps.as_ref().map(|k| k.borrow());
+            let maps = host.kept_maps.borrow();
+            let kept = maps.as_ref().map(|k| k.borrow());
             match kept.as_ref().and_then(|k| k.get(tag)) {
                 Some(kept) => {
                     let (e, index, file) = map(&kept.map);
@@ -382,7 +383,9 @@ pub fn failure_frame(report: &Value) -> (String, String) {
 pub fn end_flush_error(e: HostError) -> RunError {
     let message = match e {
         HostError::Error(m) | HostError::Type(m) | HostError::Range(m) | HostError::Syntax(m) | HostError::Abort(m) => m,
-        HostError::Marked { error, .. } => return end_flush_error(*error),
+        HostError::Marked { error, .. } | HostError::Authored(error) => return end_flush_error(*error),
+        HostError::Thrown(d) => to_json(&d).to_string(),
+        HostError::Limit(kind) => format!("limit reached: {kind:?}"),
         HostError::Wait => "a host function waited for its result where the run cannot pause".into(),
     };
     RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false }

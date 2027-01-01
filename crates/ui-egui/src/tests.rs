@@ -4,6 +4,8 @@ mod autosave;
 pub(super) mod background;
 mod clipboard;
 mod close_waits;
+mod closed_images;
+mod closed_memory;
 mod contextmenu;
 mod contextwidget;
 mod dialog_layout;
@@ -18,6 +20,8 @@ mod last_filter;
 mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 mod lossy_exports;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_exports;
 mod nativemenu;
 mod nativeoptions;
 mod numfields;

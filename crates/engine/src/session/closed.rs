@@ -6,7 +6,9 @@
 //! The kept histories share [`Session::history_budget`] with the open documents' and are trimmed
 //! before them ([`Session::trim_closed`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use vectorcraft_doc::ImageBlob;
 
 use super::{Arc, DocState, Document, Session, cmd};
 use crate::history::{Holds, trim_together};
@@ -35,6 +37,9 @@ pub struct ClosedDocument {
     file: Option<FileState>,
     /// The Close All that closed it, and its place from the front in that one's order.
     group: Option<(u64, i64)>,
+    /// How many saves to library items there had been when it closed ([`cmd::library::Libraries::saves`]);
+    /// `None` when it saved to no item itself.
+    item_saves: Option<u64>,
 }
 
 /// The size and modification time of a document's file.
@@ -169,10 +174,83 @@ impl Closed {
     }
 }
 
+/// The images of some documents.
+#[derive(Default)]
+struct HeldImages<'a> {
+    /// Their files and the previews of linked ones, by address.
+    files: HashMap<*const Vec<u8>, &'a Arc<Vec<u8>>>,
+    /// Their keys ([`Document::images`]).
+    keys: HashSet<&'a str>,
+}
+
+impl<'a> HeldImages<'a> {
+    fn add(&mut self, images: &'a BTreeMap<String, ImageBlob>) {
+        for (key, blob) in images {
+            self.keys.insert(key);
+            for file in std::iter::once(&blob.bytes).chain(&blob.proxy) {
+                self.files.insert(Arc::as_ptr(file), file);
+            }
+        }
+    }
+
+    /// Adds the images of the current and saved documents, their history, and any states set aside by an open undo group.
+    fn add_state(&mut self, st: &'a DocState) {
+        let baseline = st.interaction.as_ref().map(|it| &it.doc);
+        let set_aside = st.undo_group.iter().flat_map(|group| group.saved_redo().map(|e| &e.doc).chain(group.symbol_edit_return.documents()));
+        let mut last: Option<&BTreeMap<String, ImageBlob>> = None;
+        for doc in [&st.doc, &st.saved_doc].into_iter().chain(baseline).chain(st.history.documents()).chain(set_aside) {
+            // Few steps change the images.
+            if !last.is_some_and(|last| same_images(last, &doc.images)) {
+                self.add(&doc.images);
+            }
+            last = Some(&doc.images);
+        }
+    }
+}
+
+/// The length of a file and some of its bytes, spread over it.
+type Sample = (usize, [u8; 16]);
+
+/// The [`Sample`] of `file`: equal files have the same.
+fn sample(file: &[u8]) -> Sample {
+    let step = file.len() / 16;
+    (file.len(), std::array::from_fn(|i| file.get(i * step + step / 2).copied().unwrap_or(0)))
+}
+
+/// Whether `a` and `b` have the same keys for the same files in memory.
+fn same_images(a: &BTreeMap<String, ImageBlob>, b: &BTreeMap<String, ImageBlob>) -> bool {
+    let same_proxy = |a: &ImageBlob, b: &ImageBlob| a.proxy.as_ref().map(Arc::as_ptr) == b.proxy.as_ref().map(Arc::as_ptr);
+    a.len() == b.len() && a.iter().zip(b).all(|((k, a), (l, b))| Arc::ptr_eq(&a.bytes, &b.bytes) && same_proxy(a, b) && k == l)
+}
+
 impl Session {
     /// The documents File › Reopen Closed Document can bring back, the one closed last first.
     pub fn closed_documents(&self) -> &[ClosedDocument] {
         &self.closed.docs
+    }
+
+    /// The image files ([`vectorcraft_doc::ImageBlob::bytes`]) that only closed documents can still show: those the listed
+    /// documents and their undo steps hold, and those in files read for placed documents, without the ones an open
+    /// document, its undo steps or the clipboard holds. A file that one of those holds a copy of is left out too: a tab
+    /// that has not been drawn yet shows the same pixels.
+    pub fn images_only_closed(&self) -> Vec<Arc<Vec<u8>>> {
+        let mut closed = HeldImages::default();
+        for st in self.closed.docs.iter().filter_map(|c| c.state.as_deref()) {
+            closed.add_state(st);
+        }
+        let mut open = HeldImages::default();
+        for st in &self.docs {
+            open.add_state(st);
+        }
+        open.add(&self.clipboard.images);
+        let reads = vectorcraft_doc::placed_document::images_of_reads(&open.keys);
+        let mut shown: HashMap<Sample, Vec<&Arc<Vec<u8>>>> = HashMap::new();
+        for file in open.files.into_values().chain(&reads.shown) {
+            shown.entry(sample(file)).or_default().push(file);
+        }
+        // Equal samples are rare for different files, so few are compared whole.
+        let is_shown = |file: &Arc<Vec<u8>>| shown.get(&sample(file)).is_some_and(|like| like.iter().any(|f| Arc::ptr_eq(f, file) || *f == file));
+        closed.files.into_values().chain(&reads.unshown).filter(|file| !is_shown(file)).cloned().collect()
     }
 
     /// The open documents as they are now, for the closes of a Close All that begins now.
@@ -258,21 +336,38 @@ impl Session {
             had_fonts,
             file: st.path.as_deref().filter(|_| !self.closed.changed.contains(&st.uid)).and_then(file_state),
             group: all.map(|all| (all.id, all.place(st.uid))),
+            item_saves: self.libraries.edited_in(&st).map(|_| self.libraries.saves()),
             state: Some(Box::new(st)),
         });
     }
 
+    /// Whether the closed document `uid` saved to a library item and can't any more once it reopens:
+    /// the item was deleted, or another document has it open for editing or saved to it since. A save
+    /// of this one would write over that document's art, so [`Session::reopen_closed`] ends its link.
+    pub fn closed_item_lost(&self, uid: u64) -> bool {
+        let Some(closed) = self.closed.docs.iter().find(|c| c.uid == uid) else { return false };
+        closed.state.as_ref().zip(closed.item_saves).is_some_and(|(st, saves)| self.libraries.lost(st, saves, &self.docs))
+    }
+
     /// Open the closed document `uid` again from what is kept of it: in its old tab place, current,
-    /// with its undo steps, and modified when it was. → its tab. `None` when `uid` is not on the
-    /// list, or when only its file is left to read ([`ClosedDocument::is_kept`]).
+    /// with its undo steps, and modified when it was. One that lost its library item
+    /// ([`Session::closed_item_lost`]) comes back as one that was never saved. → its tab.
+    /// `None` when `uid` is not on the list, or when only its file is left to read
+    /// ([`ClosedDocument::is_kept`]).
     pub fn reopen_closed(&mut self, uid: u64) -> Option<usize> {
         let kept = |s: &Session| s.closed.docs.iter().position(|c| c.uid == uid && c.is_kept());
         kept(self)?;
         self.reset_tool_for_doc_switch();
         // The step a pending edit just made may have left no memory for the closed document.
         let i = kept(self)?;
+        let item_lost = self.closed_item_lost(uid);
         let mut closed = self.closed.docs.remove(i);
         let mut st = *closed.state.take()?;
+        if item_lost {
+            self.libraries.end_edit(uid);
+            // What it holds may be saved nowhere else.
+            st.mark_unsaved();
+        }
         let at = self.closed_place(&closed);
         self.closed.came_back(&closed, uid);
         st.opened_as_tab = self.prefs.open_documents_as_tabs;

@@ -13,11 +13,20 @@ use super::{EngineError, Result};
 pub(crate) mod closed;
 mod documents;
 mod edit;
+pub(crate) mod effect_watch;
 mod execute;
 mod plugin_art;
 mod undo;
 
-pub(crate) use documents::{each_text_in, each_text_where, has_text_where, remeasure_tree, text_trees_mut};
-pub(crate) use edit::{Edit, EditValidation, TextAffinity, committed_matrix_transform, finish_snap_candidate, previews_copy, settle};
+#[cfg(test)]
+pub(crate) use documents::remeasure_tree;
+pub(crate) use documents::{
+    each_text_in, each_text_in_trees, each_text_where, each_text_with, has_text_where, remeasure_trees, sample_loaded_repeaters, text_trees,
+    text_trees_mut,
+};
+pub(crate) use edit::{
+    DragNumbers, Edit, EditValidation, OUT_OF_RANGE, TextAffinity, committed_matrix_transform, drag_numbers, drag_selection, drop_lost_targets,
+    finish_snap_candidate, moved_whole, pressed_art_renumbered, previews_copy, retain_drag_items, settle,
+};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

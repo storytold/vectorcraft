@@ -8,7 +8,8 @@ use craft_geom::{PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::{generation_refusals, is_live};
-use vectorcraft_doc::{Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::random_transform::{settle_own, takes_own_shares};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
 use vectorcraft_engine_base::Result;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -54,6 +55,81 @@ pub struct Context<'a> {
     pub unmeasured: RefCell<HashMap<String, bool>>,
     /// [`generation_refusals`] when the pass began.
     pub refusals: u64,
+    /// Clipping paths by parent ID, including parents without a mask.
+    clips: RefCell<HashMap<NodeId, Option<CachedClip<'a>>>>,
+}
+
+struct CachedClip<'a> {
+    /// Retains the mask's ID for skipping its own paint and the node for lazy measurement.
+    mask: &'a Node,
+    bounds: Option<ClipBounds>,
+}
+
+#[derive(Clone, Copy)]
+enum ClipBounds {
+    Measured(Rect),
+    Empty,
+    Unknown,
+}
+
+impl ClipBounds {
+    fn measure(mask: &Node) -> Self {
+        let refusals = generation_refusals();
+        let outline = vectorcraft_render::effects::clip_outline(mask);
+        if generation_refusals() != refusals {
+            return Self::Unknown;
+        }
+        let Some((path, _)) = outline else { return Self::Unknown };
+        if path.elements().is_empty() {
+            return Self::Empty;
+        }
+        let bounds = path.bounding_box();
+        if bounds.is_finite() && bounds.width() > 0.0 && bounds.height() > 0.0 { Self::Measured(bounds) } else { Self::Unknown }
+    }
+}
+
+impl<'a> Context<'a> {
+    pub fn new(d: &'a Document) -> Self {
+        Self { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default(), refusals: generation_refusals(), clips: RefCell::default() }
+    }
+
+    /// Limit an isolated brush box by known enclosing clips. Returns `None` if no overlap remains.
+    pub fn clip_brush_box(&self, n: &Node, mut bounds: Rect) -> Option<Rect> {
+        let Some(ancestry) = self.d.ancestry(n.id) else { return Some(bounds) };
+        let parents = ancestry.windows(2).filter_map(|pair| self.d.node(pair[0]).map(|parent| (parent, pair[1])));
+        // An enclosing appearance or generated object can move the paint beyond these boxes.
+        if parents.clone().any(|(parent, _)| {
+            !matches!(parent.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+                || is_generated(parent)
+                || parent.projection().is_some()
+                || vectorcraft_render::effects::has_container_appearance(parent)
+                || vectorcraft_render::effects::has_pathfinder(parent)
+                || parent.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
+        }) {
+            return Some(bounds);
+        }
+        for (parent, child) in parents {
+            let mut clips = self.clips.borrow_mut();
+            let Some(clip) = clips.entry(parent.id).or_insert_with(|| parent.clipping_path().map(|mask| CachedClip { mask, bounds: None })) else {
+                continue;
+            };
+            let mask = clip.mask;
+            if mask.id == child {
+                continue;
+            }
+            match *clip.bounds.get_or_insert_with(|| ClipBounds::measure(mask)) {
+                ClipBounds::Measured(limit) => {
+                    if !meets(bounds, limit) {
+                        return None;
+                    }
+                    bounds = bounds.intersect(limit);
+                }
+                ClipBounds::Empty => return None,
+                ClipBounds::Unknown => {}
+            }
+        }
+        Some(bounds)
+    }
 }
 
 /// The visible, unlocked objects in `scope` with where they sit, in paint order: groups, layers,
@@ -77,13 +153,14 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
     if !n.visible || n.locked || n.is_ruler_guide() || out.len() >= MAX_OBJECTS {
         return;
     }
-    let inner = |clip: bool, i: usize, top: bool| Place { clips: place.clips || clip && i == 0, top, in_compound: false };
+    let clip_at = n.clipping_path_index();
+    let inner = |i: usize, top: bool| Place { clips: place.clips || clip_at == Some(i), top, in_compound: false };
     match &n.kind {
         // A layer's objects are top-level ones.
-        NodeKind::Layer { children, clip, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, true), out)),
-        NodeKind::Group { children, clip } if !is_generated(n) => {
+        NodeKind::Layer { children, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(i, true), out)),
+        NodeKind::Group { children, .. } if !is_generated(n) => {
             out.push((n, place));
-            children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, false), out));
+            children.iter().enumerate().for_each(|(i, c)| visit(c, inner(i, false), out));
         }
         NodeKind::Compound { children, .. } => {
             out.push((n, place));
@@ -98,7 +175,7 @@ pub(crate) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
     d.ancestry(id)
         .unwrap_or_default()
         .iter()
-        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
+        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).and_then(Node::clipping_path_index) == Some(i)))
 }
 
 /// A group that stands for live or generated art: its members aren't loose art to clean.
@@ -135,7 +212,28 @@ pub fn duplicates_the_one_below(d: &Document, n: &Node) -> bool {
             && b.opacity == n.opacity
             && b.blend == n.blend
             && b.extras() == n.extras()
+            && same_shares(&b, n)
     })
+}
+
+/// Do `a` and `b`, paths or type with equal appearances, still look alike with the random values that
+/// each object's Transform effects take by its id, those on the path of type included?
+fn same_shares(a: &Node, b: &Node) -> bool {
+    fn path_paint(n: &Node) -> Option<&Appearance> {
+        match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        }
+    }
+    if !takes_own_shares(a) {
+        return true;
+    }
+    let [a, b] = [a, b].map(|n| {
+        let mut settled = n.clone();
+        settle_own(&mut settled);
+        settled
+    });
+    a.appearance == b.appearance && path_paint(&a) == path_paint(&b)
 }
 
 /// Distance (pt) within which doubled type counts as stacked: text set twice from a PDF or an old
@@ -192,9 +290,8 @@ pub fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
     };
     if n.clips() || has_look(n) {
         let own = vectorcraft_render::drawn_bounds_with(&cx.symbols, n);
-        let clip = children.first().filter(|clip| n.clips() && moves_clip(clip));
-        let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
-        let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
+        let clip = n.clipping_path().filter(|clip| moves_clip(clip));
+        let region = clip.and_then(|clip| vectorcraft_render::effects::preview::clip_region_box(clip));
         // The box of an unpainted live object covers all that its effects can reach.
         let painted = clip.filter(|clip| vectorcraft_render::effects::clip_paints(clip));
         let paint = painted.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
@@ -241,7 +338,7 @@ pub fn holds_unmeasured_clip(cx: &Context, n: &Node) -> bool {
         let Some(children) = n.children() else { return false };
         let moved = moved || is_live(n) || has_look(n);
         if n.clips() {
-            return moved && children.first().is_some_and(|clip| moves_clip(clip));
+            return moved && n.clipping_path().is_some_and(|clip| moves_clip(clip));
         }
         shown_members(n, children).any(|c| holds(cx, c, moved))
     }
@@ -298,7 +395,7 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     if !is_plain(n) {
         return None;
     }
-    let Some((clip, art)) = children.split_first() else { return Some(vec![]) };
+    let Some((clip, art)) = vectorcraft_doc::split_clipping_path(children) else { return Some(vec![]) };
     let paint = clip.clip_paint();
     if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
         return None;
@@ -312,20 +409,35 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     let clip_box = match &evaluated {
-        Some(Some((bp, _))) => bp.bounding_box(),
+        Some(Some((bp, _))) => match craft_geom::path::drawn_curve_bounds(bp, false) {
+            Some(b) => b,
+            None => return Some(vec![]),
+        },
         Some(None) => return Some(vec![]),
-        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None if !clip.has_clip_shapes() || has_no_segments(clip) => return Some(vec![]),
         None => clip.clip_box(Some(&cx.symbols))?,
     };
     // Each object's own box, and that of what its live effects draw.
-    let boxes: Vec<Rect> = art.iter().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
+    let boxes: Vec<Rect> = art.clone().flat_map(|a| [a.visual_bounds_with(&cx.symbols), drawn_box(cx, a)]).flatten().collect();
     let clear = |region: Rect| !boxes.iter().any(|b| meets(region, *b));
     let away = clear(clip_box) && (evaluated.is_some() || stray_boxes(clip).into_iter().all(clear));
     let whole = !away && evaluated.is_none() && is_rectangle(clip) && boxes.iter().all(|b| inside(*b, clip_box.inflate(1e-6, 1e-6)));
-    if !(away || whole) || art.iter().any(|a| holds_unmeasured_clip(cx, a)) || refused_since(cx, refusals, n) {
+    if !(away || whole) || art.clone().any(|a| holds_unmeasured_clip(cx, a)) || refused_since(cx, refusals, n) {
         return None;
     }
-    Some(if whole { art.iter().map(|a| (**a).clone()).collect() } else { vec![] })
+    Some(if whole { art.map(|a| (**a).clone()).collect() } else { vec![] })
+}
+
+/// Is `n` a path without segments, as a lone anchor is, or a compound path, group or layer of such
+/// paths? It clips to nothing, though its box holds the points of its anchors.
+fn has_no_segments(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().all(|sp| sp.segment_count() == 0),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().all(|c| has_no_segments(c))
+        }
+        _ => false,
+    }
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?

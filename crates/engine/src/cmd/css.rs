@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
-    write_file,
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, lossy_source, note_texts,
+    write_export_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -48,29 +48,37 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 /// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
 /// measured its pictures, which cuts them out.
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let opts = options(p, cmd)?;
-    let d = &s.doc()?.doc;
-    let ids = d.paint_order(ids);
-    // Only pictures are measured, and only the files they show are opened.
-    let pictures = std::cell::RefCell::new(vec![]);
-    let sheet = css_rules_with(d, &ids, &opts, &|n| {
-        pictures.borrow_mut().push(n.id);
-        None
-    });
-    let pictures = pictures.into_inner();
-    if pictures.is_empty() {
-        return Ok((sheet, None));
-    }
-    let output = OutputCrops::of(d, &pictures);
-    let sheet = output.measure(&pictures, |full| {
-        with_crops(full, |crops| {
-            css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
-                Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
-                None => crops.get(n.id, opts.position),
+    let st = s.doc()?;
+    let doc = &st.doc;
+    vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
+        let ids = doc.paint_order(ids);
+        // Only pictures are measured, and only the files they show are opened.
+        let pictures = std::cell::RefCell::new(vec![]);
+        let sheet = css_rules_with(doc, &ids, &opts, &|n| {
+            pictures.borrow_mut().push(n.id);
+            None
+        });
+        let pictures = pictures.into_inner();
+        if pictures.is_empty() {
+            return Ok((sheet, None));
+        }
+        let output = OutputCrops::of(doc, &pictures, super::links::LinkBase::of(st));
+        let rules = || {
+            output.measure(&pictures, |full| {
+                with_crops(full, |crops| {
+                    css_rules_with(doc, &ids, &opts, &|n| match output.own(&[n.id]) {
+                        Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                        None => crops.get(n.id, opts.position),
+                    })
+                })
             })
-        })
-    });
-    Ok((sheet, Some(output)))
+        };
+        let (mut sheet, opened_clips) = super::rasterfx::with_opened_clip_warning(rules);
+        sheet.warnings.extend(opened_clips.map(str::to_owned));
+        Ok((sheet, Some(output)))
+    })
 }
 
 /// What `measure` finds with the crops of the objects of `doc`.
@@ -129,6 +137,7 @@ fn given_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>>
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
@@ -141,6 +150,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
     let (mut sheet, output) = sheet(s, p, ids, C)?;
+    let base = super::links::LinkBase::of(s.doc()?);
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
     // error when no other object has one. A path that paints nothing has a box, so it keeps its rule, and
     // so does art that its clips hide.
@@ -155,7 +165,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let kept = match &r.image {
                 Some(name) => match output.isolated(&[r.id], name) {
                     Some((d, _)) => {
-                        pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?));
+                        pictures.push((name.clone(), encode_with_notes_and_base(&d, "png", &json!({}), base)?));
                         true
                     }
                     None => false,
@@ -191,7 +201,6 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     }
     let css = format!("{}\n", sheet.text());
-    let doc = &s.doc()?.doc;
     // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
@@ -210,21 +219,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let folder = std::path::Path::new(path).parent();
             let beside = |name: &String| folder.map_or_else(|| name.clone(), |f| f.join(name).to_string_lossy().into_owned());
             let written: Vec<String> = images.iter().map(|(name, _)| beside(name)).collect();
-            let lossy = lossy_source(s.doc()?, p);
-            if let Some(source) = &lossy {
-                check_files_not_lossy_overwrite(source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
+            let primary = lossy_source(s.doc()?, p).map(|source| source.writing(Some("css")));
+            let pictures = primary.clone().map(|source| source.writing(Some("png")));
+            if let (Some(primary), Some(pictures)) = (&primary, &pictures) {
+                check_files_not_lossy_overwrite(primary, [path], C)?;
+                check_files_not_lossy_overwrite(pictures, written.iter().map(String::as_str), C)?;
             }
-            write_file(path, css.as_bytes())?;
+            write_export_file(path, css.as_bytes(), None, primary.as_ref().map(|source| (source, C)))?;
             for (at, (_, bytes)) in written.iter().zip(&images) {
                 // An image's path may have come to lead to that file since.
-                write_export_file(at, bytes, None, lossy.as_ref().map(|source| (source, C)))?;
+                write_export_file(at, bytes, None, pictures.as_ref().map(|source| (source, C)))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }
         None => {
             let images: Vec<Value> =
                 images.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
-            Ok(json!({ "data": css, "name": default_name(doc, "css"), "rules": n, "images": images, "warnings": warnings }))
+            let name = default_name(&s.doc()?.title_file_stem(), "css");
+            Ok(json!({ "data": css, "name": name, "rules": n, "images": images, "warnings": warnings }))
         }
     }
 }

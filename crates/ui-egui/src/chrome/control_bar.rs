@@ -24,44 +24,68 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// Keep Bounding Box Square to the Page, which leaves before every other member: the Transform link's panel and
-    /// the View menu also have it.
-    pub const SQUARE_BOX: u8 = 0;
+    /// The other fields of the selected live shapes with the Selection tool (arc, roundness, Reset), the last field
+    /// first. They leave before every other member; the shape's own tool shows them too.
+    pub const SHAPE_DETAIL: u8 = 0;
+    /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE_DETAIL`] and before every other member: the
+    /// Transform link's panel and the View menu also have it.
+    pub const SQUARE_BOX: u8 = 1;
     /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
-    pub const SELECT_SIMILAR: u8 = 1;
+    pub const SELECT_SIMILAR: u8 = 2;
     /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
     /// Similar.
-    pub const LOCKED_ART: u8 = 1;
+    pub const LOCKED_ART: u8 = 2;
     /// The Smart Guides menu, which leaves before the Snapping menu.
-    pub const SMART_GUIDES: u8 = 2;
+    pub const SMART_GUIDES: u8 = 3;
     /// The Snapping menu.
-    pub const SNAPPING: u8 = 3;
-    /// The active tool's options menu (Selection Options or New Type Options): it leaves after Select Similar, Smart
-    /// Guides and Snapping, and takes no room from the controls of the selected objects.
-    pub const TOOL_MENU: u8 = 4;
+    pub const SNAPPING: u8 = 4;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar, Smart Guides, Snapping and the tool's options menu and before the type
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the tool's options menu and the type
     /// groups, the reference point first.
     pub const TYPE_FIELDS: [u8; 3] = [5, 6, 7];
+    /// The active tool's options menu (Selection Options or New Type Options), or its main settings and the button that
+    /// opens them all: they leave after Select Similar, Smart Guides and Snapping, and take no room from the controls of
+    /// the selected objects, except the X/Y/W/H fields while the type groups show ([`TYPE_FIELDS`]), which leave first.
+    pub const TOOL_MENU: u8 = 8;
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Smart Guides, Snapping, the tool's options menu and, while they show, the
-    /// X/Y/W/H fields ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork
-    /// show while type is selected.
-    pub const TYPE: u8 = 8;
+    /// they leave after Select Similar, Smart Guides, Snapping, the X/Y/W/H fields that show with them
+    /// ([`TYPE_FIELDS`]) and the tool's options menu, and before every other member, so Opacity, the Style chip and
+    /// Recolor Artwork show while type is selected.
+    pub const TYPE: u8 = 9;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
-    pub const DETAIL: u8 = 9;
+    pub const DETAIL: u8 = 10;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 10;
+    pub const OPACITY: u8 = 11;
+    /// The main fields of the selected live shapes with the Selection tool: corner radii, points or sides with the
+    /// star's ratio, a spiral's segments and a 3D box's angles. They leave before the reference point, the Align buttons
+    /// and the X/Y and Width/Height fields.
+    pub const SHAPE: u8 = 12;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 11;
-    /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 12;
+    pub const FIELDS: u8 = 13;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while a shape tool's
+    /// fields show, which have the rank of the ordinary groups: the object's fields leave after Opacity and before those
+    /// groups, the reference point first.
+    pub const SHAPE_TOOL_FIELDS: [u8; 3] = [13, 14, 15];
+    /// The ordinary control groups, including the object's X/Y fields and the fields of a shape tool.
+    pub const GROUP: u8 = 16;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 13;
+    pub const SIZE: u8 = 17;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 14;
+    pub const EDIT_MODE: u8 = 18;
+}
+
+/// The ranks of the object's inline reference point, X/Y fields and Width/Height fields. They leave a narrow bar before
+/// the type groups while those show (`type_groups`), and before the fields of the shape tool in use.
+fn transform_ranks(app: &VectorcraftApp, type_groups: bool) -> [u8; 3] {
+    if type_groups {
+        rank::TYPE_FIELDS
+    } else if group_on(app, "toolOptions") && crate::addons::shapes::has_tool_fields(app.session.tool_id()) {
+        rank::SHAPE_TOOL_FIELDS
+    } else {
+        [rank::FIELDS, rank::GROUP, rank::SIZE]
+    }
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -121,7 +145,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         (
             tl!("Anchors:"),
             &[
-                ("pen-tool-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
+                ("dc-pen-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
                 ("dc-join", tl!("Connect Selected End Points"), "path.join", None),
                 ("scissors", tl!("Cut Path at Selected Anchor Points"), "path.cutAtAnchors", None),
             ],
@@ -161,14 +185,17 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "interpolateControlPoints";
     let on = app.session.prefs.interpolate_control_points;
+    let name = tl!("Interpolate Control Points When Moving Anchors");
+    let chords = crate::menus::command_chords(app)(&crate::shortcuts::switches::toggle_command(KEY));
+    let tip = crate::keymap::with_keys(name, &chords);
     ranked(ui, rank::GROUP, |ui| {
         ranked(ui, rank::DETAIL, |ui| {
             Text::new(tl!("Interpolate:")).show(ui);
         });
-        let name = tl!("Interpolate Control Points When Moving Anchors");
-        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
-        preference_switch(app, ui, "interpolateControlPoints", on, switch);
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(tip.clone());
+        preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -299,6 +326,8 @@ pub(super) struct SnapChecks {
     options: smart_guides::States,
     /// The place in [`smart_guides::ANGLE_SETS`] of the construction guides' angles.
     angle_set: usize,
+    /// The rotation steps in use ([`smart_guides::steps`]).
+    steps: [f64; 2],
     /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
     /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
     snaps_to_marked_size: bool,
@@ -331,6 +360,7 @@ impl SnapChecks {
         SnapChecks {
             options: smart_guides::states(prefs),
             angle_set: smart_guides::angle_set(prefs),
+            steps: smart_guides::steps(prefs),
             snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
@@ -354,9 +384,8 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
-/// has one.
-fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+/// Adds the current shortcut of command `id` with `params` to the end of the row.
+pub(crate) fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
     let command = craft::keymap::CommandRef::with_params(id, params.clone());
     match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
         Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
@@ -364,8 +393,8 @@ fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> M
     }
 }
 
-/// Shows the rows of the options of `group`, with their icons while `icons`, and the angles under Construction Guides;
-/// returns the command and params of the one that ran.
+/// Shows the rows of the options of `group`, with their icons while `icons`, the angles under Construction Guides and the
+/// rotation steps ([`smart_guides::step_under`]); returns the command and params of the one that ran.
 fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
     let mut ran = None;
     for (i, option) in smart_guides::of_group(group) {
@@ -377,7 +406,38 @@ fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> O
         if option.id == smart_guides::CONSTRUCTION {
             ran = angle_rows(checks.options[i], checks, ui).or(ran);
         }
+        if let Some(step) = smart_guides::step_under(option.id) {
+            // The ticks' step has nothing to space while the ticks are off.
+            let enabled = step.id != smart_guides::TICK_STEP || checks.options[i];
+            ran = step_rows(step, enabled, checks, ui).or(ran);
+        }
     }
+    ran
+}
+
+/// Shows the submenu of `step`: the ready steps, the one in use checked, and the row that asks for another. Its row is
+/// dimmed unless `enabled`. Returns the command and params of the row chosen.
+fn step_rows(step: &'static smart_guides::StepOption, enabled: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(step.label);
+    let in_use = smart_guides::STEPS.iter().position(|s| s.id == step.id).map(|i| checks.steps[i]);
+    let head = MenuItem::submenu(label).enabled(enabled).tooltip(step.tip(checks.smart_guides)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (name, degrees) in smart_guides::STEP_CHOICES {
+            let on = in_use.is_some_and(|step| smart_guides::same_step(step, f64::from(degrees)));
+            // The rows dim too when the ticks go off while the submenu is open.
+            let row = MenuItem::new(tl!(name)).check(on).enabled(enabled);
+            let params = json!({ "angle": degrees });
+            if with_shortcut(row, step.id, &params, ui).show(ui).ran {
+                ran = Some((step.id, params));
+            }
+        }
+        Divider::horizontal().show(ui);
+        let other = MenuItem::new(tl!(step.other)).enabled(enabled);
+        if with_shortcut(other, step.id, &json!({}), ui).show(ui).ran {
+            ran = Some((step.id, json!({})));
+        }
+    });
     ran
 }
 
@@ -487,7 +547,7 @@ fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str,
     let [one] = st.selection.objects[..] else { return None };
     let isolates =
         st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();
-    isolates.then_some(("square-dashed", tl!("Isolate Selected Object"), "object.isolate"))
+    isolates.then_some(("dc-isolate", tl!("Isolate Selected Object"), "object.isolate"))
 }
 
 /// The Control bar's isolation button ([`isolation_action`]).
@@ -499,6 +559,21 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::menus::invoke(app, id, json!({}));
     }
 }
+
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    group(ui, rank::GROUP, |ui| {
+        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
+    });
+}
+
+/// The command of [`transform_each_switch`].
+const TRANSFORM_EACH_BY_KEY: &str = "object.transformEachByKey";
 
 /// The Control bar's Global Edit Options dropdown, shown while `select.globalEdit` can run. The help
 /// page places the options in the Control panel as well as in Properties
@@ -728,12 +803,19 @@ pub(crate) fn control_bar_place(ui: &crate::state::UiState) -> OptionsBarPlace {
     OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos)
 }
 
-/// Keeps the place the shell moved the Control bar to. Floating keeps the edge and docking keeps the floating
-/// corner, as `window.control.dock` does; a corner that is not finite counts as unset.
-pub(crate) fn set_control_bar_place(ui: &mut crate::state::UiState, place: OptionsBarPlace) {
-    ui.control_bar_bottom = place.bottom;
-    ui.control_bar_floating = place.floating;
-    ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+/// Keeps the place the shell moved the Control bar to in the pass it drew at `drawn`; `place` equal to `drawn` is no move,
+/// and leaves a place that a command set during the pass (`window.control.dock`, a workspace) as it is. Floating keeps
+/// the edge and docking keeps the floating corner, as `window.control.dock` does; a corner that is not finite counts as
+/// unset. A bar that moved during the pass shows at its new place in the next one, which this asks for.
+pub(crate) fn keep_control_bar_place(ui: &mut crate::state::UiState, ctx: &egui::Context, drawn: OptionsBarPlace, place: OptionsBarPlace) {
+    if place != drawn {
+        ui.control_bar_bottom = place.bottom;
+        ui.control_bar_floating = place.floating;
+        ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+    }
+    if control_bar_place(ui) != drawn {
+        ctx.request_repaint();
+    }
 }
 
 /// The groups of the Control bar's options that its panel menu turns on or off
@@ -771,7 +853,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
@@ -1013,6 +1095,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
+    // After Align To, which sets the key object.
+    if object_options {
+        transform_each_switch(app, ui);
+    }
     if transform {
         // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
         Divider::vertical().show(ui);
@@ -1022,8 +1108,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             reference.reference = true;
             position.position = true;
             size.size = true;
-            // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = transform_ranks(app, type_groups);
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),
@@ -1053,10 +1138,10 @@ fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     group(ui, rank::DETAIL, |ui| setup |= Button::new(tl!("Document Setup")).show(ui).clicked());
     ranked(ui, rank::GROUP, |ui| preferences |= Button::new(tl!("Preferences")).show(ui).clicked());
     if setup {
-        app.run("file.documentSetup", json!({})).ok();
+        crate::panels::run_or_report(app, "file.documentSetup", json!({}));
     }
     if preferences {
-        app.run("edit.preferences", json!({})).ok();
+        crate::panels::run_or_report(app, "edit.preferences", json!({}));
     }
 }
 
@@ -1068,8 +1153,9 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
     let show_count = app.session.prefs.show_selection_count_in_control_bar;
+    let rules = crate::theme::panel_rules(&app.session.prefs);
     let Some(st) = app.session.active() else {
-        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), crate::i18n::current())));
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), rules, crate::i18n::current())));
     };
     let session = &app.session;
     let tool = session.tool_id();
@@ -1098,6 +1184,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         || !app.edit_previews.is_empty()
         || app.ui.paint_popover.is_some()
         || app.ui.bar_popovers.any_open()
+        || app.ui.properties_panel.bar_tool_draft.is_some()
         || crate::panels::transform::memo_pending(app, ctx);
     let live = editing.then(|| ctx.cumulative_pass_nr());
     // This group owns a pass-scoped style popover and reads a private thumbnail preview
@@ -1110,7 +1197,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         "control-slot",
         (
             (st.uid, st.revision, st.reverts),
-            (placement, groups.clone(), show_count, ctx.input(|input| input.modifiers)),
+            (placement, groups.clone(), show_count, rules, ctx.input(|input| input.modifiers)),
             (tool, inputs::tool_options(app, ctx), session.select_similar, session.prefs.interpolate_control_points),
             inputs::editing(app, ctx),
             inputs::alignment(app),
@@ -1119,12 +1206,13 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
                 SnapChecks::of(app),
                 crate::menus::point_options::states(&session.prefs),
                 crate::menus::selection_options::states(&session.prefs),
+                session.prefs.single_corner_radius,
                 crate::icons::ToolIcons::of(&session.prefs),
                 crate::i18n::current(),
             ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
-            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (crate::panels::picture_key(), vectorcraft_text::layout_inputs()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),
     ))
@@ -1152,7 +1240,8 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).rules(rules).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }

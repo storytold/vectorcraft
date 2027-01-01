@@ -602,6 +602,21 @@ fn a_parametric_shape_kind_and_its_values_set_together() {
     }
 }
 
+/// Open Slice is kept while another tool is chosen, and a call with a bad value of it sets nothing.
+#[test]
+fn a_parametric_shapes_open_slice_stays_set_across_a_tool_switch() {
+    let mut s = session();
+    select(&mut s, "parametricShape");
+    s.set_tool_option_cmd(&json!({"values": {"kind": "ellipse", "sliceOpen": true}})).unwrap();
+    select(&mut s, "selection");
+    select(&mut s, "parametricShape");
+    assert_eq!(s.tool_options()["sliceOpen"], json!(true));
+    let before = s.tool_options();
+    let e = s.set_tool_option_cmd(&json!({"values": {"width": 40, "sliceOpen": 1}})).unwrap_err();
+    assert!(e.contains("`sliceOpen`"), "{e}");
+    assert_eq!(s.tool_options(), before);
+}
+
 /// The Shape Builder picks colors from the color swatches by default: a fresh session, and saved
 /// preferences that hold other Shape Builder options but no `pickColorFrom`, give `swatches`.
 /// Preferences saved without `toolSettingsVersion` read a saved `artwork` as `swatches` once and
@@ -676,11 +691,102 @@ fn smooth_bitmaps_is_off_by_default_and_a_saved_on_is_turned_off_once() {
         prefs["cornerRadius"] = json!(7.0);
         prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap();
         let mut next = load(prefs);
-        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, 1), "saved {saved}");
+        assert_eq!((next.prefs.smooth_bitmaps, next.prefs.defaults_version), (false, defaults_version()), "saved {saved}");
         assert_eq!(next.prefs.corner_radius, 7.0, "the other preferences are kept");
 
         next.execute("prefs.set", &json!({"key": "smoothBitmaps", "value": true})).unwrap();
         next.execute("prefs.set", &json!({"key": "cornerRadius", "value": 9.0})).unwrap();
         assert!(load(next.prefs.to_json()).prefs.smooth_bitmaps, "turned on after the update, saved {saved}");
+    }
+}
+
+/// Both rows of Appearance of Black are rich black by default. Preferences saved before version 2
+/// of the defaults hold the old default, `accurate`, whether or not it was chosen, so they read as
+/// `rich` once. `accurate` chosen after that stays at the next launch, and the update from version 1
+/// leaves `smoothBitmaps`, which version 1 updated, as it was saved.
+#[test]
+fn appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::toolsettings::appearance_of_black_is_rich_by_default_and_a_saved_accurate_becomes_rich_once") {
+        return;
+    }
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    let blacks = |s: &Session| (s.prefs.black_on_screen.clone(), s.prefs.black_output.clone());
+    let both = |v: &str| (v.to_string(), v.to_string());
+    assert_eq!(blacks(&session()), both("rich"), "a fresh session");
+
+    for version in [None, Some(1)] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["blackOnScreen"] = json!("accurate");
+        prefs["blackOutput"] = json!("accurate");
+        prefs["smoothBitmaps"] = json!(true);
+        match version {
+            Some(v) => prefs["defaultsVersion"] = json!(v),
+            None => drop(prefs.as_object_mut().unwrap().remove("defaultsVersion").unwrap()),
+        }
+        let mut next = load(prefs);
+        assert_eq!((blacks(&next), next.prefs.defaults_version), (both("rich"), defaults_version()), "saved with version {version:?}");
+        assert_eq!(next.prefs.smooth_bitmaps, version == Some(1), "saved with version {version:?}");
+
+        for key in ["blackOnScreen", "blackOutput"] {
+            next.execute("prefs.set", &json!({"key": key, "value": "accurate"})).unwrap();
+        }
+        assert_eq!(blacks(&load(next.prefs.to_json())), both("accurate"), "chosen after the update from version {version:?}");
+    }
+
+    let mut newer = Prefs::default().to_json();
+    newer["blackOnScreen"] = json!("accurate");
+    newer["defaultsVersion"] = json!(defaults_version() + 1);
+    let next = load(newer);
+    let kept = (next.prefs.black_on_screen.as_str(), next.prefs.defaults_version);
+    assert_eq!(kept, ("accurate", defaults_version() + 1), "a newer version is kept");
+}
+
+/// The version new preferences are saved with.
+fn defaults_version() -> u32 {
+    Prefs::default().defaults_version
+}
+
+/// Add Tool… Menu in Submenus is on by default. Preferences saved without it, as version 0.27.0 saves them, read as on, and
+/// so does an off saved before version 3 of the defaults, once. Turned off after that, it stays off at the next launch.
+#[test]
+fn add_tool_submenus_is_on_by_default_and_a_saved_off_is_turned_on_once() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::toolsettings::add_tool_submenus_is_on_by_default_and_a_saved_off_is_turned_on_once") {
+        return;
+    }
+    let load = |saved: Value| {
+        let mut next = session();
+        next.apply_prefs(serde_json::from_value(saved).unwrap());
+        next
+    };
+    assert!(session().prefs.add_tool_submenus, "a fresh session");
+    // As version 0.27.0 saves them: neither key.
+    let mut released = Prefs::default().to_json();
+    for key in ["defaultsVersion", "addToolSubmenus"] {
+        released.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    assert!(load(released).prefs.add_tool_submenus, "saved by version 0.27.0");
+    let mut current = Prefs::default().to_json();
+    current["defaultsVersion"] = json!(3);
+    current["addToolSubmenus"] = json!(false);
+    assert!(!load(current).prefs.add_tool_submenus, "an off saved with version 3 is the user's");
+    for saved in [None, Some(false), Some(true)] {
+        let mut prefs = Prefs::default().to_json();
+        prefs["defaultsVersion"] = json!(2);
+        prefs["blackOnScreen"] = json!("accurate");
+        match saved {
+            Some(on) => prefs["addToolSubmenus"] = json!(on),
+            None => drop(prefs.as_object_mut().unwrap().remove("addToolSubmenus").unwrap()),
+        }
+        let mut next = load(prefs);
+        assert!(next.prefs.add_tool_submenus, "saved as {saved:?}");
+        assert_eq!(next.prefs.black_on_screen, "accurate", "the settings version 2 updated stay as saved");
+        next.execute("prefs.set", &json!({"key": "addToolSubmenus", "value": false})).unwrap();
+        assert!(!load(next.prefs.to_json()).prefs.add_tool_submenus, "turned off after the update, saved as {saved:?}");
     }
 }

@@ -1,7 +1,7 @@
 //! Font sources in a WebAssembly build without the `material-archives` feature, which has no ZIP
 //! reader: a ZIP archive gives an error, and there is never a source to import.
 
-use super::{FontGlyph, GlyphSheet};
+use super::{FontGlyph, GlyphSheet, vertical};
 use crate::font_export::{Features, GlyphMetrics, KerningClasses};
 use craft_geom::BezPath;
 use std::collections::BTreeMap;
@@ -79,7 +79,15 @@ impl SourcePart<'_> {
         match *self.0 {}
     }
 
+    pub(super) fn vertical_lines(&self) -> Option<(f64, Option<f64>)> {
+        match *self.0 {}
+    }
+
     pub(super) fn family(&self) -> String {
+        match *self.0 {}
+    }
+
+    pub(super) fn fs_type(&self) -> u16 {
         match *self.0 {}
     }
 
@@ -87,7 +95,7 @@ impl SourcePart<'_> {
         match *self.0 {}
     }
 
-    pub(super) fn place(&mut self, _: &mut GlyphSheet, _: &mut BTreeMap<char, GlyphMetrics>) -> Result<(), String> {
+    pub(super) fn place(&mut self, _: &mut GlyphSheet, _: &mut BTreeMap<char, GlyphMetrics>, _: &mut vertical::Import) -> Result<(), String> {
         match *self.0 {}
     }
 

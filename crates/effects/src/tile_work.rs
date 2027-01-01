@@ -1,6 +1,7 @@
 //! How much the tiles of pattern fills take to write, for the exporters that write them one by one.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -17,12 +18,46 @@ use vectorcraft_doc::{
 use vectorcraft_text::{ByRun, FontDb, PositionedGlyph, TextLayout};
 
 use crate::drawn::{BrushArt, MAX_NEST, item_path};
+use crate::reshape::{take_row_copies, type_outline, whole_type_outline};
 use crate::stroke::{self, without_lobe_fallback};
 
 /// The warning for pattern fills written as one color because [`TileWork::reserve`] had no room.
 pub const TILES_TOO_DETAILED: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are written as one color";
 /// The warning for those on a separation's plate, where gray is the plate's own ink.
 pub const TILES_TOO_DETAILED_OFF_PLATE: &str = "pattern fills whose tiles would take the page past 10,000,000 objects and points are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+
+/// The most copies of its art that one period of a pattern on the page holds without counting toward
+/// [`TileWork`]. Art that reaches into the tiles around its own takes 9 in a grid, and a few times that
+/// where the tiles are shifted or it reaches a tile farther.
+pub const FREE_PERIOD_COPIES: usize = 36;
+
+/// How many copies of its art one period of each pattern holds, for the formats that repeat one whole period
+/// ([`PatternDef::period`]). Each pattern is counted once: as for [`TileWork`], the documents that hold the
+/// patterns are kept, unmoved and unchanged, for as long as this is used.
+#[derive(Debug, Default)]
+pub struct PeriodCopies(RefCell<HashMap<usize, Option<usize>>>);
+
+impl PeriodCopies {
+    fn copies(&self, def: &PatternDef) -> Option<usize> {
+        *self.0.borrow_mut().entry(std::ptr::from_ref(def).addr()).or_insert_with(|| {
+            let period = Rect::from_origin_size((0.0, 0.0), def.period());
+            let copies = def.offsets_covering(period).len();
+            (copies != 0 || !def.exceeds_tile_limit(Affine::IDENTITY, period)).then_some(copies)
+        })
+    }
+
+    /// Whether the copies in the period aren't looked for: that takes more tile positions than a fill
+    /// places, or the art is too far away to number them ([`PatternDef::exceeds_tile_limit`]).
+    pub fn refused(&self, def: &PatternDef) -> bool {
+        self.copies(def).is_none()
+    }
+
+    /// How many tiles of `def` its period takes from [`TileWork`]: the copies of the art that reach into
+    /// the period. `None` for a refused walk or a top-level pattern with at most [`FREE_PERIOD_COPIES`].
+    pub fn counted(&self, def: &PatternDef, depth: u32) -> Option<usize> {
+        self.copies(def).filter(|&copies| depth > 0 || copies > FREE_PERIOD_COPIES)
+    }
+}
 
 /// What a writer writes of a tile's art besides its shown objects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -134,10 +169,10 @@ fn process_inks(inks: impl Iterator<Item = [f32; 4]>) -> usize {
     (0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count()
 }
 
-/// The stops `gradient` is written with, the midpoints between two amounts of black ink in that ink
-/// alone ([`Gradient::with_black_midpoints`]).
+/// The stops `gradient` is written with, the midpoints between two colors in inks mixed in inks
+/// ([`Gradient::with_ink_midpoints`]).
 fn written_stops(gradient: &Gradient) -> Vec<(f32, Color, f32)> {
-    gradient.with_black_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
+    gradient.with_ink_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
 }
 
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.
@@ -210,7 +245,8 @@ impl From<Node> for TypePieces {
 /// The art of type `n` (`t`, laid out as `layout`) beside the glyphs written as text, those `as_text`
 /// is true for (with their run and their place in the layout): the other glyphs, the ruby and the
 /// underline and strikethrough bars in their runs' fills, the characters' strokes, color glyphs, the type
-/// path's own look, and `items`, fills and strokes of the object's own, on the outlines of all of it.
+/// path's own look, and `items`, fills and strokes of the object's own, on the outlines of all of it. When
+/// the outlines that those would copy pass the limit on copies, they are one path.
 pub fn type_beside_text(
     n: &Node,
     t: &TextObject,
@@ -218,21 +254,23 @@ pub fn type_beside_text(
     items: &[AppearanceItem],
     as_text: &mut dyn FnMut(&TextRun, usize, &PositionedGlyph) -> bool,
 ) -> TypePieces {
-    let bars = vectorcraft_text::decorations(layout, FontDb::global(), t);
+    let all_bars = vectorcraft_text::decorations(layout, FontDb::global(), t);
     let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
     let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
-    let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
+    let bars = ByRun::new(&all_bars, t.runs.len(), |(run, _)| *run);
     let mut placed: Vec<Arc<Node>> = n.type_path_shape().map(Arc::new).into_iter().collect();
     let mut in_type = vec![];
     let piece = |outlines: &BezPath, items: Vec<AppearanceItem>| {
         (!outlines.elements().is_empty() && !items.is_empty())
             .then(|| Arc::new(Node::path(n.id, PathData::from_bezpath(outlines), Appearance { items, ..Default::default() })))
     };
-    let mut all = BezPath::new();
     for (i, run) in t.runs.iter().enumerate() {
+        let stroked = run.style.has_stroke();
         let (mut whole, mut drawn) = (BezPath::new(), BezPath::new());
         for (at, glyph) in glyphs.of(i) {
-            whole.extend(glyph.outline.iter());
+            if stroked {
+                whole.extend(type_outline(&glyph.outline, true).iter());
+            }
             let shown = as_text(run, at, glyph);
             if !shown {
                 drawn.extend(glyph.outline.iter());
@@ -243,24 +281,35 @@ pub fn type_beside_text(
             }
         }
         for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
-            whole.extend(outline.iter());
+            if stroked {
+                whole.extend(type_outline(outline, true).iter());
+            }
             drawn.extend(outline.iter());
         }
         if !run.style.fill.is_none() {
             drawn.apply_affine(t.xf);
-            let fill = FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf)) };
+            let fill = FillLayer {
+                opacity: run.style.fill_opacity,
+                overprint: run.style.overprint_fill,
+                ..FillLayer::new(laid_out(&run.style.fill, layout.bounds, t.xf))
+            };
             placed.extend(piece(&drawn, vec![AppearanceItem::Fill(fill)]));
         }
-        if run.style.has_stroke() {
+        if stroked {
             let mut stroke = run.style.stroke_layer();
             stroke.paint = laid_out(&stroke.paint, stroke.paint_bounds(layout.bounds), Affine::IDENTITY);
             in_type.extend(piece(&whole, vec![AppearanceItem::Stroke(stroke)]));
         }
-        all.extend(whole.iter());
     }
     // The object's own fills and strokes are drawn outside the type's space, at their own size.
-    all.apply_affine(t.xf);
-    placed.extend(piece(&all, items.iter().filter(|item| crate::paints(item)).cloned().collect()));
+    let own: Vec<AppearanceItem> = items.iter().filter(|item| crate::paints(item)).cloned().collect();
+    if !own.is_empty() {
+        let mut all = whole_type_outline(layout, &all_bars, &own);
+        all.apply_affine(t.xf);
+        // Past the limit on copies, the fills and strokes share the path that strokes follow.
+        let rows = if take_row_copies(&all, &[&own]) { all.rows(&own) } else { vec![(all.stroke(), own.as_slice())] };
+        placed.extend(rows.into_iter().filter_map(|(outlines, items)| piece(outlines, items.to_vec())));
+    }
     TypePieces { placed: Node::group(n.id, placed), in_type: (!in_type.is_empty()).then(|| Node::group(n.id, in_type)) }
 }
 
@@ -280,9 +329,9 @@ fn laid_out(paint: &Paint, bounds: Rect, xf: Affine) -> Paint {
 /// are filled paths.
 pub fn type_as_outlines(n: &Node, t: &TextObject, strokes: TypeStrokes) -> Option<TypePieces> {
     if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) || n.combines_letters() {
-        return crate::outline_text(n).map(TypePieces::from);
+        return crate::outline_text_to_paint(n).map(TypePieces::from);
     }
-    let layout = vectorcraft_text::layout(FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     Some(type_beside_text(n, t, &layout, &n.appearance.items, &mut |_, _, _| false))
 }
 
@@ -316,9 +365,16 @@ enum Size {
     Over(usize),
 }
 
+/// The lesser of [`MAX_TILE_WORK`] and four times the limit on generated objects
+/// ([`live::max_generated`]). It is [`MAX_TILE_WORK`] unless a test lowers that limit.
+fn max_tile_work() -> usize {
+    MAX_TILE_WORK.min(live::max_generated().saturating_mul(4))
+}
+
 impl Default for TileWork {
+    /// Room for the tiles of one page ([`max_tile_work`]).
     fn default() -> Self {
-        Self::with_limit(MAX_TILE_WORK)
+        Self::with_limit(max_tile_work())
     }
 }
 
@@ -383,7 +439,7 @@ impl TileWork {
                     brush_art,
                     type_art,
                     left: up_to,
-                    copies: live::MAX_GENERATED,
+                    copies: live::max_generated(),
                     nest: 0,
                     inlines: 0,
                     brush_overprints: false,
@@ -523,15 +579,15 @@ impl Measure<'_> {
     }
 
     /// Take the fills and strokes that group or layer `n` has of its own, each on the shapes of its
-    /// members ([`crate::group::member_shapes`]).
+    /// members ([`crate::group::own_paint_shapes`]).
     fn group_paint(&mut self, n: &Node) -> bool {
         let rows: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| self.writes(i)).collect();
         if rows.is_empty() {
             return true;
         }
-        let shapes = crate::group::member_shapes(Some(self.doc), n);
+        let shapes = crate::group::own_paint_shapes(Some(self.doc), n, |i| self.writes(i));
         let bounds = crate::reshape::clip_bounds(Some(self.doc), n);
-        rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
+        rows.into_iter().all(|row| crate::group::item_art(n.id, row, shapes.of(row), bounds).is_none_or(|art| self.node(&art, true)))
     }
 
     /// Take the art of the inline graphics in `t` that the writer draws, placed as the type places it. A
@@ -542,7 +598,7 @@ impl Measure<'_> {
         }
         let doc = self.doc;
         let t = doc.inline_resolved(t);
-        let layout = vectorcraft_text::layout(FontDb::global(), &t);
+        let layout = vectorcraft_text::laid_out(&t);
         self.inlines += 1;
         let fits = layout.inlines.iter().all(|graphic| {
             let Some(inline) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) else { return true };

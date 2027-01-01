@@ -8,6 +8,169 @@ use serde_json::{Value, json};
 
 include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
+/// Type whose layout box lies on an artboard is not measured by its outlines to find art outside the
+/// artboards. Type whose box crosses an edge or lies outside is.
+#[test]
+fn only_type_whose_box_crosses_an_edge_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let outside = |x: f64, y: f64, grouped: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let id = s.execute("text.create", &json!({"x": x, "y": y, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+        if grouped {
+            let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].clone();
+            s.execute("object.group", &json!({"ids": [id, square]})).unwrap();
+        }
+        DRAWN_BOXES.set(0);
+        (has_pasteboard_art(&s.doc().unwrap().doc), DRAWN_BOXES.get())
+    };
+    for grouped in [false, true] {
+        assert_eq!(outside(40.0, 60.0, grouped), (false, 0), "inside, grouped: {grouped}");
+        assert_eq!(outside(190.0, 60.0, grouped), (true, 1), "over the right edge, grouped: {grouped}");
+        assert_eq!(outside(300.0, 60.0, grouped), (true, 1), "outside, grouped: {grouped}");
+    }
+}
+
+/// Type grouped with a brushed line is measured with the art of the brush, also when its box lies on the
+/// artboard.
+#[test]
+fn type_grouped_with_brushed_art_is_measured_with_the_brush_art() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 80, "x2": 150, "y2": 80})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [line]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+    s.execute("object.group", &json!({"ids": [id, line]})).unwrap();
+
+    DRAWN_BOXES.set(0);
+    assert!(!has_pasteboard_art(&s.doc().unwrap().doc));
+    assert_eq!(DRAWN_BOXES.get(), 1);
+}
+
+#[test]
+fn a_text_effect_can_paint_on_the_pasteboard() {
+    use super::pdf::has_pasteboard_art;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+    assert!(!has_pasteboard_art(&s.doc().unwrap().doc));
+
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"item": null, "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "ungrouped type");
+
+    s.execute("object.group", &json!({})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "grouped type");
+}
+
+#[test]
+fn type_with_a_smaller_cached_box_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let created = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap();
+    let id = vectorcraft_doc::NodeId(created["id"].as_u64().unwrap());
+    let mut doc = s.doc().unwrap().doc.as_ref().clone();
+    let vectorcraft_doc::NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected type") };
+    let bounds = t.cached_bounds.unwrap();
+    t.cached_bounds = Some(craft_geom::Rect::new(bounds.x0, bounds.y0, bounds.center().x, bounds.y1));
+
+    DRAWN_BOXES.set(0);
+    assert!(!has_pasteboard_art(&doc));
+    assert_eq!(DRAWN_BOXES.get(), 1);
+}
+
+#[test]
+fn color_glyph_art_is_measured_even_when_the_cached_box_fits() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+    use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    for (family, font) in [(colr_family(false), colr_font(false)), (colour_bitmap_family(true), colour_bitmap_font(true))] {
+        db.add_font(font.unwrap());
+        let mut doc = Document::new(200.0, 100.0);
+        let style = CharStyle { font_family: family.into(), size: 24.0, ..Default::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(40.0, 60.0), &COLOUR_CHAR.to_string(), style);
+        let layout = vectorcraft_text::laid_out(&t);
+        assert!(layout.glyphs.iter().any(|g| g.colour.is_some() || g.image.is_some()), "{family}");
+        t.cached_bounds = Some(layout.bounds);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+
+        DRAWN_BOXES.set(0);
+        assert!(!has_pasteboard_art(&doc), "{family}");
+        assert_eq!(DRAWN_BOXES.get(), 1, "{family}");
+    }
+}
+
+/// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
+#[test]
+fn oversized_editing_data_is_omitted_with_a_warning() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
+
+    let warning = format!("Editing data was left out: {}", vectorcraft_format::FormatError::TooMuchArt);
+    for (format, params) in [
+        ("pdf", json!({"format": "pdf", "preserveEditing": true})),
+        ("svg", json!({"format": "svg", "preserveEditing": true})),
+        ("eps", json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false})),
+        ("eps", json!({"format": "eps", "includeLinkedFiles": true, "previewFormat": "none", "thumbnails": false})),
+    ] {
+        let out = vectorcraft_format::with_save_node_budget(0, || s.execute("document.serialize", &params)).unwrap();
+        assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(warning.as_str())), "{format}: {}", out["warnings"]);
+        let bytes = match format {
+            "svg" => out["text"].as_str().unwrap().as_bytes().to_vec(),
+            _ => b64(&out),
+        };
+        let opened = load::load_with(&format!("drawing.{format}"), &bytes, &LoadOptions::default()).unwrap();
+        assert!(!opened.restored && !opened.editing_data && !opened.native_editable_eps, "{format}");
+        assert!(opened.doc.art_bounds().is_some(), "{format}");
+        match format {
+            "pdf" => {
+                assert!(vectorcraft_pdf::editing(&bytes).is_none());
+                assert!(!vectorcraft_pdf::has_illustrator_data(&bytes, None));
+            }
+            "svg" => assert!(vectorcraft_svg::editing(std::str::from_utf8(&bytes).unwrap()).is_none()),
+            _ => {
+                let source = vectorcraft_doc::source::Source::Borrowed(&bytes);
+                assert!(!vectorcraft_eps::EpsFile::open(source).unwrap().has_native().unwrap());
+            }
+        }
+    }
+}
+
+/// Save is an error where Export leaves the editing data out: the file at the path stays as it was, and the
+/// document has its unsaved changes.
+#[test]
+fn a_save_whose_editing_data_cannot_be_written_is_an_error() {
+    let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
+    let why = vectorcraft_format::FormatError::TooMuchArt.to_string();
+    for format in ["eps", "pdf", "svg", "svgz"] {
+        let path = tmp(&scratch, &format!("drawing.{format}"));
+        std::fs::write(&path, b"before").unwrap();
+        let params = json!({"path": path, "preserveEditing": true});
+        let error = vectorcraft_format::with_save_node_budget(0, || s.execute("document.save", &params)).unwrap_err();
+        assert!(matches!(&error, EngineError::BadParams { msg, .. } if *msg == why), "{format}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{format}");
+        assert!(s.doc().unwrap().is_dirty(), "{format}");
+    }
+    s.execute("document.save", &json!({"path": tmp(&scratch, "drawing.eps")})).unwrap();
+    assert!(!s.doc().unwrap().is_dirty());
+}
+
 /// `pdf` with `from` replaced by `to` (the same length).
 fn patched(pdf: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());
@@ -53,6 +216,31 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
 
     assert_eq!(open(&mut s, "pasteboard.pdf", &pdf)["restored"], true);
     assert_eq!(s.doc().unwrap().doc.art_bounds(), Some(artwork));
+}
+
+/// A brushed line in a repeat or a symbol instance, near the top edge of the page: art that ends on the
+/// page is not pasteboard art, and art that reaches past the edge is.
+#[test]
+fn a_repeat_and_an_instance_reach_the_pasteboard_where_their_brush_art_does() {
+    use vectorcraft_doc::NodeKind;
+    let cases = [("object.repeat.grid", json!({"rows": 1, "cols": 1})), ("symbol.new", json!({"name": "Nib"}))];
+    // The 3 pt nib paints 1.5 pt on each side of the line.
+    for ((command, params), (y, outside)) in cases.iter().flat_map(|case| [(case, (2.0, false)), (case, (0.5, true))]) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 50, "y1": y, "x2": 150, "y2": y})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+        s.execute(command, params).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let made = doc.layers[0].children().unwrap()[0].as_ref();
+        assert!(matches!(made.kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. }), "{command}");
+        let room = vectorcraft_render::drawn_bounds(doc, made).unwrap();
+        assert!(room.y0 < doc.artboards[0].rect.y0, "{command}: the room for a brush crosses the edge at {y}: {room:?}");
+        assert_eq!(super::pdf::has_pasteboard_art(doc), outside, "{command}: a line at {y}");
+    }
 }
 
 #[test]
@@ -356,7 +544,15 @@ fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
             s.execute("document.save", &p).unwrap();
             let bytes = std::fs::read(&path).unwrap();
             assert_eq!(editing_copy_profile(&bytes), want, "{mode} {options}");
-            assert_eq!(outline(&editing_copy(&bytes)), before, "{mode} {options}");
+            let copy = editing_copy(&bytes);
+            assert_eq!(outline(&copy), before, "{mode} {options}");
+            // The copy opens tagged with the profile it holds. One without a CMYK profile takes the
+            // PDF part's.
+            if mode == "rgb" {
+                assert_eq!(copy.color_profiles.rgb.as_deref(), want.map(|_| name), "{options}");
+            } else if want.is_some() {
+                assert_eq!(copy.color_profiles.cmyk.as_deref(), Some(name), "{options}");
+            }
         }
         let exported = s.execute("document.export", &json!({"format": "ai"})).unwrap();
         assert_eq!(editing_copy_profile(&b64(&exported)), size, "{mode}: on by default");
@@ -400,7 +596,8 @@ fn an_ai_file_opens_from_its_vectorcraft_document_when_the_editing_copy_differs(
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
-    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [id]})).unwrap();
+    // The copy has no setting for a blur in linear light.
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"linear": true}, "ids": [id]})).unwrap();
     let r = s.execute("document.export", &json!({"format": "ai"})).unwrap();
     assert!(r["warnings"].to_string().contains("live effects"), "{r}");
     let bytes = b64(&r);
@@ -522,7 +719,12 @@ fn transparency_clipping_and_opacity_masks_come_back_from_the_editing_copy() {
     let mut arts = vec![];
     before.walk(|n| arts.extend(n.extras().mask.as_ref().map(|m| matches!(m.art.kind, vectorcraft_doc::NodeKind::Path { .. }))));
     assert_eq!(arts, [true]);
-    let want = see_through_outline(&before);
+    // The editing copy keeps each clipping path first, as files do (opening it puts it on top).
+    let want = {
+        let mut first = before.clone();
+        first.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        see_through_outline(&first)
+    };
     for opts in [json!({"format": "ai"}), json!({"format": "ai", "compress": false}), json!({"format": "ai", "pdfCompatible": true})] {
         let bytes = b64(&s.execute("document.export", &opts).unwrap());
         assert_eq!(see_through_outline(&editing_copy(&bytes)), want, "{opts}");

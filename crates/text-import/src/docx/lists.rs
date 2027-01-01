@@ -5,14 +5,22 @@
 //! ([`ParaList`]): a number in Arabic digits, letters, roman numerals or two or three digits with
 //! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
 //! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
-//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes for each chunk of the
+//! document.
 //!
 //! The marker of a level with a picture bullet (`w:lvlPicBulletId`, §17.9.9) is the text that its
 //! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
 //! that text when the picture can't be placed.
 //!
+//! The lists start again in each note, text box, header and footer, and the main text's don't count what
+//! is in one. ECMA-376 doesn't say so. In a `.doc` document a paragraph's number counts those before it in
+//! one such text only (\[MS-DOC\] §2.4.6.4,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/361e48e1-ae56-4b62-a950-01664b2cc006>,
+//! and §2.2.3,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/8d8fece5-bdbc-4258-8457-916540075e3f>).
+//!
 //! The RTF reader (`rtf/lists.rs`) fills [`Lists`] from an RTF file's list tables and counts and
-//! writes its markers with it.
+//! writes its markers with it, and so does the reader of `.doc` documents (`doc/lists.rs`).
 
 use std::collections::HashMap;
 
@@ -20,9 +28,10 @@ use craft_xml::El;
 use vectorcraft_doc::text::{Bullet, LIST_LEVELS, ListCounts, MAX_LIST_START, NumberStyle, ParaList};
 use vectorcraft_doc::{TabAlign, TabStop};
 
+use super::super::limits;
 use super::{MAX_STYLE_ID, NumProps, ParaProps, Reader, RunProps, attr, child, local, on, para_props};
 
-/// The most bytes the list definitions kept from one Word document take, counting every
+/// The most bytes the list definitions kept from one chunk of a Word document take, counting every
 /// definition, number instance and level and their text; the ones after that are ignored.
 const MAX_LISTS: usize = 16 << 20;
 /// The most bytes of a list level's text read, and of the marker written from it.
@@ -50,6 +59,20 @@ pub(crate) enum Legal {
     Before,
     /// Every one (`w:isLgl`).
     All,
+    /// Every one but those in two digits (`fLegal` in a `.doc` document).
+    AllButTwoDigits,
+}
+
+impl Legal {
+    /// Is a number in `format`, the marker's own one or that of a level before it, in Arabic digits?
+    fn in_arabic(self, own: bool, format: Format) -> bool {
+        match self {
+            Legal::No => false,
+            Legal::Before => !own,
+            Legal::All => true,
+            Legal::AllButTwoDigits => format != Format::Number(NumberStyle::TwoDigits),
+        }
+    }
 }
 
 /// A level of a list definition (`w:lvl`).
@@ -112,18 +135,18 @@ pub(crate) struct Lists {
     /// The place in [`Self::nums`] of each `w:numId`.
     num_ids: HashMap<u32, usize>,
     /// The number of the story being read, whose lists count by themselves ([`Self::start_again`],
-    /// [`Self::set_story`]).
+    /// [`Self::set_story`]). Story 0 is the main text.
     story: u32,
-    /// [`Num::started`] and [`Definition::counts`] in the other stories that have counted them, by
-    /// their places and the story.
-    other_started: HashMap<(usize, u32), [bool; LIST_LEVELS]>,
-    other_counts: HashMap<(usize, u32), [Option<u32>; LIST_LEVELS]>,
+    /// While another story is read, [`Num::started`] and [`Definition::counts`] in the main text of
+    /// those that the other story has counted, by their places.
+    main_started: HashMap<usize, [bool; LIST_LEVELS]>,
+    main_counts: HashMap<usize, [Option<u32>; LIST_LEVELS]>,
     /// The bytes `definitions` and `nums` take.
     kept: usize,
     /// What the markers placed changed.
     changed: Changed,
-    /// A list definition, or an instance of one, was past [`MAX_LISTS`] and isn't kept.
-    left_out: bool,
+    /// The budget when the first definition or instance was left out.
+    left_out: Option<usize>,
 }
 
 /// What the text of a marker changed.
@@ -158,11 +181,12 @@ pub(crate) struct Marker {
 }
 
 impl Lists {
-    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`].
+    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`] for each chunk of the file whose
+    /// memory is free.
     pub(crate) fn keep(&mut self, bytes: usize) -> bool {
         let kept = self.kept.saturating_add(bytes);
-        if kept > MAX_LISTS {
-            self.left_out = true;
+        if limits::left_out(kept, MAX_LISTS) {
+            self.left_out.get_or_insert_with(|| limits::allowed(MAX_LISTS));
             return false;
         }
         self.kept = kept;
@@ -171,11 +195,12 @@ impl Lists {
 
     /// Every list starts again at its next paragraph. [`Self::count`] forgets a list's numbers when it
     /// counts one, so this costs the same for any number of lists.
-    pub(super) fn start_again(&mut self) {
+    pub(crate) fn start_again(&mut self) {
         self.story = self.story.saturating_add(1);
     }
 
-    /// Every list goes on where story `story` left it.
+    /// Reads story `story` on: in the main text, story 0, every list goes on where it was, and in
+    /// another one, which hasn't been read before, every list starts again.
     pub(crate) fn set_story(&mut self, story: u32) {
         self.story = story;
     }
@@ -189,21 +214,21 @@ impl Lists {
     /// Takes over what the markers of `other` changed, and that lists of it were left out.
     pub(crate) fn tell_of(&mut self, other: &Lists) {
         self.tell(other.changed);
-        self.left_out |= other.left_out;
+        self.left_out = self.left_out.or(other.left_out);
     }
 
     /// What the markers written changed, and that lists were left out, in the words for `file` ("RTF
     /// file").
     pub(crate) fn warnings(&self, file: &str) -> Vec<String> {
-        let most = MAX_LISTS >> 20;
-        [
+        let mut warnings: Vec<_> = [
             (self.changed.number, format!("the {file}'s list numbers in a format VectorCraft doesn't have were written in Arabic digits")),
             (self.changed.bullet, format!("the {file}'s list bullets from a symbol font that no list bullet is like were placed as dots")),
-            (self.left_out, format!("the {file}'s list definitions past {most} MB were not read, so list numbers and bullets can be missing")),
         ]
         .into_iter()
         .filter_map(|(told, warning)| told.then_some(warning))
-        .collect()
+        .collect();
+        warnings.extend(self.left_out.map(|most| list_limit_warning(file, most)));
+        warnings
     }
 
     /// Adds a list definition with `levels`, and returns its place. None: it is past [`MAX_LISTS`].
@@ -306,10 +331,10 @@ impl Lists {
         let restarts: [bool; LIST_LEVELS] =
             std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
         let n = self.nums.get_mut(num)?;
-        switch_story(&mut n.started, &mut n.story, self.story, &mut self.other_started, num);
+        switch_story(&mut n.started, &mut n.story, self.story, &mut self.main_started, num);
         let starts = n.starts.get(index)?.is_some() && !std::mem::replace(n.started.get_mut(index)?, true);
         let definition = self.definitions.get_mut(n.definition)?;
-        switch_story(&mut definition.counts, &mut definition.story, self.story, &mut self.other_counts, n.definition);
+        switch_story(&mut definition.counts, &mut definition.story, self.story, &mut self.main_counts, n.definition);
         let counts = &mut definition.counts;
         let count = counts.get_mut(index)?;
         let number = match *count {
@@ -363,7 +388,7 @@ impl Lists {
             changed.number = other;
             picture = replaced(&text);
             let style = match level.format {
-                Format::Number(style) if level.legal != Legal::All => style,
+                Format::Number(style) if !level.legal.in_arabic(true, level.format) => style,
                 _ => NumberStyle::Arabic,
             };
             let list = ParaList::numbered(style).starting_at(Some(number));
@@ -394,11 +419,7 @@ impl Lists {
                 // A level's marker holds its own number and those of the levels before it.
                 let Some(l) = (if of == index { Some(level) } else { self.level(num, of) }).filter(|_| of <= index) else { continue };
                 let n = if of == index { number } else { counts.get(of).copied().flatten().unwrap_or_else(|| self.start(num, of)) };
-                let arabic = match level.legal {
-                    Legal::No => false,
-                    Legal::Before => of < index,
-                    Legal::All => true,
-                };
+                let arabic = level.legal.in_arabic(of == index, l.format);
                 match l.format {
                     Format::Number(_) | Format::Other if arabic => (n.to_string(), false),
                     Format::Number(style) => (style.format(n), false),
@@ -418,12 +439,22 @@ impl Lists {
     }
 }
 
+/// The warning for list definitions left out at a budget of `bytes`.
+fn list_limit_warning(file: &str, bytes: usize) -> String {
+    let most = bytes >> 20;
+    format!("the {file}'s list definitions past {most} MB were not read, so list numbers and bullets can be missing")
+}
+
 /// Makes `state`, which the list or list definition at `place` has in story `of`, that of story
-/// `story`. `others` holds those of the other stories; one that isn't there hasn't started.
-fn switch_story<T: Default>(state: &mut T, of: &mut u32, story: u32, others: &mut HashMap<(usize, u32), T>, place: usize) {
-    if *of != story {
-        let own = others.remove(&(place, story)).unwrap_or_default();
-        others.insert((place, std::mem::replace(of, story)), std::mem::replace(state, own));
+/// `story`. `main` keeps those of the main text, story 0; no other story goes on after it has been left.
+fn switch_story<T: Default>(state: &mut T, of: &mut u32, story: u32, main: &mut HashMap<usize, T>, place: usize) {
+    if *of == story {
+        return;
+    }
+    let own = if story == 0 { main.remove(&place).unwrap_or_default() } else { T::default() };
+    let left = std::mem::replace(state, own);
+    if std::mem::replace(of, story) == 0 {
+        main.insert(place, left);
     }
 }
 
@@ -757,9 +788,49 @@ mod tests {
         assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
         assert!(!r.lists.nums.is_empty() && r.lists.nums.len() < many, "{} of {many} instances", r.lists.nums.len());
         assert_eq!(r.lists.nums.iter().map(|n| spare(&n.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
-        let warning = "the Word document's list definitions past 16 MB were not read, so list numbers and bullets can be missing";
-        assert_eq!(r.lists.warnings("Word document"), [warning]);
+        assert_eq!(r.lists.warnings("Word document"), [list_limit_warning("Word document", MAX_LISTS)]);
         assert_eq!(reader(&definition(0)).lists.warnings("Word document"), Vec::<String>::new());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn list_warning_keeps_the_budget_used_before_later_parts() {
+        use super::super::{W, parse, text};
+
+        let xml = format!(r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="0"/></w:numbering>"#, W[0]);
+        let doc = parse(&xml, "word/numbering.xml", "test").unwrap();
+        limits::reading_package(0, || {
+            limits::unpacked("word/numbering.xml", xml.len());
+            let mut r = Reader { lists: Lists { kept: MAX_LISTS, ..Lists::default() }, ..Reader::default() };
+            r.numbering(&doc);
+            assert!(r.lists.definitions.is_empty());
+            limits::unpacked("word/styles.xml", text::MAX_TEXT);
+            assert!(limits::count(MAX_LISTS) > MAX_LISTS);
+            assert_eq!(r.lists.warnings("Word document"), [list_limit_warning("Word document", MAX_LISTS)]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// List definitions past one chunk's are read while there is memory. Without it the document opens
+    /// without them, with the warning of a document of one chunk.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn list_definitions_past_one_chunk_are_left_out_without_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        let read = |free: u64| {
+            with_free(Some(free), None, || {
+                limits::reading(2 * super::super::text::MAX_TEXT as u64, || {
+                    let mut lists = Lists::default();
+                    let kept = [MAX_LISTS, 1].map(|bytes| lists.keep(bytes));
+                    Ok((kept, lists.warnings("Word document")))
+                })
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(read(0), Ok(([true, false], vec![list_limit_warning("Word document", MAX_LISTS)])));
+        assert_eq!(read(1 << 40), Ok(([true, true], vec![])));
     }
 
     #[test]

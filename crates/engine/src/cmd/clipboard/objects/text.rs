@@ -126,7 +126,9 @@ fn unsupported(n: &Node, t: &TextObject) -> Vec<&'static str> {
     add(!t.wrap.is_empty(), needs::TEXT_WRAP);
     add(t.optical_margin || t.system_layout || !t.fractional_widths, needs::TEXT_LAYOUT);
     add(t.file_fonts.is_some(), needs::FILE_FONTS);
-    add(t.source_lines_in_use().is_some(), needs::TEXT_LAYOUT);
+    add(t.source_lines_in_use().is_some() || t.source_spacing_in_use().is_some(), needs::TEXT_LAYOUT);
+    // Pasted type measures its lines by their cap height ([`frame_type`]).
+    add(!t.cap_height_lines && vectorcraft_text::uses_shaped_frame(t), needs::TEXT_LAYOUT);
     add(t.type_path_appearance().is_some(), needs::TYPE_PATH_PAINT);
     add(n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()), needs::CONTAINER_PAINT);
     add(on_path && (t.path_effect != Default::default() || t.path_align != Default::default() || t.path_spacing != 0.0), needs::PATH_TYPE_OPTIONS);
@@ -186,6 +188,9 @@ pub(super) fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static s
     co::Story { text, paragraphs, runs, ..co::Story::default() }
 }
 
+/// Writes the shared story for the frames in `ids`. Returns `None` to keep their separate stories
+/// when a gradient is fitted to a frame's text or the format cannot carry all of the story's styles.
+/// What the unused story added is dropped then, and its room for gradient stops given back.
 pub(super) fn thread_story(w: &mut Writer<'_>, ids: &[vectorcraft_doc::NodeId]) -> Option<co::Story> {
     let frames: Vec<_> = ids.iter().map(|id| crate::cmd::threads::text_of(&w.doc, *id)).collect::<Option<_>>()?;
     let mut first = (**frames.first()?).clone();
@@ -194,7 +199,14 @@ pub(super) fn thread_story(w: &mut Writer<'_>, ids: &[vectorcraft_doc::NodeId]) 
     }
     first.runs = vectorcraft_text::thread::story(&frames);
     first.set_paragraph_styles(vectorcraft_text::thread::story_paras(&frames, &[]));
-    Some(story(w, &first, &mut Vec::new()))
+    let mark = w.mark();
+    let mut own = Vec::new();
+    let joined = story(w, &first, &mut own);
+    if !own.is_empty() {
+        w.drop_since(mark);
+        return None;
+    }
+    Some(joined)
 }
 
 /// The box gradients fitted to the type are drawn in (its layout's bounds in text space), when a
@@ -302,9 +314,9 @@ fn char_attrs(w: &mut Writer<'_>, s: &CharStyle, bounds: Option<Rect>, vertical:
     a.baseline_shift = s.baseline_shift;
     a.horizontal_scale = s.h_scale / 100.0;
     a.vertical_scale = s.v_scale / 100.0;
-    a.fill = w.paint(&s.fill, 1.0, bounds, own);
+    a.fill = w.paint(&s.fill, s.fill_opacity, bounds, own);
     if s.has_stroke() {
-        a.stroke = w.paint(&s.stroke, 1.0, bounds, own);
+        a.stroke = w.paint(&s.stroke, s.stroke_opacity, bounds, own);
         a.stroke_width = s.stroke_width;
     }
     a.underline = s.underline;
@@ -669,7 +681,7 @@ fn frame_type(r: &mut Reader, text: &co::Text) -> TextObject {
         co::Frame::Point { origin } => t.xf = Affine::translate(origin.to_vec2()),
         co::Frame::Area { path } => {
             let (frame, inset) = area_frame(r, path, text.insets);
-            t.kind = TextKind::Area { frame: SubPath::to_geom(&frame) };
+            t.set_new_frame(SubPath::to_geom(&frame));
             t.area = area_options(text, inset);
         }
         co::Frame::OnPath { path, start, end, flip } => {
@@ -809,10 +821,8 @@ fn char_style(r: &mut Reader, a: &co::CharAttrs) -> CharStyle {
     let (mut fill_opacity, mut stroke_opacity) = (1.0, 1.0);
     s.fill = r.paint(&a.fill, &mut fill_opacity, true);
     s.stroke = r.paint(&a.stroke, &mut stroke_opacity, true);
-    if fill_opacity < 1.0 || (stroke_opacity < 1.0 && !s.stroke.is_none()) {
-        // Characters' paints have no opacity of their own.
-        r.report.drop_feature(Feature::Opacity);
-    }
+    s.fill_opacity = fill_opacity;
+    s.stroke_opacity = stroke_opacity;
     s.stroke_width = a.stroke_width;
     s.keep_stroke_in_range();
     s.underline = a.underline;

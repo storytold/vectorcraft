@@ -19,7 +19,9 @@ mod tests {
         }
         let opaque = blob([200, 60, 40, 255], 16);
         let transparent = blob([0, 255, 0, 127], 16);
-        assert!(opaque.grid_samples_with_profile(1, 1).unwrap().1.is_none(), "the fixture is untagged");
+        assert!(opaque.grid_samples_with_profile(1, 1).unwrap().1.is_none(), "the fixture has no profile");
+        // Marked as sRGB, so that a document with another profile shows the same colors.
+        let data = |image: &ImageBlob| vectorcraft_format::base64_encode(&vectorcraft_render::encode::png::with_srgb(image.bytes.to_vec()));
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
@@ -28,8 +30,7 @@ mod tests {
                 s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
                 s.execute("edit.assignProfile", &json!({"rgb": profile})).unwrap();
                 for (name, image) in [("opaque.png", &opaque), ("transparent.png", &transparent)] {
-                    s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&image.bytes), "link": false}))
-                        .unwrap();
+                    s.execute("file.place", &json!({"name": name, "dataBase64": data(image), "link": false})).unwrap();
                 }
                 assert_eq!(cms::active_settings().rgb, profile);
                 if profile == cms::PROPHOTO_RGB {
@@ -50,11 +51,17 @@ mod tests {
 
     #[test]
     fn image_theme_preserves_tagged_working_rgb() {
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_tagged_working_rgb") {
+            return;
+        }
         image_theme_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
     }
 
     #[test]
     fn image_theme_uses_displayed_colors_of_other_rgb_profiles() {
+        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_uses_displayed_colors_of_other_rgb_profiles") {
+            return;
+        }
         image_theme_tagged_rgb(vectorcraft_color::cms::SRGB);
         image_theme_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
     }
@@ -63,9 +70,6 @@ mod tests {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
-        if !crate::tests::in_own_process("cmd::recolor::tests::image_theme_preserves_tagged_working_rgb") {
-            return;
-        }
         let [r, g, b] = TAGGED_INK;
         let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
         cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {

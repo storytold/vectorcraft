@@ -1,10 +1,14 @@
 //! Gradient defs: text gradients span the laid-out text, stroke gradients the stroked area,
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
-use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_svg::{ExportOptions, export, import};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
+use vectorcraft_color::{
+    Color, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint, Swatch,
+};
+use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask, PatternDef, Symbol, TextObject};
+use vectorcraft_svg::{ExportOptions, base64_encode, export, import};
+use vectorcraft_testkit::raster::{channel_diff, render_artboard};
 
 fn black_to_white() -> GradientPaint {
     GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
@@ -16,6 +20,24 @@ fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
     for n in nodes(&mut d) {
         d.insert(Some(l), usize::MAX, n).unwrap();
     }
+    d
+}
+
+/// A page filled with a gradient of `kind` from the spot ink "Warm" to `to`, "Cool" (a spot ink) or
+/// "Plain" (a process color), in a document of `mode`.
+fn from_warm_ink(kind: GradientKind, to: &str, mode: ColorMode, midpoint: f32) -> Document {
+    let mut d = Document::new_with_mode(120.0, 80.0, mode);
+    let color = |rgb: Color, cmyk: Color| if mode == ColorMode::Cmyk { cmyk } else { rgb };
+    let warm = color(Color::rgb8(240, 90, 0), Color::cmyk(0.0, 0.7, 1.0, 0.0));
+    let cool = color(Color::rgb8(16, 32, 96), Color::cmyk(1.0, 0.8, 0.0, 0.4));
+    for (name, color, spot) in [("Warm", warm, true), ("Cool", cool, true), ("Plain", cool, false)] {
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot });
+    }
+    let stop = |at, color, name: &str| GradientStop { swatch: Some(name.into()), midpoint, ..GradientStop::new(at, color) };
+    let g = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::new(kind, vec![stop(0.0, warm, "Warm"), stop(1.0, cool, to)]) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let page = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 80.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), 0, page).unwrap();
     d
 }
 
@@ -77,6 +99,417 @@ fn identical_gradients_share_a_def_named_after_the_swatch() {
     assert_eq!(svg.matches("<linearGradient").count(), 2, "{svg}");
     assert_eq!(svg.matches("url(#Night_Fade)").count(), 3, "{svg}");
     assert!(svg.contains("id=\"Night_Fade-2\""), "{svg}");
+}
+
+/// The colors of two spot inks printed over each other lie on a curve, which SVG follows with stops.
+#[test]
+fn a_gradient_between_two_spot_inks_looks_as_on_the_canvas() {
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+            for midpoint in [0.5, 0.8] {
+                let d = from_warm_ink(kind, "Cool", mode, midpoint);
+                let svg = export(&d, &ExportOptions::default());
+                assert!(!svg.contains("<image"), "{mode:?} {kind:?}: {svg}");
+                let (canvas, written) = (render_artboard(&d), render_artboard(&import(&svg).unwrap()));
+                // Away from the edges, the center and a conic gradient's seam.
+                for (x, y) in (4..56).step_by(4).chain(64..118).flat_map(|x| [(x, 12), (x, 30), (x, 66)]) {
+                    let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+                    assert!(channel_diff(want, got) <= 6, "{mode:?} {kind:?} at midpoint {midpoint}: {got:?} at {x}, {y}, not {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A gradient along a stroke with corners is written as slices, whose ends show the overprint too.
+#[test]
+fn a_gradient_along_a_stroke_between_two_spot_inks_looks_as_on_the_canvas() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let paint = d.layers[0].children().unwrap()[0].appearance.fill_paint();
+    let mut look = Appearance::basic(Paint::None, paint, 10.0);
+    look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let corners = [(10.0, 20.0), (40.0, 60.0), (80.0, 60.0), (110.0, 20.0)].map(|(x, y)| Point::new(x, y));
+    let line = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, false)), look);
+    d.insert(d.default_layer(), usize::MAX, line).unwrap();
+    let (canvas, written) = (render_artboard(&d), render_artboard(&import(&export(&d, &ExportOptions::default())).unwrap()));
+    for side in corners.windows(2) {
+        for way in [0.3, 0.5, 0.7] {
+            let p = side[0].lerp(side[1], way);
+            let (x, y) = (p.x as u32, p.y as u32);
+            let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+            assert!(channel_diff(want, got) <= 6, "{got:?} at {x}, {y}, not {want:?}");
+        }
+    }
+}
+
+/// A pattern or symbol whose gradient mixes two spot inks, or an ink and a process color, is defined
+/// twice in a CMYK document when it is used inside and outside an opacity mask, and once in an RGB
+/// document, where both look alike.
+#[test]
+fn a_definition_with_mixed_inks_serves_a_mask_or_the_page() {
+    for (mode, to, expected) in
+        [(ColorMode::Cmyk, "Cool", 2), (ColorMode::Cmyk, "Plain", 2), (ColorMode::Rgb, "Cool", 1), (ColorMode::Rgb, "Plain", 1)]
+    {
+        for (tag, name) in [("<pattern ", "Tile"), ("<symbol ", "Mark")] {
+            let mut d = from_warm_ink(GradientKind::Linear, to, mode, 0.5);
+            let art = d.layers[0].children().unwrap()[0].clone();
+            d.remove(art.id).unwrap();
+            let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+            let user = if name == "Tile" {
+                let mut def = PatternDef::new(name, vec![art]);
+                def.tile = page;
+                d.patterns.push(def);
+                let paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+                Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(paint, Paint::None, 0.0))
+            } else {
+                d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+            };
+            let mut on_page = user.clone();
+            on_page.id = d.alloc_id();
+            d.insert(d.default_layer(), usize::MAX, on_page).unwrap();
+            let masked = masked_by(&mut d, page, user);
+            d.insert(d.default_layer(), usize::MAX, masked).unwrap();
+            let svg = export(&d, &ExportOptions::default());
+            assert_eq!(svg.matches(tag).count(), expected, "{mode:?} to {to}, {name}: {svg}");
+        }
+    }
+}
+
+/// Ink stops closer than six decimal places still have distinct written offsets.
+#[test]
+fn very_close_spot_ink_stops_keep_their_offsets_apart() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let Paint::Gradient(mut g) = d.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient") };
+    (g.gradient.stops[0].offset, g.gradient.stops[1].offset) = (0.100_000_1, 0.100_000_4);
+    d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(g));
+    let svg = export(&d, &ExportOptions::default());
+    let offsets: Vec<f64> = svg.split("<stop offset=\"").skip(1).map(|s| s.split('"').next().unwrap().parse().unwrap()).collect();
+    assert!(offsets.len() > 2 && offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+}
+
+/// A CMYK document writes the whole ramp in its inks' colors. A midpoint outside the two inks still
+/// reads back as a midpoint where the inks there show as a straight mix of display colors.
+#[test]
+fn a_midpoint_beside_two_spot_inks_comes_back() {
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut d = from_warm_ink(GradientKind::Linear, "Cool", mode, 0.5);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let Paint::Gradient(mut g) = d.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient") };
+        g.gradient.midpoints = MidpointCurve::default();
+        (g.gradient.stops[1].offset, g.gradient.stops[1].midpoint) = (0.5, 0.7);
+        // The inks to white would need stops of their own in a CMYK document, and a fade doesn't.
+        let last = if mode == ColorMode::Cmyk {
+            GradientStop { opacity: 0.4, ..GradientStop::new(1.0, g.gradient.stops[1].color) }
+        } else {
+            GradientStop::new(1.0, Color::WHITE)
+        };
+        g.gradient.stops.push(last);
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(g));
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("data-vc-midpoint=\"0.7\"").count(), 1, "{mode:?}: {svg}");
+        let back = import(&svg).unwrap();
+        let Paint::Gradient(read) = back.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+        let stops = &read.gradient.stops;
+        let beside = &stops[stops.len() - 2];
+        assert!((beside.offset - 0.5).abs() < 1e-4 && (beside.midpoint - 0.7).abs() < 1e-4, "{mode:?}: {beside:?}");
+    }
+}
+
+/// So does a midpoint between an ink and a global process swatch, whose colors mix as plain ones do.
+#[test]
+fn a_midpoint_between_an_ink_and_a_process_swatch_comes_back() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let process = Color::rgb(0.2, 0.7, 0.3);
+    d.swatches.push(Swatch { name: "Leaf".into(), paint: Paint::solid(process), global: true, spot: false });
+    let id = d.layers[0].children().unwrap()[0].id;
+    let Paint::Gradient(mut g) = d.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient") };
+    g.gradient.midpoints = MidpointCurve::default();
+    (g.gradient.stops[1].offset, g.gradient.stops[1].midpoint) = (0.5, 0.7);
+    g.gradient.stops.push(GradientStop { swatch: Some("Leaf".into()), ..GradientStop::new(1.0, process) });
+    d.node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(g));
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("data-vc-midpoint=\"0.7\"").count(), 1, "{svg}");
+}
+
+/// A CMYK document with the RGB spot inks "Ember" and "Harbor", and a gradient of `kind` between them
+/// over the page.
+fn rgb_inks_in_cmyk(kind: GradientKind, dither: bool) -> (Document, Paint) {
+    let mut d = Document::new_with_mode(120.0, 80.0, ColorMode::Cmyk);
+    let stops = [("Ember", 0.0, Color::rgb8(255, 0, 0)), ("Harbor", 1.0, Color::rgb8(0, 160, 255))].map(|(name, at, color)| {
+        assert!(d.swatch(name).is_none(), "a link to {name} finds the default swatch first");
+        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) }
+    });
+    let mut g = GradientPaint::new(Gradient { dither, ..Gradient::new(kind, stops.to_vec()) });
+    g.contour = (kind == GradientKind::Contour).then_some(ContourGradient { distance: 40.0, ..Default::default() });
+    (d, Paint::Gradient(Box::new(g)))
+}
+
+/// A rectangle over `area` of the page.
+fn area(d: &mut Document, area: Rect, fill: Paint) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// A black rectangle over `at`, with `art` as its opacity mask.
+fn masked_by(d: &mut Document, at: Rect, art: Node) -> Node {
+    let mut n = area(d, at, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    n
+}
+
+/// Asserts that the SVG of `d`, opened again, looks as `d` does in the middle rows.
+fn assert_as_on_canvas(d: &Document, what: &str) {
+    let svg = export(d, &ExportOptions::default());
+    let (canvas, written) = (render_artboard(d), render_artboard(&import(&svg).unwrap()));
+    for (x, y) in (4..54).step_by(5).chain((66..118).step_by(5)).flat_map(|x| [(x, 14), (x, 30), (x, 66)]) {
+        let (want, got) = (canvas.pixel(x, y), written.pixel(x, y));
+        assert!(channel_diff(want, got) <= 8, "{what}: {got:?} at {x}, {y}, not {want:?}");
+    }
+}
+
+/// The stops for two inks whose own stops lie close together are written apart.
+#[test]
+fn stops_between_close_spot_inks_keep_places_of_their_own() {
+    let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let look = &mut d.node_mut(id).unwrap().appearance;
+    let Paint::Gradient(mut g) = look.fill_paint() else { panic!("a gradient") };
+    (g.gradient.stops[0].offset, g.gradient.stops[1].offset) = (0.5, 0.5001);
+    *look = Appearance::basic(Paint::Gradient(g), Paint::None, 0.0).into();
+    let svg = export(&d, &ExportOptions::default());
+    let offsets: Vec<f64> = svg.split("<stop offset=\"").skip(1).map(|s| s.split('"').next().unwrap().parse().unwrap()).collect();
+    assert!(offsets.len() > 3 && offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+    // The gradient's own stops keep their places and colors.
+    assert_eq!((offsets.first(), offsets.last()), (Some(&0.5), Some(&0.5001)));
+    assert!(svg.contains("offset=\"0.5\" stop-color=\"#f05a00\"") && svg.contains("offset=\"0.5001\" stop-color=\"#102060\""), "{svg}");
+}
+
+/// The canvas takes an opacity mask from the colors on screen, so two spot inks in its art mix in them
+/// in a CMYK document too, and in inks again after it.
+#[test]
+fn two_spot_inks_in_the_mask_of_a_cmyk_document_mix_on_screen() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    for (kind, dither) in [
+        (GradientKind::Linear, false),
+        (GradientKind::Radial, false),
+        (GradientKind::Conic, false),
+        (GradientKind::Diamond, false),
+        (GradientKind::Linear, true),
+        (GradientKind::Contour, false),
+    ] {
+        let (mut d, paint) = rgb_inks_in_cmyk(kind, dither);
+        let art = area(&mut d, page, paint);
+        let masked = masked_by(&mut d, page, art);
+        d.insert(d.default_layer(), 0, masked).unwrap();
+        assert_as_on_canvas(&d, &format!("{kind:?}, dither {dither}"));
+    }
+    let (mut d, paint) = rgb_inks_in_cmyk(GradientKind::Linear, false);
+    let mut look = Appearance::basic(Paint::None, paint.clone(), 80.0);
+    look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let corners = [(0.0, 40.0), (40.0, 40.0), (120.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    let line = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&corners, false)), look);
+    let masked = masked_by(&mut d, page, line);
+    d.insert(d.default_layer(), 0, masked).unwrap();
+    assert_as_on_canvas(&d, "along a stroke");
+}
+
+/// A pattern tile and a symbol that mix two spot inks are written once for mask art and once for
+/// other art, whichever comes first.
+#[test]
+fn a_tile_or_symbol_in_a_mask_and_outside_it_has_the_colors_of_each() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    let (left, right) = (Rect::new(0.0, 0.0, 60.0, 80.0), Rect::new(60.0, 0.0, 120.0, 80.0));
+    for symbol in [false, true] {
+        for mask_first in [false, true] {
+            let (mut d, paint) = rgb_inks_in_cmyk(GradientKind::Linear, false);
+            let art = std::sync::Arc::new(area(&mut d, page, paint));
+            if symbol {
+                d.symbols.push(Symbol { dynamic: false, name: "Fade".into(), art });
+            } else {
+                d.patterns.push(PatternDef::new("Fade", vec![art]));
+            }
+            let show = |d: &mut Document, at: Rect| {
+                if symbol {
+                    let xf = Affine::scale_non_uniform(at.width() / page.width(), 1.0);
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Fade".into(), xf })
+                } else {
+                    area(d, at, pattern_paint("Fade"))
+                }
+            };
+            let plain = show(&mut d, left);
+            let mask = show(&mut d, page);
+            let masked = masked_by(&mut d, right, mask);
+            let nodes = if mask_first { [masked, plain] } else { [plain, masked] };
+            for n in nodes {
+                d.insert(d.default_layer(), usize::MAX, n).unwrap();
+            }
+            assert_as_on_canvas(&d, &format!("symbol {symbol}, mask first {mask_first}"));
+        }
+    }
+}
+
+/// The tints of an ink defined in RGB go to white otherwise in mask art of a CMYK document than on the
+/// page, so a tile with them is written for each, whichever comes first.
+#[test]
+fn a_tile_with_the_tints_of_an_rgb_ink_serves_a_mask_or_the_page() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    for mask_first in [false, true] {
+        let mut d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Cmyk, 0.5);
+        let art = d.layers[0].children().unwrap()[0].clone();
+        d.remove(art.id).unwrap();
+        assert!(d.set_tint_source("Warm", Color::rgb8(240, 90, 0)));
+        let Paint::Gradient(mut g) = art.appearance.fill_paint() else { panic!("a gradient") };
+        g.gradient.stops[1] = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        assert!(d.source_stops(&mut g.gradient));
+        let tile = area(&mut d, page, Paint::Gradient(g));
+        d.patterns.push(PatternDef::new("Fade", vec![tile.into()]));
+        let plain = area(&mut d, page, pattern_paint("Fade"));
+        let mask = area(&mut d, page, pattern_paint("Fade"));
+        let masked = masked_by(&mut d, page, mask);
+        for n in if mask_first { [masked, plain] } else { [plain, masked] } {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<pattern ").count(), 2, "mask first {mask_first}: {svg}");
+    }
+}
+
+/// A CMYK document with a gradient of `kind` through `stops` over the page.
+fn cmyk_page(kind: GradientKind, stops: Vec<GradientStop>, change: impl FnOnce(&mut GradientPaint)) -> Document {
+    let mut d = Document::new_with_mode(120.0, 80.0, ColorMode::Cmyk);
+    let mut g = GradientPaint::new(Gradient::new(kind, stops));
+    change(&mut g);
+    let page = area(&mut d, Rect::new(0.0, 0.0, 120.0, 80.0), Paint::Gradient(Box::new(g)));
+    d.insert(d.default_layer(), 0, page).unwrap();
+    d
+}
+
+const ORANGE: Color = Color::Cmyk { c: 0.0, m: 0.7, y: 1.0, k: 0.0 };
+const GREEN: Color = Color::Cmyk { c: 0.8, m: 0.0, y: 0.9, k: 0.2 };
+const PAPER: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+
+/// The canvas of a CMYK document mixes the inks of any two colors, which SVG follows with stops.
+#[test]
+fn a_gradient_in_a_cmyk_document_looks_as_on_the_canvas() {
+    let rich = Color::cmyk(0.6, 0.5, 0.4, 1.0);
+    let pairs = [
+        ("process", ORANGE, GREEN),
+        ("to white", GREEN, PAPER),
+        ("a tint", ORANGE, Color::cmyk(0.0, 0.14, 0.2, 0.0)),
+        ("gray", Color::gray(0.1), Color::gray(0.9)),
+        ("rich black", rich, PAPER),
+        ("RGB", ORANGE, Color::rgb8(40, 90, 160)),
+    ];
+    for (what, from, to) in pairs {
+        for midpoint in [0.5, 0.8] {
+            for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+                let stops = vec![GradientStop { midpoint, ..GradientStop::new(0.0, from) }, GradientStop::new(1.0, to)];
+                assert_as_on_canvas(&cmyk_page(kind, stops, |_| ()), &format!("{what}, {kind:?}, midpoint {midpoint}"));
+            }
+        }
+    }
+    // The middle, where a mix of the display colors is farthest off.
+    let d = cmyk_page(GradientKind::Linear, vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, GREEN)], |_| ());
+    let (canvas, written) = (render_artboard(&d), render_artboard(&import(&export(&d, &ExportOptions::default())).unwrap()));
+    for x in 40..80 {
+        let (want, got) = (canvas.pixel(x, 40), written.pixel(x, 40));
+        assert!(channel_diff(want, got) <= 3, "{got:?} at {x}, not {want:?}");
+    }
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
+        assert_as_on_canvas(&from_warm_ink(kind, "Plain", ColorMode::Cmyk, 0.5), &format!("an ink to a process color, {kind:?}"));
+    }
+}
+
+/// So do the gradients that are written as images: other methods, dither and contour gradients.
+#[test]
+fn an_image_of_a_gradient_in_a_cmyk_document_looks_as_on_the_canvas() {
+    let ends = || vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, GREEN)];
+    for method in [GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        assert_as_on_canvas(&cmyk_page(GradientKind::Linear, ends(), |g| g.gradient.method = method), &format!("{method:?}"));
+    }
+    assert_as_on_canvas(&cmyk_page(GradientKind::Radial, ends(), |g| g.gradient.dither = true), "dither");
+    let contour = |g: &mut GradientPaint| g.contour = Some(ContourGradient { distance: 40.0, ..Default::default() });
+    assert_as_on_canvas(&cmyk_page(GradientKind::Contour, ends(), contour), "contour");
+}
+
+/// A gradient along or across a stroke mixes the inks within each of its slices.
+#[test]
+fn a_stroke_gradient_in_a_cmyk_document_looks_as_on_the_canvas() {
+    use vectorcraft_doc::StrokeGradientMode::{Across, Along};
+    for mode in [Along, Across] {
+        for (inks, midpoint) in [("Plain", 0.5), ("Plain", 0.8), ("Cool", 0.5)] {
+            let mut d = from_warm_ink(GradientKind::Linear, inks, ColorMode::Cmyk, midpoint);
+            let id = d.layers[0].children().unwrap()[0].id;
+            let paint = d.node(id).unwrap().appearance.fill_paint();
+            d.remove(id).unwrap();
+            let mut look = Appearance::basic(Paint::None, paint, 80.0);
+            look.stroke_mut().unwrap().gradient_mode = mode;
+            let ends = [Point::new(0.0, 40.0), Point::new(120.0, 40.0)];
+            let line = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&ends, false)), look);
+            d.insert(d.default_layer(), 0, line).unwrap();
+            assert_as_on_canvas(&d, &format!("{mode:?} to {inks}, midpoint {midpoint}"));
+        }
+    }
+}
+
+/// The canvas takes an opacity mask from the colors on screen, so its gradients keep their two stops.
+#[test]
+fn a_gradient_in_the_mask_of_a_cmyk_document_mixes_on_screen() {
+    let page = Rect::new(0.0, 0.0, 120.0, 80.0);
+    let stops = vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, PAPER)];
+    let mut d = Document::new_with_mode(120.0, 80.0, ColorMode::Cmyk);
+    let art = area(&mut d, page, Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let masked = masked_by(&mut d, page, art);
+    d.insert(d.default_layer(), 0, masked).unwrap();
+    assert_eq!(export(&d, &ExportOptions::default()).matches("<stop ").count(), 2);
+}
+
+/// Inks that show as a straight mix of display colors need no stops, and a midpoint between them comes
+/// back. An RGB document mixes display colors, whatever model its colors are in.
+#[test]
+fn a_straight_mix_of_inks_keeps_its_stops_and_midpoint() {
+    let near = Color::cmyk(0.0, 0.66, 0.95, 0.0);
+    let mut rgb = cmyk_page(GradientKind::Linear, vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, GREEN)], |_| ());
+    rgb.color_mode = ColorMode::Rgb;
+    assert_eq!(export(&rgb, &ExportOptions::default()).matches("<stop ").count(), 2);
+    let stops = vec![GradientStop { midpoint: 0.7, ..GradientStop::new(0.0, ORANGE) }, GradientStop::new(1.0, near)];
+    let svg = export(&cmyk_page(GradientKind::Linear, stops, |_| ()), &ExportOptions::default());
+    assert!(svg.matches("<stop ").count() == 3 && svg.contains("data-vc-midpoint=\"0.7\""), "{svg}");
+}
+
+/// A fade of one RGB color has another color in the inks of a CMYK document, but needs no stops for them, so
+/// its midpoint comes back.
+#[test]
+fn a_midpoint_between_recolored_stops_comes_back() {
+    let bright = Color::rgb(0.0, 1.0, 0.0);
+    let stops =
+        vec![GradientStop { midpoint: 0.7, ..GradientStop::new(0.0, bright) }, GradientStop { opacity: 0.4, ..GradientStop::new(1.0, bright) }];
+    let svg = export(&cmyk_page(GradientKind::Linear, stops, |_| ()), &ExportOptions::default());
+    assert!(!svg.contains("stop-color=\"#00ff00\""), "in the color of the inks: {svg}");
+    assert_eq!((svg.matches("<stop ").count(), svg.matches("data-vc-midpoint=\"0.7\"").count()), (3, 1), "{svg}");
+    let back = import(&svg).unwrap();
+    let Paint::Gradient(read) = back.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    assert_eq!(read.gradient.stops.len(), 2);
+    assert!((read.gradient.stops[0].midpoint - 0.7).abs() < 1e-4, "{:?}", read.gradient.stops);
+}
+
+/// The curve gets the stops that it needs, not all those the canvas draws with, and an even mix gets none.
+#[test]
+fn a_gradient_from_a_spot_ink_has_few_stops() {
+    let stops = |to: &str| export(&from_warm_ink(GradientKind::Linear, to, ColorMode::Rgb, 0.5), &ExportOptions::default()).matches("<stop ").count();
+    let d = from_warm_ink(GradientKind::Linear, "Cool", ColorMode::Rgb, 0.5);
+    let Paint::Gradient(g) = d.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    let drawn = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap().stops.len();
+    assert!((3..=drawn * 2 / 3).contains(&stops("Cool")), "{} stops, the canvas draws {drawn}", stops("Cool"));
+    assert_eq!(stops("Plain"), 2);
+    let ends = vec![GradientStop::new(0.0, ORANGE), GradientStop::new(1.0, GREEN)];
+    let d = cmyk_page(GradientKind::Linear, ends, |_| ());
+    let Paint::Gradient(g) = d.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    let drawn = vectorcraft_doc::inks::ink_ramp(&d, &g.gradient).unwrap().stops.len();
+    let in_inks = export(&d, &ExportOptions::default()).matches("<stop ").count();
+    assert!((3..=drawn * 2 / 3).contains(&in_inks), "{in_inks} stops between two process colors, the inks' curve has {drawn}");
 }
 
 #[test]
@@ -538,6 +971,147 @@ fn linear_rgb_inherits_cascades_and_holds_for_every_user() {
     assert!(counts[..3].iter().all(|&n| n > 2), "{counts:?}");
     assert_eq!(counts[3], 2, "{counts:?}");
     assert!(counts[4] > 2, "{counts:?}");
+}
+
+/// Two viewports of one width and another height, and two of another width.
+const VIEWPORTS: [[(u32, u32); 2]; 2] = [[(200, 100), (200, 200)], [(200, 100), (400, 100)]];
+
+/// The gradients of the fill and the stroke of a rectangle in each of the two `viewports`, painted with a
+/// gradient of the kind `tag` that has percentages of the viewport, the attributes `attrs` and `stops`.
+fn in_viewports(viewports: [(u32, u32); 2], tag: &str, attrs: &str, stops: &str) -> Vec<Gradient> {
+    let shown = viewports.map(|(w, h)| {
+        format!(r##"<svg width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="url(#g)" stroke="url(#g)" stroke-width="4"/></svg>"##)
+    });
+    let gradient = format!(r#"<{tag} id="g" gradientUnits="userSpaceOnUse" y1="50%" y2="50%" {attrs}>{stops}</{tag}>"#);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><defs>{gradient}</defs>{}</svg>"#, shown.concat());
+    let mut found = vec![];
+    import(&svg).unwrap().walk(|n| {
+        for paint in [n.appearance.fill_paint(), n.appearance.stroke_paint()] {
+            if let Paint::Gradient(g) = paint {
+                found.push(g.gradient);
+            }
+        }
+    });
+    found
+}
+
+/// A gradient with percentages of the viewport mixes in linear light in each viewport it is used in, also
+/// where its lengths are others.
+#[test]
+fn a_linear_rgb_gradient_mixes_in_linear_light_in_every_viewport() {
+    let stops = r#"<stop stop-color="black"/><stop offset="1" stop-color="white"/>"#;
+    for viewports in VIEWPORTS {
+        for tag in ["linearGradient", "radialGradient"] {
+            let read = in_viewports(viewports, tag, r#"color-interpolation="linearRGB""#, stops);
+            let middles: Vec<f32> = read.iter().map(|g| g.sample(0.5).0.to_rgb()[0] * 255.0).collect();
+            assert_eq!(middles.len(), 4, "{tag} {viewports:?}");
+            assert!(middles.iter().all(|m| (m - 188.0).abs() < 1.0), "{tag} {viewports:?}: {middles:?}");
+        }
+    }
+}
+
+/// A moved midpoint comes back in each viewport its gradient is used in.
+#[test]
+fn a_midpoint_comes_back_in_every_viewport() {
+    let stops =
+        r##"<stop stop-color="#000"/><stop offset="0.25" stop-color="#808080" data-vc-midpoint="0.25"/><stop offset="1" stop-color="#fff"/>"##;
+    for viewports in VIEWPORTS {
+        for tag in ["linearGradient", "radialGradient"] {
+            let read = in_viewports(viewports, tag, "", stops);
+            let read: Vec<Vec<_>> = read.iter().map(|g| g.stops.iter().map(|s| (s.offset, s.midpoint)).collect()).collect();
+            assert_eq!(read, vec![vec![(0.0, 0.25), (1.0, 0.5)]; 4], "{tag} {viewports:?}");
+        }
+    }
+}
+
+/// A gradient mixes as its own element says, also where usvg gives it another id, and where another
+/// gradient has its stops or its id.
+#[test]
+fn each_gradient_mixes_as_its_own_element_says() {
+    const LINEAR: &str = r#"color-interpolation="linearRGB""#;
+    const LIME: &str = r#"<stop offset="1" stop-color="lime"/>"#;
+    let gradient = |id: &str, attrs: &str| format!(r#"<linearGradient id="{id}" {attrs}><stop stop-color="red"/>{LIME}</linearGradient>"#);
+    // `b` has the stops of `a`.
+    let linked = |attrs: &str| format!(r##"<linearGradient id="b" href="#a" gradientUnits="userSpaceOnUse" {LINEAR} {attrs}/>"##);
+    let rect = |id: &str| format!(r##"<rect width="20" height="20" fill="url(#{id})"/>"##);
+    let image = |body: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">{body}</svg>"#);
+        format!(r#"<image width="20" height="20" href="data:image/svg+xml;base64,{}"/>"#, base64_encode(svg.as_bytes()))
+    };
+    // usvg makes the paint of a `<use>` first, and no object in its tree has that one.
+    let shown = |id: &str| {
+        format!(r##"<defs><svg id="s"><rect width="20" height="20"/></svg></defs><use href="#s" width="20" height="20" fill="url(#{id})"/>"##)
+    };
+    let used = |attrs: &str, stops: &str| {
+        format!(r#"<linearGradient id="g" gradientUnits="userSpaceOnUse" {LINEAR} {attrs}>{stops}{LIME}</linearGradient>{}"#, shown("g"))
+    };
+    let used_red = used("", r#"<stop stop-color="red"/>"#);
+    let unused = |stops: &str| format!(r#"<linearGradient id="unused"><stop stop-color="red"/>{stops}</linearGradient>"#);
+    let (a, b) = (rect("a"), rect("b"));
+    // `art` in two viewports.
+    let twice = |art: &str| format!(r#"<svg width="100" height="20">{art}</svg><svg width="200" height="20">{art}</svg>"#);
+    let both = twice(&b);
+    let boxed = gradient("a", "");
+    let moved_b = r##"<rect x="30" width="20" height="20" fill="url(#b)"/>"##;
+    let pixels = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="100""#);
+    let centered = gradient("a", r#"gradientUnits="userSpaceOnUse" x2="50" transform-origin="center""#);
+    let through_radial = format!(r##"<radialGradient id="m" href="#a"/><linearGradient id="b" href="#m" gradientUnits="userSpaceOnUse" {LINEAR}/>"##);
+    let context = r##"<defs><g id="t"><rect width="20" height="20" fill="context-fill"/></g></defs><use href="#t" fill="url(#b)"/>"##;
+    let (plain, light) = (gradient("g", "") + &rect("g"), gradient("g", LINEAR) + &rect("g"));
+    let document = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{body}</svg>"#);
+    // Halfway from red to lime, linear light has more of both.
+    let is_light = |g: &Gradient| g.sample(0.5).0.to_rgb()[0] > 0.6;
+    for (body, want) in [
+        (used_red.clone(), vec![true]),
+        // The other gradient has one more color, another offset or another opacity.
+        (used_red.clone() + &unused(&format!(r#"<stop offset="0.5" stop-color="blue"/>{LIME}"#)), vec![true]),
+        (used_red.clone() + &unused(r#"<stop offset="75%" stop-color="lime"/>"#), vec![true]),
+        (used_red.clone() + &unused(r#"<stop offset="1" stop-color="lime" stop-opacity="50%"/>"#), vec![true]),
+        (format!(r#"<g stop-color="red">{}</g>"#, used(r#"stop-color="inherit""#, r#"<stop stop-color="inherit"/>"#)), vec![true]),
+        (used(r#"stop-opacity="73.2%""#, r##"<stop stop-color="#ff000080" stop-opacity="inherit"/>"##), vec![true]),
+        (used("", r#"<stop style="stop-color:currentColor" color="red"/>"#), vec![true]),
+        (
+            "<style>stop{color:red!important}</style>".to_string() + &used("", r#"<stop style="stop-color:currentColor;color:blue!important"/>"#),
+            vec![true],
+        ),
+        // usvg leaves out the blue stop, and moves the second red one a little.
+        (used("", r#"<stop stop-color="red"/><stop stop-color="blue"/><stop stop-color="red"/>"#), vec![true]),
+        // usvg moves the third stop up to the second, and the second one down a little.
+        (used("", r#"<stop stop-color="red"/><stop offset="0.9" stop-color="lime"/><stop offset="0.65" stop-color="lime"/>"#), vec![true]),
+        (boxed.clone() + &linked("") + &a + &a + &both, vec![false, false, true, true]),
+        // In the second viewport `b` has the lengths of `a`.
+        (pixels.clone() + &linked(r#"x2="50%""#) + &a + &both, vec![false, true, true]),
+        // The gradients of the first two objects look the same, and the first one has a made-up id.
+        (gradient("a", LINEAR) + r##"<linearGradient id="b" href="#a"/>"## + &b + &a + moved_b, vec![false, true, false]),
+        // The gradient of the first object could be one of `b` too, by its lengths and transform.
+        (boxed.clone() + &linked("") + r##"<rect width="1" height="1" fill="url(#a)"/>"## + &a + &b, vec![false, false, true]),
+        (boxed + &linked("") + &shown("a") + &b, vec![false, true]),
+        (pixels.clone() + &linked("") + &shown("b"), vec![true]),
+        (pixels.clone() + &through_radial + &a + &both, vec![false, true, true]),
+        // usvg makes another one of the same length for the second viewport, or for an object in a `<use>`.
+        (centered + &linked("") + &twice(&format!("{a}{b}")), vec![false, true, false, true]),
+        (pixels.clone() + &linked(r#"x2="50" transform-origin="center""#) + &both, vec![true, true]),
+        (pixels + &linked(r#"x2="50""#) + &a + context, vec![false, true]),
+        // An SVG image has gradients of its own.
+        (light.clone() + &image(&plain), vec![true, false]),
+        (plain.clone() + &image(&light), vec![false, true]),
+        (used_red + &image(&plain), vec![true, false]),
+    ] {
+        let mixed: Vec<bool> = imported_gradients(&document(&body)).iter().map(is_light).collect();
+        assert_eq!(mixed, want, "{body}");
+    }
+    // So does the image in each copy of a pattern, which usvg fits to the box of each object.
+    let pattern = format!(r#"<pattern id="p" width="1" height="1">{}</pattern>"#, image(&light));
+    let d = import(&document(&(pattern + &rect("p") + &rect("p")))).unwrap();
+    let mut mixed = vec![];
+    for art in d.patterns.iter().flat_map(|p| &p.art) {
+        art.walk(&mut |n: &Node| {
+            if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                mixed.push(is_light(&g.gradient));
+            }
+        });
+    }
+    assert_eq!(mixed, [true, true]);
 }
 
 /// The fill of the first object `body` imports to.

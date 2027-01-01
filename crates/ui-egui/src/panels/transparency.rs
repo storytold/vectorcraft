@@ -4,7 +4,6 @@
 //! neutral → off) and Opacity & Mask Define Knockout Shape; the menu's Page Isolated Blending and
 //! Page Knockout Group.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::EditPolicy;
@@ -31,7 +30,7 @@ use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, OpacityMask};
+use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
@@ -98,20 +97,42 @@ pub(crate) struct MaskKey {
     own_mask: bool,
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<MaskKey>::in_context(ctx, "vc-mask-thumbs", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The mask row's pictures, rendered as jobs so a drag never waits for them.
 pub(crate) struct MaskThumbs<'a> {
     doc: &'a Arc<Document>,
     revision: u64,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
+    /// What the pictures show besides the document ([`super::picture_key`]).
+    pictures: u64,
+}
+
+impl<'a> MaskThumbs<'a> {
+    /// The pictures of `doc` at `revision`, as they are drawn now.
+    fn new(doc: &'a Arc<Document>, revision: u64) -> Self {
+        Self { doc, revision, trim: trim_key(), pictures: super::picture_key() }
+    }
 }
 
 thread_local! {
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
-/// The picture of `obj` (without its mask) or of its mask's art, `px` on a side; `None` when there is nothing to draw.
-fn thumb_image(doc: &Arc<Document>, obj: &Node, own_mask: bool, px: u32, bg: Option<[u8; 4]>) -> Option<egui::ColorImage> {
+/// The picture of `obj` (without its mask) or of its mask's art, `px` on a side, drawn with `opts`
+/// ([`super::layers::thumb_options`]); `None` when there is nothing to draw.
+fn thumb_image(
+    doc: &Arc<Document>,
+    obj: &Node,
+    own_mask: bool,
+    px: u32,
+    bg: Option<[u8; 4]>,
+    opts: &vectorcraft_render::RenderOptions,
+) -> Option<egui::ColorImage> {
     let bare;
     let n: &Node = if own_mask {
         &obj.extras().mask.as_deref()?.art
@@ -125,21 +146,24 @@ fn thumb_image(doc: &Arc<Document>, obj: &Node, own_mask: bool, px: u32, bg: Opt
     } else {
         obj
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words_with(doc, n, px.max(8), bg, &super::layers::thumb_options()))?;
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words_with(doc, n, px.max(8), bg, opts))?;
     Some(crate::canvas::color_image_owned(img))
 }
 
 impl ThumbSource<MaskKey> for MaskThumbs<'_> {
     fn revision(&self, key: &MaskKey, _: &ThumbRequest) -> Revision {
-        Revision::of(&(self.revision, key.node, key.bg, key.own_mask, self.trim))
+        Revision::of(&(self.revision, key.node, key.bg, key.own_mask, self.trim, self.pictures))
     }
 
     fn render(&self, key: &MaskKey, request: &ThumbRequest) -> ThumbRender {
         let Some(obj) = super::layers::node_arc(self.doc, key.node) else { return ThumbRender::Blank };
         let (doc, px, bg, own_mask) = (self.doc.clone(), request.side, key.bg, key.own_mask);
         let trim = self.trim & 1 != 0;
+        // The job shows colors and pure black as they were when the picture was asked for.
+        let (opts, cms) = (super::layers::thumb_options(), vectorcraft_color::cms::active());
         let job: ThumbJob = Box::new(move |_| {
-            let img = with_trim_inner_lobes(trim, || thumb_image(&doc, &obj, own_mask, px, bg));
+            let draw = || thumb_image(&doc, &obj, own_mask, px, bg, &opts);
+            let img = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
             Ok(img.map_or(LoadedPicture::Blank, LoadedPicture::Image))
         });
         let _: Option<LoadFailure> = None;
@@ -177,7 +201,7 @@ fn mask_row(
     object: bool,
 ) -> Vec<CollectionEvent<(), RowEvent>> {
     let Some(st) = app.session.active() else { return vec![] };
-    let source = MaskThumbs { doc: &st.doc, revision: st.revision, trim: trim_key() };
+    let source = MaskThumbs::new(&st.doc, st.revision);
     let source = crate::ink_retry::InkRetry::new(ui.ctx(), "vc-mask-thumbs", &source);
     let store = Thumbnails::<MaskKey>::in_context(ui.ctx(), "vc-mask-thumbs", ThumbnailOptions::new());
     let request = mask_thumb_request(ui);
@@ -227,12 +251,13 @@ fn mask_row(
         row.thumb_target(if editing { ThumbTarget::Extra(0) } else { ThumbTarget::First })
     };
     let keys = [()];
-    List::<()>::new(tl!("Opacity mask thumbnails"))
-        .select(SelectMode::None)
-        .natural_height(true)
-        .enabled(object)
-        .show_items(ui, &keyed(&keys, |_| ()), &mut |_, _| row())
-        .events
+    let out = List::<()>::new(tl!("Opacity mask thumbnails")).select(SelectMode::None).natural_height(true).enabled(object).show_items(
+        ui,
+        &keyed(&keys, |_| ()),
+        &mut |_, _| row(),
+    );
+    crate::graphics::note_drawing(ui.ctx(), out.response.id);
+    out.events
 }
 
 /// Applies the edits of an Opacity field in percent to what [`super::transparency_target`] names: the art shows each
@@ -316,6 +341,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let button = Button::new(label).enabled(enabled).tooltip(tl!("Select the art (and, on top of it, the mask object)")).show(ui);
             if button.clicked() {
                 cmds.push((if mask.is_some() { "transparency.releaseOpacityMask" } else { "transparency.makeOpacityMask" }, json!({})));
+            }
+            let one_unmasked_bitmap = n.as_ref().is_some_and(|node| {
+                matches!(&node.kind, NodeKind::Image(_))
+                    && app.session.active().is_some_and(|st| matches!(st.selection.subjects(), [id] if *id == node.id))
+            });
+            if mask.is_none() && one_unmasked_bitmap {
+                let gradient = Button::new(tl!("Gradient Mask"))
+                    .enabled(object && can_make)
+                    .tooltip(tl!("Create an editable opacity gradient over the bitmap"))
+                    .show(ui);
+                if gradient.clicked() {
+                    cmds.push(("transparency.makeOpacityMask", json!({"gradient": true})));
+                }
             }
             let with_mask = object && mask.is_some();
             Checkbox::new(Bind::bound(&mut clip)).label(tl!("Clip")).enabled(with_mask).show(ui);
@@ -468,6 +506,35 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/panels/transparency/tests.rs");
+
+    /// Closing a document drops its opacity mask picture and preserves the open document's picture.
+    #[test]
+    fn mask_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<MaskKey>::in_context(&ctx, "vc-mask-thumbs", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let rect = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+            let id = rect["id"].clone();
+            run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [id]}));
+            run_cmd(&mut app, "transparency.stopEditingOpacityMask", json!({}));
+            let key = MaskKey { uid: app.session.active().unwrap().uid, node: NodeId(id.as_u64().unwrap()), bg: None, own_mask: true };
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key.clone(), revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
 
     /// A member's mask thumbnail and menu stay on the member while opacity follows the compound.
     #[test]
@@ -679,9 +746,11 @@ mod tests {
         let mut bare = (*n).clone();
         bare.extras_mut().mask = None;
         let doc = app.session.active().unwrap().doc.clone();
-        let without = thumb_image(&doc, &n, false, 44, None).expect("the object draws");
-        assert!(without == thumb_image(&doc, &bare, false, 44, None).expect("the bare object draws"), "the object without its mask");
-        assert!(without != thumb_image(&doc, &n, true, 44, None).expect("the mask draws"), "the mask changes the drawing");
+        let opts = super::super::layers::thumb_options();
+        let drawn = |n: &Node, own_mask| thumb_image(&doc, n, own_mask, 44, None, &opts);
+        let without = drawn(&n, false).expect("the object draws");
+        assert!(without == drawn(&bare, false).expect("the bare object draws"), "the object without its mask");
+        assert!(without != drawn(&n, true).expect("the mask draws"), "the mask changes the drawing");
         // An edit and its Undo: the state follows the document.
         run_cmd(&mut app, "transparency.set", json!({"opacity": 40}));
         let (info, edited) = state(&mut app);
@@ -695,6 +764,31 @@ mod tests {
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
     }
 
+    /// The object's thumbnail shows pure CMYK black as the canvas does.
+    #[test]
+    fn the_object_thumbnail_follows_the_black_on_screen() {
+        use crate::testing::black_on_screen;
+        if !crate::testing::in_own_process("panels::transparency::tests::the_object_thumbnail_follows_the_black_on_screen") {
+            return;
+        }
+        let doc = Arc::new(black_on_screen::page());
+        let node = doc.layers[0].children().unwrap()[0].id;
+        let (key, request) = (MaskKey { uid: 1, node, bg: None, own_mask: false }, ThumbRequest::for_cell(20.0, 1.0));
+        black_on_screen::assert_followed(|| {
+            let source = MaskThumbs::new(&doc, 1);
+            (source.revision(&key, &request), source.render(&key, &request))
+        });
+    }
+
+    /// The object's thumbnail shows its colors as in the color settings in force when it was asked for.
+    #[test]
+    fn the_object_thumbnail_keeps_its_color_settings() {
+        crate::testing::black_on_screen::assert_colors_kept(|doc| {
+            let node = doc.layers[0].children().unwrap()[0].id;
+            MaskThumbs::new(doc, 1).render(&MaskKey { uid: 1, node, bg: None, own_mask: false }, &ThumbRequest::for_cell(20.0, 1.0))
+        });
+    }
+
     /// The object and mask thumbnails, on a background or none, hold the pixels they were rendered into.
     #[test]
     fn object_and_mask_thumbnails_are_handed_to_their_images_without_a_copy() {
@@ -705,10 +799,11 @@ mod tests {
         run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
         let n = state(&mut app).1.expect("the masked object");
         let doc = app.session.active().unwrap().doc.clone();
+        let opts = super::super::layers::thumb_options();
         for own_mask in [false, true] {
             for bg in [None, Some([255; 4])] {
                 crate::canvas::clear_handed_over();
-                let image = thumb_image(&doc, &n, own_mask, 44, bg).expect("the thumbnail draws");
+                let image = thumb_image(&doc, &n, own_mask, 44, bg, &opts).expect("the thumbnail draws");
                 crate::canvas::assert_handed_over(&image, &format!("mask {own_mask}, background {bg:?}"));
             }
         }

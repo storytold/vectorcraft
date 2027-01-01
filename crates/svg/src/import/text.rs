@@ -5,10 +5,10 @@
 //! `<text>` element with a placeholder `<g>` that carries the element's id, transform, conditional
 //! attributes, opacity, blending, clip, mask and filter. The group holds a rectangle over the text's
 //! bounds (id `{prefix}{i}`, filled with colour `i` so it is still found inside `<use>` instances,
-//! where usvg drops ids), followed by one rectangle per `url(#…)` paint, painted with it. usvg then
-//! keeps the text's z-order, parent groups, clips, masks and `<use>` instances, and resolves its
-//! gradients and patterns in the text's user space; the importer swaps each placeholder for the
-//! [`PendingText`] it stands for.
+//! where usvg drops ids), followed by one rectangle per `url(#…)` paint with id `{prefix}paint-{i}-{k}`.
+//! usvg keeps the text's z-order, parent groups, clips, masks and `<use>` instances and resolves its
+//! gradients and patterns in the text's user space. The importer swaps each placeholder for its
+//! [`PendingText`].
 //!
 //! usvg accepts only shapes, `<text>` and `<use>` as the children of a `<clipPath>`, so a `<text>`
 //! there (and a `<use>` there that shows one) becomes a placeholder path instead, which the importer
@@ -45,14 +45,18 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::setup::LANGUAGES;
 use vectorcraft_doc::{CharStyle, Dash, GlyphForm, Justify, LineCap, LineJoin, ParaDirection, ParaStyle, StrokeLayer, TextKind, TextObject, TextRun};
-use vectorcraft_text::{FontDb, FontMatch, OtFeatures, PositionedGlyph, TextLayout, css_style_name, ligatures_suppressed_by, spacing_scale};
+use vectorcraft_text::{
+    FontDb, FontMatch, LayoutOptions, OtFeatures, PositionedGlyph, TextLayout, css_style_name, ligatures_suppressed_by, spacing_scale,
+};
 
 pub(super) use copies::needs_inline_styles;
 
+use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
+use crate::chunks::{self, Past};
 use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -120,11 +124,15 @@ struct ExportedFace {
     italic: bool,
 }
 
+/// Longest name of a font family or style read, in bytes: every character of a text holds a copy of
+/// the names of its font.
+const MAX_FAMILY_BYTES: usize = 1024;
+
 /// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
 const MAX_FACE_LEN: usize = 4096;
 
 /// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
-/// one longer than [`MAX_FACE_LEN`].
+/// one longer than [`MAX_FACE_LEN`] or with a string longer than [`MAX_FAMILY_BYTES`].
 fn exported_face(v: &str) -> Option<ExportedFace> {
     if v.len() > MAX_FACE_LEN {
         return None;
@@ -143,7 +151,7 @@ fn exported_face(v: &str) -> Option<ExportedFace> {
         return None;
     }
     let face = ExportedFace { first, family, style, weight, italic };
-    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+    [&face.first, &face.family, &face.style].iter().all(|s| (1..=MAX_FAMILY_BYTES).contains(&s.len())).then_some(face)
 }
 
 /// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
@@ -181,22 +189,26 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 /// and style are its, unless the first name is one of another installed family. A PostScript name
 /// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
 /// the first name isn't installed and the family is, they are the family and the style its
-/// PostScript name gives. `None` when the first is empty.
+/// PostScript name gives. Names longer than [`MAX_FAMILY_BYTES`] are left out of the list. `None` when
+/// the first of the others is empty or there is none.
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
-    let mut families = Vec::new();
+    let mut families: Vec<String> = Vec::new();
     let mut rest = v;
+    // The first four names, those left out as too long among them: every element that inherits the
+    // list reads it again.
     for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
-                families.push(name);
+                families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES));
                 let Some(next) = tail.strip_prefix(',') else { break };
                 rest = next;
                 continue;
             }
         }
         let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
-        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let name = name.trim().trim_matches(['\'', '"']);
+        families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES).map(str::to_string));
         let Some(next) = next else { break };
         rest = next;
     }
@@ -328,8 +340,8 @@ fn is_font_style(v: &str) -> bool {
 }
 
 /// Whether CSS reads `v` as a value of `property`. Only `font-size`, `font-weight`, `font-style`,
-/// `font-feature-settings`, `font-variation-settings` and `font-optical-sizing` are checked: any value of
-/// another property is taken to be one.
+/// `font-feature-settings`, `font-variation-settings`, `font-optical-sizing`, `fill-opacity` and
+/// `stroke-opacity` are checked: any value of another property is taken to be one.
 pub(super) fn is_value(property: &str, v: &str) -> bool {
     let is_own = match property {
         "font-size" => is_font_size(v.trim()),
@@ -338,6 +350,7 @@ pub(super) fn is_value(property: &str, v: &str) -> bool {
         "font-feature-settings" => feature_settings(v).is_some(),
         "font-variation-settings" => variation_settings(v).is_some(),
         "font-optical-sizing" => optical_sizing(v).is_some(),
+        "fill-opacity" | "stroke-opacity" => paint_opacity(v).is_some(),
         _ => return true,
     };
     is_own || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
@@ -410,7 +423,8 @@ fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<Str
 /// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]). The
+/// caller reads `kern`, which gives manual kerning.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
@@ -439,8 +453,23 @@ fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String
     }
 }
 
-fn solid(c: svgtypes::Color) -> Paint {
-    Paint::solid(Color::rgb8(c.red, c.green, c.blue))
+/// The paint of color `c` in a fill or stroke of `opacity`, and that opacity with the color's own alpha.
+fn solid(c: svgtypes::Color, opacity: f32) -> (Paint, Option<String>, f32) {
+    (Paint::solid(Color::rgb8(c.red, c.green, c.blue)), None, opacity * (f32::from(c.alpha) / 255.0))
+}
+
+/// An SVG paint opacity is a unitless number or percentage. Invalid values leave inheritance intact.
+fn paint_opacity(value: &str) -> Option<f32> {
+    if value.trim().eq_ignore_ascii_case("initial") {
+        return Some(1.0);
+    }
+    let length = svgtypes::Length::from_str(value.trim()).ok()?;
+    let amount = match length.unit {
+        svgtypes::LengthUnit::None => length.number,
+        svgtypes::LengthUnit::Percent => length.number / 100.0,
+        _ => return None,
+    };
+    amount.is_finite().then(|| amount.clamp(0.0, 1.0) as f32)
 }
 
 fn parse_transform(s: Option<&str>) -> Affine {
@@ -813,7 +842,7 @@ fn replaced<'s>(
 
 /// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
 /// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
-fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+pub(super) fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
     let values = depth::in_double_quotes(svg);
     if values.is_empty() {
         return;
@@ -970,28 +999,55 @@ struct Instances {
     /// `None` where the text's own slot serves.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
-    /// [`MAX_INSTANCE_WORK`].
+    /// [`Instances::most`].
     work: usize,
+    /// Why no more [`Instances::work`] is done: `None` while more may fit.
+    past: Option<Past>,
 }
 
-/// The most [`Instances::work`] done for the texts of all `<use>` elements together (the file is
-/// untrusted). Past it, a `<use>` shows its text with the text's own properties.
+/// The most [`Instances::work`] done for the texts of all `<use>` elements together, for each chunk of the
+/// drawing being imported (the file is untrusted). Past it, a `<use>` shows its text with the text's own
+/// properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
+/// About the most bytes that a text built for a `<use>` takes for each unit of [`Instances::work`]: a character
+/// has a style of its own while the text is built, and may have another in a list of runs that grows.
+const INSTANCE_BYTES: u64 = 4 << 10;
+
+/// The warning about the texts that aren't built for a `<use>` because there isn't the memory for them.
+const NO_ROOM_FOR_INSTANCES: &str =
+    "there isn't enough memory for more text shown through <use> elements: the rest show their text without the properties the <use> passes on";
+
 impl Instances {
-    /// Whether `work` more fits in [`MAX_INSTANCE_WORK`]. Once some doesn't, nothing more does, and
-    /// `warnings` says what that leaves out.
+    /// The most [`Instances::work`] in the drawing being imported.
+    fn most() -> usize {
+        chunks::count(MAX_INSTANCE_WORK)
+    }
+
+    /// Whether `work` more fits in [`Instances::most`], and past the limit of one chunk in the free memory.
+    /// Once some doesn't, nothing more does, and `warnings` says what that leaves out.
     fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
-        let total = self.work.saturating_add(work);
-        if self.work < MAX_INSTANCE_WORK && total <= MAX_INSTANCE_WORK {
-            self.work = total;
-            return true;
-        }
-        self.work = MAX_INSTANCE_WORK;
-        let w = format!(
-            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            MAX_INSTANCE_WORK >> 10
-        );
+        let (total, most) = (self.work.saturating_add(work), Self::most());
+        let past = if self.work < most {
+            match chunks::fits(total as u64, MAX_INSTANCE_WORK as u64, (work as u64).saturating_mul(INSTANCE_BYTES)) {
+                Ok(()) => {
+                    self.work = total;
+                    return true;
+                }
+                Err(past) => past,
+            }
+        } else {
+            self.past.unwrap_or(Past::Limit)
+        };
+        self.work = most;
+        self.past = Some(past);
+        let w = match past {
+            Past::Memory => NO_ROOM_FOR_INSTANCES.to_owned(),
+            Past::Limit => format!(
+                "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
+                most >> 10
+            ),
+        };
         if !warnings.contains(&w) {
             warnings.push(w);
         }
@@ -1037,7 +1093,7 @@ fn instance_slot(
         return slot.unwrap_or(shared);
     }
     let label = text_label(style_t);
-    let work = if inst.work < MAX_INSTANCE_WORK {
+    let work = if inst.work < Instances::most() {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
             .descendants()
@@ -1143,17 +1199,6 @@ const IDENTITY: &str = "matrix(1 0 0 1 0 0)";
 /// prepass has written in SVG syntax), else its `transform` attribute; empty when it has none.
 fn own_transform(css: &Styles, n: XNode) -> String {
     css.own(n, "transform").filter(|v| !v.eq_ignore_ascii_case("none")).unwrap_or_default()
-}
-
-/// Each id of `doc` with the first element that has it (a reference goes to that one, as in usvg).
-fn first_ids<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
-    let mut ids = HashMap::new();
-    for n in doc.descendants() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    ids
 }
 
 /// The properties of clip path content that the placeholder of text `t` keeps, as a `style` value:
@@ -1264,10 +1309,12 @@ fn placeholder(
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
-    const REST: &str = "stroke:none;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
+    // The character style carries fill opacity. The paths only identify text or resolve paint servers.
+    const REST: &str = "stroke:none;fill-opacity:1;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
     let _ = write!(out, "<{q}path id=\"{prefix}{index}\" style=\"fill:#{:06x};{REST}\" d=\"{d}\"/>", index & 0xff_ffff);
-    for p in paints {
-        let _ = write!(out, "<{q}path style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
+    // Match the main path's ID presence for author rules. The paint prefix cannot parse as a slot.
+    for (k, p) in paints.iter().enumerate() {
+        let _ = write!(out, "<{q}path id=\"{prefix}paint-{index}-{k}\" style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
     }
     let _ = write!(out, "</{q}g>");
 }
@@ -1610,18 +1657,20 @@ impl Ctx {
         w
     }
 
-    /// A fill or stroke: a ready paint, or a `url(#…)` paint for usvg to resolve.
-    fn paint(&self, n: XNode, prop: &str) -> (Paint, Option<String>) {
+    /// A fill or stroke and its opacity, 1 for no paint. usvg resolves any `url(#…)` paint separately.
+    fn paint(&self, n: XNode, prop: &str, opacity_prop: &str) -> (Paint, Option<String>, f32) {
+        let opacity = self.lineage(n).find_map(|a| self.css.own_as(a, opacity_prop, paint_opacity)).unwrap_or(1.0);
         let initial = if prop == "fill" { Paint::solid(Color::BLACK) } else { Paint::None };
-        let Some(v) = self.prop(n, prop) else { return (initial, None) };
+        let Some(v) = self.prop(n, prop) else { return (initial, None, opacity) };
         match svgtypes::Paint::from_str(&v) {
-            Ok(svgtypes::Paint::None) => (Paint::None, None),
-            Ok(svgtypes::Paint::Color(c)) => (solid(c), None),
-            Ok(svgtypes::Paint::CurrentColor) => {
-                (self.prop(n, "color").and_then(|c| svgtypes::Color::from_str(&c).ok()).map_or(Paint::solid(Color::BLACK), solid), None)
-            }
-            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v)),
-            _ => (initial, None),
+            Ok(svgtypes::Paint::None) => (Paint::None, None, 1.0),
+            Ok(svgtypes::Paint::Color(c)) => solid(c, opacity),
+            Ok(svgtypes::Paint::CurrentColor) => self
+                .prop(n, "color")
+                .and_then(|c| svgtypes::Color::from_str(&c).ok())
+                .map_or((Paint::solid(Color::BLACK), None, opacity), |c| solid(c, opacity)),
+            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v), opacity),
+            _ => (initial, None, opacity),
         }
     }
 
@@ -1657,11 +1706,13 @@ impl Ctx {
             (st.font_family, st.font_style) = (family, style);
         }
         self.set_optical_size(n, &mut st);
-        let (fill, mut fill_url) = self.paint(n, "fill");
+        let (fill, mut fill_url, fill_opacity) = self.paint(n, "fill", "fill-opacity");
         st.fill = fill;
-        let (stroke, mut stroke_url) = self.paint(n, "stroke");
+        st.fill_opacity = fill_opacity;
+        let (stroke, mut stroke_url, stroke_opacity) = self.paint(n, "stroke", "stroke-opacity");
         if !stroke.is_none() || stroke_url.is_some() {
             st.stroke = stroke;
+            st.stroke_opacity = stroke_opacity;
             st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, size)).unwrap_or(1.0);
             st.stroke_cap = match self.prop(n, "stroke-linecap").as_deref() {
                 Some("round") => LineCap::Round,
@@ -1691,19 +1742,21 @@ impl Ctx {
             st.kerning = Some(v / size * 1000.0);
         }
         // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
-        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited. A `kern` of
+        // `font-feature-settings` takes precedence over it
+        // (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
         let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
             "none" => Some(false),
             "auto" | "normal" | "initial" => Some(true),
             _ => None,
         };
-        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        let settings = self.lineage(n).find_map(own).unwrap_or_default();
+        let kern = settings.get("kern").map(|v| *v != 0).or_else(|| self.lineage(n).find_map(font_kerning));
+        if st.kerning.is_none() && kern == Some(false) {
             st.kerning = Some(0.0);
         }
-        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
-        if let Some(settings) = self.lineage(n).find_map(own) {
-            set_features(&mut st, &settings, || all_capitals(n));
-        }
+        set_features(&mut st, &settings, || all_capitals(n));
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");
@@ -1722,6 +1775,7 @@ impl Ctx {
         st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
+            (st.fill_opacity, st.stroke_opacity) = (1.0, 1.0);
         }
         let word_spacing = self.prop(n, "word-spacing").and_then(|v| self.length(&v, size, size)).unwrap_or(0.0);
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;
@@ -2435,6 +2489,13 @@ impl Ctx {
                 }
                 None => TextKind::OnPath { path, start, end: None },
             };
+            // Glyphs whose middle lies before the path's start are not drawn, and the spacing that
+            // keeps turned glyphs in place moves that middle.
+            let before = matches!(obj.kind, TextKind::OnPath { start, .. } if start < 0.0);
+            let straight = matches!(bp.elements(), [kurbo::PathEl::MoveTo(_), kurbo::PathEl::LineTo(_)]);
+            if !vertical && (before || !straight) && cells.iter().any(|c| c.style.rotation != 0.0) {
+                warnings.push(format!("{label}: rotated text on this textPath may shift from its original positions"));
+            }
             obj.xf = Affine::IDENTITY;
         } else if vertical {
             // Type on a vertical path: dy is extra advance, dx shifts across the column.
@@ -2476,7 +2537,7 @@ impl Ctx {
                 }
                 rest = pieces
                     .map(|mut p| {
-                        let servers = finish(&mut p.obj, &p.cells, &p.breaks, p.paras, &pin, p.placed);
+                        let servers = finish(&mut p.obj, &mut p.cells, &p.breaks, p.paras, &pin, p.placed);
                         (p.obj, servers)
                     })
                     .collect();
@@ -2486,9 +2547,11 @@ impl Ctx {
                 ));
             }
         }
-        let servers = finish(&mut obj, &cells, &breaks, para_styles, &pin, placed);
+        let servers = finish(&mut obj, &mut cells, &breaks, para_styles, &pin, placed);
         // The placeholder covers the text (laid out when a paint server needs its bounding box).
-        let bounds = |o: &TextObject| if paints.is_empty() { o.bounds() } else { Some(o.xf.transform_rect_bbox(measure(o).bounds)) };
+        let bounds = |o: &TextObject| {
+            if paints.is_empty() { o.bounds() } else { Some(o.xf.transform_rect_bbox(vectorcraft_text::layout(FontDb::global(), o).bounds)) }
+        };
         let b = rest.iter().filter_map(|(o, _)| bounds(o)).fold(bounds(&obj), |all, b| Some(all.map_or(b, |a| a.union(b)))).unwrap_or_default();
         let marker = Rect::new(b.x0, b.y0, b.x1.max(b.x0 + 1.0), b.y1.max(b.y0 + 1.0));
         let name = t.attribute("id").unwrap_or("").to_string();
@@ -2614,7 +2677,7 @@ fn place(
 ) -> (Vec<Break>, Vec<ParaStyle>, Vec<usize>) {
     let mut breaks = vec![];
     let mut para_styles = vec![];
-    let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], y[0].unwrap_or(0.0) + dy[0]);
+    let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], line_y(&cells[0], y[0], y[0].unwrap_or(0.0) + dy[0], dy_moves_lines(x, y, dy)));
     let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, drop, anchor_of, pin, origin.x, &mut breaks, ys);
     obj.para.justify = justify;
     obj.xf = Affine::translate((finite(left), finite(origin.y + drop[0])));
@@ -2638,18 +2701,31 @@ fn place(
     (breaks, para_styles, unplaced)
 }
 
+/// Does `dy` move the lines of the text? It does when a character with an x of its own has a `dy`
+/// and no y, or goes back to the first character's position.
+fn dy_moves_lines(x: &[Option<f64>], y: &[Option<f64>], dy: &[f64]) -> bool {
+    (1..x.len()).any(|i| x[i].is_some() && dy[i] != 0.0 && (y[i].is_none() || (x[i] == x[0] && y[i] == y[0])))
+}
+
+/// The baseline that a character drawn at `pen` gives its line. A turned character's own `y` is
+/// that baseline, and its `dy` (its turn and baseline shift) moves only the character, unless
+/// `by_dy` ([`dy_moves_lines`]).
+fn line_y(cell: &Cell, y: Option<f64>, pen: f64, by_dy: bool) -> f64 {
+    y.filter(|_| cell.style.rotation != 0.0 && !by_dy && pen.is_finite()).unwrap_or(pen)
+}
+
 /// Gives `obj` the runs of `cells` with `breaks`, its paragraph styles and its paragraph
 /// directions; returns the paint indices of its runs. `placed`: its characters are placed on their
 /// own ([`places_characters`]), so [`lines`] put each line where a reader draws it.
 fn finish(
     obj: &mut TextObject,
-    cells: &[Cell],
+    cells: &mut [Cell],
     breaks: &[Break],
     para_styles: Vec<ParaStyle>,
     pin: &dyn Fn(&mut TextObject),
     placed: bool,
 ) -> Vec<Key> {
-    let (runs, servers) = assemble(cells, breaks).0;
+    let ((runs, mut servers), bytes) = assemble(cells, breaks);
     obj.runs = runs;
     if !para_styles.is_empty() {
         obj.set_paragraph_styles(para_styles);
@@ -2658,7 +2734,139 @@ fn finish(
     if !placed {
         keep_reader_anchors(obj);
     }
+    if !obj.vertical && cells.iter().any(|c| c.style.rotation != 0.0) {
+        restore_turns(obj, cells, breaks, &bytes);
+        (obj.runs, servers) = assemble(cells, breaks).0;
+    }
     servers
+}
+
+/// Match the reader's drawn cluster origins.
+fn restore_turns(obj: &mut TextObject, cells: &mut [Cell], breaks: &[Break], bytes: &[usize]) {
+    let on_path = matches!(obj.kind, TextKind::OnPath { .. });
+    let mut point = TextObject { kind: TextKind::Point, ..obj.clone() };
+    if on_path {
+        point.edit_paras(None, |p| p.justify = Justify::Left);
+    }
+    let reference = measure(&point);
+    let targets: HashMap<usize, Point> = reference.glyphs.iter().filter(|g| g.len > 0).rev().map(|g| (g.byte, g.xf * Point::ZERO)).collect();
+    let cell_at: HashMap<usize, usize> = bytes.iter().copied().enumerate().map(|(i, b)| (b, i)).collect();
+    let plain = point.plain_text();
+    let mut styles = point.paragraph_styles();
+    for pass in 0..4 {
+        if pass > 0 {
+            point.runs = assemble(cells, breaks).0.0;
+        }
+        let turned = vectorcraft_text::layout(FontDb::global(), &point);
+        let mut worst = 0.0f64;
+        let (mut para, mut counted) = (0, 0);
+        for (now, want) in turned.lines.iter().zip(&reference.lines) {
+            para += plain.get(counted..now.start).unwrap_or_default().matches('\n').count();
+            counted = now.start;
+            let style = styles.get_mut(para);
+            let glyphs = &turned.glyphs[now.glyph_start..now.glyph_end];
+            let total = |gs: &[PositionedGlyph]| gs.iter().map(|g| g.advance).sum::<f64>();
+            let width = total(&reference.glyphs[want.glyph_start..want.glyph_end]) - total(glyphs);
+            let anchor = style.as_deref().map_or(0.0, |p| match p.justify {
+                Justify::Center => 0.5,
+                Justify::Right => 1.0,
+                _ => 0.0,
+            });
+            let mut previous: Option<(&PositionedGlyph, Range<usize>, f64)> = None;
+            let mut indent = 0.0;
+            for cluster in glyphs.chunk_by(|a, b| a.byte == b.byte && (a.len == 0) == (b.len == 0)) {
+                let Some(g) = cluster.first() else { continue };
+                let (Some(&i), Some(&target)) = (cell_at.get(&g.byte), targets.get(&g.byte)) else { continue };
+                // A soft hyphen takes no spacing, so the character before it takes the correction.
+                if g.len == 0 || plain.get(g.byte..).is_some_and(|rest| rest.starts_with(['\u{ad}', '\u{2028}'])) {
+                    continue;
+                }
+                let source = i..bytes.partition_point(|&b| b < g.byte + g.len);
+                let miss = target - g.xf * Point::ZERO;
+                let dx = finite(miss.x);
+                let dy = finite(miss.y);
+                worst = worst.max(dx.hypot(dy));
+                if dy.abs() > 1e-9 {
+                    for cell in &mut cells[source.clone()] {
+                        cell.style.baseline_shift = finite(cell.style.baseline_shift - dy);
+                    }
+                }
+                if let Some((p, prior, last_dx)) = previous.as_ref() {
+                    let gap = dx - *last_dx;
+                    if !p.rtl {
+                        add_turn_kern(&mut cells[prior.clone()], gap);
+                    } else if g.rtl {
+                        add_turn_kern(&mut cells[source.clone()], gap);
+                    } else if vectorcraft_text::edit::starts_line(&plain, p.byte) {
+                        add_turn_before(&mut cells[prior.clone()], gap);
+                    } else if vectorcraft_text::edit::starts_line(&plain, g.byte) {
+                        add_turn_before(&mut cells[source.clone()], gap);
+                    } else {
+                        // Tracking moves the gap at the right edge of the right-to-left glyph.
+                        add_turn_tracking(&mut cells[prior.clone()], gap);
+                    }
+                } else {
+                    let start = dx + anchor * width;
+                    if g.rtl {
+                        add_turn_kern(&mut cells[source.clone()], start);
+                    } else if vectorcraft_text::edit::starts_line(&plain, g.byte) {
+                        add_turn_before(&mut cells[source.clone()], start);
+                    } else if !on_path {
+                        indent = finite(start);
+                    }
+                }
+                previous = Some((g, source, dx));
+            }
+            if let Some((g, source, dx)) = previous {
+                let end = (1.0 - anchor) * width - dx + indent;
+                if !g.rtl {
+                    add_turn_kern(&mut cells[source], end);
+                } else if vectorcraft_text::edit::starts_line(&plain, g.byte) {
+                    add_turn_before(&mut cells[source], end);
+                } else {
+                    add_turn_tracking(&mut cells[source], end);
+                }
+            }
+            if let Some(p) = style {
+                p.left_indent = finite(p.left_indent + indent);
+                p.right_indent = finite(p.right_indent - indent);
+            }
+            worst = worst.max(finite(width).abs());
+        }
+        if !on_path {
+            point.set_paragraph_styles(styles.clone());
+        }
+        if worst < 0.01 {
+            break;
+        }
+    }
+    if !on_path {
+        obj.set_paragraph_styles(styles);
+    }
+}
+
+// Apply the same correction to every cell so the cluster can still shape as one.
+fn add_turn_kern(cells: &mut [Cell], gap: f64) {
+    if gap.is_finite() && gap.abs() > 1e-9 {
+        for cell in cells {
+            cell.style.kerning.get_or_insert(0.0);
+            cell.kern = finite(cell.kern + gap / spacing_scale(&cell.style, false));
+        }
+    }
+}
+
+fn add_turn_before(cells: &mut [Cell], gap: f64) {
+    for cell in cells {
+        let em = cell.style.size * spacing_scale(&cell.style, false);
+        cell.style.kerning_before = finite(cell.style.kerning_before + gap / em * 1000.0);
+    }
+}
+
+fn add_turn_tracking(cells: &mut [Cell], gap: f64) {
+    for cell in cells {
+        let st = &mut cell.style;
+        st.tracking = finite(st.tracking + gap / (st.size * spacing_scale(st, false)) * 1000.0);
+    }
 }
 
 /// One point type object of a text [`split`] into several, before [`finish`].
@@ -2768,9 +2976,11 @@ fn lines(
 ) -> (Justify, f64, Vec<LineStart>, Vec<usize>) {
     let n = cells.len();
     let y0 = y[0].unwrap_or(0.0) + dy[0];
-    let (mut base, mut cur) = (y0, y0);
+    let by_dy = dy_moves_lines(x, y, dy);
+    let (mut base, mut cur) = (line_y(&cells[0], y[0], y0, by_dy), y0);
+    cells[0].style.baseline_shift += finite(base - cur);
     ys.clear();
-    ys.push((y0, y0));
+    ys.push((base, cur));
     // Line starts (first character, anchor x) and absolutely placed characters (index, x).
     let mut lines = vec![(0, x0)];
     let mut targets: Vec<(usize, f64)> = vec![];
@@ -2780,10 +2990,11 @@ fn lines(
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
+        let next = line_y(&cells[i], y[i], ny, by_dy);
         // From baseline to baseline. A character placed far enough below the line starts another,
         // unless its baseline isn't below the line's, as a line can't have that leading.
-        let gap = ny - base + (drop[i] - line_drop);
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && ny - base > lead * 0.5) {
+        let gap = next - base + (drop[i] - line_drop);
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && next - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
@@ -2792,7 +3003,8 @@ fn lines(
             added += count as usize - 1;
             breaks.push(Break { at: i, count: count as usize, leading: gap / count });
             lines.push((i, ax + dx[i]));
-            (base, cur) = (ny, ny);
+            (base, cur) = (next, ny);
+            cells[i].style.baseline_shift += finite(base - cur);
             line_drop = drop[i];
             ys.push((base, cur));
             continue;
@@ -3154,8 +3366,10 @@ fn point_text(cells: &[Cell]) -> TextObject {
     with_runs(assemble(cells, &[]).0.0)
 }
 
+/// Measure SVG placement with rotation about the pen.
 fn measure(t: &TextObject) -> TextLayout {
-    vectorcraft_text::layout(FontDb::global(), t)
+    let options = LayoutOptions { features: OtFeatures { pen_rotation: true, ..Default::default() }, ..Default::default() };
+    vectorcraft_text::layout_with(FontDb::global(), t, &options)
 }
 
 /// Total advance of a laid-out single line.

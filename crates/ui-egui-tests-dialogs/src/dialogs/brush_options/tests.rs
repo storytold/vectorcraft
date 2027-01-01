@@ -342,9 +342,11 @@ fn pattern_options_scale_follows_the_pen() {
         assert_eq!((f.text("scaleMode"), f.number("scaleMax")), (Some(mode), Some(300.0)), "{mode}");
         cancel(&mut app);
     }
-    // A second scale past the range is kept within it.
+    // A second scale past the range is refused, and its end is not.
     open(&mut app, "Diamonds");
-    set(&mut app, json!({"scaleMode": "pressure", "scaleMax": 1e9}));
+    set(&mut app, json!({"scaleMode": "pressure", "scaleMax": 10000}));
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "scaleMax", "value": 1e9}));
+    assert_eq!(reply["ok"], false, "{reply}");
     confirm(&mut app).unwrap();
     assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()["scale_max"], json!(10000.0));
     // Fixed drops the second scale, and the stroke draws as it did.
@@ -400,7 +402,7 @@ fn a_taken_name_keeps_the_dialog_open() {
 fn bristle_options_and_an_unknown_brush() {
     let mut app = app();
     open(&mut app, "Bristle Round");
-    set(&mut app, json!({"shape": "flatFan", "density": 0, "length": 120}));
+    set(&mut app, json!({"shape": "flatFan", "density": 1, "length": 120}));
     confirm(&mut app).unwrap();
     let def = app.run("brush.get", json!({"name": "Bristle Round"})).unwrap();
     assert_eq!((def["shape"].clone(), def["density"].clone(), def["length"].clone()), (json!("flatFan"), json!(1.0), json!(120.0)));
@@ -453,6 +455,23 @@ fn key_color_pick_cannot_start_on_another_drawing() {
         assert_eq!(fields_of(&app).bool("keyColorPick"), None);
     }
     assert_eq!(app.ui.status, "Return to the original drawing to edit its brush");
+}
+
+/// A paint pick armed during the Key Color pick replaces it: the row's pick ends, and the Eyedropper waits for the
+/// paint's click.
+#[test]
+fn a_paint_pick_replaces_the_key_color_pick() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    assert!(app.ui.brush_key_color_pick.is_some());
+    app.run("tool.setOption", json!({"tool": "eyedropper", "values": {"paint": "selection"}})).unwrap();
+    frame(&mut app, vec![]);
+    assert!(app.ui.brush_key_color_pick.is_none());
+    assert_eq!(fields_of(&app).bool("keyColorPick"), None);
+    assert_eq!(app.session.tool_id(), "eyedropper");
+    assert_eq!(app.session.tool_options(), json!({"stop": null, "paint": "selection", "brushKeyColor": false}));
 }
 
 /// #8024: the first Escape ends the Key Color pick and returns to the tool that armed it, leaving

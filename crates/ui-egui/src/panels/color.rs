@@ -511,7 +511,9 @@ fn choose(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind:
 fn choose_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase: Live) {
     match apply_tint(app, tgt, tint, t, phase) {
         Ok(()) if phase == Live::Released => {
-            super::color_guide::choose_linked_base(app, tint.base.tinted(t), Some((tint.swatch.clone(), t)));
+            let ink = app.session.active().and_then(|st| st.doc.ink_color(&tint.swatch));
+            let shown = ink.map_or_else(|| tint.base.tinted(t), |ink| ink.tinted(t));
+            super::color_guide::choose_linked_base(app, shown, Some((tint.swatch.clone(), t)));
         }
         Ok(()) => {}
         Err(e) => app.status(e),
@@ -820,6 +822,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .layout(LAYOUT)
         .wells(wells, Bind::given(active))
         .buttons(names[2].clone(), names[3].clone())
+        .default_colors(super::profile_default_colors(app))
         .edited(edited)
         .shown(rows)
         .recent(&chips)

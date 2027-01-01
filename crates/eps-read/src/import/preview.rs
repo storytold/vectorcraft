@@ -3,7 +3,10 @@
 //! bitmap in comments, stretched over the page.
 
 use craft_geom::{Affine, Rect};
+use vectorcraft_doc::source::SourceError;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
+
+use crate::file::EpsFile;
 
 /// A preview's document and how the user is told about it.
 pub(super) struct Preview {
@@ -12,17 +15,17 @@ pub(super) struct Preview {
     pub what: &'static str,
 }
 
-/// The best preview of `bytes` (the whole file; `ps` its PostScript) over `frame`: the TIFF
-/// image, else the metafile's vectors, else the EPSI bitmap.
-pub(super) fn preview(bytes: &[u8], ps: &[u8], frame: Rect) -> Option<Preview> {
+/// The best preview of `file` over `frame`: the TIFF image, else the metafile's vectors, else the EPSI
+/// bitmap.
+pub(super) fn preview(file: &EpsFile<'_>, frame: Rect) -> Result<Option<Preview>, SourceError> {
     const IMAGE: &str = "its preview was placed instead, at screen resolution";
-    if let Some(document) = crate::sections(bytes).and_then(|(_, tiff)| tiff).and_then(tiff_rgba).and_then(|img| image_doc(img, frame)) {
-        return Some(Preview { document, what: IMAGE });
+    if let Some(document) = file.tiff()?.and_then(|tiff| tiff_rgba(&tiff)).and_then(|img| image_doc(img, frame)) {
+        return Ok(Some(Preview { document, what: IMAGE }));
     }
-    if let Some(document) = crate::metafile_preview(bytes).and_then(|wmf| metafile_doc(wmf, frame)) {
-        return Some(Preview { document, what: "its Windows metafile preview was opened instead, which may simplify the art" });
+    if let Some(document) = file.metafile()?.and_then(|wmf| metafile_doc(&wmf, frame)) {
+        return Ok(Some(Preview { document, what: "its Windows metafile preview was opened instead, which may simplify the art" }));
     }
-    epsi(ps).and_then(|img| image_doc(img, frame)).map(|document| Preview { document, what: IMAGE })
+    Ok(file.with_bitmap(epsi)?.and_then(|img| image_doc(img, frame)).map(|document| Preview { document, what: IMAGE }))
 }
 
 /// Most pixels a TIFF preview may have: its RGBA copy is four bytes each besides the decoded image.
@@ -55,11 +58,10 @@ fn tiff_rgba(tiff: &[u8]) -> Option<image::RgbaImage> {
 /// that page's `Orientation`; with `alpha_only`, only a palette with an alpha sample. `None` for
 /// anything else.
 fn palette_page(tiff: &[u8], alpha_only: bool) -> Option<(image::RgbaImage, u16)> {
-    let info = craft_image_codecs::tiff_info(tiff).ok()?;
-    let index = info.default_page()?;
-    let at = usize::try_from(info.pages.get(index)?.ifd_offset).ok()?;
+    let page = craft_image_codecs::tiff_default_page(tiff).ok()?;
+    let at = usize::try_from(page.ifd_offset).ok()?;
     let stored = crate::tiff::palette_rgba(tiff, Some(at), alpha_only)?;
-    Some((stored, craft_image_codecs::tiff_page_orientation(tiff, index)))
+    Some((stored, craft_image_codecs::tiff_page_orientation(tiff, page.index)))
 }
 
 /// The size of `stored` turned upright for orientation `o`: width and height swap for 5 to 8.
@@ -134,6 +136,7 @@ fn metafile_doc(wmf: &[u8], frame: Rect) -> Option<Document> {
     if let Some(board) = doc.artboards.first_mut() {
         board.rect = frame;
     }
+    doc.recenter_canvas();
     doc.layers.iter().any(|l| l.children().is_some_and(|c| !c.is_empty())).then_some(doc)
 }
 

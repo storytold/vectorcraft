@@ -52,11 +52,12 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() {
         crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
-    let pumped = app.session.script_pump();
+    // A name that an open dialog holds stays noted as free when the script writes that file.
+    let pumped = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.script_pump());
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
     app.session.script_workspaces = None;
@@ -181,21 +182,25 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
             continue;
         }
         // The document's canvas after the run, which the script may have changed.
-        let canvas = app.session.documents().iter().find(|st| st.uid == key.0).map_or(before.canvas, |st| st.doc.canvas);
+        let (canvas, is_large) = app
+            .session
+            .documents()
+            .iter()
+            .find(|st| st.uid == key.0)
+            .map_or((before.canvas, false), |st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
         if let Some(v) = crate::doc_windows::view_by_id_mut(app, *key) {
             if now.zoom != before.zoom {
-                let (min, max) = canvas.zoom_range();
+                let (min, max) = canvas.zoom_range_for(is_large);
                 v.zoom = (now.zoom * now.zoom_baseline).clamp(min, max);
             }
             v.center = now.center;
         }
     }
     // The screen mode is the app's: a script that sets it on any view sets it on every view.
-    if let (Some((_, before)), Some(mode)) = (shared.first(), app.session.window_views.first().map(|(_, now)| now.screen_mode))
-        && mode != before.screen_mode
+    if let (Some((_, before)), Some((_, now))) = (shared.first(), app.session.window_views.first())
+        && now.screen_mode != before.screen_mode
     {
-        crate::panel_docking::note_who_shows_panels(app, true);
-        app.ui.screen_mode = mode.min(3);
+        app.ui.screen_mode = now.screen_mode.min(3);
     }
 }
 
@@ -403,6 +408,16 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
     match app.run("script.startup.run", json!({"reason": "launch"})) {
         Ok(reply) => reply_notes(app, &reply),
         Err(e) => app.status(e),
+    }
+}
+
+/// Shows why the print jobs of a script were not sent. While other runs wait, which are those of the
+/// startup scripts' round, the message also stays in the round's notes ([`end_round`]).
+pub(crate) fn prints_not_sent(app: &mut VectorcraftApp, error: String) {
+    app.status(error);
+    if app.session.script_running() {
+        app.ui.startup_notes.push(app.ui.status.clone());
+        app.ui.startup_note_text.push(None);
     }
 }
 

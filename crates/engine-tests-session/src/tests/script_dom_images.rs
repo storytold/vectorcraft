@@ -231,9 +231,9 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     assert_eq!(out, vec![json!(["GroupItem", true])]);
     let st = s.active().unwrap();
     let group = st.doc.layers[0].children().unwrap().last().unwrap();
-    // The clipping path, then the first artboard's two objects.
+    // The clipping path and the first artboard's two objects.
     assert_eq!(group.children().unwrap().len(), 3);
-    let frame = group.children().unwrap()[0].geometric_bounds().unwrap();
+    let frame = group.clipping_path().unwrap().geometric_bounds().unwrap();
     assert!((frame.width() - 100.0).abs() < 1e-6 && (frame.height() - 50.0).abs() < 1e-6, "{frame:?}");
     assert!(st.doc.swatch("Brand").is_some());
     assert!(st.doc.symbols.iter().any(|x| x.name == "Star"));
@@ -639,6 +639,24 @@ fn missing_link_embed_reports_error() {
     assert!(e.contains("Linked image is missing"), "{e}");
     assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
     assert_eq!(undo_steps(&s), before);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A gray PNG with a transparent color, which its header's color type does not tell, is transparent.
+#[test]
+fn an_image_with_a_transparent_color_is_transparent() {
+    let base = folder("transparent-color");
+    let (plain, keyed) = (base.join("main/plain.png"), base.join("main/keyed.png"));
+    let png = gray_png(6, 4);
+    std::fs::write(&plain, &png).unwrap();
+    // The chunk after `IHDR`: its length, name, the gray value 128 and its checksum.
+    let chunk = [&[0, 0, 0, 2][..], b"tRNS", &[0, 0x80], &[0x9b, 0x2b, 0x4e, 0x18]].concat();
+    std::fs::write(&keyed, [&png[..33], &chunk[..], &png[33..]].concat()).unwrap();
+    let mut s = session();
+    place(&mut s, &plain, false);
+    place(&mut s, &keyed, false);
+    let out = log(&mut s, &base, "var r = app.activeDocument.rasterItems; vc.log([r.length, r[0].transparent, r[1].transparent]);");
+    assert_eq!(out, [json!([2, true, false])]);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1297,6 +1315,29 @@ fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
     })
     .unwrap();
     refused(&mut s, "on a locked artboard");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn raster_color_space_reports_named_ink_plates_instead_of_the_process_preview() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let base = folder("raster-spot-color-space");
+    let spot = InkPlate { name: "Harbor Blue".into(), cmyk: [1.0, 0.4, 0.0, 0.0], data: vec![255, 0] };
+    let black = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
+    for (plates, mime, expected) in [
+        (vec![spot.clone()], "image/tiff", "ImageColorSpace.Separation"),
+        (vec![spot, black.clone()], "application/octet-stream", "ImageColorSpace.DeviceN"),
+        (vec![black], "image/tiff", "ImageColorSpace.CMYK"),
+    ] {
+        let image = Separated::new(2, 1, plates).unwrap();
+        let mut blob = ImageBlob::separated_tiff(&image, None, &[]).unwrap();
+        blob.mime = mime.into();
+        let (mut s, _) = with_image("cmyk", blob);
+        let space = log(&mut s, &base, "vc.log(app.activeDocument.rasterItems[0].imageColorSpace);");
+        assert_eq!(space, [json!(expected)]);
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -36,7 +36,7 @@ use craft_cfb::CompoundFile;
 use flate2::read::ZlibDecoder;
 use vectorcraft_doc::cancel;
 
-use super::super::docx::pictures::{Drawings, LeftOut, Limits, MAX_PICTURE, Space, unless_cropped};
+use super::super::docx::pictures::{Drawings, LeftOut, Limits, Space, unless_cropped};
 use super::super::pictures::{Picture, Pictures, Readers, Source};
 use super::{bytes_at, u16_at, u32_at};
 
@@ -197,7 +197,7 @@ impl<'a> Inline<'a> {
         let data = self.data.take().unwrap_or_else(|| data(self.file, &mut self.drawings));
         let seen = match data.as_deref().map_err(|why| *why).and_then(|data| Shape::read(data, at)) {
             Ok((shape, _, _)) if shape.hidden => (None, None),
-            Ok((_, Some(shows), _)) if shows.before.is_none() => (Some(Err(LeftOut::Unreadable)), shows.behind),
+            Ok((_, Some(shows), _)) if shows.before.is_none() && !shows.linked => (Some(Err(LeftOut::Unreadable)), shows.behind),
             Ok((_, Some(shows), file)) => (self.show(shows, file, None), shows.behind),
             Ok((_, None, _)) => {
                 self.shapes = true;
@@ -239,12 +239,16 @@ impl<'a> Inline<'a> {
 /// The `Data` stream of `file`, whose bytes count towards the limit on all pictures.
 fn data(file: Option<&CompoundFile<'_>>, drawings: &mut Drawings<'_>) -> Result<Vec<u8>, LeftOut> {
     let file = file.ok_or(LeftOut::Unreadable)?;
-    let data = file.read_path_capped("Data", drawings.limits.bytes).map_err(|error| match error {
-        craft_cfb::Error::LimitExceeded(_) => LeftOut::Limit,
-        _ => LeftOut::Unreadable,
-    })?;
-    drawings.spend(data.len() as u64)?;
-    Ok(data)
+    let size = file.find("Data").ok().and_then(|id| file.entry(id)).ok_or(LeftOut::Unreadable)?.size;
+    // Taken before the stream is read, which can need more memory than is free.
+    drawings.spend(size)?;
+    file.read_path_capped("Data", size).map_err(|error| {
+        drawings.give_back(size);
+        match error {
+            craft_cfb::Error::LimitExceeded(_) => LeftOut::Limit,
+            _ => LeftOut::Unreadable,
+        }
+    })
 }
 
 /// A record of \[MS-ODRAW\] (§2.2.1).
@@ -299,11 +303,12 @@ impl Image<'_> {
     /// The image of a shape whose files are in a BLIP store. 0 is no file's number, and an image that
     /// names a file outside the document isn't in the store.
     fn with_store(self) -> Self {
-        let blip = match self.blip {
-            None | Some(Blip::Store(0)) => self.linked.then_some(Blip::Store(0)),
-            blip => blip,
-        };
-        Self { blip, ..self }
+        Self { blip: self.blip.filter(|blip| self.linked || !matches!(blip, Blip::Store(0))), ..self }
+    }
+
+    /// The image of a shape, also when it names a file outside the document without a `pib` or `fillBlip`.
+    fn with_link(self) -> Self {
+        Self { blip: self.blip.or(self.linked.then_some(Blip::Store(0))), ..self }
     }
 }
 
@@ -404,6 +409,7 @@ impl<'d> Shape<'d> {
         let mut left = MAX_RECORDS;
         let mut shape = Self::of(container.body, &mut left, false).ok_or(broken)?;
         shape.image.linked |= linked;
+        shape = shape.with_links();
         let shows = shape.shows(shape.sides(Space::DRAWING), size_of_picture(picf));
         let files = std::iter::from_fn(|| record(&mut rest).filter(|r| r.kind == FBSE || BLIPS.contains(&r.kind)));
         let file = shows.and_then(|shows| files.take(MAX_RECORDS).nth(shows.before?));
@@ -476,7 +482,15 @@ impl<'d> Shape<'d> {
 
     /// The shape of a drawing whose files are in a BLIP store.
     pub(super) fn with_store(self) -> Self {
-        Self { image: self.image.with_store(), fill: Fill { image: self.fill.image.with_store(), ..self.fill }, ..self }
+        Self { image: self.image.with_store(), fill: Fill { image: self.fill.image.with_store(), ..self.fill }, ..self }.with_links()
+    }
+
+    /// The shape with its images that only name a file outside the document. Its own picture without a `pib`
+    /// is one only when no picture fills the shape, since it would cover that one.
+    fn with_links(self) -> Self {
+        let fill = Fill { image: self.fill.image.with_link(), ..self.fill };
+        let image = if fill.placed(true).is_some() { self.image } else { self.image.with_link() };
+        Self { image, fill, ..self }
     }
 
     /// The space of its sides, when it is in `space`.
@@ -674,10 +688,7 @@ fn load(kind: u16, body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Resu
 
 /// The file `bytes`, taken of the limits.
 fn stored<'d>(bytes: &'d [u8], drawings: &mut Drawings<'_>) -> Result<&'d [u8], LeftOut> {
-    if bytes.len() > MAX_PICTURE {
-        return Err(LeftOut::Limit);
-    }
-    drawings.spend(bytes.len() as u64)?;
+    drawings.spend_file(bytes.len())?;
     Ok(bytes)
 }
 
@@ -698,10 +709,7 @@ fn metafile(body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Result<Sour
     }
     // Compressed bytes that unpack to little take as long to read as ones that unpack to more.
     let cost = size.max(bytes.len());
-    if cost > MAX_PICTURE {
-        return Err(LeftOut::Limit);
-    }
-    drawings.spend(cost as u64)?;
+    drawings.spend_file(cost)?;
     // A metafile that unpacks to more than the size it gives is damaged, and isn't unpacked further.
     let mut unpacked = vec![];
     let read = ZlibDecoder::new(bytes).take(size as u64 + 1).read_to_end(&mut unpacked);
@@ -717,6 +725,7 @@ mod tests {
     use vectorcraft_metafile::Kind;
 
     use super::*;
+    use crate::docx::pictures::MAX_PICTURE;
     use crate::tests::{
         EMF as EMF_BLIP, PIB as PIB_PROPERTY, READERS, Stored, WMF as WMF_BLIP, blip, compound_file, metafile, metafile_blip, png, png_blip, record,
         shape, zlib,

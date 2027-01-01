@@ -193,8 +193,13 @@ fn errors_leave_the_document_and_defaults_alone() {
         let e = s.execute("paint.setFill", &json!({"opacity": bad})).unwrap_err();
         assert!(e.to_string().contains("`opacity` must be a number from 0 to 100"), "{bad}: {e}");
     }
-    let e = s.execute("paint.setFill", &json!({})).unwrap_err();
-    assert!(e.to_string().contains("give color, none, swatch, gradient or opacity"), "{e}");
+    // Without a paint or an opacity, the message names each param that gives one.
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        let e = s.execute(cmd, &json!({})).unwrap_err().to_string();
+        let missing: Vec<&str> =
+            ["color", "none", "swatch", "gradient", "pattern", "opacity"].into_iter().filter(|param| !e.contains(param)).collect();
+        assert_eq!(missing, [""; 0], "{cmd}: {e}");
+    }
     // An opacity alone places no gradient across the selection.
     let doc = s.doc().unwrap().doc.clone();
     for (span, says) in [(json!("selection"), "give `gradient`"), (json!("all"), "span must be \"object\" or \"selection\"")] {
@@ -271,6 +276,28 @@ fn with_characters_selected_an_id_takes_the_opacity() {
     assert!((stroke.opacity - 0.3).abs() < 1e-6);
     assert_eq!(stroke.paint, Paint::solid(Color::rgb8(255, 0, 0)));
     assert_eq!(node(&s, t), before, "the characters keep their paint");
+}
+
+/// A fill that names gradient mesh points is refused while it would go to selected characters or only to the
+/// defaults, and changes nothing.
+#[test]
+fn a_fill_of_mesh_points_is_refused_for_characters_and_the_defaults() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    s.execute("object.mesh.create", &json!({"ids": [r.0], "rows": 1, "cols": 1})).unwrap();
+    let t = text(&mut s);
+    select(&mut s, &[t]);
+    select_characters(&mut s, t);
+    let (before, defaults) = (s.doc().unwrap().doc.clone(), s.paint.fill.clone());
+    let points = json!([{"id": r.0, "points": [1]}]);
+    for params in [
+        json!({"color": "#0000ff", "meshPoints": points}),
+        json!({"color": "#0000ff", "meshPoints": 5}),
+        json!({"color": "#0000ff", "defaultsOnly": true, "meshPoints": points}),
+    ] {
+        assert!(matches!(s.execute("paint.setFill", &params), Err(EngineError::BadParams { .. })), "{params}");
+    }
+    assert_eq!((&*s.doc().unwrap().doc, &s.paint.fill), (&*before, &defaults));
 }
 
 /// While the Type tool has characters selected and `id` and `ids` are left out, the paint goes to
@@ -596,6 +623,29 @@ fn the_eyedropper_armed_for_the_bucket_answers_no_opacity() {
     assert!(s.tool_paints(false) && s.tool_paints(true));
     assert_eq!(proxies(&mut s)["fillOpacity"], Value::Null);
     assert_eq!(proxies(&mut s)["strokeOpacity"], Value::Null);
+}
+
+/// Armed with `paint` while the Live Paint Bucket was in use, the Eyedropper samples into the bucket's color, leaves
+/// the selection as it is and switches back to the bucket.
+#[test]
+fn the_eyedropper_armed_for_the_buckets_paint_leaves_the_selection() {
+    let mut s = session();
+    let source = rect(&mut s, 10.0);
+    s.execute("paint.setFill", &json!({"color": "#336699", "ids": [source.0]})).unwrap();
+    let other = rect(&mut s, 200.0);
+    s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#cc2211"})).unwrap();
+    select(&mut s, &[other]);
+    let art = s.doc().unwrap().doc.clone();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    s.set_tool_option("paint", &json!("livePaintBucket"));
+    assert!(s.tool_paints(false) && s.tool_paints(true));
+    let sampled = node(&s, source).appearance.fill_paint().color();
+    assert_ne!(s.paint.fill.color(), sampled);
+    let asked = s.pointer(&PointerEvent::new(PointerKind::Down, 60.0, 35.0), ViewInfo::default()).unwrap();
+    assert!(asked.iter().any(|r| matches!(r, UiRequest::SwitchTool(tool) if tool == "livePaintBucket")), "the pick asks for the bucket back");
+    assert_eq!(s.paint.fill.color(), sampled, "the bucket's fill");
+    assert_eq!(*s.doc().unwrap().doc, *art, "the selected object keeps its paint");
 }
 
 /// A `swatch` that is no name does not turn a request into an opacity alone: it is an error and

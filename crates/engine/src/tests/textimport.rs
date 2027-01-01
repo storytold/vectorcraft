@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::source::with_free;
 use vectorcraft_text_import::doc::PRLS_READ;
 
 use crate::*;
@@ -16,10 +17,6 @@ fn doc_piece_properties_read_are_limited() {
         s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).map_err(|e| e.to_string())
     };
     let centered = |n: usize| prls(&[(0x2403, &[1])]).repeat(n);
-    // 600 lists of 30,000 bytes: more than 16 MB.
-    let doc = Word97 { pieces: vec![("words\r", true)], prcs: vec![centered(10_000); 600], ..Word97::default() };
-    let e = place(&mut s, &doc).unwrap_err();
-    assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     // One such list that 600 paragraphs take: more than 16 MB applied.
     let text: &'static str = "x\r".repeat(600).leak();
     let doc = Word97 { pieces: vec![(text, true)], prms: vec![prm1(0)], prcs: vec![centered(10_000)], ..Word97::default() };
@@ -31,6 +28,10 @@ fn doc_piece_properties_read_are_limited() {
     let e = place(&mut s, &doc).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     assert_eq!(s.doc().unwrap().history.undo.len(), 0, "failed places leave no undo step");
+    // 600 lists of 30,000 bytes: more than 16 MB, which a file that long may have.
+    let doc = Word97 { pieces: vec![("words\r", true)], prcs: vec![centered(10_000); 600], ..Word97::default() };
+    // What is past one chunk's limit needs free memory, which only the app and the command line tool look up.
+    with_free(Some(1 << 40), None, || place(&mut s, &doc)).unwrap();
     // A list of 10,000 character properties that 1,000 pieces name is read once.
     let mut pieces = vec![("x", true); 1_000];
     pieces.push(("\r", true));

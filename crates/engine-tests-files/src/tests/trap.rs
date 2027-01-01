@@ -3,7 +3,7 @@
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, Node, NodeKind, TextObject};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Effect, FillLayer, Node, NodeKind, TextObject, TextRun};
 
 use crate::*;
 
@@ -96,6 +96,122 @@ fn reverse_traps_spread_the_darker_colour_into_the_lighter() {
     let bb = t[0].geometric_bounds().unwrap();
     assert!(near(bb.x0, 48.0) && near(bb.x1, 50.0), "2 pt into the yellow: {bb:?}");
     assert_eq!(t[0].appearance.fill_paint().color(), Some(BLUE));
+}
+
+/// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
+/// yellow, also from a global swatch. The yellow of a spot swatch is another ink.
+#[test]
+fn a_trap_that_adds_no_ink_is_not_made() {
+    let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
+    let linked = Paint::Solid { color: YELLOW, swatch: Some("Sun".into()), tint: 1.0 };
+    for (what, fill, beside, spot, made) in [
+        ("white and blue", Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }), BLUE, false, false),
+        ("yellow and red", Paint::solid(YELLOW), red, false, false),
+        ("a global yellow and red", linked.clone(), red, false, false),
+        ("a spot yellow and red", linked, red, true, true),
+    ] {
+        let (mut s, a, b) = abutting();
+        s.edit("colors", |d, _| {
+            d.swatches.push(vectorcraft_color::Swatch { name: "Sun".into(), paint: Paint::solid(YELLOW), global: true, spot });
+            d.node_mut(a).unwrap().appearance.set_fill(fill.clone());
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(beside));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2}));
+        assert_eq!(r.is_ok(), made, "{what}: {r:?}");
+        assert_eq!(s.doc().unwrap().doc != before, made, "{what}");
+    }
+}
+
+/// Beside an object or a group at 50%, the trap has only the ink it adds. In a group that holds both, it has
+/// the inks of the two.
+#[test]
+fn a_trap_takes_no_ink_from_an_object_that_is_not_opaque() {
+    let (green, orange) = (Color::Cmyk { c: 0.5, m: 0.0, y: 1.0, k: 0.0 }, Color::Cmyk { c: 0.0, m: 1.0, y: 0.5, k: 0.2 });
+    let (whole, added) = ([0.2, 1.0, 0.5, 0.2], [0.2, 0.0, 0.0, 0.0]);
+    for (what, grouped, want) in
+        [("opaque", None, whole), ("an object at 50%", Some(0), added), ("a group at 50%", Some(1), added), ("both in it", Some(2), whole)]
+    {
+        let (mut s, a, b) = abutting();
+        let mut half = b;
+        if let Some(n @ 1..) = grouped {
+            let ids: Vec<u64> = [b.0, a.0].into_iter().take(n).collect();
+            half = NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+        }
+        s.edit("colors", |d, _| {
+            d.node_mut(a).unwrap().appearance.set_fill(Paint::solid(green));
+            d.node_mut(b).unwrap().appearance.set_fill(Paint::solid(orange));
+            d.node_mut(half).unwrap().opacity = if grouped.is_some() { 0.5 } else { 1.0 };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+        let t = traps(&s, &r);
+        assert_eq!(t.len(), 1, "{what}");
+        assert_eq!(t[0].appearance.fill_paint().color().unwrap().to_cmyk(), want, "{what}");
+    }
+}
+
+/// Another selected object outside a group at 50% does not change the trap between two objects in it, and an
+/// object at 0% does not keep a trap away. In a trap from outside the group, an object in it still hides what it
+/// covers in the group.
+#[test]
+fn a_trap_in_a_group_does_not_depend_on_what_else_is_selected() {
+    let (mut s, a, b) = abutting();
+    let add = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("fill", |d, _| {
+            let n = d.node_mut(NodeId(id)).unwrap();
+            n.appearance.set_fill(Paint::solid(YELLOW));
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    let (ground, far) = (add(&mut s, 50.0, 0.0), add(&mut s, 200.0, 200.0));
+    s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({"ids": [ground, a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    let mut count = |ids: &[u64], group_opacity: f32, blue: f32, ground_opacity: f32| {
+        s.edit("opacity", |d, _| {
+            for (id, opacity) in [(group, group_opacity), (b, blue), (NodeId(ground), ground_opacity)] {
+                d.node_mut(id).unwrap().opacity = opacity;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        if made > 0 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        made
+    };
+    for ids in [vec![ground, a.0, b.0], vec![ground, a.0, b.0, far]] {
+        assert_eq!(count(&ids, 0.5, 1.0, 1.0), 1, "the blue hides the yellow below it: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 1.0), 0, "that yellow shows through the blue: {ids:?}");
+        assert_eq!(count(&ids, 0.5, 0.5, 0.0), 1, "that yellow is not drawn: {ids:?}");
+    }
+    // The left yellow lies outside of the group with the blue and the yellow below it.
+    for (blue, want) in [(1.0, 1), (0.5, 0)] {
+        let (mut s, a, b) = abutting();
+        let ground = add(&mut s, 50.0, 0.0);
+        s.execute("select.set", &json!({"ids": [ground]})).unwrap();
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({"ids": [ground, b.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("opacity", |d, _| {
+            d.node_mut(group).unwrap().opacity = 0.5;
+            d.node_mut(b).unwrap().opacity = blue;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [ground, a.0, b.0]})).unwrap();
+        let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).ok().map_or(0, |r| traps(&s, &r).len());
+        assert_eq!(made, want, "blue at {blue}");
+    }
 }
 
 #[test]
@@ -258,6 +374,76 @@ fn a_gradient_on_type_goes_on_where_the_type_shows_it() {
     want.pin(text.local_bounds());
     want.transform(text.xf);
     assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)), "placed in the document, not in the type's own space");
+}
+
+/// The gradient of turned type in a group with a Transform effect goes on in a trap outside the group where
+/// the effect shows it.
+#[test]
+fn a_gradient_on_type_in_a_moved_group_goes_on_where_the_effect_shows_it() {
+    let (mut s, _, b) = abutting();
+    let ramp = light_ramp();
+    let style = CharStyle { fill: Paint::Gradient(Box::new(ramp.clone())), stroke: Paint::None, size: 24.0, ..Default::default() };
+    let mut text = TextObject::point(Point::new(65.0, 25.0), "H", style);
+    text.xf = Affine::rotate_about(0.4, Point::new(70.0, 20.0)) * text.xf;
+    let mut want = ramp;
+    want.pin(text.local_bounds());
+    want.transform(Affine::translate((5.0, 0.0)) * text.xf);
+    let g = s
+        .edit("type", |d, _| {
+            let mut g = Node::group(d.alloc_id(), vec![]);
+            let letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            g.children_mut().unwrap().push(std::sync::Arc::new(letters));
+            let id = g.id;
+            g.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            d.insert_beside(vec![(b, vec![g])], false)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [b.0, g.0]})).unwrap();
+    let r = s.execute("object.pathfinder.trap", &json!({"thickness": 1, "tintReduction": 100})).unwrap();
+    let t = traps(&s, &r);
+    assert_eq!(t.len(), 1);
+    let Paint::Gradient(made) = t[0].appearance.fill_paint() else { panic!("a gradient") };
+    let (made, want) = (made.geom.unwrap(), want.geom.unwrap());
+    let off = made.start.distance(want.start).max(made.end.distance(want.end));
+    assert!(off < 0.01, "{made:?}, not {want:?}");
+}
+
+#[test]
+fn traps_from_combined_letters_in_a_moved_group_keep_their_own_fills() {
+    let (mut s, _, b) = abutting();
+    let style = CharStyle { fill: Paint::solid(YELLOW), stroke: Paint::None, size: 20.0, ..Default::default() };
+    let mut text = TextObject::point(Point::new(55.0, 30.0), "H", style.clone());
+    let mut ramp = light_ramp();
+    ramp.pin(Rect::new(0.0, -20.0, 30.0, 0.0));
+    text.runs.push(TextRun::new("H", CharStyle { fill: Paint::Gradient(Box::new(ramp.clone())), ..style }));
+    let mut want = ramp;
+    want.transform(Affine::translate((8.0, 0.0)) * text.xf);
+    let letters = s
+        .edit("type", |d, _| {
+            let mut letters = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            letters.appearance.effects.push(Effect { id: "pathfinder.merge".into(), params: json!({}), visible: true });
+            letters.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3}), visible: true });
+            let id = letters.id;
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(letters)]);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            d.insert_beside(vec![(b, vec![group])], false)?;
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [b.0, letters.0]})).unwrap();
+    let reply = s.execute("object.pathfinder.trap", &json!({"thickness": 1, "tintReduction": 100})).unwrap();
+    let fills: Vec<_> = traps(&s, &reply).iter().map(|n| n.appearance.fill_paint()).collect();
+    assert!(fills.contains(&Paint::solid(YELLOW)));
+    let placed = fills
+        .iter()
+        .find_map(|fill| match fill {
+            Paint::Gradient(g) => g.geom,
+            _ => None,
+        })
+        .expect("gradient of the second letter");
+    let want = want.geom.unwrap();
+    assert!(placed.start.distance(want.start).max(placed.end.distance(want.end)) < 0.01, "{placed:?}, expected {want:?}");
 }
 
 #[test]

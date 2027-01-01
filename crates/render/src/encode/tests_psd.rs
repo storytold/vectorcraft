@@ -10,7 +10,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeId, Slice, SliceKind, Slic
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 use super::jpeg::ColorModel;
-use super::psd::{MAX_APART, MAX_SIDE, MAX_SLICE_TEXT, MAX_SLICES, PsdOptions, room};
+use super::psd::{MAX_APART, MAX_SIDE, MAX_SLICE_TEXT, PsdOptions, room};
 use super::*;
 
 /// A 100 × 60 pt document: a red square on Layer 1, and on "Top" a half-opaque blue multiply
@@ -622,6 +622,20 @@ fn preserve_text_writes_point_type_as_a_type_layer_between_pixel_layers() {
 }
 
 #[test]
+fn a_type_layer_keeps_a_forced_line_break_inside_its_paragraph() {
+    let mut b = DocBuilder::new(100.0, 60.0);
+    let t = type_node(&mut b, (20.0, 20.0), "Hi\u{2028}you", |_| {});
+    b.add(t);
+    let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+    let p = parse(&file);
+    let t = type_tool(p.records.iter().find_map(|r| r.type_tool.as_deref()).expect("a type layer"));
+    assert_eq!(item(&t.text, "Txt "), &Item::Text("Hi\u{3}you".into()));
+    let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
+    let has = |needle: &[u8]| engine.windows(needle.len()).any(|w| w == needle);
+    assert!(has(&engine_string("Hi\u{3}you\r")), "one paragraph break, at the end");
+}
+
+#[test]
 fn type_a_type_layer_cant_draw_stays_pixels() {
     use craft_geom::PathData;
     use vectorcraft_doc::{NodeKind, TextKind};
@@ -709,6 +723,46 @@ fn all_caps_type_is_a_type_layer_when_its_font_has_the_capitals() {
         b.add(t);
         let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
         assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{c:?}, All Caps {all_caps}");
+    }
+}
+
+/// A letter typed with a combining mark is drawn with its font's composed letter, so it is a type
+/// layer without a glyph for the mark. A mark in a color of its own is drawn with another font.
+#[test]
+fn a_letter_with_a_mark_is_a_type_layer_when_its_font_has_the_composed_letter() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    const FAMILY: &str = "Type Layer Accents Test";
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "TypeLayerAccentsTest-Regular", "eé").expect("the test font builds");
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let red = vectorcraft_color::Paint::solid(Color::rgb8(255, 0, 0));
+    for (letter, colored_mark, editable) in [("e\u{301}", None, true), ("e\u{302}", None, false), ("e", Some("\u{301}"), false)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), letter, |t| {
+            (t.runs[0].style.font_family, t.runs[0].style.font_style) = (FAMILY.into(), "Regular".into());
+            let style = CharStyle { fill: red.clone(), ..t.runs[0].style.clone() };
+            t.runs.extend(colored_mark.map(|mark| TextRun::new(mark, style)));
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{letter:?} and {colored_mark:?}");
+    }
+}
+
+/// A run without text draws nothing, so its font need not be available.
+#[test]
+fn an_empty_run_in_a_missing_font_does_not_keep_type_from_a_type_layer() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    for (text, tracking, editable) in [("", 0.0, true), ("", 0.5, true), ("\n", 0.0, false), ("x", 0.0, false)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), "Hi", |t| {
+            let missing = CharStyle { font_family: "Missing Family 28665".into(), tracking, ..t.runs[0].style.clone() };
+            t.runs.push(TextRun::new(text, missing));
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{text:?} with tracking {tracking}");
     }
 }
 
@@ -1194,8 +1248,12 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, NodeKind, PlacedDocument, Symbol, placed_document};
 
-    /// A 100 × 60 file with `art`, placed over the page.
+    /// A 100 × 60 file with `art`, placed over the page. The file holds the images and brushes that `b` holds
+    /// so far.
     fn placed(b: &mut DocBuilder, key: &str, art: Node) -> Node {
+        let mut file = Document::new(100.0, 60.0);
+        file.images = b.doc.images.clone();
+        file.unknown = b.doc.unknown.clone();
         let p = PlacedDocument {
             link: LinkInfo::new("/art/card.vectorcraft"),
             key: key.into(),
@@ -1207,7 +1265,7 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
             placement: Default::default(),
         };
         let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
-        placed_document::prime(&p, blob.bytes.clone(), (Document::new(100.0, 60.0), art, Rect::new(0.0, 0.0, 100.0, 60.0)));
+        placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 100.0, 60.0)));
         b.doc.images.insert(key.into(), blob);
         Node::new(b.alloc(), NodeKind::PlacedDocument(Box::new(p)))
     }
@@ -1254,29 +1312,82 @@ fn blending_in_a_placed_file_or_brush_art_is_reported() {
     });
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a stroke of None draws no brush art");
     let preview = first_artboard_png(&doc(), 32).unwrap().unwrap();
-    for in_brush in [false, true] {
-        let build = |missing: bool| {
+    // Whether the file is in a brush, in another file, and that file in a brush.
+    for how in [[false; 3], [true, false, false], [false, true, false], [true, true, false], [false, true, true]] {
+        let [in_brush, in_file, file_in_brush] = how;
+        let build = |state: &str| {
             shaded(|b| {
                 let art = multiply(grey(b, "Shade"));
                 let art = Node::group(b.alloc(), vec![Arc::new(art)]);
                 let mut n = placed(b, "psd-blending preview", art);
-                if missing {
-                    // A linked file that has not been read: the document holds only its preview.
+                if state != "read" {
                     let NodeKind::PlacedDocument(mut p) = n.kind else { panic!("a placed document") };
-                    p.key = "psd-blending missing".into();
+                    p.key = format!("psd-blending {state}");
                     assert!(p.preview_image(&preview).is_some(), "the preview is a picture");
                     let mut blob = ImageBlob::new("image/png", preview.clone());
                     blob.proxy = Some(blob.bytes.clone());
+                    // The document holds only the preview of a linked file that has not been read, and an embedded
+                    // file that cannot be read beside its preview.
+                    if state == "embedded" {
+                        blob.mime = "application/json".into();
+                        blob.bytes = Arc::new(b"not a document".to_vec());
+                    }
                     b.doc.images.insert(p.key.clone(), blob);
                     n = Node::new(b.alloc(), NodeKind::PlacedDocument(p));
                 }
-                let n = if in_brush { brushed(b, n, black.clone()) } else { n };
+                if in_brush {
+                    n = brushed(b, n, black.clone());
+                }
+                if in_file {
+                    n = placed(b, &format!("psd-blending around, {how:?}, {state}"), n);
+                }
+                if file_in_brush {
+                    n = brushed(b, n, black.clone());
+                }
                 b.add(n);
             })
         };
-        let lost = |missing: bool| export_lost(&build(missing), PsdOptions::default()).1;
-        assert_eq!(lost(false), ["Shading"], "a file that is read, in a brush: {in_brush}");
-        assert!(lost(true).is_empty(), "a file that is not read draws no blend mode, in a brush: {in_brush}");
+        let lost = |state: &str| export_lost(&build(state), PsdOptions::default()).1;
+        assert_eq!(lost("read"), ["Shading"], "a file that is read, {how:?}");
+        for state in ["linked", "embedded"] {
+            assert!(lost(state).is_empty(), "a file that is not read draws no blend mode, {state}, {how:?}");
+        }
+    }
+}
+
+/// The brush art of a group's own stroke counts as the group paints it: an opaque stroke blends as the brush
+/// does, a translucent one only over several shapes, and one without a shape to paint not at all.
+#[test]
+fn blending_in_the_brush_art_of_a_groups_own_stroke_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeKind, StrokeLayer, Symbol};
+
+    // The shapes in the group, the opacity of its stroke, the blend mode in the brush, and whether it is lost.
+    for (shapes, opacity, blend, lost) in [
+        (1, 1.0, BlendMode::Multiply, true),
+        (1, 1.0, BlendMode::Normal, false),
+        (1, 0.5, BlendMode::Multiply, false),
+        (2, 0.5, BlendMode::Multiply, true),
+        (0, 1.0, BlendMode::Multiply, false),
+    ] {
+        let doc = shaded(|b| {
+            let art = Node { blend, ..grey(b, "Dot") };
+            store(&mut b.doc, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            // An instance gives its group no shape to paint.
+            let plain = Arc::new(grey(b, "Plain"));
+            b.doc.symbols.push(Symbol { name: "Mark".into(), art: plain, dynamic: false });
+            let kind = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut members = vec![Arc::new(Node::new(b.alloc(), kind))];
+            members.extend((0..shapes).map(|_| Arc::new(grey(b, "Member"))));
+            let mut group = Node::group(b.alloc(), members);
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            (stroke.brush, stroke.opacity) = (Some("Brush".into()), opacity);
+            group.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+            b.add(group);
+        });
+        let want: &[&str] = if lost { &["Shading"] } else { &[] };
+        assert_eq!(export_lost(&doc, PsdOptions::default()).1, want, "{shapes} shapes at {opacity}, {blend:?}");
     }
 }
 
@@ -1491,6 +1602,46 @@ fn a_fill_that_an_object_does_not_paint_blends_nothing() {
         }
     };
     assert_eq!(lost(&image, &outlined), ["Shading"], "an image with Outline Object on its fill");
+}
+
+/// With Don't Fill Open Paths, the Multiply fill of a group with an Offset Path effect blends when a
+/// Pathfinder effect of a nested group makes a closed area of open paths, or a member is closed, and
+/// not when the Offset Path effect is what closes the member.
+#[test]
+fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_closes() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect};
+    let gray = || Appearance::basic(Paint::solid(Color::rgb8(200, 200, 200)), Paint::None, 0.0);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let corner = |b: &mut DocBuilder, x: f64, closed: bool| {
+        let points = [Point::new(x, 10.0), Point::new(x + 20.0, 10.0), Point::new(x + 20.0, 30.0)];
+        Node::path(b.alloc(), PathData::new(vec![SubPath::polyline(&points, closed)]), gray())
+    };
+    let lost = |member: &dyn Fn(&mut DocBuilder) -> Node| {
+        let mut doc = shaded(|b| {
+            let (member, open) = (member(b), corner(b, 12.0, false));
+            let mut group = Node::group(b.alloc(), vec![Arc::new(member), Arc::new(open)]);
+            group.appearance = gray().into();
+            group.appearance.items.retain(AppearanceItem::is_fill);
+            group.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+            group.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+            let clip = b.rect_node(Rect::new(0.0, 0.0, 40.0, 60.0), Color::rgb8(255, 255, 255));
+            let plain = grey(b, "Plain");
+            b.group(vec![clip, plain, group], true);
+        });
+        doc.setup.dont_fill_open_paths = true;
+        export_lost(&doc, PsdOptions::default()).1
+    };
+    let joined = |b: &mut DocBuilder| {
+        let paths = vec![Arc::new(corner(b, 10.0, false)), Arc::new(corner(b, 14.0, false))];
+        let mut group = Node::group(b.alloc(), paths);
+        group.appearance.effects.push(effect("pathfinder.add", serde_json::json!({})));
+        group
+    };
+    assert_eq!(lost(&joined), ["Shading"], "open paths that Add joins");
+    assert_eq!(lost(&|b| corner(b, 10.0, true)), ["Shading"], "a closed path");
+    assert!(lost(&|b| corner(b, 10.0, false)).is_empty(), "an open path that Offset Path closes");
 }
 
 /// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is
@@ -1828,13 +1979,13 @@ fn an_html_text_slice_writes_one_break_for_each_line_ending() {
     use craft_geom::Point;
     use vectorcraft_doc::{CharStyle, NodeKind, TextObject};
     let mut d = DocBuilder::new(100.0, 60.0).build();
-    let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E", CharStyle { size: 12.0, ..CharStyle::default() });
+    let t = TextObject::point(Point::new(10.0, 30.0), "A\r\nB\rC\nD\u{2029}E\u{2028}F", CharStyle { size: 12.0, ..CharStyle::default() });
     let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
     n.extras_mut().slice = Some(Box::new(SliceOptions { kind: SliceKind::HtmlText, ..SliceOptions::default() }));
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     let res = slices_of(&export(&d, &opts(PsdOptions::default()))).unwrap();
-    assert_eq!(res.slices[0].cell_text, "A<br>B<br>C<br>D<br>E");
+    assert_eq!(res.slices[0].cell_text, "A<br>B<br>C<br>D<br>E<br>F");
 }
 
 #[test]
@@ -1856,11 +2007,11 @@ fn slice_ids_count_from_1_and_the_limits_are_errors() {
     let e = export_err(&long);
     assert!(e.contains("characters"), "{e}");
     let mut many = doc.clone();
-    many.slices = (0..=MAX_SLICES as u64)
-        .map(|i| Slice { id: NodeId(1_000_000 + i), rect: Rect::new(0.0, 0.0, 5.0, 5.0), options: SliceOptions::default() })
-        .collect();
-    let e = export_err(&many);
-    assert!(e.contains("slices"), "{e}");
+    // More than the 10,000 that a reader takes at a time.
+    many.slices =
+        (0..10_001).map(|i| Slice { id: NodeId(1_000_000 + i), rect: Rect::new(0.0, 0.0, 5.0, 5.0), options: SliceOptions::default() }).collect();
+    let res = slices_of(&export(&many, &opts(PsdOptions::default()))).unwrap();
+    assert_eq!(res.slices.len(), 10_001);
     // Not clipped to the artboard, a slice keeps bounds that aren't finite.
     let mut bad = doc;
     bad.slices_clip_to_artboard = false;

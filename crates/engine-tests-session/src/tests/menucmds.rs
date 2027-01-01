@@ -1967,6 +1967,63 @@ fn crop_image_tool_options_refuse_values_they_cannot_use() {
     assert!(s.tool_options().get("ppi").is_none());
 }
 
+/// A crop box set for the selected image stays that image's: another image selected next reports none and Apply leaves
+/// it whole, and the first image has its box again when it is selected again.
+#[test]
+fn a_crop_box_set_for_one_image_is_not_used_for_the_next() {
+    use vectorcraft_tools::{Mods, ToolKey};
+    let (mut s, a, _) = busy_image_at_two_points_a_pixel();
+    s.execute("edit.duplicate", &json!({"dx": 300, "dy": 0})).unwrap();
+    let b = selected(&s)[0];
+    assert_ne!(a, b);
+    let whole = (bounds(&s, a), bounds(&s, b));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.select_tool("cropImage", ViewInfo::default()).unwrap();
+    let set = json!([20.0, 10.0, 60.0, 40.0]);
+    let options = s.set_tool_option_cmd(&json!({"key": "rect", "value": set})).unwrap();
+    assert_eq!(options["rect"], set, "{options}");
+    assert!(options.get("rectImage").is_none(), "{options}");
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    assert!(s.tool_options().get("rect").is_none());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(s.tool_options()["rect"], set);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.tool_key(ToolKey::Enter, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!((bounds(&s, a), bounds(&s, b)), whole);
+    // Set with no image selected, the box is that of the image selected next, by a command or a kept preview, and no
+    // other's. Set straight on the tool with an image selected, it is that image's.
+    for how in ["command", "preview", "canceled", "direct"] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool("cropImage", ViewInfo::default()).unwrap();
+        let select_a = json!({"ids": [a.0]});
+        if how == "direct" {
+            s.execute("select.set", &select_a).unwrap();
+        }
+        s.set_tool_option("rect", &set);
+        match how {
+            "command" => drop(s.execute("select.set", &select_a).unwrap()),
+            "preview" | "canceled" => {
+                s.begin_interaction("Select").unwrap();
+                s.preview("select.set", &select_a).unwrap();
+                let ended = if how == "preview" { s.commit_interaction() } else { s.cancel_interaction() };
+                ended.unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(s.tool_options()["rect"], set, "{how}");
+        s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        // A canceled selection of the first image leaves the box for the second.
+        assert_eq!(s.tool_options().get("rect").is_some(), how == "canceled", "{how}");
+    }
+    // A null clears the box for good.
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.set_tool_option_cmd(&json!({"key": "rect", "value": set})).unwrap();
+    s.set_tool_option_cmd(&json!({"key": "rect", "value": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert!(s.tool_options().get("rect").is_none());
+}
+
 /// Crop Image refuses a `rect` that is not an array, such as text, and the image stays as it was; a
 /// null `rect` crops to the artboard as a missing one does.
 #[test]
@@ -2029,7 +2086,7 @@ fn mask_image_clips_it_to_its_outline_and_selects_the_clipping_path() {
     let (g, p) = (id_of(&r), NodeId(r["path"].as_u64().unwrap()));
     let group = node(&s, g);
     assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
-    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [p, img]);
+    assert_eq!(group.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [img, p]);
     // The clipping path follows the rotated image's outline, so nothing is cut off yet.
     assert!(matches!(node(&s, p).kind, NodeKind::Path { clipping: true, .. }));
     let pb = bounds(&s, p);
@@ -3583,6 +3640,98 @@ fn select_direction_handles_selects_all_anchors() {
     assert_eq!(s.doc().unwrap().selection.anchors.get(&a).unwrap().len(), 4);
 }
 
+/// `select.anchorsMany` keeps the handles that Direction Handles shows while the same anchors stay selected.
+#[test]
+fn direction_handles_stay_when_a_selected_anchor_is_added_again() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0));
+    let mut pick = |mode: &str, id: vectorcraft_doc::NodeId| {
+        sel(&mut s, &[a]);
+        s.execute("select.object.directionHandles", &json!({})).unwrap();
+        s.execute("select.anchorsMany", &json!({"mode": mode, "items": [{"id": id.0, "anchors": [[0, 0]]}]})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        (selection.direction_handles, selection.anchors.get(&a).map(|picked| picked.len()))
+    };
+    assert_eq!(pick("add", a), (true, Some(4)));
+    assert_eq!(pick("subtract", a), (false, Some(3)));
+    // Another path's anchor joins, and this one is selected as it was.
+    assert!(!pick("add", b).0);
+    let show = |mode: &str| json!({"mode": mode, "directionHandles": true, "items": [{"id": b.0, "anchors": [[0, 1]]}]});
+    assert!(s.execute("select.anchorsMany", &show("add")).is_err());
+    s.execute("select.anchorsMany", &show("set")).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects, selection.anchors[&b].len()), (true, &vec![b], 1));
+    s.execute("select.anchorsMany", &show("replace")).unwrap();
+    assert!(s.doc().unwrap().selection.direction_handles);
+    let with_segment = json!({"mode": "replace", "directionHandles": true, "items": [{"id": b.0, "anchors": [], "segments": [[0, 1]]}]});
+    assert!(s.execute("select.anchorsMany", &with_segment).unwrap_err().to_string().contains("not both"));
+    // A listed path that is not selected stays so, and the other one shows its handles.
+    let beside = json!({"mode": "replace", "directionHandles": true, "items": [{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": [[0, 2]]}]});
+    s.execute("select.anchorsMany", &beside).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects), (true, &vec![b]));
+    // A group beside the path keeps the option from changing the selection.
+    let (c, d) = (rect(&mut s, 40.0, 0.0, 10.0, 10.0), rect(&mut s, 60.0, 0.0, 10.0, 10.0));
+    let group = id_of(&s.execute("object.group", &json!({"ids": [c.0, d.0]})).unwrap());
+    let items = json!([{"id": b.0, "anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]}, {"id": group.0, "anchors": []}]);
+    // So it does when it is listed and not selected, and so does a hidden path.
+    let hidden = rect(&mut s, 80.0, 0.0, 10.0, 10.0);
+    s.execute("object.setProps", &json!({"ids": [hidden.0], "visible": false})).unwrap();
+    for other in [group, hidden] {
+        sel(&mut s, &[b]);
+        let beside =
+            json!({"mode": "replace", "directionHandles": true, "items": [{"id": b.0, "anchors": [[0, 2]]}, {"id": other.0, "anchors": []}]});
+        s.execute("select.anchorsMany", &beside).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!((selection.direction_handles, &selection.objects), (false, &vec![b]));
+    }
+    s.execute("select.anchorsMany", &json!({"items": items, "directionHandles": true})).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!((selection.direction_handles, &selection.objects, selection.anchors.len()), (false, &vec![b, group], 0));
+}
+
+#[test]
+fn direction_handles_drag_with_the_default_preference_until_the_selection_is_replaced() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = session();
+    let anchors = json!([{"x": 100, "y": 300, "out": [100, 200]}, {"x": 300, "y": 300, "in": [300, 200]}]);
+    let id = id_of(&s.execute("path.create", &json!({"anchors": anchors})).unwrap());
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..Default::default() };
+    s.select_tool("directSelection", view).unwrap();
+    assert!(!s.prefs.show_handles_multiple_anchors);
+
+    let drag = |s: &mut Session, x| {
+        for (kind, x) in [(PointerKind::Down, x), (PointerKind::Drag, x + 40.0), (PointerKind::Up, x + 40.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 200.0), view).unwrap();
+        }
+        node(s, id).path_data().unwrap().subpaths[0].anchors[0].h_out.x
+    };
+
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    let moved = drag(&mut s, 100.0);
+    assert!(moved > 120.0);
+    sel(&mut s, &[id]);
+    assert_eq!(drag(&mut s, moved), moved);
+}
+
+/// Removing an anchor of one path leaves that path selected whole, so the handles of both paths hide
+/// again, also while the other path keeps its selected anchors.
+#[test]
+fn direction_handles_end_when_an_edit_drops_the_selected_anchors_of_one_path() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    s.execute("select.object.directionHandles", &json!({})).unwrap();
+    assert!(s.doc().unwrap().selection.direction_handles);
+    s.execute("path.removeAnchor", &json!({"id": a.0, "anchor": 0})).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [a, b]);
+    assert_eq!(selection.anchors.keys().copied().collect::<Vec<_>>(), [b]);
+    assert!(!selection.direction_handles);
+}
+
 #[test]
 fn direction_handles_leave_out_hidden_and_locked_paths() {
     let mut s = session();
@@ -3614,6 +3763,7 @@ fn direction_handles_select_many_paths_in_groups_and_layers_in_paint_order() {
         want.add(id);
         want.anchors.insert(id, (0..4).map(|i| (0, i)).collect());
     }
+    want.direction_handles = true;
     want.new_art = st.selection.new_art.clone();
     assert_eq!(st.selection.objects.len(), paths.len());
     assert_eq!(st.selection, want);
@@ -3725,6 +3875,121 @@ fn object_isolate_without_id_uses_the_selection() {
     sel(&mut s, &[a]);
     s.execute("object.isolate", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().isolation, Some(a));
+}
+
+/// With the default-off `isolateActiveLayerWhenNothingSelected` preference on, `object.isolate`
+/// with no id and no selection isolates the active layer, but only with more than one layer.
+#[test]
+fn object_isolate_without_id_isolates_the_active_layer_only_when_the_preference_is_on() {
+    let two_layers = |s: &mut Session| {
+        let first = s.doc().unwrap().doc.layers[0].id;
+        let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+        s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        first
+    };
+
+    // Off by default: nothing selected still fails, even with two layers.
+    let mut s = session();
+    assert!(!s.prefs.isolate_active_layer_when_nothing_selected);
+    assert_eq!(s.execute("prefs.get", &json!({"key": "isolateActiveLayerWhenNothingSelected"})).unwrap(), json!(false));
+    let _first = two_layers(&mut s);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, with two layers: the active layer is isolated.
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "isolateActiveLayerWhenNothingSelected", "value": true})).unwrap();
+    assert!(s.prefs.isolate_active_layer_when_nothing_selected);
+    let first = two_layers(&mut s);
+    assert_eq!(s.doc().unwrap().current_layer(), Some(first));
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(first));
+
+    // On, with a single layer: nothing to isolate against, so it still fails.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+
+    // On, but a selection exists: the selected object wins over the active layer.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a]);
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().isolation, Some(a));
+
+    // On, but already in isolation mode: the active layer is not isolated, isolation stays put.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, Some(g));
+
+    // On, but only a ruler guide is selected: that is still a selection, so it fails and the
+    // guide stays selected.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let _first = two_layers(&mut s);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 120})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    assert!(s.doc().unwrap().selection.objects.is_empty() && s.doc().unwrap().selection.guides.len() == 1);
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+    assert_eq!(s.doc().unwrap().selection.guides.len(), 1);
+
+    // On, but the active layer is hidden: isolating it is refused as for an explicit id.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = two_layers(&mut s);
+    s.execute("layer.setProps", &json!({"ids": [first.0], "visible": false})).unwrap();
+    assert!(s.execute("object.isolate", &json!({})).is_err());
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+/// Entering isolation mode on a layer queues a toast naming it; isolating anything else, or the
+/// same layer again, queues none.
+#[test]
+fn isolating_a_layer_toasts_its_name() {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+
+    // An explicitly isolated layer.
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
+    // The layer that is already isolated is not entered again.
+    s.execute("object.isolate", &json!({"id": layer.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // A group is not a layer: no toast.
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 0.0, 50.0, 50.0);
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    assert_eq!(s.take_toasts(), vec![]);
+
+    // The active layer isolated by the nothing-selected preference toasts too.
+    let mut s = session();
+    s.prefs.isolate_active_layer_when_nothing_selected = true;
+    let first = s.doc().unwrap().doc.layers[0].id;
+    let _second = id_of(&s.execute("layer.new", &json!({})).unwrap());
+    s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let _ = s.take_toasts();
+    s.execute("object.isolate", &json!({})).unwrap();
+    assert_eq!(s.take_toasts(), vec![Toast::own("Layer [Layer 1] entered isolation mode.", Level::Info)]);
 }
 
 /// In isolation mode Select › Same and Select › Object select only objects in the isolated group.
@@ -4703,6 +4968,22 @@ fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_pl
             }
         }
     }
+    // A wrapped paragraph: its wrap becomes a forced line break, so its lines differ, and the last
+    // one moves by its share of the spaces the frame had no room for.
+    let words = format!("Wavewave Zorbin{}", " ".repeat(40));
+    for justify in ["center", "right"] {
+        let mut s = session();
+        let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+        s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+        let before = starts(&s, t);
+        assert_eq!(before.len(), 2, "{justify}: it wraps");
+        sel(&mut s, &[t]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let after = starts(&s, t);
+        assert_eq!(after.len(), 2, "{justify}");
+        assert!((after[0] - before[0]).abs() < 1e-3, "{justify}: {before:?} → {after:?}");
+        assert!(after[1] < before[1] - 1.0, "{justify}: {before:?} → {after:?}");
+    }
 }
 
 #[test]
@@ -4762,8 +5043,84 @@ fn area_to_point_turns_wraps_into_breaks() {
     sel(&mut s, &[a]);
     s.execute("type.convertToPointType", &json!({})).unwrap();
     let txt = plain(&s, a);
-    assert!(txt.contains('\n'), "{txt:?}");
-    assert_eq!(txt.replace('\n', " "), "one two three four five six");
+    assert!(txt.contains('\u{2028}') && !txt.contains('\n'), "{txt:?}");
+    assert_eq!(txt.replace('\u{2028}', " "), "one two three four five six");
+}
+
+/// Convert To Point Type keeps a wrapped line in its paragraph: a numbered list keeps its two
+/// items, and each line stays where it was, with the paragraph space only between the items.
+#[test]
+fn area_to_point_keeps_the_paragraphs_of_a_wrapped_list() {
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| t.xf * lay.glyphs[l.glyph_start].origin).collect::<Vec<_>>()
+    };
+    let mut s = session();
+    let words = "Mix the flour and the water and knead the dough\nLet the dough rest for an hour";
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "size": 16, "area": {"width": 170, "height": 300}})).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [a.0], "list": "number", "spaceAfter": 8})).unwrap();
+    let before = starts(&s, a);
+    assert!(before.len() > 2, "the items wrap: {before:?}");
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    assert_eq!(t.paragraph_count(), 2, "{:?}", t.plain_text());
+    let after = starts(&s, a);
+    assert_eq!(after.len(), before.len());
+    for (a, b) in after.iter().zip(&before) {
+        assert!((*a - *b).hypot() < 0.01, "{before:?} → {after:?}");
+    }
+}
+
+/// Ruby on a word after a wrap stays on that word, though the forced line break takes more bytes
+/// than the space it replaces.
+#[test]
+fn area_to_point_moves_ruby_with_its_word() {
+    let mut s = session();
+    let words = "alpha bravo delta gamma kappa omega";
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "area": {"width": 80, "height": 200}})).unwrap());
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+    assert!(lines.len() > 1, "it wraps");
+    let (start, end) = (lines[1].start, lines[1].start + 5);
+    let word = &words[start..end];
+    let ruby = json!([{"start": start, "end": end, "text": "up"}]);
+    s.execute("text.editRange", &json!({"id": a.0, "start": start, "end": end, "insert": word, "ruby": ruby})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    let plain = t.plain_text();
+    assert_eq!(t.ruby.iter().map(|r| plain.get(r.start..r.end)).collect::<Vec<_>>(), [Some(word)], "{plain:?}");
+}
+
+/// A space at the end of a warichu block is set with the block, so only the space after the block
+/// gives way to the forced line break.
+#[test]
+fn area_to_point_keeps_the_spaces_of_a_warichu_block() {
+    let mut s = session();
+    let words = "ab\u{3000} 00000000000000000000";
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "size": 12, "area": {"width": 60, "height": 400}})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "start": 0, "end": "ab\u{3000}".len(), "warichu": true})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let txt = plain(&s, a);
+    assert!(txt.starts_with("ab\u{3000}\u{2028}0"), "{txt:?}");
+}
+
+/// In vertical type a space at the end of a tate-chu-yoko block is set with the block, so only the
+/// space after the block gives way to the forced line break.
+#[test]
+fn area_to_point_keeps_the_spaces_of_a_tate_chu_yoko_block() {
+    let mut s = session();
+    let words = "ab\u{3000} 00000000000000000000";
+    let area = json!({"width": 400, "height": 60});
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "size": 12, "vertical": true, "area": area})).unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "start": 0, "end": "ab\u{3000}".len(), "tateChuYoko": true})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let txt = plain(&s, a);
+    assert!(txt.starts_with("ab\u{3000}\u{2028}0"), "{txt:?}");
 }
 
 /// Convert To Point Type keeps the lines that a paragraph return or a forced line break (U+2028)
@@ -5046,7 +5403,7 @@ fn line_ends(s: &Session, id: NodeId) -> (Vec<(f64, f64)>, bool) {
 
 /// Release Guides turns ruler guides into paths with no fill or stroke, each in one undo step. An
 /// artboard guide becomes a line across its artboard, and a canvas guide becomes a line across the
-/// bounds of all the artboards.
+/// document's 16,383 pt drawing area.
 #[test]
 fn release_guides_turns_ruler_guides_into_paths() {
     let mut s = session();
@@ -5057,8 +5414,8 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
     s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
     let d = &s.doc().unwrap().doc;
-    let (ab, all) = (d.artboards[0].rect, d.artboards[0].rect.union(d.artboards[1].rect));
-    assert!(all.x1 > ab.x1);
+    let (ab, da) = (d.artboards[0].rect, d.drawing_area());
+    assert!(da.x1 > ab.x1);
     let layer = s.doc().unwrap().current_layer();
     // The selected artboard guide goes, and a selected path across its artboard takes its place.
     s.execute("guide.select", &json!({"indexes": [1]})).unwrap();
@@ -5074,21 +5431,45 @@ fn release_guides_turns_ruler_guides_into_paths() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(guides(&s), vec![(false, 300.0), (false, 50.0)]);
     assert!(s.doc().unwrap().doc.node(line).is_none());
-    // index releases the canvas guide as a line across the artboards.
+    // index releases the canvas guide as a 16,383 pt line across the drawing area.
     assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
     assert_eq!(guides(&s), vec![(false, 50.0)]);
     let [line] = selected(&s)[..] else { panic!("one path selected") };
-    assert_eq!(line_ends(&s, line), (vec![(all.x0, 300.0), (all.x1, 300.0)], false));
+    let (ends, is_guide) = line_ends(&s, line);
+    assert_eq!((ends.clone(), is_guide), (vec![(da.x0, 300.0), (da.x1, 300.0)], false));
+    assert!((ends[1].0 - ends[0].0 - vectorcraft_doc::DRAWING_AREA_SIDE).abs() < 1e-6);
     // ids releases those guide paths.
     assert_eq!(s.execute("view.guides.release", &json!({"ids": [g.0]})).unwrap()["count"], 1);
     assert!(matches!(node(&s, g).kind, NodeKind::Path { guide: false, .. }));
     assert_eq!(selected(&s), vec![g]);
-    // Locked guides are not released by index or ids.
+    // Locked guides are not released: by index or ids, or with no guide selected.
+    let still = guide_path(&mut s, 50.0);
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
-    for p in [json!({"index": 0}), json!({"ids": [g.0]})] {
+    for p in [json!({"index": 0}), json!({"ids": [g.0]}), json!({})] {
         assert!(matches!(s.execute("view.guides.release", &p), Err(EngineError::Other(m)) if m == "guides are locked"), "{p}");
     }
     assert_eq!(guides(&s).len(), 1);
+    assert!(matches!(node(&s, still).kind, NodeKind::Path { guide: true, .. }));
+}
+
+/// Release Guides releases every guide in isolation mode too, and selects only the paths in the isolated group.
+#[test]
+fn release_guides_selects_only_the_paths_in_the_isolated_group() {
+    let mut s = session();
+    let (outside, a, b) = (guide_path(&mut s, 0.0), guide_path(&mut s, 50.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.release", &json!({})).unwrap()["count"], 2);
+    let is_guide = |s: &Session, id: NodeId| matches!(node(s, id).kind, NodeKind::Path { guide: true, .. });
+    assert_eq!((is_guide(&s, outside), is_guide(&s, a)), (false, false));
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![a]));
+    // A ruler guide becomes a path on its layer, outside the group.
+    assert_eq!(s.execute("view.guides.release", &json!({"index": 0})).unwrap()["count"], 1);
+    assert!(guides(&s).is_empty());
+    assert_eq!((s.doc().unwrap().isolation, selected(&s)), (Some(g), vec![]));
 }
 
 /// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has
@@ -6317,9 +6698,12 @@ fn ruler_guides_live_on_layers() {
     s.execute("guide.setLayer", &json!({"index": 1, "layer": second.0})).unwrap();
     assert!(s.execute("guide.setLayer", &json!({"index": 1, "layer": 99999})).is_err());
     // Several at once, as dragging their rows onto a layer's row does.
+    let undo = s.doc().unwrap().history.undo.len();
     s.execute("guide.setLayer", &json!({"indexes": [0, 1], "layer": first.0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     assert!(s.doc().unwrap().doc.ruler_guides().iter().all(|g| g.layer == Some(first)));
     s.execute("guide.setLayer", &json!({"indexes": [1], "layer": second.0})).unwrap();
+    assert!(s.execute("guide.setLayer", &json!({"indexes": [], "layer": first.0})).is_err());
     assert!(s.execute("guide.setLayer", &json!({"indexes": [7], "layer": first.0})).is_err());
     // `indexes` that is not a list, or given with `index`, is an error; an index given twice counts once.
     assert!(s.execute("guide.setLayer", &json!({"indexes": 0, "layer": first.0})).is_err());
@@ -6859,18 +7243,21 @@ fn crop_image_trim_no_op_and_transparent_failure_keep_the_original() {
 fn crop_image_trim_checks_the_rgba_size_before_decoding() {
     // 1-bit gray PNGs, header only: their samples are within the decoder's limit, and as RGBA
     // (4 bytes a pixel) they are just over or just within the 2 GB allowance.
-    let trim = |w: u32, h: u32| {
-        let png = crate::tests_linkspanel::png_header(w, h);
+    let trim_file = |png: &[u8]| {
         let mut s = Session::new();
-        s.execute("document.open", &json!({"name": "wall.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        s.execute("document.open", &json!({"name": "wall.png", "dataBase64": vectorcraft_format::base64_encode(png)})).unwrap();
         s.execute("select.all", &json!({})).unwrap();
         s.execute("object.cropImage", &json!({"trim": true})).unwrap_err().to_string()
     };
+    let trim = |w: u32, h: u32| trim_file(&crate::tests_linkspanel::png_header(w, h));
     let over = trim(23_171, 23_170);
     assert!(over.contains("an image of 23171 × 23170 pixels is too large to draw"), "{over}");
     // One column fewer is within the allowance: it is decoded, and its missing rows can't be read.
     let within = trim(23_170, 23_170);
     assert!(within.contains("the image's pixels can't be read"), "{within}");
+    // 16-bit RGBA samples take eight bytes a pixel: past the allowance, though the RGBA pixels fit.
+    let deep = trim_file(&crate::tests_linkspanel::png_header_as(20_000, 20_000, [16, 6, 0, 0, 0]));
+    assert!(deep.contains("an image of 20000 × 20000 pixels is too large to draw: it needs 3 GB of memory"), "{deep}");
 }
 
 #[test]

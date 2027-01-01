@@ -8,9 +8,11 @@ use vectorcraft_doc::MAX_INLINE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::analysis::OutlineOutput;
-use super::apply::{paints_stroke, stroked};
+use super::analysis::{OutlineOutput, draws_nothing_at_opacity};
+use super::apply::{EFFECT_INCOMPLETE, paints_stroke, stroked};
+use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Rect, Result, effects};
+use crate::gradient_inks::{InkNotes, in_one_set, noting_stroke_inks};
 use crate::placed::{box_nodes, expand_read};
 use crate::symbols::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 
@@ -76,9 +78,26 @@ pub struct Files {
     nested: Vec<String>,
     /// A file's art nested too deep, even if its placed document's frame does not show on the pages.
     pub(super) nested_anywhere: bool,
-    /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages.
-    /// With `None`, `nested` reports files regardless of where the frame shows.
+    /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages, and
+    /// `inks` only strokes that show on them. With `None`, both report files regardless of where they show.
     pub(super) pages: Option<Vec<Rect>>,
+    /// What outlining strokes in the files' art changed about their inks, for those that show on the pages.
+    pub(super) inks: InkNotes,
+    /// Outlining a stroke in the files' art that shows on none of the pages changed its inks.
+    pub(super) inks_elsewhere: bool,
+}
+
+/// The objects in the opacity masks of `art`, those in the masks of other masks included.
+fn mask_art(art: &Node) -> HashSet<NodeId> {
+    let mut found = HashSet::new();
+    art.walk(&mut |n| {
+        if let Some(mask) = &n.extras().mask {
+            vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| {
+                found.insert(c.id);
+            });
+        }
+    });
+    found
 }
 
 impl Default for Files {
@@ -106,6 +125,8 @@ impl Files {
             nested: vec![],
             nested_anywhere: false,
             pages: None,
+            inks: InkNotes::default(),
+            inks_elsewhere: false,
         }
     }
 
@@ -134,6 +155,31 @@ impl Files {
             }
         }
         Ok(())
+    }
+
+    /// Adds what outlining `strokes`, those of objects in the art `id` of a file, changed about their inks. When
+    /// pages are set, the stroke must show on one of them, and one in an opacity mask, which prints no ink, does not
+    /// count.
+    fn note_inks(&mut self, d: &Document, id: NodeId, strokes: Vec<(NodeId, InkNotes)>) {
+        let mut in_masks = None;
+        for (stroke, inks) in strokes {
+            let all = self.inks.and(inks);
+            if all == self.inks {
+                continue;
+            }
+            if let Some(pages) = self.pages.as_deref() {
+                let in_art = d.node(stroke).is_some();
+                if !in_art && in_masks.get_or_insert_with(|| d.node(id).map(mask_art).unwrap_or_default()).contains(&stroke) {
+                    continue;
+                }
+                let shown = if in_art { stroke } else { id };
+                if !d.is_visible(shown) || d.node(shown).is_none_or(|n| OutlineOutput::new(pages, d, shown).misses_with_masks(d, n)) {
+                    self.inks_elsewhere = true;
+                    continue;
+                }
+            }
+            self.inks = all;
+        }
     }
 
     /// Whether `id` is art of a file that took the place of its placed document.
@@ -276,8 +322,9 @@ impl Files {
         if let Some(mask) = n.extras().mask.as_deref() {
             count = count.saturating_add(self.files_with_art(d, &mask.art, false, known));
         }
+        let clip_at = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            count = count.saturating_add(self.files_with_art(d, c, clipping || (i == 0 && n.clips()), known));
+            count = count.saturating_add(self.files_with_art(d, c, clipping || clip_at == Some(i), known));
         }
         count
     }
@@ -338,8 +385,9 @@ impl Files {
         h.live_strokes_with_text |= inner.live_strokes_with_text;
         h.unread = h.unread.saturating_add(inner.unread);
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        let clip_at = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            self.art(d, c, (leaf, clipping || (i == 0 && n.clips())), symbols, h);
+            self.art(d, c, (leaf, clipping || clip_at == Some(i)), symbols, h);
         }
     }
 
@@ -360,9 +408,16 @@ impl Files {
         let left = self.left.checked_sub(made).ok_or_else(too_many)?;
         // The art left out draws no more once the file is opened.
         let placed = self.pages.is_some().then(|| n.clone());
+        let planned = (n.count_with_masks() as u64).saturating_sub(1) + made;
         let mut notes = vec![];
-        if expand_read(d, id, &read, boxed, &mut notes, C)? {
+        // Nothing flattens the outlines that this makes of strokes.
+        let (expanded, strokes) = noting_stroke_inks(|| in_one_set(|| expand_read(d, id, &read, boxed, &mut notes, C)));
+        if expanded? {
+            // Paths whose effects can't follow the placement are the art of the effects now.
+            let more = d.node(id).map_or(0, |n| (n.count_with_masks() as u64).saturating_sub(planned));
+            let left = left.checked_sub(more).ok_or_else(too_many)?;
             self.note_nested(d, id, placed, notes)?;
+            self.note_inks(d, id, strokes);
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
@@ -374,11 +429,18 @@ impl Files {
     }
 
     /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws. One that stays
-    /// takes nothing off the limit.
-    pub fn open_symbol(&mut self, d: &mut Document, id: NodeId) -> Result<()> {
+    /// takes nothing off the limit. The art drawn for an instance that shows is an error when a geometry
+    /// effect in it could not be applied in full, which only counts with
+    /// [`FlattenOptions::whole_effects`]; an instance that does not show then stays.
+    pub fn open_symbol(&mut self, d: &mut Document, id: NodeId, o: &FlattenOptions) -> Result<()> {
         vectorcraft_doc::cancel::check()?;
-        let mut left = self.left;
-        if expand_drawn_instance(d, id, &mut left)?.ok_or_else(too_many)? {
+        let (mut left, mut incomplete) = (self.left, false);
+        let expanded = expand_drawn_instance(d, id, &mut left, o.whole_effects.then_some(&mut incomplete))?;
+        // The fill or stroke of a group around it paints no shape of an instance.
+        if incomplete && d.is_visible(id) && !draws_nothing_at_opacity(d, id) {
+            return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+        }
+        if expanded.ok_or_else(too_many)? {
             self.left = left;
         } else {
             self.stay.insert(id);

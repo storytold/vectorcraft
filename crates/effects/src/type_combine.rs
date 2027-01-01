@@ -62,8 +62,8 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
     let glyphs = layout.glyphs.iter().chain(&layout.ruby).map(|g| (g.run, &g.outline));
     let similarity = is_similarity(t.xf);
     let effects: Vec<Effect> = n.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
-    let trap_only = effects.iter().all(|e| e.id == crate::trap::TRAP);
-    // Outline can use a character stroke's paint for a new 1 pt edge in the document.
+    let trap_only = effects.iter().filter(|e| !e.leaves_members()).all(|e| e.id == crate::trap::TRAP);
+    // Outline can use a character stroke's paint for a new hairline edge in the document.
     let edges = effects.iter().any(|e| e.visible && e.id == "pathfinder.outline");
     let looks = t.runs.iter().map(|run| placed_look(n, &run.style, layout, t.xf, similarity, edges));
     let mut runs: Vec<_> = looks.map(|look| (look, vec![])).collect();
@@ -94,29 +94,32 @@ fn combined_shapes(n: &Node, t: &TextObject, layout: &TextLayout, db: &FontDb) -
 }
 
 /// Does `t` draw a glyph, an underline or a strikethrough that a Pathfinder effect can combine?
-pub(crate) fn has_letters(t: &TextObject) -> bool {
-    !crate::reshape::glyph_outlines(t).1.elements().is_empty()
+pub fn has_letters(t: &TextObject) -> bool {
+    !crate::reshape::glyph_outlines(t).elements().is_empty()
 }
 
 /// Type `n` as the one nonzero path in document space that the shapes of its letters fill: what its
-/// Pathfinder effects leave of them, or all its glyphs, underlines and strikethroughs. `None` for other
-/// objects. `doc` gives the inline graphics their size ([`Document::inline_resolved`]).
-pub(crate) fn letters_outline(doc: Option<&Document>, n: &Node) -> Option<PathData> {
+/// Pathfinder effects leave of them, or all its glyphs, underlines and strikethroughs as the fills or
+/// strokes of a group take them ([`crate::reshape::group_glyph_outlines`]). `stroked`: strokes of the
+/// type itself go along that path. `None` for other objects. `doc` gives the inline graphics their size
+/// ([`Document::inline_resolved`]).
+pub(crate) fn letters_outline(doc: Option<&Document>, n: &Node, stroked: bool) -> Option<PathData> {
     let NodeKind::Text(t) = &n.kind else { return None };
     combined_type_outline(doc, n).or_else(|| {
         let t = resolved(doc, t);
-        Some(PathData::from_bezpath(&crate::reshape::glyph_outlines(&t).1).transformed(t.xf))
+        Some(PathData::from_bezpath(&crate::reshape::group_glyph_outlines(&t, stroked)).transformed(t.xf))
     })
 }
 
 /// The shapes in document space that the art of type `n` paints apart: each one its Pathfinder effects
-/// leave, or one path for each run. None for other objects. `doc`: [`letters_outline`].
+/// leave, or one path for each run, which a stroke of the run follows too. None for other objects.
+/// `doc`: [`letters_outline`].
 pub(crate) fn letter_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     let NodeKind::Text(t) = &n.kind else { return vec![] };
     let shapes: Vec<_> = if let Some(pieces) = combined_type_pieces(doc, n) {
         pieces.iter().filter_map(leaf_geometry).collect()
     } else {
-        let runs = crate::reshape::glyph_outlines(&resolved(doc, t)).0;
+        let runs = crate::reshape::glyph_outlines_by_run(&resolved(doc, t), n.extras().hidden_text_strokes);
         runs.iter().map(|run| (PathData::from_bezpath(run).transformed(t.xf), FillRule::NonZero)).collect()
     };
     shapes.into_iter().filter(|(path, _)| !path.is_empty()).collect()
@@ -146,7 +149,7 @@ fn layout_combined_type(doc: Option<&Document>, n: &Node) -> Option<CombinedShap
         return None;
     }
     let (db, t) = (FontDb::global(), resolved(doc, t));
-    let layout = vectorcraft_text::layout(db, &t);
+    let layout = vectorcraft_text::laid_out(&t);
     combined_shapes(n, &t, &layout, db)
 }
 
@@ -175,7 +178,7 @@ fn piece_with_rows(shape: &Node) -> Node {
 }
 
 /// Keep the placed fill and stroke of `shape`. If a character stroke is still in text space, place
-/// the area it paints as a separate node. Outline's edges are already 1 pt wide in the document.
+/// the area it paints as a separate node. Outline's edges are already hairlines in the document.
 fn placed_piece(shape: &Node, xf: Affine, stroke_placed: bool) -> (Node, Option<Node>) {
     let mut piece = piece_with_rows(shape);
     if stroke_placed {

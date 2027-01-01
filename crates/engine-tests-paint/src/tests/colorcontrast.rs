@@ -60,6 +60,28 @@ fn the_background_is_the_locked_art_behind_the_selected_type() {
 }
 
 #[test]
+fn contrast_reads_the_selected_automatic_point_of_a_wide_gradient() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 40, "width": 120, "height": 40})).unwrap();
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {"kind": "freeform", "stops": [
+            {"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"},
+        ]}}),
+    )
+    .unwrap();
+    let fitted = s.proxy_freeform(false).unwrap().0;
+    let first = fitted.points.first().unwrap().color;
+    let selected = fitted.points.get(6).unwrap().color;
+    assert_ne!(first, selected, "the test distinguishes fallback to the first point");
+    s.execute("paint.freeform.selectPoint", &json!({"index": 6})).unwrap();
+
+    let actual = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    let expected = s.execute("color.contrast", &json!({"color": vectorcraft_tools::params::color_json(&selected), "against": "#ffffff"})).unwrap();
+    assert!((ratio(&actual) - ratio(&expected)).abs() < 1e-2, "{actual} expected {expected}");
+}
+
+#[test]
 fn characters_selected_by_the_type_tool_are_measured_alone() {
     let mut s = session();
     let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABBCC", "size": 24, "color": "#ff0000"})).unwrap();
@@ -618,6 +640,31 @@ fn a_targeted_layer_row_is_measured_without_the_layers_template_sublayers() {
         Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(layer).unwrap().appearance.set_contents_at(row);
         let r = s.execute("color.contrast", &json!({"against": "below"})).unwrap();
         assert_eq!(r["against"], against, "art={art}, template={template}: {r}");
+    }
+}
+
+/// One freeform gradient on objects of different proportions places different numbers of points, so the selected point can
+/// have another opacity in each: the color then has no one answer. The first point has one opacity in both.
+#[test]
+fn points_of_one_color_at_different_opacities_have_no_one_answer() {
+    let mut s = session();
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#000000", "opacity": 0.1}]);
+    let shape = |s: &mut Session, x: u32, width: u32| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 40})).unwrap()["id"].clone();
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform", "stops": stops}})).unwrap();
+        (id, s.proxy_freeform(false).unwrap().0.points[1].opacity)
+    };
+    let (square, few) = shape(&mut s, 10, 40);
+    let (wide, many) = shape(&mut s, 60, 120);
+    assert!(few < many, "{few}, {many}");
+    s.execute("select.set", &json!({"ids": [square, wide]})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"index": 1})).unwrap();
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("give `opacity`"), "{e}");
+    for (index, params) in [(1, json!({"against": "#ffffff", "opacity": 100})), (0, json!({"against": "#ffffff"}))] {
+        s.execute("paint.freeform.selectPoint", &json!({"index": index})).unwrap();
+        let r = s.execute("color.contrast", &params).unwrap();
+        assert!((ratio(&r) - 21.0).abs() < 1e-6, "point {index}: {r}");
     }
 }
 
@@ -1225,6 +1272,10 @@ fn a_grouped_clipping_paths_nested_fill_is_behind_the_selection() {
     assert_eq!(r["against"], "#ff0000", "{r}");
 }
 
+fn child_index(s: &Session, id: vectorcraft_doc::NodeId) -> u32 {
+    u32::try_from(s.active().unwrap().doc.position(id).unwrap().1).unwrap()
+}
+
 /// A fill supplied by a dynamic symbol instance's override is behind the picked object it clips.
 #[test]
 fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
@@ -1238,10 +1289,11 @@ fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
     s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
     s.execute("appearance.removeItem", &json!({"index": fill_index(&s)})).unwrap();
     assert!(s.doc().unwrap().doc.node(clip).unwrap().appearance.fill().is_none());
+    let (clip_index, square_index) = (child_index(&s, clip), child_index(&s, square));
     let inst = id(s.execute("symbol.new", &json!({"name": "Clipped Square", "ids": [group.0], "type": "dynamic"})).unwrap());
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![clip_index] });
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![square_index] });
     let r = s.execute("color.contrast", &json!({})).unwrap();
     assert_eq!(r["against"], "#ff0000", "{r}");
 }
@@ -1420,7 +1472,7 @@ fn a_failing_color_answers_the_closest_passing_color_of_its_hue() {
     assert!((oklch_hue(&aa) - want).abs() < 1.0, "{} {want}", oklch_hue(&aa));
     assert!(matches!(aa, vectorcraft_color::Color::Rgb { .. }), "an RGB color answers RGB: {aa:?}");
     // White on #355F78 is 6.87:1 and black 3.05:1, so no color reaches AAA's 7:1.
-    assert!(r["fix"]["aaa"].is_null(), "{r}");
+    assert_eq!(r["fix"].get("aaa"), Some(&Value::Null), "{r}");
     let large = s.execute("color.contrast", &json!({"color": "#fdc96e", "against": "#355f78", "for": "largeText"})).unwrap();
     let aaa = s.execute("color.contrast", &json!({"color": large["fix"]["aaa"], "against": "#355f78"})).unwrap();
     assert!((4.5..4.57).contains(&ratio(&aaa)), "large text AAA is AA's 4.5:1 for normal text: {aaa}");
@@ -1452,6 +1504,7 @@ fn the_backdrop_shows_black_as_the_appearance_of_black_setting_does() {
     let cms = vectorcraft_color::cms::active();
     let mut s = Session::new();
     let p = json!({"color": serde_json::to_value(k).unwrap(), "against": "#ffffff"});
+    s.prefs.black_on_screen = "accurate".into();
     let (accurate, backdrop) = crate::cmd::contrast_measure(&s, &p).unwrap();
     assert_ne!(backdrop.shown(&cms, &k), [[0.0; 3]; 3]);
     s.prefs.black_on_screen = "rich".into();
@@ -1488,7 +1541,7 @@ fn a_translucent_fix_passes_at_eight_bits() {
     let p = json!({"color": "#202020", "against": "#ffffff", "opacity": 41.7, "for": "graphics"});
     let r = s.execute("color.contrast", &p).unwrap();
     assert_eq!(r["graphics"]["aa"], false, "{r}");
-    assert!(r["fix"]["aa"].is_null(), "{r}");
+    assert_eq!(r["fix"].get("aa"), Some(&Value::Null), "{r}");
 }
 
 #[test]
@@ -1503,7 +1556,7 @@ fn a_passing_color_has_no_fix_and_graphics_have_no_aaa_fix() {
     let back = s.execute("color.contrast", &json!({"color": g["fix"]["aa"], "against": "#ffffff"})).unwrap();
     assert!((3.0..3.04).contains(&ratio(&back)), "{back}");
     let large = s.execute("color.contrast", &json!({"color": "#fdc96e", "against": "#355f78", "for": "largeText"})).unwrap();
-    assert!(large["fix"]["aa"].is_null(), "4.49:1 meets large text AA: {large}");
+    assert_eq!(large["fix"].get("aa"), Some(&Value::Null), "4.49:1 meets large text AA: {large}");
     assert!(!large["fix"]["aaa"].is_null(), "{large}");
 }
 
@@ -1526,7 +1579,7 @@ fn a_fix_is_drawn_at_the_same_opacity_and_none_passes_out_of_reach() {
     let p = json!({"color": "#808080", "against": "#ffffff", "opacity": 50, "for": "largeText"});
     let r = s.execute("color.contrast", &p).unwrap();
     assert_eq!(r["largeText"]["aa"], false, "{r}");
-    assert!(r["fix"]["aaa"].is_null(), "no gray at 50 % reaches 4.5:1: {r}");
+    assert_eq!(r["fix"].get("aaa"), Some(&Value::Null), "no gray at 50 % reaches 4.5:1: {r}");
     let back = s.execute("color.contrast", &json!({"color": r["fix"]["aa"], "against": "#ffffff", "opacity": 50})).unwrap();
     assert!((3.0..3.04).contains(&ratio(&back)), "{back}");
 }
@@ -1998,9 +2051,10 @@ fn with_nothing_selected_the_color_is_drawn_as_new_art() {
     assert!((ratio(&quarter) - light).abs() < 1e-3, "the 50 % layer draws it at 25 %: {quarter}");
 }
 
-/// Staining replaces a spot-linked solid with an unlinked solid, even at a partial tint.
+/// A full stain gives a spot-linked solid the paint of the stain: no swatch for a plain color, which the
+/// Duotone recolors, and the swatch of a stain in a spot ink, which the Duotone skips.
 #[test]
-fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
+fn stained_spot_parts_take_the_swatch_link_of_the_stain() {
     let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
     let mut s = black_square();
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
@@ -2016,9 +2070,14 @@ fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
     assert!(ratio(&plain) > 1.5, "the unstained spot keeps its link: {plain}");
     s.active_mut().unwrap().selection.symbol_part = None;
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: path.clone() });
     let stained = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
     assert!(ratio(&stained) < ratio(&plain) && ratio(&stained) < 1.01, "the unlinked stain is recolored white: {stained}");
+    s.active_mut().unwrap().selection.symbol_part = None;
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 100})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    let linked = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&linked) > ratio(&plain), "the stain in the full ink is darker than half of it: {linked}");
 }
 
 /// Two selected navy objects with the same adjustment, one spot-linked and one unlinked.
@@ -2406,10 +2465,12 @@ fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
         s.execute("stroke.set", &json!({"weight": 100})).unwrap();
         s.execute("paint.setStroke", &if stroked { json!({"color": "#000000"}) } else { json!({"none": true}) }).unwrap();
         if picked {
-            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let clip = vectorcraft_doc::NodeId(clip);
+            let group = s.active().unwrap().doc.ancestry(clip).unwrap()[1];
+            let clip_index = child_index(&s, clip);
             let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
             s.active_mut().unwrap().selection.symbol_part =
-                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![clip_index] });
         }
         s.fill_active = !stroked;
         let r = s.execute("color.contrast", &json!({"color": "#000000"}));
@@ -2439,10 +2500,12 @@ fn contrast_selected_clipping_paint_uses_the_active_pass() {
         s.execute("stroke.set", &json!({"weight": 1})).unwrap();
         s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
         if picked {
-            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let clip = vectorcraft_doc::NodeId(clip);
+            let group = s.active().unwrap().doc.ancestry(clip).unwrap()[1];
+            let clip_index = child_index(&s, clip);
             let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
             s.active_mut().unwrap().selection.symbol_part =
-                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![clip_index] });
         }
         for stroke in [false, true] {
             s.fill_active = !stroke;

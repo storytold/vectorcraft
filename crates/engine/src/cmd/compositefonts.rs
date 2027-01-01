@@ -16,7 +16,7 @@ use vectorcraft_doc::{CharClass, CompositeFont, CompositePart, CompositeParts, C
 pub(super) use vectorcraft_flatten::families::{CompositeImport, node_families, plan_import};
 use vectorcraft_text::FontDb;
 
-use super::fileio::{read_file_head, write_file};
+use super::fileio::{read_file_head, write_data_file};
 use super::textstyles::each_text_mut;
 use super::typecmd::refresh_bounds;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param};
@@ -309,15 +309,13 @@ pub(crate) fn set_fonts(d: &mut vectorcraft_doc::Document, after: &[CompositeFon
     })
 }
 
-/// `fonts` with `f` in place of the composite font of its name, or added, as Import Composite Fonts
-/// adds a font.
-pub(crate) fn with_font(fonts: &[CompositeFont], f: &CompositeFont) -> Vec<CompositeFont> {
-    let mut after = fonts.to_vec();
-    match after.iter_mut().find(|a| CompositeFont::same_name(&a.name, &f.name)) {
+/// Put `f` in `fonts` in place of the composite font of its name, or add it, as Import Composite
+/// Fonts adds a font.
+pub(crate) fn put_font(fonts: &mut Vec<CompositeFont>, f: &CompositeFont) {
+    match fonts.iter_mut().find(|a| CompositeFont::same_name(&a.name, &f.name)) {
         Some(a) => *a = f.clone(),
-        None => after.push(f.clone()),
+        None => fonts.push(f.clone()),
     }
-    after
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -368,7 +366,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let bytes = file_bytes(&fonts)?;
     match path {
         Some(path) => {
-            write_file(path, &bytes)?;
+            write_data_file(s, path, &bytes, C)?;
             Ok(json!({ "path": path, "count": fonts.len() }))
         }
         // The bytes are UTF-8 JSON text, so the lossy conversion changes nothing.
@@ -434,7 +432,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.doc()?.doc.composite_fonts.to_vec();
         let mut after = before.clone();
         for f in &fonts {
-            after = with_font(&after, f);
+            put_font(&mut after, f);
         }
         check_set(&after, &before, C)?;
         replace(s, "Import Composite Fonts", after)?;

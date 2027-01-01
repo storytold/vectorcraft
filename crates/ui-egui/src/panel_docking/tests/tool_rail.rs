@@ -193,6 +193,10 @@ fn a_plugin_another_test_installs_waits_for_the_counted_window() {
 #[test]
 fn each_change_of_what_the_rail_shows_runs_it() {
     let mut h = settled();
+    // The Properties panel shows the option rows of the active tool, and rows shown for the first time take a second pass
+    // of the frame to be laid out. With the panel closed, each frame has the one pass whose runs count here.
+    run(&mut h, "window.panel.close", json!({"panel": "properties"}));
+    h.frames(12);
     let mut wrong = Vec::new();
     for change in CHANGES {
         let before = picture(&h, "tools");
@@ -290,7 +294,7 @@ fn a_click_on_the_replayed_rail_runs_its_command_once() {
         let mut centers = rects.map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
         centers.find(|at| column.contains(*at)).unwrap_or_else(|| panic!("{label} is in the rail"))
     };
-    let mode = control(&h, "Draw Normal (Shift+D)");
+    let mode = control(&h, "Draw Normal");
     h.click(mode);
     assert_eq!(h.app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
     let (fill, stroke) = crate::panels::current_paints(&h.app);
@@ -315,6 +319,26 @@ fn the_open_drawer_runs_the_rail_in_every_pass() {
     h.frames(12);
     assert_eq!(rail_runs_in(&mut h, |h| h.frames(5)), 0, "the rail replays again");
     compare_with_a_fresh_run(&mut h);
+}
+
+/// Floating a bottom-docked toolbar by command gives its new column grid steps.
+#[test]
+fn a_command_floating_a_bottom_toolbar_restores_resize_steps() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"}));
+    let panel = Owner::Toolbar(h.app.ui.custom_toolbars.first().unwrap().id).panel();
+    let bottom = Action::move_beside(panel.clone(), CANVAS.to_owned(), DockPlacement::Edge(DockSide::Bottom));
+    run(&mut h, "window.panel.layout", json!({"action": bottom}));
+    let layout = layout_of(&h.app.ui);
+    assert!(floating_window(layout, &panel).is_none());
+    assert!(column_of(layout, &panel).is_none());
+
+    run(&mut h, "window.toolbar.float", json!({"name": "Mine"}));
+    let layout = layout_of(&h.app.ui);
+    assert!(floating_window(layout, &panel).is_some());
+    let steps = column_of(layout, &panel).expect("a floating toolbar has a column").1.steps;
+    assert!(steps.is_some_and(|steps| steps >= 1), "the floating column snaps to whole toolbar steps");
 }
 
 /// A docked toolbar made with New Toolbar and a docked strip torn off the Tools panel replay too, and run when the tool
@@ -640,7 +664,8 @@ fn a_toolbar_of_commands_widens_to_one_row() {
     let commands = ["Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
     let (window, row, wide) = mine_at(&mut h, 4, &commands);
     assert!(in_one_row(window, &row), "commands alone are one row: {window:?} {row:?}");
-    assert!(row.iter().all(|button| button.size() == row[0].size()), "the buttons are the same size: {row:?}");
+    let sizes: Vec<_> = row.iter().map(|button| button.size()).collect();
+    assert_eq!(sizes, vec![row[0].size(); commands.len()], "the buttons are the same size");
     let (window, square, two) = mine_at(&mut h, 2, &commands);
     assert!(in_one_row(window, &square[1..3]), "in two columns the commands share a line: {window:?} {square:?}");
     assert!(square[3].top() >= square[2].bottom(), "and the + button follows them on the next: {square:?}");
@@ -723,6 +748,31 @@ fn a_group_dragged_off_its_flyout_opens_in_a_row_under_the_preference() {
     assert_eq!(row.len(), pen_tools(&h), "the strip shows its group's tools: {row:?}");
     assert!(in_one_row(window, &row), "the strip is a row: {window:?} {row:?}");
     assert!(window.distance_to_pos(drop) < row[0].height(), "the strip follows the press to {drop:?}: {window:?}");
+}
+
+/// Tools grouped on a toolbar made with New Toolbar share a button there, and holding it opens the group's flyout, where a
+/// click picks the tool behind.
+#[test]
+fn a_group_on_a_new_toolbar_opens_its_flyout() {
+    use egui::accesskit::Role;
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "ellipse", "toolbar": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"}));
+    assert_eq!(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar is made").slots, [["ellipse", "slice"]]);
+    let (_, buttons, _) = mine_at(&mut h, 1, &["Ellipse Tool"]);
+    let group = buttons[0].center();
+    h.frame(vec![Event::PointerMoved(group), button(group, true)]);
+    h.frames(20);
+    h.frame(vec![button(group, false)]);
+    h.frames(2);
+    assert!(h.named("Tear Off Group", Role::Button).is_some(), "the held press opens the flyout");
+    let slice = [Role::MenuItemRadio, Role::MenuItemCheckBox, Role::MenuItem].into_iter().find_map(|role| h.named("Slice Tool", role));
+    let slice = slice.expect("the flyout lists the tool behind").center();
+    h.frame(vec![Event::PointerMoved(slice), button(slice, true)]);
+    h.frame(vec![button(slice, false)]);
+    h.frames(2);
+    assert_eq!(h.app.session.tool_id(), "slice", "a click in the flyout picks the tool");
 }
 
 /// After each of a long series of changes in a mixed order, the replayed rail is what a fresh run shows, in every frame:

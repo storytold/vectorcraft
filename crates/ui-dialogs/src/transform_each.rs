@@ -1,8 +1,8 @@
 //! Object → Transform → Transform Each: scale, move and rotate every selected object about its own
 //! reference point, with reflection, randomness, Transform Objects, Transform Patterns, Scale
 //! Corners and Scale Strokes & Effects (`object.transformEach`), previewed live on the canvas. Its
-//! Scale, Move and Rotate rows, the reflection checks and the reference point are the Transform
-//! effect's too ([`rows`], [`reflect_checks`], [`reference_point`]).
+//! Scale, Move and Rotate rows and the reference point are the Transform effect's too ([`rows`],
+//! [`reference_point`]).
 //!
 //! Fields: `scaleH`, `scaleV` (percentages, or with Absolute each object's width and height in pt),
 //! `relative` (Relative or Absolute scaling), `moveH`, `moveV` (pt), `rotate` (°), `reflectX`,
@@ -161,19 +161,22 @@ fn opening_fields(app: &VectorcraftApp, ctx: &egui::Context) -> DialogFields {
     f
 }
 
-/// The command's parameters without the scale options. The scales are the percentages with
-/// Relative and the Absolute targets with Absolute, where a side the objects don't share (Mixed) is
-/// left out, so each object keeps that side.
+/// The command's parameters without the scale options. Absolute omits mixed sides and shared
+/// sides left at a size past the limit.
 fn params(f: &DialogFields) -> Value {
+    let relative = relative(f);
     let mut p = json!({
-        "relative": relative(f),
+        "relative": relative,
         "moveH": num(f, "moveH", 0.0), "moveV": num(f, "moveV", 0.0),
         "rotate": num(f, "rotate", 0.0), "reflectX": flag(f, "reflectX"), "reflectY": flag(f, "reflectY"), "random": flag(f, "random"),
         "reference": num(f, "reference", 4.0).clamp(0.0, 8.0) as u64, "copy": false,
     });
     let (h, v) = scale_keys(f);
-    for (key, field) in [("scaleH", h), ("scaleV", v)] {
-        if let Some(n) = field_number(f, field) {
+    let (width, height) = shared_of(f);
+    for (key, field, shared) in [("scaleH", h, width), ("scaleV", v, height)] {
+        if let Some(n) = field_number(f, field)
+            && (relative || n.abs() <= MAX_ABSOLUTE || shared != Some(n))
+        {
             p[key] = json!(n);
         }
     }
@@ -488,12 +491,12 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut DialogFields, lengths: LengthUnits,
     shown.output
 }
 
-/// The Reflect X, Reflect Y and Random options of Transform Each and the Transform effect.
+/// The Reflect X, Reflect Y and Random options of Transform Each, on one line with room for them.
 pub(crate) fn reflect_checks(ui: &mut Ui, fields: &mut DialogFields) -> Response {
     const KEYS: [&str; 3] = ["reflectX", "reflectY", "random"];
     let mut edits = [None; 3];
     let read: &DialogFields = fields;
-    let shown = Stack::new().show(ui, |ui, _| {
+    let shown = Row::new().wrap(true).show(ui, |ui, _| {
         for (at, label) in [tl!("Reflect X"), tl!("Reflect Y"), tl!("Random")].into_iter().enumerate() {
             edits[at] = Checkbox::new(Bind::given(flag(read, KEYS[at]))).label(label).show(ui).value().copied();
         }
@@ -534,9 +537,9 @@ fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
             .on_set(set_from_outside)
             .full_width(),
         Param::section(tl!("Options")),
-        Param::new("objects", tl!("Transform Objects"), ParamKind::bool(true)),
+        Param::new("objects", tl!("Transform Objects"), ParamKind::bool(true)).beside_next(),
         Param::new("patterns", tl!("Transform Patterns"), ParamKind::bool(true)),
-        Param::new("strokes", tl!("Scale Strokes & Effects"), ParamKind::bool(true)),
+        Param::new("strokes", tl!("Scale Strokes & Effects"), ParamKind::bool(true)).beside_next(),
         Param::new("corners", tl!("Scale Corners"), ParamKind::bool(true)),
         Param::custom("reflectX", tl!("Reflect"), |ui, f, _| reflect_checks(ui, f))
             .companions(["reflectY", "random"])
@@ -569,6 +572,11 @@ pub fn open(app: &mut VectorcraftApp) {
     let shared = shared_size(app, app.session().general_unit());
     let lengths = crate::canvas::general_lengths(app); // PLAN: assumed path of cv.B5b
     let mut f = opening_fields(app, &ctx);
+    // A move kept from a larger canvas can be past the limit of this one.
+    let reach = move_limit.get();
+    for key in ["moveH", "moveV"] {
+        f.set(key, num(&f, key, 0.0).clamp(-reach, reach));
+    }
     for (key, side) in SHARED.into_iter().zip([shared.0, shared.1]) {
         if let Some(side) = side {
             f.set(key, side);
@@ -613,9 +621,8 @@ fn commit(app: &mut VectorcraftApp, f: &DialogFields, copy: bool) -> Result<(), 
     let (in_source, reverted, (uid, _), preview_tool_resets) = (open.in_source(app), open.reverted(app), open.document, open.preview_tool_resets);
     if !in_source {
         let reason = if reverted {
-            let reason = tl!("The document was reverted. Reopen this dialog to continue.");
-            app.status(reason);
-            reason
+            app.status("The document was reverted. Reopen this dialog to continue.");
+            tl!("The document was reverted. Reopen this dialog to continue.")
         } else if app.session().documents().iter().any(|doc| doc.uid == uid) {
             "switch back to the document where Transform Each was opened"
         } else {

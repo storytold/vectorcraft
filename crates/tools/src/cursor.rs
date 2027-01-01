@@ -23,11 +23,43 @@ impl TipRing {
     /// The outline at `at` as canvas feedback, black on a white halo as the pointer's ring is: for
     /// a tip that is not at the pointer, and a window that shows no painted pointer.
     pub fn overlays(self, at: Point) -> Vec<Overlay> {
-        let path = self.path(at);
-        vec![
-            Overlay::Path { path: path.clone(), color: [0xff, 0xff, 0xff], width: 3.0, dashed: false },
-            Overlay::Path { path, color: [0, 0, 0], width: 1.0, dashed: false },
-        ]
+        lines_on_halos(&[(self.path(at), false)])
+    }
+}
+
+/// Each path, dashed where its flag is set, as a black line on a white halo. Every halo comes
+/// before every line, so paths close together all stay whole.
+fn lines_on_halos(paths: &[(BezPath, bool)]) -> Vec<Overlay> {
+    [([0xff, 0xff, 0xff], 3.0), ([0, 0, 0], 1.0)]
+        .into_iter()
+        .flat_map(|(color, width)| paths.iter().map(move |(path, dashed)| Overlay::Path { path: path.clone(), color, width, dashed: *dashed }))
+        .collect()
+}
+
+/// The circle of a tool's brush about the pointer, in document units, drawn round the tool's own
+/// cursor: a tool gives it to the pointer ([`Tool::pointer_circle`](super::Tool::pointer_circle)),
+/// so the circle and the cursor move together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushCircle {
+    /// The radius of the brush.
+    pub radius: f64,
+    /// The radius of a dashed circle inside it, which shows the brush's intensity. The
+    /// pointer draws one too small for three dashes solid.
+    pub intensity: Option<f64>,
+}
+
+impl BrushCircle {
+    /// A circle of `radius` with no intensity shown.
+    pub fn new(radius: f64) -> Self {
+        Self { radius, intensity: None }
+    }
+
+    /// The circles at `at` as canvas feedback, as [`TipRing::overlays`] draws a tip.
+    pub fn overlays(self, at: Point) -> Vec<Overlay> {
+        let circle = |radius| TipRing { radius, map: Affine::IDENTITY }.path(at);
+        let mut paths = vec![(circle(self.radius), false)];
+        paths.extend(self.intensity.map(|radius| (circle(radius), true)));
+        lines_on_halos(&paths)
     }
 }
 
@@ -42,12 +74,16 @@ pub enum Cursor {
     /// Direct Selection over an anchor of a selected path: the white arrow with a filled square.
     DirectAnchorSelected,
     /// Over a segment a drag reshapes (Direct Selection, the Anchor Point tool, the Pen with Alt):
-    /// an arrowhead with a small curve between two anchor marks.
+    /// the white arrow with a small curve between two anchor marks.
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
-    /// The Shared Points tool at rest: the white arrow with a point where two outlines meet.
+    /// The Shared Points tool at rest: the white arrow with three stacked anchor squares.
     SharedPoints,
+    /// The Shared Points tool with Alt held: [`Self::SharedPoints`] with a plus.
+    SharedPointsAdd,
+    /// The Shared Points tool with Cmd (Ctrl elsewhere) held: [`Self::SharedPoints`] with a minus.
+    SharedPointsDelete,
     /// The Shared Points tool over an anchor of a path that isn't selected: the white arrow with a
     /// hollow square where two outlines meet.
     SharedPointsAnchor,
@@ -59,11 +95,12 @@ pub enum Cursor {
     SharedPointsSegment,
     /// The Shared Points tool dragging a point or a segment: the black arrow with the shared point.
     SharedPointsMove,
-    /// Alt-dragging a copy with the Shared Points tool: a double arrowhead with the shared point.
+    /// Dragging a copy with the Shared Points tool, Alt held after the press: a double arrowhead with the shared point.
     SharedPointsCopy,
     /// The Select by Path tool: a hollow arrow with a curved selection path.
     SelectByPath,
-    /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
+    /// Alt-dragging a copy with the Selection or Direct Selection tool: the arrow with two overlapping
+    /// squares.
     SelectionCopy,
     /// The Selection arrow over movable artwork.
     SelectionMove,
@@ -89,6 +126,8 @@ pub enum Cursor {
     CornerRadius,
     /// The Pen with the new-path asterisk: a click starts a new path.
     Pen,
+    /// The Quick Pen where a click starts a new path: the pen nib with a ticked arc.
+    QuickPen,
     /// The Pen without a badge, while a path is being drawn: a click adds its next anchor.
     PenDrawing,
     PenAdd,
@@ -100,7 +139,8 @@ pub enum Cursor {
     AnchorPoint,
     /// The Curvature tool: the pen nib with a curve badge.
     Curvature,
-    /// While drawing, over an end of another open path (a click joins the two).
+    /// While drawing, over an end of another open path (a click joins the two). Also the line and arc
+    /// tools and the Paintbrush with Join to Open Path Ends on, where ending there joins the path.
     PenJoin,
     /// Over the last anchor of the path being drawn: a click retracts its outgoing handle.
     PenConvert,
@@ -164,8 +204,10 @@ pub enum Cursor {
     /// The Pencil tool with Alt pressed after the drag starts and Alt key toggles to Smooth Tool off:
     /// releasing the mouse button with Alt still held closes the path. A drag started with Shift or
     /// Alt held draws an open straight line instead. Also while a freehand stroke is drawn back near
-    /// its start, or a stroke continuing a selected path near that path's other end, where
-    /// releasing the mouse button closes the path. The pencil with a ring.
+    /// its start, or a stroke continuing a selected path near that path's other end, after first
+    /// going farther away, where releasing the mouse button closes the path. With Join to Open Path
+    /// Ends on, also while a stroke that continues a path ends on that path's other end. The pencil
+    /// with a ring.
     PencilClose,
     /// The Pencil tool before a press that draws a straight line (Shift or Alt held). The pencil with a
     /// short level line.
@@ -173,13 +215,16 @@ pub enum Cursor {
     /// The Pencil tool before a press over an end of a selected open path: the stroke, freehand or a
     /// straight line, continues the path from that end. Also while a continuing stroke ends near an
     /// open end of another path selected at the press, where releasing the mouse button connects the
-    /// two. The pencil with a short line rising to the right.
+    /// two. With Join to Open Path Ends on, over an end of any open path. The pencil with a short line
+    /// rising to the right.
     PencilContinue,
     /// The Paintbrush tool.
     Paintbrush,
     /// The Paintbrush tool with Alt held: releasing the mouse button with Alt still held closes
-    /// the path. Also while a stroke is drawn back near its start, where releasing the mouse button
-    /// closes the path. The paintbrush with a ring.
+    /// the path. Also while a stroke is drawn back near its start, or a stroke continuing a selected
+    /// path near that path's other end, after first going farther away, where releasing the mouse
+    /// button closes the path. With Join to Open Path Ends on, also while a stroke that continues a
+    /// path ends on that path's other end. The paintbrush with a ring.
     PaintbrushClose,
     /// The Blob Brush tool: a dot at the pointer while the tool gives no [`TipRing`], else the
     /// ring with its center marked.
@@ -323,13 +368,14 @@ impl Cursor {
         }
     }
 
-    /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
-    /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
+    /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's and the Quick Pen's in
+    /// every state, the Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
     /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
-    /// crosshair at the hotspot.
+    /// crosshair at the hotspot. A tool's [`TipRing`] stays round it.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
+            | Cursor::QuickPen
             | Cursor::PenDrawing
             | Cursor::PenAdd
             | Cursor::PenDelete

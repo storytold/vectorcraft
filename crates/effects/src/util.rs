@@ -4,7 +4,7 @@ use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, V
 use serde_json::Value;
 use vectorcraft_doc::segment_length::{full_size, near_copy, working_scale};
 
-pub use vectorcraft_doc::random_transform::{flag, noise, num};
+pub use vectorcraft_doc::random_transform::{flag, noise, num, number, read_number, read_switch};
 
 pub fn text<'a>(p: &'a Value, key: &str, default: &'a str) -> &'a str {
     p.get(key).and_then(Value::as_str).unwrap_or(default)
@@ -35,7 +35,7 @@ pub fn mean_size(b: Rect) -> f64 {
 
 /// Non-linear path mapping (shared with live envelopes in `vectorcraft-doc`), and the split of
 /// segments into pieces within an anchor budget.
-pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, pieces};
+pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, nonlinear_anchors, pieces};
 
 /// About how many lines the renderer flattens `path` into at 1 px/pt: one for a straight
 /// segment, and for a curve the count Wang's formula gives at vello's tolerance of 0.25 px,

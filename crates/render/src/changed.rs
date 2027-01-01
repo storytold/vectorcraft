@@ -89,7 +89,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
 /// art also draws in the copies round it). Objects that an edit doesn't touch
 /// keep their identity, so this costs what changed, not the size of the document.
 pub fn changed(old: &Document, new: &Document) -> Changed {
-    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0)
+    changed_with(old, new, None, &crate::RenderOptions::default(), 0.0, &mut None)
 }
 
 impl crate::Renderer {
@@ -120,9 +120,9 @@ impl crate::Renderer {
             self.measuring = true;
             let before = crate::proof::prepare(old, opts, &mut self.proof_art);
             let after = crate::proof::prepare(new, opts, &mut self.proof_art);
-            let separates = crate::proof::separates(opts);
-            let old_symbols = before.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
-            let new_symbols = after.symbol_boxes().with_darkened_files(separates).with_brush_check(vectorcraft_brush::is_brush);
+            let overprints = crate::proof::overprints(opts);
+            let old_symbols = before.symbol_boxes().with_darkened_files(overprints).with_brush_check(vectorcraft_brush::is_brush);
+            let new_symbols = after.symbol_boxes().with_darkened_files(overprints).with_brush_check(vectorcraft_brush::is_brush);
             if self.children_blend(&old_symbols, &before.layers) != self.children_blend(&new_symbols, &after.layers) {
                 return Changed::Everything;
             }
@@ -136,8 +136,10 @@ impl crate::Renderer {
         }
         // Both versions have the same symbols and brushes.
         self.measure_reaches_in(&[old, new]);
+        let mut inks = self.placed_inks.take();
         let renderer = (!crate::proof::overprints(opts)).then_some(&mut *self);
-        let changed = changed_with(old, new, renderer, opts, px);
+        let changed = changed_with(old, new, renderer, opts, px, &mut inks);
+        self.placed_inks = inks;
         self.measure_reaches_in(&[]);
         changed
     }
@@ -167,8 +169,19 @@ impl crate::Renderer {
     }
 }
 
-fn changed_with(old: &Document, new: &Document, renderer: Option<&mut crate::Renderer>, opts: &crate::RenderOptions, px: f64) -> Changed {
-    if new.pattern_edit.is_some() || !old.same_outside_layers(new) || crate::proof::placed_inks_changed(old, new, opts) {
+fn changed_with(
+    old: &Document,
+    new: &Document,
+    renderer: Option<&mut crate::Renderer>,
+    opts: &crate::RenderOptions,
+    px: f64,
+    inks: &mut Option<crate::proof::PlacedInks>,
+) -> Changed {
+    if new.pattern_edit.is_some()
+        || !old.same_outside_layers(new)
+        || crate::proof::placed_inks_changed(old, new, opts, inks)
+        || crate::proof::drawn_symbols_changed(old, new, opts)
+    {
         return Changed::Everything;
     }
     let (reach, sources) = (SymbolReach::widened(Some(px)), (None, None));
@@ -473,10 +486,10 @@ impl SymbolReach {
 /// on their own: no effects of its own and no Pathfinder effect.
 fn clipping_member(n: &Node) -> Option<&Arc<Node>> {
     match &n.kind {
-        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true }
+        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }
             if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
         {
-            children.first()
+            n.clipping_path()
         }
         _ => None,
     }
@@ -530,16 +543,24 @@ pub(crate) fn widened_box(n: &Node, px: f64) -> Option<Rect> {
     // Every subpath is drawn by whether the path ends closed: if so, a stroke aligned to one side is
     // drawn twice as wide and cut to that side, and if not, every subpath is stroked centered.
     let closed = crate::effects::stroke::is_closed(&path);
-    let painted = n.appearance.stroked_bounds_by(bounds, |st| {
+    let shaped = |st: &StrokeLayer| {
         let width = drawn_width(st, px, closed);
         let align = if closed && st.align == StrokeAlign::Inside { StrokeAlign::Inside } else { StrokeAlign::Center };
         // A stroke thinner than a pixel, whose curves are drawn as lines, has the miters of the curves
         // too ([`crate::stroke::outline`]).
         StrokeLayer { width, align, ..st.clone() }.bounds_on(&path, bounds)
-    });
-    // A stroke that does not need the path's shape is measured at its own weight, up to half an
-    // output pixel less than it draws.
-    Some(painted.inflate(px, px))
+    };
+    let painted = n.appearance.stroked_bounds_by(bounds, || path.clone(), shaped);
+    // Allow one pixel for stroke widening and the maximum sharp corner reach beyond the contour
+    // distance already included in `painted`.
+    let margin = px
+        + n.appearance
+            .painted_strokes()
+            .filter_map(|s| s.paint.contour())
+            .filter(|contour| contour.is_sharp())
+            .map(|contour| contour.outset() - contour.distance)
+            .fold(0.0, f64::max);
+    Some(painted.inflate(margin, margin))
 }
 
 /// `bounds`, the cull bounds of `n`, grown by what its paths and compound paths with curves
@@ -1037,13 +1058,15 @@ impl Diff<'_, '_> {
     /// A group or layer that only its members changed in, without a clipping mask or effects of
     /// its own that draw from all of them, changed where they did. A path or compound path that
     /// only had anchors moved, and not many that span most of it, changed around those
-    /// ([`moved_anchors`]). Any other object that changed counts whole, before and after.
+    /// ([`moved_anchors`]). Any other object that changed counts whole, before and after, and so does a group whose
+    /// members make the previews of overprints draw it apart or not ([`Self::drawn_apart_otherwise`]).
     fn node_in(&mut self, old: &Arc<Node>, new: &Arc<Node>) {
         if Arc::ptr_eq(old, new) || self.unseen(Side::Old, old) && self.unseen(Side::New, new) {
             return;
         }
         if let (Some(a), Some(b)) = (members(old), members(new))
             && same_but_members(old, new)
+            && !self.drawn_apart_otherwise(old, new)
         {
             // An Image Trace object draws its hidden source image, its first member, in some views.
             // Each version's own: an edit can put another member first (undoing Send to Back).
@@ -1073,6 +1096,12 @@ impl Diff<'_, '_> {
             self.add_old(Some(old));
             self.add_new(Some(new));
         }
+    }
+
+    /// Do Overprint Preview and Separations Preview draw one of the versions of a group on its own first, and the
+    /// other over what is below it ([`crate::proof::overprints_alone`])? All its members then blend otherwise.
+    fn drawn_apart_otherwise(&self, old: &Node, new: &Node) -> bool {
+        crate::proof::overprints(self.opts) && crate::proof::overprints_alone(old) != crate::proof::overprints_alone(new)
     }
 
     /// Does `n` of the `side` version draw nothing, as the renderer leaves it out
@@ -1329,19 +1358,18 @@ fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
 /// Does the path that the strokes of path or compound path `n` follow ([`Node::stroke_path`]) end
 /// closed?
 fn ends_closed(n: &Node) -> bool {
-    let last = |p: &craft_geom::PathData| p.subpaths.iter().rev().find(|s| !s.anchors.is_empty()).map(|s| s.closed);
     match &n.kind {
-        NodeKind::Path { path, .. } => last(path),
-        NodeKind::Compound { children, .. } => children.iter().rev().filter_map(|c| c.path_data()).find_map(last),
-        _ => None,
+        NodeKind::Path { path, .. } => crate::effects::stroke::ends_closed(std::iter::once(path)),
+        NodeKind::Compound { children, .. } => crate::effects::stroke::ends_closed(children.iter().filter_map(|c| c.path_data())),
+        _ => false,
     }
-    .unwrap_or(false)
 }
 
 /// Are `a` and `b` the same but for where the anchors of their paths are: two paths, or two
-/// compound paths with the same members by id, without extras, live shapes, guides or clipping?
+/// compound paths with the same members by id, without live shapes, guides, or clipping? The only
+/// extras allowed are the axes of the connector ports.
 fn same_but_anchors(a: &Node, b: &Node) -> bool {
-    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras: _ } = a;
     let kinds = match (kind, &b.kind) {
         (
             NodeKind::Path { path: p, rule: r, live: None, clipping: false, guide: false },
@@ -1356,7 +1384,6 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         }
         _ => false,
     };
-    let none = vectorcraft_doc::Extras::default();
     kinds
         && *id == b.id
         && *name == b.name
@@ -1369,8 +1396,8 @@ fn same_but_anchors(a: &Node, b: &Node) -> bool {
         && *knockout_shape == b.knockout_shape
         && *appearance == b.appearance
         && *bbox_angle == b.bbox_angle
-        && *extras == none
-        && b.extras == none
+        && a.extras().only_ports()
+        && b.extras().only_ports()
 }
 
 /// Does `n` paint each pixel from the segments near it alone: no effects, every visible fill and

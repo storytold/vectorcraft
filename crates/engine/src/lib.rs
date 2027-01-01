@@ -9,9 +9,10 @@
 
 use vectorcraft_font::{
     components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, kerning as font_kerning,
-    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing,
+    metadata as font_metadata, opentype as font_opentype, spacing as font_spacing, vertical as font_vertical,
 };
 
+pub mod action_art;
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
@@ -49,16 +50,16 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
-pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::{constrain_click, ease_arc_ends};
+pub use cmd::create::{DRAW_INSIDE_NEEDS_TARGET, constrain_click, draw_inside_target, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{
-    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, can_outline_stroke,
+    HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, LOBE_FALLBACK_WARNING, TRIM_PARAM_COMMANDS, auto_simplify_level, auto_smooth_level,
+    can_outline_stroke,
 };
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects, flatten_raster_effects_for_print};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
@@ -66,9 +67,11 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
+pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
-pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo, smart_guides_active};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -121,6 +124,9 @@ pub struct Session {
     /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
     /// the UI sets them when a workspace becomes current. Never saved with the preferences.
     pub unit_overrides: units::UnitOverrides,
+    /// The Keyboard Increment the current workspace uses in place of Preferences ▸ General, in
+    /// points ([`Session::keyboard_increment`]), set and kept as [`Session::unit_overrides`] is.
+    pub keyboard_increment_override: Option<f64>,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
@@ -149,6 +155,8 @@ pub struct Session {
     /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
     /// Off by default.
     pub clipboard_metafile: bool,
+    /// The paper a first print starts on when none was kept ([`Session::use_print_region`]); not saved.
+    pub(crate) region_paper: vectorcraft_pdf::Media,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -179,6 +187,8 @@ pub struct Session {
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
+    /// Where the pointer went with the button up after the held input, whose replay moves the hover.
+    held_hover: Option<tooling::HeldHover>,
     /// The number the next pointer or key event handed to the session gets.
     input_count: u64,
     /// The number of the event whose handling started the edit the tool is computing.
@@ -241,6 +251,11 @@ pub struct Session {
     /// Set while saved steps play ([`Session::replay`]): [`Session::execute`] then takes keys the
     /// command's params description doesn't name instead of refusing them.
     replaying: bool,
+    /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
+    drawn_by_hand: bool,
+    /// Set while the `links.update` runs that a requested look at the linked files ends with
+    /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
+    updating_changed_links: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,
@@ -291,7 +306,7 @@ pub struct Session {
     pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
-    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    pub(crate) eyedropper_sample: Option<cmd::appearance::Sample>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
@@ -444,10 +459,24 @@ pub struct Session {
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,
-    /// Pre-rotation pivot of the last `object.rotate` with an explicit `origin`, normalized to
-    /// the target's oriented bounding box center and size: Action Studio records this as
+    /// The art made by the steps played so far of an action that plays in several batches, for the
+    /// next one ([`Session::set_action_art`]).
+    pub(crate) action_art: Option<action_art::ActionArt>,
+    /// The art that the steps of the last journaled batch made while an action records.
+    pub(crate) step_art: Vec<action_art::BatchStepArt>,
+    /// The pivot of the last transform with an explicit `origin` or a matrix that has a fixed point,
+    /// relative to the bounding box the objects had before it: Action Studio records this as
     /// `originRel` instead of the artboard-space `origin`.
-    pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
+    pub(crate) rotate_pivot_rel: Option<cmd::relative_point::RelativePoint>,
+    /// The origins that a command or its steps gave ([`cmd::actionstudio::StepOrigins`]), until
+    /// [`Session::preview`] keeps those of a previewed `command.batch` or
+    /// [`Session::record_action_studio_after`] records them.
+    pub(crate) step_origins: cmd::actionstudio::StepOrigins,
+    /// The effects whose replacement a frontend asks about ([`Session::watches_effect`]).
+    watched_effects: std::collections::HashSet<EffectSlot>,
+    /// The watched effects that the running command, its steps or a preview replaced, until
+    /// [`Session::note_replaced_effects`] stops watching them or [`Session::preview`] keeps them in its interaction.
+    replaced_effects: Vec<EffectSlot>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
@@ -507,12 +536,13 @@ pub struct Session {
     pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
     /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
     pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
+    /// The files read for the `links.relink` calls that follow ([`Session::hand_in_relink`]).
+    pub(crate) relink_hand_off: Option<cmd::links::RelinkRead>,
+    /// The files read for the next `links.update` ([`Session::hand_in_update`]).
+    pub(crate) update_hand_off: Option<cmd::links::UpdateRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
-    /// What enlarges a small image for a trace that an Image Trace command makes itself, when its
-    /// settings ask for it. `None` without one, or while nobody is signed in to use it.
-    pub trace_enlarger: Option<std::sync::Arc<dyn cmd::TraceEnlarger>>,
     /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
     /// ([`cmd::CenterlineFound::hand_in`]).
     pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
@@ -616,6 +646,10 @@ pub struct Session {
     /// The changes the kept runs made to the workspaces, until the frontend takes them
     /// ([`Session::take_script_workspace_changes`]).
     pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
+    /// The files that the frontend's running saves make documents' own once they are written, each with its document's uid:
+    /// a save of another document does not take them ([`cmd::fileio::check_not_open_elsewhere`]). Empty without
+    /// background saves.
+    pub saving_files: Vec<(u64, String)>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).
@@ -680,9 +714,13 @@ pub struct Session {
     /// an interaction opened since ([`Session::tool_drag_ended`]).
     pub(crate) tool_drag: Option<u64>,
     /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
-    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
-    /// press ends.
+    /// join an interaction opened since. Also set when the drag ends in a caller's interaction it joined, which
+    /// stays open ([`Session::leave_joined_interaction`]). Cleared when that drag opens its own interaction and when
+    /// the press ends.
     pub(crate) ended_gesture: bool,
+    /// The documents the press under way found, while it names points or segments by number and has not begun its drag
+    /// ([`Session::drop_renumbered_press`]).
+    pub(crate) pressed_art_in: Option<tooling::PressDocuments>,
     /// The press under way, from its press to its release, also after a move that shows the button
     /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
     pub(crate) press_drag: Option<tooling::PressDrag>,
@@ -714,6 +752,10 @@ pub struct Session {
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
     /// Open documents whose Type selection ended during font reflow before a caller could report it.
     font_reflow_selection_lost: std::collections::HashSet<u64>,
+    /// Open documents whose area type kept the wrap shapes it had when their type was measured, each
+    /// with its warning ([`Session::take_type_wrap_warning`]). A Revert that replaces the document leaves
+    /// its warning behind.
+    type_wrap_warnings: std::collections::HashMap<action_art::DocumentKey, &'static str>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
@@ -724,18 +766,31 @@ pub struct Session {
     /// [`Session::deferred_transform_box`]); cleared when the preview params change or the
     /// interaction ends.
     pub(crate) deferred_overlay_cache: Option<tooling::DeferredFeedback>,
+    /// The outlines of the art as it was before the drag in progress, kept between frames
+    /// ([`Session::overlays`]).
+    pub(crate) original_outlines: Option<tooling::OriginalOutlines>,
     /// The walker threads a folder search starts; `None`: [`cmd::findfiles::threads`]. Tests set
     /// it.
     pub search_threads: Option<usize>,
     /// Each open document's linked files' size and modification time when last seen (linked
     /// files changing while the document is open, [`link_watch`]).
-    pub link_stamps: std::collections::HashMap<(u64, String), link_watch::Stamp>,
+    pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
+    /// For each document whose changed linked files were given out to be read ([`Session::read_changed_links`]),
+    /// the objects that a command updated or relinked since.
+    pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The contents of linked files being compared with their links on a look's worker thread.
+    pub(crate) link_comparison: Option<link_watch::LinkComparison>,
+    /// The documents whose changed linked files the next look reads again whatever Update Links says
+    /// ([`Session::ask_link_update`]).
+    pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
-    /// The Links panel asks for plate content checks while it is being shown.
-    pub(crate) plate_scan_requested: bool,
+    /// Whether a desktop view of the links was shown since the last look, so that the next look compares
+    /// the contents of linked files and plate files with their links. It stays set until a look starts a
+    /// comparison, which none does while an earlier comparison runs.
+    pub(crate) link_checks_requested: bool,
     /// Recovered print artwork retained between desktop Preflight panel refreshes.
     pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
@@ -798,8 +853,8 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{
-    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_fonts,
-    waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, find_selects, journaled_file_query, only_finds, refreshes_fonts,
+    waits_for_fonts, waits_for_plugin_loads, waits_for_tool_edit, writes_artwork,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, SourceFile, SourceStamp, WindowView};
 #[cfg(test)]
@@ -808,15 +863,17 @@ pub use history::{
     BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
     default_history_budget,
 };
+pub use interaction::{ArtboardsAgain, Interaction, LastTransform, UndoGroup, UndoScope};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
-pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+    UnreadPreference,
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
+pub use session::effect_watch::{EffectSlot, effect_at};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
+pub use vectorcraft_engine_base::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, session_files, shell};
 #[cfg(test)]
 mod tests;

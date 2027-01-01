@@ -6,7 +6,8 @@
 //! `subfolders`, `subfolderBy` (scale|format), `__itemFolders` (removed by an iOS or Android press,
 //! set by a preset), `__settings` (the format whose Format Settings show, "" when closed),
 //! `__savePreset` (the name typed; absent when not saving), `exportPreset` (the preset applied
-//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`.
+//! last), `settings` (`{format id: {..}}`), `prefix`, `includeBleed`, `includeArtboardFill`,
+//! `artboardSize` ([`artboard_size_check`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,6 +18,7 @@ use craft::egui::{Response, Ui};
 use craft::host::PickRequest;
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::dialog::DrawnColors;
@@ -35,14 +37,15 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
+use vectorcraft_engine::cmd::params::screen_formats;
 
 use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
-use super::{form, png_options, svg_options};
+use super::{drawing_options, form, png_options, svg_options};
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
 /// The format choices of a row: (label, format, JPEG quality, with printer's marks).
-pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 15] = [
+pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 22] = [
     ("PNG", "png", None, false),
     ("PNG 8", "png8", None, false),
     ("JPG 100", "jpg", Some(100), false),
@@ -58,6 +61,13 @@ pub(crate) const FORMATS: [(&str, &str, Option<u8>, bool); 15] = [
     ("EPS", "eps", None, false),
     ("AI", "ai", None, false),
     ("VectorCraft", "vectorcraft", None, false),
+    ("DXF", "dxf", None, false),
+    ("DWG", "dwg", None, false),
+    ("PLT", "hpgl", None, false),
+    ("EMF", "emf", None, false),
+    ("WMF", "wmf", None, false),
+    ("PICT", "pict", None, false),
+    ("CMX", "cmx", None, false),
 ];
 /// The printer's marks a PDF Print row writes: trim marks, registration targets, colour bars and
 /// page information.
@@ -65,8 +75,9 @@ pub(crate) fn print_marks() -> Value {
     json!({"trim": true, "registration": true, "colorBars": true, "pageInfo": true})
 }
 
-/// The formats Format Settings has options for: (format, label).
-pub(crate) const SETTINGS: [(&str, &str); 9] = [
+/// The formats with options that Format Settings shows: (format, label). [`settings_formats`] gives those
+/// this build writes.
+const SETTINGS: [(&str, &str); 12] = [
     ("png", "PNG"),
     ("png8", "PNG 8"),
     ("jpg", "JPG"),
@@ -76,9 +87,16 @@ pub(crate) const SETTINGS: [(&str, &str); 9] = [
     ("tiff", "TIFF"),
     ("svg", "SVG"),
     ("pdf", "PDF"),
+    ("dxf", "DXF"),
+    ("dwg", "DWG"),
+    ("hpgl", "PLT"),
 ];
-/// The labels of [`SETTINGS`], in order.
-pub(crate) const SETTINGS_LABELS: [&str; 9] = ["PNG", "PNG 8", "JPG", "WebP", "JPEG XL", "GIF", "TIFF", "SVG", "PDF"];
+
+/// The formats Format Settings has options for in this build, which may not write DWG: (format, label).
+pub(crate) fn settings_formats() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let written = screen_formats();
+    SETTINGS.into_iter().filter(move |(id, _)| written.contains(id))
+}
 
 /// The sizes a row's scale list offers (any can be typed).
 pub(crate) const SIZES: [&str; 12] = ["0.5x", "0.75x", "1x", "1.5x", "2x", "3x", "4x", "512w", "512h", "72ppi", "150ppi", "300ppi"];
@@ -165,8 +183,8 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
     }
 }
 
-/// The row that names a format preset being saved (Save Preset… in the ☰ menu) → Save, once a name
-/// is typed and Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
+/// The row that names a format preset being saved, shown while `fields` has `__savePreset` (Save Preset… in the ☰
+/// menu or beside Export Preset) → Save with the name typed, without the spaces around it, once Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
 /// keyboard focus; `focus` clears once the field has it.
 pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut bool) -> Option<PresetPick> {
     if !fields.contains_key("__savePreset") {
@@ -174,21 +192,22 @@ pub fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut
     }
     let mut typed = text(fields, "__savePreset").to_string();
     let (mut pick, mut cancel) = (None, false);
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Name:")).shade(Shade::Muted).show(ui);
-        let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
-        if *focus {
-            field = field.request_focus(FocusRequest::Take);
-        }
-        let shown = field.show(ui);
-        if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
-            *focus = false;
-        }
-        let name = typed.trim();
-        if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
-            pick = Some(PresetPick::Save(name.to_string()));
-        }
-        cancel |= Button::new(tl!("Cancel")).show(ui).clicked();
+    Field::new(tl!("Name:")).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
+            if *focus {
+                field = field.request_focus(FocusRequest::Take);
+            }
+            let shown = field.show(ui);
+            if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
+                *focus = false;
+            }
+            let name = typed.trim();
+            if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
+                pick = Some(PresetPick::Save(name.to_string()));
+            }
+            cancel |= Button::new(tl!("Cancel")).show(ui).clicked();
+        });
     });
     fields.insert("__savePreset".into(), json!(typed));
     if cancel {
@@ -289,7 +308,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 .and_then(|p| p["settings"].as_object())
                 .cloned()
                 .unwrap_or_default();
-            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill"] {
+            for key in ["formats", "preset", "settings", "prefix", "folders", "subfolders", "includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.remove(key);
             }
             settings.insert("formats".into(), fields.get("formats").cloned().unwrap_or(json!([])));
@@ -303,7 +322,7 @@ pub(crate) fn preset_pick(app: &mut VectorcraftApp, fields: &mut Map<String, Val
                 }
             }
             settings.insert("folders".into(), json!(folders(fields)));
-            for key in ["includeBleed", "includeArtboardFill"] {
+            for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
                 settings.insert(key.into(), json!(flag(fields, key)));
             }
             app.run("document.exportPresets.save", json!({"name": name, "settings": settings})).map(|r| {
@@ -350,7 +369,9 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
     if let (Some(all), Some(given)) = (fields.get_mut("settings").and_then(Value::as_object_mut), given.get("settings").and_then(Value::as_object)) {
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
-                (Some(mine), Some(o)) => mine.extend(o.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                (Some(mine), Some(o)) => fileio::dxf::merge_format_settings(id, mine, o),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }
@@ -376,7 +397,7 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         }
         fields.extend(naming);
     }
-    for key in ["includeBleed", "includeArtboardFill"] {
+    for key in ["includeBleed", "includeArtboardFill", "artboardSize"] {
         if let Some(b) = st[key].as_bool() {
             fields.insert(key.into(), json!(b));
         }
@@ -396,19 +417,33 @@ pub(crate) fn off_for<W: Props>(widget: W, off: Option<&'static str>) -> W {
     }
 }
 
+/// Use Artboard Size, the checkbox of the Asset Export panel and of Export for Screens' Assets and Layers tabs, `on`
+/// as the settings have it. Returns the new value when it is changed. With `off`, it is disabled and its tooltip gives
+/// that reason.
+pub fn artboard_size_check(ui: &mut Ui, on: bool, off: Option<&'static str>) -> Option<bool> {
+    let mut now = on;
+    let about = tl!("Each file has the size of the artboard the art is on, with the art in its place.");
+    let check = Checkbox::new(Bind::bound(&mut now)).label(tl!("Use Artboard Size")).tooltip(TooltipSpec::new(about));
+    off_for(check, off).show(ui);
+    (now != on).then_some(now)
+}
+
 /// Formats: the iOS and Android buttons (each sets the rows that platform uses), `menu` (the
 /// dialog's format presets), the Format Settings gear (which sets `__settings`), the format rows
 /// (scale, suffix, format) and Add Scale, as wide as `ui` allows: the dialog's and the Asset Export
 /// panel's rows. A row edit makes `preset` "". With `off`, everything but `menu` is disabled and its
-/// tooltip gives that reason. Nothing is kept between passes: the rows are built over `fields` each
-/// pass.
+/// tooltip gives that reason. The rows are built over `fields` each pass. Only a click on Add Scale is
+/// kept for the next one, which scrolls the new row into view; rows a preset or a platform sets leave
+/// the view where it is.
 pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<FormatMenu<'_>>, off: Option<&'static str>) -> Response {
     let mut rows: Vec<Value> = fields.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
     let preset = text(fields, "preset").to_string();
     let sizes: Vec<Entry<String>> = SIZES.iter().map(|s| Entry::new((*s).to_string(), *s)).collect();
+    let written = screen_formats();
     let formats: Vec<Entry<usize>> = FORMATS
         .iter()
         .enumerate()
+        .filter(|(_, (_, id, ..))| written.contains(id))
         .map(|(i, (label, _, _, print))| {
             if *print {
                 // This describes the choice. A saved PDF row can have its own marks.
@@ -422,6 +457,7 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
     let (mut platform, mut remove) = (None, None);
     let one = rows.len() == 1;
     let first = settings_format(&rows);
+    let added = ui.scope_id().with("efs-added");
     let shown = Stack::new().show(ui, |ui, _| {
         // The label stands on the buttons' line; the buttons end at the right edge, and a column too narrow for them puts
         // them on more lines.
@@ -504,7 +540,13 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
                 }
             }
         });
-        add |= off_for(Button::new(tl!("+ Add Scale")), off).show(ui).clicked();
+        let button = off_for(Button::new(tl!("+ Add Scale")), off).show(ui);
+        add |= button.clicked();
+        // The row Add Scale added in the last pass is above the button now: both are scrolled into view.
+        if ui.data_mut(|d| d.remove_temp::<bool>(added)) == Some(true) {
+            let row = button.rect.height() + ui.spacing().item_spacing.y;
+            ui.scroll_to_rect(button.rect.with_min_y(button.rect.min.y - row), None);
+        }
     });
     if open_settings {
         fields.insert("__settings".into(), json!(first));
@@ -528,6 +570,8 @@ pub fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Option<Forma
         let size = ScreenSize::Scale(largest.floor() + 1.0);
         rows.push(json!({"format": "png", "scale": size.label(), "suffix": size.suffix()}));
         edited = true;
+        ui.data_mut(|d| d.insert_temp(added, true));
+        ui.ctx().request_repaint();
     }
     // Rows changed by hand are no longer a preset's.
     if edited {
@@ -557,14 +601,14 @@ pub fn settings_format(rows: &[Value]) -> &'static str {
         .and_then(|r| r["format"].as_str())
         .and_then(fileio::format)
         .map(|f| f.id)
-        .filter(|f| SETTINGS.iter().any(|(id, _)| id == f))
+        .filter(|f| settings_formats().any(|(id, _)| id == *f))
         .unwrap_or("png")
 }
 
 /// The format Format Settings shows: the one `__settings` names, else PNG.
 fn shown_format(fields: &Map<String, Value>) -> &'static str {
     let wanted = text(fields, "__settings");
-    SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png")
+    settings_formats().map(|(id, _)| id).find(|id| *id == wanted).unwrap_or("png")
 }
 
 /// Format Settings shows the format `__settings` names (a format list switches it), its shared options,
@@ -597,12 +641,29 @@ pub(crate) fn settings(
         }
     }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
-    let params = match id {
+    let dwg = id == "dwg";
+    let drawing = dwg || id == "dxf";
+    let mut params = match id {
         "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
         "pdf" => Vec::new(),
+        "dxf" | "dwg" => drawing_options::dxf_rows(true, true, false, dwg),
+        "hpgl" => drawing_options::hpgl_rows(),
         _ => png_options::raster_params(id, true, None),
     };
-    let formats: Vec<Entry<&'static str>> = SETTINGS.iter().zip(SETTINGS_LABELS).map(|((f, _), label)| Entry::new(*f, label)).collect();
+    let mut given = form::fields_of(&params, &mine);
+    let unread = form::unread_of(&params, &mine);
+    if drawing {
+        drawing_options::settle_dxf(&mut given);
+        if drawing_options::needs_color_note(&given) {
+            params = drawing_options::dxf_rows(true, true, true, dwg);
+        }
+    }
+    // A value its row can't read shows blank and stays until the row or a drawing's preset is edited, for the export
+    // to refuse.
+    for key in unread.keys() {
+        given.set_mixed(key.as_str());
+    }
+    let formats: Vec<Entry<&'static str>> = settings_formats().map(|(f, label)| Entry::new(f, label)).collect();
     let pdf_presets: Vec<Entry<String>> =
         presets.iter().map(|n| Entry::new(n.clone(), (if is_builtin_preset(n) { tl!(n) } else { n.as_str() }).to_string())).collect();
     let mut switch = None;
@@ -611,15 +672,13 @@ pub(crate) fn settings(
     let mut picking = None;
     Stack::new().show(ui, |ui, _| {
         Text::new(tl!("Format Settings")).show(ui);
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Format:")).shade(Shade::Muted).show(ui);
+        Field::new(tl!("Format:")).show(ui, |ui, _| {
             if let Some(f) = Select::new(tl!("Format:"), Bind::given(id), &formats).id_salt("efs-settings-format").show(ui).events.committed() {
                 switch = Some(*f);
             }
         });
         if id == "pdf" {
-            Row::new().show(ui, |ui, _| {
-                Text::new(tl!("PDF Preset:")).shade(Shade::Muted).show(ui);
+            Field::new(tl!("PDF Preset:")).show(ui, |ui, _| {
                 let current = mine.get("preset").and_then(Value::as_str).unwrap_or_default().to_string();
                 if let Some(p) =
                     Select::new(tl!("PDF Preset:"), Bind::given(current), &pdf_presets).id_salt("efs-pdf-preset").show(ui).events.committed()
@@ -630,16 +689,31 @@ pub(crate) fn settings(
                 }
             });
         } else {
-            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(form::fields_of(&params, &mine)));
+            let rows = ParamRows::new(tl!("Format Settings"), &params, Bind::given(given.clone())).joined(true);
             let shown = match drawn {
                 Some(drawn) => rows.drawn_colors(drawn),
                 None => rows,
             }
             .show(ui);
             if shown.changed
-                && let Some(values) = shown.values
+                && let Some(mut values) = shown.values
             {
+                if drawing {
+                    // A preset picked sets its options; an option changed shows Custom.
+                    drawing_options::settle_dxf(&mut values);
+                }
                 let mut next = form::json_of(&params, &values);
+                if drawing || id == "hpgl" {
+                    // Keep settings without a row. The drawing's Scale row also owns `unit`.
+                    next.extend(
+                        mine.iter()
+                            .filter(|(key, _)| {
+                                let key = key.as_str();
+                                !(drawing && key == "unit") && !params.iter().any(|row| row.key == key)
+                            })
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
+                }
                 for (key, color) in &stored {
                     if let (Some(color), Some(value)) = (color, next.get_mut(*key))
                         && mine.get(*key) == Some(value)
@@ -647,6 +721,9 @@ pub(crate) fn settings(
                         *value = color.clone();
                     }
                 }
+                let is_edited = |key: &str| shown.edited.iter().any(|row| row == key);
+                let preset_picked = drawing && is_edited(drawing_options::DXF_PRESET);
+                next.extend(unread.iter().filter(|(key, _)| !preset_picked && !is_edited(key)).map(|(key, value)| (key.clone(), value.clone())));
                 changed = Some(next);
             }
             picking = shown.pick_color.map(|request| (id, request));

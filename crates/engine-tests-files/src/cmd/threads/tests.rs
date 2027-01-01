@@ -2,6 +2,60 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/threads/tests.rs");
 
+/// The frames of a threaded story with no text keep their own fonts through a style given to the whole story, a move and
+/// the deletion of a frame. Frames that share a font go on sharing the first one's.
+#[test]
+fn frames_of_an_empty_story_keep_their_own_fonts() {
+    let (mut s, frames) = three_frames(&TEXT.repeat(4), 200.0);
+    let [a, b, c] = frames;
+    s.execute("text.setText", &json!({"ids": frames, "text": ""})).unwrap();
+    assert_eq!(frames.map(|id| text(&s, id)), ["", "", ""]);
+    let fonts = |s: &Session, ids: &[u64]| -> Vec<(String, String)> {
+        let doc = &s.doc().unwrap().doc;
+        let runs = ids.iter().flat_map(|id| match &doc.node(NodeId(*id)).unwrap().kind {
+            NodeKind::Text(t) => t.runs.iter(),
+            _ => panic!("not text"),
+        });
+        runs.map(|run| (run.style.font_family.clone(), run.style.font_style.clone())).collect()
+    };
+    let named = |fonts: &[(&str, &str)]| -> Vec<(String, String)> { fonts.iter().map(|(f, st)| ((*f).into(), (*st).into())).collect() };
+
+    s.execute("text.setRangeStyle", &json!({"id": a, "font": "Source Serif 4", "style": "Regular"})).unwrap();
+    assert_eq!(fonts(&s, &frames), named(&[("Source Serif 4", "Regular"); 3]), "one shared font: the first frame's");
+
+    // A restored editing copy can hold frames that differ, also one with a second empty run.
+    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(NodeId(b)).unwrap().kind else { panic!("not text") };
+    let second = t.runs[0].clone();
+    t.runs.push(second);
+    t.runs[0].style.font_family = "Source Sans 3".into();
+    let bold = named(&[("Source Serif 4", "Bold"), ("Source Sans 3", "Bold"), ("Source Serif 4", "Bold")]);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": a, "story": true, "style": "Bold"})).unwrap();
+    assert_eq!(fonts(&s, &frames), bold, "the style of the whole story");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("text.setRangeStyle", &json!({"id": a, "story": true, "style": "Bold"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the same style again is no step");
+    s.execute("select.set", &json!({"ids": [c]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(fonts(&s, &frames), bold, "a moved frame");
+    s.execute("text.setStyle", &json!({"ids": frames, "style": "Regular"})).unwrap();
+    let regular = named(&[("Source Serif 4", "Regular"), ("Source Sans 3", "Regular"), ("Source Serif 4", "Regular")]);
+    assert_eq!(fonts(&s, &frames), regular, "the style of the selected frames");
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[b, c]]);
+    assert_eq!(fonts(&s, &[b, c]), regular[1..], "the frames left after a deletion");
+
+    // A frame without runs has no style to keep: the story takes the first one it has.
+    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(NodeId(b)).unwrap().kind else { panic!("not text") };
+    t.runs.clear();
+    s.execute("select.set", &json!({"ids": [c]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(fonts(&s, &[b, c]), named(&[("Source Serif 4", "Regular"); 2]), "a first frame without runs");
+}
+
 #[test]
 fn empty_later_frames_keep_the_first_frames_edited_paragraph_style() {
     let mut s = Session::new();

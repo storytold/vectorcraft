@@ -4,15 +4,18 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
 use craft_geom::{Affine, Rect, Vec2};
+use craft_i18n::Paper;
+/// The region [`Session::use_print_region`] takes. Its `paper` chooses the paper, not its `measurement`.
+pub use craft_i18n::Region;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, RetainedProfile};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_eps::{DataFormat, DeviceInk, Level, MAX_PPD_BYTES, Ppd, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{
     Choice as _, DocumentColors, MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview,
@@ -23,13 +26,14 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
-use super::fileio::{extension, write_or_return};
+use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
-use super::fonts::PrintedImage;
+use super::fonts::{PrintedImage, PrintedObjects};
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
-    CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, text_param, u64_req,
+    CommandSpec, EngineError, Result, Session, always, bad, bristle_strokes, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param,
+    u64_req,
 };
 
 const SETUP: &str = "print.setup";
@@ -44,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Print Setup",
             [],
             None,
-            "{preset?: name ([Default] or a saved print preset, any case: print.presets.list; its settings replace the document's, as choosing it in the Print dialog does), settings?: {copies: 1 (1–999), collate: true, reverse, artboards: all|range|ignore (all the art as one page), range: \"1-3, 5\" (1-based, with artboards: range), skipBlank (leave out artboards with no art that prints), sendAsPostscript (a printer whose driver reads PostScript gets the job as RAW PostScript, so named inks such as CutContour reach its RIP by name; off: the job goes through the driver as a PDF), media: letter|legal|tabloid|a3|a4|a5|a6|b4|b5|b4 (jis)|b5 (jis)|b6 (jis)|japanese postcard|japanese double postcard|japanese envelope #3|japanese envelope #4|kaku #2|kaku #3|yonroku-ban|custom (a paper is named by its id or its dialog label, any case and spacing, so `B5 (JIS)` works; b4 and b5 stay the ISO 216 sizes, 250 × 353 and 176 × 250 mm, and the JIS sizes are b4 (jis) 257 × 364 mm, b5 (jis) 182 × 257 mm and b6 (jis) 128 × 182 mm), width, height (custom paper, 3–14400 pt), orientation: portrait|landscape|portraitFlipped|landscapeFlipped, autoRotate: true (turn the paper to each artboard; orientation ignored), transverse (the page a quarter turn on the paper), printLayers: visiblePrintable|visible|all (template layers never print), placement: {origin: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight (the point of the printed area, the artboard with its bleed and marks, on the same point of the imageable area), x, y (pt, right and down)}, scaling: none|fit|custom|tileFull|tileImageable, scale: {width: 100, height: 100 (1–1000 % with custom and tiling), linked: true (width and height stay equal: give one and the other follows, and turning it on sets the height to the width; a different width and height without linked turn it off, and with linked: true, or linked: null over a linked scale, are an error; a saved scale without linked reads it as false)}, overlap: 0 (pt between tiles), tileRange: \"\" (1-based tiles across then down; empty: all), copiesPerSheet: false (not with tiling: as many copies of each artboard, with its bleed and marks, as fit the imageable area, across then down, not turned; the placement places the grid; an artboard that doesn't fit prints one copy per sheet, with a warning), gutter: 0 (pt between copies, 0–720), margin: 0 (pt the device can't print around the paper: the imageable area is inside it), ppd: {path: \"\" (a PostScript Printer Description file, print.ppd: one of its page sizes is the paper and that size's imageable area replaces the margin; a PPD below language level 3 prints PostScript at level 2; empty: no PPD), pageSize: \"\" (one of its page sizes by keyword; empty: its default)}, marks: {trim, registration, colorBars, pageInfo, kind: roman|japanese, weight: 0.25, offset: 6} (as document.exportPdf, at the paper's scale; page information adds the tile and the ink), bleed: {useDocument: true (the document's bleed, document.setup), top, bottom, left, right} (pt), output: {mode: composite|separations (one gray page per ink that prints)|inRipSeparations (one composite page in CMYK and spot inks: PostScript output asks the output device to make a plate of each ink that prints, with its halftone screen; PDF output asks for none, with a note), emulsion: up|down (down mirrors), image: positive|negative, spotsToProcess (both separation modes), overprintBlack: false (both separation modes: solid 100% K or 100% gray fills, strokes and characters, to within half a percent, overprint in the printed copy, gradients when every stop is (every point of a freeform one); rich, RGB, spot-linked and lighter blacks are not marked, and paints already set to overprint keep it; composite ignores it), inks: [{name: \"Cyan\"|…|a spot swatch, print: true, frequency (lpi, default 60), angle (screen angle, degrees counter-clockwise as PostScript setscreen takes it; default C 15, M 75, Y 0, K 45, spots 45), convertToProcess: false (a spot ink only: it prints on the process plates, with no plate of its own, and its print, frequency and angle are kept for when it prints as a spot ink again; spotsToProcess converts every spot ink whatever it says)}]}, graphics: {autoFlatness: true, flatness: 1 (0.2–100), fonts: none|subset|complete (PostScript output: subset (default) sends each page the glyphs it shows, complete sends every glyph of each font once before the first page, none sends no font and names the printer's own; PDF output embeds subsets of the fonts whose licenses allow it, and draws the others as outlines, with any of them, and none or complete adds a note), postscript: \"3\"|\"2\" (the language level of a PostScript file), dataFormat: ascii|binary (ASCII sends PostScript image data as ASCII85 text. Binary sends it in counted %%BeginData blocks and reports when reused Level 2 images stay in ASCII85)}, color: {intent: perceptual|relativeColorimetric|saturation|absoluteColorimetric, preserveNumbers: true (CMYK colors keep their values), profile: \"\" (the printer profile, an RGB or CMYK one: composite PDF colors are converted to it with the intent, separations separate with a CMYK one; empty: as they are)}, advanced: {printAsBitmap (composite pages print as one image each, at bitmapResolution, or lower for a page larger than 64 Mpx or 32,768 px a side, with a warning when bitmapResolution was given), bitmapResolution: 0 (ppi Print as Bitmap prints at on paper, so a print scale above 100% renders more pixels, 1–9600; 0: the document's raster effects resolution; other output leaves it unused), overprints: preserve|discard|simulate (composite output; preserve writes them to overprint (/OP), simulate prints them as Overprint Preview shows them; separations always keep them), flattenerPreset: \"\" (a flattener preset, built-in or saved: transparency is flattened before printing; empty: it prints live; PostScript defaults to medium)}, tileOrigin: {placed: false, x, y} (where the Print Tiling tool put the pages: print.tiling.set), printerOptions: {InputSlot: \"Tray2\", MediaType: \"Glossy\"} (the printer driver's own job options, keyword → choice, as print.printerOptions lists them: the paper tray, media type and the like; \"\" leaves an option to the printer; kept with the settings and presets, sent with the job by the app's file.print on macOS and Linux)}} store the print settings with the document, over the ones it has or the preset's (null keeps a value), as one undo step, and keep their paper (media, width, height) in the preferences: the Print dialog opens on it for a document never set up; no settings or preset → {settings} (the current ones, defaults if never set up)",
+            "{preset?: name ([Default] or a saved print preset, any case: print.presets.list; its settings replace the document's, as choosing it in the Print dialog does), settings?: {copies: 1 (1–999), collate: true, reverse, artboards: all|range|ignore (all the art as one page), range: \"1-3, 5\" (1-based, with artboards: range), skipBlank (leave out artboards with no art that prints), sendAsPostscript (a printer whose driver reads PostScript gets the job as RAW PostScript, so named inks such as CutContour reach its RIP by name; off: the job goes through the driver as a PDF), media: letter|legal|tabloid|a3|a4|a5|a6|b4|b5|b4 (jis)|b5 (jis)|b6 (jis)|japanese postcard|japanese double postcard|japanese envelope #3|japanese envelope #4|kaku #2|kaku #3|yonroku-ban|custom (a document never set up is on the paper that print.setup kept last, else on the paper of the system's region (letter in such regions as the United States, Canada and Mexico, a4 elsewhere), [Default] always on the region's; a paper is named by its id or its dialog label, any case and spacing, so `B5 (JIS)` works; b4 and b5 stay the ISO 216 sizes, 250 × 353 and 176 × 250 mm, and the JIS sizes are b4 (jis) 257 × 364 mm, b5 (jis) 182 × 257 mm and b6 (jis) 128 × 182 mm), width, height (custom paper, 3–14400 pt), orientation: portrait|landscape|portraitFlipped|landscapeFlipped, autoRotate: true (turn the paper to each artboard; orientation ignored), transverse (the page a quarter turn on the paper), printLayers: visiblePrintable|visible|all (template layers never print), placement: {origin: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight (the point of the printed area, the artboard with its bleed and marks, on the same point of the imageable area), x, y (pt, right and down)}, scaling: none|fit|custom|tileFull|tileImageable, scale: {width: 100, height: 100 (1–1000 % with custom and tiling), linked: true (width and height stay equal: give one and the other follows, and turning it on sets the height to the width; a different width and height without linked turn it off, and with linked: true, or linked: null over a linked scale, are an error; a saved scale without linked reads it as false)}, overlap: 0 (pt between tiles), tileRange: \"\" (1-based tiles across then down; empty: all), copiesPerSheet: false (not with tiling: as many copies of each artboard, with its bleed and marks, as fit the imageable area, across then down, not turned; the placement places the grid; an artboard that doesn't fit prints one copy per sheet, with a warning), gutter: 0 (pt between copies, 0–720), margin: 0 (pt the device can't print around the paper: the imageable area is inside it), ppd: {path: \"\" (a PostScript Printer Description file, print.ppd: one of its page sizes is the paper and that size's imageable area replaces the margin; a PPD below language level 3 prints PostScript at level 2; empty: no PPD), pageSize: \"\" (one of its page sizes by keyword; empty: its default)}, marks: {trim, registration, colorBars, pageInfo, kind: roman|japanese, weight: 0.25, offset: 6} (as document.exportPdf, at the paper's scale; page information adds the tile and the ink), bleed: {useDocument: true (the document's bleed, document.setup), top, bottom, left, right} (pt), output: {mode: composite|separations (one gray page per ink that prints)|inRipSeparations (one composite page in CMYK and spot inks: PostScript output asks the output device to make a plate of each ink that prints, with its halftone screen; PDF output asks for none, with a note), emulsion: up|down (down mirrors), image: positive|negative, spotsToProcess (both separation modes), overprintBlack: false (both separation modes: solid 100% K or 100% gray fills, strokes and characters, to within half a percent, overprint in the printed copy, gradients when every stop is (every point of a freeform one); rich, RGB, spot-linked and lighter blacks are not marked, and paints already set to overprint keep it; composite ignores it), inks: [{name: \"Cyan\"|…|a spot swatch, print: true, frequency (lpi, default 60), angle (screen angle, degrees counter-clockwise as PostScript setscreen takes it; default C 15, M 75, Y 0, K 45, spots 45), convertToProcess: false (a spot ink only: it prints on the process plates, with no plate of its own, and its print, frequency and angle are kept for when it prints as a spot ink again; spotsToProcess converts every spot ink whatever it says)}]}, graphics: {autoFlatness: true, flatness: 1 (0.2–100), fonts: none|subset|complete (PostScript output: subset (default) sends each page the glyphs it shows, complete sends every glyph of each font once before the first page, none sends no font and names the printer's own; PDF output embeds subsets of the fonts whose licenses allow it, and draws the others as outlines, with any of them, and none or complete adds a note), postscript: \"3\"|\"2\" (the language level of a PostScript file), dataFormat: ascii|binary (ASCII sends PostScript image data as ASCII85 text. Binary sends it in counted %%BeginData blocks and reports when reused Level 2 images stay in ASCII85)}, color: {intent: perceptual|relativeColorimetric|saturation|absoluteColorimetric, preserveNumbers: true (CMYK colors keep their values), profile: \"\" (the printer profile, an RGB or CMYK one: composite PDF colors are converted to it with the intent, separations separate with a CMYK one; empty: as they are)}, advanced: {printAsBitmap (composite pages print as one image each, at bitmapResolution, or lower for a page larger than 64 Mpx or 32,768 px a side, with a warning when bitmapResolution was given), bitmapResolution: 0 (ppi Print as Bitmap prints at on paper, so a print scale above 100% renders more pixels, 1–9600; 0: the document's raster effects resolution; other output leaves it unused), overprints: preserve|discard|simulate (composite output; preserve writes them to overprint (/OP) and includes brush art in composite PostScript, simulate prints them as Overprint Preview shows them; separations always keep them), flattenerPreset: \"\" (a flattener preset, built-in or saved: transparency is flattened before printing; empty: it prints live; PostScript defaults to medium)}, tileOrigin: {placed: false, x, y} (where the Print Tiling tool put the pages: print.tiling.set), printerOptions: {InputSlot: \"Tray2\", MediaType: \"Glossy\"} (the printer driver's own job options, keyword → choice, as print.printerOptions lists them: the paper tray, media type and the like; \"\" leaves an option to the printer; kept with the settings and presets, sent with the job by the app's file.print on macOS and Linux)}} store the print settings with the document, over the ones it has or the preset's (null keeps a value), as one undo step, and keep their paper (media, width, height) in the preferences: the Print dialog opens on it for a document never set up; no settings or preset → {settings} (the current ones, defaults if never set up)",
             has_doc,
             setup
         ),
@@ -151,21 +155,62 @@ pub(crate) fn laid_out(cmd: &str, mut set: PrintSettings) -> Result<(PrintSettin
     Ok((set, Some(info)))
 }
 
-/// The print settings saved with `doc` (defaults if never set up) as JSON.
-fn saved(doc: &Document) -> Value {
-    doc.print_setup.clone().unwrap_or_else(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default())
+impl Session {
+    /// Start documents never set up for printing, and the [Default] print preset, on the paper of `region`: Letter in
+    /// such regions as the United States, Canada and Mexico, and A4 elsewhere. A session starts on Letter until its
+    /// host gives the system's region.
+    pub fn use_print_region(&mut self, region: &Region) {
+        self.region_paper = match region.paper {
+            Paper::A4 => Media::A4,
+            Paper::Letter => Media::Letter,
+        };
+    }
+
+    /// The default print settings, those of the [Default] print preset: on the region's paper
+    /// ([`Session::use_print_region`]), whose size a custom paper given no size takes.
+    pub fn default_print_settings(&self) -> PrintSettings {
+        // test-lint: allow letter-paper the region's paper goes over it below
+        let default = PrintSettings::default();
+        let (width, height) = self.region_paper.size().unwrap_or((default.width, default.height));
+        PrintSettings { media: self.region_paper, width, height, ..default }
+    }
+
+    /// The print settings of a document never set up: the default ones on the paper `print.setup` kept last
+    /// ([`crate::Prefs::last_print_paper`]), or on the region's when none is kept or it no longer reads (an older or
+    /// edited preferences file).
+    pub fn first_print_settings(&self) -> PrintSettings {
+        let default = self.default_print_settings();
+        with_paper(&default, &self.prefs.last_print_paper).unwrap_or(default)
+    }
 }
 
-/// The settings of `doc` with `p.settings` over them, checked.
-pub(crate) fn settings(cmd: &str, doc: &Document, p: &Value) -> Result<PrintSettings> {
-    settings_over(cmd, saved(doc), p)
+/// `set` on the paper `kept` ([`PAPER`]'s keys; one left out keeps `set`'s); `None` when it doesn't read or can't print.
+fn with_paper(set: &PrintSettings, kept: &serde_json::Map<String, Value>) -> Option<PrintSettings> {
+    let side = |key: &str, default: f64| kept.get(key).map_or(Some(default), Value::as_f64);
+    let set = PrintSettings {
+        media: kept.get("media").map_or(Ok(set.media), Media::deserialize).ok()?,
+        width: side("width", set.width)?,
+        height: side("height", set.height)?,
+        ..set.clone()
+    };
+    set.check().is_ok().then_some(set)
+}
+
+/// The print settings saved with `doc`, a document of `s` ([`Session::first_print_settings`] if never set up), as JSON.
+fn saved(s: &Session, doc: &Document) -> Value {
+    doc.print_setup.clone().unwrap_or_else(|| serde_json::to_value(s.first_print_settings()).unwrap_or_default())
+}
+
+/// The settings of `doc`, a document of `s`, with `p.settings` over them, checked.
+pub(crate) fn settings(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Result<PrintSettings> {
+    settings_over(cmd, saved(s, doc), p)
 }
 
 /// The settings `p` asks for: those of the print preset `p.preset` names ([Default] or a saved
 /// one, any case), else those saved with `doc`, with `p.settings` over them, checked.
 fn preset_or_saved(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Result<PrintSettings> {
     let base = match p.get("preset") {
-        None | Some(Value::Null) => saved(doc),
+        None | Some(Value::Null) => saved(s, doc),
         Some(Value::String(name)) => {
             let set = s.print_preset_settings(name).ok_or_else(|| {
                 let names: Vec<String> = s.print_presets().into_iter().map(|q| q.name).collect();
@@ -267,7 +312,7 @@ struct CachedPreviewArt {
     changed_plates: BTreeSet<vectorcraft_doc::NodeId>,
     /// The fonts the document was laid out in ([`Document::type_measured`]).
     type_measured: u64,
-    art: Arc<Document>,
+    art: PreparedPrintArt,
     files: Arc<super::links::OutputFiles>,
 }
 
@@ -392,7 +437,7 @@ impl PreviewArtCache {
 
     #[cfg(test)]
     pub(crate) fn prepared_art(&self) -> Option<Arc<Document>> {
-        self.prepared.as_ref().map(|art| art.art.clone())
+        self.prepared.as_ref().map(|art| art.art.doc.clone())
     }
 
     #[cfg(test)]
@@ -405,7 +450,7 @@ impl PreviewArtCache {
         self.prepared.as_ref().is_some_and(|art| !art.files.is_empty())
     }
 
-    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> Arc<Document> {
+    fn art(&mut self, state: &crate::DocState, layers: PrintLayers, changed_plates: &BTreeSet<vectorcraft_doc::NodeId>) -> PreparedPrintArt {
         if let Some(cached) = &self.prepared
             && cached.matches_document(state)
             && cached.layers == layers
@@ -415,7 +460,6 @@ impl PreviewArtCache {
             return cached.art.clone();
         }
         let (art, files) = super::links::OutputFiles::capture(|| full_print_art(state, layers));
-        let art = Arc::new(art);
         self.link_check = None;
         self.prepared = Some(CachedPreviewArt {
             document: (state.uid, state.revision),
@@ -431,8 +475,17 @@ impl PreviewArtCache {
     }
 }
 
+/// Artwork prepared for a print preview, with warnings from reading its linked files.
+#[derive(Clone, Debug)]
+pub struct PreparedPrintArt {
+    /// The document the sheets draw.
+    pub doc: Arc<Document>,
+    /// The warnings for the colors that linked files left off.
+    color_notes: Vec<String>,
+}
+
 /// The print preview and the prepared artwork used for its sheet layout.
-pub type PreviewArtwork = (Value, Arc<Document>);
+pub type PreviewArtwork = (Value, PreparedPrintArt);
 
 pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<PreviewArtwork> {
     // A preview that fails leaves no images to check.
@@ -449,7 +502,7 @@ pub fn preview_with_art(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> 
 /// they can be changed. `Null` for composite output.
 pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Result<Value> {
     let state = s.doc()?;
-    let mut settings = saved(&state.doc);
+    let mut settings = saved(s, &state.doc);
     if let Some(over @ Value::Object(_)) = p.get("settings") {
         merge(&mut settings, over);
     }
@@ -458,14 +511,15 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
         return Ok(Value::Null);
     }
     // Baking the art for printing keeps its swatches, which the inks come from, so the cached art is enough.
-    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()), &set);
+    let (inks, _) = vectorcraft_pdf::document_inks(&cache.art(state, set.print_layers, &BTreeSet::new()).doc, &set);
     serde_json::to_value(inks).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
-    let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let (result, notes) = with_stroke_notes(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
-    add_print_lobe_warning(&mut preview, fallback);
+    add_stroke_notes(&mut preview, notes);
     Ok((preview, art))
 }
 
@@ -492,13 +546,14 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let flattener = super::printadvanced::flattener(C, &flattened, &s.prefs.flattener_presets)?;
     let include_fill = super::fileio::include_artboard_fill(p).map_err(|e| bad(C, e))?;
     let (laid, ppd) = laid_out(C, set.clone())?;
-    let full = match cache.as_deref_mut() {
+    let art = match cache.as_deref_mut() {
         Some(cache) => cache.art(state, laid.print_layers, &BTreeSet::new()),
-        None => Arc::new(full_print_art(state, laid.print_layers)),
+        None => full_print_art(state, laid.print_layers),
     };
+    let full = &art.doc;
     let _reads = full.use_prepared_placed_reads();
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
-    let doc = filled.as_ref().unwrap_or(&full);
+    let doc = filled.as_ref().unwrap_or(full);
     let (pv, fallback) = with_lobe_fallback(|| vectorcraft_pdf::preview_for_output(doc, &laid, postscript));
     let mut pv = pv.map_err(|e| pdf_error(C, e))?;
     if fallback {
@@ -530,6 +585,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
         warnings.push(super::rasterfx::UNDECODED.to_owned());
     }
     warnings.append(&mut pv.warnings);
+    warnings.extend(art.color_notes.iter().cloned());
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -542,7 +598,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     v["settings"] = to_json(&set)?;
     // Keep the resolved paper and unprintable edges together for preview consumers.
     v["layout"] = json!({"settings": to_json(&laid)?, "imageable": laid.imageable});
-    Ok((v, full))
+    Ok((v, art))
 }
 
 /// Read the paper settings from a preview, including the edges omitted when saving settings.
@@ -580,9 +636,9 @@ pub(super) fn preflight_context<'a>(
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
     let full = if let Some(cache) = cache {
         cache.invalidate_changed_links(Some(state));
-        (*cache.art(state, set.print_layers, changed_plates)).clone()
+        (*cache.art(state, set.print_layers, changed_plates).doc).clone()
     } else {
-        full_print_art(state, set.print_layers)
+        full_print_art_of(&state.doc, super::links::LinkBase::of(state), set.print_layers).0
     };
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
@@ -674,7 +730,7 @@ struct ArtWarnings {
     /// Whether an image prints without its pixels ([`super::fonts::PrintedArt::missing_image`]).
     missing_image: bool,
     /// The objects that print ([`super::fonts::PrintedArt::objects`]).
-    objects: HashSet<NodeId>,
+    objects: PrintedObjects,
 }
 
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
@@ -702,9 +758,9 @@ fn art_warnings(doc: &Document, set: &PrintSettings, areas: &[Rect], bitmap: boo
     };
     let printed = super::fonts::printed_art(&doc, &layers, areas, omits.then_some(&omitted), plates);
     let mut fallbacks = fallback_warnings(&printed.fallbacks);
-    fallbacks.extend(incomplete.map(str::to_owned));
+    fallbacks.extend(incomplete.filter(|_| printed.fallbacks.uninspected).map(str::to_owned));
     let overflow: Vec<_> = printed.overflow.into_iter().collect();
-    let typed = super::fonts::substitution_warning_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
+    let typed = super::fonts::export_font_warnings_of(printed.fonts).into_iter().chain(super::typecmd::overflow_warning(&overflow)).collect();
     ArtWarnings { fallbacks, typed, images: printed.images, missing_image: printed.missing_image, objects: printed.objects }
 }
 
@@ -713,7 +769,9 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::links::warn_image_previews(fallbacks.images.len(), &mut warnings);
     super::links::warn_image_preview_limit(fallbacks.image_read_limit.len(), &mut warnings);
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
-    super::place::document::warn_placed_preview_limit(fallbacks.placed_read_limit.len(), &mut warnings);
+    let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
+    super::place::document::warn_placed_preview_limit(limited, &mut warnings);
+    super::place::document::warn_placed_without_file(fallbacks.placed_without_file.len(), &mut warnings);
     warnings
 }
 
@@ -743,10 +801,11 @@ fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
     });
 }
 
-/// `doc` with the layers that print as `which` says, without template layers. Symbol art and the other
-/// art of the document leave out the template sublayers that an appearance would read.
+/// `doc` with the layers that print as `which` says, without template layers and without the temporary
+/// layer of opacity mask or symbol editing. Symbol art and the other art of the document leave out the
+/// template sublayers that an appearance would read.
 fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
-    let mut selected = doc.clone();
+    let mut selected = doc.without_edit_modes().into_owned();
     vectorcraft_pdf::keep_layers(&mut selected.layers, which);
     omit_templates(&mut selected.layers);
     match selected.without_template_sublayers() {
@@ -782,21 +841,24 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
     }
 }
 
-fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
-    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which)
+fn full_print_art(state: &crate::DocState, which: PrintLayers) -> PreparedPrintArt {
+    let (doc, color_notes) = full_print_art_of(&state.doc, super::links::LinkBase::of(state), which);
+    PreparedPrintArt { doc: Arc::new(doc), color_notes }
 }
 
 /// [`full_print_art`] of `doc`, whose links are looked for from `base`.
-fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> Document {
+fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> (Document, Vec<String>) {
     let selected = select_print_layers(doc, which);
     let selected = match selected.with_open_fills_hidden() {
         Cow::Borrowed(_) => selected,
         Cow::Owned(drawn) => drawn,
     };
-    match super::place::document::full_print_documents(&selected, doc, base) {
+    let (full, warnings) = super::place::document::full_print_documents(&selected, doc, base);
+    let full = match full {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,
-    }
+    };
+    (full, warnings)
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
@@ -804,23 +866,36 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_lobe_warning(|| print_job(s, p, preview))
+    with_print_stroke_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
 }
 
-/// Report a fallback during preparation or writing once, preserving a writer's existing warning.
-fn with_print_lobe_warning(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+/// The warnings about strokes that a print job drew another way or in part.
+type StrokeNotes = [Option<&'static str>; 2];
+
+/// What `run` returns, with [`STROKE_OUTLINE_LOBES`] when an outline kept its inner lobes and
+/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit.
+fn with_stroke_notes<R>(run: impl FnOnce() -> R) -> (R, StrokeNotes) {
+    let cut_before = vectorcraft_brush::strokes_cut();
     let (result, fallback) = with_lobe_fallback(run);
+    (result, [fallback.then_some(STROKE_OUTLINE_LOBES), super::rasterfx::cut_brush_warning(cut_before)])
+}
+
+/// Report what [`with_stroke_notes`] finds during preparation or writing once, preserving a writer's
+/// existing warning.
+fn with_print_stroke_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, notes) = with_stroke_notes(run);
     let mut result = result?;
-    add_print_lobe_warning(&mut result, fallback);
+    add_stroke_notes(&mut result, notes);
     Ok(result)
 }
 
-fn add_print_lobe_warning(result: &mut Value, fallback: bool) {
-    if fallback
-        && let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut)
-        && !warnings.iter().any(|w| w.as_str() == Some(STROKE_OUTLINE_LOBES))
-    {
-        warnings.push(json!(STROKE_OUTLINE_LOBES));
+/// Add to the `warnings` of `result` those of `notes` that it does not have.
+fn add_stroke_notes(result: &mut Value, notes: StrokeNotes) {
+    let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) else { return };
+    for note in notes.into_iter().flatten() {
+        if !warnings.iter().any(|w| w.as_str() == Some(note)) {
+            warnings.push(json!(note));
+        }
     }
 }
 
@@ -846,7 +921,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     }
     let ComposedPrint { bytes, reply } = compose(request)?;
     match bytes {
-        Some(bytes) => write_or_return(path, &bytes, reply),
+        Some(bytes) => {
+            let written = if reply["format"] == "postscript" { "ps" } else { "pdf" };
+            let lossy = super::fileio::lossy_source(s.doc()?, p).map(|source| source.writing(Some(written)));
+            write_kept_or_return(path, &bytes, reply, lossy.as_ref(), PRINT)
+        }
         None => Ok(reply),
     }
 }
@@ -857,7 +936,7 @@ struct PrintRequest {
     /// The document's file and the file it was read from, which its links are looked for beside.
     link_paths: (Option<String>, Option<String>),
     /// The artwork of a confirmed Print dialog preview, printed as it is.
-    preview_art: Option<Arc<Document>>,
+    preview_art: Option<PreparedPrintArt>,
     set: PrintSettings,
     postscript: bool,
     spooler_copies: bool,
@@ -920,9 +999,9 @@ impl PrintTask {
         let source = request.source.clone();
         let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
         let run = || RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose(request)));
-        let (composed, fallback) = with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(run));
+        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(run));
         let mut composed = composed?;
-        add_print_lobe_warning(&mut composed.reply, fallback);
+        add_stroke_notes(&mut composed.reply, notes);
         Ok(composed)
     }
 }
@@ -1015,7 +1094,7 @@ fn print_request(s: &Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         set,
         postscript,
         spooler_copies,
-        for_printer: bool_or(p, "forPrinter", false),
+        for_printer: recorded_switch_or(p, "forPrinter", false, PRINT)?,
         colors,
         level,
         data,
@@ -1044,6 +1123,8 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
         source,
         link_paths,
@@ -1076,11 +1157,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             return Ok(pages_only(pages));
         }
     }
-    let full = match &preview_art {
-        Some(art) => Cow::Borrowed(art.as_ref()),
+    let (full, color_notes) = match &preview_art {
+        Some(art) => (Cow::Borrowed(art.doc.as_ref()), art.color_notes.clone()),
         None => {
             let base = super::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
-            Cow::Owned(full_print_art_of(&source, base, set.print_layers))
+            let (art, notes) = full_print_art_of(&source, base, set.print_layers);
+            (Cow::Owned(art), notes)
         }
     };
     let _reads = full.use_prepared_placed_reads();
@@ -1090,11 +1172,14 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let left_out = super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let contours = super::rasterfx::contour_counts();
     // Raster effects print as images at the document's raster effects resolution.
     let flatten = || super::rasterfx::flatten_raster_effects_noting(warning_art, Some(&set));
     let separations = set.output.mode == vectorcraft_pdf::OutputMode::Separations;
-    let (flat, lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    let (flat, mut lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    keep_spot_ink_notes(&mut lost, warning_art, &set, (!postscript).then_some(colors), bitmap);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let mut prepared_notes = super::printadvanced::PreparedNotes::default();
@@ -1124,7 +1209,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     };
     // The type is read before raster effects and Print as Bitmap turn it into images.
     if !postscript {
-        let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, .. } = prepared_notes;
+        let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: mut prepared_losses, flattened_contours, .. } = prepared_notes;
+        let contours = PrintedContours { before: contours[0], prepared: contours[1], flattened: flattened_contours };
         let printed = prepared.as_ref().unwrap_or(doc);
         let laid_out = vectorcraft_pdf::preview(printed, &set).map_err(|e| pdf_error(PRINT, e))?;
         // `maxPages` is checked on the art as it prints, before the job is composed.
@@ -1137,7 +1223,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let found = art_warnings(warning_art, &set, &printed_areas, bitmap, live, false);
         refuse_without_inks(&found, &prepared_losses)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-        let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+        prepared_losses.extend(lost.unturned_from(&found.objects));
+        let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -1149,14 +1236,17 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let r = vectorcraft_pdf::print(printed, &options).map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
         // PDF writer can both report the same loss.
-        for w in &prepared_losses {
+        for w in prepared_losses.iter().chain(&color_notes) {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
             }
         }
-        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
+        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
+        warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
+        note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
+        warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1235,18 +1325,24 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         transparency_flattened,
         live_text,
         live_strokes,
+        flattened_contours,
     } = prepared_notes;
+    let contours = PrintedContours { before: contours[0], prepared: contours[1], flattened: flattened_contours };
     prepared_losses.extend(live_instance_warning(live_text, live_strokes));
     let areas = sheet_areas(plan.sheets.iter());
     let omits = plate_flattener.is_some_and(|o| o.preserve_overprints);
     let found = art_warnings(warning_art, &options.settings, &areas, bitmap, omits, true);
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
-    let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+    prepared_losses.extend(lost.unturned_from(&found.objects));
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
-    for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
+    warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
+    note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
+    warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &areas, bitmap));
+    for w in prepared_losses.iter().chain(&color_notes).chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }
@@ -1288,19 +1384,24 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
 }
 
 /// `before`, the count that a print job compares with, without the steps of blends that baking all of
-/// `art` left out when no such blend reaches the printed `areas`, extended by 1 pt on each side for
-/// vector printing only.
+/// `art` left out when no such blend reaches the printed `areas`, and without the effects it left
+/// incomplete when none of those reaches them. The areas are extended by 1 pt on each side for vector
+/// printing only.
 fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::LeftOut, bitmap: bool) -> super::rasterfx::LeftOut {
     // Vector pages write objects within 1 pt of their area.
     let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
-    before.blend_steps_over(art, &shown, super::fileio::HiddenArtwork::Omitted)
+    let hidden = super::fileio::HiddenArtwork::Omitted;
+    let held = super::fileio::HeldArt::with_hidden(hidden);
+    before.incomplete_effects_over(art, Some(&shown), held).blend_steps_over(art, &shown, hidden)
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
 /// hold, or when the raster effects of the art that prints miss an image
 /// ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also where nothing
-/// prints, and the writer finds only the finished pixels.
+/// prints, and the writer finds only the finished pixels. The warning of
+/// [`LostImages::note_unsized_symbols`] is added too.
 fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
+    lost.note_unsized_symbols(losses);
     if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
         return Ok(());
     }
@@ -1308,6 +1409,35 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
+}
+
+/// The warnings of a print job about the images of raster effects that a size limit made coarser than
+/// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
+/// images, so they count where the source uses them. The others count where the prepared art uses them.
+fn printed_resolution_warnings(
+    lost: &LostImages,
+    source: &Document,
+    prepared: &Document,
+    objects: &PrintedObjects,
+    areas: &[Rect],
+    bitmap: bool,
+) -> Vec<String> {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return vec![];
+    }
+    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    lost.resolution_warnings(source, objects, |staged, key| {
+        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
+        let used = used.get_or_init(|| {
+            let scoped = vectorcraft_brush::with_placed_brushes(art);
+            let mounted = scoped.with_placed_art();
+            let art = mounted.without_template_layers();
+            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
+            super::fileio::drawn_definitions(&shown).0
+        });
+        used.contains(key)
+    })
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`
@@ -1320,11 +1450,74 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     if areas.is_empty() {
         return None;
     }
-    // Vector pages write objects within 1 pt of their area.
-    let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
     let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened
-        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown);
+        || flattened != before && super::fileio::rasterize_band_fallback_over(art, &shown_areas(areas, bitmap));
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
+}
+
+/// Forget the images that mix a stain by the amounts of each ink when the job prints every spot ink of
+/// `doc` in process colors: a page printed as a bitmap, or one that `colors` converts to sRGB. PostScript
+/// has no `colors`. Separations leave the inks that they convert out of those notes.
+fn keep_spot_ink_notes(lost: &mut LostImages, doc: &Document, set: &PrintSettings, colors: Option<DocumentColors>, bitmap: bool) {
+    let composite = set.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    if bitmap || (composite && !vectorcraft_pdf::spots_printed_as_process(doc, set, colors).is_empty()) {
+        lost.inks_mixed.clear();
+    }
+}
+
+/// The warnings of a print job for the images of raster effects that lose a blend mode and for those that
+/// mix a stain by the amounts of each ink, as `lost` lists them, when `art` over the printed `areas`
+/// shows one of them. `art` is the document whose raster effects are images.
+fn printed_image_warnings(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Vec<String> {
+    use super::fileio::{HiddenArtwork, writes_blend_loss};
+    use super::rasterfx::{BLENDS_LOST, INKS_MIXED, writes_ink_mix};
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return vec![];
+    }
+    let shown = shown_areas(areas, bitmap);
+    let blends_lost = writes_blend_loss(art, &shown, HiddenArtwork::Omitted, &lost.blends_lost);
+    let inks_mixed = writes_ink_mix(art, &shown, HiddenArtwork::Omitted, &lost.inks_mixed);
+    let noted = [(blends_lost, BLENDS_LOST), (inks_mixed, INKS_MIXED)];
+    noted.into_iter().filter(|(printed, _)| *printed).map(|(_, warning)| warning.to_owned()).collect()
+}
+
+/// The areas whose objects print: vector pages write objects within 1 pt of theirs.
+pub(super) fn shown_areas(areas: &[Rect], bitmap: bool) -> Cow<'_, [Rect]> {
+    if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) }
+}
+
+/// The contour gradients counted ([`super::rasterfx::contour_counts`]) while a print job is made.
+struct PrintedContours {
+    /// The counts before the raster effects of the art were prepared.
+    before: (usize, usize),
+    /// The counts after that.
+    prepared: (usize, usize),
+    /// How many of the later ones the flattener drew. The notes for those that print are among what the
+    /// flattened art lost.
+    flattened: (usize, usize),
+}
+
+/// Add to `warnings` those for contour gradients that a print job draws into images with their first
+/// stop or at a lower resolution. As with [`printed_band_warning`], the gradients drawn while the
+/// raster effects of all of `art` are prepared count only when the art over the printed `areas`
+/// draws them too. Those of the flattener do not count here.
+fn note_printed_contours(art: &Document, areas: &[Rect], counts: &PrintedContours, bitmap: bool, warnings: &mut Vec<String>) {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return;
+    }
+    let PrintedContours { before, prepared, flattened } = *counts;
+    let mut found: Vec<_> = super::rasterfx::contour_warnings((prepared.0 + flattened.0, prepared.1 + flattened.1)).collect();
+    if prepared != before {
+        let hidden = super::fileio::HiddenArtwork::Omitted;
+        found.extend(super::fileio::contour_warnings_over(art, &shown_areas(areas, bitmap), hidden, super::rasterfx::flatten_raster_effects));
+    }
+    for warning in found {
+        if !warnings.iter().any(|w| w == warning) {
+            warnings.push(warning.to_owned());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1346,7 +1539,7 @@ fn print_reports_a_lobe_fallback_during_preparation() {
 
     with_trim_inner_lobes(true, || {
         for writer_fallback in [false, true] {
-            let reply = with_print_lobe_warning(|| {
+            let reply = with_print_stroke_warnings(|| {
                 note_lobe_fallback();
                 let (_, fallback) = with_lobe_fallback(|| {
                     if writer_fallback {
@@ -1360,4 +1553,22 @@ fn print_reports_a_lobe_fallback_during_preparation() {
             assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
         }
     });
+}
+
+/// A brush stroke cut at its limit while a job is made reaches the reply once.
+#[cfg(test)]
+#[test]
+fn print_reports_a_cut_brush_stroke() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+
+    for given in [json!([]), json!([STROKE_CUT])] {
+        let reply = with_print_stroke_warnings(|| {
+            restore_strokes_cut(strokes_cut() + 1);
+            Ok(json!({ "warnings": given }))
+        })
+        .unwrap();
+        assert_eq!(reply["warnings"], json!([STROKE_CUT]));
+    }
+    let whole = with_print_stroke_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
+    assert_eq!(whole["warnings"], json!([]));
 }

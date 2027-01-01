@@ -291,7 +291,9 @@ fn blend_release_restores_keys() {
     assert_eq!(r["ids"].as_array().unwrap().len(), 2);
     let d = &s.doc().unwrap().doc;
     assert!(d.node(g).is_none() && d.node(a).is_some() && d.node(b).is_some());
-    assert!(s.execute("object.blend.release", &json!({})).is_ok() || s.execute("object.blend.release", &json!({})).is_err());
+    // The keys are selected now, and no blend is left to release.
+    let again = s.execute("object.blend.release", &json!({}));
+    assert!(matches!(&again, Err(EngineError::Disabled(..))), "{again:?}");
 }
 
 /// Release Blend of a blend and of a blend inside a group that is a key object of the first puts
@@ -2348,6 +2350,29 @@ fn mesh_global_edit_transforms_linked_peer_masks() {
         sel(&mut s, &[peer]);
         assert!(s.execute("select.globalEdit", &json!({})).is_err());
     }
+}
+
+/// The meshes that take a move through Global Edit go on sharing their opacity mask.
+#[test]
+fn mesh_global_edit_peers_go_on_sharing_an_opacity_mask() {
+    use std::sync::Arc;
+
+    let mut s = session();
+    let [model, peers @ ..] = [0.0, 200.0, 400.0].map(|x| rect(&mut s, x, 0.0, 100.0, 100.0));
+    sel(&mut s, &[model]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let art = rect(&mut s, 225.0, 25.0, 50.0, 50.0);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = vectorcraft_doc::OpacityMask::new((*d.remove(art).unwrap()).clone(), true);
+    for id in peers {
+        d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+    }
+    sel(&mut s, &[model]);
+    s.execute("object.move", &json!({"dx": 20, "dy": 10})).unwrap();
+    let [a, b] = peers.map(|id| node(&s, id).extras().mask.clone().unwrap().art);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(245.0, 35.0, 295.0, 85.0)));
 }
 
 #[test]

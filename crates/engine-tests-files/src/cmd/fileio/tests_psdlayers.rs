@@ -25,6 +25,18 @@ fn psd_info_counts_the_layers_without_opening_the_file() {
     assert!(info(&mut s, b"not a psd").unwrap_err().to_string().contains("not a PSD file"));
 }
 
+/// A file with whole layers that ends in its merged image opens with a warning.
+#[test]
+fn a_layered_file_cut_in_its_merged_image_opens_with_a_warning() {
+    let whole = file(4, 4, &[layer("x", [0, 0, 4, 4], [9, 9, 9, 255])], 8, false, false);
+    for (bytes, warnings) in [(&whole[..], json!([])), (&whole[..whole.len() - 1], json!([psdread::MERGED_CUT_SHORT]))] {
+        let mut s = Session::new();
+        let r = open_bytes(&mut s, "art.psd", bytes, None).unwrap();
+        assert_eq!(r["warnings"], warnings, "{r}");
+        assert_eq!(s.doc().unwrap().doc.layers[0].name.as_deref(), Some("x"));
+    }
+}
+
 #[test]
 fn psd_info_lists_the_layer_comps() {
     let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&comps_file())})).unwrap();
@@ -63,6 +75,9 @@ fn psd_info_reports_a_malformed_layer_comps_list() {
         vec![("list", D::List(vec![D::Long(1)]))],
         vec![("list", D::List(vec![D::Obj(vec![("Nm  ", D::Text("One"))])]))],
         vec![("list", D::List(vec![D::Obj(vec![("compID", D::Text("1"))])]))],
+        // A comp that doesn't say what it records, or says it in another way than with a number.
+        vec![("list", D::List(vec![D::Obj(vec![("compID", D::Long(1))])]))],
+        vec![("list", D::List(vec![D::Obj(vec![("compID", D::Long(1)), ("capturedInfo", D::Text("7"))])]))],
     ] {
         let f = file_in(4, 4, &layers, 8, (false, false), 3, &comp_descriptor_resource(&items));
         let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();

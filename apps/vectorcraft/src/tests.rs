@@ -1,5 +1,26 @@
 use super::*;
 
+/// Control requests of an app started without folders lose every file when the saved setting is turned off, and those of
+/// an app started with folders keep them whatever it says.
+#[test]
+fn control_without_folders_ends_with_the_saved_setting() {
+    use vectorcraft_ui_egui::agents::Agents;
+    let dir = tempfile::tempdir().unwrap();
+    agent_settings::write_files_outside_folders(dir.path(), true).unwrap();
+    let switch = craft::automation::agents::AgentSwitch::fixed(true, true);
+    let agents = Agents::new(None, "VectorCraft test".into(), switch, Default::default(), Box::new(|_, _| Ok(())));
+    let folder = dir.path().to_path_buf();
+    let agents = agents.with_files_outside_folders(true, Box::new(Ok), Box::new(|| None), move || agent_settings::files_outside_folders(&folder));
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.set_agents(agents.launched_with_control(Some(1)));
+
+    let any = control_roots(&app, &SessionFiles::Any);
+    let own = SessionFiles::new(&[dir.path()], &[dir.path()], || true, str::to_owned).unwrap();
+    assert!(any.grants_any_file() && !control_roots(&app, &own).is_any_file());
+    agent_settings::write_files_outside_folders(dir.path(), false).unwrap();
+    assert!(any.is_any_file() && !any.grants_any_file());
+}
+
 #[test]
 fn windows_clipboard_shortcuts_read_text_only_for_an_editor() {
     use egui::{Event, Key, Modifiers};
@@ -791,6 +812,91 @@ fn windows_deferred_canvas_paste_bindings_keep_the_original_offer() {
     check(&frames.ctx, Key::P, Modifiers { shift: true, ..ctrl });
 }
 
+/// A paste key after Cut or Copy under a key of the user's own in one input batch reads what that Cut or Copy put on
+/// the clipboard, as after Ctrl+X, not the offer from before it.
+#[test]
+fn windows_paste_after_a_remapped_cut_or_copy_reads_what_it_published() {
+    use craft::keymap::{CommandDef, CommandRef, Overrides, Scope};
+    use craft::ui::runtime::commands::{self, AppCatalog, CommandInput};
+    use craft::ui::testing::Frames;
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: None };
+    for id in ["edit.cut", "edit.copy"] {
+        let catalog =
+            AppCatalog::new(vec![CommandDef::new(CommandRef::new(id), "Remapped", Scope::app())], 1).unwrap_or_else(|error| panic!("{error:?}"));
+        let mut overrides = Overrides::default();
+        assert!(overrides.insert(id, vec!["Cmd+Shift+K".into()]));
+        let mut frames = Frames::new();
+        frames.commands(CommandInput::new().catalog(catalog).overrides(Arc::new(overrides)));
+        frames.frame(Vec::new(), |_| {});
+        assert!(commands::keymap(&frames.ctx).is_some());
+
+        let mut route = host_services::WindowsClipboardKeys::default();
+        let (write, paste) = (press(Key::K, Modifiers { shift: true, ..ctrl }), press(Key::V, ctrl));
+        let mut raw = egui::RawInput { events: vec![write.clone(), paste], ..Default::default() };
+        let token = route.capture_native(ViewportId::ROOT, stamp(10));
+        route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 1, token }]);
+        let no_capture = || panic!("the paste key already has a receipt");
+        assert!(route.route(&frames.ctx, &mut raw, |_| true, no_capture, |_| panic!("the paste must wait")).is_none());
+        assert_eq!(raw.events, [write], "{id}");
+        route.publication_finished(ViewportId::ROOT, Some(stamp(12)));
+        frames.ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+
+        let mut read = vec![];
+        let mut raw = egui::RawInput::default();
+        route.route(
+            &frames.ctx,
+            &mut raw,
+            |_| true,
+            no_capture,
+            |offer| {
+                read.push(offer.map(|offer| offer.sequence));
+                Ok(None)
+            },
+        );
+        assert_eq!(read, [Some(12)], "{id}");
+    }
+}
+
+/// Ctrl+V bound to Copy is still a paste in a text field, which reads the clipboard the key was pressed with.
+#[test]
+fn a_windows_paste_key_bound_to_copy_keeps_its_receipt() {
+    use craft::keymap::{CommandDef, CommandRef, Overrides, Scope};
+    use craft::ui::runtime::commands::{AppCatalog, CommandInput};
+    use craft::ui::testing::Frames;
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let catalog =
+        AppCatalog::new(vec![CommandDef::new(CommandRef::new("edit.copy"), "Remapped", Scope::app())], 1).unwrap_or_else(|error| panic!("{error:?}"));
+    let mut overrides = Overrides::default();
+    assert!(overrides.insert("edit.copy", vec!["Cmd+V".into()]));
+    let mut frames = Frames::new();
+    frames.commands(CommandInput::new().catalog(catalog).overrides(Arc::new(overrides)));
+    frames.frame(Vec::new(), |_| {});
+
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let paste = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers };
+    let mut raw = egui::RawInput { events: vec![paste], ..Default::default() };
+    let token = route.capture_native(ViewportId::ROOT, clipboard::ClipboardStamp { sequence: 10, owner: Some(1), formats: None });
+    route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 0, token }]);
+    let mut read = vec![];
+    route.route(
+        &frames.ctx,
+        &mut raw,
+        |_| true,
+        || panic!("the paste key already has a receipt"),
+        |offer| {
+            read.push(offer.map(|offer| offer.sequence));
+            Ok(None)
+        },
+    );
+    assert_eq!(read, [Some(10)]);
+}
+
 #[test]
 fn windows_editor_paste_without_text_preserves_the_textless_request() {
     use egui::{Event, Key, Modifiers};
@@ -854,6 +960,54 @@ fn desktop_titlebar_at_start_respects_the_saved_opt_in() {
         assert_eq!(forced_desktop.overridden, Some(false));
         let (unknown_override, _) = choose(&json!({"appTitleBar": "invalid"}), Some("unknown"));
         assert_eq!(unknown_override, default, "invalid values fall back to the saved default");
+    }
+}
+
+#[test]
+fn startup_titlebar_and_preferences_note_agree_on_override_precedence() {
+    use craft::window::policy::Frame;
+    use std::process::Command;
+
+    const CHILD: &str = "VECTORCRAFT_TITLEBAR_PRECEDENCE_CHILD";
+    if let Ok(case) = std::env::var(CHILD) {
+        let read_env = |key: &str| std::env::var(key).ok();
+        let backend = Backend::X11;
+        let (decision, _) = window_frame::startup_titlebar(
+            backend,
+            true,
+            |key| (key == "systemTitleBar").then_some(serde_json::Value::Bool(true)),
+            read_env,
+            |pref| decide_for(Prefix::new("VECTORCRAFT"), backend, pref),
+        );
+        let (forced, variable) = match case.as_str() {
+            "shared" => (Some(true), Some("CRAFT_TITLEBAR")),
+            "conflict" => (Some(false), Some("VECTORCRAFT_TITLEBAR")),
+            "invalid" => (None, None),
+            _ => panic!("unknown case {case}"),
+        };
+        assert_eq!(decision.overridden, forced);
+        assert_eq!(matches!(decision.frame, Frame::Native), forced != Some(true));
+        assert_eq!(window_frame::titlebar_variable(&decision, read_env), variable);
+        return;
+    }
+
+    for (case, own) in [("shared", None), ("conflict", Some("desktop")), ("invalid", Some("unknown"))] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "tests::startup_titlebar_and_preferences_note_agree_on_override_precedence", "--nocapture"])
+            .env(CHILD, case)
+            .env("CRAFT_TITLEBAR", "app")
+            .env_remove("VECTORCRAFT_TITLEBAR");
+        if let Some(own) = own {
+            child.env("VECTORCRAFT_TITLEBAR", own);
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -1125,7 +1279,7 @@ fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_displa
 
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
-    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)
+    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| *settings.ui)
 }
 
 /// Shortcut overrides an earlier version saved still load: its spellings, `panel:` keys, a cleared
@@ -1469,6 +1623,35 @@ fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process
     (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
 }
 
+/// A window started with `--control <port>` alone makes a token of its own: a connection that does not send it first is
+/// answered with a refusal, and its request does not reach the window.
+#[test]
+fn a_control_port_without_a_token_given_still_asks_every_connection_for_one() {
+    use std::io::{BufRead as _, Write as _};
+    let mut control = automation_args::ControlArg::default();
+    assert_eq!(control.consume("--control=0", &mut std::iter::empty()), Ok(true));
+    // Not `control_channel`, which also reads the environment of the test run.
+    let (port, token) = token_of(&control.options()).unwrap();
+    let (_, token) = token.expect("a token");
+    assert!(craft::automation::security::validate_token(&token).is_ok(), "the token is one a connection has to know");
+    let host = craft::ui::runtime::windows::WindowHost::of(&egui::Context::default());
+    let (requests, listening) = server::listen(port.unwrap(), token, host).unwrap();
+    let mut stream = std::net::TcpStream::connect(listening.addr).unwrap();
+    // Only stops a hung test.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    writeln!(stream, r#"{{"id": 1, "method": "app.quit", "params": {{}}}}"#).unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(&stream).read_line(&mut reply).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!((&reply["ok"], &reply["error"]), (&serde_json::json!(false), &serde_json::json!("authentication required")));
+    assert!(requests.try_recv().is_err(), "the request did not reach the window");
+
+    // A token that is no token is an error, so the window does not open with a port anyone could use.
+    assert_eq!(control.consume("--control-token=short", &mut std::iter::empty()), Ok(true));
+    let refusal = craft::automation::security::validate_token("short").unwrap_err().to_string();
+    assert_eq!(token_of(&control.options()), Err(refusal));
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {
@@ -1498,6 +1681,56 @@ fn an_option_or_option_value_that_is_not_unicode_is_refused() {
     let (result, roots) = read_args(vec!["--automation-read-root".into(), "/r.svg".into()]);
     assert!(result.is_ok());
     assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
+}
+
+/// A start on other graphics than the last one keeps the notice about a saved preference that could not be read.
+#[cfg(feature = "wgpu")]
+#[test]
+fn a_graphics_notice_keeps_the_notice_about_saved_preferences() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.ui.engine_prefs = serde_json::json!({"lockGuidesByDefault": "yes"});
+    vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+    let preferences = app.ui.status.clone();
+    assert!(!preferences.is_empty());
+
+    tell_graphics_start(&mut app, "Second GPU", false, &[], false, None);
+    assert_eq!(app.ui.status, preferences, "a start on the graphics it tries first adds nothing");
+
+    let skipped = ["first".to_owned()];
+    let adapter = gpu::Crash::Adapter { key: "first".into(), name: "First GPU".into() };
+    let starts: [(bool, &[String], bool, Option<&gpu::Crash>); _] = [
+        (true, &skipped, false, Some(&adapter)),
+        (false, &skipped, false, Some(&adapter)),
+        (false, &skipped, true, None),
+        (false, &[], false, Some(&adapter)),
+        (false, &[], false, Some(&gpu::Crash::Listing)),
+    ];
+    let mut told = Vec::new();
+    for (software, skipped, chosen_gpu, crash) in starts {
+        app.status(preferences.clone());
+        tell_graphics_start(&mut app, "Second GPU", software, skipped, chosen_gpu, crash);
+        let graphics = app.ui.status.strip_suffix(&format!("; {preferences}")).unwrap_or_else(|| panic!("{}", app.ui.status));
+        assert!(graphics.contains("Second GPU"), "{graphics}");
+        told.push(graphics.to_owned());
+    }
+    // A start that draws on the CPU says so, whatever else was left out; then come the skipped processors.
+    let [software, tried, tried_chosen, crashed, listing] = told.as_slice() else { panic!("{told:?}") };
+    assert!(software.contains(gpu::NEEDS), "{software}");
+    assert!(!tried.contains("First GPU") && !tried.contains("Automatic"), "{tried}");
+    assert!(tried_chosen.contains("Automatic"), "{tried_chosen}");
+    assert!(crashed.contains("First GPU"), "{crashed}");
+    assert!(listing.contains("with OpenGL alone"), "{listing}");
+}
+
+/// The files an earlier start could not hand over are named as lost before the start's other notices.
+#[test]
+fn lost_files_are_told_before_the_other_notices() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.status("Another notice");
+    tell_lost_files(&mut app, None);
+    assert_eq!(app.ui.status, "Another notice");
+    tell_lost_files(&mut app, Some("disk full"));
+    assert!(app.ui.status.contains("(disk full)") && app.ui.status.ends_with("; Another notice"), "{}", app.ui.status);
 }
 
 #[test]

@@ -420,18 +420,17 @@ fn declared_png(w: u32, h: u32) -> Vec<u8> {
 /// pixels is refused before they are allocated, as an opacity mask and when recoded.
 #[test]
 fn images_declaring_more_than_the_allowance_are_not_decoded() {
-    let png = declared_png(60_000, 60_000);
-    let blob = ImageBlob::new("image/png", png.clone());
+    let blob = ImageBlob::new("image/png", declared_png(60_000, 60_000));
     assert_eq!(crate::images::mask_alpha(&blob, 60_000, 60_000, false), None);
     assert_eq!(crate::images::mask_alpha(&blob, 2, 2, false), None, "another size is not decoded at all");
     let c: CompressionSettings = serde_json::from_value(json!({"gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 100}})).unwrap();
     let r = crate::images::recode(
-        &png,
+        &blob.bytes,
         (10.0, 10.0),
         &c,
         false,
         None,
-        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
+        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true, keeps_rgb: false },
     );
     assert!(r.image.is_none() && r.budget_refused.is_some(), "the declared raster exceeds the budget");
 }
@@ -949,12 +948,12 @@ fn gray_jpeg_classification_reserves_only_the_selected_encoding_path() {
     let settings: PdfSettings = serde_json::from_value(settings).unwrap();
     let old_budget = crate::images::TEST_RECODE_BYTES.replace(18_000);
     let result = crate::images::recode(
-        &broken,
+        &broken.into(),
         (64.0, 64.0),
         &settings.compression,
         false,
         None,
-        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true },
+        crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true, keeps_rgb: false },
     );
     let remaining = crate::images::TEST_RECODE_BYTES.replace(old_budget);
     assert!(result.image.is_none() && result.budget_refused.is_none());
@@ -1698,13 +1697,14 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
         ("grey declaring more than the allowance", declared_png(60_000, 60_000), false),
     ];
     for (what, bytes, unconverted) in cases {
+        let bytes: std::sync::Arc<Vec<u8>> = bytes.into();
         let r = crate::images::recode(
             &bytes,
             (72.0, 72.0),
             &c,
             false,
             out.pixels(),
-            crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb, sixteen_bit: true },
+            crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb, sixteen_bit: true, keeps_rgb: false },
         );
         assert!(r.image.is_none(), "{what}");
         assert_eq!(r.unconverted, unconverted, "{what}");
@@ -1715,7 +1715,7 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
                 &c,
                 false,
                 None,
-                crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true }
+                crate::images::ImageOutput { profiles: crate::images::SourceProfiles::Keep, to_srgb: None, sixteen_bit: true, keeps_rgb: false }
             )
             .unconverted,
             "{what}, no conversion"
@@ -2306,22 +2306,23 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
     let srgb_out = Some(crate::images::ToSrgb { intent: Intent::RelativeColorimetric, sixteen_bit: true, then: None, grey: true });
     for (what, png) in [("RGB", declared(&colour(), &p3)), ("gray", declared(&colour().grayscale(), &gray))] {
         let keep = crate::images::SourceProfiles::Keep;
+        let bytes: std::sync::Arc<Vec<u8>> = png.clone().into();
         let r = crate::images::recode(
-            &png,
+            &bytes,
             (100.0, 100.0),
             &c,
             false,
             None,
-            crate::images::ImageOutput { profiles: keep, to_srgb: srgb_out, sixteen_bit: true },
+            crate::images::ImageOutput { profiles: keep, to_srgb: srgb_out, sixteen_bit: true, keeps_rgb: false },
         );
         assert!(r.image.is_none() && r.warning.is_some_and(|w| w.contains("not converted to sRGB")), "{what}: {:?}", r.warning);
         let r = crate::images::recode(
-            &png,
+            &bytes,
             (100.0, 100.0),
             &c,
             false,
             None,
-            crate::images::ImageOutput { profiles: keep, to_srgb: None, sixteen_bit: true },
+            crate::images::ImageOutput { profiles: keep, to_srgb: None, sixteen_bit: true, keeps_rgb: false },
         );
         assert!(r.image.is_none() && r.warning.is_none(), "{what}, no conversion: {:?}", r.warning);
         // Too large to embed as it is too: the export leaves it out, and says only that.

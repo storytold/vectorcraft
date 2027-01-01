@@ -18,9 +18,9 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, Symb
 use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
-use super::swatch::str_list;
+use super::swatchlib::recorded_names;
 use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
+use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, number_or, recorded_switch_or, str_param, u64_req};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -111,7 +111,8 @@ impl SymbolLibrary {
 
     /// Document `src`'s symbols `names` (empty: all the Symbols panel lists, in panel order) as a
     /// library named `name`: the symbols, the symbols they nest and every other resource they use,
-    /// with their Symbol Options.
+    /// with their Symbol Options. An error when the library would copy the opacity masks shared in their
+    /// art into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         // Each name's first place in the panel, looked up rather than scanned for: scanning the
         // symbols for each one made a library of N symbols cost N² comparisons.
@@ -129,6 +130,7 @@ impl SymbolLibrary {
             false => wanted.contains(s.name.as_str()),
         });
         let clip = Clipboard::gather(src, picked.map(|s| instance(&s.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {
@@ -147,9 +149,9 @@ impl SymbolLibrary {
 
 impl LibraryFile for SymbolLibrary {
     const EXTS: &[&str] = &[SYMBOLS_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        let doc = vectorcraft_format::load(bytes).map_err(|e| e.to_string())?;
-        SymbolLibrary::from_document(&doc, &[], stem.to_string())
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
+        let file = vectorcraft_format::load_file(bytes).map_err(|e| e.to_string())?;
+        Ok((SymbolLibrary::from_document(&file.doc, &[], stem.to_string())?, file.depth_notes))
     }
     fn name(&self) -> &str {
         &self.name
@@ -1295,8 +1297,8 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.addFromLibrary";
     let (info, lib) = library_param(s, p, C)?;
-    let mut names = str_list(p, "names");
-    names.extend(str_param(p, "name").map(str::to_string));
+    let mut names = recorded_names(p, C)?;
+    names.extend(super::recorded_text(p, "name", C)?.map(str::to_string));
     if let Some(n) = names.iter().find(|n| lib.symbol(n).is_none()) {
         return Err(bad(C, format!("no symbol `{n}` in `{}`", lib.name)));
     }
@@ -1304,7 +1306,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|n| seen.insert(n.clone()));
-    let place = bool_or(p, "place", false);
+    let place = recorded_switch_or(p, "place", false, C)?;
     if place && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no symbols to place", lib.name)));
     }
@@ -1325,6 +1327,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let at = if place { Some(Point::new(number_or(p, "x", centre.x, C)?, number_or(p, "y", centre.y, C)?)) } else { None };
     let spot = if place { Some(Placement::of(s)?) } else { None };
     let mut out = json!({ "library": shown_library_id(s, &info.id) });
+    if imported.added > 0 {
+        Imported::warn(s.symbol_libraries.notes(&info.id), &mut out);
+    }
     if imported.added > 0 || place {
         let placed = s.edit("Add to Symbols", |d, sel| {
             let imported = clip.import_into(d, &choices, false)?;
@@ -1406,22 +1411,24 @@ fn place_from_document(s: &mut Session, p: &Value) -> Result<Value> {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.saveLibrary";
     let st = s.doc()?;
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
-    let lib = SymbolLibrary::from_document(&st.doc, &str_list(p, "names"), name).map_err(|e| bad(C, e))?;
+    let name = super::trimmed_param(p, "name", C)?.map_or_else(|| st.save_stem(), str::to_string);
+    let lib = SymbolLibrary::from_document(&st.doc, &recorded_names(p, C)?, name).map_err(|e| bad(C, e))?;
     if lib.is_empty() {
         return Err(bad(C, "the document has no symbols to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let bytes = vectorcraft_format::save_file(&lib.doc);
-    s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, C)?;
+    let doc = super::links::with_previews_apart(&lib.doc);
+    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    let files = super::fileio::DataFiles::of(s, C);
+    s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, &files)?;
     Ok(out)
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.loadLibrary";
     let mut warnings = vec![];
-    let (info, lib) = s.symbol_libraries.load(p, C, |bytes, file| {
-        let mut loaded = super::fileio::load_library_document(file, bytes, p).map_err(|e| bad(C, e.to_string()))?;
+    let (info, lib) = s.symbol_libraries.load(p, C, |held, file| {
+        let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
         if loaded.preview_only {
             return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
         }

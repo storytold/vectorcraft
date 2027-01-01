@@ -13,7 +13,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_effects::{
     addons::halftone::{HALFTONE, Halftone},
-    try_live_outlines,
+    try_live_outlines, try_whole_effects,
 };
 
 use super::{KEPT, SAMPLED, art, drafted_art};
@@ -234,6 +234,39 @@ fn a_failed_strict_outline_neither_reads_nor_replaces_cached_pattern_tiles() {
     assert!(pixels() == normal, "the ordinary pattern tile survives strict rendering");
 }
 
+/// Kept halftone art and pattern tiles do not hide a geometry effect that was left out of them from
+/// a render that requires whole effects.
+#[test]
+fn kept_art_with_an_incomplete_effect_still_fails_a_render_that_requires_whole_effects() {
+    let (mut d, mut n) = doc(75.0, 20.0, json!({"frequency": 14, "clip": false}));
+    let halftone = std::mem::take(&mut n.appearance.effects);
+    let mut cut = n.clone();
+    cut.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+    let mut whole = Node::group(d.alloc_id(), vec![Arc::new(n.clone())]);
+    whole.appearance.effects = halftone;
+    let mut group = whole.clone();
+    group.children_mut().unwrap().push(Arc::new(cut.clone()));
+    assert!(art(&d, &group).is_some(), "drawn without the effect, and kept");
+    assert!(try_whole_effects(|| art(&d, &group)).is_err(), "the kept dots");
+    assert!(try_whole_effects(|| art(&d, &whole)).is_ok(), "dots of art in full");
+
+    let mut fill = |name: &str, tile: Node| {
+        let mut pattern = PatternDef::new(name, vec![Arc::new(tile)]);
+        pattern.tile = Rect::new(70.0, 0.0, 110.0, 40.0);
+        d.patterns.push(pattern);
+        let mut d = d.clone();
+        d.node_mut(n.id).unwrap().appearance =
+            Appearance::basic(Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        d
+    };
+    let (plain, incomplete) = (fill("Whole", n.clone()), fill("Incomplete", cut));
+    for _ in 0..2 {
+        square_pixels(&incomplete, 75.0, 20.0);
+        assert!(try_whole_effects(|| square_pixels(&incomplete, 75.0, 20.0)).is_err(), "the kept tile");
+        assert!(try_whole_effects(|| square_pixels(&plain, 75.0, 20.0)).is_ok(), "a tile drawn in full");
+    }
+}
+
 #[test]
 fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
@@ -418,6 +451,27 @@ fn a_white_stroke_is_drawn_solid_over_black_dots() {
     for at in 30..70 {
         let [red, green, blue, _] = r.pixel(at, 50);
         assert!(red.max(green).max(blue) < 40, "the fill at {at}: {red} {green} {blue}");
+    }
+}
+
+/// A white stroke over brush art that only the live effects in the art bring under it stays above the
+/// dots of that art, with the brushed path alone and in a symbol.
+#[test]
+fn a_white_stroke_over_the_live_effects_of_brush_art_stays_above_the_dots() {
+    let ht = Halftone::from_params(&json!({"frequency": 18}));
+    for (kind, mut d, _) in vectorcraft_testkit::fixtures::brushed_from_off_the_page() {
+        let brushed = Node::clone(&d.layers[0].children().unwrap()[0]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Held".into(), art: Arc::new(brushed.clone()) });
+        let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+        for (holder, art) in [("alone", brushed), ("in a symbol", placed)] {
+            let tick = Node::path(
+                NodeId(900),
+                shapes::rectangle(Rect::new(1.0, 98.0, 3.0, 102.0)),
+                Appearance { items: vec![white_stroke()], ..Default::default() },
+            );
+            let (parts, _) = super::separated(&d, vec![Node::group(NodeId(901), vec![Arc::new(art), Arc::new(tick)])], &ht, true);
+            assert_eq!((parts.below.len(), parts.above.len()), (0, 1), "{kind} brush {holder}");
+        }
     }
 }
 

@@ -4,14 +4,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft::behavior::Mixed;
 use craft::keymap::CommandRef;
+use craft::ui::contract::Role;
 use craft::ui::dialog::StackDialog;
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::CommandStates;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
-use super::asset_export::{menu_rows, menu_states};
+use super::asset_export::{menu_rows, menu_states, resolve_export_folder};
 use crate::dialogs::ExportForScreensDialog;
 use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
@@ -19,6 +21,7 @@ use vectorcraft_ui_dialogs::panels::asset_export::testing::thumb_image;
 
 include!("../tests/support/panels/tests_asset_export.rs");
 
+const ARTBOARD_SIZE: &str = "Use Artboard Size";
 const SUBFOLDERS: &str = "ui.assetExport.subfolders";
 const OPEN_LOCATION: &str = "ui.assetExport.openLocation";
 
@@ -105,6 +108,52 @@ fn the_rows_are_the_shared_export_settings() {
     assert_eq!(log[0].0, "Untitled-1.zip");
 }
 
+/// In a document without export settings the panel shows and exports with the settings of the last Export for Screens, as
+/// that window does; a change of the rows starts from them.
+#[test]
+fn a_new_document_takes_the_settings_of_the_last_export_for_screens() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
+    let last = json!({"formats": [{"format": "svg", "scale": "1x", "suffix": "-last"}], "folders": "none", "subfolders": false, "prefix": "x-"});
+    p.app().session.keep_screen_export(last.as_object().unwrap().clone());
+    p.frame();
+    assert!(p.shows_value("-last"), "the open panel shows them");
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(false));
+    p.click("Export");
+    {
+        let log = log.borrow();
+        let [(name, _)] = log.as_slice() else { panic!("one file") };
+        assert!(name.starts_with("x-") && name.ends_with("-last.svg"), "{name}");
+    }
+    p.app().run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    p.frame();
+    p.click("+ Add Scale");
+    let saved = settings(&p);
+    assert_eq!((saved["formats"].as_array().map(Vec::len), &saved["formats"][0]["suffix"]), (Some(2), &json!("-last")), "{saved}");
+}
+
+#[test]
+fn export_resolves_the_picked_document_and_remembered_folders_in_order() {
+    let (mut app, ..) = app(false);
+    let session = &mut app.session;
+    let folder = std::path::absolute("/work/clients").unwrap();
+    let resolve = |session: &Session, picked: Option<String>| resolve_export_folder(session, &session.screen_export_settings(), picked);
+    let last = json!({"folder": "/last", "documentFolder": true});
+    session.keep_screen_export(last.as_object().unwrap().clone());
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+
+    session.active_mut().unwrap().path = Some(folder.join("logo.vectorcraft").to_string_lossy().into_owned());
+    assert_eq!(resolve(session, Some("/picked".into())).as_deref(), Some("/picked"));
+    assert_eq!(resolve(session, None), Some(folder.to_string_lossy().into_owned()));
+
+    session.prefs.last_screen_export.insert("documentFolder".into(), json!(false));
+    assert_eq!(resolve(session, None).as_deref(), Some("/last"));
+    session.prefs.last_screen_export.remove("folder");
+    assert_eq!(resolve(session, None), vectorcraft_engine::cmd::fileio::export_folder());
+}
+
 /// The panel menu applies and saves presets, and lists presets imported while it is open.
 #[test]
 fn the_preset_menu_applies_saves_and_lists_presets() {
@@ -120,6 +169,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     save_preset_as(&mut p, "Mine");
     let mine = saved_preset(&p, "Mine");
     assert_eq!(mine["formats"], applied["formats"]);
+    assert_eq!(mine.get("artboardSize"), Some(&json!(false)), "the checkbox as the panel shows it");
     // Create Sub-folders, off after a preset that sorts by format, is saved with it.
     assert_eq!((mine.get("folders"), mine.get("subfolders")), (Some(&json!("format")), Some(&json!(false))), "{mine:?}");
     assert!(preset_checked(&p, "Mine"), "the menu checks the saved preset");
@@ -144,7 +194,6 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
 #[test]
 fn save_as_preset_stays_in_the_panel_with_the_comfortable_gaps() {
     use crate::tests::panel_harness::ROOM;
-    use craft::ui::contract::Role;
     crate::theme::with_comfortable_gaps(|| {
         let (mut app, _, [a, _]) = app(true);
         app.run("assets.add", json!({"ids": [a]})).unwrap();
@@ -504,6 +553,69 @@ fn row_edits_keep_create_subfolders_on_and_a_preset_can_turn_it_off() {
     assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
     // The web downloads the files: the menu has no Open Location after Export.
     assert!(!has_row(&p, OPEN_LOCATION, json!({})));
+}
+
+/// Use Artboard Size is a checkbox in the panel's Export Settings, off at first and reached with the keyboard. With it
+/// on, Export writes the asset at the size of its artboard.
+#[test]
+fn the_panels_use_artboard_size_exports_at_the_artboards_size() {
+    let (mut app, log, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a], "name": "Badge"})).unwrap();
+    app.run("assets.settings.set", json!({"subfolders": false})).unwrap();
+    let mut p = panel(app);
+    let exported = |p: &mut Panel| {
+        p.click("Export");
+        let (name, png) = log.borrow_mut().pop().expect("a download");
+        assert_eq!(name, "Badge.png");
+        let picture = decoded(craft_image_codecs::Format::Png, &png);
+        (picture.width(), picture.height())
+    };
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(false)), "off by default");
+    assert_eq!(exported(&mut p), (30, 20), "the size of the art");
+    p.click_role(ARTBOARD_SIZE, Role::CHECK_BOX);
+    p.frame();
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(true)));
+    assert_eq!(settings(&p)["artboardSize"], true);
+    assert_eq!(crate::control::inspect(&p.app(), &crate::testing::ui_context())["assetExport"]["artboardSize"], true);
+    assert_eq!(exported(&mut p), (200, 100), "the size of the artboard");
+    p.focus_role(ARTBOARD_SIZE, Role::CHECK_BOX);
+    p.key(egui::Key::Space, egui::Modifiers::NONE);
+    p.frame();
+    assert_eq!(settings(&p)["artboardSize"], false, "Space turns it off again");
+}
+
+/// The panel, its menu and Export for Screens show one saved value of Use Artboard Size.
+#[test]
+fn the_panel_its_menu_and_the_dialog_share_use_artboard_size() {
+    const ROW: &str = "ui.assetExport.artboardSize";
+    let (mut app, _, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    assert!(has_row(&p, ROW, Value::Null), "the panel menu lists it");
+    assert_eq!(check(&p, ROW, json!({})), Some(false));
+    run(&p, ROW, json!({}));
+    p.frame();
+    assert_eq!(check(&p, ROW, json!({})), Some(true));
+    assert_eq!(p.toggled_role(ARTBOARD_SIZE, Role::CHECK_BOX), Some(Mixed::Same(true)));
+    // Set without other settings, it leaves Create Sub-folders on.
+    assert_eq!(check(&p, SUBFOLDERS, json!({})), Some(true));
+    run(&p, "file.exportForScreens", json!({}));
+    assert_eq!(screens(&p.app()).unwrap()["artboardSize"], true);
+    assert!(close_screens(&p, false));
+}
+
+/// Use Artboard Size is a setting of pictures: with 3D assets alone it is off, in the panel and in its menu.
+#[test]
+fn use_artboard_size_is_off_with_3d_assets_alone() {
+    let (mut app, _, [a, _]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    let p = panel(app);
+    assert!(!p.enabled_role(ARTBOARD_SIZE, Role::CHECK_BOX));
+    let refused = p.app().run("ui.assetExport.artboardSize", json!({})).unwrap_err();
+    assert_eq!(refused, crate::panels::asset_export::only_3d_reason());
+    assert!(settings(&p).get("artboardSize").is_none());
 }
 
 /// Format Settings… in the panel menu opens Export for Screens on its Assets tab, showing the
@@ -923,6 +1035,36 @@ fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
     assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
 }
 
+/// A layer's picture leaves out its template sublayers, as the layer's files do, and is fitted to the rest.
+#[test]
+fn a_layers_picture_leaves_out_its_template_sublayers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut doc = Document::new(100.0, 100.0);
+    let square = |doc: &mut Document, r| {
+        Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::gray(1.0)), Paint::None, 0.0))
+    };
+    let layer = doc.layers[0].id;
+    let art = square(&mut doc, craft_geom::Rect::new(10.0, 10.0, 20.0, 20.0));
+    doc.insert(Some(layer), 0, art).unwrap();
+    let picture = |doc: &Document| {
+        let mut r = vectorcraft_render::Renderer::new();
+        thumb_image(&mut r, doc, &[doc.node(layer).unwrap()], 40).expect("the square draws").pixels
+    };
+    let alone = picture(&doc);
+    for template in [false, true] {
+        let mut sublayer = Node::layer(doc.alloc_id(), "Guide art", LayerColor::Preset(0));
+        if let NodeKind::Layer { template: is_template, .. } = &mut sublayer.kind {
+            *is_template = template;
+        }
+        let (id, wide) = (sublayer.id, square(&mut doc, craft_geom::Rect::new(0.0, 0.0, 100.0, 5.0)));
+        let mut with = doc.clone();
+        with.insert(Some(layer), 0, sublayer).unwrap();
+        with.insert(Some(id), 0, wide).unwrap();
+        assert_eq!(picture(&with) == alone, template, "template {template}");
+    }
+}
+
 /// Mixed exports defer picture encoding as well as writes, and cancellation can stop the batch.
 #[test]
 fn joint_exports_encode_pictures_on_the_background_lane() {
@@ -1068,7 +1210,7 @@ fn joint_exports_follow_a_save_being_written() {
 }
 
 /// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
-fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAsset) {
+fn thumbnail_fixture() -> (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_doc::ExportAsset) {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ColorMode, Document, ExportAsset, Node};
     let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
@@ -1079,11 +1221,16 @@ fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAss
     );
     let asset = ExportAsset { id: 99, name: "Tile".into(), nodes: vec![node.id], format_3d: None };
     doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-    (doc, asset)
+    (std::sync::Arc::new(doc), asset)
 }
 
 /// Texture uploads for one asset frame, consumed as the drawing host consumes them.
-fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset: &vectorcraft_doc::ExportAsset, revision: u64) -> usize {
+fn thumbnail_uploads(
+    ctx: &egui::Context,
+    doc: &std::sync::Arc<vectorcraft_doc::Document>,
+    asset: &vectorcraft_doc::ExportAsset,
+    revision: u64,
+) -> usize {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
@@ -1095,10 +1242,41 @@ fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset
     uploads
 }
 
+/// An Asset Export panel shown from its recording keeps the thumbnails of its tiles when another document closes.
+#[test]
+fn a_replayed_panel_keeps_its_thumbnails_when_another_document_closes() {
+    use crate::tests::panel_harness::drawn_pictures;
+    use vectorcraft_ui_dialogs::panels::asset_export::{forget_closed_thumbs, testing::thumb_count};
+    let _steady = crate::testing::steady_inputs();
+    let (mut app, _, ids) = app(false);
+    app.run("assets.add", json!({"ids": ids})).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "assetExport"));
+    let mut draw = || drawn_pictures(&mut panel, "asset-thumb-");
+    for _ in 0..12 {
+        draw();
+    }
+    let (runs, shown, kept) = (crate::dock::counts::runs(), draw(), thumb_count());
+    assert!(shown.0 > 0 && kept > 0, "the panel shows its assets");
+    forget_closed_thumbs(&[uid]);
+    for _ in 0..3 {
+        assert_eq!(draw(), shown);
+    }
+    assert_eq!((shown.1, thumb_count()), (0, kept), "nothing is freed or made again");
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+
+    // As after the document closed and reopened, with the same uid and revision.
+    forget_closed_thumbs(&[]);
+    draw();
+    assert_eq!((draw().0, thumb_count()), (shown.0, kept), "the panel makes its thumbnails again");
+    assert!(crate::dock::counts::runs() > runs);
+}
+
 /// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.
 #[test]
 fn asset_thumbnail_cache_follows_color_settings() {
     use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (doc, mut asset) = thumbnail_fixture();
     let ctx = egui::Context::default();
     let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
@@ -1109,8 +1287,14 @@ fn asset_thumbnail_cache_follows_color_settings() {
         assert!(draw(&asset, 1) > 0, "changed settings upload a fresh texture without editing the art");
         assert_eq!(draw(&asset, 2), 0, "unrelated edits reuse the texture");
     });
+    // The asset's object draws swatches, symbols and patterns by name.
+    let mut spot = (*doc).clone();
+    let ink = vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    spot.swatches.push(vectorcraft_color::Swatch { name: "Ink One".into(), paint: vectorcraft_color::Paint::solid(ink), global: true, spot: true });
+    let spot = std::sync::Arc::new(spot);
+    assert!(thumbnail_uploads(&ctx, &spot, &asset, 3) > 0, "a new spot ink uploads a fresh texture");
     asset.nodes = vec![vectorcraft_doc::NodeId(u64::MAX)];
-    assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
+    assert_eq!(draw(&asset, 4), 0, "missing art uploads no stale image");
 }
 
 /// A thumbnail made again, because it lacks a CMYK image for want of memory for its inks, takes the
@@ -1120,12 +1304,14 @@ fn an_asset_thumbnail_made_again_replaces_the_one_before() {
     use crate::canvas::INKS_RETRY_SECS;
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::{Document, ExportAsset, ImageBlob, ImageObject, Node, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut doc = Document::new(20.0, 20.0);
     doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 203, 31, 77].repeat(16)).unwrap()).unwrap());
     let xf = craft_geom::Affine::scale(5.0);
     let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
     let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let doc = std::sync::Arc::new(doc);
     let asset = ExportAsset { id: 99, name: "Photo".into(), nodes: vec![id], format_3d: None };
     let ctx = crate::testing::ui_context();
     let draw = |time: f64| {

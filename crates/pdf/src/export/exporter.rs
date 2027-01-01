@@ -1,5 +1,3 @@
-use craft_geom::Point;
-
 use super::entry::RgbInCmyk;
 use super::{
     Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
@@ -58,6 +56,20 @@ pub(super) fn art_boxes(doc: &Document) -> SymbolBoxes<'_> {
 }
 
 impl<'a> Exporter<'a> {
+    /// Sets whether overprinting characters are drawn with Darken ([`Self::darken_overprints`]). A
+    /// see-through group then lets them reach the art below it, as it does their fills and strokes.
+    pub(crate) fn set_darken_overprints(&mut self, on: bool) {
+        self.darken_overprints = on;
+        self.count_overprints(on);
+    }
+
+    /// Makes [`Self::symbols`] count overprinting characters as blending when `characters`, and
+    /// overprinting brushed strokes when a plate is drawn ([`Self::brush_plate`]).
+    pub(super) fn count_overprints(&mut self, characters: bool) {
+        let boxes = std::mem::replace(&mut self.symbols, self.doc.symbol_boxes());
+        self.symbols = boxes.with_darkened_characters(characters).with_brush_plate(self.brush_plate.is_some());
+    }
+
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
     pub(crate) fn new(doc: &'a Document, set: &'a crate::PdfSettings) -> Self {
@@ -77,10 +89,11 @@ impl<'a> Exporter<'a> {
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
             cell_space: craft_geom::Affine::IDENTITY,
-            drawn_share: 1.0,
+            drawn_space: craft_geom::Affine::IDENTITY,
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
@@ -123,23 +136,30 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            symbols_placing: Default::default(),
+            type_boxes: Default::default(),
             shown: None,
             page_unit: 1.0,
             page_height: 0.0,
+            open_symbols: Vec::new(),
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
             in_knockout_mask: false,
             mask_objects: 0,
             mask_art_left_out: false,
+            unshown_mask_room: Some(Default::default()),
             overprint: false,
             tiles_overprint: false,
+            brush_overprints: false,
             overprint_blends: false,
             inkless_covers: false,
+            inkless_blends: false,
+            split_resources: false,
             gradients_in_group: false,
-            gradients_cover: false,
+            gradients_cover: None,
             slice_inks: [false; 4],
-            mesh_plates: None,
+            drawn_mesh: None,
             tiles_knock_out: false,
             tile_inks: HashMap::new(),
             blending_stand_ins: HashMap::new(),
@@ -154,6 +174,8 @@ impl<'a> Exporter<'a> {
             inline_depth: 0,
             pattern_depth: 0,
             tile_work: Default::default(),
+            period_copies: Default::default(),
+            period_cells: Default::default(),
             mask_tile_work: Default::default(),
             nested_mask_tiles: 0,
             left_out: HashSet::new(),
@@ -165,23 +187,6 @@ impl<'a> Exporter<'a> {
     pub(super) fn on_page(&self, s: &Surface) -> Affine {
         Affine::scale(self.page_unit) * self.cell_space * ctm(s)
     }
-}
-
-/// Glyphs written together as real text: the same font, size and orientation on one layout line.
-pub(super) struct GlyphLine {
-    pub(super) face: u32,
-    pub(super) font: krilla::text::Font,
-    pub(super) size: f64,
-    /// The glyph space (krilla's, y down, at `size`) → text space, at the line's start.
-    pub(super) frame: Affine,
-    /// The layout line (or vertical column); offsets alone do not identify a line.
-    pub(super) layout_line: usize,
-    /// Glyph id, position and horizontal advance (in glyph space), and the characters it
-    /// stands for (bytes of the plain text, or of the list marker's text).
-    pub(super) glyphs: Vec<(u32, Point, f64, std::ops::Range<usize>)>,
-    /// The list marker the glyphs belong to, by its first glyph's index in the layout
-    /// ([`TextLayout::marker_of`]); `None` for glyphs of the plain text.
-    pub(super) marker: Option<usize>,
 }
 
 /// Most pixels along a side of a freeform gradient's image (its colour field is smooth).
@@ -320,8 +325,9 @@ pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::
 /// a luminosity mask then shows the same.
 pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
+    let split = s.splits_resources();
     let mut sb = s.stream_builder();
-    let mut ms = Surface::stream(sb.surface());
+    let mut ms = Surface::separate_stream(sb.surface(), split);
     ms.push_transform(&transform);
     draw(&mut ms);
     ms.pop();

@@ -1,6 +1,7 @@
 //! The SVG writer.
 
 use craft_svg::tree::usvg;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -25,20 +26,27 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod drawn;
+mod filter_box;
+mod glow;
 mod images;
 mod nodes;
+mod outlined;
 mod output;
 mod paint;
 mod text;
 mod variables;
 
+pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
+pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-pub(crate) use paint::{one_place, smooth_offset_decimals};
+pub use paint::{CMYK_IMAGES, CMYK_NO_MEMORY, SHARED_IMAGE_SIZE};
+pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
@@ -52,7 +60,9 @@ enum StrokeSpace {
     Text,
 }
 
-const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
+/// Stands for the prefix of Unique ids until it is known. It is replaced wherever it is in the file,
+/// so it is a string that no name, class or text of a drawing holds by chance.
+const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_8c1f5e0b27d94a63_-";
 
 /// The source used by an emitted SVG image.
 pub enum ImageSource<'a> {
@@ -63,33 +73,38 @@ pub enum ImageSource<'a> {
 /// A callback receiving the drawing document, image key and emitted source.
 pub type ImageSourceObserver<'a> = dyn Fn(&Document, &str, ImageSource<'_>) + 'a;
 
+pub(crate) type ImageCallbacks<'a> = (Option<&'a ImageSourceObserver<'a>>, Option<&'a dyn Fn(&LinkInfo) -> bool>);
+
 /// Format native path data at SVG Source precision.
 pub fn source_path_data(path: &PathData) -> String {
     Writer::write_path_data(path, Affine::IDENTITY, crate::source::DECIMALS)
 }
 
-pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageSourceObserver<'_>>) -> Output {
+pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, images: ImageCallbacks<'_>) -> Output {
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
     let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, observe).0));
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, images, None).0));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
     out
 }
 
-pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions) -> crate::source::Projection {
+/// `doc` as SVG Source with `opts`, and whether objects were left out because it passed `limit` bytes.
+pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions, limit: Option<usize>) -> (crate::source::Projection, bool) {
     let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let (output, assigned_ids) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, None));
-    crate::source::Projection { source: output.svg, assigned_ids }
+    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, (None, None), limit));
+    (crate::source::Projection { source: output.svg, assigned_ids }, stopped)
 }
 
+/// The file, the ids its objects got, and whether it stopped at `limit` bytes ([`write`]).
 fn export_scoped(
     doc: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
-    observe: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    images: ImageCallbacks<'_>,
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
@@ -102,11 +117,14 @@ fn export_scoped(
     let masks = opts.profile != Profile::Tiny12;
     let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
-    let doc = baked.as_ref().unwrap_or(doc);
+    let (source, doc) = (doc, baked.as_ref().unwrap_or(doc));
     let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    let (mut out, ids, stopped) = write(doc, source, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, images, limit);
+    if stopped {
+        return (out, ids, stopped);
+    }
     if unique {
         let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
         out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
@@ -118,7 +136,7 @@ fn export_scoped(
     if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
-    (out, ids)
+    (out, ids, false)
 }
 
 /// The XML of `svg`, an exported file. (However deep its elements nest: import may read them deeper
@@ -205,14 +223,17 @@ fn physical_num(v: f64) -> String {
 }
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
-/// ids starting with `id_prefix`.
+/// ids starting with `id_prefix`. `source` is the document before its effects were baked. No object is
+/// written once the file has more than `limit` bytes; the answer's last value says whether that happened.
 fn write(
     doc: &Document,
+    source: &Document,
     opts: &ExportOptions,
     native: Option<&[u8]>,
     id_prefix: &str,
-    observe_image: Option<&ImageSourceObserver<'_>>,
-) -> (Output, HashMap<NodeId, String>) {
+    (observe_image, verified_image_link): ImageCallbacks<'_>,
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -240,11 +261,14 @@ fn write(
         names: HashMap::new(),
         depth: 1,
         patterns: HashMap::new(),
+        period_room: Default::default(),
+        period_copies: Default::default(),
         gradients: HashMap::new(),
         pattern_nest: 0,
         pattern_reach: 0,
         filter_context: FilterContext::default(),
         brushes: Default::default(),
+        brush_effects: Default::default(),
         knockout: doc.page_knockout,
         knockout_restores: true,
         knockout_unrestored: false,
@@ -258,13 +282,16 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        clip_regions: Default::default(),
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
-        inline_runs: Default::default(),
+        type_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         links: Links::default(),
+        identified_elsewhere: HashSet::new(),
+        type_frames: false,
         knockout_filters: HashMap::new(),
         masks: MaskLog::default(),
         shared_masks: SharedMasks::new(),
@@ -272,9 +299,14 @@ fn write(
         art_reach: HashMap::new(),
         warnings: vec![],
         setting_notes: vec![],
+        written_type: crate::WrittenType::default(),
+        outlined_type: false,
         id_prefix,
+        limit,
+        stopped: false,
         linked: Vec::new(),
         observe_image,
+        verified_image_link,
         instance_xf: Affine::IDENTITY,
         outer_xf: Affine::IDENTITY,
         placed_patterns: 0,
@@ -283,6 +315,7 @@ fn write(
         stroke_instance_xf: Affine::IDENTITY,
         around_stretch: 1.0,
         fine_clips: 0,
+        canvas_space: CanvasSpace::default(),
         stroke_space: StrokeSpace::Placed,
         group_xf: Affine::IDENTITY,
         stroke_first: false,
@@ -302,15 +335,19 @@ fn write(
         images: ImageLog::default(),
         colorized: HashMap::new(),
         layer_nest: 0,
+        wrapped_layer: None,
+        guide_marks: HashMap::new(),
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
+        bound_type: Default::default(),
         spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
         converted_colors: HashSet::new(),
         noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
-    w.assign_bound_ids();
+    w.assign_guide_marks();
+    w.assign_bound_ids(source);
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
     if page_group {
@@ -456,13 +493,15 @@ fn write(
     out.push_str("</svg>");
     out.push_str(nl);
     w.warn_converted_colors();
-    (Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }, w.names)
+    let output = Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type, encoding };
+    (output, w.names, w.stopped)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the
 /// pixels, and whether the image is opaque. An opaque image also carries its color's model and
-/// component bits, since its midtones are tints in that model.
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+/// component bits, since its midtones are tints in that model, and whether it is in an opacity mask,
+/// where a CMYK document shows those tints otherwise.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<([u32; 5], bool)>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 /// Attribute of the `<g>` elements of a knockout group that import can restore from its elements: a
@@ -481,6 +520,8 @@ pub(crate) enum KnockoutMark {
     Clip,
     /// The isolated `<g>` that export writes around one element.
     Element,
+    /// The `<g>` of a neutral group whose members are elements of the knockout group around it.
+    Neutral,
 }
 
 impl KnockoutMark {
@@ -491,6 +532,7 @@ impl KnockoutMark {
             Self::Group { isolate: true } => "isolate",
             Self::Clip => "clip",
             Self::Element => "element",
+            Self::Neutral => "neutral",
         }
     }
 
@@ -502,7 +544,9 @@ impl KnockoutMark {
     /// The mark on element `g`.
     pub(crate) fn of(g: usvg::roxmltree::Node) -> Option<Self> {
         let value = g.attribute(KNOCKOUT)?;
-        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element].into_iter().find(|m| m.label() == value)
+        [Self::Group { isolate: false }, Self::Group { isolate: true }, Self::Clip, Self::Element, Self::Neutral]
+            .into_iter()
+            .find(|m| m.label() == value)
     }
 }
 
@@ -550,6 +594,172 @@ impl PatternNesting {
     }
 }
 
+/// A `<pattern>` def that was written.
+struct WrittenPattern {
+    id: String,
+    /// How deep its content nests: one whose patterns were cut at the depth limit serves only the
+    /// depth it was written at.
+    nesting: PatternNesting,
+    /// The [`Writer::around_stretch`] its clips outside strokes were written for: infinite when it has
+    /// none ([`Writer::fine_clips`]).
+    fine_for: f64,
+    /// The sizes its images were sampled for.
+    sampled: SampledFor,
+    /// This records the tile's mask context if any gradients depend on it.
+    in_mask: Option<bool>,
+}
+
+/// The size a space is drawn at: how long a unit along x and along y is, and the cosine of the angle
+/// between the two. A turn or a reflection does not change the size.
+#[derive(Clone, Copy)]
+struct DrawnSize {
+    lengths: [f64; 2],
+    lean: f64,
+}
+
+impl DrawnSize {
+    /// The size at which `a` draws its space.
+    fn of(a: Affine) -> Self {
+        let [a, b, c, d, ..] = a.as_coeffs();
+        let (x, y) = (a.hypot(b), c.hypot(d));
+        let lean = if x * y > 0.0 { (a * c + b * d) / (x * y) } else { 0.0 };
+        Self { lengths: [x, y], lean }
+    }
+
+    /// Whether two sizes are equal. Transforms composed in another order can round differently.
+    fn same(self, other: Self) -> bool {
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs());
+        let ([x, y], [across, down]) = (self.lengths, other.lengths);
+        same(x, across) && same(y, down) && (self.lean - other.lean).abs() <= 1e-6
+    }
+}
+
+/// The sizes a definition is drawn at, which its images of gradients are sampled for.
+#[derive(Clone, Copy)]
+struct ImageSizes {
+    /// The size on the canvas, which draws a pattern's tiles as an image. Freeform gradients use it.
+    canvas: DrawnSize,
+    /// The size on the page. The other gradients use it.
+    page: DrawnSize,
+}
+
+impl ImageSizes {
+    fn of(canvas: Affine, page: Affine) -> Self {
+        Self { canvas: DrawnSize::of(canvas), page: DrawnSize::of(page) }
+    }
+}
+
+/// The sizes the images in a definition were sampled for. A size is `None` when no image depends on it.
+#[derive(Clone, Copy)]
+struct SampledFor {
+    canvas: Option<DrawnSize>,
+    page: Option<DrawnSize>,
+}
+
+impl SampledFor {
+    /// Whether the images are those of a definition drawn at `sizes`.
+    fn serves(&self, sizes: &ImageSizes) -> bool {
+        self.canvas.is_none_or(|own| own.same(sizes.canvas)) && self.page.is_none_or(|own| own.same(sizes.page))
+    }
+
+    /// Ranks smaller sampling shortfall first, then closer lean, then smaller sampling area.
+    /// Each space's shortfall multiplies the undersampling factors along its axes. The comparison
+    /// uses the largest shortfall, absolute lean difference, and area among the spaces the images use.
+    fn fallback_cmp(&self, other: &Self, sizes: &ImageSizes) -> Ordering {
+        let shortfall = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| {
+                    let [x, y] = own?.lengths;
+                    let [across, down] = want.lengths;
+                    Some((across / x).max(1.0) * (down / y).max(1.0))
+                })
+                .fold(1.0, f64::max)
+        };
+        let lean = |sampled: &Self| {
+            [(sampled.canvas, sizes.canvas), (sampled.page, sizes.page)]
+                .into_iter()
+                .filter_map(|(own, want)| Some((own?.lean - want.lean).abs()))
+                .fold(0.0, f64::max)
+        };
+        let area =
+            |sampled: &Self| [sampled.canvas, sampled.page].into_iter().flatten().map(|size| size.lengths[0] * size.lengths[1]).fold(0.0, f64::max);
+        shortfall(other).total_cmp(&shortfall(self)).then_with(|| lean(other).total_cmp(&lean(self))).then_with(|| area(other).total_cmp(&area(self)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_raster_fallback_prefers_less_undersampling_then_closer_lean_then_smaller_area() {
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::scale_non_uniform(128.0, 1.0));
+    let sampled = |x, y| SampledFor { canvas: None, page: Some(DrawnSize::of(Affine::scale_non_uniform(x, y))) };
+    assert_eq!(sampled(64.0, 1.0).fallback_cmp(&sampled(1.0, 128.0), &want), Ordering::Greater);
+    let want = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
+    assert_eq!(sampled(2.0, 2.0).fallback_cmp(&sampled(256.0, 256.0), &want), Ordering::Greater);
+
+    let slant = |across| Affine::new([1.0, 0.0, across, 4.0, 0.0, 0.0]);
+    let want = ImageSizes::of(slant(3.0), slant(-3.0));
+    let sampled = |canvas, page| SampledFor { canvas: Some(DrawnSize::of(canvas)), page: Some(DrawnSize::of(page)) };
+    let matching = sampled(slant(3.0), slant(-3.0));
+    assert_eq!(matching.fallback_cmp(&sampled(slant(-3.0), slant(-3.0)), &want), Ordering::Greater);
+    assert_eq!(matching.fallback_cmp(&sampled(slant(3.0), slant(3.0)), &want), Ordering::Greater);
+}
+
+/// How many images that depend on a size were written, and uses of definitions that contain them.
+#[derive(Clone, Copy, Default)]
+struct SizedImages {
+    /// Those that depend on the size on the canvas.
+    canvas: usize,
+    /// Those that depend on the size on the page.
+    page: usize,
+}
+
+impl SizedImages {
+    /// What a definition written since `before` for `sizes` was sampled for.
+    fn sampled_since(self, before: Self, sizes: &ImageSizes) -> SampledFor {
+        SampledFor { canvas: (self.canvas > before.canvas).then_some(sizes.canvas), page: (self.page > before.page).then_some(sizes.page) }
+    }
+
+    /// Counts a use of a definition whose images were `sampled`.
+    fn count(&mut self, sampled: &SampledFor) {
+        self.canvas += usize::from(sampled.canvas.is_some());
+        self.page += usize::from(sampled.page.is_some());
+    }
+}
+
+/// How the page and the canvas draw the space that [`Writer::outer_xf`] maps to.
+#[derive(Clone, Copy, Default)]
+struct ArtPlace {
+    /// This maps the space onto the page: the identity outside of symbol definitions, and in one the
+    /// size its images are sampled for ([`Writer::symbol_place`]).
+    page: Affine,
+    /// This maps the space onto the page at the actual size of the instance the symbol definition
+    /// was written for, before rounding for image sampling.
+    shown: Affine,
+    /// This maps the page to the surrounding tile's drawing space ([`vectorcraft_doc::PatternDef::drawn_space`]).
+    /// Outside tiles it is the identity, except in a symbol's definition, where it corrects the
+    /// rounded page size to the rounded canvas size.
+    drawn: Affine,
+    /// [`Self::drawn`] for the actual size on the page ([`Self::shown`]) instead of the rounded one: the
+    /// two together map the space to the canvas before any rounding for image sampling.
+    shown_drawn: Affine,
+}
+
+/// How the canvas and the page draw the art being written, which images of gradients are sampled for.
+#[derive(Default)]
+struct CanvasSpace {
+    /// Where the art is drawn.
+    place: ArtPlace,
+    /// Whether the art uses screen colors, as in an opacity mask or its editing layer.
+    in_mask: bool,
+    /// Counts the images that depend on the size they are drawn at.
+    images: SizedImages,
+    /// Counts what a CMYK document shows otherwise in a mask: images of all-Lab freeform gradients,
+    /// gradients whose inks mix ([`Writer::note_mask_mix`]), solid colors that show in their inks
+    /// ([`Writer::shown_solid`]), and uses of definitions that contain any of them.
+    mask_images: usize,
+}
+
 /// A container, with the blend modes found in it.
 type ContainerBlends = (Arc<Node>, BlendsInside);
 
@@ -580,11 +790,12 @@ struct Writer<'a> {
     linked_names: HashSet<String>,
     names: HashMap<NodeId, String>,
     depth: usize,
-    /// `<pattern>` def ids by pattern name + placement, each with how deep its content nests (one
-    /// whose patterns were cut at the depth limit serves only the depth it was written at) and the
-    /// [`Self::around_stretch`] its clips outside strokes were written for: infinite when it has none
-    /// ([`Self::fine_clips`]).
-    patterns: HashMap<String, Vec<(String, PatternNesting, f64)>>,
+    /// `<pattern>` defs by pattern name + placement.
+    patterns: HashMap<String, Vec<WrittenPattern>>,
+    /// What the `<pattern>` defs that count ([`Self::period_copies`]) may still hold.
+    period_room: std::cell::RefCell<paint::PeriodRoom>,
+    /// How many copies of its art the def of each pattern holds.
+    period_copies: vectorcraft_effects::PeriodCopies,
     /// Gradient def ids by content (everything but the id).
     gradients: HashMap<String, String>,
     /// Pattern tiles being written inside one another.
@@ -616,7 +827,7 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
-    /// Whether the object being written is hidden or a guide, or in one that is. The art of a shared
+    /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
     /// While the art of a shared definition is written: whether the definition paints nothing below
@@ -631,6 +842,8 @@ struct Writer<'a> {
     /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
     /// count. The container is kept with the result to preserve its address.
     blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Which groups of clipping pieces have a region to clip to.
+    clip_regions: ClipRegions,
     /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
     changed_paths: std::cell::Cell<bool>,
     /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on
@@ -638,8 +851,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
-    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
-    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
+    /// What [`Writer::drawn_runs`] found in the type of each object it laid out, with that type.
+    type_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, DrawnRuns)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
@@ -647,6 +860,11 @@ struct Writer<'a> {
     /// The links around the object being written. Opacity masks, knockout shapes and pattern tiles
     /// are pictures of their own and start without any.
     links: Links,
+    /// Objects written without their identity, which another element has ([`Writer::identity_hidden`]).
+    /// In a clipping group of type that is an object's fill, then its stroke, then its frame.
+    identified_elsewhere: HashSet<NodeId>,
+    /// Writing the frames that clipping type paints, whose paths are not editable paths of the type.
+    type_frames: bool,
     /// The filters that paint knockout shapes black (knockout masks), by the region attributes
     /// they were defined with and the opacity they were made for.
     knockout_filters: HashMap<String, String>,
@@ -661,15 +879,26 @@ struct Writer<'a> {
     art_reach: HashMap<String, PaintReach>,
     /// The brushes of the document and of its placed files, each looked up when a stroke names it.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Features written approximately (once each).
     warnings: Vec<String>,
     /// Notes on how the options were applied (once each).
     setting_notes: Vec<String>,
+    /// How the type was written so far.
+    written_type: crate::WrittenType,
+    /// Whether the characters of the type object being written became outlines.
+    outlined_type: bool,
     /// Prepended to every id and class name ([`ObjectIds::Unique`]).
     id_prefix: &'a str,
+    /// No object is written once the file has more bytes than this.
+    limit: Option<usize>,
+    /// Whether an object was left out at `limit`.
+    stopped: bool,
     /// Image files the SVG links to ([`ImageMode::Link`]).
     linked: Vec<LinkedImage>,
     observe_image: Option<&'a ImageSourceObserver<'a>>,
+    verified_image_link: Option<&'a dyn Fn(&LinkInfo) -> bool>,
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
@@ -692,6 +921,8 @@ struct Writer<'a> {
     /// The clips outside strokes that depend on [`Self::around_stretch`], written or used again so far
     /// (SVG Tiny).
     fine_clips: usize,
+    /// How the canvas draws the art being written.
+    canvas_space: CanvasSpace,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
     /// The transform of the group that type is being written in (the identity outside such a group):
@@ -738,6 +969,11 @@ struct Writer<'a> {
     colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
+    /// The layer whose identity is being written inside a mask or filter.
+    wrapped_layer: Option<NodeId>,
+    /// The layers that hold saved ruler guides and have no name of their own in the file, each with the
+    /// number that marks it ([`crate::import::GUIDE_LAYER`]).
+    guide_marks: HashMap<NodeId, usize>,
     /// An emitted attribute name requires an encoding wider than Latin-1.
     non_latin1_names: bool,
     /// The prefix written for each namespace of other applications' attributes, by its URI
@@ -746,6 +982,8 @@ struct Writer<'a> {
     /// Include Variable Data: the objects text variables are bound to, with the element id each
     /// was written with, once written ([`Writer::note_bound`]).
     bound: HashMap<NodeId, variables::Bound>,
+    /// Include Variable Data: the type each text variable is written bound to.
+    bound_type: variables::BoundType<'a>,
     /// The names of the document's spot swatches, collected once for [`Writer::note_color`].
     spot_swatches: HashSet<&'a str>,
     /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).

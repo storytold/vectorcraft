@@ -524,7 +524,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad(C, e))?;
     let mut result = json!({"bytes": exported.bytes.len(), "warnings": exported.warnings});
     if let Some(path) = text_param(p, "path", C)? {
-        fileio::write_file(path, &exported.bytes)?;
+        fileio::write_data_file(s, path, &exported.bytes, C)?;
         result["path"] = json!(path);
     } else {
         result["dataBase64"] = json!(vectorcraft_format::base64_encode(&exported.bytes));
@@ -622,7 +622,11 @@ fn library_remove(s: &mut Session, p: &Value) -> Result<Value> {
         if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
             return Err(bad(C, "the installed material is missing"));
         }
-        crate::file_access::unconfined(|| std::fs::remove_file(&path)).map_err(|e| bad(C, e.to_string()))?;
+        // The app's own folder: no root applies, but the script gate and the write guard do.
+        crate::file_access::unconfined(|| {
+            crate::file_access::check_write_unrecorded(&path).and_then(|()| std::fs::remove_file(&path).map_err(|e| e.to_string()))
+        })
+        .map_err(|e| bad(C, e))?;
         Ok(json!({"id": id}))
     }
     #[cfg(target_arch = "wasm32")]

@@ -5,20 +5,25 @@ use craft_dxf::model::objects::MLineStyle;
 use craft_dxf::model::{self, MLine, MLineVertex};
 use craft_geom::{Point, Vec2};
 use kurbo::BezPath;
+use vectorcraft_doc::source::need_memory;
 
 use super::curve::{self, Vertex};
 use super::entity::{Col, Converter, Geom, Item, Props, Shade, line, polygon};
+use super::parts::CHUNK_MEMORY;
 use super::reader::point;
 
 /// The most lines a multiline style holds.
 const MAX_LINES: usize = 16;
-/// The most bytes of layer and linetype names the parts of all the multilines of a file have
-/// together: each part copies them.
+/// The most bytes of layer and linetype names the parts of all the multilines of one chunk of a drawing
+/// have together: each part copies them. Those past one chunk's need free memory too.
 const MAX_NAME_BYTES: usize = if cfg!(test) { 64 << 10 } else { 256 << 20 };
+/// How many more bytes of names each check of the free memory is good for.
+const NAME_CHECK_BYTES: usize = MAX_NAME_BYTES / 16;
 
 const BAD_MULTILINES: &str = "multilines whose points or lines are missing are left out";
 const MANY_LINES: &str = "multilines are limited to 16 lines each";
-const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all are left out";
+const LONG_NAMES: &str = "multilines whose layer and linetype names take more than 256 MB in all for each 64 MB of the drawing are left out";
+pub(super) const NO_ROOM_FOR_NAMES: &str = "multilines whose layer and linetype names don't fit in the free memory are left out";
 const CUT_FILLS: &str = "the fills of multilines with cuts in them come in uncut";
 const MISSING_STYLES: &str = "multilines whose style is missing come in as plain lines";
 const LONG_STYLES: &str = "multilines whose style has a linetype name longer than 1,024 bytes come in as plain lines";
@@ -57,9 +62,17 @@ impl Converter {
         let linetypes = style.into_iter().flat_map(|s| s.elements.iter().take(count)).map(|e| e.linetype.as_str()).filter(|t| !t.is_empty());
         let names = linetypes.fold(self.name_bytes(&own.layer, &own.linetype), |n, t| n.max(self.name_bytes(&own.layer, t)));
         let names = self.mline_names.saturating_add(names.saturating_mul(2 * count + 1));
-        if names > MAX_NAME_BYTES {
+        if names > self.chunks.count(MAX_NAME_BYTES) {
             self.warn(LONG_NAMES);
             return vec![];
+        }
+        if names > MAX_NAME_BYTES.max(self.mline_names_room) {
+            self.mline_names_full = self.mline_names_full || need_memory(CHUNK_MEMORY).is_err();
+            if self.mline_names_full {
+                self.warn(NO_ROOM_FOR_NAMES);
+                return vec![];
+            }
+            self.mline_names_room = names.saturating_add(NAME_CHECK_BYTES);
         }
         self.mline_names = names;
         if style.is_none() && (m.style_handle.is_some() || !m.style.trim().is_empty()) {

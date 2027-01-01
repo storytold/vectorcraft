@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, TextObject,
 };
@@ -38,6 +38,8 @@ mod import_overprint;
 mod import_turns;
 mod import_xobject_groups;
 pub(crate) mod jpegimages;
+mod knockout_layers;
+mod lab_spot;
 mod layers;
 mod links;
 pub(super) mod live_text;
@@ -47,6 +49,7 @@ mod measuring;
 mod mesh_export;
 mod mesh_plates;
 mod nested_patterns;
+mod object_blend;
 mod output;
 mod pattern_overprint;
 mod pdf13;
@@ -249,6 +252,91 @@ fn an_instance_whose_art_reaches_the_page_is_written() {
     add(&mut d, group);
     let fills: Vec<[u8; 4]> = leaves(&roundtrip(&d)).iter().filter_map(|n| Some(n.appearance.fill_paint().color()?.to_rgba8(1.0))).collect();
     assert!(fills.contains(&[255, 0, 0, 255]) && fills.contains(&[0, 0, 255, 255]), "{fills:?}");
+}
+
+/// The art of a symbol that holds an instance of itself, directly or through another symbol, is written
+/// once for each instance outside it: the instance inside it draws nothing.
+#[test]
+fn a_symbol_that_holds_itself_is_written_once() {
+    let square = |x: f64, y: f64| Rect::new(x, y, x + 10.0, y + 10.0);
+    let instance = |name: &str, x: f64, y: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, y)) });
+    // A red square, and 20 pt to the right of it an instance of the symbol `shown`.
+    let symbol = |name: &str, shown: &str| {
+        let red = rect_node(square(0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(instance(shown, 20.0, 0.0))]);
+        vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }
+    };
+    // "Loop" alone, and "Loop" and "Other", each in the art of the other.
+    let direct = vec![symbol("Loop", "Loop")];
+    let through = vec![symbol("Loop", "Other"), symbol("Other", "Loop")];
+    for (symbols, columns) in [(direct, &[20.0][..]), (through, &[20.0, 40.0][..])] {
+        let mut d = doc(200.0, 100.0);
+        d.symbols = symbols;
+        // An instance of a missing symbol draws nothing. The last instance is drawn after the art of
+        // the one before it.
+        add(&mut d, instance("Missing", 20.0, 20.0));
+        for y in [20.0, 60.0] {
+            add(&mut d, instance("Loop", 20.0, y));
+        }
+        let report = vectorcraft_testkit::with_stack(8 << 20, || export_with_report(&d, &PdfOptions::default()).unwrap());
+        assert_eq!(report.warnings, [vectorcraft_doc::depth::symbols_note()]);
+        let out = import(&report.bytes).unwrap();
+        let boxes: Vec<Rect> = leaves(&out).iter().map(|n| n.geometric_bounds().unwrap()).collect();
+        let expected: Vec<Rect> = [20.0, 60.0].iter().flat_map(|y| columns.iter().map(|x| square(*x, *y))).collect();
+        assert_eq!(boxes.len(), expected.len(), "{boxes:?}");
+        for (written, square) in boxes.iter().zip(&expected) {
+            assert!(close(*written, *square, 0.01), "{boxes:?}");
+        }
+    }
+    // The opacity mask of the instance inside is left out with it. Only the visible loop warns.
+    let cases = [(20.0, 1.0, 1.0, true), (190.0, 1.0, 1.0, false), (20.0, 0.0, 1.0, false), (20.0, 1.0, 0.0, false)];
+    for (x, outer_opacity, inner_opacity, noted) in cases {
+        let mut inside = instance("Loop", 40.0, 0.0);
+        inside.opacity = inner_opacity;
+        let shown = rect_node(square(0.0, 0.0), Color::WHITE);
+        inside.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shown, true)));
+        let red = rect_node(square(0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+        let art = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(inside)]);
+        let mut d = doc(200.0, 100.0);
+        d.symbols = vec![vectorcraft_doc::Symbol { dynamic: false, name: "Loop".into(), art: Arc::new(art) }];
+        let mut outer = instance("Loop", x, 20.0);
+        outer.opacity = outer_opacity;
+        add(&mut d, outer);
+        let report = vectorcraft_testkit::with_stack(8 << 20, || export_with_report(&d, &PdfOptions::uncompressed()).unwrap());
+        assert!(
+            !String::from_utf8_lossy(&report.bytes).contains("/Luminosity"),
+            "at x = {x}, outer opacity = {outer_opacity}, inner opacity = {inner_opacity}"
+        );
+        assert_eq!(
+            report.warnings.contains(&vectorcraft_doc::depth::symbols_note()),
+            noted,
+            "at x = {x}, outer opacity = {outer_opacity}, inner opacity = {inner_opacity}"
+        );
+    }
+}
+
+/// A see-through instance of a symbol in that symbol's own knockout group is left out with its opacity
+/// mask, so an image missing from that mask doesn't leave out the object the whole art masks. An
+/// instance of another symbol keeps its mask, which the missing image makes unwritable.
+#[test]
+fn the_mask_of_a_symbol_inside_itself_is_left_out_of_knockout_masks() {
+    for (shown, left_out) in [("Loop", false), ("Other", true)] {
+        let square = rect_node(Rect::new(10.0, 10.0, 50.0, 30.0), Color::BLACK);
+        let mut inside = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: shown.into(), xf: Affine::IDENTITY });
+        inside.opacity = 0.5;
+        let image = missing_image(Affine::new([10.0, 0.0, 0.0, 10.0, 10.0, 10.0]));
+        inside.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(image, true)));
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square.clone()), Arc::new(inside)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        let mut d = doc(100.0, 100.0);
+        for (name, art) in [("Loop", group), ("Other", square)] {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let mask = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::IDENTITY });
+        let (warnings, paths) = vectorcraft_testkit::with_stack(8 << 20, || wide_mask_report(d, mask));
+        let missing = warnings.iter().any(|w| w == "an image couldn't be decoded and is missing from the picture");
+        assert_eq!((missing, paths), (left_out, if left_out { 1 } else { 2 }), "an instance of {shown}: {warnings:?}");
+    }
 }
 
 /// 2,000 symbols, then two named "Mark" (a red square, then a blue one), with an instance of
@@ -644,8 +732,12 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
         }
         d
     };
-    assert_eq!(leaves(&roundtrip(&doc(2))).len(), 18);
-    assert_eq!(leaves(&roundtrip(&doc(1_000))).len(), 9);
+    for (mask_objects, expected, omitted) in [(2, 18, false), (1_000, 9, true)] {
+        let report = export_with_report(&doc(mask_objects), &PdfOptions::default()).expect("export");
+        let art = import(&report.bytes).expect("import");
+        assert_eq!(leaves(&art).len(), expected);
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("symbol instances") && warning.contains("object limit")), omitted);
+    }
 }
 
 #[test]
@@ -750,6 +842,24 @@ fn gradients_exported_as_shadings_and_reimported() {
     let Paint::Gradient(g) = l[1].appearance.fill_paint() else { panic!("radial gradient lost") };
     assert_eq!(g.gradient.kind, GradientKind::Radial);
     assert!((g.geom.unwrap().start - Point::new(200.0, 50.0)).hypot() < 0.1);
+}
+
+#[test]
+fn axial_shading_roundtrip_keeps_both_hard_padding_colors() {
+    let mut d = doc(200.0, 100.0);
+    let (left, right) = (Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
+    let stops =
+        vec![GradientStop::new(0.0, left), GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK), GradientStop::new(1.0, right)];
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(60.0, 50.0), end: Point::new(140.0, 50.0), aspect: 1.0, focal: None });
+    let mut n = rect_node(Rect::new(10.0, 10.0, 190.0, 90.0), Color::BLACK);
+    n.appearance.set_fill(Paint::Gradient(Box::new(g)));
+    add(&mut d, n);
+    let out = roundtrip(&d);
+    let paths = leaves(&out);
+    let Paint::Gradient(g) = paths[0].appearance.fill_paint() else { panic!("axial gradient lost") };
+    assert_eq!(g.gradient.stops.first().unwrap().color.to_hex(), "#ffff00");
+    assert_eq!(g.gradient.stops.last().unwrap().color.to_hex(), "#00ff00");
 }
 
 #[test]
@@ -1093,6 +1203,125 @@ fn colour_bitmap_glyphs_export_as_images() {
         let b = images[0].geometric_bounds().unwrap();
         assert!((b.width() - 24.0).abs() < 0.1 && (b.height() - 24.0).abs() < 0.1, "one em: {b:?}");
         assert!(l.iter().any(|n| matches!(n.kind, NodeKind::Path { .. })), "the other glyph stays an outline");
+    }
+}
+
+/// A bitmap glyph that is another glyph's picture mirrored is drawn as a mirrored image, and its
+/// character is written as invisible text: the font's plain outline doesn't show.
+#[test]
+fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, COLOUR_SMALL, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdfflip Emoji";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E')), ('H', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global()
+        .add_font(sbix_font(FAMILY, &[(COLOUR_PPEM / 2, &[('H', SbixRecord::Png(&small, (0, 0)))]), (COLOUR_PPEM, &records)]).unwrap());
+    let exported = |text: &str, fill: Paint| {
+        let mut d = doc(300.0, 100.0);
+        let st = CharStyle { font_family: FAMILY.into(), size: 24.0, fill, ..CharStyle::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), text, st)))));
+        export(&d, &PdfOptions::uncompressed()).unwrap()
+    };
+    let imported = |bytes: &[u8]| {
+        let r = import_with_report(bytes, &ImportOptions::default()).unwrap();
+        let (mut mirrored, mut characters) = (vec![], vec![]);
+        for n in leaves(&r.document) {
+            match &n.kind {
+                NodeKind::Image(im) => mirrored.push(im.xf.determinant() < 0.0),
+                NodeKind::Text(t) => characters.extend(t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.fill.is_none())))),
+                _ => panic!("neither an image nor text: {n:?}"),
+            }
+        }
+        mirrored.sort_unstable();
+        characters.sort_unstable();
+        (mirrored, characters)
+    };
+    let black = Paint::solid(Color::BLACK);
+    assert_eq!(imported(&exported("FG", black.clone())), (vec![true], vec![('F', true), ('G', false)]), "each character is text, F without paint");
+    // Type without paint draws its images once, and the glyphs that would show stay out of its text.
+    assert_eq!(imported(&exported("EFG", Paint::None)), (vec![false, true], vec![('F', true), ('G', true)]));
+    // Krilla takes H's own PNG from the smaller strike.
+    let pdf = exported("H", black);
+    let text = String::from_utf8_lossy(&pdf).replace(' ', "");
+    assert!(text.contains("/Type3") && text.contains("/Subtype/Image"), "H is an image in a Type 3 glyph");
+    assert_eq!(imported(&pdf), (vec![false], vec![]), "one unmirrored image");
+}
+
+/// A glyph whose bitmap is larger than the layout takes, or whose COLR layers don't read, is drawn as
+/// its outline in the text's paint, if it has one, and stays out of the visible and the invisible text.
+/// The export warns either way.
+#[test]
+fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
+    use vectorcraft_text::test_fonts::{
+        COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, colour_bitmap_font_without_outline, colr_loop_font, solid_png,
+    };
+    // One pixel more than the longest side the layout takes.
+    let png = solid_png(1025, COLOUR_LARGE);
+    let (sbix, cbdt, colr, bare) = ("Pdfoversized Sbix", "Pdfoversized Cbdt", "Pdflooped Colr", "Pdfoversized Bare");
+    let fonts = [
+        (sbix, colour_bitmap_font_as(sbix, true, &png), 1),
+        (cbdt, colour_bitmap_font_as(cbdt, false, &png), 1),
+        (colr, colr_loop_font(colr), 1),
+        (bare, colour_bitmap_font_without_outline(bare, &png), 0),
+    ];
+    for (family, font, filled) in fonts {
+        vectorcraft_text::FontDb::global().add_font(font.unwrap());
+        for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), filled), (Paint::None, 0)] {
+            let mut d = doc(300.0, 100.0);
+            let st = CharStyle { font_family: family.into(), size: 24.0, fill: fill.clone(), ..CharStyle::default() };
+            let t = TextObject::point(Point::new(10.0, 50.0), &format!("{COLOUR_CHAR}F"), st);
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let exported = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+            let warned: Vec<_> = exported.warnings.iter().map(|w| w.contains(family)).collect();
+            assert_eq!(warned, [true], "one warning names the font: {:?}", exported.warnings);
+            let text = String::from_utf8_lossy(&exported.bytes).replace(' ', "");
+            assert!(!text.contains("/Type3") && !text.contains("/Subtype/Image"), "{family}, {fill:?}: no bitmap");
+            let r = import_with_report(&exported.bytes, &ImportOptions::default()).unwrap();
+            let (mut paths, mut characters) = (vec![], String::new());
+            for n in leaves(&r.document) {
+                match &n.kind {
+                    NodeKind::Path { .. } | NodeKind::Compound { .. } => paths.push(n.appearance.fill_paint().color().unwrap().to_hex()),
+                    NodeKind::Text(t) => characters += &t.plain_text(),
+                    _ => panic!("neither an outline nor text: {n:?}"),
+                }
+            }
+            assert_eq!((paths, characters.as_str()), (vec!["#00ff00".to_string(); outlines], "F"), "{family}, {fill:?}");
+        }
+    }
+}
+
+/// Type drawn as outlines alone, with `outlineText` or a stroke and no fill, warns of such a glyph too. A
+/// joiner, which draws nothing, gives no warning. A list's number E warns, and its tab does not.
+#[test]
+fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdfoutlined Bare";
+    let font = colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    let black = Paint::solid(Color::BLACK);
+    let filled = CharStyle { font_family: FAMILY.into(), size: 24.0, fill: black.clone(), ..CharStyle::default() };
+    let stroked = CharStyle { fill: Paint::None, stroke: black, stroke_width: 1.0, ..filled.clone() };
+    for (style, outline_text) in [(filled, true), (stroked, false)] {
+        // Number 5 of a list in capital letters is E, and 6 is F.
+        let numbered = |start| Some(ParaList::numbered(NumberStyle::UpperLetters).starting_at(Some(start)));
+        for (text, list, warnings) in [
+            (format!("{COLOUR_CHAR}F"), None, 1),
+            (format!("{COLOUR_CHAR}\u{200D}F"), None, 1),
+            ("\u{200D}F".to_string(), None, 0),
+            ("F".to_string(), numbered(5), 1),
+            ("F".to_string(), numbered(6), 0),
+        ] {
+            let mut d = doc(300.0, 100.0);
+            let mut t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
+            t.para.list = list;
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let mut options = PdfOptions::uncompressed();
+            options.settings.advanced.outline_text = outline_text;
+            let report = export_with_report(&d, &options).unwrap();
+            assert_eq!(report.warnings.iter().filter(|w| w.contains(FAMILY)).count(), warnings, "{text:?}: {:?}", report.warnings);
+        }
     }
 }
 
@@ -1986,15 +2215,33 @@ fn unwritable_brush_stamps_in_the_tiles_of_masks_count_past_their_stroke() {
 }
 
 /// Mask art counts in a strip whose page edges are one f32 step apart.
+/// Skipping the masked object leaves subsequent painting in its original state.
 #[test]
 fn unwritable_mask_art_in_a_thin_overlap_counts() {
-    let mut d = doc(100.0, 100.0);
+    use vectorcraft_testkit::raster::{assert_rgb, render_artboard};
+
     let edge = f64::from(f32::from_bits(50.0_f32.to_bits() + 1));
     let far = rect_node(Rect::new(-1e10, 30.0, 65.0, edge), Color::BLACK);
-    let masked = rect_node(Rect::new(20.0, 50.0, 70.0, 70.0), Color::BLACK);
-    add(&mut d, masked.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(far, false)))));
-    let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
-    assert!(report.warnings.iter().any(|w| w.contains("art in an opacity mask is too large or too far away")), "{:?}", report.warnings);
+    for blended in [false, true] {
+        let mut d = doc(100.0, 100.0);
+        add(&mut d, rect_node(Rect::new(72.0, 72.0, 95.0, 95.0), Color::rgb(1.0, 0.0, 0.0)));
+        let mut masked = rect_node(Rect::new(20.0, 50.0, 70.0, 70.0), Color::BLACK);
+        if blended {
+            masked.blend = BlendMode::Difference;
+            masked.isolate = true;
+            masked.appearance.set_stroke(Paint::solid(Color::BLACK));
+        }
+        add(&mut d, masked.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(far.clone(), false)))));
+        add(&mut d, rect_node(Rect::new(75.0, 75.0, 90.0, 90.0), Color::BLACK));
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).expect("export");
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("opacity mask"), "{:?}", report.warnings);
+        let imported = import(&report.bytes).expect("import");
+        assert_eq!(leaves(&imported).into_iter().filter(|n| n.path_data().is_some()).count(), 2);
+        let pixels = render_artboard(&imported);
+        assert_rgb(&pixels, 40, 60, [255; 3], 0);
+        assert_rgb(&pixels, 80, 80, [0; 3], 3);
+    }
 }
 
 /// Mask art in a clipping path counts where it is inside the path's outline, and not where it is only

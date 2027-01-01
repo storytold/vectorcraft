@@ -17,6 +17,9 @@
 //!
 //! Shift-click and Ctrl/Cmd-click select items without using them, across the kinds and groups. An
 //! item's context menu copies or moves the selected items to another library (Copy To, Move To).
+//!
+//! The thumbnail view draws its chips and tiles at one of three sizes, picked in the panel menu
+//! ([`ThumbnailSize`], #16893).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -28,8 +31,8 @@ use craft::keymap::{CommandRef, Mods};
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, Gap, LeadSource, ListDrag, Props as _, ReorderRule, Scroll,
-    SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, LeadSource, ListDrag, Props as _, ReorderRule, Scroll, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -46,7 +49,7 @@ use craft::ui::runtime::memory::Remember as _;
 use craft::ui::sections::{DropAction, FooterAction, FooterBar, Panel, Section, SectionOutput, SectionStack, StackSlot};
 use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
+use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use egui::{Color32, ColorImage, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
@@ -66,6 +69,50 @@ const DELETE: &str = "ui.libraries.delete";
 const NEW_GROUP: &str = "ui.libraries.newGroup";
 const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
+pub(crate) const THUMBNAILS: &str = "ui.libraries.thumbnails";
+
+/// How large the thumbnail view draws the items: every chip and tile takes the same factor of its kind's [`tile_size`].
+/// Character and paragraph styles are rows in both views and keep their height. Kept with the preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThumbnailSize {
+    /// Three quarters of the medium size.
+    Small,
+    /// The default.
+    #[default]
+    Medium,
+    /// Twice the medium size.
+    Large,
+}
+
+impl ThumbnailSize {
+    /// The sizes with their rows in the panel menu.
+    const ALL: [(ThumbnailSize, &'static str); 3] =
+        [(ThumbnailSize::Small, "Small Thumbnails"), (ThumbnailSize::Medium, "Medium Thumbnails"), (ThumbnailSize::Large, "Large Thumbnails")];
+
+    /// The zoom of the tile grids, in the proportions of the Swatches panel's three thumbnail views.
+    fn zoom(self) -> f64 {
+        match self {
+            ThumbnailSize::Small => 0.75,
+            ThumbnailSize::Medium => 1.0,
+            ThumbnailSize::Large => 2.0,
+        }
+    }
+
+    /// The command that picks this size.
+    fn command(self) -> CommandRef {
+        CommandRef::with_params(THUMBNAILS, json!({ "size": self }))
+    }
+}
+
+/// The side of the chips and tiles of `kind` in the Medium size.
+fn tile_size(kind: ItemKind) -> ThumbSize {
+    match kind {
+        ItemKind::Graphic | ItemKind::Text => ThumbSize::Large,
+        ItemKind::ColorTheme => ThumbSize::Medium,
+        _ => ThumbSize::Small,
+    }
+}
 
 /// Opens a graphic as a document whose Save puts its art back into the library.
 const EDIT_GRAPHIC: &str = "library.editGraphic";
@@ -172,7 +219,7 @@ fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, nam
         app.run(command, params).map(|_| ())
     });
     if opened.is_none() {
-        app.status(tl!("There is no window to show the dialog in"));
+        app.status("There is no window to show the dialog in");
     }
 }
 
@@ -335,10 +382,20 @@ enum Grab {
 
 /// The kind and `library.add` params of what `drag` holds, to add to library `library`: a color
 /// (not one of that library's own; a spot colour with its swatch's name), or a gradient or pattern
-/// swatch, by its name.
-fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
-    let PanelDrag::Paint { paint, params, library: from, .. } = drag else { return None };
+/// swatch, by its name in the document the drag came from.
+fn swatch_add(drag: &PanelDrag, library: &str, active_document: Option<(u64, u64)>) -> Option<(ItemKind, Value)> {
+    let PanelDrag::Paint { paint, params, library: from, rows, .. } = drag else { return None };
     let swatch = || params.get("swatch").and_then(Value::as_str);
+    let add_swatch = |kind| {
+        let mut add = json!({"kind": kind_param(kind), "swatch": swatch()?});
+        if let Some(rows) = rows
+            && active_document.is_none_or(|(document, _)| document != rows.document)
+        {
+            add["sourceDocument"] = json!(rows.document);
+            add["sourceReverts"] = json!(rows.reverts);
+        }
+        Some((kind, add))
+    };
     match paint {
         Paint::Solid { color, .. } if from.as_ref().is_none_or(|own| own.0 != library) => {
             // A spot swatch's name (and tint) come along, so the library keeps the ink.
@@ -351,8 +408,8 @@ fn swatch_add(drag: &PanelDrag, library: &str) -> Option<(ItemKind, Value)> {
             }
             Some((ItemKind::Color, add))
         }
-        Paint::Gradient(_) => swatch().map(|s| (ItemKind::Gradient, json!({ "kind": "fillGradient", "swatch": s }))),
-        Paint::Pattern { .. } => swatch().map(|s| (ItemKind::Pattern, json!({ "kind": "fillPattern", "swatch": s }))),
+        Paint::Gradient(_) => add_swatch(ItemKind::Gradient),
+        Paint::Pattern { .. } => add_swatch(ItemKind::Pattern),
         _ => None,
     }
 }
@@ -411,7 +468,7 @@ impl Membership {
                 let ids: Vec<u64> = art.iter().map(|id| id.0).collect();
                 Some(Grab::New(kind, json!({ "kind": kind_param(kind), "ids": ids })))
             }
-            PanelDrag::Paint { .. } => swatch_add(drag, library).map(|(kind, add)| Grab::New(kind, add)),
+            PanelDrag::Paint { .. } => swatch_add(drag, library, self.active_document).map(|(kind, add)| Grab::New(kind, add)),
             _ => None,
         }
     }
@@ -559,6 +616,8 @@ struct View<'a> {
     empty: bool,
     /// The items show in lists (else colours, gradients, patterns and graphics as icons).
     list: bool,
+    /// The size of the icons.
+    thumbs: ThumbnailSize,
     fill_active: bool,
     allows: Allows,
     /// The selected items, all of them showing.
@@ -575,6 +634,8 @@ struct Allows {
     apply: bool,
     /// Whether the Type tool is editing type for text to be placed in.
     inline: bool,
+    /// Whether a graphic can be placed linked.
+    linked: bool,
     /// The type object a drag of it alone adds as text.
     text_object: Option<NodeId>,
 }
@@ -604,6 +665,7 @@ impl<'a> View<'a> {
             searching,
             empty,
             list,
+            thumbs: ThumbnailSize::default(),
             fill_active,
             allows,
             selection: Selection::default(),
@@ -843,11 +905,6 @@ impl<'a> View<'a> {
             self.handle(cx, kind, &keys, group, events, acts);
             out.response
         } else {
-            let size = match kind {
-                ItemKind::Graphic | ItemKind::Text => ThumbSize::Large,
-                ItemKind::ColorTheme => ThumbSize::Medium,
-                _ => ThumbSize::Small,
-            };
             let out = TileGrid::<String>::new(label)
                 .id_salt(salt)
                 .select(SelectMode::Multi)
@@ -858,7 +915,8 @@ impl<'a> View<'a> {
                 .activate(activate)
                 .space(SpaceAction::ActivateLead)
                 .caption(CaptionPlace::None)
-                .thumb_size(size)
+                .thumb_size(tile_size(kind))
+                .zoom(GridZoom::Fixed(self.thumbs.zoom()))
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
                 .show_items(ui, &source, &mut |key, item| self.tile(kind, key, &name_at(item.at, key)));
@@ -1006,7 +1064,7 @@ impl<'a> View<'a> {
         let row = ListRow::new(name.to_string());
         match (kind, self.look(kind, key)) {
             (ItemKind::CharStyle | ItemKind::ParaStyle, _) => {
-                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "type" };
+                let icon = if kind == ItemKind::ParaStyle { "pilcrow" } else { "dc-char-styles-panel" };
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
@@ -1097,7 +1155,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The context menu of `item` alone, hanging from its collection: Edit and Place for a graphic; Edit,
+    /// The context menu of `item` alone, hanging from its collection: Edit, Place and Place Linked (with a
+    /// document open and a library folder to keep the linked file in) for a graphic; Edit,
     /// Place Copy, Place Without Styles and Place Inline (while the Type tool edits type) for a text
     /// item; Apply Character Style (with type selected) and Add to Character Styles (the document's,
     /// not applied) for a character style; Add to Swatches for a color theme; Copy To and Move To;
@@ -1114,6 +1173,9 @@ impl<'a> View<'a> {
                 }
                 if MenuItem::new(tl!("Place")).show(ui).ran {
                     act = Some(Act::Run("library.use", this.clone()));
+                }
+                if MenuItem::new(tl!("Place Linked")).enabled(self.allows.linked).show(ui).ran {
+                    act = Some(Act::Run("library.use", json!({ "kind": "graphic", "item": key, "place": "linked" })));
                 }
             }
             if kind == ItemKind::Text {
@@ -1225,9 +1287,8 @@ fn heading(kind: ItemKind) -> &'static str {
 /// What the parts report comes from the input of the pass they show in, so a second pass in one
 /// frame runs nothing again.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let artcraft = crate::artcraft_account::library_in_use(app);
     let Some(lib_id) = app.session.libraries.current().map(str::to_string) else {
-        if no_library(ui, artcraft) {
+        if no_library(ui) {
             ask_name(app, None);
         }
         return;
@@ -1246,18 +1307,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Whether a character style's Apply Character Style is enabled (looked up only when the library has one).
         let apply =
             has_doc && !lib.char_styles.is_empty() && vectorcraft_engine::cmd::textstyles::target_style_attrs(session, &json!({}), false).is_some();
-        let allows = Allows { document: active_document, apply, inline, text_object };
+        let allows = Allows { document: active_document, apply, inline, linked: has_doc && session.libraries.can_link(), text_object };
         let (picked_in, selection) = std::mem::take(&mut state.library_picks);
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
         let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
             .selecting(selection, &state.library_groups_closed);
+        view.thumbs = state.libraries_thumbnails;
         view.others = session.libraries.all().iter().filter(|(id, _)| *id != lib_id).map(|(id, l)| (id.as_str(), l.name.as_str())).collect();
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
             let search = (!view.empty).then_some(&mut state.library_search);
             header(ui, &session.libraries, &lib_id, &mut state.libraries_list_view, search, &acts);
-            if artcraft {
-                Text::new(artcraft_line()).shade(Shade::Muted).show(ui);
-            }
             view.show(ui, &mut state.library_groups_closed, &acts);
         });
         state.library_picks = (lib_id.clone(), view.selection);
@@ -1277,36 +1336,23 @@ fn dragged_type(app: &VectorcraftApp, ui: &Ui) -> Option<NodeId> {
     }
 }
 
-/// Where the pictures of the person's ArtCraft account are: they are in no library here.
-fn artcraft_line() -> &'static str {
-    tl!("For pictures in your ArtCraft account, open ArtCraft Library.")
-}
-
-/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed. `artcraft` adds the
-/// line about the ArtCraft account.
-fn no_library(ui: &mut Ui, artcraft: bool) -> bool {
+/// The panel with no library: what libraries are, and Create New Library. → whether it was pressed.
+fn no_library(ui: &mut Ui) -> bool {
     let shown = Panel::new(tl!("Libraries")).show(ui, |ui, _| {
         super::notice_frame(ui, |ui| {
-            let mut create = false;
-            Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
-                create = Notice::new(
-                    Tone::Neutral,
-                    tl!(
-                        "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
-                    ),
-                )
-                .title(tl!("Local Libraries"))
-                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
-                .layout(NoticeLayout::Centred)
-                .action(NoticeAction::new(tl!("Create New Library")))
-                .show(ui)
-                .action
-                .is_some();
-                if artcraft {
-                    Notice::new(Tone::Neutral, artcraft_line()).layout(NoticeLayout::Centred).id_salt("artcraft").show(ui);
-                }
-            });
-            create
+            Notice::new(
+                Tone::Neutral,
+                tl!(
+                    "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
+                ),
+            )
+            .title(tl!("Local Libraries"))
+            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
+            .layout(NoticeLayout::Centred)
+            .action(NoticeAction::new(tl!("Create New Library")))
+            .show(ui)
+            .action
+            .is_some()
         })
         .unwrap_or_default()
     });
@@ -1339,7 +1385,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
 fn footer(ui: &mut Ui, has_doc: bool, acts: &RefCell<Vec<Act>>) {
     let out = FooterBar::actions([
         FooterAction::new(IconId::new("plus"), tl!("Add Content")).enabled(has_doc).popup(PopupKind::Menu),
-        FooterAction::new(IconId::new("group"), tl!("New Group")),
+        FooterAction::new(IconId::new("dc-group"), tl!("New Group")),
     ])
     .show_footer(ui);
     if out.picked == Some(1) {
@@ -1519,6 +1565,8 @@ fn thumbnail_image(png: &str, px: u32) -> ColorImage {
         .and_then(|img| image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()).map(image::DynamicImage::ImageRgba8))
         .map(|img| {
             let rgba = shrunk_thumbnail(img, px);
+            #[cfg(test)]
+            counters::SIDE.with(|c| c.set(rgba.width().max(rgba.height())));
             ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
         })
         .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]))
@@ -1531,10 +1579,12 @@ fn shrunk_thumbnail(img: image::DynamicImage, px: u32) -> image::RgbaImage {
     img.into_rgba8()
 }
 
-/// Graphic and pattern thumbnails decoded, and read whole for their revision, on this test thread.
+/// Graphic and pattern thumbnails decoded, the longer side of the last one in pixels, and thumbnails read whole for
+/// their revision, on this test thread.
 #[cfg(test)]
 pub(crate) mod counters {
     thread_local! {
+        pub(crate) static SIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1565,17 +1615,25 @@ fn export_picked(app: &mut VectorcraftApp, id: &str, name: &str) -> Result<Value
 }
 
 /// The panel menu: Create New Library…, Rename Library…, Delete Library, New Group…, Import
-/// Library… and Export Library….
-// PLAN: the six `ui.libraries.*` ids need their `UI_COMMANDS` entries (menus, hub-w2); `menu_states` gives their titles meanwhile.
+/// Library… and Export Library…, and the thumbnail sizes.
+// PLAN: the first six `ui.libraries.*` ids need their `UI_COMMANDS` entries (menus, hub-w2); `menu_states` gives their titles meanwhile.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let row = |id: &str| PanelRow::Command(CommandRef::new(id));
-    vec![row(CREATE), row(RENAME), row(DELETE), PanelRow::Separator, row(NEW_GROUP), PanelRow::Separator, row(IMPORT), row(EXPORT)]
+    let mut rows = vec![row(CREATE), row(RENAME), row(DELETE), PanelRow::Separator, row(NEW_GROUP), PanelRow::Separator, row(IMPORT), row(EXPORT)];
+    rows.push(PanelRow::Separator);
+    rows.extend(ThumbnailSize::ALL.map(|(size, _)| PanelRow::Command(size.command())));
+    rows
 }
 
 /// The panel menu's rows' titles, and which are enabled: all but Create New Library… and Import
-/// Library… act on the current library.
+/// Library… act on the current library, and the thumbnail sizes on its thumbnail view.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let open = app.session.libraries.current().is_some();
+    let thumbnails = open && !app.ui.libraries_list_view;
+    for (size, title) in ThumbnailSize::ALL {
+        let checked = app.ui.libraries_thumbnails == size;
+        states.set(size.command(), CommandState::new().enabled(thumbnails).checked(checked).title(tl!(title)));
+    }
     for (id, title, on) in [
         (CREATE, "Create New Library…", true),
         (RENAME, "Rename Library…", open),
@@ -1589,8 +1647,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// Runs the panel menu's row `id`; `None` for an id that is not one of them.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     Some(match id {
+        THUMBNAILS => set_thumbnails(app, params),
         CREATE => {
             ask_name(app, None);
             Ok(Value::Null)
@@ -1599,6 +1658,16 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         RENAME | DELETE | NEW_GROUP | EXPORT => on_current(app, id),
         _ => return None,
     })
+}
+
+/// `ui.libraries.thumbnails {size}`: the size of the thumbnail view's items. A missing or unknown size is an error and
+/// changes nothing. → {size}
+fn set_thumbnails(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    // Only a string: serde also reads an object such as `{"large": null}` as a size.
+    let given = p.get("size").filter(|v| v.is_string()).cloned().unwrap_or_default();
+    let size: ThumbnailSize = serde_json::from_value(given).map_err(|_| "`size` is small, medium or large".to_string())?;
+    app.ui.libraries_thumbnails = size;
+    Ok(json!({ "size": size }))
 }
 
 /// The panel menu's row `id` on the current library.

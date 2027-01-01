@@ -127,6 +127,10 @@ impl HostCalls for VectorcraftApp {
         crate::dialogs::confirm::tell(self, message, detail)
     }
 
+    fn confirm_tell_over(&mut self, parent: craft::ui::dialog::DialogId, message: &str, detail: &str) {
+        crate::dialogs::confirm::tell_over(self, parent, message, detail)
+    }
+
     fn png_options_defaults(&self, f: &vectorcraft_engine::cmd::fileio::Format) -> serde_json::Map<String, serde_json::Value> {
         crate::dialogs::png_options::defaults(self, f)
     }
@@ -195,16 +199,20 @@ impl HostCalls for VectorcraftApp {
         crate::panels::character::end_typing(self)
     }
 
-    fn panels_repeater_selected_template(&self) -> Option<u64> {
-        crate::panels::repeater::selected_template(self)
-    }
-
     fn panels_transform_on_canvas(&self, params: serde_json::Value) -> serde_json::Value {
         crate::panels::transform::on_canvas(self, params)
     }
 
     fn prefs_dialog_moved_set(&mut self, key: &str, on: bool) -> Result<serde_json::Value, String> {
         crate::prefs_dialog::moved::set(self, key, on)
+    }
+
+    fn prefs_dialog_save(&mut self, values: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        crate::prefs_dialog::save(self, values)
+    }
+
+    fn smart_guides_on(&self) -> bool {
+        self.ui.view.smart_guides
     }
 
     fn replay(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {

@@ -21,7 +21,7 @@ fn text(s: &mut Session, y: f64, font: &str, style: &str) -> u64 {
 }
 
 fn bundled(file: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap()
+    std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts").join(file)).unwrap()
 }
 
 #[test]
@@ -318,16 +318,33 @@ fn junk_search_params_never_fail_internally() {
         json!({"folder": format!("/{}", "x".repeat(4096))}),
         json!({"folder": root.join("No Such Folder")}),
     ]);
-    let mut started = 0;
     for p in &cases {
         let r = s.execute("text.findFontFiles", p);
         assert!(!internal(&r), "{p}: {r:?}");
+        // None of the junk values is a time from 1 to 600 seconds, and only `true` is a switch.
+        let junk = p.get("maxSeconds").is_some() || p.get("stop").is_some_and(|stop| !stop.is_boolean());
+        assert!(!junk || matches!(r, Err(EngineError::BadParams { .. })), "{p}: {r:?}");
         if r.is_ok() && p.get("folder").is_some_and(|f| f.is_string()) {
-            started += 1;
             assert_ne!(finished(&mut s)["state"], "searching", "{p}");
         }
     }
-    assert!(started > 40, "only {started} searches started");
+    for seconds in [0.5, 601.0] {
+        let e = s.execute("text.findFontFiles", &json!({"folder": root, "maxSeconds": seconds})).unwrap_err().to_string();
+        assert!(e.contains(&format!("`maxSeconds` must be from 1 to 600, not {seconds}")), "{e}");
+    }
+    // The same keys with good values start a search after all of those.
+    for p in [
+        json!({"folder": root}),
+        json!({"folder": root, "maxSeconds": 1}),
+        json!({"folder": root, "maxSeconds": 600}),
+        json!({"folder": root, "stop": false}),
+        json!({"folder": root, "fonts": [{"family": "No Such Font Family", "style": "Regular"}]}),
+    ] {
+        let before = s.execute("text.findFontFiles", &json!({})).unwrap()["id"].clone();
+        let r = s.execute("text.findFontFiles", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r["id"].is_u64() && r["id"] != before, "{p}: a search of its own: {r}");
+        assert_ne!(finished(&mut s)["state"], "searching", "{p}");
+    }
     // After a finished search, files it didn't find aren't copied.
     for v in [json!(["/no/such.ttf"]), json!([root.join("readme.ttf")])] {
         assert!(s.execute("text.addFontFiles", &json!({"files": v})).is_err());
@@ -337,11 +354,11 @@ fn junk_search_params_never_fail_internally() {
 #[test]
 fn adding_fonts_needs_vectorcraft_s_fonts_folder() {
     let mut s = Session::new();
-    let r = s.execute("text.addFontFiles", &json!({"files": ["/fonts/a.ttf"]}));
-    assert!(matches!(&r, Err(EngineError::Other(m)) if m.contains("isn't set here")), "{r:?}");
+    let e = s.execute("text.addFontFiles", &json!({"files": ["/fonts/a.ttf"]})).unwrap_err();
+    assert!(matches!(&e, EngineError::Other(m) if m.contains("isn't set here")), "{e:?}");
     // As many files as a search keeps (one for each of 1000 fonts) can be added at once.
     let files = |n: usize| json!({"files": (0..n).map(|i| format!("/fonts/{i}.ttf")).collect::<Vec<_>>()});
-    let r = s.execute("text.addFontFiles", &files(1000));
-    assert!(matches!(&r, Err(EngineError::Other(m)) if m.contains("isn't set here")), "{r:?}");
-    assert!(matches!(s.execute("text.addFontFiles", &files(1001)), Err(EngineError::BadParams { .. })));
+    let e = s.execute("text.addFontFiles", &files(1000)).unwrap_err();
+    assert!(matches!(&e, EngineError::Other(m) if m.contains("isn't set here")), "{e:?}");
+    assert!(matches!(s.execute("text.addFontFiles", &files(1001)).unwrap_err(), EngineError::BadParams { .. }));
 }

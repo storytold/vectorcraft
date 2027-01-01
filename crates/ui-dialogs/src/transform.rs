@@ -6,6 +6,9 @@
 //! Move opens on the offset moved last, by a drag or by itself, and with the Copy and Transform
 //! Objects boxes it was last confirmed with, so Enter, Enter repeats a move or a copy at the same
 //! spacing.
+//!
+//! Rotate also has Angle Ticks While Rotating and Angle Tick Step, which are preferences: OK saves them outside the
+//! rotation's undo step. With nothing to rotate the dialog opens for them alone, with its other rows dimmed.
 
 use std::sync::Arc;
 
@@ -15,9 +18,10 @@ use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, 
 use craft::ui::runtime::memory::SaveKey;
 use serde_json::{Map, Value, json};
 
-use super::form::{fields_of, grid_params};
+use super::form::{fields_of, grid_params, paired};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
+use super::rotation_guides::RotationGuides;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::panels::transform::on_canvas;
@@ -115,6 +119,10 @@ pub struct Open {
     pub kind: Kind,
     /// The reference point of a tool click, sent with every command but Move's.
     pub origin: Option<Value>,
+    /// Rotate's rows for the angle ticks, which OK saves as preferences.
+    guides: Option<RotationGuides>,
+    /// Nothing could turn when Rotate opened: the transform's rows are dimmed and OK saves the preferences alone.
+    idle: bool,
     /// The preview on the canvas.
     pub preview: LivePreview,
     /// Names this opening to its Cancel hook, so a dialog it replaced does not cancel it.
@@ -143,6 +151,16 @@ impl Open {
             preview.cancel(app);
         }
     }
+
+    /// Whether OK with `fields` turns nothing: Rotate opened with nothing to turn, or at 0° and without a copy.
+    fn turns_nothing(&self, fields: &DialogFields) -> bool {
+        self.idle || (self.kind == Kind::Rotate && fields.number("angle").unwrap_or(0.0) == 0.0 && !fields.bool("copy").unwrap_or(false))
+    }
+
+    /// Saves the preferences that Rotate's rows for the angle ticks changed.
+    fn save_guides(&self, app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
+        self.guides.map_or(Ok(()), |guides| app.prefs_dialog_save(guides.changed(fields)))
+    }
 }
 
 /// Opens the dialog of `kind`; `tool` is the tool click's params (its `origin`), or `{}` from a menu.
@@ -158,14 +176,24 @@ pub fn open_with_origin(app: &mut VectorcraftApp, kind: Kind, origin: impl FnOnc
     };
     let Value::Object(opening) = opening(app, kind) else { return };
     let document = app.session().active().map(|doc| (doc.uid, doc.reverts));
-    let rows = rows(app, kind, &opening);
-    let fields = fields_of(&rows, &opening);
+    let idle = kind == Kind::Rotate && vectorcraft_engine::find_command(kind.command()).is_some_and(|c| (c.enabled)(app.session()).is_err());
+    let guides = (kind == Kind::Rotate).then(|| RotationGuides::of(&app.session().prefs));
+    let mut rows = rows(app, kind, &opening);
+    let mut fields = fields_of(&rows, &opening);
+    if idle {
+        rows = rows.into_iter().map(Param::disabled).collect();
+    }
+    if let Some(guides) = guides {
+        rows.push(Param::separator("rotationGuides"));
+        rows.extend(guides.rows(app.smart_guides_on()));
+        guides.fill(&mut fields);
+    }
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, kind.command(), fields, move |f| {
         if kind == Kind::Move {
             link_distance_and_angle(f);
         }
-        let dialog = ParamDialog::new(kind.command(), kind.title(), rows.clone()).previews(true).values(Bind::bound(f));
+        let dialog = ParamDialog::new(kind.command(), kind.title(), rows.clone()).previews(!idle).values(Bind::bound(f));
         let dialog = match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -192,7 +220,7 @@ pub fn open_with_origin(app: &mut VectorcraftApp, kind: Kind, origin: impl FnOnc
     {
         dialogs.with(|h| h.cancel_by_id(&ctx, old));
     }
-    *app.object_dialogs_transform_mut() = Some(Open { id, document, kind, origin, preview: LivePreview::default(), token });
+    *app.object_dialogs_transform_mut() = Some(Open { id, document, kind, origin, guides, idle, preview: LivePreview::default(), token });
 }
 
 /// Rolls the preview back and drops the record of the opening `token` names: Cancel, Esc and the close box.
@@ -205,6 +233,9 @@ fn cancel_preview(app: &mut VectorcraftApp, token: &Arc<()>) {
 /// Runs the preview of the open dialog from its current values; OK and Cancel end it.
 pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(record) = app.object_dialogs_transform().as_ref() else { return };
+    if record.idle {
+        return;
+    }
     let (id, kind) = (record.id, record.kind);
     let Some(dialogs) = app.dialogs() else { return };
     let shown = dialogs.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), d.fields().clone())));
@@ -235,6 +266,15 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
         *app.object_dialogs_transform_mut() = Some(open);
         return Err("the Transform dialog was replaced".into());
     }
+    // The preferences are no part of a rotation, so they are saved whichever drawing is active, with no undo step.
+    if open.turns_nothing(&result.fields) {
+        open.cancel_preview(app);
+        let saved = open.save_guides(app, &result.fields);
+        if saved.is_err() {
+            *app.object_dialogs_transform_mut() = Some(open);
+        }
+        return saved;
+    }
     if !open.in_source(app) {
         let why = if open.reverted(app) {
             tl!("The document was reverted. Reopen this dialog to continue.")
@@ -262,7 +302,12 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
     if kind == Kind::Scale {
         params = with_scale_options(app, fields, params)?;
     }
-    app.run(cmd, params)?;
+    if let Err(e) = app.run(cmd, params) {
+        if e.contains(vectorcraft_engine::OFF_DRAWING_AREA_ERR) {
+            super::confirm::tell_over(app, result.id, &e, "");
+        }
+        return Err(e);
+    }
     if kind == Kind::Move {
         // Move's Transform Patterns stays as confirmed: it is the preference it starts from.
         let patterns = transform_patterns(app, fields);
@@ -271,7 +316,12 @@ fn ok(app: &mut VectorcraftApp, kind: Kind, ctx: &egui::Context, result: &ParamR
         }
     }
     result.remember(ctx);
-    *app.object_dialogs_transform_mut() = None;
+    // The art has turned, so a preference that cannot be saved is reported and does not hold the dialog open.
+    if let Some(open) = app.object_dialogs_transform_mut().take()
+        && let Err(error) = open.save_guides(app, fields)
+    {
+        app.status(error);
+    }
     Ok(())
 }
 
@@ -312,7 +362,7 @@ fn rows(app: &VectorcraftApp, kind: Kind, opening: &Map<String, Value>) -> Vec<P
         let row = Param::new(key, label, ParamKind::bool(default));
         if key == "patterns" { row.not_remembered() } else { row }
     }));
-    rows
+    paired(rows, &[("corners", "strokes"), ("objects", "patterns")])
 }
 
 /// `[dx, dy, distance, angle]` of the offset `(dx, dy)`. The angle is counter-clockwise on the page and

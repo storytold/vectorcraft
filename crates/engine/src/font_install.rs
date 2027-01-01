@@ -283,7 +283,7 @@ impl OwnFonts {
                 return Ok(installed);
             }
         }
-        Err("The font could not be installed.\nAnother app is changing the installed fonts of this family.".to_owned())
+        Err("The font could not be installed. Another app is changing the installed fonts of this family.".to_owned())
     }
 
     /// Reads the installed family and writes it with `build`. → `None` as for [`Self::store_family`].
@@ -499,7 +499,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Install Font",
             [],
             None,
-            "{family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?} builds the font as document.exportFont does and installs it in the font store the Craft apps share, so it is in the font lists at once. Omitted settings use saved values. The family is required unless saved. The font is a TTF, or an OTF when trueTypeBearings is false in the features. Installing again replaces the installed font of the same family and style and keeps the family's other styles; another family name or style installs another font. A font that cannot be built changes nothing, and the font installed before stays. A family name that another installed font has is refused. Type set in the font is laid out again without an undo step. In a command.batch it installs the drawing as the earlier steps left it, and the font stays installed when a later step fails. Refused under automation roots (the store is outside them) and in scripts. Needs no download setting → {family, style, format, glyphs, changed: bool (false: the installed font already matches), families?, faces? (as text.rescanFonts reports, when the fonts were scanned again), warning? (the scan's, or that a font the person made available to other programs has an earlier copy there, which only the person's own Update replaces)}",
+            "{family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?} builds the font as document.exportFont does and installs it in the font store the Craft apps share, so it is in the font lists at once. Omitted settings use saved values. The family is required unless saved. The font is a TTF, or an OTF when trueTypeBearings is false in the features. Installing again replaces the installed font of the same family and style and keeps the family's other styles; another family name or style installs another font. A font that cannot be built changes nothing, and the font installed before stays. A family name that another installed font has is refused. Type set in the font is laid out again without an undo step. In a command.batch it installs the drawing as the earlier steps left it, and the font stays installed when a later step fails. Refused under automation roots (the store is outside them) and in scripts. Needs no download setting → {family, style, format, glyphs, changed: bool (false: the installed font already matches), families?, faces? (as text.rescanFonts reports, when the fonts were scanned again), warning? (the scan's, or that a font the person made available to other programs has an earlier copy there, which only the person's own Update replaces), warningDetails? (when the scan gives both warnings)}",
             has_doc,
             install_command
         ),
@@ -508,7 +508,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Remove Installed Font",
             [],
             None,
-            "{family?, style?: regular|italic|bold|boldItalic} removes a font that document.installFont or Create Font installed from the font store the Craft apps share; the family's other styles stay. An omitted family is the saved one, and an omitted style is the saved one for the saved family and regular for another family. Type set in the font is laid out again without an undo step. Refused under automation roots (the store is outside them), in scripts, and for a font the person made available to other programs → {family, style, installed: false, families, faces, warning?}",
+            "{family?, style?: regular|italic|bold|boldItalic} removes a font that document.installFont or Create Font installed from the font store the Craft apps share; the family's other styles stay. An omitted family is the saved one, and an omitted style is the saved one for the saved family and regular for another family. Type set in the font is laid out again without an undo step. Refused under automation roots (the store is outside them), in scripts, and for a font the person made available to other programs → {family, style, installed: false, families, faces, warning?, warningDetails?}",
             always,
             remove_command
         ),
@@ -580,6 +580,9 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     if fonts.copies_are_behind(&build.family) {
         let scan = report["warning"].as_str().map(|warning| format!("\n{warning}")).unwrap_or_default();
         report["warning"] = json!(format!("{COPIES_BEHIND}{scan}"));
+        if let Some(details) = report.get_mut("warningDetails").and_then(Value::as_array_mut) {
+            details.insert(0, json!(COPIES_BEHIND));
+        }
     }
     installed.map(|_| report).map_err(|error| bad(INSTALL, error))
 }
@@ -587,13 +590,25 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     not_confined(REMOVE)?;
     let fonts = own_fonts(session, REMOVE)?;
-    let saved = session.active().and_then(|st| crate::font_export::saved_family_style(kept_drawing(session, st)));
+    let drawing = session.active().map(|st| kept_drawing(session, st)).filter(|doc| doc.unknown.contains_key(KEY));
     let family = crate::cmd::text_param(p, "family", REMOVE)?.map(|name| name.trim().to_owned());
     let style = match p.get("style").filter(|style| !style.is_null()) {
         Some(style) => {
             Some(serde_json::from_value(style.clone()).map_err(|_| bad(REMOVE, "Use regular, italic, bold or boldItalic for the style."))?)
         }
         None => None,
+    };
+    let saved = match drawing.map(|doc| (doc, crate::font_export::saved_family_style(doc))) {
+        None => None,
+        Some((_, Ok(saved))) => Some(saved),
+        Some((doc, Err(error))) => {
+            // The saved style applies only to the saved family.
+            let same = |name: &String| crate::font_export::saved_family(doc).is_some_and(|saved| saved.eq_ignore_ascii_case(name));
+            if family.is_none() || (style.is_none() && family.as_ref().is_some_and(same)) {
+                return Err(bad(REMOVE, error));
+            }
+            None
+        }
     };
     let (family, style) = match (family, saved) {
         (None, None) => return Err(bad(REMOVE, "Specify a font family.")),

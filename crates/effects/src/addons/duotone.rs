@@ -160,8 +160,8 @@ impl Duotone {
     }
 }
 
-/// The grey-equivalent tone of display colour `rgb`: 0 for white, 1 for black (its luma, as
-/// Convert to Grayscale reads it, so a grey's tone is its ink).
+/// The grey-equivalent tone of display colour `rgb`: 0 for white, 1 for black (one minus its luma, so a
+/// grey's tone is its ink).
 fn tone([r, g, b]: [f32; 3]) -> f32 {
     let t = 1.0 - (0.299 * r + 0.587 * g + 0.114 * b);
     if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 }

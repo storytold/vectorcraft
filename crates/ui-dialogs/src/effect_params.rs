@@ -8,6 +8,8 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
+use vectorcraft_doc::appearance::ON_ART;
 
 use super::color_context::OwnerProfiles;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
@@ -32,10 +34,13 @@ pub struct EffectCx {
     pub swatches: Vec<(String, Color, bool)>,
     /// The profiles the rows show the document's colors through.
     pub profiles: OwnerProfiles,
+    /// The `onArt` that the Apply to Fills and Strokes box ([`on_art_row`]) stands for unchanged: a new effect's
+    /// default, or an applied effect's own. The dialog's first values can set the box otherwise. None leaves it out.
+    pub on_art: Option<bool>,
 }
 
 impl EffectCx {
-    /// The context of effect `id` in the active document.
+    /// The context of effect `id` in the active document, without the Apply to Fills and Strokes box.
     pub fn new(app: &VectorcraftApp, id: &str, editing: bool) -> EffectCx {
         let swatches = app
             .session()
@@ -50,6 +55,7 @@ impl EffectCx {
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
             profiles: OwnerProfiles::of_active(app),
+            on_art: None,
         }
     }
 }
@@ -105,6 +111,32 @@ pub fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         // With no rows every key passes through: the values the manifest's visibility reads.
         return form::plugin_params(plugin.manifest(), &form::json_of(&[], fields));
     }
+    let mut rows = own_params(cx, fields);
+    rows.extend(cx.on_art.filter(|_| vectorcraft_effects::takes_on_art(id)).map(on_art_row));
+    form::paired(rows, pairs(id))
+}
+
+/// The Apply to Fills and Strokes box of an effect that takes `onArt`, which opens at `on`.
+pub fn on_art_row(on: bool) -> Param {
+    Param::new(ON_ART, tl!("Apply to Fills and Strokes"), ParamKind::bool(on))
+}
+
+/// The rows of the effects that share a line ([`form::paired`]).
+fn pairs(id: &str) -> &'static [(&'static str, &'static str)] {
+    match id {
+        "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" => &[("extraW", "extraH"), ("width", "height")],
+        "pixelate.colorHalftone" => &[("channel1", "channel2"), ("channel3", "channel4")],
+        vectorcraft_effects::addons::path::DASHES => &[("dash1", "gap1"), ("dash2", "gap2"), ("dash3", "gap3"), ("dash4", "gap4"), ("dash5", "gap5")],
+        SCRIBBLE => &[("overlap", "overlapVariation"), ("curviness", "curvinessVariation"), ("spacing", "spacingVariation")],
+        TRANSFORM => &[("reflectX", "reflectY")],
+        DROP_SHADOW => &[("x", "y")],
+        _ => &[],
+    }
+}
+
+/// The rows of a built-in effect other than a warp, before [`pairs`] puts some on one line.
+fn own_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
+    let id = cx.id.as_str();
     match id {
         _ if vectorcraft_effects::is_adjustment(id) && !vectorcraft_effects::addons::color::is_color_effect(id) => effect_adjust::params(cx, fields),
         vectorcraft_effects::addons::halftone::HALFTONE => halftone::screen_params(true, fields),
@@ -140,6 +172,7 @@ impl RowNames {
             aspect: 1.0,
             swatches: Vec::new(),
             profiles: OwnerProfiles::default(),
+            on_art: Some(true),
         })
     }
 
@@ -203,8 +236,8 @@ pub(crate) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// One row per stored value of an effect that has no rows of its own (a plug-in no longer
 /// installed): the JSON type of each value decides the kind, as for [`generic`].
 pub fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
-    let relative = values.get("relative").and_then(Value::as_bool).unwrap_or(false);
     let stored = Value::Object(values.clone());
+    let relative = vectorcraft_effects::flag(&stored, "relative", false);
     values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 
@@ -291,8 +324,10 @@ fn texture_surface_row(key: &str, label: String, default: f64, track: &RangeIncl
 
 /// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and
 /// RGB objects keep theirs under any working RGB space. Other models give the numbers of the RGB color that shows them.
+/// `None` for hex text with an alpha part, which a row cannot hold.
 pub fn color_numbers(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
+        Value::String(hex) if hex_with_alpha(hex) => return None,
         Value::String(hex) => Color::from_hex(hex)?,
         _ => vectorcraft_plugins::manifest::color_value(value)?,
     };
@@ -377,6 +412,7 @@ pub(crate) fn choices(effect: &str, key: &str) -> Option<form::Choices> {
         ("stylize.dropShadow", "shade") => Some(SHADES),
         ("path.offsetPath", "joins") => Some(&[("Miter", "miter"), ("Round", "round"), ("Bevel", "bevel")]),
         ("distort.roughen" | "distort.zigZag", "points") => Some(&[("Smooth", "smooth"), ("Corner", "corner")]),
+        ("distort.transform", "stackOrder") => Some(&[("Below", "below"), ("Above", "above")]),
         _ => crate::addons::pathtools::effect_choices(effect, key),
     }
 }
@@ -432,7 +468,7 @@ pub(crate) fn own_choices(effect: &str, key: &str, cmyk: bool) -> Option<Vec<(&'
             vec![(if cmyk { "CMYK" } else { "RGB" }, "document"), (tl!("Grayscale"), "grayscale"), (tl!("Bitmap"), "bitmap")]
         }
         (vectorcraft_effects::RASTERIZE, "background") => vec![(tl!("White"), "white"), (tl!("Transparent"), "transparent")],
-        (vectorcraft_effects::RASTERIZE, "antiAlias") => vectorcraft_render::AntiAlias::ALL.iter().map(|a| (a.label(), a.id())).collect(),
+        (vectorcraft_effects::RASTERIZE, "antiAlias") => vectorcraft_render::AntiAlias::ALL.iter().map(|a| (tl!(a.label()), a.id())).collect(),
         ("adjust.levels" | "adjust.curves", "channel") => vec![("RGB", "rgb"), (tl!("Red"), "red"), (tl!("Green"), "green"), (tl!("Blue"), "blue")],
         _ => return None,
     })

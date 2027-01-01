@@ -61,8 +61,8 @@
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
-//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas, from 0.00313 to 640
+//!   on a Large Canvas and from 0.000001 to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
 //!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
@@ -113,6 +113,7 @@ mod gradients;
 mod images;
 mod item_settings;
 pub(super) mod layers;
+mod links;
 mod matrix;
 mod paths;
 mod patterns;
@@ -917,7 +918,15 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
                 json!({"id": i.0, "anchors": anchors})
             })
             .collect();
-        command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
+        let mut picks = json!({"items": items, "mode": "set"});
+        // The handles that Direction Handles showed stay in view while the same anchors are selected.
+        let same_picks = kept == before.objects
+            && before.segments.is_empty()
+            && kept.iter().all(|i| before.anchors.get(i).is_some_and(|a| a.iter().all(|(p, k)| anchor_left(i, *p, *k))));
+        if before.direction_handles && same_picks {
+            picks["directionHandles"] = json!(true);
+        }
+        command(h, "select.anchorsMany", &picks)?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
         let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();
@@ -1087,8 +1096,8 @@ fn first_error<T>(
 /// Whether `e` ends the run, so that a script cannot catch it.
 fn ends_run(e: &HostError) -> bool {
     match e {
-        HostError::Abort(_) => true,
-        HostError::Marked { error, .. } => ends_run(error),
+        HostError::Abort(_) | HostError::Limit(_) => true,
+        HostError::Marked { error, .. } | HostError::Authored(error) => ends_run(error),
         _ => false,
     }
 }
@@ -1310,18 +1319,23 @@ const TOOL_NAMES: &[(&str, &str)] = &[
     ("Page Tool", "printTiling"),
 ];
 
-/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
-/// list [`TOOL_NAME_PREFIX`] cites.
+/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), a name of the list
+/// [`TOOL_NAME_PREFIX`] cites, or a plug-in's name with or without "(Plug-in)" after it. A plug-in's
+/// name never hides an id or a name of a built-in tool.
 fn tool_named(name: &str) -> Option<&'static str> {
-    let tools = || vectorcraft_tools::catalog::tools();
-    if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
-        return Some(t.id);
-    }
-    let rest = name.strip_prefix(TOOL_NAME_PREFIX)?;
-    if let Some((_, id)) = TOOL_NAMES.iter().find(|(n, _)| *n == rest) {
-        return vectorcraft_tools::tool_info(id).map(|t| t.id);
-    }
-    tools().find(|t| t.label == rest).map(|t| t.id)
+    use vectorcraft_tools::catalog::{all_tools, plugin_tools};
+    use vectorcraft_tools::plugin_tool::named_with_suffix;
+    let built_in = |label: &str| all_tools().find(|t| t.label == label);
+    let plug_in = |label: &str| named_with_suffix(label).or_else(|| plugin_tools().into_iter().find(|t| t.label == label));
+    let rest = name.strip_prefix(TOOL_NAME_PREFIX);
+    let cited = rest.and_then(|rest| TOOL_NAMES.iter().find(|(n, _)| *n == rest)).map(|(_, id)| *id);
+    vectorcraft_tools::tool_info(name)
+        .or_else(|| built_in(name))
+        .or_else(|| vectorcraft_tools::tool_info(cited?))
+        .or_else(|| built_in(rest?))
+        .or_else(|| plug_in(name))
+        .or_else(|| plug_in(rest?))
+        .map(|t| t.id)
 }
 
 /// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
@@ -1805,6 +1819,7 @@ fn hold_preset_bytes(h: &Host, replaced: u64, added: u64) -> std::result::Result
 fn held_bytes(d: &Data) -> u64 {
     let owned = match d {
         Data::String(s) => s.len() as u64,
+        Data::Units(units) => 2 * units.len() as u64,
         Data::Array(a) => a.iter().map(held_bytes).sum(),
         Data::Object(o) => o.iter().map(|(k, v)| (size_of::<String>() + k.len()) as u64 + held_bytes(v)).sum(),
         Data::Undefined | Data::Null | Data::Bool(_) | Data::Number(_) => 0,
@@ -2181,11 +2196,13 @@ fn view_zoom(h: &Host, a: &[Data]) -> Answer {
     Ok(num(v.zoom))
 }
 
+/// Sets the view's zoom factor within the document's own zoom range (wider in Large Canvas mode
+/// and on infinite canvases).
 fn view_set_zoom(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, v) = this_view(h, a)?;
     let z = number(arg(a, 1), "zoom")?;
-    let canvas = with_doc(h, doc, |_, st| st.doc.canvas);
-    let (min, max) = WindowView { canvas, ..v }.zoom_range();
+    let (canvas, large) = with_doc(h, doc, |_, st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
+    let (min, max) = WindowView { canvas, ..v }.zoom_range_for(large);
     if !(min..=max).contains(&z) {
         return Err(HostError::Range(format!("zoom must be from {min} to {max}")));
     }
@@ -2836,9 +2853,9 @@ fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
     if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
-/// Whether the object or layer `n` is an object slice.
+/// Whether the object or layer `n` is an object slice, or a group of one and its crop marks.
 fn is_sliced(n: &crate::doc::Node) -> bool {
-    n.extras().slice.is_some()
+    n.sliced().is_some()
 }
 
 /// The command and its params that make the object or layer `id` an object slice (`on`) or release
@@ -2853,16 +2870,22 @@ fn item_sliced(h: &Host, a: &[Data]) -> Answer {
 
 /// `sliced = true` makes the object an object slice, and `false` releases it. A change to an object
 /// that is hidden or locked, itself or by a layer or group it is in, or is on a locked artboard is
-/// refused.
+/// refused. Releasing a slice through its crop marks group checks the sliced object.
 fn item_set_sliced(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "sliced")?;
-    let (same, class) = with_doc(h, item.doc, |_, st| {
+    let (same, target, class) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
-        (n.is_some_and(|n| is_sliced(n) == on), n.and_then(typename).unwrap_or("page item"))
+        let sliced = n.and_then(crate::doc::Node::sliced);
+        let target = if on { n } else { sliced.or(n) };
+        (
+            n.is_some() && sliced.is_some() == on,
+            Item { id: target.map_or(item.id, |n| n.id), ..item },
+            target.and_then(typename).unwrap_or("page item"),
+        )
     });
     if !same {
-        text::refuse_protected(h, item, class)?;
+        text::refuse_protected(h, target, class)?;
         let (id, params) = slice_command(item.id, on);
         edit_item(h, item, id, &params)?;
     }
@@ -2903,7 +2926,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     // An object with nothing in it reads zeros, as its other bounds do.
     let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // Each object, anchor and sibling checked for a clipping mark is charged, so reading a group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
     let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps, false)));
@@ -2925,10 +2948,22 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64, drawn: bo
         *steps += 1;
         r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
     }
-    let children = n.editing_children();
-    let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    if n.clips()
+        && let Some(children) = n.children()
+    {
+        let mask = children
+            .iter()
+            .find(|c| {
+                *steps += 1;
+                c.is_clipping_path()
+            })
+            .or_else(|| children.first());
+        if let Some(mask) = mask {
+            return take_in_handles(mask, r, steps, false);
+        }
+    }
     let compound = matches!(n.kind, NodeKind::Compound { .. });
-    for c in children {
+    for c in n.editing_children() {
         r = take_in_handles(c, r, steps, compound);
     }
     r
@@ -2970,13 +3005,17 @@ fn item_height(h: &Host, a: &[Data]) -> Answer {
 /// placed document. Such bounds in a document in the back may be laid out in another document's
 /// composite fonts, so the setters measure them only after the switch to the document.
 fn rests_on_type(h: &Host, item: Item) -> bool {
-    with_doc(h, item.doc, |_, st| {
-        st.doc.node(item.id).is_none_or(|n| {
-            let mut found = false;
-            n.walk(&mut |c| found |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
-            found
-        })
-    })
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_none_or(measures_type))
+}
+
+/// Whether the bounds of `n` take in type, a symbol instance or a placed document. A clipping group or
+/// layer is measured by its clipping path alone. The search ends at the first one found.
+fn measures_type(n: &crate::doc::Node) -> bool {
+    match n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().is_some_and(|c| measures_type(c)),
+        _ => n.children().into_iter().flatten().any(|c| measures_type(c)),
+    }
 }
 
 /// Moves the item so its top-left corner is at `x` and `y` in script coordinates (`None`: that one
@@ -3127,11 +3166,11 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 /// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
 /// path releases its mask, so the object above it does not become the clipping path.
 pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     ids.iter()
         .filter_map(|i| {
             let p = d.parent_of(*i)?;
-            let n = d.node(p)?;
-            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+            (clips.get(d, p) == Some(*i)).then_some(p)
         })
         .collect()
 }
@@ -3150,12 +3189,15 @@ pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: 
     })
 }
 
-/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+/// Releases the masks of `released` ([`masks_cleared_by`]) and runs `edit.clear` with `params`, as
+/// one undo step, so that `app.undo()` takes back both.
 pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
-    for g in released {
-        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    if released.is_empty() {
+        return command(h, "edit.clear", params);
     }
-    command(h, "edit.clear", params)
+    let release = |g: &NodeId| json!({"command": "layer.clippingMask.toggle", "params": {"id": g.0}});
+    let steps: Vec<Value> = released.iter().map(release).chain([json!({"command": "edit.clear", "params": params})]).collect();
+    command(h, "command.batch", &json!({"label": "Clear", "commands": steps}))
 }
 
 /// Deletes the objects `ids` of `doc`, which the caller found may be deleted, in one command: a clip
@@ -3180,7 +3222,7 @@ fn delete_items(h: &Host, doc: Doc, ids: &[NodeId]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) use crate::cmd::layer::ON_LOCKED_ARTBOARD;
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -3222,8 +3264,7 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
-/// clipping path cannot go below it.
+/// `layer.move` puts copies, and a move there leaves the object where it is.
 fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
@@ -3267,15 +3308,6 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
                 (parent, Some(target))
             }
         };
-        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
-        // clipping path below itself leaves it where it is.
-        if how == Placement::Below
-            && (target != item.id || copy)
-            && d.node(parent).is_some_and(crate::doc::Node::clips)
-            && d.position(target).is_some_and(|(_, i, _)| i == 0)
-        {
-            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
-        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -3346,17 +3378,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let d = &st.doc;
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
-        // A clip group's first child is its clipping path, and an Image Trace object's its source
-        // image: both stay first, and the source image moved within its own tracing stays where it is.
+        // An Image Trace object's source image stays first.
         if crate::cmd::is_trace_source(d, id) {
             if d.parent_of(id) == Some(to.parent) {
                 return Ok(0);
             }
             return Err(HostError::Error(SOURCE_STAYS.into()));
         }
-        let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
-        // The clipping path itself, put back where it is, stays the clipping path.
-        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
+        let tracing = d.node(to.parent).is_some_and(crate::cmd::is_trace_group) && count > 0;
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -3369,18 +3398,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                     i -= 1;
                 }
                 let at = if how == Placement::Above { i + 1 } else { i };
-                // A place behind a clipping path is refused; an object put into the clip group
-                // itself goes directly above the clipping path.
-                if clips && at == 0 && !mask_stays {
-                    return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+                if tracing && at == 0 {
+                    return Err(HostError::Error(SOURCE_STAYS.into()));
                 }
                 at
             }
             (_, None) => count,
         };
-        // Any other place for the clipping path is left to `node.move`, which refuses it.
-        let stays = mask_stays && at == 0;
-        let at = if clips && !stays { at.max(1) } else { at };
+        let at = if tracing { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
         // This is `Node::insert_index` on the parent's children without the object, read in place
         // so that no list of them is copied.
@@ -3392,7 +3417,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         // An image left or put first in an ordinary group named as a tracing would make that group
         // one, in the group it leaves as in the group it goes into.
         let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
-        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
+        let released = if left.is_some() { masks_cleared_by(d, &[id]) } else { vec![] };
+        if makes_tracing(d, to.parent, id, Some(at))
+            || left.is_some_and(|p| makes_tracing(d, p, id, None))
+            || release_makes_tracing(d, &released, &[id])
+        {
             return Err(HostError::Error(NOT_A_TRACING.into()));
         }
         Ok::<_, HostError>(at)
@@ -3488,17 +3517,15 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
-    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
-    // The source image an Image Trace object keeps first stays first, and the other objects in it
-    // stay above it.
+    // Arrange keeps art below the ruler guides and keeps Shaper and Image Trace source objects
+    // first in their containers.
     let (before, floor, art, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let at = d.position(item.id);
         let parent = at.and_then(|(p, ..)| p);
         let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
-        let clips = parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips);
-        let floor = usize::from(clips || in_trace);
+        let shaper = parent.and_then(|p| d.node(p)).is_some_and(|n| n.extras().shaper.is_some());
+        let floor = usize::from(shaper || in_trace);
         let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
         (at.map(|(_, i, _)| i), floor, art, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
     });
@@ -3939,6 +3966,26 @@ fn classes(link: &Link) -> Vec<HostClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Type inside a clipping group doesn't change the group's bounds, and type that clips does.
+    #[test]
+    fn a_clipping_groups_bounds_rest_on_the_type_that_clips_only() {
+        use crate::doc::Node;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("text.create", &json!({"x": 40, "y": 40, "text": "a"})).unwrap();
+        let art = s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+        let (path, type_) = (art[0].clone(), art[1].clone());
+        assert_eq!((measures_type(&path), measures_type(&type_)), (false, true));
+        let group = |children: [&Arc<Node>; 2], clip| {
+            let children = children.map(Arc::clone).to_vec();
+            measures_type(&Node::new(NodeId(900), NodeKind::Group { children, clip }))
+        };
+        assert!(group([&path, &type_], false));
+        assert!(!group([&path, &type_], true), "the type is clipped");
+        assert!(group([&type_, &path], true), "the type clips");
+    }
 
     #[test]
     fn restoring_the_selection_falls_back_only_on_a_refusal() {

@@ -16,6 +16,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             len,
             run: 0,
             adv,
+            mark: false,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -30,6 +31,9 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
+            turns_in_cell: false,
+            turn: None,
+            flat_turn_center: None,
             ascent: 8.0,
             descent: 2.0,
             leading: 0.0,
@@ -145,6 +149,8 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             glyph.bshift = 4.0;
             glyph.kern_shift = 3.0;
             glyph.rotation = rotation;
+            let turn = crate::shape::Turn { cell: 15.0, own: 10.0, up: 6.0, rise: 0.0, width: 30.0, along: 0.5, follows: false };
+            glyph.turn = (rotation != 0.0).then_some(turn);
             glyph.lead = lead;
             let mut cx = Ctx {
                 on_path: angle != 0.0,
@@ -159,6 +165,7 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
                 opts: &opts,
                 vertical: false,
                 whole_widths: None,
+                source_spacing: None,
                 upright_cluster: None,
                 tcy_block: None,
                 out: TextLayout::default(),
@@ -172,11 +179,13 @@ fn composition_trim_stays_along_the_line_when_a_character_rotates() {
             assert!(!trimmed.outline.elements().is_empty(), "fixture has drawn geometry");
             let shift = trimmed.xf * Point::ZERO - plain.xf * Point::ZERO;
             assert!((shift - expected).hypot() < 1e-9, "line {angle}, character {rotation}: {shift:?} versus {expected:?}");
-            let pivot_shift = trimmed.xf * trimmed.pivot - plain.xf * plain.pivot;
-            assert!((pivot_shift - expected).hypot() < 1e-9, "composition moves the turning point along the line: {pivot_shift:?}");
+            let center_shift = trimmed.xf * trimmed.turn_center - plain.xf * plain.turn_center;
+            assert!((center_shift - expected).hypot() < 1e-9, "composition moves the turning center along the line: {center_shift:?}");
             let unrotated = draw(0.0, 5.0);
             let actual = (trimmed.xf * trimmed.unturned).as_coeffs();
-            assert!(actual.iter().zip(unrotated.xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
+            let center = if rotation == 0.0 { 0.0 } else { 5.0 };
+            let centered = Affine::translate(Vec2::new(angle.cos(), angle.sin()) * center) * unrotated.xf;
+            assert!(actual.iter().zip(centered.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "removing rotation keeps composition placement");
         }
     }
 }
@@ -1465,9 +1474,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
     // The tall line is set at the small line's leading, so it may share the small line's baseline.
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     // An object down the middle of the frame splits every line in two, and `above` lies right of
     // it over y 20 to 40. A small line after a baseline of 50 is set at 64, over y 54 to 67, clear
     // of `above`; a tall line in the span right of it on that baseline covers y 34 to 73.
@@ -1488,6 +1497,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         pen.settled(64.0, small);
@@ -1529,8 +1539,8 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &wraps);
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0 };
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0 };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
     let set = |prev: Option<f64>, model: LeadingModel, next: breaking::Metrics| {
         let mut pen = breaking::Pen {
             regions: Some(&regions),
@@ -1546,6 +1556,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
             no_room_for: f64::INFINITY,
             steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
             search: Default::default(),
+            cap_lines: false,
         };
         let left = pen.place(small, 0.0, 0.0, 0.0);
         let at = left.map_or(f64::NAN, |l| l.0);
@@ -1609,9 +1620,10 @@ fn shaped_composition_searches_share_the_frame_budget() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search,
+        cap_lines: false,
     };
     let compose = |pen: &breaking::Pen<'_>| {
-        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, pen);
         crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params)
     };
     // One paragraph's search, with room to spare.
@@ -1652,7 +1664,7 @@ fn checked_source(
     // A word space may close by 2 pt.
     let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { word: (0.0, if g.ch == ' ' { 2.0 } else { 0.0 }), ..Flex::default() }).collect();
     let regions = region::Region::cells(&frame.to_path(0.1), &LayoutOptions::default(), wrap);
-    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], inputs: 0 };
+    let lines = vectorcraft_doc::SourceLines { ends: ends.to_vec(), hyphens: vec![], composer_unset: false, inputs: 0 };
     let pen = source_pen(&regions);
     flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, share, para, &pen)
 }
@@ -1672,6 +1684,7 @@ fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
         no_room_for: f64::INFINITY,
         steps_left: std::rc::Rc::new(std::cell::Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Default::default(),
+        cap_lines: false,
     }
 }
 
@@ -1725,7 +1738,7 @@ fn a_files_line_is_measured_as_it_is_set() {
         }
         let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { glyph: (0.0, g.adv / 10.0), ..Flex::default() }).collect();
         let regions = region::Region::cells(&Rect::new(0.0, 0.0, w, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
-        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], composer_unset: false, inputs: 0 };
         flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, None, &para, &source_pen(&regions)).is_some()
     };
     assert!(scaled(19.0) && !scaled(17.0));
@@ -1780,7 +1793,7 @@ fn checking_a_files_lines_leaves_the_layouts_steps() {
     let glyphs = full_width("ABCD EFGH");
     let para = ParaStyle::default();
     for ends in [vec![5, 9], vec![2, 9]] {
-        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], inputs: 0 };
+        let lines = vectorcraft_doc::SourceLines { ends, hyphens: vec![], composer_unset: false, inputs: 0 };
         let check = |pen: &breaking::Pen<'_>| flow::source_breaks(&lines, &(0..9), 0, &glyphs, &[], &[], None, &para, pen);
         let pen = source_pen(&regions);
         let search = pen.search.left();
@@ -1832,9 +1845,10 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         no_room_for: f64::INFINITY,
         steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
         search: Rc::new(Budget::default()),
+        cap_lines: false,
     };
     let first_line = |para: &ParaStyle| {
-        let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), para, &|_| 0.0, false, false, &pen);
         let state = measure.first();
         measure.line(&state, 0, 1).ok().flatten().map(|(width, _)| width)
     };
@@ -1842,6 +1856,102 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
     let custom = ParaStyle { kinsoku_set: Some(Arc::new(set)), ..hard.clone() };
     assert_eq!(first_line(&hard), Some(20.0), "the frame's top holds the word A");
     assert_eq!(first_line(&custom), Some(50.0), "the word A BC needs the band below");
+}
+
+/// A line grown glyph by glyph in the every-line composer has the room of the same line measured at
+/// once, with an inline graphic that Character Alignment raises beside a larger character. The
+/// composer goes on to that line, though the graphic alone reaches no higher than the line before it.
+#[test]
+fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
+    use super::shaped::Shaped;
+    use crate::composer::Measure;
+    let mut glyphs = full_width("Abc");
+    for g in &mut glyphs {
+        g.leading = 100.0;
+    }
+    // The larger character's em is 40 pt, 30 pt more than the graphics'.
+    glyphs[0].sy *= 4.0;
+    let graphic = |up: f64, align: f64| crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (up, 0.0), align };
+    glyphs[1].inline = Some(graphic(30.0, 0.0));
+    glyphs[2].inline = Some(graphic(5.0, 1.0));
+    // As wide as it is far from its top.
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((200.0, 200.0).into()),
+        PathEl::LineTo((0.0, 200.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.measure_caps(true);
+    let para = ParaStyle::default();
+    let width = |ends: &[usize]| {
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        let mut last = None;
+        for &end in ends {
+            last = measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width);
+        }
+        (last.expect("a line in the frame"), measure.may_widen(&state, 0, ends[ends.len() - 1]))
+    };
+    let (two, goes_on) = width(&[2]);
+    let (whole, _) = width(&[3]);
+    let (grown, _) = width(&[2, 3]);
+    assert!(goes_on, "the graphic after the line can rise above it");
+    // The third glyph reaches 35 pt up on this line, 5 pt more than the second.
+    assert!((two - whole - 5.0).abs() < 0.01, "{two} {whole}");
+    assert!((grown - whole).abs() < 1e-9, "{grown} {whole}");
+    // The larger character last: it raises the graphics already on the line.
+    glyphs.swap(0, 2);
+    let width = |ends: &[usize]| {
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        ends.iter().fold(None, |_, &end| measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width))
+    };
+    let (grown, whole) = (width(&[2, 3]).expect("a line grown"), width(&[3]).expect("a line measured at once"));
+    assert!((whole - 73.0).abs() < 0.01 && (grown - whole).abs() < 1e-9, "{grown} {whole}");
+}
+
+/// The every-line composer goes on past a line with an aligned inline graphic to a larger character,
+/// which moves the graphic, when that character's em box top is the lower one: its font's em box lies
+/// lower. Past a line without a graphic such a character changes nothing.
+#[test]
+fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
+    use super::shaped::Shaped;
+    use crate::composer::Measure;
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(crate::test_fonts::height_font(true).expect("the test font builds")), 1);
+    let low = db.face(crate::test_fonts::HEIGHT_FAMILY, "Regular").expect("the test face");
+    low.set_ideographic_centre(-0.45);
+    let mut glyphs = full_width("Abc");
+    for g in &mut glyphs {
+        g.leading = 100.0;
+    }
+    glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0 });
+    // An em of 40 pt whose top is 2 pt above the baseline. That of the others is 8.8 pt above it.
+    glyphs[2].sy = 40.0 / low.units_per_em();
+    glyphs[2].face = low;
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((200.0, 200.0).into()),
+        PathEl::LineTo((0.0, 200.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let mut pen = source_pen(&regions);
+    pen.measure_caps(true);
+    let para = ParaStyle::default();
+    let line = |glyphs: &[SGlyph], end: usize| {
+        let mut measure = Shaped::new(glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        let width = measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width).expect("a line in the frame");
+        (width, measure.may_widen(&state, 0, end))
+    };
+    let ((two, goes_on), (whole, _)) = (line(&glyphs, 2), line(&glyphs, 3));
+    assert!((two - whole).abs() > 1.0, "the character moves the graphic: {two} {whole}");
+    assert!(goes_on, "the line with the character has other room");
+    glyphs[1].inline = None;
+    assert!(!line(&glyphs, 2).1, "no graphic moves");
 }
 
 /// The glyphs of `text`, each 10 pt wide, with Korean words kept whole unless `anywhere` (Korean
@@ -2657,6 +2767,42 @@ fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     assert_ne!(lines(&custom), Some(vec![(3, false)]));
 }
 
+/// The word that starts a line is measured with the end of a line with one glyph when it has one
+/// glyph, and as any word when it has more.
+#[test]
+fn a_first_word_of_one_glyph_is_measured_with_its_own_end() {
+    let width = |text: &str, second: f64| {
+        let mut glyphs = full_width(text);
+        glyphs[1].adv = second;
+        breaking::first_word_width(&glyphs, 0, (&[3.0, 2.0], &[5.0, 5.0]), breaking::KinsokuRules::BuiltIn(Kinsoku::Hard), Burasagari::None)
+    };
+    assert_eq!(width("一二", 10.0), 5.0);
+    // Kinsoku keeps the full stop with the character before it, also one that tracking leaves no advance.
+    assert_eq!(width("一。", 10.0), 18.0);
+    assert_eq!(width("一。", 0.0), 10.0);
+}
+
+/// The every-line composer measures a glyph alone on its line with the space that the line's end
+/// takes off it there, and a glyph that ends a longer line with the space it takes off it there.
+#[test]
+fn the_composer_measures_a_glyph_alone_on_a_line_with_its_own_end() {
+    use crate::composer::CustomSpacing;
+    let glyphs = synthetic_glyphs(&[(0, 1, 20.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 3.0, 'A')]);
+    let cands = candidates("A A", &glyphs, None, Kinsoku::None);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 1, hyphen_limit: 0, balance: false };
+    let last = CustomSpacing { alone: 5.0, ..CustomSpacing::default() };
+    let custom = [CustomSpacing::default(), CustomSpacing::default(), last];
+    // The last glyph has its 5 pt again at the start of a line, and is 3 pt wide there.
+    let start = |i: usize| if i == 2 { -5.0 } else { 0.0 };
+    let end = |t: usize| if t == 3 { 3.0 } else { 0.0 };
+    let lines = |second: f64| compose(&glyphs, &|k| if k == 0 { 20.0 } else { second }, &start, &end, &cands, (&[], &custom), &params);
+    assert_eq!(lines(4.0), Some(vec![(2, false), (3, false)]));
+    assert_eq!(lines(2.0), None);
+    // At the end of the first line it is 0 pt wide.
+    let wide = compose(&glyphs, &|_| 25.0, &start, &end, &cands, (&[], &custom), &params);
+    assert_eq!(wide, Some(vec![(3, false)]));
+}
+
 #[test]
 fn an_empty_own_hyphen_is_not_drawn_by_the_every_line_composer() {
     let db = FontDb::with_font_dirs(vec![]);
@@ -2716,6 +2862,7 @@ fn a_stroke_only_hyphen_counts_as_drawn_only_in_stroked_type() {
                     opts: &layout_opts,
                     vertical: false,
                     whole_widths: None,
+                    source_spacing: None,
                     upright_cluster: None,
                     tcy_block: None,
                     out: TextLayout::default(),

@@ -14,12 +14,13 @@ use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRID
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
 use super::styles::members;
+use super::texts::TextDoc;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
 use crate::{ps, symbol_guides};
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of overprinting strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances that stretch symbols painted with freeform gradients or turn them by other than quarter turns, instances on the layers of a large canvas, instances in copies of art without room for their changes or their symbol's name, and instances of symbols past 4,096 are written as their art in the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes written as outlines that change its size or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
@@ -79,7 +80,7 @@ pub(super) struct OmissionFacts {
     /// The first omitted child's index. Overrides targeting this child or later children are unsafe.
     first: Option<usize>,
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
-    /// regardless of its state.
+    /// regardless of its state. A clipping root stays a group.
     root_collapses: bool,
     mask_order: MaskOrder,
 }
@@ -109,7 +110,7 @@ impl OmissionFacts {
                 kept_count += 1;
             }
         }
-        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
+        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { clip: false, .. });
         let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
             && let Some(children) = n.children()
         {
@@ -284,11 +285,11 @@ pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverr
 /// its change.
 type MovedPaths = Vec<(usize, Vec<u32>)>;
 
-/// The paths of the changes `overrides` to `art` that name another place once a clipping path is
-/// written first, each with the index of its change, or `None` when the targets of the changes don't
-/// remain safe after import. `held`: symbol space → the art as its definition holds it
-/// ([`symbol_guides::definition_xf`]). `typed`: the type that the definition holds as type with an art
-/// style ([`Writer::keep_definition_type`]). `version`: the data's.
+/// Returns the index and new path of each override whose target moves when a clipping path is
+/// written first. Returns `None` when an override cannot be preserved after import.
+/// The transform `held` maps symbol space to the definition's space
+/// ([`symbol_guides::definition_xf`]). The set `typed` identifies text written with an art style
+/// ([`Writer::keep_definition_type`]). The text document supplies the styles used by each run.
 fn changes_kept(
     art: &Node,
     overrides: &[SymbolOverride],
@@ -296,7 +297,12 @@ fn changes_kept(
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
+    texts: &TextDoc,
 ) -> Option<MovedPaths> {
+    // A tint goes on every paint in its object, and the definition can hold some of those as other art.
+    if overrides.iter().any(|o| o.tint.is_some()) {
+        return None;
+    }
     let mut moved = vec![];
     for (at, o) in overrides.iter().enumerate() {
         let (n, path) = kept_part(art, &o.path, !o.is_empty(), omissions, version)?;
@@ -328,7 +334,10 @@ fn changes_kept(
             let grouped = outlined_type(n, typed);
             let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
             let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
-            if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
+            // The definition holds the stroke beside such type's characters as the object's, which a change
+            // of the characters' stroke would leave ([`Writer::own_symbol_strokes`]).
+            let own_stroke = o.stroke.is_some() && typed.is_some_and(|typed| typed.contains(&n.id)) && super::texts::strokes_beside(t);
+            if (grouped && repainted) || own_stroke || (stroked && !texts.keeps_given_stroke(t, held)) {
                 return None;
             }
         }
@@ -576,7 +585,7 @@ impl Writer<'_> {
             return None;
         }
         let typed = self.symbol_type.get(&sym.name);
-        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version)?;
+        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version, &self.texts)?;
         Some((art, moved))
     }
 
@@ -599,8 +608,9 @@ impl Writer<'_> {
             return (1.0, true);
         }
         known.insert(symbol.to_string(), (1.0, true));
-        // Guides that the definition is without cut scaled instances all the same.
-        let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))));
+        // Guides that the definition is without cut scaled instances all the same, and effects with a
+        // length of their own don't scale.
+        let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))) || self.shaped_symbols.sized.contains(symbol));
         let art = symbol_guides::definition_art(self.symbol_doc, sym);
         vectorcraft_doc::swatches::walk_with_masks(&art, &mut |m| {
             fixed |= redrawn(m);
@@ -609,7 +619,7 @@ impl Writer<'_> {
                 let (inner, inner_fixed) = self.scale_held(symbol, depth + 1, known);
                 let within = self.placed_scale(symbol, xf, true) * inner;
                 // One written as its art doesn't scale with the art around it.
-                if inner_fixed || within > MAX_SCALE || !self.needs_definition(m, symbol, xf) {
+                if inner_fixed || within > MAX_SCALE || self.changes_effects(symbol, xf) || !self.needs_definition(m, symbol, xf) {
                     fixed = true;
                 } else {
                     scale = f64::max(scale, within);
@@ -743,7 +753,7 @@ impl Writer<'_> {
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
     /// instance. A definition holding art the canvas works out again after placing an instance
-    /// ([`redrawn`], strokes written as outlines or brush art, and instances written as their art),
+    /// ([`redrawn`], effects that change its shape, strokes written as outlines or brush art, and instances written as their art),
     /// or without the 9-slice guides the canvas cuts the instance by, takes only matrices that move
     /// it. So does one with such guides and a freeform gradient's mesh, which they would stretch
     /// under an even scale too. Any other takes a scale up to [`MAX_SCALE`], nested instances'
@@ -754,6 +764,7 @@ impl Writer<'_> {
         let fixed = self.moved_only(symbol);
         let inner = self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
         let keeps = self.scale_kept(symbol, xf, inner, fixed);
+        self.warn_kept_effects(symbol, xf * self.definition_xf(symbol));
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
             self.wrote_freeform |= self.freeform_symbols.contains(symbol);
@@ -779,23 +790,37 @@ impl Writer<'_> {
     /// [`Self::keeps_scale`] for a definition whose nested instances scale art by `inner` and that takes
     /// only matrices that move it (`fixed`) or others too, noting nothing.
     fn scale_kept(&self, symbol: &str, xf: Affine, inner: f64, fixed: bool) -> bool {
+        if self.changes_effects(symbol, xf) {
+            return false;
+        }
         if fixed {
             return only_moves(xf);
         }
         self.placed_scale(symbol, xf, self.in_symbol) * inner <= MAX_SCALE && (!self.freeform_symbols.contains(symbol) || even_scale(xf))
     }
 
+    /// Does placing the definition of `symbol` by `xf` change what the effects in its art give
+    /// ([`super::expanded::ShapedSymbols::changed_by`])? They were applied in the symbol's own space, which
+    /// a definition at the symbol's natural size scales already ([`Self::definition_xf`]).
+    fn changes_effects(&self, symbol: &str, xf: Affine) -> bool {
+        self.shaped_symbols.changed_by(symbol, xf * self.definition_xf(symbol))
+    }
+
     /// Is instance `n` of symbol `symbol`, placed by `xf` on the layers or in a symbol's definition
     /// (`in_symbol`), written as an instance ([`Self::live_instance`]) of a definition that takes only
     /// matrices that move it, as one with an envelope does ([`Self::keeps_scale`])? One of a symbol that
-    /// shows itself is not: some of its art is written as art.
+    /// shows itself is not: some of its art is written as art. In a document of more symbols than
+    /// [`MAX_SYMBOLS`], any symbol not defined yet may be one of those left out
+    /// ([`Self::define_symbol`]), whose instances are written as art.
     pub(super) fn keeps_moved_definition(&mut self, n: &Node, symbol: &str, xf: Affine, in_symbol: bool) -> bool {
         let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
         let overrides = &n.extras().symbol_overrides;
         let held = self.definition_xf(symbol);
         let xf = xf * held.inverse();
         (self.symbols_live || in_symbol)
+            && (self.symbol_doc.symbols.len() <= MAX_SYMBOLS || self.defined_symbols.contains(symbol))
             && only_moves(xf)
+            && !self.changes_effects(symbol, xf)
             && self.needs_definition(n, symbol, xf)
             && !self.symbol_paints_pattern(symbol)
             && !self.shows_itself(symbol)
@@ -959,12 +984,13 @@ impl Writer<'_> {
         // The art's effects are its own, not those of a drawn look that first places it, and its
         // text wrap options are its own, not left out with the drawn art that first places it. Nor is
         // it art of the pattern's tile whose opacity mask first places it.
-        // It isn't a copy, whatever copy of art first places it.
+        // It isn't a copy, whatever copy of art first places it, nor in the art of a brush stroke.
         let placed_in = (
             std::mem::take(&mut self.in_look),
             std::mem::take(&mut self.drawn),
             std::mem::take(&mut self.pattern_mask_art),
             std::mem::take(&mut self.copied),
+            std::mem::take(&mut self.brush_marks),
         );
         self.defining_symbols.push(name.to_string());
         // The objects of this definition and of those it defines first.
@@ -974,7 +1000,7 @@ impl Writer<'_> {
             self.defining_symbols.pop();
             self.keep_since(before);
             self.warn(SYMBOL_COUNT);
-            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
             return false;
         }
         // The group that holds the art is an object of the definition ([`Self::take_objects`]);
@@ -990,7 +1016,7 @@ impl Writer<'_> {
             let short = self.shortfall(art_start, short);
             self.short_symbols.insert(name.to_string(), short);
             self.keep_since(before);
-            (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+            (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
             return false;
         }
         #[cfg(test)]
@@ -1016,10 +1042,13 @@ impl Writer<'_> {
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's type and its masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            // The type whose characters' stroke moves to the object is found below for this art.
+            std::mem::take(&mut self.own_strokes),
             // Nor is any of it a member of a group being written around the instance.
-            self.group_level.take(),
-            // The styles that hold its type's patterns place them in this art's space.
-            std::mem::take(&mut self.texts.links),
+            (self.group_level.take(), std::mem::take(&mut self.styled_around), self.gradients_flat, self.gradients_limited),
+            // The styles that hold its type's patterns place them in this art's space, and its type is at
+            // its own size on a large canvas too.
+            (std::mem::take(&mut self.texts.links), std::mem::replace(&mut self.texts.canvas_scale, 1.0)),
         );
         // The matrices of gradients, instances and type's patterns are written about the canvas point
         // of art space's origin, y up; `Bg` places a gradient on the art as it lies in the symbol's space.
@@ -1065,6 +1094,9 @@ impl Writer<'_> {
             shown = a;
             &shown
         };
+        let sliced = self.symbol_grids.get(name).is_some_and(Result::is_ok);
+        let own_strokes = self.own_symbol_strokes(root, sliced);
+        let root = own_strokes.as_deref().unwrap_or(root);
         // A definition holds a group: art of another kind, and a plain group of one object (which
         // the reader takes for that group), are written in one, and so is type written with an art
         // style ([`Self::wrapped_symbol_art`]).
@@ -1090,8 +1122,8 @@ impl Writer<'_> {
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));
-        // Type that baking makes outlines of has its effects at their own size in each instance.
-        self.wrote_fixed |= self.unbaked_type.contains_key(name);
+        // Effects that change its shape have their own size in each instance.
+        self.wrote_fixed |= self.unbaked_type.contains_key(name) || self.shaped_symbols.sized.contains(name);
         let (pattern, fixed, gradient_art, freeform) = (self.wrote_pattern, self.wrote_fixed || uncut, self.wrote_gradient_art, self.wrote_freeform);
         let scale = self.inner_scale;
         let art;
@@ -1108,11 +1140,12 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
-            self.group_level,
-            self.texts.links,
+            self.own_strokes,
+            (self.group_level, self.styled_around, self.gradients_flat, self.gradients_limited),
+            (self.texts.links, self.texts.canvas_scale),
         ) = saved;
         self.doc = page_doc;
-        (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;
+        (self.in_look, self.drawn, self.pattern_mask_art, self.copied, self.brush_marks) = placed_in;
         let art = std::mem::replace(&mut self.body, art);
         let own_type = std::mem::replace(&mut self.definition_type, type_around);
         self.defining_symbols.pop();

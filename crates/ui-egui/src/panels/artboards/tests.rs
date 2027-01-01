@@ -84,11 +84,11 @@ fn list_events_and_menu_rows_reach_their_commands() {
     apply(&mut app, vec![PageListEvent::Go(1), PageListEvent::Selection(SelectionChange::Toggle(3))]);
     assert_eq!((app.session.tool_id(), picked(&app, 4)), ("artboard", vec![1, 3]), "a toggle with another tool chooses this one");
 
-    // A name goes to every picked artboard the row is one of, numbered, in one undo step; a blank one changes nothing.
+    // A name goes to every row the list reports with it, numbered, in one undo step; a blank one changes nothing.
     let steps = undo_steps(&app);
-    apply(&mut app, vec![PageListEvent::rename(1, "  ")]);
+    apply(&mut app, vec![PageListEvent::rename_several(1, vec![1, 3], "  ")]);
     assert_eq!(undo_steps(&app), steps);
-    apply(&mut app, vec![PageListEvent::rename(1, "Page")]);
+    apply(&mut app, vec![PageListEvent::rename_several(1, vec![1, 3], "Page")]);
     assert_eq!(board_names(&app), ["Artboard 1", "Page-1", "Artboard 3", "Page-2"]);
     assert_eq!(undo_steps(&app), steps + 1);
 
@@ -191,7 +191,7 @@ fn the_panel_menus_rename_numbers_several_selected_artboards() {
     app.session.set_tool_option("selected", &json!([2, 0, 3]));
     run(&mut app, "ui.artboards.rename", &json!({})).unwrap().unwrap();
     assert_eq!(app.ui.artboards_ui.rename.take(), Some(2), "the field opens on the active artboard's row");
-    apply(&mut app, vec![PageListEvent::rename(2, "abc")]);
+    apply(&mut app, vec![PageListEvent::rename_several(2, vec![0, 2, 3], "abc")]);
     assert_eq!(board_names(&app), ["abc-1", "Artboard 2", "abc-2", "abc-3"]);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(board_names(&app), ["Artboard 1", "Artboard 2", "Artboard 3", "Artboard 4"], "one undo step");
@@ -595,6 +595,20 @@ fn the_artboard_tools_menu_deletes_empty_artboards_and_opens_dialogs() {
     choose(&mut app, "Delete Empty Artboards");
     assert_eq!(board_names(&app), ["Artboard 1"]);
     assert_eq!(selected(&app, 1), 0);
+}
+
+/// Transform Again after a copy of artboards selects the new copies for the Artboard tool, and after a move it leaves
+/// the tool's selection as it is.
+#[test]
+fn transform_again_selects_the_artboards_it_copies() {
+    let mut app = menu_app(1);
+    app.run("artboard.move", json!({"index": 0, "dx": 200, "dy": 0, "copy": true})).unwrap();
+    crate::menus::invoke(&mut app, "object.transformAgain", json!({}));
+    assert_eq!((board_names(&app).len(), picked(&app, 3)), (3, vec![2]));
+    app.run("artboard.move", json!({"index": 0, "dx": 0, "dy": 200})).unwrap();
+    crate::menus::invoke(&mut app, "object.transformAgain", json!({}));
+    assert_eq!((board_names(&app).len(), picked(&app, 3)), (3, vec![2]));
+    assert_eq!(app.session.active().unwrap().doc.artboards[0].rect.y0, 400.0);
 }
 
 /// The panel menu's Rearrange… lays out the artboards the Artboard tool has selected, once each and

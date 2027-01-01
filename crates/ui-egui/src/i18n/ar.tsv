@@ -1600,8 +1600,8 @@ file-filter	Action sets	مجموعات الإجراءات
 	Align and Distribute	محاذاة وتوزيع
 	Align and Distribute measure area type by the ink of its glyphs instead of its frame.	تقيس المحاذاة والتوزيع نص المنطقة بحبر حروفه بدلًا من إطاره.
 	Align and Distribute measure point type by the ink of its glyphs instead of its em box.	تقيس المحاذاة والتوزيع النص النقطي بحبر حروفه بدلًا من مربع em الخاص به.
-	Align Bottom	محاذاة للأسفل
-	Align Center	محاذاة للوسط
+	Align Text to Bottom	محاذاة للأسفل
+	Center Text Vertically	محاذاة عمودية إلى الوسط
 	Align center	محاذاة للوسط
 	Align left	محاذاة لليسار
 	Align New Objects to Pixel Grid	محاذاة الكائنات الجديدة مع شبكة البكسلات
@@ -1623,7 +1623,7 @@ file-filter	Action sets	مجموعات الإجراءات
 	Align to Pixel Grid	محاذاة مع شبكة البكسلات
 	Align to Selection	محاذاة إلى التحديد
 	Align To:	محاذاة إلى:
-	Align Top	محاذاة للأعلى
+	Align Text to Top	محاذاة للأعلى
 	Align:	محاذاة:
 	Alignment Guides	خطوط إرشاد المحاذاة
 	Alignment:	المحاذاة:
@@ -2723,7 +2723,7 @@ swatch	Chocolate	شوكولاتة
 	Close Panel	إغلاق اللوحة
 	Close Path	إغلاق المسار
 	Close Path:	إغلاق المسار:
-	Close paths when ends are within:	إغلاق المسارات عندما تكون الأطراف ضمن:
+	Close paths when ends are within	إغلاق المسارات عندما تكون الأطراف ضمن
 	Close Path…	إغلاق المسار…
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	إغلاق الأطراف الدائرية للمقاطع الجانبية المفتوحة. تُغلق الدورانات الجزئية جوانبها المقطوعة أيضًا.
 	Closed	مغلق
@@ -3199,6 +3199,12 @@ swatch	Copper	نحاسي
 	Crop Image	اقتصاص الصورة
 	Crop Marks	علامات الاقتصاص
 @msg	crop rectangle doesn't overlap the image	مستطيل الاقتصاص لا يتداخل مع الصورة
+page-box	Art	العمل الفني
+page-box	Bleed	النزف
+page-box	Bounding Box	المربع المحيط
+page-box	Crop	الاقتصاص
+page-box	Media	حجم الوسائط
+page-box	Trim	الحجم النهائي
 	Crop To	اقتصاص إلى
 @msg	cropTo is not a crop box	قيمة cropTo ليست مربع اقتصاص
 	Cross	صليب
@@ -3891,7 +3897,9 @@ digits	Devanagari	الديفاناغارية
 	Edit Points Only	تحرير النقاط فقط
 	Edit Points Only…	تحرير النقاط فقط…
 	Edit Profile	تحرير ملف التعريف
-	Edit selected paths within:	تحرير المسارات المحددة ضمن:
+	Edit selected paths	تحرير المسارات المحددة
+	Edit selected paths within	تحرير المسارات المحددة ضمن
+	Within:	ضمن:
 	Edit Selection	تحرير التحديد
 	Edit Selection…	تحرير التحديد…
 	Edit SVG Filter	تحرير فلتر SVG
@@ -4887,7 +4895,7 @@ file-filter	Flattener presets	الإعدادات المسبقة للمسطِّح
 @msg	give base: "none", "hard", "soft" or a set's name	قدّم base: "none" أو "hard" أو "soft" أو اسم مجموعة
 @msg	give both `start` and `end` [x, y] (or neither)	قدّم كلاً من `start` و`end` [x, y] (أو لا شيء منهما)
 @msg	give color, none, swatch or gradient	قدّم color أو none أو swatch أو gradient
-@msg	give color, none, swatch, gradient or opacity	قدّم color أو none أو swatch أو gradient أو opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	قدّم color أو none أو swatch أو gradient أو pattern أو opacity
 @msg	give corners of the path: anchors where its sides meet at an angle	قدّم زوايا المسار: نقاط الإرساء التي تلتقي فيها جوانبه بزاوية
 @msg	give dataBase64	قدّم dataBase64
 @msg	give either `start` for a new path or `id`, not both	حدد إما `start` لمسار جديد أو `id`، لا كليهما
@@ -5722,7 +5730,7 @@ mark-style	Japanese	ياباني
 	Justify	ضبط
 	Justify all lines	ضبط جميع الأسطر
 @msg	justify must be auto|left|center|right|justifyAll	يجب أن تكون justify إحدى القيم auto|left|center|right|justifyAll
-	Justify Vertically	ضبط رأسي
+	Justify Text Vertically	ضبط رأسي
 	Justify with last line aligned center	ضبط مع محاذاة السطر الأخير في الوسط
 	Justify with last line aligned left	ضبط مع محاذاة السطر الأخير إلى اليسار
 	Justify with last line aligned right	ضبط مع محاذاة السطر الأخير إلى اليمين
@@ -10584,7 +10592,7 @@ file-filter	Templates	القوالب
 @msg	the circles are too far apart for this gap: raise the gap	الدوائر متباعدة جدًا بالنسبة إلى هذه الفجوة: زِد الفجوة
 @msg	the circles are too far apart for this radius	الدوائر متباعدة جدًا بالنسبة إلى نصف القطر هذا
 @msg	the circles are too far apart for this radius: raise the radius	الدوائر متباعدة جدًا بالنسبة إلى نصف القطر هذا: زِد نصف القطر
-@msg	the clipping path stays at the bottom of its clip group; release the clipping mask first	يبقى مسار القطع في أسفل مجموعة القطع الخاصة به؛ حرّر قناع القطع أولًا
+@msg	the clipping path stays in its clip group; release the clipping mask first	يبقى مسار القطع في مجموعة القطع الخاصة به؛ حرّر قناع القطع أولًا
 	The closest color that passes {level}: click to apply it.	أقرب لون يجتاز {level}: انقر لتطبيقه.
 @msg	the CMYK image couldn't be written	تعذرت كتابة صورة CMYK
 @msg	the code runs past its last instruction	يتجاوز تنفيذ التعليمات البرمجية آخر تعليمة

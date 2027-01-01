@@ -24,6 +24,26 @@ mod replay;
 
 include!("../tests/support/tests/taskbar.rs");
 
+#[test]
+fn task_bar_unite_names_the_shortcut_for_a_permanent_unite() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    let ids = two_shapes(&mut app);
+    select(&mut app, &ids);
+    let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        rig.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        for (compound, mods, expected) in [(false, Modifiers::NONE, true), (true, Modifiers::NONE, false), (true, Modifiers::ALT, true)] {
+            rig.app().ui.shape_modes_compound = compound;
+            rig.fx.hold(mods);
+            let at = rig.target("Unite").unwrap().center();
+            rig.fx.frame(vec![egui::Event::PointerMoved(at)]).advance(2.0).frame(vec![]).frame(vec![]);
+            assert_eq!(rig.has_text(&named), expected, "{:?}", rig.texts());
+        }
+    });
+}
+
 /// The bar's offer once the canvas is laid out.
 pub(crate) fn offer(app: &mut VectorcraftApp) -> Option<Offer> {
     on_canvas(app, |rig| {
@@ -1085,9 +1105,19 @@ fn direct_selection_smooth_opens_the_smooth_slider() {
         if name != "Smooth" {
             continue;
         }
-        // Confirmed, the slider smooths the path as one undo step, which is not the anchor convert.
+        // Opening Smooth starts at level 0 (untouched), so confirming immediately records no undo step.
         on_canvas(&mut app, |rig| {
             rig.click(name);
+            rig.fx.key(Key::Enter, Modifiers::NONE);
+            rig.fx.settle();
+            assert!(!is_open(&rig.app(), name), "Enter closes the {name} slider");
+        });
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "confirming at level 0 records no undo step");
+        assert_eq!(anchors(&app, line), before, "opening and confirming at level 0 leaves the path untouched");
+        // After applying Auto-Smooth and confirming, the slider smooths the path as one undo step.
+        on_canvas(&mut app, |rig| {
+            rig.click(name);
+            rig.click("Auto-Smooth");
             rig.fx.key(Key::Enter, Modifiers::NONE);
             rig.fx.settle();
             assert!(!is_open(&rig.app(), name), "Enter keeps the {name} slider's result");

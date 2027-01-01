@@ -119,7 +119,8 @@ fn a_file_read_again_after_save_as_asks_beside_the_first() {
 
 /// What opening `file`, named `name` in a folder of its own, and exporting it over itself in its own
 /// format gives: the error, or `None` when the file was written over.
-fn error_over_itself(folder: &str, name: &str, file: &str) -> Option<String> {
+fn error_over_itself(folder: &str, name: &str, file: impl AsRef<[u8]>) -> Option<String> {
+    let file = file.as_ref();
     let d = dir(folder);
     let src = d.join(name);
     std::fs::write(&src, file).unwrap();
@@ -127,10 +128,68 @@ fn error_over_itself(folder: &str, name: &str, file: &str) -> Option<String> {
     s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
     let format = name.rsplit('.').next().unwrap();
     let error = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": format })).err().map(|e| e.to_string());
-    let unchanged = std::fs::read(&src).unwrap() == file.as_bytes();
+    let unchanged = std::fs::read(&src).unwrap() == file;
     assert_eq!(unchanged, error.is_some(), "{name}: {error:?}");
     std::fs::remove_dir_all(d).ok();
     error
+}
+
+/// A PDF whose page draws a square and, `with_image`, an image whose data is in another file.
+fn pdf(with_image: bool) -> String {
+    let content = if with_image { "10 10 20 20 re f /Im Do" } else { "10 10 20 20 re f" };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /F (art.raw) /Length 0 >>\nstream\n\nendstream"
+            .to_string(),
+    ];
+    let (mut out, mut table) = ("%PDF-1.7\n".to_string(), String::new());
+    for (i, object) in objects.iter().enumerate() {
+        table.push_str(&format!("{:010} 00000 n \n", out.len()));
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    let at = out.len();
+    out.push_str(&format!("xref\n0 6\n0000000000 65535 f \n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"));
+    out
+}
+
+/// A drawing with a line and, `with_unread`, an entity of a kind the import leaves out.
+fn dxf(with_unread: bool) -> String {
+    let unread = if with_unread { "0\nACAD_PROXY_ENTITY\n8\n0\n" } else { "" };
+    format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n10\n{unread}0\nENDSEC\n0\nEOF\n")
+}
+
+/// A document with a square, exported in `format`.
+fn exported(format: &str) -> Vec<u8> {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
+    let r = s.execute("document.export", &json!({ "format": format })).unwrap();
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// A PDF, drawing, metafile or picture whose import left something out isn't written over unasked. The same
+/// file read whole is.
+#[test]
+fn files_of_other_formats_with_left_out_content_are_not_written_over_unasked() {
+    let (emf, png) = (exported("emf"), exported("png"));
+    // Without its last record or chunk.
+    let cut = |file: &[u8], end: usize| file[..file.len() - end].to_vec();
+    // With bytes after its end, so that the file written over it is another one.
+    let longer = |file: &[u8]| [file, &[0; 4]].concat();
+    let cases = [
+        ("art.pdf", pdf(false).into_bytes(), pdf(true).into_bytes(), "data is in another file"),
+        ("art.dxf", dxf(false).into_bytes(), dxf(true).into_bytes(), "ACAD_PROXY_ENTITY"),
+        ("art.emf", longer(&emf), cut(&emf, 20), "ends early"),
+        ("art.png", longer(&png), cut(&png, 12), "ends early"),
+    ];
+    for (i, (name, whole, lossy, told)) in cases.into_iter().enumerate() {
+        assert_eq!(error_over_itself(&format!("whole-{i}"), name, whole), None, "{name}");
+        let error = error_over_itself(&format!("lossy-{i}"), name, lossy).unwrap_or_default();
+        assert!(error.contains(told) && error.contains("acknowledgeLoss"), "{name}: {error}");
+    }
 }
 
 /// Type in a CMap that VectorCraft reads with the nearest one it has (`78-RKSJ-H`) may be other
@@ -153,7 +212,7 @@ fn an_eps_file_whose_type_was_read_with_a_stand_in_cmap_is_not_written_over_unas
     .into_iter()
     .enumerate()
     {
-        let error = error_over_itself(&format!("cmap-eps-{i}"), "type.eps", &eps(cmap, uses));
+        let error = error_over_itself(&format!("cmap-eps-{i}"), "type.eps", eps(cmap, uses));
         assert_eq!(error.is_some(), asks, "{cmap} {uses}: {error:?}");
         if let Some(e) = error {
             assert!(e.contains("may show other characters") && e.contains("acknowledgeLoss"), "{e}");
@@ -175,7 +234,7 @@ fn a_legacy_ai_file_whose_type_was_read_with_a_stand_in_cmap_is_not_written_over
     for (i, (cmap, chars, asks)) in
         [("78-RKSJ-H", "\\223\\372", true), ("90ms-RKSJ-H", "\\223\\372", false), ("GB-H", "VP", false)].into_iter().enumerate()
     {
-        let error = error_over_itself(&format!("cmap-ai-{i}"), "type.ai", &ai(cmap, chars));
+        let error = error_over_itself(&format!("cmap-ai-{i}"), "type.ai", ai(cmap, chars));
         assert_eq!(error.is_some(), asks, "{cmap}: {error:?}");
         if let Some(e) = error {
             assert!(e.contains("may show other characters") && e.contains("acknowledgeLoss"), "{e}");

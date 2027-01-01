@@ -520,6 +520,46 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 4], None, None));
 }
 
+/// Text pasted without formatting takes the document's Normal styles, its language and its black,
+/// whatever a swatch the copied objects use has for a color there.
+#[test]
+fn text_pasted_without_formatting_takes_the_documents_normal_styles() {
+    let mut s = session();
+    let r = swatched_rect(&mut s, "Brand", "#ff0000");
+    let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 90, "text": "One\nTwo", "size": 40, "color": "#00ff00"})).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [t.0], "justify": "center"})).unwrap();
+    copy(&mut s, &[r, t]);
+
+    // A CMYK document's black, with no redefined style.
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.setup", &json!({"language": "German"})).unwrap();
+    let pasted = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap());
+    let NodeKind::Text(plain) = &node(&s, pasted[1]).kind else { panic!("not text") };
+    assert_eq!(plain.runs.len(), 1);
+    let style = &plain.runs[0].style;
+    assert_eq!((plain.plain_text().as_str(), style.size, style.language.as_deref()), ("One\nTwo", 12.0, Some("de")));
+    assert_eq!(style.fill, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+
+    // Redefined Normal styles, with a fill in a swatch named as one that comes with the paste.
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    let blue = json!(linked(hex("#0000ff"), "Brand", 1.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"size": 30.0, "tracking": 25.0, "fill": blue}})).unwrap();
+    s.execute("paraStyle.setAttrs", &json!({"name": "[Normal Paragraph Style]", "attrs": {"space_after": 6.0}})).unwrap();
+    let pasted = ids_of(&s.execute("edit.pasteWithoutFormatting", &json!({"swatchConflict": "add"})).unwrap());
+    assert_eq!(fill(&s, pasted[0]), linked(hex("#ff0000"), "Brand 2", 1.0));
+    let NodeKind::Text(styled) = &node(&s, pasted[1]).kind else { panic!("not text") };
+    assert_eq!(styled.runs.len(), 1);
+    let style = &styled.runs[0].style;
+    assert_eq!((style.size, style.tracking, style.style_name.as_deref()), (30.0, 25.0, None));
+    assert_eq!(style.fill, linked(hex("#0000ff"), "Brand", 1.0));
+    assert_eq!([0, 1].map(|i| styled.para_at(i).space_after), [6.0, 6.0]);
+    // It is measured at that size.
+    let height = |t: &vectorcraft_doc::TextObject| t.cached_bounds.unwrap().height();
+    let NodeKind::Text(source) = &s.clipboard.nodes[1].kind else { panic!("not text") };
+    assert!(height(styled) < height(source), "{} against {} at 40 pt", height(styled), height(source));
+}
+
 /// Each label of graph `id` (the text of its Axes and Legend groups) with its size and its first paragraph's format.
 fn graph_label_looks(s: &Session, id: NodeId) -> Vec<(String, f64, vectorcraft_doc::ParaStyle)> {
     let mut out = vec![];
@@ -2183,14 +2223,15 @@ fn paste_in_back_of_a_clipping_path_keeps_it_the_clipping_path() {
     sel(&mut s, &[art2, c]);
     let g2 = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
     for (g, clipping, target, copies) in [(g, mask, mask, vec![loose, group]), (g2, c, a, vec![group])] {
-        assert_eq!(children(&s, g)[0], clipping);
+        assert_eq!(children(&s, g).last(), Some(&clipping), "on top");
         for copied in copies {
             copy(&mut s, &[copied]);
             sel(&mut s, &[target]);
             let pasted = ids_of(&s.execute("edit.pasteInBack", &json!({})).unwrap());
             let ch = children(&s, g);
-            assert_eq!(ch[0], clipping, "the clipping path stays the bottom child");
-            assert_eq!(&ch[1..2], &pasted[..], "right above the clipping path");
+            let k = ch.iter().position(|c| *c == clipping).unwrap();
+            assert_eq!(&ch[k - 1..k], &pasted[..], "right behind the clipping path");
+            assert_eq!(doc(&s).node(g).unwrap().clipping_path().map(|c| c.id), Some(clipping), "which stays the clipping path");
         }
     }
 }
@@ -2745,6 +2786,178 @@ fn artwork_drop_uses_source_ids_hotspot_and_one_target_undo_step() {
     assert_eq!(s.doc().unwrap().doc, target.doc);
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects, ids);
+}
+
+/// The art of a drag into another app is what a Copy of the objects holds, on an artboard and on the pasteboard, also
+/// while another document is active, and the clipboard keeps what it held.
+#[test]
+fn a_drag_clip_holds_what_a_copy_of_the_objects_does() {
+    for x in [10.0, 5000.0] {
+        let mut s = session();
+        let back = rect(&mut s, x, 10.0, 40.0, 40.0);
+        let front = rect(&mut s, x + 20.0, 20.0, 50.0, 40.0);
+        let source = s.doc().unwrap().clone();
+        copy(&mut s, &[front, back]);
+        let copied = s.clipboard.clone();
+        assert_eq!(copied.source_artboard.is_some(), x < 100.0, "x {x}");
+        new_doc(&mut s);
+        let other = rect(&mut s, 0.0, 0.0, 5.0, 5.0);
+        copy(&mut s, &[other]);
+        let held = s.clipboard.clone();
+        let clip = s.drag_clip(source.uid, &[front, back]).unwrap();
+        assert_eq!(clip.nodes, copied.nodes, "x {x}");
+        assert_eq!(clip.source_artboard, copied.source_artboard, "x {x}");
+        assert_eq!(s.clipboard, held);
+        assert_eq!(s.documents()[0].doc, source.doc);
+        assert!(s.drag_clip(source.uid, &[NodeId(u64::MAX)]).is_err(), "no such object");
+        assert!(s.drag_clip(u64::MAX, &[back]).is_err(), "no such document");
+        let layer = s.documents()[0].doc.layers[0].id;
+        for ids in [vec![], vec![layer]] {
+            assert!(s.drag_clip(source.uid, &ids).is_err(), "no object in {ids:?}");
+        }
+    }
+    // The bounds of this group cross the artboard between its members.
+    let (mut s, group) = pasteboard_group();
+    copy(&mut s, &[group]);
+    let clip = s.drag_clip(s.doc().unwrap().uid, &[group]).unwrap();
+    assert_eq!((clip.source_artboard, s.clipboard.source_artboard), (None, None));
+}
+
+/// A compound path's member that is dragged alone goes as an ordinary path, and all its members as the compound, as
+/// a Copy takes them.
+#[test]
+fn a_drag_clip_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let uid = s.doc().unwrap().uid;
+    for ids in [vec![a], vec![a, b]] {
+        copy(&mut s, &ids);
+        let clip = s.drag_clip(uid, &ids).unwrap();
+        assert_eq!(clip.nodes, s.clipboard.nodes, "{ids:?}");
+        assert_eq!(clip.nodes.len(), 1, "{ids:?}");
+        assert_eq!(matches!(clip.nodes[0].kind, NodeKind::Compound { .. }), ids.len() == 2, "{ids:?}");
+    }
+}
+
+/// A compound path's member dropped in another document arrives alone, as an ordinary path, and all its members arrive
+/// as the compound path. The source keeps its compound path.
+#[test]
+fn an_artwork_drop_takes_the_members_of_a_compound_path_as_a_copy_does() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let (uid, source) = (s.doc().unwrap().uid, doc(&s).clone());
+    for (ids, compound, width) in [(vec![a], false, 20.0), (vec![b, a], true, 50.0)] {
+        new_doc(&mut s);
+        s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": ids, "grab": [0, 0], "at": [5, 5]})).unwrap();
+        let placed = doc(&s).layers[0].children().unwrap();
+        assert_eq!(placed.len(), 1, "{ids:?}");
+        assert_eq!(matches!(placed[0].kind, NodeKind::Compound { .. }), compound, "{ids:?}");
+        assert_eq!(placed[0].geometric_bounds().unwrap().width(), width, "{ids:?}");
+    }
+    assert_eq!(*s.documents()[0].doc, source);
+}
+
+#[test]
+fn an_artwork_drop_keeps_the_members_of_an_isolated_compound_path_separate() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[a, b]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+    let uid = s.doc().unwrap().uid;
+
+    new_doc(&mut s);
+    assert_ne!(s.doc().unwrap().uid, uid);
+    assert_eq!(s.documents()[0].isolation, Some(compound));
+    s.execute("edit.dropSelection", &json!({"sourceDocument": uid, "ids": [a, b], "grab": [0, 0], "at": [5, 5]})).unwrap();
+
+    let placed = doc(&s).layers[0].children().unwrap();
+    assert_eq!(placed.len(), 2);
+    assert!(placed.iter().all(|node| matches!(node.kind, NodeKind::Path { .. })));
+}
+
+/// A compound path draws all its members, so a hidden path pasted while one is isolated goes beside it and
+/// stays hidden. A visible one becomes a member.
+#[test]
+fn a_hidden_path_is_pasted_beside_the_isolated_compound_path() {
+    for (visible, members) in [(true, 3), (false, 2)] {
+        let mut s = session();
+        let other = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+        sel(&mut s, &[other]);
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.clipboard.nodes[0].visible = visible;
+        let (a, b) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 40.0, 10.0, 20.0, 20.0));
+        sel(&mut s, &[a, b]);
+        let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        let d = doc(&s);
+        assert_eq!(d.node(compound).unwrap().children().unwrap().len(), members, "visible: {visible}");
+        let hidden: Vec<_> = d.layers[0].children().unwrap().iter().filter(|n| !n.visible).collect();
+        assert_eq!(hidden.len(), usize::from(!visible), "visible: {visible}");
+    }
+}
+
+/// A hidden path or compound path that goes beside the isolated compound path does not move the visible path
+/// pasted with it away from the selected member.
+#[test]
+fn a_path_pasted_after_a_hidden_one_goes_next_to_the_selected_member() {
+    for hidden_compound in [false, true] {
+        for (command, place) in [("edit.pasteInBack", 1), ("edit.pasteInFront", 2)] {
+            let mut s = session();
+            let mut hidden = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+            if hidden_compound {
+                let other = rect(&mut s, 100.0, 140.0, 20.0, 20.0);
+                sel(&mut s, &[hidden, other]);
+                hidden = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            }
+            let shown = rect(&mut s, 140.0, 100.0, 20.0, 20.0);
+            copy(&mut s, &[hidden, shown]);
+            assert_eq!(s.clipboard.nodes.len(), 2);
+            s.clipboard.nodes[0].visible = false;
+            let made = [10.0, 40.0, 70.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+            sel(&mut s, &made);
+            let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+            let members = |s: &Session| doc(s).node(compound).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+            let mut want = members(&s);
+            s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+            sel(&mut s, &[want[1]]);
+            let pasted = ids_of(&s.execute(command, &json!({})).unwrap());
+            assert_eq!(pasted.len(), 2, "{command}, hidden compound path: {hidden_compound}");
+            want.insert(place, pasted[1]);
+            assert_eq!(members(&s), want, "{command}, hidden compound path: {hidden_compound}");
+            assert_eq!(doc(&s).parent_of(pasted[0]), doc(&s).parent_of(compound), "the hidden one goes beside the compound path");
+            let place_of = |id| doc(&s).position(id).expect("a place").1;
+            let behind = place_of(pasted[0]) < place_of(compound);
+            assert_eq!(behind, command == "edit.pasteInBack", "{command}, hidden compound path: {hidden_compound}");
+        }
+    }
+}
+
+/// Hidden objects pasted beside a compound path keep their order, on the side the command names.
+#[test]
+fn hidden_objects_pasted_beside_a_compound_path_keep_their_order() {
+    for command in ["edit.pasteInBack", "edit.pasteInFront"] {
+        let mut s = session();
+        let hidden = [100.0, 140.0].map(|x| rect(&mut s, x, 100.0, 20.0, 20.0));
+        copy(&mut s, &hidden);
+        s.clipboard.nodes.iter_mut().for_each(|n| n.visible = false);
+        let made = [10.0, 40.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+        sel(&mut s, &made);
+        let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+        let member = doc(&s).node(compound).unwrap().children().unwrap()[0].id;
+        sel(&mut s, &[member]);
+        let pasted = ids_of(&s.execute(command, &json!({})).unwrap());
+        let places = [pasted[0], pasted[1], compound].map(|id| doc(&s).position(id).expect("a place").1);
+        assert!(places[0] < places[1], "{command}: {places:?}");
+        assert_eq!(places[1] < places[2], command == "edit.pasteInBack", "{command}: {places:?}");
+        assert_eq!(places[0] < places[2], command == "edit.pasteInBack", "{command}: {places:?}");
+    }
 }
 
 /// Art dropped in another document is stacked as in its own, each object once, whatever order the ids are in.

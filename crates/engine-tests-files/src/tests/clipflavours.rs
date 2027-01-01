@@ -85,6 +85,25 @@ fn exported_png_of_a_red_square_is_red() {
 }
 
 #[test]
+fn exported_png_reports_the_dimensions_of_the_file() {
+    for (width, height, scale) in [(200, 100, 0.005), (30, 30, 0.45)] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": width, "height": height}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "edit.copy", json!({}));
+
+        let r = run(&mut s, "clipboard.exportPng", json!({"scale": scale}));
+        let (width, height) = craft_image_codecs::decode(&decode(&r)).unwrap().dimensions();
+        if scale < 0.01 {
+            assert_eq!((width, height), (2, 1));
+        }
+        assert_eq!(r["width"], json!(width), "scale {scale}");
+        assert_eq!(r["height"], json!(height), "scale {scale}");
+    }
+}
+
+#[test]
 fn exported_pdf_pastes_back_as_vectors() {
     let mut s = session();
     assert!(run(&mut s, "clipboard.exportPdf", json!({}))["dataBase64"].is_null());
@@ -150,6 +169,35 @@ fn a_copied_pdf_has_the_documents_color_mode_and_effect_resolution() {
     run(&mut other, "edit.paste", json!({}));
     let doc = &other.doc().unwrap().doc;
     assert_eq!((doc.color_mode, doc.raster_effects_ppi), (vectorcraft_doc::ColorMode::Rgb, 72.0));
+}
+
+/// A copy read by another VectorCraft pastes an image without a distortion that can't be used, and the
+/// paste warns.
+#[test]
+fn a_pasted_copy_that_lost_settings_warns() {
+    let mut s = session();
+    let png = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [128, 128, 128, 255]).encode_png();
+    run(&mut s, "file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+    run(&mut s, "edit.copy", json!({}));
+    let whole = s.clipboard.to_private();
+    let image = s.doc().unwrap().selection.objects[0];
+    s.edit("Distort", |d, _| {
+        // Two corners swapped, so the sides cross.
+        let crossed = [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)].map(Point::from);
+        d.node_mut(image).unwrap().extras_mut().image_quad = Some(Box::new(crossed));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "edit.copy", json!({}));
+    let note = vectorcraft_doc::lost::Lost { distortions: 1, ..Default::default() }.notes().concat();
+    for (copy, warns) in [(whole, false), (s.clipboard.to_private(), true)] {
+        let mut other = session();
+        other.clipboard = Clipboard::from_private(&copy).unwrap();
+        let reply = run(&mut other, "edit.paste", json!({}));
+        assert_eq!(reply.to_string().contains(&note), warns, "{reply}");
+        let pasted = pasted(&other);
+        assert!(matches!(pasted[..], [ref image] if matches!(image.kind, NodeKind::Image(_)) && image.extras().image_quad.is_none()));
+    }
 }
 
 /// The PNG and SVG of a copy show its colors through the profile they showed through in the document
@@ -734,6 +782,17 @@ fn type_only_copies_offer_their_text() {
     assert!(run(&mut s, "clipboard.exportText", json!({}))["text"].is_null());
 }
 
+/// A forced line break (U+2028) is a line feed in the plain text other apps get; the copy's own
+/// text keeps it.
+#[test]
+fn copied_plain_text_writes_forced_line_breaks_as_line_feeds() {
+    let mut s = session();
+    copy_text(&mut s, &["One\u{2028}Two"]);
+    let flavours = s.clipboard_flavours();
+    assert_eq!(flavours.iter().find(|f| f.mime == TEXT).map(|f| f.data.as_slice()), Some("One\nTwo".as_bytes()));
+    assert_eq!(run(&mut s, "clipboard.exportText", json!({}))["text"], "One\u{2028}Two");
+}
+
 /// Art too large to fit the clipboard's PNG side at the encoder's smallest scale gets no PNG,
 /// instead of a picture hundreds of megabytes large.
 #[test]
@@ -989,6 +1048,42 @@ fn ai3_clipboard_checks_only_the_spot_names_the_writer_uses() {
     assert!(legacy_paths_offered(&clip));
 }
 
+/// The paths for older apps hold a Lab spot ink as the document it was copied from shows it: from its
+/// Lab values or its CMYK equivalent, separated by the profile of that document.
+#[test]
+fn ai3_clipboard_uses_the_source_spot_color_setting() {
+    use crate::cmd::clipboard::Clipboard;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch, cms};
+    use vectorcraft_doc::{Appearance, ColorMode, Node, NodeId};
+
+    let copy = |color, spot_use_lab| {
+        let swatch = Swatch { name: "Ink".into(), paint: Paint::solid(color), spot: true, global: true };
+        let fill = Paint::Solid { color, swatch: Some(swatch.name.clone()), tint: 1.0 };
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+        let mut clip = Clipboard::default();
+        clip.nodes.push(Node::path(NodeId(1), path, Appearance::basic(fill, Paint::None, 1.0)));
+        clip.swatches.push(swatch);
+        clip.source_settings.color_mode = ColorMode::Rgb;
+        clip.source_settings.spot_use_lab = spot_use_lab;
+        clip
+    };
+    let write = |clip: &Clipboard| clip.flavour_data(AICB, || None).data.unwrap();
+    let active = cms::active();
+    let lab = Color::lab(60.0, 20.0, -30.0);
+    let cmyk = active.convert(&lab, cms::Model::Cmyk, active.settings().intent);
+    let written_as_cmyk = write(&copy(lab, false));
+    assert_ne!(written_as_cmyk, write(&copy(lab, true)));
+    assert_eq!(written_as_cmyk, write(&copy(cmyk, true)));
+
+    let written_with = |profile: &str| {
+        let mut clip = copy(lab, false);
+        clip.source_profiles = Some([cms::SRGB.into(), profile.into()]);
+        write(&clip)
+    };
+    assert_ne!(written_with(cms::FOGRA51_CMYK), written_with(cms::GENERIC_CMYK), "the profile of the copy separates the ink");
+}
+
 #[test]
 fn ai3_clipboard_refuses_process_lab_and_registration_on_either_paint() {
     use craft_geom::{Rect, shapes};
@@ -1172,6 +1267,88 @@ fn clipboard_encoders_keep_the_read_scope_of_a_copy() {
             assert_eq!(warnings.iter().any(|w| w.contains("1 linked image output as its preview")), preview, "{format}: {warnings:?}");
         }
         assert_eq!(svg.len() < 1 << 20, preview, "{} bytes of SVG", svg.len());
+    }
+}
+
+/// A document and its linked photo moved to another folder together: every format of the clipboard
+/// holds the photo found by its relative path from where the document was at Copy, also after the
+/// document is closed. For a caller that may not read that folder they hold the preview, with its note.
+#[test]
+fn clipboard_formats_find_a_linked_photo_by_its_relative_path() {
+    use crate::file_access::{AutomationRoots, confine};
+    use crate::tests_links::{Folder, open, place, save, write};
+
+    let dir = Folder::new("clip-relative-link");
+    let (photo, saved) = (dir.file("before/photo.png"), dir.file("before/poster.vectorcraft"));
+    let (moved_photo, moved) = (dir.file("after/photo.png"), dir.file("after/poster.vectorcraft"));
+    let png = noise_png(701);
+    write(&photo, &png);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    save(&mut s, &saved);
+    write(&moved, &std::fs::read(&saved).unwrap());
+    std::fs::remove_file(&photo).unwrap();
+    // Opened before its photo is there, so the document has the preview only.
+    open(&mut s, &moved);
+    write(&moved_photo, &png);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "edit.copy", json!({}));
+    assert_eq!(s.clipboard.images.values().map(|b| b.is_proxy()).collect::<Vec<_>>(), [true]);
+
+    let check = |clip: &crate::cmd::clipboard::Clipboard, preview: bool, state: &str| {
+        let (svg, svg_warnings) = clip.svg_with_warnings().unwrap().unwrap();
+        let (pdf, pdf_warnings) = clip.pdf().unwrap().unwrap();
+        let (_, _, _, png_warnings) = clip.png(1.0).unwrap().unwrap();
+        let emf_warnings = clip.emf().unwrap().unwrap().warnings;
+        for (format, warnings) in [(SVG, svg_warnings), (PDF, pdf_warnings), (PNG, png_warnings), (EMF, emf_warnings)] {
+            let noted = warnings.iter().filter(|w| w.contains("1 linked image output as its preview")).count();
+            assert_eq!(noted, usize::from(preview), "{state}, {format}: {warnings:?}");
+        }
+        assert_eq!(svg.len() < 1 << 20, preview, "{state}: {} bytes of SVG", svg.len());
+        let mut widths = vec![];
+        vectorcraft_pdf::import(&pdf).unwrap().visit_images(|_, image| widths.push(image.width));
+        assert_eq!(widths.iter().any(|w| *w > vectorcraft_doc::links::PROXY_SIZE), !preview, "{state}: {widths:?}");
+    };
+    confine(Some(&AutomationRoots::none()), || check(&s.clipboard, true, "outside the read roots"));
+    check(&s.clipboard, false, "open");
+    run(&mut s, "file.close", json!({}));
+    check(&s.clipboard, false, "closed");
+}
+
+/// The clipboard's notes count the previews its formats draw: a hidden linked photo in a copied
+/// group whose file is missing gives none, and the same photo shown gives one.
+#[test]
+fn clipboard_formats_note_a_missing_photo_only_when_it_shows() {
+    use crate::tests_links::{Folder, RED, open, place, png, save, write};
+
+    let dir = Folder::new("clip-hidden-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
+    write(&photo, &png(310, 150, RED));
+    let mut s = session();
+    let image = place(&mut s, &photo);
+    let r = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20}));
+    run(&mut s, "select.set", json!({"ids": [image.0, r["id"].clone()]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    save(&mut s, &saved);
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut s, &saved);
+    for shown in [true, false] {
+        if !shown {
+            run(&mut s, "object.hide", json!({"ids": [image.0]}));
+        }
+        run(&mut s, "select.set", json!({"ids": [group]}));
+        run(&mut s, "edit.copy", json!({}));
+        let clip = &s.clipboard;
+        let formats = [
+            (SVG, clip.svg_with_warnings().unwrap().unwrap().1),
+            (PDF, clip.pdf().unwrap().unwrap().1),
+            (PNG, clip.png(1.0).unwrap().unwrap().3),
+            (EMF, clip.emf().unwrap().unwrap().warnings),
+        ];
+        for (format, warnings) in formats {
+            let noted = warnings.iter().filter(|w| w.contains("output as its preview")).count();
+            assert_eq!(noted, usize::from(shown), "{format}, shown {shown}: {warnings:?}");
+        }
     }
 }
 

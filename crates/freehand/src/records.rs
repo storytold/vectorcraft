@@ -2,11 +2,14 @@
 //! delta says otherwise. A name this module does not know cannot be skipped safely, so parsing
 //! stops.
 
+use std::rc::Rc;
+
 use crate::Error;
 use crate::arrow::ArrowRec;
 use crate::container::Limits;
 use crate::cursor::{Cur, Piece, mul_size};
 use crate::mac;
+use crate::room::Room;
 
 /// `m11, m12, m13, m21, m22, m23` with `x' = m11·x + m12·y + m13`.
 pub(crate) type Matrix = [f64; 6];
@@ -260,7 +263,7 @@ pub(crate) enum Rec {
 pub(crate) struct RawFile {
     pub version: u16,
     pub recs: Vec<Rec>,
-    pub names: Vec<std::rc::Rc<str>>,
+    pub names: Vec<Rc<str>>,
     pub block_id: u32,
     pub props_id: u32,
     pub fallback: Option<(f64, f64)>,
@@ -290,15 +293,35 @@ struct Ctx<'a, 'b> {
     items: usize,
 }
 
-pub(crate) fn parse(c: &mut Cur<'_>, types: &[std::rc::Rc<str>], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
+pub(crate) fn parse(c: &mut Cur<'_>, types: &[Rc<str>], version: u16, limits: &Limits, mut room: Room) -> Result<Vec<Rec>, Error> {
     c.set_max_id(types.len());
     let mut ctx = Ctx { c, version, limits, nodes: 0, arrow_nodes: 0, items: 0 };
+    room.take_all::<Rec>(types.len())?;
     let mut recs = Vec::new();
-    recs.try_reserve(types.len()).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
+    recs.try_reserve_exact(types.len()).map_err(|_| crate::no_memory())?;
     for name in types {
-        recs.push(read_one(&mut ctx, name)?);
+        let (nodes, items) = (ctx.nodes + ctx.arrow_nodes, ctx.items);
+        let rec = read_one(&mut ctx, name)?;
+        // One record has at most 65,535 nodes and entries and one string, a few megabytes, so it is
+        // charged once it is read.
+        room.take_all::<Node3>(ctx.nodes + ctx.arrow_nodes - nodes)?;
+        room.take_all::<Prop>(ctx.items - items)?;
+        room.take_all::<u8>(held_bytes(&rec))?;
+        recs.push(rec);
     }
     Ok(recs)
+}
+
+/// The bytes that `rec` holds outside the record stream besides its nodes and entries: those of text
+/// and pictures, and what a gradient stop takes more than the [`Prop`] that every entry counts as.
+fn held_bytes(rec: &Rec) -> usize {
+    match rec {
+        Rec::Stops(stops) => stops.len() * (size_of::<(u32, f64)>() - size_of::<Prop>()),
+        Rec::Str(text) => text.len(),
+        Rec::LinkedFile { path, .. } => path.as_ref().map_or(0, String::len),
+        Rec::Data(piece) => piece.copied(),
+        _ => 0,
+    }
 }
 
 fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
@@ -496,7 +519,7 @@ fn take_items(x: &mut Ctx<'_, '_>, n: usize, what: &str) -> Result<(), Error> {
 fn read_props(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Prop>, Error> {
     take_items(x, n, "properties")?;
     let mut v = Vec::new();
-    v.try_reserve(n).map_err(|_| crate::entries())?;
+    v.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         let kind = x.c.u16()?;
         let id = x.c.u16()?;
@@ -510,7 +533,7 @@ fn read_pairs(x: &mut Ctx<'_, '_>, count: u16) -> Result<Vec<(u32, u32)>, Error>
     let n = usize::from(count);
     take_items(x, n, "properties")?;
     let mut v = Vec::new();
-    v.try_reserve(n).map_err(|_| crate::entries())?;
+    v.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         v.push((x.c.id()?, x.c.id()?));
     }
@@ -524,7 +547,7 @@ fn read_ids(x: &mut Ctx<'_, '_>, count: u16) -> Result<Vec<u32>, Error> {
     }
     take_items(x, n, "list")?;
     let mut v = Vec::new();
-    v.try_reserve(n).map_err(|_| crate::entries())?;
+    v.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         v.push(x.c.id()?);
     }
@@ -819,7 +842,7 @@ fn read_nodes(x: &mut Ctx<'_, '_>, count: u32) -> Result<Vec<Node3>, Error> {
 /// `n` path nodes. The caller has checked them against a limit, or drops them after its record.
 fn node_list(x: &mut Ctx<'_, '_>, n: usize) -> Result<Vec<Node3>, Error> {
     let mut nodes = Vec::new();
-    nodes.try_reserve(n).map_err(|_| Error::new("the FreeHand file claims more path nodes than can be read"))?;
+    nodes.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         x.c.skip(3)?;
         let ax = x.c.fixed()?;
@@ -960,7 +983,7 @@ fn line_pat(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let n = usize::from(count);
     take_items(x, n, "dash pattern")?;
     let mut lens = Vec::new();
-    lens.try_reserve(n).map_err(|_| crate::entries())?;
+    lens.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         lens.push(x.c.fixed()?);
     }
@@ -1051,7 +1074,7 @@ fn stops(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let n = usize::from(count);
     take_items(x, n, "gradient stops")?;
     let mut v = Vec::new();
-    v.try_reserve(n).map_err(|_| crate::entries())?;
+    v.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         let color = x.c.id()?;
         let pos = x.c.fixed()?;
@@ -1245,7 +1268,7 @@ fn paragraph(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let n = usize::from(count);
     take_items(x, n, "text runs")?;
     let mut runs = Vec::new();
-    runs.try_reserve(n).map_err(|_| crate::entries())?;
+    runs.try_reserve(n).map_err(|_| crate::no_memory())?;
     for _ in 0..n {
         let start = x.c.u16()?;
         let style = x.c.id()?;
@@ -2000,13 +2023,32 @@ mod tests {
     fn mx_fill_markers_leave_their_holders_and_next_record_aligned() {
         let types = ["CharacterFill", "AttributeHolder", "ContentFill", "AttributeHolder", "AttributeHolder"].map(std::rc::Rc::<str>::from);
         let mut cursor = Cur::new(&[0, 0, 0, 1, 0, 0, 0, 3, 0, 2, 0, 4]);
-        let records = parse(&mut cursor, &types, 11, &Limits::default()).unwrap();
+        let limits = Limits::default();
+        let records = parse(&mut cursor, &types, 11, &limits, Room::new(&limits)).unwrap();
         assert!(matches!(
             records.as_slice(),
             [Rec::None, Rec::Holder { parent: 0, value: 1 }, Rec::None, Rec::Holder { parent: 0, value: 3 }, Rec::Holder { parent: 2, value: 4 }]
         ));
         assert_eq!(cursor.remaining(), 0);
     }
+    /// The stops of a gradient are charged for the bytes they take, which is more than a property does.
+    #[test]
+    fn gradient_stops_are_charged_for_their_size() {
+        // Three stops: a color id, a position and four unread bytes each.
+        let mut bytes = vec![0, 3, 0, 0];
+        bytes.extend([0; 3 * (2 + 4 + 4)]);
+        let types = [std::rc::Rc::<str>::from("MultiColorList")];
+        let needed = (size_of::<Rec>() + 3 * size_of::<(u32, f64)>()) as u64;
+        let read = |unasked| {
+            let limits = Limits { unasked, more_memory: |_| false, ..Limits::default() };
+            parse(&mut Cur::new(&bytes), &types, 11, &limits, Room::new(&limits)).map(|records| match records.as_slice() {
+                [Rec::Stops(stops)] => stops.len(),
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!((read(needed), read(needed - 1)), (Ok(3), Err(crate::no_memory())));
+    }
+
     #[test]
     fn text_payload_limit_preserves_the_next_record_when_accepted() {
         let bytes = [0, 2, 0, 4, 0, 65, 0, 66, 0, 67, 0, 68, 0, 0, 0, 7];

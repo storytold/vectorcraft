@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
-use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
+use super::envelope::{CornerAxes, EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
     Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
@@ -28,6 +28,10 @@ pub struct MeshPoint {
     /// Tint of the linked swatch (0..1; 1 without a link), as on a solid paint.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub tint: f32,
+    /// The inks mixed into the color ([`crate::symbol_overrides::with_source_inks`]). Export
+    /// diagnostics use them; documents do not save them.
+    #[serde(skip)]
+    pub source_inks: crate::PaintSources,
 }
 
 type CornerColor<'a> = (Color, Option<&'a str>, f32);
@@ -39,7 +43,7 @@ fn is_one(t: &f32) -> bool {
 impl MeshPoint {
     /// A point at `p` of `color`, not linked to a swatch.
     pub fn new(p: Point, color: Color, opacity: f32, handles: [Vec2; 4]) -> Self {
-        Self { p, color, opacity, handles, swatch: None, tint: 1.0 }
+        Self { p, color, opacity, handles, swatch: None, tint: 1.0, source_inks: None }
     }
     /// The point's colour and swatch link as a solid paint.
     pub fn paint(&self) -> Paint {
@@ -52,6 +56,14 @@ impl MeshPoint {
             self.color = *color;
             self.swatch = swatch.clone();
             self.tint = if swatch.is_some() { *tint } else { 1.0 };
+            self.source_inks = None;
+        }
+    }
+    /// The inks that the point shows, each with the swatch it prints above a tint of 0.
+    pub(crate) fn inks(&self) -> Vec<(Color, Option<String>)> {
+        match self.source_inks.as_deref() {
+            Some(inks) => inks.clone(),
+            None => vec![(self.color, self.swatch.clone().filter(|_| self.tint > 0.0))],
         }
     }
 }
@@ -220,12 +232,26 @@ impl Coons {
         Self::top_object(path, corners).map(|(patch, _)| patch)
     }
 
-    /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
+    /// [`Self::from_top_object`] as it is in the axes `frame` (a linear map to the document), where
+    /// corners are found too ([`super::CornerAxes::frame`]). `None`: in the page's axes.
+    pub fn from_top_object_in(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<Self> {
+        let Some(frame) = frame else { return Self::from_top_object(path, corners) };
+        let mut c = Self::from_top_object(&path.transformed(frame.inverse()), corners)?;
+        for p in [&mut c.top, &mut c.right, &mut c.bottom, &mut c.left].into_iter().flatten() {
+            *p = frame * *p;
+        }
+        Some(c)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object_in`] lie on, as a saved file would give
     /// them: `corners` when they fit the outline, else those found from it. The patch is the same
     /// with them. `None` when a corner lies between two anchors, two corners share one, the found
     /// corners don't run in the patch's direction, or the outline has too few points to have corners.
-    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
-        Self::top_object(path, corners)?.1
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>, frame: Option<Affine>) -> Option<[u32; 4]> {
+        match frame {
+            Some(frame) => Self::top_object(&path.transformed(frame.inverse()), corners)?.1,
+            None => Self::top_object(path, corners)?.1,
+        }
     }
 
     /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
@@ -1400,6 +1426,20 @@ impl GradientMesh {
             .to_point()
     }
 
+    /// How much patch (r, c) spreads its local (u, v) out there, as an area with a sign (the
+    /// determinant of the derivative of [`Self::eval`]). The sign changes where the patch turns over.
+    pub(crate) fn turn_at(&self, (r, c): (usize, usize), u: f64, v: f64) -> f64 {
+        use craft_geom::kurbo::ParamCurveDeriv;
+        let (rows, cols) = ([self.edge_u(r, c), self.edge_u(r + 1, c)], [self.edge_v(r, c), self.edge_v(r, c + 1)]);
+        // The derivative at `t` along the edges `with`, `s` of the way from the first to the second.
+        // The edges `across` join their starts and their ends.
+        let along = |with: [CubicBez; 2], across: [CubicBez; 2], t: f64, s: f64| {
+            let [near, far] = with.map(|edge| edge.deriv().eval(t).to_vec2() - (edge.p3 - edge.p0));
+            (1.0 - s) * near + s * far + (across[1].eval(s) - across[0].eval(s))
+        };
+        along(rows, cols, u, v).cross(along(cols, rows, v, u))
+    }
+
     /// Returns the bilinear color and opacity of patch (r, c) at local (u, v).
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper
@@ -2130,11 +2170,13 @@ pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate:
     measure(&doc.symbol_boxes())
 }
 
-/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
-/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// Whether `n` holds an envelope that can draw past its surface: one around a symbol instance or with a
+/// box moved against its content ([`super::EnvelopeOptions::bounds_shift`]), also in the art of the
+/// symbols it shows. The symbols in `seen` have been checked. A symbol that is measured by a square
 /// ([`crate::SymbolBoxes::depth`]) has no art to bend.
 fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
     match &n.kind {
+        NodeKind::Envelope { options, .. } if options.bounds_shift != [0.0; 4] => true,
         NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
         NodeKind::SymbolInstance { symbol, .. } => {
             let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };
@@ -2192,8 +2234,10 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
-    catmull(a, b, c, d, fv).to_point()
+    // One patch runs straight from side to side. As a cubic it would lose digits far past its ends.
+    let along = |count: usize, [a, b, c, d]: [Vec2; 4], t: f64| if count == 1 { (1.0 - t) * b + t * c } else { catmull(a, b, c, d, t) };
+    let across = grid_neighbors(rows, cols, pts, ri, ci).map(|row| along(cols, row, fu));
+    along(rows, across, fv).to_point()
 }
 
 /// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top
@@ -2249,7 +2293,7 @@ pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -
             let (rows, cols) = (*rows as usize, *cols as usize);
             Box::new(move |u: f64, v: f64| grid_eval(rows, cols, points, u, v))
         }
-        EnvelopeKind::TopObject { path, corners } => match Coons::from_top_object(path, *corners) {
+        EnvelopeKind::TopObject { path, corners, axes } => match Coons::from_top_object_in(path, *corners, axes.and_then(CornerAxes::frame)) {
             Some(co) => Box::new(move |u: f64, v: f64| co.eval(u, v)),
             None => Box::new(flat),
         },

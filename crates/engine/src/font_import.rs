@@ -1,10 +1,12 @@
 use crate::cmd::{bad, fileio};
 use crate::font_export::{Features, KEY, artboard_to_font};
 use crate::font_letters::LetterArt;
+use crate::font_metadata::stored_fs_type;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_text::embed::stricter_fs_type;
 
 mod face;
 mod several;
@@ -13,6 +15,7 @@ mod source;
 #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
 #[path = "font_import/source_unavailable.rs"]
 mod source;
+mod vertical;
 mod woff2;
 
 use face::{NO_FACE, STANDALONE};
@@ -36,7 +39,7 @@ const COVERAGE_CMD: &str = "document.fontFileCoverage";
 const NAMED: &str = "Choose glyphs by name only from a UFO font source.";
 /// What an import of a TrueType or OpenType face leaves out.
 const FACE_LIMITATIONS: &str =
-    "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
+    "The drawing contains selected outlines with their horizontal and vertical metrics. Import omits layout rules, color layers and variable axes.";
 
 /// A font file or folder that was read for an outline import. Browsing uses the contents that were read once. An import
 /// reads a font with a path there again, and any other font uses the same bytes.
@@ -441,7 +444,6 @@ impl GlyphSheet {
     }
 
     /// Places an outline in font units on the artboard at `rect`, moved `shift` units sideways.
-    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
     fn font_to_artboard(&self, rect: Rect, shift: f64) -> Affine {
         Affine::new([1., 0., 0., -1., rect.x0 + shift, rect.y0 + f64::from(self.baseline)])
     }
@@ -562,6 +564,13 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
+    fn fs_type(&self) -> u16 {
+        match self {
+            Self::Face(part) => part.fs_type,
+            Self::Source(part) => part.fs_type(),
+        }
+    }
+
     fn heights(&self) -> Vec<(f64, f64)> {
         match self {
             Self::Face(part) => part.heights().collect(),
@@ -603,13 +612,24 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     // The TrueType bearings of a drawing are for a drawing with TrueType outlines only.
     let true_type = parts.iter().all(|(_, part)| matches!(part, Part::Face(part) if part.true_type));
     let mut features = Features { true_type_bearings: Some(true_type), components: rules, ..Features::default() };
+    let mut vertical = vertical::Import::default();
+    let vertical_lines = parts.iter().find_map(|(number, part)| {
+        let lines = match part {
+            Part::Face(part) => part.vertical_lines,
+            Part::Source(part) => part.vertical_lines(),
+        };
+        Some((*number, lines?))
+    });
     for number in order {
         let Some((_, part)) = parts.iter_mut().find(|(other, _)| other == number) else { continue };
         let placed = match part {
-            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics),
-            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics),
+            Part::Face(part) => part.place(&mut sheet, true_type, &mut features.glyph_metrics, &mut vertical),
+            Part::Source(part) => part.place(&mut sheet, &mut features.glyph_metrics, &mut vertical),
         };
         placed.map_err(|error| (Some(*number), error))?;
+    }
+    if let Some((number, (line_gap, space))) = vertical_lines {
+        vertical.set_lines(line_gap, space).map_err(|error| (Some(number), error))?;
     }
     let mut pairs = String::new();
     for (number, part) in &parts {
@@ -620,7 +640,22 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     if let Some((_, Part::Source(first))) = parts.first() {
         first.describe(&mut features, baseline);
     }
+    // Glyphs of several fonts make one font, so the restriction of each of them applies to it.
+    let fs_type = parts.iter().map(|(_, part)| Some(part.fs_type())).reduce(stricter_fs_type).flatten().unwrap_or_default();
+    features.metadata.fs_type = stored_fs_type(fs_type);
     let mut doc = sheet.doc;
+    let composed = if vertical.has_composed_glyphs() {
+        let margin = crate::font_export::default_margin();
+        let mut letters = crate::font_export::collect_with_metrics(&doc, "", baseline, false, margin, &features, "otf").map_err(all)?;
+        features.apply(&mut letters).map_err(all)?;
+        Some(letters)
+    } else {
+        None
+    };
+    features.vertical_writing = vertical.settings(baseline, composed.as_ref()).map_err(|(ch, error)| {
+        let font = fonts.iter().find(|(_, _, selection)| selection.characters.contains(ch)).map(|(number, _, _)| *number);
+        (font, error)
+    })?;
     let mut settings = json!({"family": family, "baseline": baseline});
     if parts.iter().any(|(_, part)| matches!(part, Part::Source(_))) {
         let letters = crate::font_export::validated_draft_letters(&doc, "", baseline, false, &features).map_err(all)?;
@@ -629,6 +664,7 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     }
     settings["features"] = json!(features);
     doc.unknown.insert(KEY.into(), settings);
+    doc.recenter_canvas();
     Ok(doc)
 }
 
@@ -636,10 +672,15 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
 fn limitations<'a>(fonts: impl Iterator<Item = &'a Font<'a>>) -> String {
     let (faces, sources): (Vec<_>, Vec<_>) = fonts.partition(|font| matches!(font, Font::Face(_)));
     match (faces.is_empty(), sources.is_empty()) {
-        (false, false) => format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS),
+        (false, false) => mixed_import_warning(),
         (true, _) => source::LIMITATIONS.into(),
         (false, true) => FACE_LIMITATIONS.into(),
     }
+}
+
+/// The warning of an import that takes glyphs from both font files and UFO sources.
+pub fn mixed_import_warning() -> String {
+    format!("{FACE_LIMITATIONS} {}", source::LIMITATIONS)
 }
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
@@ -778,7 +819,7 @@ fn read_input(command: &str, fields: &Map<String, Value>) -> crate::Result<Vec<u
 mod tests {
     use super::face::Outline;
     use super::*;
-    use crate::font_export::{GlyphMetrics, Letters, collect, export};
+    use crate::font_export::{GlyphMetrics, Letters, LocalizedField, LocalizedName, collect, export};
     use skrifa::{
         FontRef, GlyphId, MetadataProvider,
         instance::{LocationRef, Size},
@@ -840,6 +881,63 @@ mod tests {
         let sources = json!([entry("Second.otf", &second, json!({})), entry("First.ttf", &first, json!({"characters": "B"}))]);
         session.execute(CMD, &json!({"sources": sources, "characters": "B"})).map_err(|error| error.to_string())?;
         assert_eq!(imported(&session)?.1[&'B'].advance, 150);
+        Ok(())
+    }
+
+    /// `font` with this `fsType`.
+    fn restricted(mut font: Vec<u8>, fs_type: u16) -> Result<Vec<u8>, String> {
+        let table = FontRef::new(&font).map_err(|error| error.to_string())?.data_for_tag(skrifa::Tag::new(b"OS/2")).ok_or("Missing OS/2 table")?;
+        let table = table.as_bytes().to_vec();
+        let at = font.windows(table.len()).position(|bytes| bytes == table).ok_or("Missing OS/2 table")?;
+        font[at + 8..at + 10].copy_from_slice(&fs_type.to_be_bytes());
+        Ok(font)
+    }
+
+    fn fs_type(font: &[u8]) -> Result<u16, String> {
+        Ok(FontRef::new(font).and_then(|font| font.os2()).map_err(|error| error.to_string())?.fs_type())
+    }
+
+    /// An export of imported glyphs has the restriction of their font. With several fonts, the strictest one counts.
+    #[test]
+    fn an_import_keeps_the_embedding_restriction_of_its_fonts() -> Result<(), String> {
+        let font = |family, characters, fs_type| restricted(boxes(family, characters, [0., 100., 500.], "ttf")?, fs_type);
+        // Two levels at once stand for the less strict one, and the reserved bits 0 and 4 say nothing.
+        for (stored, kept) in [(0, 0), (0x2, 0x2), (0x104, 0x104), (0x208, 0x208), (0x6, 0x4), (0x11, 0)] {
+            let doc = import(&font("Free", "A", stored)?, "A")?;
+            for format in ["ttf", "otf"] {
+                assert_eq!(fs_type(&crate::font_export::export_saved(&doc, format)?)?, kept, "{format} {stored:#x}");
+            }
+        }
+        // The table of some old fonts ends before the last fields of its first version.
+        let mut short = font("Short", "A", 0x2)?;
+        let row = short.windows(4).position(|tag| tag == b"OS/2").ok_or("Missing OS/2 table")?;
+        short[row + 12..row + 16].copy_from_slice(&68_u32.to_be_bytes());
+        assert_eq!(fs_type(&crate::font_export::export_saved(&import(&short, "A")?, "ttf")?)?, 0x2);
+        for (first, second, kept) in [(0, 0x4, 0x4), (0x8, 0x2, 0x2), (0x104, 0x8, 0x104), (0x8, 0x200, 0x208)] {
+            let mut session = crate::Session::new();
+            let sources =
+                json!([entry("First.ttf", &font("First", "A", first)?, json!({})), entry("Second.ttf", &font("Second", "B", second)?, json!({}))]);
+            session.execute(CMD, &json!({"sources": sources, "characters": "AB"})).map_err(|error| error.to_string())?;
+            let doc = &session.doc().map_err(|error| error.to_string())?.doc;
+            assert_eq!(fs_type(&crate::font_export::export_saved(doc, "ttf")?)?, kept, "{first:#x} {second:#x}");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    #[test]
+    fn an_import_combines_embedding_restrictions_from_a_binary_font_and_a_source() -> Result<(), String> {
+        let ttf = restricted(boxes("First", "A", [0., 100., 500.], "ttf")?, 0x4)?;
+        let mut letters = Letters::from([('B', (Rect::new(0., 0., 100., 500.).to_path(0.1), 150))]);
+        let mut features = Features::default();
+        features.metadata.fs_type = 0x108;
+        features.apply(&mut letters)?;
+        let ufoz = export(&letters, "Second", "", "ufoz")?;
+        let sources = [entry("First.ttf", &ttf, json!({})), entry("Second.ufoz", &ufoz, json!({}))];
+        let mut session = crate::Session::new();
+        session.execute(CMD, &json!({"sources": sources, "characters": "AB"})).map_err(|error| error.to_string())?;
+        let doc = &session.doc().map_err(|error| error.to_string())?.doc;
+        assert_eq!(fs_type(&crate::font_export::export_saved(doc, "ttf")?)?, 0x104);
         Ok(())
     }
 
@@ -970,6 +1068,45 @@ mod tests {
         assert!(font.picture(0, &FontGlyph::Character('A')).is_some());
         assert!(font.picture(0, &FontGlyph::Character(' ')).is_none());
         assert!(font.picture(0, &FontGlyph::Named("A".into())).is_none());
+        Ok(())
+    }
+
+    /// A German name comes before the US English one in a font file, and an Esperanto one needs a table with language tags.
+    #[test]
+    fn an_import_takes_the_us_english_family_of_a_font_with_localized_names() -> Result<(), String> {
+        for language in ["de-DE", "eo"] {
+            let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+            let mut features = Features::default();
+            let name = LocalizedName { language: language.into(), field: LocalizedField::Family, text: "Afiso".into() };
+            assert!(features.metadata.set_localized_name(name)?);
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf", "woff", "woff2"] {
+                let font = export(&letters, "Poster", "", format)?;
+                assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster", "{format} {language}");
+                let decoded = face::decoded(&font)?;
+                let decoded = FontRef::new(decoded.as_deref().unwrap_or(&font)).map_err(|error| error.to_string())?;
+                let localized = decoded.localized_strings(skrifa::string::StringId::FAMILY_NAME).find(|name| name.language() == Some(language));
+                assert_eq!(localized.map(|name| name.to_string()).as_deref(), Some("Afiso"), "{format} {language}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Half of a surrogate pair stands in the US English family name, so the readable German one is taken.
+    #[test]
+    fn an_import_passes_over_a_damaged_family_name() -> Result<(), String> {
+        let mut letters = Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]);
+        let mut features = Features::default();
+        let name = LocalizedName { language: "de-DE".into(), field: LocalizedField::Family, text: "Plakat".into() };
+        assert!(features.metadata.set_localized_name(name)?);
+        features.apply(&mut letters)?;
+        let mut font = export(&letters, "Poster", "", "ttf")?;
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Poster");
+        let family: Vec<u8> = "Poster".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        while let Some(at) = font.windows(family.len()).position(|bytes| bytes == family) {
+            font[at..at + 2].copy_from_slice(&[0xd8, 0]);
+        }
+        assert_eq!(import(&font, "A")?.unknown[KEY]["family"], "Plakat");
         Ok(())
     }
 
@@ -1284,6 +1421,26 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_degenerate_cff_contour_keeps_the_visible_ink_origin() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 200., 400.).to_path(0.1);
+        path.extend(BezPath::from_svg("M-100,100 L-100,300 Z").map_err(|error| error.to_string())?);
+        let source = export(&Letters::from([('A', (path, 520))]), "Contour Origin", "", "otf")?;
+        let face = ttf_parser::Face::parse(&source, 0).map_err(|error| error.to_string())?;
+        assert_eq!(face.glyph_hor_side_bearing(face.glyph_index('A').ok_or("Missing A")?), Some(-100));
+        let doc = import(&source, "A")?;
+        assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 0);
+        let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+        let mut letters = crate::font_export::collect_with_metrics(&doc, "", 800, false, 50, &features, "otf")?;
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Contour Origin", "", "otf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing exported A")?;
+        let bounds = face.glyph_bounding_box(id).ok_or("Missing exported outline")?;
+        assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (0, 200, Some(520)));
+        Ok(())
+    }
+
+    #[test]
     fn import_checks_the_same_contours_that_the_drawing_keeps() -> Result<(), String> {
         let mut visible = Rect::new(0., 0., 80., 120.).to_path(0.1);
         visible.extend(Rect::new(120., 0., 200., 120.).to_path(0.1).reverse_subpaths());
@@ -1475,6 +1632,20 @@ mod tests {
         let path = BezPath::from_svg(svg_path).map_err(|error| error.to_string())?;
         assert!((path.bounding_box().x0 + 72.0).abs() < 0.01);
         assert!((path.control_box().x0 + 96.0).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn import_recenters_drawing_area_on_glyph_artboards() -> std::result::Result<(), String> {
+        let path = BezPath::from_svg("M0,0 L200,0 L200,400 L0,400 Z").map_err(|error| error.to_string())?;
+        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let letters: [char; 26] = std::array::from_fn(|i| char::from(b'A' + i as u8));
+        let source = Letters::from(letters.map(|ch| (ch, (path.clone(), 600))));
+        let bytes = export(&source, "Recenter Proof", "", "otf")?;
+        let doc = import(&bytes, chars)?;
+        assert_eq!(doc.artboards.len(), chars.len());
+        assert_eq!(doc.canvas_center, Some(doc.artboards_center()));
+        assert!(doc.artboards.iter().all(|b| doc.artboard_fits_drawing_area(b.rect)));
         Ok(())
     }
 }

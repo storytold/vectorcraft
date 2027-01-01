@@ -112,8 +112,8 @@ fn a_marked_copy_that_clips_leaves_no_member_out() {
     let mut s = session();
     let g = clipped_pair(&mut s);
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let mask = doc.node_mut(g).unwrap().children_mut().unwrap().first_mut().unwrap();
-    std::sync::Arc::make_mut(mask).extras_mut().raised_copy = true;
+    let mask = doc.node(g).unwrap().clipping_path().unwrap().id;
+    doc.node_mut(mask).unwrap().extras_mut().raised_copy = true;
     select(&mut s, &[g]);
     let ps = pieces(&mut s, "object.pathfinder.divide");
     let total: f64 = ps.iter().map(area).sum();
@@ -312,12 +312,19 @@ fn a_clipping_path_that_clips_by_nothing_hides_the_members() {
     let mask = rect(&mut s, 300.0, 300.0, 300.0, 100.0, green());
     let g = clip(&mut s, &[m1, m2, mask]);
     s.edit("empty clipping path", |d, _| {
-        let empty = vectorcraft_doc::Node::group(d.alloc_id(), vec![]);
-        let NodeKind::Group { children, .. } = &mut d.node_mut(g).unwrap().kind else { panic!("not a group") };
-        children[0] = std::sync::Arc::new(empty);
+        let mut empty = vectorcraft_doc::Node::group(mask, vec![]);
+        empty.set_clipping_path(true);
+        let group = d.node_mut(g).unwrap();
+        let at = group.clipping_path_index().unwrap();
+        let NodeKind::Group { children, .. } = &mut group.kind else { panic!("not a group") };
+        children[at] = std::sync::Arc::new(empty);
         Ok(())
     })
     .unwrap();
+    let group = s.doc().unwrap().doc.node(g).unwrap();
+    assert!(group.clips(), "the fixture must keep its empty clipping path");
+    assert_eq!(group.clipping_path().unwrap().id, mask);
+    assert!(group.clipping_path().unwrap().geometric_bounds().is_none());
     select(&mut s, &[a, b, g]);
     let e = s.execute("object.pathfinder.intersect", &json!({})).unwrap_err().to_string();
     assert!(e.contains("empty result"), "not the squares' overlap: {e}");

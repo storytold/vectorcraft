@@ -1,7 +1,6 @@
 //! Document Health Check: the kinds of issue Artwork Cleanup looks for, and how each is fixed. A
 //! check runs a kind's fix on a copy of the document, so what a check finds is what Fix changes.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -9,7 +8,8 @@ use craft_geom::{PathData, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::live::generation_refusals;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatSpec, Selection};
+use vectorcraft_doc::repeater_template::template_name_in;
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Selection};
 
 use super::super::super::edit::outermost;
 use super::super::super::layer::{empty_artboards, remove_artboards};
@@ -109,7 +109,11 @@ impl Kind {
             Kind::TinyHandles => reshape(d, scope, |_, p| p.subpaths.iter_mut().map(|sp| po::retract_tiny_handles(sp, NEAR)).sum()),
             Kind::CollinearAnchors => renumber(d, sel, scope, |sp| po::remove_collinear_anchors_mapped(sp, COLLINEAR)),
             Kind::NearlyClosed => renumber(d, sel, scope, close_ends),
-            Kind::FilledOpenPaths => reshape(d, scope, close_filled),
+            // Closing a path whose fill Don't Fill Open Paths keeps from drawing would make it draw.
+            Kind::FilledOpenPaths => {
+                let hidden: HashSet<NodeId> = objects(d, scope).iter().map(|(n, _)| n.id).filter(|id| d.hides_open_fill_of(*id)).collect();
+                reshape(d, scope, |n, p| if hidden.contains(&n.id) { 0 } else { close_filled(n, p) })
+            }
             Kind::NearPoints => near_points(d, scope),
             Kind::EmptyArtboards => artboards(d, sel, scope),
             _ => restructure(d, scope, self),
@@ -157,17 +161,27 @@ fn is_repeater_boundary(cx: &Context, n: &Node) -> bool {
 /// places a source by its name and fits its box to the area
 /// ([`vectorcraft_doc::RepeatSpec::as_template_source`]). When `n` is a source, `left` has to be one
 /// source for the same area with the same box, and otherwise `left` can hold no source, also when
-/// another shape fills the area now. An object whose unwrapping changes the sources is not needless.
+/// another shape fills the area now. An object whose unwrapping changes the sources is not needless,
+/// and neither is one that has an area's name but no box to place ([`named_for_an_area`]).
 fn unwrapping_changes_sources(cx: &Context, n: &Node, left: &[Node]) -> bool {
     let Some(spec) = repeat_around(cx, n).filter(|spec| spec.template_layout()) else { return false };
     let source = |node: &Node| spec.as_template_source(&Arc::new(node.clone()), &cx.symbols);
     match (source(n), left) {
-        (None, left) => left.iter().any(|l| source(l).is_some()),
+        (None, left) => named_for_an_area(cx, spec, n) || left.iter().any(|l| source(l).is_some()),
         // The box is not known.
         (Some((_, None)), _) => true,
+        // The Repeater fits a clip group by its clipping path, which the art on its own would lose.
+        (Some(_), _) if matches!(n.kind, NodeKind::Group { clip: true, .. }) => true,
         (placed, [one]) => source(one) != placed,
         _ => true,
     }
+}
+
+/// Does `n` have the name of an area of `spec`, the Template Repeater around it?
+fn named_for_an_area(cx: &Context, spec: &RepeatSpec, n: &Node) -> bool {
+    let RepeatKind::Repeater(grid) = &spec.kind else { return false };
+    let Some(name) = template_name_in(n, Some(cx.d)) else { return false };
+    grid.template.as_deref().is_some_and(|t| t.areas().iter().any(|area| area.name == name))
 }
 
 fn is_guide_or_clip(n: &Node) -> bool {
@@ -195,6 +209,8 @@ fn off_artboards(cx: &Context, n: &Node) -> bool {
         && n.visual_bounds_with(&cx.symbols).is_some_and(off)
         && drawn_box(cx, n).is_none_or(off)
         && !holds_unmeasured_clip(cx, n)
+        // A painted clipping path's brush can reach past its plain stroke, onto an artboard.
+        && !vectorcraft_render::brush_art_meets_with(&cx.symbols, n, |b| !off(b) && cx.clip_brush_box(n, b).is_some_and(|clipped| !off(clipped)))
         && !refused_since(cx, refusals, n)
 }
 
@@ -211,7 +227,7 @@ fn restructure(d: &mut Document, scope: &mut Scope, kind: Kind) -> Result<Outcom
     for _ in 0..MAX_PASSES {
         let found: Vec<(NodeId, Vec<Node>)> = {
             let d: &Document = d;
-            let cx = Context { d, symbols: d.symbol_boxes(), unmeasured: RefCell::default(), refusals: generation_refusals() };
+            let cx = Context::new(d);
             let all: Vec<(NodeId, Vec<Node>)> =
                 objects(d, scope).into_iter().filter_map(|(n, pl)| Some((n.id, kind.replacement(&cx, n, pl)?))).collect();
             let keep: HashSet<NodeId> = outermost(d, all.iter().map(|(id, _)| *id).collect()).into_iter().collect();
@@ -241,7 +257,8 @@ fn close_ends(sp: &mut SubPath) -> Vec<Option<usize>> {
     to
 }
 
-/// Filled Open Paths: close the open subpaths of a path with a fill and no stroke.
+/// Filled Open Paths: close the open subpaths of a path with a fill and no stroke by the straight line
+/// that the fill already ends at.
 fn close_filled(n: &Node, p: &mut PathData) -> usize {
     let items = &n.appearance.items;
     let filled = items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()));
@@ -251,7 +268,7 @@ fn close_filled(n: &Node, p: &mut PathData) -> usize {
     }
     let mut count = 0;
     for sp in p.subpaths.iter_mut().filter(|sp| !sp.closed && sp.anchors.len() >= 2) {
-        sp.closed = true;
+        *sp = sp.closed_for_fill();
         count += 1;
     }
     count

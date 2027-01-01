@@ -5,7 +5,7 @@ arbitrary machine code and cannot work in the browser build. Instead, plug-ins a
 sandbox. One `.wasm` file works on macOS, Windows, Linux and the web. The design follows PhotoCraft's plug-in API (same
 sandbox, same manifest and parameter schema), extended for vector documents.
 
-There are five kinds of plug-in:
+There are seven kinds of plug-in:
 
 - **Object filters** read the selected paths and compound paths (geometry, fills, strokes, gradients, opacity)
   and return the objects to keep, change or add. A run is one undo step, and a run that changes nothing records
@@ -21,6 +21,8 @@ There are five kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
+- **Generators** draw art from their parameters and are given no objects of the document. The art goes into a generated
+  art object that keeps the parameters, so it can be drawn again with changed ones ([generators](#generators)).
 - **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
   opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
   one undo step ([panels](#panels)).
@@ -40,11 +42,11 @@ The existing plug-in interface includes dedicated dockable panels, native number
 
 | Command | Params | What it does |
 |---|---|---|
-| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
+| `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, tool?, toolGroup?, icon?, ownIcon?, cursor?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters) or [exporter](#heavy-exporters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `tool`, `toolGroup`, `icon`, `ownIcon` and `cursor` are a [tool](#tools)'s: `tool` is the id to choose it with (`tool.select`), and `ownIcon` is true when the plug-in [draws its icon itself](#a-tools-own-icon); `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
-| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) or [exporter](#heavy-exporters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
+| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli run` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). An `mcp` session without a window keeps an installed plug-in only for that session. A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) or [exporter](#heavy-exporters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in `vectorcraft-cli run` started with `--allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.capabilities` | `{}` | Reports supported manifest API levels, the WebAssembly ABI version, plug-in kinds, permission names, events and WebAssembly host imports. Works without an open document or an installed module. Use `plugin.inspect` to validate a specific module. A supported permission name does not grant that permission. |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` with optional `entry` and `archiveHash` for `.zip` archives, or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
@@ -106,14 +108,16 @@ importers that set `place`: when no built-in format reads the file, the first su
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
-File › Open. The visible layers' objects are placed in the open document as one group named after the file,
+File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
+the limit, and some larger files need `importer`
+([Reading a file in parts](#reading-a-file-in-parts-api-level-10)). The visible layers' objects are placed in the open document as one group named after the file,
 from the bottom layer to the top, in each layer's listed object order. Without layers, objects keep their returned
 order. The group uses the place, size or object `at`, `rect`, `replace` and `template` give, as one undo step;
 guides are left out, and the group's box is the bounds of what the
 other objects draw. The file is embedded whatever `link`
 says, as a format that can't be linked is, and the reply's `linked` is `false`. A decline, invalid output, a trap or
 Cancel places nothing and leaves the document and its undo steps as they were. An importer without `place` is not used
-by File › Place, and naming it is an error. A larger file is refused from its size. With `importer`, a `path` is refused
+by File › Place, and naming it is an error. A file over the limit is refused from its size. With `importer`, a `path` is refused
 before any of it is read and `dataBase64` before any of it is decoded. Without `importer`, the first 64 KiB of the file
 are read or decoded first to look for a built-in format. The web's File › Place reads the picked file in the browser
 before the 128 MiB limit applies. In the app, File › Place lists a placing importer's extensions under "All placeable
@@ -180,7 +184,7 @@ field for the plug-in.
 
 ### Generators
 
-A plug-in of kind `generator` draws art from its parameters alone. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
+A plug-in of kind `generator` draws art from its parameters and is given no objects of the document. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
 art was drawn with and the art itself, so the art can be drawn again when the parameters change.
 
 - **Menus.** Installed generators are listed under **Object › Plug-ins** with the filters. One without parameters
@@ -327,7 +331,7 @@ to be installed at once. When the desktop app starts, its window shows while the
 finish. Plug-in commands, commands that edit a document, exports, File › Open, control-channel requests and files
 opened at launch wait for them first; view commands and queries chosen from a menu do not. Until then a live effect
 whose plug-in is still loading is drawn as if it weren't there, and another window's `plugin.list` reports the folder
-as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli` and `plugin.reload` wait for
+as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli run` and `plugin.reload` wait for
 the loads before they go on. A module whose load panics is skipped with a log record and listed as one that
 [didn't load](#plug-ins-that-didnt-load), and the others install. So is a module whose read and load take 10 s or longer (VectorCraft's own limit), also one that would have
 finished later, such as a module on a slow network share. The launch marker names every module still loading, so when
@@ -474,9 +478,10 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 
 ### Tools
 
-A tool plug-in (`"kind": "tool"`, `"api": 8`) is a tool in the toolbar, and its answers can draw and change paths. It
+A tool plug-in (`"kind": "tool"`, `"api": 8`) is a tool in the toolbar, and its answers can draw and change paths. At
+`api` 10 they can also [move, turn, scale or shear the whole selection](#transforming-the-selection-api-level-10). It
 never runs a command, and it sees a press, a drag, a release, an arrow key or a double click only while it is chosen.
-A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
+With the permission `ui.hover` it also [follows the pointer](#hover-events-api-level-10) between presses. A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
 
 ```json
 {"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 8,
@@ -491,15 +496,17 @@ A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can'
 - `icon`: one of the app's icons: `wrench` (the default), `brush`, `circle`, `compass`, `diamond`, `droplet`, `flag`,
   `flame`, `gauge`, `grid`, `network`, `pencil`, `pentagon`, `ruler`, `scan`, `sparkles`, `spline`, `square`, `stamp`,
   `star`, `target`, `triangle`, `wand` or `zigzag`.
+- `iconSvg`: an icon the plug-in draws itself, shown in place of `icon` ([below](#a-tools-own-icon)).
 - `cursor`: the pointer over the canvas: `crosshair` (the default), `arrow`, `pen` or `move`.
-- `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer, and
-  `doc.write`, which lets it return `objects`. A tool without `doc.write` can only show guides. It may list no other
+- `permissions` (required): `ui.tool`, and any of `doc.read`, which hands the tool the objects near the pointer and at
+  `api` 10 the selection, `doc.write`, which lets it return `objects` and at `api` 10 a `transform`, and at `api` 10 `ui.hover`, which sends it
+  [hover events](#hover-events-api-level-10). A tool without `doc.write` can only show guides. It may list no other
   permission, so installing a tool always asks the user, as a [panel](#panels) does.
 
 **In the app.** The tool joins the end of its group in the toolbar, the All Tools drawer and Edit › Keyboard Shortcuts
-when the plug-in is installed, and leaves them when it is removed. Its name is followed by `(Plug-in)`. A toolbar
-without the group (Basic leaves some out) does not show it, and the All Tools drawer does. A toolbar the user edited is
-left as it is: the tool is dragged into it from the drawer, and keeps its place there while the plug-in is not
+when the plug-in is installed, and leaves them when it is removed. It shows the plug-in's name, followed by
+`(Plug-in)` only when a built-in tool has the same name. A toolbar without the group (Basic leaves some out) does not show it, and the
+All Tools drawer does. A toolbar the user edited is left as it is: the tool is dragged into it from the drawer, and keeps its place there while the plug-in is not
 installed. In Safe Mode no tool is listed. Double-clicking the tool opens a dialog with its `params`; the values stay
 its options, also after a restart. When another version of the plug-in is installed while the dialog is open, OK keeps
 the values of the parameters the new manifest still declares, brought into its ranges, and a parameter whose value it no
@@ -517,7 +524,8 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
 
 - `type`: `down` (a press), `drag` (the pointer moved or a modifier key changed with the button held), `key` (an arrow
   key was pressed with the button held), `up` (the release) or `doubleClick` (sent after the `down` and `up` of both
-  clicks). Moving without the button held sends nothing. A `doubleClick` is a gesture of one event.
+  clicks). Moving without the button held sends nothing, except to a tool with `ui.hover`
+  ([hover events](#hover-events-api-level-10)). A `doubleClick` is a gesture of one event.
 - `press` and `pos`: where the button was pressed and where the pointer is, in points, y down. They are the pointer's own
   position: nothing is snapped to guides, the grid or objects.
 - `modifiers`: `alt` is Option on macOS, and `cmd` is Command on macOS and Ctrl elsewhere. A press made with `cmd` held
@@ -533,6 +541,7 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
   segments picked then in `selected`. Hidden and locked objects, guides, clipping paths, objects on a locked artboard and, in isolation mode, objects outside the isolated one are left
   out. `objectsOmitted` is true when some did not fit the limits below; the topmost ones are kept, and the tool can't
   change the others. Without `doc.read` both keys are left out.
+- `selection`: with `doc.read` at `api` 10, [what is selected](#transforming-the-selection-api-level-10).
 
 **The answer.** Every key may be left out:
 
@@ -552,36 +561,192 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
   built-in drawing tools put them, Draw Behind and Draw Inside included. In a list that also changes an object, whatever
   the drawing mode, a new object goes just above the object listed before it, or just below the first changed one when it
   is listed ahead of it.
-- `guides`: lines shown over the art until the next answer, with at least two points each. They are not part of the
-  document.
+- `transform`: at `api` 10, a [transform of the selection](#transforming-the-selection-api-level-10) in place of
+  `objects`.
+- `guides`: lines shown over the art until the next answer or the end of the gesture, with at least two points each.
+  They are not part of the document.
 - `state`: kept for the next event. Left out, the last one is kept; `null` forgets it.
 - `error`: a message for the status bar. It takes the gesture back, as a failure does.
 
 **When a gesture ends with nothing.** Escape, choosing another tool, switching to another document or an edit made from
 elsewhere during the drag take the preview back and add no undo step. So does removing or replacing the plug-in during
 the drag. A trap, a limit, an answer that can't be read, an object the tool was not given or may no longer change, and
-`error` do the same and show why in the status bar, on the release too. After three failed gestures in a row the tool
-does not run again until it is chosen again or its plug-in is replaced.
+`error` do the same and show why in the status bar, on the release too. After three failures in a row (gestures and
+[hover events](#hover-events-api-level-10) together) the tool does not run again until it is chosen again or its plug-in
+is replaced. A gesture that succeeds starts the count again; a hover event that succeeds takes back only the failed
+hover events.
 
 **Limits.** These are VectorCraft's own values, for each event:
 
 | Limit | Value |
 |---|---|
-| Instructions | 20 M + 200 per input byte, for the module's start function, `vc_alloc` and `vc_run` together |
-| Wall clock | 200 ms |
+| Instructions | 20 M + 200 per input byte, for the module's start function, `vc_alloc` and `vc_run` together; 5 M + 200 per input byte for a [hover event](#hover-events-api-level-10) |
+| Wall clock | 200 ms; 50 ms for a hover event |
 | Linear memory | 64 MiB |
 | Answer | 1 MiB of JSON, 1,000 `objects`, 256 `guides` with 10,000 points together |
 | `state` | 64 KiB of JSON |
 | Options | 64 KiB of JSON; a manifest whose defaults take more is refused |
-| `objects` in the input | 64, with 64 KiB of JSON together |
+| `objects` in the input | 64, with 64 KiB of JSON together; the search for ones that fit ends after 16 whose JSON was written and is too large (an object with more anchors than could fit is skipped unwritten and doesn't count) |
+| `selection` in the input | 256 `objects` and 256 `anchors`, chosen from the first 200,000 anchors of the selection |
 
 **Automation.** `tool.select {"tool": "plugin.<id>"}` chooses the tool, `tool.setOption {"key": "params", "value":
 {"rays": 5}}` sets its options and keeps the ones not named (an unknown name or a value out of range is an error), and
 the same pointer events as for any tool draw with it ([`pointer_gesture`](mcp.md) over MCP). The journal records the
-objects a gesture returned, as `plugin.toolEdit {id, objects, select?}`, so replaying it runs no plug-in code.
+objects a gesture returned, as `plugin.toolEdit {id, objects, select?}`, or the transform it returned, as
+`object.transform`, so replaying it runs no plug-in code.
 `plugin.toolEdit` is refused for a plug-in that isn't an installed tool with `doc.write`.
 
 **On the web** a tool works the same way, under the same limits. Its events run on the page, not in a worker.
+
+#### A tool's own icon
+
+`iconSvg` (plug-in API level 10) is the text of a small SVG document. The tool shows it wherever it shows its icon: in
+the toolbar and its flyouts, the All Tools drawer, Edit › Keyboard Shortcuts, toolbars made with New Toolbar and the
+Command Palette.
+
+```json
+{"icon": "sparkles",
+ "iconSvg": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke-width='1.5'><circle cx='12' cy='12' r='9' stroke='currentColor'/><path d='M12 5v14M5 12h14' stroke='orange'/><circle cx='12' cy='12' r='2.5' fill='teal'/></svg>"}
+```
+
+`fill` and `stroke` take `none`, `currentColor` or one of seven names. `currentColor` is the ink of the app's own icons,
+and it is also the fill of a shape that names none. The drawing gives no color values: the app draws each name in one
+shade for each choice of User Interface › Brightness. Each shade has a contrast of at least 3:1 on the backgrounds the
+interface has at that brightness, so the shades for Medium Dark are pale.
+
+| Name | Dark | Medium Dark | Medium Light | Light |
+|---|---|---|---|---|
+| `red` | `#fea6a0` | `#fdc8c9` | `#ac011a` | `#ac011a` |
+| `orange` | `#fead55` | `#ffcd9c` | `#8d3d00` | `#a74a04` |
+| `yellow` | `#fdd506` | `#fdd506` | `#6b550a` | `#746b17` |
+| `green` | `#06da76` | `#1af486` | `#115702` | `#115702` |
+| `teal` | `#52f0fd` | `#52f0fd` | `#05605a` | `#0d736a` |
+| `blue` | `#82c5fd` | `#b3d9fe` | `#0256a9` | `#0256a9` |
+| `purple` | `#d0affe` | `#edc7ff` | `#90108b` | `#90108b` |
+
+Draw the main shape in `currentColor` and use `orange` and `blue` for accents. Keep `red` for errors and for tools that
+remove something.
+
+Do not tell two things apart by color alone. Some of the shades look alike to people with red-weak, green-weak or
+blue-weak color vision, and the pale ones are close to each other for everyone, so give the parts different shapes too.
+
+- Elements: `svg`, `g`, `path`, `rect`, `circle`, `ellipse`, `line`, `polyline` and `polygon`.
+- Attributes: the ones that give a shape's geometry, `transform`, `fill`, `fill-rule`, `stroke`, `stroke-width`,
+  `stroke-linecap`, `stroke-linejoin` and `stroke-miterlimit`. Numbers have no units. `width` and `height` on `svg` are
+  ignored: the icon has the size of the button.
+- `viewBox` is required and square, such as `0 0 24 24`.
+- Limits: 16 KiB of text, 64 elements nested at most 8 deep, and 2,000 line and curve segments.
+
+Anything else is refused when the plug-in is installed, and the error names it: scripts, links, images, text, styles,
+classes, gradients, filters, opacity, other colors, and a drawing with no shape whose bounds reach into its `viewBox`. A
+drawing that passes this check and still paints nothing there shows a placeholder square. A disabled tool's icon, and
+one on a solid accent fill, is drawn in one ink.
+
+A tool of any API level may give `iconSvg`. A version of VectorCraft from before API level 10 ignores the key and shows
+`icon`, so keep `"api": 8` and give both keys to support those versions. With `"api": 10` they refuse the plug-in.
+
+`ui.tool.list` and `plugin.list` give the tool's id, `plugin.<id>`, as the `icon` of a tool that draws its own, and
+`plugin.list` has `"ownIcon": true`.
+
+#### Transforming the selection (API level 10)
+
+A tool with `doc.write` whose manifest gives `"api": 10` can answer an event of a gesture with a matrix that the host
+applies to the whole selection, as the built-in transform tools do. This includes selected objects, the contents of
+selected groups, and selected ruler guides.
+
+```json
+{"transform": {"matrix": [0, 1, -1, 0, 200, 0], "copy": false}}
+```
+
+- `matrix`: `[a, b, c, d, e, f]` maps the point `(x, y)` to `(a·x + c·y + e, b·x + d·y + f)`, in the points of `press`
+  and `pos`, y down. It maps the selection as it was at the press, so each event's matrix replaces the one before. Its
+  numbers must be finite and within ±4,000,000, and its determinant `a·d − b·c` must be at least 1e-12 or at most
+  −1e-12. The matrix above turns the
+  selection by 90 degrees about (100, 100).
+- `copy`: `true` leaves the selection as it is and transforms a copy, which is then selected. The default is `false`.
+
+The document shows the transform as a preview. With Real-time Drawing off, the document changes only on release.
+An event without a `transform` takes the preview back. The transform returned for `up` or `doubleClick` is kept as one
+undo step named after the plug-in, and Object › Transform › Transform Again repeats it. A transform that changes
+nothing adds no undo step. An empty `objects` list is allowed with a `transform`. A nonempty `objects` list with a
+`transform` is an error, as is a `transform` in the answer to a hover event. For `transform`, `objects` and `guides`,
+`null` is the same as leaving the key out. The tool needs neither `doc.read` nor an object near the pointer.
+
+On a path with anchors picked by the Direct Selection tool, the transform moves those anchors. It also moves any other
+objects selected whole. With `copy` it copies the whole objects. The first `transform` of a gesture ends it with a
+message in the status bar when nothing is selected, when a selected object is locked, hidden, on a locked artboard or
+outside the isolated object, or when the selection changed since the press. These don't count toward the three failures
+in a row after which the tool stops. A transform that would move something past the edge of the canvas does count.
+
+With `doc.read`, `input` has `selection` in every event, hover events included:
+
+```json
+{"selection": {"count": 1, "guides": 0, "bounds": [10, 10, 90, 60],
+               "objects": [{"id": 12, "type": "group", "bounds": [10, 10, 90, 60]},
+                           {"id": 10, "type": "path", "bounds": [10, 10, 50, 60], "parent": 12},
+                           {"id": 11, "type": "image", "bounds": [60, 10, 90, 40], "parent": 12}],
+               "objectsOmitted": false,
+               "anchors": [{"id": 10, "p": [10, 10]}], "anchorsOmitted": false}}
+```
+
+- `count` is the number of selected objects, excluding objects inside another selected object.
+- `guides` is the number of selected ruler guides.
+- `bounds` is `[left, top, right, bottom]` for the picked anchors and the objects selected whole, measured without
+  strokes and effects. It is `null` when no objects are selected. Group and layer members hidden only by the view still
+  contribute to the box.
+- `objects` lists the selected objects and their drawn group and layer members level by level, with `parent` for the
+  containing group or layer. It skips members hidden by the view, such as hidden path guides or template layers.
+  `type` is `layer`, `group`, `path`, `compound`, `type`, `image`, `symbolInstance`, `blend`,
+  `envelope`, `mesh`, `repeat`, `placedDocument`, `intertwine` or `guide`. `objectsOmitted` is true when some did not fit
+  the [limits](#tools). These ids are for reading: only an object in the input's own `objects` can be changed by its id.
+- `anchors` supplies snap points from the drawn paths in the selection, including paths inside groups and compound
+  paths. It skips envelope contents and anchors hidden by a clipping mask inside the selection. It lists anchors within
+  8 times `tolerance` of the press or the pointer, nearest first. When a path is selected on its own inside an unselected
+  clipping group, its clipped-out anchors are included because the canvas marks all its points. `id` is the path or
+  compound path, and `p` is where the canvas shows the anchor. `anchorsOmitted` is true when there may be more.
+
+In a gesture, `selection` is as it was at the press; in a hover event it is as it is now.
+
+#### Hover events (API level 10)
+
+A tool whose `permissions` list `ui.hover` (`"api": 10`) is also called while no button is held, so that a tool made of
+separate clicks can move a guide with the pointer and mark the anchor the next click would take. Without `ui.hover`, a
+tool is never called for a move. `input` is:
+
+```json
+{"event": {"type": "hover", "pos": [150, 120],
+           "modifiers": {"shift": false, "alt": false, "cmd": false}, "tolerance": 4},
+ "state": {"pivot": [100, 100]}, "objects": [], "objectsOmitted": false}
+```
+
+- `type`: `hover` when the pointer moved, or when a modifier key or the view changed under it, and `hoverEnd` once when
+  the pointer leaves the canvas after a `hover`. A `hoverEnd` has the `pos`, `modifiers` and `tolerance` of that
+  `hover`. A tool chosen away or a press ends the hover without a `hoverEnd`.
+- `state` is what the last event of either sort kept, and what a hover event keeps goes to the next press.
+- `objects`: with `doc.read`, the objects near the pointer as a gesture gets them, as they are now, and
+  [`selection`](#transforming-the-selection-api-level-10) beside it.
+- `modifiers`: with `cmd` held, a press goes to a selection tool and not to the plug-in.
+
+The answer has `guides` and `state` only: an object in `objects` is an error, and so is a `transform`. A hover event adds no undo step and
+changes neither the document nor the selection. The guides show until the next answer, so an answer without `guides`
+clears them. To mark an anchor, return a short closed guide around it, sized by `tolerance`, which keeps it as large on
+the screen at every zoom:
+
+```json
+{"guides": [{"points": [[100, 100], [150, 120]], "dashed": true},
+            {"points": [[146, 116], [154, 116], [154, 124], [146, 124]], "closed": true}]}
+```
+
+The app sends at most one `hover` a frame, for the latest position, and none for a position it already sent. It sends
+none while a button is held or in Presentation Mode, which both clear the guides without a `hoverEnd`, over a panel, or
+while a menu or another popup is open in the canvas's window. When the pointer moves over the canvas with a popup open, the tool gets
+its `hoverEnd`; a popup counts from the frame after the one it opens in. A hover event has a smaller budget than the
+events of a gesture ([limits](#tools)). A failure, including an `error`, clears the guides and counts toward the three
+failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
+message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
+shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) outside a gesture is a hover,
+even in Presentation Mode or with a popup open. A `leave` event after the `move` sends the `hoverEnd`. In the desktop
+app's Presentation Mode, the next frame clears the guides without a `hoverEnd`.
 
 ## The sandbox
 
@@ -591,14 +756,15 @@ defaults):
 
 | Limit | Default | On violation |
 |---|---|---|
-| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
+| Host imports | none at API level 1; from level 2 on only the [host imports](#host-imports-api-level-2), and from level 8 on the one that reads [chosen files](#chosen-files-api-level-8), and from level 10 on the one that reads [the file being opened](#reading-a-file-in-parts-api-level-10): no WASI, file system, network, clock or randomness | module rejected at install, naming the import |
 | Module size | 32 MiB | rejected |
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
-| Import input | 128 MiB of the file (`vectorcraft_plugins::import::MAX_INPUT_BYTES`) | the file doesn't open; a larger file named by `path` is not read past that |
+| Import input | The limit is 128 MiB (`vectorcraft_plugins::import::MAX_INPUT_BYTES`). It does not apply to a file on disk that the importer [reads in parts](#reading-a-file-in-parts-api-level-10). | A file over the limit does not open. If it was given by `path`, the host reads at most 128 MiB of it. |
+| Import read | Each `vc_import_read` call can request up to 16 MiB. | A request over the limit returns `-3`. |
 | Call depth | 1,024 frames | trap |
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
@@ -650,10 +816,10 @@ how much there is only once the run has ended.
 
 - **Installing asks first.** Install Plug-in… and File › Open show what the filter asks for, with its ID and file
   SHA-256, and install it once the user clicks OK (see [Permissions](#permissions) for who can). `plugin.install` refuses it without `allowHeavy: true`,
-  and refuses `allowHeavy` from a request except in a session started with `vectorcraft-cli --allow-plugin-grants`
-  (`plugin.inspect` shows the budget beforehand). A filter kept in the `Plug-ins` folder was agreed to and is installed
-  again at startup. The Additional Plug-ins Folder skips heavy filters with a note in its report, since loading a folder
-  asks nobody.
+  and refuses `allowHeavy` from a request except in `vectorcraft-cli run` started with `--allow-plugin-grants`
+  (`plugin.inspect` shows the budget beforehand). The desktop app and `vectorcraft-cli run` keep an approved filter
+  in the `Plug-ins` folder and load it again at startup. The Additional Plug-ins Folder skips heavy filters with a note
+  in its report, since loading a folder asks nobody.
 - **It runs in the background.** Its dialog has no Preview. OK (or the menu item, without parameters) runs it on a
   thread of its own while editing goes on, shown in the status bar and, after a moment, in a progress window with
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
@@ -711,9 +877,10 @@ one worker for each check and each run (`vectorcraft_plugins::worker` describes 
   answer before the filter goes on. The calls and the output are one undo step. While it runs, every other command
   and edit is refused with "a plug-in is running: cancel it or wait for it to finish", and the progress window shows
   at once, with Cancel only. Cancel undoes the calls it made.
-- At most 4 workers run at once; a fifth check or run is refused with the same message. A worker that sends more than
-  8 messages between two frames (progress reports aside), a message the page can't read, or a message of another
-  version is terminated, and the run fails.
+- At most 4 workers run at once; a fifth check or run is refused with "too many plug-ins are running or being checked:
+  wait for one to finish". While a filter that calls commands runs, the message under **Command calls** shows instead.
+  A worker that sends more than 8 messages between two frames (progress reports aside), a
+  message the page can't read, or a message of another version is terminated, and the run fails.
 - Other plug-in runs still run on the page: live effects, exporters, importers, [tools](#tools), and `plugin.run`,
   `plugin.inspect`, `plugin.install` and plug-in commands that automation runs as commands, which return their result when they end.
 
@@ -738,6 +905,7 @@ capability model proposed for PhotoCraft plug-ins
 | `events` | all but tool | Run on its own when the selection, a document or a layer changes, for the `events` it names ([events](#events-api-level-2)). Needs `api` 2. |
 | `ui.panel` | panel | Show a panel of its own in Window › Plug-ins ([panels](#panels)). |
 | `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 8. |
+| `ui.hover` | tool | Follow the pointer over the canvas while its tool is chosen, also with no button held ([hover events](#hover-events-api-level-10)). Needs `api` 10. |
 | `files.read` | filter, effect with `commands` | Read the files a person chooses for a run in its dialog, for that run only ([chosen files](#chosen-files-api-level-8)). Needs `api` 8 and a parameter of type `file`. |
 
 - A manifest without `permissions` gets the ones its kind implies, as plug-ins did before the key existed: a filter
@@ -750,7 +918,7 @@ capability model proposed for PhotoCraft plug-ins
   `state`, which only its commands use. A filter may list any of its three, and `commands` with a `commandAllowlist`.
   A panel always lists `permissions`, with `ui.panel`, and may add `doc.read`, `state` and `commands` with a
   `commandAllowlist`, so installing a panel asks as installing any plug-in that lists permissions does.
-  A tool always lists `permissions` too, with `ui.tool`, and may add `doc.read` and `doc.write` only.
+  A tool always lists `permissions` too, with `ui.tool`, and may add `doc.read`, `doc.write` and `ui.hover` only.
   Any other kind may add `progress`, `settings`, `cache` and `events`, which no kind implies. A filter, and an effect
   with commands, may add `files.read`, which no kind implies either. An unknown name, a name listed twice, a name that
   doesn't apply to the kind, more than 16 names, `progress`, `settings`, `cache`, `commands` or `events` with an `api`
@@ -777,12 +945,12 @@ capability model proposed for PhotoCraft plug-ins
   needs no approval still installs at once from any request. This is VectorCraft's own rule.
 - `plugin.install` refuses the module, naming the permissions it needs, unless this module already has a recorded grant
   (`plugin.inspect`'s `needsApproval` tells it beforehand). A request's `grant` is refused too: `plugin.install` takes
-  it only with the approval the dialog gives. A `vectorcraft-cli mcp` or `run` started with `--allow-plugin-grants`
+  it only with the approval the dialog gives. A `vectorcraft-cli run` started with `--allow-plugin-grants`
   takes `grant` and `allowHeavy` from any request; only the person starting the process can set that flag, and it
-  doesn't apply to a running app. `mcp` refuses the flag together with `--automation-read-root` or
-  `--automation-write-root`: a server confined to folders has no plug-in store, so it reads no `grants.json`, and a
-  module that lists permissions or asks for a heavy budget does not install there. Without the flag, MCP in headless
-  mode and the CLI install a module that lists permissions only when its hash is recorded in the shared `grants.json`.
+  doesn't apply to a running app. `mcp` doesn't take the flag: without a window, its server is confined to folders and
+  has no plug-in store, so it reads no `grants.json`, and a
+  module that lists permissions or asks for a heavy budget does not install there. Without the flag, `run`
+  installs a module that lists permissions only when its hash is recorded in the shared `grants.json`.
   A person's approval in the desktop app records it, and so does a `grant` accepted under `--allow-plugin-grants`. A
   recorded grant counts as approved in later sessions without the flag and in the desktop app. With
   `VECTORCRAFT_NO_PREFS` set there is no store, and a `grant` accepted under the flag lasts for that session only.
@@ -824,7 +992,7 @@ capability model proposed for PhotoCraft plug-ins
   if the other plug-in would need `replace: true` or the changed grant no longer approves the module. A
   `plugin.remove` in another session waits until the install has written the `Plug-ins` folder, and then removes the
   module and its grant. Loading the `Plug-ins` folder or a plug-ins folder in another session waits for it too.
-  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli` beside the app, waits as well: each
+  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli run` beside the app, waits as well: each
   window or process locks `disabled.lock` in the folder while it reads and changes the stored modules, `grants.json`,
   `disabled.json` and the plug-ins' settings and caches. An install therefore keeps a module with its own grant, and a
   grant or setting written in one process does not undo one written in another. When `disabled.lock` can't be
@@ -845,7 +1013,7 @@ capability model proposed for PhotoCraft plug-ins
   stops counting in either of these cases
   does not count for any session in the same process that uses the same `Plug-ins` folder, by any path to it, until
   `grants.json` can be written for that plug-in, as when the plug-in is granted again. Another process on the same
-  folder, for example `vectorcraft-cli` beside the app, still reads `grants.json` as it is written. A grant for the
+  folder, for example `vectorcraft-cli run` beside the app, still reads `grants.json` as it is written. A grant for the
   same id kept in another `Plug-ins` folder counts. In Safe Mode, and for a stored module that the user disabled,
   VectorCraft does not read the module, and `grants.json` keeps the grant for its id. The Additional Plug-ins Folder
   and `plugin.reload` do not change the `Plug-ins` folder: when they leave a module that lists no permissions under an
@@ -870,7 +1038,10 @@ capability model proposed for PhotoCraft plug-ins
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; `7`, which adds
   filter and command [input scopes](#input); `8`, which adds [tools](#tools) and [chosen files](#chosen-files-api-level-8);
-  and `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs). A higher level is
+  `9`, which adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs); and `10`, which adds a
+  tool's [hover events](#hover-events-api-level-10), its [transform of the
+  selection](#transforming-the-selection-api-level-10) and [its own icon](#a-tools-own-icon), and an importer's
+  [`readsParts`](#reading-a-file-in-parts-api-level-10). A higher level is
   refused. `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -898,6 +1069,8 @@ Drawing evaluates effects often, so live-effect results are cached by plug-in in
 geometry, fill rule, reference box and the paints the effect is given: a plug-in runs again only when one of them
 changes. Failures are cached too. The swatches and patterns a painted result names are checked against the document
 each time it is drawn, and a paint linked to a global swatch is drawn in that swatch's current color at its own tint.
+A gradient stop with process `plates` is drawn in the color of the spot ink and the plates together. When the effect was
+given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color.
 
 #### Grants file integrity
 
@@ -954,9 +1127,13 @@ store can't raise the generation, VectorCraft logs a warning.
 When the key store can't be reached (it is locked, or a headless Linux session has no Secret Service), no
 `grants.json` grants anything and VectorCraft writes none: an approval lasts for the session only, the module stored
 for the id is not replaced, and `plugin.remove` of a plug-in returns an error and leaves the plug-in installed, as for a
-grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in.
-`plugin.remove` of an id that isn't installed deletes the module stored for it that didn't load, such as one an
-earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
+grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in, when
+the plug-in lists no permissions, and when its module is stored but isn't installed. The error says why the key store
+can't be used. Start or unlock the key store and run `plugin.remove` again. To keep the plug-in from loading at the next
+launch without a key store, run `plugin.setEnabled` with `"enabled": false`; it returns `"saved": true` when the choice
+is stored.
+While the key store can be reached, `plugin.remove` of an id that isn't installed deletes the module stored for it that
+didn't load, such as one an earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
 MAC does not protect against another program running as the same user, which can read the key from the key store or
 change VectorCraft itself.
 
@@ -1078,7 +1255,7 @@ the run waits for it. A live effect runs while the art draws, so keep the entrie
   automatic eviction: a write past a cap fails with `-4`, and the plug-in or the user clears entries. A cache write
   also fails with `-4` when the `cache` folder holds more than 8,192 items; clearing the cache removes every file in
   it.
-- The desktop app and `vectorcraft-cli` keep them in a folder named from the id under `storage/` in the `Plug-ins`
+- The desktop app and `vectorcraft-cli run` keep them in a folder named from the id under `storage/` in the `Plug-ins`
   folder (ids that differ only in case get two folders): `settings.json` and a `cache` folder with one file per entry,
   named by the host. A settings file that is too large or doesn't parse is moved to `settings.unreadable.json`,
   replacing an earlier one there, and the settings start empty. A link in that folder is refused (`-5`). Writes go to a
@@ -1169,6 +1346,39 @@ answering, ends only once the system answers.
   list `files.read`. In Safe Mode no plug-in runs.
 - No plug-in can use the network. If a later API level adds network access, `files.read` together with it needs a
   security review of its own, since such a plug-in could send what it reads elsewhere.
+
+### Reading a file in parts (API level 10)
+
+An importer whose manifest gives `"api": 10` and `"readsParts": true` is handed no bytes of the file being opened:
+`vc_run` gets an empty input (`input_len` is 0), `_context.size` holds the file's size in bytes, and the importer reads
+the ranges it needs with a host import from module `env`:
+
+| Import | Signature | What it does |
+|---|---|---|
+| `vc_import_read` | `(offset: i64, out: i32, out_cap: i32) -> i32` | copies the bytes from `offset` on of the file being opened into the `out_cap` bytes at `out`; returns how many it copied: `out_cap`, or fewer when the file ends first, `0` from its end on |
+
+- The module imports `vc_import_read` exactly when its manifest sets `readsParts`; otherwise it is refused when it is
+  installed. The import needs `import.read`, which every importer has, and no other permission.
+- A call returns `-1` outside `vc_run` (from the start function or `vc_alloc`), `-2` for a buffer outside the module's
+  memory, `-3` for an `out_cap` over 16 MiB, and `-4` for a negative offset. Such a call reads nothing.
+- A file that can't be read any further, such as one that changed on disk since it was opened, ends the run, and no
+  document opens and nothing is placed.
+- A read costs an instruction for each 64 bytes it copies. The time budget and Cancel are checked with each MiB. The run
+  gets instructions for the size of the file as any import does, counting at most 128 MiB of it.
+- In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk at any size.
+  Without a named importer, `document.open {"path"}` and File › Open also leave a file of at most 64 KiB on disk.
+  The first bytes already contain the whole file. Files over 64 KiB and up to 128 MiB are held in memory so the whole
+  file can be checked for a built-in format. Files over 128 MiB stay on disk when the first 64 KiB are enough to choose
+  the importer. The importer reads ranges the same way in either case.
+- In the desktop app, `file.place {"path", "importer"}` and File › Place with a named importer hold a file of up to
+  64 MiB in memory and leave a larger one on disk at any size. Without a named importer, a placed file of up to 128 MiB
+  is held in memory, and a larger one stays on disk by the rule for `document.open`.
+- A file given as data (`dataBase64`), or opened or placed in the web app, is held in memory, and the 128 MiB limit
+  applies to it. A script's `document.open` and `file.place` read no file over 128 MiB.
+- For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
+  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), starts
+  with `WL` and could be a legacy CDR drawing, or starts with escape sequences and printer job lines that take up all
+  of the 64 KiB and could come before an HP-GL plot.
 
 ### Command calls
 
@@ -1315,7 +1525,7 @@ or the document's contents.
   `"generator"` ([generators](#generators)), `"panel"` ([panels](#panels)) or `"tool"` ([tools](#tools)). Exporters,
   importers, generators, panels and tools came after the first ABI v1 hosts, which refuse the kind when the plug-in is
   installed. A panel or a tool can't be `heavy`, and lists `permissions`.
-- `toolGroup`, `icon` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
+- `toolGroup`, `icon`, `iconSvg` and `cursor` (tools only): where the tool goes and how it looks ([tools](#tools)).
 - `budget` (filters and exporters only): `"light"` (the default) or `"heavy"`, for work that takes minutes ([heavy
   filters](#heavy-filters), [heavy exporters](#heavy-exporters)). Hosts from before it ignore the key, so there the
   filter gets a light run's budget. Hosts from before heavy exporters refuse `"heavy"` on an exporter at install.
@@ -1367,6 +1577,9 @@ or the document's contents.
   refused when the plug-in is installed. It asks for no permission beyond `import.read`: the importer is given the file
   and its parameters alone, and the host places what it returns. Hosts from before the key ignore it, so there the
   importer opens its files and places none.
+- `readsParts` lets an importer at `api` 10 [read its file in parts](#reading-a-file-in-parts-api-level-10) when set
+  to `true`. The default is `false`, which gives the importer the whole file. The host accepts `false` on any kind and
+  API level. It refuses `true` on another kind or below `api` 10 and refuses values that are not booleans.
 - `commands` (filters and live effects; not heavy filters): up to 32 commands of the plug-in's own
   ([Commands](#commands)), each `{"id": "grow", "label": "Grow", "params"?: {…}, "menu"?: {…}}`. An `id` is 1–32
   characters from `a-z 0-9 _` that starts with a letter, and appears once. A `label` is 1–64 printable characters;
@@ -1400,7 +1613,7 @@ or the document's contents.
   `plugin.run` may be a color object as paints hold one or a hex string, and the plug-in always gets a color object, its
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
-  numbers differ from the hex) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
+  numbers differ from the hex, and the alpha part of `#rrggbbaa` is left out) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
   `color` refuse a manifest that uses it. A plug-in declares up to 256
   parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
   ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.
@@ -1516,6 +1729,7 @@ may write a newer one. Images of 8 KiB or more are listed in `images` with their
 data, which follows the JSON in a saved file; smaller ones keep their base64 `data`.
 
 An **importer** gets the bytes of the file being opened, as they are (not JSON), at most 128 MiB of them.
+An importer that sets `readsParts` gets no bytes and [reads the file in parts](#reading-a-file-in-parts-api-level-10).
 
 ```json
 {"objects": [
@@ -1546,8 +1760,11 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
   `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
   color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
   "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100, "midpoints"?: "Smooth"}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
-  "inward"|"outward"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors carry on past the ends
-  (`"Pad"`), and without `repeats` the stops run once. Colours are `{"model": "rgb", r, g, b}`,
+  "inward"|"outward", "corners"?: "sharp"}, "shape"?}`, `{"type": "pattern", "pattern", "xf"?}`. `shape` has the form of
+  `geom` and gives a radial, conic or diamond gradient without a `geom` its aspect ratio and focal point on each object
+  it fits; its vector is not used. Without `spread` the end colors
+  carry on past the ends (`"Pad"`), without `repeats` the stops run once, and without `corners` an outward contour
+  gradient goes round the corners of its shape. Colours are `{"model": "rgb", r, g, b}`,
   `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
 - `effects` (filters): the object's own effects in order, as its effect records: `id` (as `effect.list` lists it, or
   `plugin.<id>` for a live-effect plug-in), `params` and `visible`. Its fills' and strokes' own effects aren't listed.
@@ -1785,7 +2002,9 @@ with no file written, so an exporter that can estimate its own work declines wit
 before it starts instead. `fuel` is exact; how much work fits in `timeMs` depends on the computer. Hosts from before
 `fuel` and `timeMs` leave them out. An import's `_context` is `{"mode": "import", "extension": "plt", "name": "Poster",
 "fuel": 10000480000, "timeMs": 300000}`: the extension of the file being opened, its name without the extension, and
-the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. A
+the instructions and time the run may use, an import's budget plus 4,000 for each byte of the file, as for an export. An
+importer that sets `readsParts` is also given `size`, the size of the file in bytes, and its instructions count at most
+128 MiB of the file. A
 place's `_context` is the same with `"mode": "place"`; the importer is given nothing of the document the file is placed
 in.
 
@@ -1815,8 +2034,14 @@ For an **object filter**, the output is the new state of the input objects:
   objects' faces, reading or outlining an anchor of the art counting as 16. Building the solids and surfaces of the 3D
   effects one output adds may take 1,000,000,000 steps together: a face counts as 32, a point of an outline as 8, and an
   inflated shape takes about a million. The solid is built from the shape after the geometry effects listed before the 3D
-  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). An output past either limit is
-  refused and nothing changes. One effect alone has only the limits `effect.apply` has.
+  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). The visible 3D effects that an output
+  makes build again count toward both limits as well. They are the ones an object keeps when the output changes its path,
+  its text, the outline of its strokes, the kind of its paints, the effects before the 3D effect, or its opacity from or
+  to 0, and the ones of the groups and layers around changed, new and deleted objects. Another color, pattern or gradient
+  of the same kind counts only where a visible live-effect plug-in, which is given the paints, is on the object or on a
+  group or layer around it. An object is drawn without its kept 3D effect when the effect can't be built from the new
+  shape. An output past either limit is refused and nothing changes. One effect alone has only the limits `effect.apply`
+  has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.
@@ -2174,7 +2399,9 @@ take more than the 4 MiB the panel may keep, or with a quoted cell that isn't cl
 [`crates/plugins/tests/fixtures/example-tool`](../crates/plugins/tests/fixtures/example-tool) is a complete
 [tool](#tools), **Burst**: a drag from the center draws a burst of rays out to the pointer, Shift turns it by steps of
 45 degrees, the Up and Down arrow keys add and take away a ray during the drag, and dashed guides show the circles the
-rays reach. It lists `doc.write` and `ui.tool` only. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
+rays reach. With Alt held, the drag turns the selection about the press instead. With no button held, a small square
+marks the center a press would take. It lists `doc.write`, `ui.tool`
+and `ui.hover` only, and draws its own icon. `crates/plugins/tests/fixtures/example-tool/build.sh` builds it, File ›
 Open of the `.wasm` installs it, and the tool is then in the Rectangle tool's group. It is not a workspace member.
 
 ## JavaScript filters
@@ -2248,8 +2475,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 ## Not in v1
 
-- Tools that make or change type, images or symbol instances, that delete objects, or that follow the pointer with no
-  button held, a drawing surface a panel paints itself, and placed importer files that stay linked to their source
+- Tools that make or change type, images or symbol instances or that delete objects, a drawing surface a panel paints itself, and placed importer files that stay linked to their source
   file.
 - Writing files a person names, reading a folder they choose, and network access.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at

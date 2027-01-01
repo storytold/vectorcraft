@@ -5,7 +5,7 @@ pub use vectorcraft_ui_dialogs::{
     circle_options, live_paint_bucket, live_paint_selection, pathfinder_options, save_brush_library, save_style_library, save_swatch_library,
     save_symbol_library, symbol_delete, three_point_arc_options,
 };
-pub(crate) use vectorcraft_ui_dialogs::{simplify_slider, smooth_slider, tool_options};
+pub(crate) use vectorcraft_ui_dialogs::{set_rules, simplify_slider, smooth_slider, tool_options};
 
 pub mod action_batch {
     #[cfg(test)]
@@ -36,6 +36,7 @@ pub(crate) mod action_step;
 pub use vectorcraft_ui_dialogs::action_stop;
 pub use vectorcraft_ui_dialogs::action_studio_limit;
 pub(crate) use vectorcraft_ui_dialogs::actions;
+pub(crate) mod added_fonts;
 pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
@@ -128,6 +129,7 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
+mod offset_preview;
 pub(crate) mod effect_adjust {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;
@@ -216,6 +218,12 @@ pub mod graphic_style_options {
     #[cfg(test)]
     mod tests;
 }
+pub mod guide_grid {
+    pub use vectorcraft_ui_dialogs::guide_grid::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod halftone {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::halftone::testing::*;
@@ -271,6 +279,7 @@ pub mod live_paint_gaps {
 }
 pub mod missing_fonts;
 pub mod missing_links;
+pub mod mojikumi_sets;
 pub mod navigator_panel_options;
 pub mod new_brush;
 pub use vectorcraft_ui_dialogs::new_color_group;
@@ -295,6 +304,7 @@ pub(crate) mod option_form {
     pub(super) mod tests;
 }
 pub mod package;
+pub mod paired_pdf;
 pub mod para_style_options;
 pub(crate) mod path_ops;
 pub mod pdf_presets {
@@ -373,14 +383,7 @@ pub mod rename_artboards {
     #[cfg(test)]
     mod tests;
 }
-pub mod repeater_style {
-    #[cfg(test)]
-    pub(crate) use vectorcraft_ui_dialogs::repeater_style::testing::*;
-    pub use vectorcraft_ui_dialogs::repeater_style::*;
-
-    #[cfg(test)]
-    mod tests;
-}
+pub use vectorcraft_ui_dialogs::repeater_options;
 pub(crate) mod revolve {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::revolve::testing::*;
@@ -425,6 +428,7 @@ pub(crate) mod screen_formats {
 pub mod script_check;
 pub mod script_run;
 pub use vectorcraft_ui_dialogs::script_window;
+pub mod selection_tool_settings;
 pub mod select_by_path_options {
     pub use vectorcraft_ui_dialogs::select_by_path_options::*;
 
@@ -583,6 +587,8 @@ mod tests_export_selection;
 #[cfg(test)]
 mod tests_import_pdf;
 #[cfg(test)]
+mod tests_moved_path;
+#[cfg(test)]
 mod tests_package;
 #[cfg(test)]
 mod tests_plugin_export;
@@ -594,6 +600,8 @@ mod tests_plugin_import;
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
+#[cfg(test)]
+mod tests_tool_reset;
 
 #[cfg(test)]
 mod tests_custom_rows;
@@ -638,6 +646,9 @@ mod tests_modal;
 
 #[cfg(test)]
 mod tests_rectangular_grid;
+
+#[cfg(test)]
+mod tests_refused_values;
 
 #[cfg(test)]
 mod tests_shortcut_import;

@@ -126,7 +126,8 @@ fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
-/// check refuses writes none of them. A write that fails after that check leaves the files
+/// check refuses writes none of them, and so does another program's version of the document's own
+/// file among them ([`super::own_file::may_replace`]). A write that fails after that check leaves the files
 /// written before it, and so does the refusal of a path that has come to lead to a file in
 /// `lossy` (as in [`super::access::write_export_file`]).
 pub(super) fn write_encoded(
@@ -148,16 +149,21 @@ pub(super) fn write_encoded(
         let writes = planned_writes(&files, linked_at, lossy)?;
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for &(p, bytes, linked) in &writes {
+            for &(p, bytes, linked, _) in &writes {
                 let check = || super::access::may_write_file(p);
                 let checked = if linked { write_image_again(p, bytes, check) } else { check() };
                 checked?;
-                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
-                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
-                }
+                super::access::refuse_read_only(p)?;
+                // A path that leads to that file now is compared as that file until it is written.
+                super::own_file::may_replace(p)?;
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
+        }
+        // After the check above, which names two files of the export that are one file.
+        if let Some((source, cmd)) = lossy {
+            let by_name = source.clone().writing(None);
+            writes.iter().try_for_each(|&(path, _, _, main)| super::check_drawing_kept(if main { source } else { &by_name }, [path], cmd))?;
         }
         commit_writes(writes, lossy)?;
     }
@@ -175,28 +181,34 @@ pub(super) fn write_encoded(
     Ok(merge(out, extra))
 }
 
+/// A file an export writes: its path and bytes, whether it is a linked image, and whether it has the
+/// format of the export.
+type PlannedWrite<'a> = (&'a str, &'a [u8], bool, bool);
+
 /// Choose the writes once and check their losses before any file is written. A linked image
 /// whose file already holds its bytes stays out of the write list.
 fn planned_writes<'a>(
     files: &'a [(String, Cow<[u8]>)],
     linked_at: Range<usize>,
     lossy: Option<(&super::LossySource, &str)>,
-) -> Result<Vec<(&'a str, &'a [u8], bool)>> {
+) -> Result<Vec<PlannedWrite<'a>>> {
     let writes: Vec<_> = files
         .iter()
         .enumerate()
-        .map(|(i, (path, bytes))| (path.as_str(), bytes.as_ref(), linked_at.contains(&i)))
-        .filter(|&(path, bytes, linked)| !linked || !holds_bytes(path, bytes))
+        .map(|(i, (path, bytes))| (path.as_str(), bytes.as_ref(), linked_at.contains(&i), i < linked_at.start))
+        .filter(|&(path, bytes, linked, _)| !linked || !holds_bytes(path, bytes))
         .collect();
     if let Some((source, cmd)) = lossy {
-        super::check_files_not_lossy_overwrite(source, writes.iter().map(|&(path, _, _)| path), cmd)?;
+        super::check_losses_kept(source, writes.iter().map(|&(path, _, _, _)| path), cmd)?;
     }
     Ok(writes)
 }
 
 /// Write only the planned files, checking for a changed destination at each write.
-fn commit_writes(writes: Vec<(&str, &[u8], bool)>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
-    for (path, bytes, linked) in writes {
+fn commit_writes(writes: Vec<PlannedWrite<'_>>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
+    let by_name = lossy.map(|(source, cmd)| (source.clone().writing(None), cmd));
+    for (path, bytes, linked, main) in writes {
+        let lossy = if main { lossy } else { by_name.as_ref().map(|(source, cmd)| (source, *cmd)) };
         let write = || super::access::write_export_file(path, bytes, None, lossy);
         if linked {
             write_image_again(path, bytes, write)?;
@@ -213,9 +225,12 @@ fn commit_writes(writes: Vec<(&str, &[u8], bool)>, lossy: Option<(&super::LossyS
 /// this read, holding them. A file of another size is not read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
+    if super::may_read(path).is_err() {
+        return false;
+    }
     let same_size =
         std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly() && meta.len() == bytes.len() as u64);
-    same_size && super::may_read(path).is_ok() && std::fs::read(path).is_ok_and(|held| held == bytes)
+    same_size && std::fs::read(path).is_ok_and(|held| held == bytes)
 }
 
 /// Whether the file at `path` holds `bytes` already: never on the web, which writes no files.
@@ -235,11 +250,12 @@ pub(super) fn note_image(path: &str, bytes: &[u8]) {
 #[cfg(target_arch = "wasm32")]
 pub(super) fn note_image(_: &str, _: &[u8]) {}
 
-/// Runs `f` with the write-again flag set when the file at `path` has the size of `bytes`,
-/// cannot be read, and the batch's last noted write to it is of `bytes`.
+/// Runs `f` with the write-again flag set when the file at `path` can be written, has the size of
+/// `bytes`, cannot be read, and the batch's last noted write to it is of `bytes`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_image_again<T>(path: &str, bytes: &[u8], f: impl FnOnce() -> T) -> T {
-    let again = std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+    let again = crate::file_access::check_write_unguarded(path).is_ok()
+        && std::fs::metadata(path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
         && (super::may_read(path).is_err() || std::fs::File::open(path).is_err())
         && crate::file_access::wrote_contents(path, bytes);
     crate::file_access::writing_again(again, f)
@@ -319,11 +335,17 @@ pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a st
         return Ok(());
     }
     let name = path.rsplit('/').next().unwrap_or(path);
+    if others == 1 {
+        return Err(EngineError::Other(format!(
+            "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file \
+             with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+             export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder"
+        )));
+    }
     Err(EngineError::Other(format!(
-        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other files \
          with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
-         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
-        s = if others == 1 { "" } else { "s" }
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder"
     )))
 }
 
@@ -391,10 +413,11 @@ pub fn with_black_output(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
     Ok(merge(p.clone(), json!({ "richBlack": rich })))
 }
 
-/// A file name for bytes handed back without a path: the document's title with `ext`.
-pub(crate) fn default_name(doc: &vectorcraft_doc::Document, ext: &str) -> String {
-    let stem = std::path::Path::new(&doc.title).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
-    format!("{}.{ext}", stem.as_deref().unwrap_or("Untitled"))
+/// A file name for bytes handed back without a path: `stem`, the name the document's title gives a
+/// file ([`crate::DocState::title_file_stem`]), with `ext`, or `Untitled` for one that is empty or
+/// only periods.
+pub(crate) fn default_name(stem: &str, ext: &str) -> String {
+    format!("{}.{ext}", if stem.trim_matches('.').is_empty() { "Untitled" } else { stem })
 }
 
 /// Write `bytes` to `path` → `{path, bytes, …extra}`; with no path → `{dataBase64, bytes, …extra}`.
@@ -407,6 +430,15 @@ pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) ->
         None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
     };
     Ok(merge(out, extra))
+}
+
+/// [`write_or_return`] after checking source losses and checking the drawing against the
+/// formats of the write and the target name.
+pub(crate) fn write_kept_or_return(path: Option<&str>, bytes: &[u8], extra: Value, lossy: Option<&super::LossySource>, cmd: &str) -> Result<Value> {
+    if let (Some(path), Some(source)) = (path, lossy) {
+        super::check_files_not_lossy_overwrite(source, [path], cmd)?;
+    }
+    write_or_return(path, bytes, extra)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -447,6 +479,9 @@ mod tests {
         let (path, never_noted) = (file.to_str().unwrap(), other.to_str().unwrap());
         let bytes = b"image";
         let roots = AutomationRoots::new(&[], &[file.parent().unwrap()]).unwrap();
+        let other_root = dir.join("allowed");
+        std::fs::create_dir(&other_root).unwrap();
+        let other_roots = AutomationRoots::new(&[], &[&other_root]).unwrap();
         with_written_contents(|| {
             std::fs::write(path, bytes).unwrap();
             std::fs::write(never_noted, bytes).unwrap();
@@ -457,6 +492,9 @@ mod tests {
                 assert!(!write_image_again(never_noted, bytes, is_writing_again), "a file the batch did not note");
             });
             assert!(!write_image_again(path, bytes, is_writing_again), "a file it can read");
+            confine(other_roots.as_ref(), || {
+                assert!(!write_image_again(path, bytes, is_writing_again), "a file outside the write root");
+            });
             std::fs::write(path, b"different length").unwrap();
             confine(roots.as_ref(), || assert!(!write_image_again(path, bytes, is_writing_again), "a file of another length"));
         });
@@ -540,6 +578,11 @@ mod tests {
 /// A destination compared by its resolved parent, including parents not yet created.
 /// File names follow export case folding; resolved parent identities keep their case.
 pub fn export_destination_key(path: &str) -> std::path::PathBuf {
+    destination_key_by(path, super::screens::fold)
+}
+
+/// The destination `path` with its parent resolved as [`export_destination_key`] resolves it, and `key` of its file name.
+pub(super) fn destination_key_by(path: &str, key: impl FnOnce(&str) -> String) -> std::path::PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     let path = crate::file_access::resolve(path)
         .ok()
@@ -549,7 +592,7 @@ pub fn export_destination_key(path: &str) -> std::path::PathBuf {
     #[cfg(target_arch = "wasm32")]
     let path = std::path::PathBuf::from(path);
     match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        (Some(dir), Some(name)) => dir.join(key(name)),
         _ => path,
     }
 }

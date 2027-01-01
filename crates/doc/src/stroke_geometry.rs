@@ -19,9 +19,11 @@
 //! - [`stretched`]: lines a file draws under a transform, as strokes or as their outlines.
 
 mod dash;
+mod dash_caps;
 mod enlarged;
 mod expand;
 mod gradient;
+mod kept_region;
 mod outline;
 mod outside;
 pub mod stretched;
@@ -44,13 +46,17 @@ pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::MIN_ENTRY as MIN_DASH_ENTRY;
 pub use dash::{Dashed, Dot, dash, dash_count, dash_kept, dot_outline};
+#[cfg(test)]
+pub(crate) use dash_caps::DASH_CAP_BUILDS;
+pub(crate) use dash_caps::{DashCap, any_dash_cap};
 pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_in_inks, written_slices_placed};
+pub use kept_region::{kept_region, regions_made};
 pub(crate) use outline::{
-    Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, fill_edges, flattened_starts, flattens_to_a_line, paints_near, probe_on_side,
-    segment_meets_outline,
+    Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, ends_at_side, fill_edges, flattened_starts, flattens_to_a_line, paints_near,
+    probe_on_side, segment_meets_outline,
 };
 pub use outline::{
     OUTLINE_TOL, TooComplex, Written, WrittenShape, contour_region, contour_region_placed, for_writer, for_writer_placed, is_plain, is_plain_along,
@@ -421,6 +427,11 @@ pub(crate) fn lobe_outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f6
         out.extend(dot_outline(&dots, width, st.cap, tol).iter());
         out
     })
+}
+
+/// Does the path a stroke follows along all of `paths`, one after another, end closed ([`is_closed`])?
+pub fn ends_closed<'a>(paths: impl DoubleEndedIterator<Item = &'a craft_geom::PathData>) -> bool {
+    paths.rev().flat_map(|path| path.subpaths.iter().rev()).find(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed)
 }
 
 /// Does `bp` end with a `ClosePath`?

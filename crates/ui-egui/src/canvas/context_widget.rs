@@ -39,8 +39,8 @@ const ACTIONS: [(&str, &str, &str); 10] = [
     (tl_later!("Duplicate"), "dc-duplicate", "edit.duplicate"),
     (tl_later!("Bring to Front"), "dc-bring-to-front", "object.arrange.bringToFront"),
     (tl_later!("Send to Back"), "dc-send-to-back", "object.arrange.sendToBack"),
-    (tl_later!("Group"), "group", "object.group"),
-    (tl_later!("Ungroup"), "ungroup", "object.ungroup"),
+    (tl_later!("Group"), "dc-group", "object.group"),
+    (tl_later!("Ungroup"), "dc-ungroup", "object.ungroup"),
     (tl_later!("Lock"), "lock", "object.lock"),
     (tl_later!("Delete"), "trash-2", "edit.clear"),
 ];
@@ -99,7 +99,7 @@ pub(super) fn landed(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewIn
     let drawing = !app.session.tool_wants_text()
         && (app.session.tool_busy()
             || app.session.tool_ends_on_escape(view)
-            || (app.session.tool_id() == "tangentCircle" && app.session.tool_claims_key(ToolKey::Escape, view)));
+            || (matches!(app.session.tool_id(), "tangentCircle" | "parallelOffset") && app.session.tool_claims_key(ToolKey::Escape, view)));
     app.canvas.touch_hold.landed = Some(Landed { step: newest_step(app), drawing });
 }
 

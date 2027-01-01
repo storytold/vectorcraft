@@ -397,7 +397,7 @@ fn object_shear_rejects_non_object_params() {
 
 /// A non-uniform scale along rotated axes tracks the x-axis image, as before: only a shear
 /// opts out and keeps the box angle. A group turned 45° with a child reset to 0° takes the
-/// child to atan(1/3) under the scale a scale tool commits along the turned box.
+/// child to atan(1/3) under a scale along the turned box.
 #[test]
 fn oblique_scale_tracks_the_x_axis_image() {
     let mut s = session();
@@ -1767,8 +1767,8 @@ fn set_bounds_by_default_follows_the_turned_box() {
 #[test]
 fn set_bounds_whole_number_references_match_integer_references() {
     for direct in [false, true] {
-        for index in 0..=9 {
-            let run = |reference: Value| {
+        for index in 0..=8 {
+            let run = |reference: Value, saved: bool| {
                 let mut s = session();
                 let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
                 sel(&mut s, &[a]);
@@ -1778,12 +1778,19 @@ fn set_bounds_whole_number_references_match_integer_references() {
                 let before = anchors(&s, a);
                 let selection = s.doc().unwrap().selection.clone();
                 let n = undo_len(&s);
-                s.execute("object.setBounds", &json!({"x": 200, "y": 300, "reference": reference})).unwrap();
+                let params = json!({"x": 200, "y": 300, "reference": reference});
+                if saved {
+                    let error = s.execute("object.setBounds", &params).unwrap_err().to_string();
+                    assert!(error.contains("`reference` must be"), "{error}");
+                    s.replay("object.setBounds", &params).unwrap();
+                } else {
+                    s.execute("object.setBounds", &params).unwrap();
+                }
                 assert_eq!(undo_len(&s), n + 1);
                 assert_eq!(s.doc().unwrap().selection, selection);
                 if !direct {
                     let b = selection_box(&s);
-                    assert!(b.reference_point(index.min(8)).distance(Point::new(200.0, 300.0)) < 1e-6, "{b:?}");
+                    assert!(b.reference_point(index).distance(Point::new(200.0, 300.0)) < 1e-6, "{b:?}");
                 }
                 let after = anchors(&s, a);
                 s.execute("edit.undo", &json!({})).unwrap();
@@ -1792,10 +1799,12 @@ fn set_bounds_whole_number_references_match_integer_references() {
                 assert_eq!(anchors(&s, a), after);
                 after
             };
-            assert_eq!(run(json!(index as f64)), run(json!(index)), "reference {index}, direct {direct}");
+            assert_eq!(run(json!(index as f64), false), run(json!(index), false), "reference {index}, direct {direct}");
             if index == 8 {
-                assert_eq!(run(json!(u64::MAX)), run(json!(8)), "large reference, direct {direct}");
-                assert_eq!(run(json!(1e100)), run(json!(8)), "large float reference, direct {direct}");
+                let corner = run(json!(8), false);
+                for past in [json!(9), json!(9.0), json!(u64::MAX), json!(1e100)] {
+                    assert_eq!(run(past.clone(), true), corner, "reference {past}, direct {direct}");
+                }
             }
         }
     }
@@ -2942,6 +2951,54 @@ fn a_handle_drag_of_a_box_kept_square_scales_along_the_page_at_every_step() {
     let (straight, stepped) = (dragged(&[60.0]), dragged(&[20.0, 40.0, 60.0]));
     for (a, b) in straight.iter().zip(&stepped) {
         assert!(a.distance(*b) < 1e-6, "{straight:?} in one step, {stepped:?} in three");
+    }
+}
+
+/// With the bounding box turned, a Scale tool drag and a Reflect tool drag with Shift change the art as
+/// `object.scale` and `object.reflect` do: along the page's axes, about the center of the page bounds,
+/// which is not the center of a triangle's turned box. Each drag is one undo step.
+#[test]
+fn scale_and_reflect_drags_of_a_turned_triangle_match_the_commands() {
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    let turned = || {
+        let mut s = session();
+        let a = id_of(&s.execute("path.create", &json!({"d": "M200 200 L300 200 L200 250 Z"})).unwrap());
+        sel(&mut s, &[a]);
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        (s, a)
+    };
+    // Each drag from and to a place beside the center of the page bounds, and the command it matches.
+    let cases = [
+        ("scale", (60.0, 40.0), (120.0, 40.0), false, "object.scale", json!({"sx": 200, "sy": 100})),
+        ("reflect", (40.0, 60.0), (5.0, 60.0), true, "object.reflect", json!({"axis": "vertical"})),
+    ];
+    for (tool, from, to, shift, command, params) in cases {
+        let (mut s, a) = turned();
+        let (center, before) = (page_bounds(&s).center(), anchors(&s, a));
+        assert!((center.x - selection_box(&s).center().x).abs() > 1.0, "the two centers differ across the page");
+        s.select_tool(tool, v).unwrap();
+        let n = undo_len(&s);
+        for (kind, (x, y)) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            let ev = PointerEvent::new(kind, center.x + x, center.y + y).with_mods(Mods { shift, ..Mods::default() });
+            s.pointer(&ev, v).unwrap();
+        }
+        assert_eq!(undo_len(&s), n + 1, "{tool}");
+
+        let (mut by_command, b) = turned();
+        by_command.execute(command, &params).unwrap();
+        let (got, want) = (anchors(&s, a), anchors(&by_command, b));
+        assert_ne!(got, before, "{tool} moved nothing");
+        assert_eq!(got.len(), want.len(), "{tool}");
+        for (p, q) in got.iter().zip(&want) {
+            assert!(p.distance(*q) < 1e-6, "{tool}: {got:?} is not {want:?}");
+        }
+        // Angles half a turn apart are the same box.
+        assert!(
+            near_deg(2.0 * angle(&s, a), 2.0 * angle(&by_command, b)),
+            "{tool}: the box stands at {}, not {}",
+            angle(&s, a),
+            angle(&by_command, b)
+        );
     }
 }
 

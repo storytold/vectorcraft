@@ -16,6 +16,7 @@ mod tests;
 mod tests_affinity;
 mod tests_aiimport;
 mod tests_artboard_fill;
+mod tests_artboard_size;
 mod tests_avifread;
 mod tests_batch;
 mod tests_cdr;
@@ -57,6 +58,7 @@ mod tests_pxrread;
 mod tests_raster;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_readonly;
+mod tests_screen_drawings;
 mod tests_screens;
 mod tests_selexport;
 mod tests_svg;

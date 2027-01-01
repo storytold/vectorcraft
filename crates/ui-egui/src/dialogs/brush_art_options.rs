@@ -5,7 +5,8 @@
 //!
 //! Fields (besides `__brush`, `__type` and `name`): `__def` (the brush definition, for the preview),
 //! `__colors` (the art's colours, most used first), `colorization` (`none` | `tints` |
-//! `tintsAndShades` | `hueShift`), `keyColor` (a color), `keyColorPick` (whether the Key Color
+//! `tintsAndShades` | `hueShift`), `keyColor` (a color object; a color set in another form the
+//! commands read, such as `#rrggbb`, is held as one), `keyColorPick` (whether the Key Color
 //! eyedropper samples), `tips` (whether Colorization Tips is open).
 //! Scatter: per value (`size`, `spacing`, `scatter` %, `rotation` °) `…Min`, `…Max` and `…Mode`
 //! (`fixed` | `random` | `pressure` | `tilt` | `bearing` | `rotation`), `rotationRelativeTo` (`page` |
@@ -21,27 +22,29 @@
 //! `endTile` (`original`: the art the brush draws there | `none` | `pattern:<name>` | for a
 //! corner `autoCentered` | `autoBetween` | `autoSliced` | `autoOverlap`: a tile made from the side
 //! tile). A tile key is empty until the user picks that tile (from its menu or by setting the
-//! key): an empty tile shows, and saves as, what the brush has there, and any pick is kept.
+//! key): an empty tile shows, and saves as, what the brush has there, and any pick is kept. A value
+//! that no choice of the tile has is refused.
 //! `__tiles` (slot → preview key, for the tiles the brush has).
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, IconId};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{CellMarks, Segmented, Swatch};
-use craft::ui::contract::{Bind, Entry, Outcome as _, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Entry, FieldLayout, LeastHeight, Outcome as _, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::dialog::{FieldRefusal, StackDialog};
-use craft::ui::display::{Picture, Shade, Text};
-use craft::ui::form::{FieldDecimals, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::display::{Elide, Picture, Shade, Text};
+use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
+use craft::ui::layout::CellAlign;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{IconSpec, Revision};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::runtime::requests::EyedropperRequest;
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
@@ -51,15 +54,20 @@ use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, Corn
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::{color_value, stored_color_value};
 
-use super::brush_options::{clamped, mode_key};
+use super::brush_options::{clamped, controls_row, mode_key, set_number, set_varied};
 use super::color_context::OwnerProfiles;
+use super::set_rules::set_choice;
 use crate::VectorcraftApp;
-use crate::panels::color_key;
+use crate::panels::picture_key;
 
 /// Scatter values: (field, suffix), in [`Scatter::RANGES`] order.
 const SCATTER: [(&str, UnitKind); 4] =
     [("size", UnitKind::Percent), ("spacing", UnitKind::Percent), ("scatter", UnitKind::Percent), ("rotation", UnitKind::Degrees)];
+
+/// Where the guides of an art brush may be, in percent of the art's length.
+const GUIDE_RANGE: (f64, f64) = (0.0, 100.0);
 
 /// Art brush directions, in the order of their arrows (→ ← ↓ ↑).
 const DIRECTIONS: [Direction; 4] = [Direction::LeftToRight, Direction::RightToLeft, Direction::TopToBottom, Direction::BottomToTop];
@@ -274,7 +282,23 @@ fn art_hash(art: &Value) -> u64 {
     h.finish()
 }
 
-/// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or RGB values set in the field.
+/// The fields of the Key Color row and of the preview its eyedropper samples: the color, and whether the eyedropper
+/// samples.
+pub(super) const KEY_COLOR_FIELDS: [&str; 2] = ["keyColor", "keyColorPick"];
+
+/// Sets field `key` of [`KEY_COLOR_FIELDS`] to `value` from outside its row: a color as the commands read one
+/// ([`stored_color_value`]), held as a color object, or whether the eyedropper samples. Any other value is refused.
+pub(super) fn set_key_color(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let read = match key {
+        "keyColor" => stored_color_value(&value).map(|color| FieldValue::Json(json!(color))),
+        "keyColorPick" => value.as_bool().map(FieldValue::Bool),
+        _ => None,
+    };
+    f.set(key, read.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or the color set in the field.
 fn key_color(f: &DialogFields) -> Color {
     match f.get("keyColor") {
         Some(FieldValue::Json(v)) => serde_json::from_value(v.clone()).unwrap_or(Color::BLACK),
@@ -323,6 +347,7 @@ const PEN_SIZE_MODES: [Variation; 6] =
 
 /// A value that can follow the pen (an art brush's Width, a pattern brush's Scale): its field and
 /// the fields of its second value and its [`PEN_SIZE_MODES`] menu.
+#[derive(Clone, Copy)]
 struct PenSize {
     key: &'static str,
     max_key: &'static str,
@@ -338,35 +363,55 @@ struct PenSize {
 
 /// The row of `size`: a logarithmic slider and editable percentage field (always enabled, even in
 /// Fixed mode, so widths below 100% can be dialed in or typed directly), how the value varies, and
-/// the second value (live only for a mode that follows the pen).
+/// the second value (live only for a mode that follows the pen). How the value varies and the second value go on a
+/// line of their own in a dialog that is too narrow for one line.
 fn pen_size_row(size: PenSize) -> Param {
-    let PenSize { key, max_key, mode_key, label, max_label, mode_label, range, mode } = size;
-    Param::custom(key, label, move |ui, f, _| {
-        let mode = mode(f);
-        let entries = variation_entries(&PEN_SIZE_MODES);
-        Row::new()
-            .show(ui, |ui, _| {
-                let slid = SliderField::new(label, Bind::given(clamped(f, key, range)), range.0..=range.1)
-                    .layout(SliderFieldLayout::Inline)
-                    .scale(SliderScale::Log)
-                    .step(1.0)
-                    .typed_decimals(0)
-                    .unit_kind(UnitKind::Percent)
-                    .field_decimals(FieldDecimals::Fixed(0))
-                    .marks(&[100.0])
-                    .id_salt(key)
-                    .show(ui);
-                if let Some(value) = slid.edit.events.landed() {
-                    // The slider quantizes new edits; Cancel restores the exact opening value.
-                    f.set(key, *value);
-                }
-                id_select(ui, f, mode_key, mode_label, &entries, mode.id().to_string());
-                Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
-                number_cell(ui, f, max_key, max_label, range, UnitKind::Percent, mode.follows_pen());
-            })
-            .output
+    Param::custom(size.key, size.label, move |ui, f, _| {
+        let mut cells = |ui: &mut Ui| {
+            size.value_cells(ui, f);
+            // The menu, the caption and the second value go to the next line together.
+            Row::new().id_salt("variation").show(ui, |ui, _| size.variation_cells(ui, f));
+        };
+        let fits = craft::ui::layout::fits_one_line_narrowed(ui, egui::Id::unique(("penSize", size.key)), |ui| {
+            Row::new().show(ui, |ui, _| cells(ui));
+        });
+        // One row for both layouts, so that a field keeps the keyboard focus when the window's width changes.
+        controls_row().wrap(!fits).show(ui, |ui, _| cells(ui)).output
     })
-    .companions([max_key, mode_key])
+    .companions([size.max_key, size.mode_key])
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| match key {
+        "widthMode" | "scaleMode" => set_choice(f, key, &value, PEN_SIZE_MODES.iter().map(|mode| mode.id())),
+        _ => set_number(f, key, value),
+    })
+}
+
+impl PenSize {
+    /// The slider and the field of the value.
+    fn value_cells(&self, ui: &mut Ui, f: &mut DialogFields) {
+        let (key, range) = (self.key, self.range);
+        let slid = SliderField::new(self.label, Bind::given(clamped(f, key, range)), range.0..=range.1)
+            .layout(SliderFieldLayout::Inline)
+            .scale(SliderScale::Log)
+            .step(1.0)
+            .typed_decimals(0)
+            .unit_kind(UnitKind::Percent)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .marks(&[100.0])
+            .id_salt(key)
+            .show(ui);
+        if let Some(value) = slid.edit.events.landed() {
+            // The slider quantizes new edits; Cancel restores the exact opening value.
+            f.set(key, *value);
+        }
+    }
+
+    /// The menu of how the value varies, and the second value.
+    fn variation_cells(&self, ui: &mut Ui, f: &mut DialogFields) {
+        let mode = (self.mode)(f);
+        id_select(ui, f, self.mode_key, self.mode_label, &variation_entries(&PEN_SIZE_MODES), mode.id().to_string());
+        Text::new(tl!("Max:")).shade(if mode.follows_pen() { Shade::Normal } else { Shade::Muted }).show(ui);
+        number_cell(ui, f, self.max_key, self.max_label, self.range, UnitKind::Percent, mode.follows_pen());
+    }
 }
 
 /// `brush.options` params from the fields.
@@ -387,10 +432,9 @@ pub(super) fn params(f: &DialogFields) -> Value {
         "art" => {
             let scale = match text(f, "scaleMode").as_str() {
                 "proportional" => ArtScale::Proportional,
-                "betweenGuides" => ArtScale::BetweenGuides {
-                    start: clamped(f, "guideStart", (0.0, 100.0)) / 100.0,
-                    end: clamped(f, "guideEnd", (0.0, 100.0)) / 100.0,
-                },
+                "betweenGuides" => {
+                    ArtScale::BetweenGuides { start: clamped(f, "guideStart", GUIDE_RANGE) / 100.0, end: clamped(f, "guideEnd", GUIDE_RANGE) / 100.0 }
+                }
                 _ => ArtScale::Stretch,
             };
             let mode = art_width_mode(f);
@@ -487,7 +531,7 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
                 def[format!("{art}_swatch")] = Value::Null;
             } else if let Some(name) = pattern_choice(f, &choice)
                 && let Some(pattern) = json_field(f, "__patterns").and_then(Value::as_array).and_then(|a| a.iter().find(|p| p["name"] == name))
-                && let Ok(pattern) = serde_json::from_value::<PatternDef>(pattern.clone())
+                && let Ok(pattern) = PatternDef::from_value(pattern.clone())
             {
                 def[art] = vectorcraft_brush::art_json(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false }));
                 def[format!("{art}_frame")] = json!(pattern.tile);
@@ -531,10 +575,10 @@ impl ArtSource {
         Self { doc: st.doc.clone(), version: (st.uid, st.revision) }
     }
 
-    /// What the pictures of art depend on besides the art: the document version, the stroke trimming and the color
-    /// settings they are drawn with.
-    fn picture_revision(&self) -> Revision {
-        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), color_key()))
+    /// What the pictures of art depend on besides the art: the document version, the stroke trimming, the color settings
+    /// and the installed plug-ins.
+    pub(super) fn picture_revision(&self) -> Revision {
+        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), picture_key()))
     }
 }
 
@@ -555,10 +599,26 @@ fn number_cell(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str
     typed.edit.response.clone()
 }
 
-/// A whole-number row kept within `range` while typed. A custom row: a value set by command outside the range is
-/// kept and clamped on OK ([`params`]), not refused.
+/// The values that number field `key` of a Scatter, Art or Pattern brush takes; `None` for a field that is no number.
+pub(super) fn number_range(key: &str) -> Option<(f64, f64)> {
+    match key {
+        "hueJitter" => Some(Scatter::HUE_JITTER_RANGE),
+        "saturationJitter" => Some(Scatter::SATURATION_JITTER_RANGE),
+        "brightnessJitter" => Some(Scatter::BRIGHTNESS_JITTER_RANGE),
+        "guideStart" | "guideEnd" => Some(GUIDE_RANGE),
+        "width" | "widthMax" => Some(ArtBrush::WIDTH_RANGE),
+        "scale" | "scaleMax" => Some(PatternBrush::SCALE_RANGE),
+        _ => {
+            let value = key.strip_suffix("Min").or_else(|| key.strip_suffix("Max"))?;
+            SCATTER.iter().zip(Scatter::RANGES).find(|((field, _), _)| *field == value).map(|(_, range)| range)
+        }
+    }
+}
+
+/// A whole-number row kept within `range` while typed. A value set from outside it past the range is refused
+/// ([`number_range`]).
 fn clamped_number(key: &'static str, label: &'static str, range: (f64, f64), unit: UnitKind) -> Param {
-    Param::custom(key, label, move |ui, f, _| number_cell(ui, f, key, label, range, unit, true))
+    Param::custom(key, label, move |ui, f, _| number_cell(ui, f, key, label, range, unit, true)).on_set(set_number)
 }
 
 /// A menu over `ids` (id, label) bound to the text field `key`, showing `current`.
@@ -570,7 +630,7 @@ fn id_select(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str, 
 
 /// The entries of the variations `offered`.
 fn variation_entries(offered: &[Variation]) -> Vec<Entry<String>> {
-    offered.iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect()
+    offered.iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect()
 }
 
 /// A scatter value's row: Min, Max (live while the value varies) and how it varies.
@@ -578,7 +638,7 @@ fn scatter_row(key: &'static str, label: &'static str, unit: UnitKind, range: (f
     Param::custom(min_key(key), label, move |ui, f, _| {
         let mode = scatter_mode(f, key);
         let entries = variation_entries(Variation::offered(key == "size"));
-        Row::new()
+        controls_row()
             .show(ui, |ui, _| {
                 number_cell(ui, f, &min_key(key), label, range, unit, true);
                 number_cell(ui, f, &max_key(key), label, range, unit, mode != Variation::Fixed);
@@ -587,6 +647,7 @@ fn scatter_row(key: &'static str, label: &'static str, unit: UnitKind, range: (f
             .output
     })
     .companions([max_key(key), mode_key(key)])
+    .on_set(set_varied)
 }
 
 fn scatter_rows() -> Vec<Param> {
@@ -630,7 +691,7 @@ fn art_rows(object: bool) -> Vec<Param> {
         ];
         rows.push(Param::new("scaleMode", tl!("Brush Scale Options"), ParamKind::radio(scales, Some("stretch".into()))));
         for (key, label) in [("guideStart", tl!("Start")), ("guideEnd", tl!("End"))] {
-            rows.push(clamped_number(key, label, (0.0, 100.0), UnitKind::Percent).enabled_when("scaleMode", "betweenGuides"));
+            rows.push(clamped_number(key, label, GUIDE_RANGE, UnitKind::Percent).enabled_when("scaleMode", "betweenGuides"));
         }
         rows.push(direction_row());
     }
@@ -655,6 +716,10 @@ fn direction_row() -> Param {
             f.set("direction", id_of(dir));
         }
         shown.response().clone()
+    })
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| {
+        let ids = DIRECTIONS.map(|direction| id_of(&direction));
+        set_choice(f, key, &value, ids.iter().map(String::as_str))
     })
 }
 
@@ -718,14 +783,45 @@ fn tiles_row(source: ArtSource, profiles: OwnerProfiles) -> Param {
     Param::custom(own, tl!("Tiles"), move |ui, f, _| profiles.scoped(|| tiles_cells(ui, f, &source, names, &keys)))
         .opens_with("")
         .companions(companions)
+        .on_set(set_tile)
         .full_width()
+}
+
+/// The least width that holds the five tiles in one row, in control heights.
+const WIDE_TILES: f32 = 18.0;
+
+/// The columns of the tiles in one row.
+const TILE_COLUMNS: [ColumnWidth; 5] = [ColumnWidth::fill(1.0); 5];
+
+/// The columns of the tiles in a dialog narrower than [`WIDE_TILES`].
+const TILE_PAIRS: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
+
+/// Sets tile `key` to `value` from outside the row: a choice of its menu, the name of a document pattern, or empty for
+/// the brush's own tile. Any other value is refused.
+fn set_tile(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let offered = value.as_str().filter(|choice| tile_offered(f, key, choice));
+    set_choice(f, key, &value, offered)
+}
+
+/// Whether tile `key` takes `choice`.
+fn tile_offered(f: &DialogFields, key: &str, choice: &str) -> bool {
+    let Some((field, _)) = TILES.iter().find(|(field, _)| tile_key(field) == key) else { return false };
+    if choice == "original" {
+        return original_available(f, field);
+    }
+    let corner = CORNER_TILES.iter().any(|(_, art, _, _)| art == field);
+    choice.is_empty() || pattern_choice(f, choice).is_some() || tile_choices(f, corner).iter().any(|(id, _)| id == choice)
 }
 
 /// The cells of [`tiles_row`], a tile per name and key.
 fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'static str; 5], keys: &[String; 5]) -> Response {
     let revision = source.picture_revision();
     let preview_def = edited_def(f);
-    Row::new()
+    let control = Env::of(ui).tokens.size.control.md;
+    let columns: &'static [ColumnWidth] = if ui.available_width() < WIDE_TILES * control { &TILE_PAIRS } else { &TILE_COLUMNS };
+    Grid::new(columns)
+        .cells(CellAlign::Top)
+        .fill_width()
         .show(ui, |ui, _| {
             for (((field, _slot), name), key) in TILES.into_iter().zip(names).zip(keys) {
                 let corner = CORNER_TILES.iter().any(|(_, art, _, _)| *art == field);
@@ -738,22 +834,26 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                     choices.iter().map(|(id, label)| Entry::new(id.clone(), label.clone()).enabled(id != "original" || original_enabled)).collect();
                 // A tile that shows no art says what it is instead.
                 let shown = (choice != "original" && pattern_choice(f, &choice).is_none()).then_some(choice.as_str());
-                let art =
-                    drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| serde_json::from_value::<Node>(v.clone()).ok());
+                let art = drawn.and_then(|d| preview_def.get(d)).filter(|_| shown.is_none()).and_then(|v| Node::from_value(v.clone()).ok());
                 let label = shown.and_then(|c| choices.iter().find(|(id, _)| id == c)).map_or(tl!("None"), |(_, l)| l.as_str()).to_string();
                 let key_hash = drawn.and_then(|d| preview_def.get(d)).map_or(0, art_hash);
-                Stack::new().show(ui, |ui, _| {
-                    match &art {
+                Stack::new().fill_width().show(ui, |ui, _| {
+                    // A picture and a word take the same height, so the captions of a row of tiles stand level.
+                    Row::new().center_line().least_height(LeastHeight::Points(control)).show(ui, |ui, _| match &art {
                         Some(art) => {
                             let image = || art_image(&source.doc, art, TILE_SIZE);
                             Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
                         }
                         None => {
-                            Text::new(label.clone()).show(ui);
+                            Text::new(label.clone()).elide(Elide::End).show(ui);
                         }
-                    }
-                    Text::new(name).show(ui);
-                    id_select(ui, f, key, name, &entries, choice.clone());
+                    });
+                    Field::new(name).layout(FieldLayout::Above).show(ui, |ui, _| {
+                        let select = Select::new(name, Bind::given(choice.clone()), &entries).id_salt(key).sizing(Sizing::FillWidth);
+                        if let Some(picked) = select.show(ui).events.committed() {
+                            f.set(key, picked.as_str());
+                        }
+                    });
                 });
             }
         })
@@ -833,7 +933,7 @@ fn colorization_rows(source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param>
         if cx.sampling_ended() {
             pick = false;
         }
-        let shown = Row::new()
+        let shown = controls_row()
             .show(ui, |ui, _| {
                 for &c in &colors {
                     let (name, [r, g, b]) = profiles.scoped(|| (c.to_hex(), c.to_rgb()));
@@ -860,7 +960,8 @@ fn colorization_rows(source: &ArtSource, profiles: &OwnerProfiles) -> Vec<Param>
         }
         shown
     })
-    .companions(["keyColor", "keyColorPick"])
+    .companions(KEY_COLOR_FIELDS)
+    .on_set(set_key_color)
     .enabled_when("colorization", "hueShift");
     vec![Param::section(tl!("Colorization")), method, key_color_row]
 }
@@ -905,7 +1006,7 @@ pub(super) fn tip_art(doc: &Document, def: &Value, ty: &str, method: Colorizatio
     def.insert("name".into(), json!("tip"));
     def.insert("type".into(), json!(ty));
     def.insert("colorization".into(), serde_json::to_value(method).ok()?);
-    let brush: Brush = serde_json::from_value(Value::Object(def)).ok()?;
+    let brush = Brush::from_value(Value::Object(def)).ok()?;
     let ap = Appearance::basic(Paint::None, Paint::solid(TIP_STROKE), 1.0);
     let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 20.0));
@@ -959,7 +1060,7 @@ pub(super) fn key_color_pick(app: &mut VectorcraftApp, dialog: &mut HostedParamD
     }
     let active = app.session.active().map(|doc| doc.uid);
     let Some(doc) = app.color_dialogs.bound_to(id).filter(|&owner| Some(owner) == active) else {
-        app.status(tl!("Return to the original drawing to edit its brush"));
+        app.status("Return to the original drawing to edit its brush");
         dialog.clear_field("keyColorPick");
         return;
     };
@@ -975,14 +1076,22 @@ pub(super) fn key_color_pick(app: &mut VectorcraftApp, dialog: &mut HostedParamD
 }
 
 /// Ends the pick, if there is one: clears the transient mode it set on the Eyedropper tool and, when
-/// `restore` holds and the tool is still the Eyedropper, returns to the tool that armed it.
+/// `restore` holds and the tool is still the Eyedropper, returns to the tool that armed it. A paint or freeform point
+/// pick armed since keeps the Eyedropper for its click.
 pub(crate) fn end_key_color_pick(app: &mut VectorcraftApp, restore: bool) {
     let Some(pick) = app.ui.brush_key_color_pick.take() else { return };
     let options = Map::from_iter([("brushKeyColor".into(), json!(false)), ("stop".into(), Value::Null)]);
     app.session.set_tool_options(Some("eyedropper"), &options);
-    if restore && app.session.tool_id() == "eyedropper" {
+    if restore && app.session.tool_id() == "eyedropper" && !art_pick_armed(app) {
         app.return_to_tool(&pick.back);
     }
+}
+
+/// Whether the active Eyedropper waits for a click that samples into the active paint or a freeform point. Arming one
+/// ends the picks for a dialog or a panel.
+pub(crate) fn art_pick_armed(app: &VectorcraftApp) -> bool {
+    let options = app.session.tool_options();
+    app.session.tool_id() == "eyedropper" && (options["paint"].is_string() || options["freeformPoint"].is_string())
 }
 
 /// Applies a sampled colour to the Brush Options dialog that armed the pick (`brushKeyColor` tool
@@ -992,7 +1101,7 @@ pub(super) fn apply_key_color_sample(app: &mut VectorcraftApp, color: &Value) {
     let Some(id) = app.ui.brush_key_color_pick.as_ref().map(|pick| pick.dialog) else { return };
     let valid = key_color_owner_valid(app);
     end_key_color_pick(app, false);
-    let Some(c) = vectorcraft_engine::cmd::color_value(color).filter(|_| valid) else { return };
+    let Some(c) = color_value(color).filter(|_| valid) else { return };
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) else { return };

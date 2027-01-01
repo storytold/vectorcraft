@@ -11,6 +11,19 @@ use crate::tests::synthetic::key_frame;
 
 include!("../../../../ui-egui/src/tests/support/panels/properties/tests.rs");
 
+/// A measuring run of the panel leaves the Eyedropper's options where screen readers read them: inside their group.
+#[test]
+fn a_measured_panel_keeps_the_eyedroppers_options_in_their_group() {
+    let app = || {
+        let mut app = new_app();
+        app.run("tool.select", json!({"tool": "eyedropper"})).unwrap();
+        app
+    };
+    let shown = Panel::new(app(), show).read_out();
+    assert!(shown.iter().any(|line| line.ends_with("Appearance, Eyedropper Picks Up")), "{shown:?}");
+    assert_eq!(Panel::measured(app(), show).read_out(), shown);
+}
+
 #[test]
 fn connect_selected_end_points_follows_join_availability() {
     let mut app = new_app();
@@ -755,6 +768,19 @@ fn edit_artboards_shows_the_preset_and_flips_the_orientation() {
     panel.app().run("artboard.setProps", json!({"index": 0, "width": 333})).unwrap();
     panel.frame();
     assert!(panel.shows("Custom"));
+}
+
+/// The other orientation turns an artboard with a side below 1 pt into one with a side of 1 pt.
+#[test]
+fn edit_artboards_orientation_gives_a_short_side_one_point() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 0.5, 40.0);
+    app.select_tool("artboard");
+    let mut panel = Panel::new(app, show);
+    panel.click("Landscape");
+    let rect = panel.app().session.active().unwrap().doc.artboards[0].rect;
+    assert_eq!((rect.width(), rect.height()), (40.0, 1.0));
 }
 
 /// #1482: with Artboards 1 and 3 selected, Portrait swaps the width and height of both in one
@@ -2297,8 +2323,7 @@ fn tool_options_section_follows_the_active_tool_and_the_selection() {
     let mut app = new_app();
     app.select_tool("paintbrush");
     let mut panel = Panel::new(app, show);
-    // A tool whose options are a dialog: the button alone.
-    assert!(panel.shows("Tool Options…") && !panel.shows("Intensity"));
+    assert!(panel.shows("Tool Options…") && panel.shows("Fidelity") && !panel.shows("Intensity"));
     panel.app().select_tool("pen");
     panel.frame();
     assert!(!panel.shows("Tool Options…"), "the Pen tool has no Tool Options");

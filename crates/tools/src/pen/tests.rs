@@ -99,7 +99,7 @@ fn raw_other_endpoint_wins_before_snapped_active_last_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -179,7 +179,7 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
 
     assert_eq!(
         pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)),
-        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]}))]
+        vec![Action::Exec("path.join".into(), json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true}))]
     );
     assert!(!pen.busy() && pen.active(&cx).is_none());
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
@@ -847,10 +847,109 @@ fn a_press_smart_guides_land_on_another_paths_end_continues_or_joins_it() {
 
     let press = |cx: &ToolContext| PenTool { drawing: true, ..PenTool::default() }.pointer(cx, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
     let c = cx(&d, &drawn, &p);
-    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0]});
+    let mut hovering = PenTool { drawing: true, ..PenTool::default() };
+    hovering.pointer(&c, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert_eq!(hovering.hover_object(&c, raw, Mods::default()).map(|h| h.id), Some(other), "the outline names the path it joins");
+    let join = json!({"ids": [id.0, other.0], "ends": ["last", "first"], "subpaths": [0, 0], "drawing": true});
     assert_eq!(press(&c), vec![Action::Exec("path.join".into(), join)]);
     let next = json!({"id": id.0, "x": raw.x, "y": raw.y, "subpath": 0});
     assert_eq!(press(&off(c)), vec![Action::Begin("Pen".into()), Action::Preview("path.appendAnchor".into(), next)]);
+}
+
+/// The Pen's hover object is the one a press acts on: another object's path where the press starts a
+/// new path on it, the path whose end the press continues though another object's corner is nearer, and
+/// none where the press adds an anchor to the selected path.
+#[test]
+fn the_hover_object_is_the_one_a_press_acts_on() {
+    let (d, rect) = doc_with_rect();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(112.0, 100.0), Point::new(96.0, 100.0)], false));
+    let mut d = d;
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), usize::MAX, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (none, mut selected, p) = (Selection::default(), Selection::default(), paint());
+    selected.add(rect);
+    let named = |s: &Selection, at: Point| {
+        let (c, mut pen) = (cx(&d, s, &p), PenTool::default());
+        pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        pen.hover_object(&c, at, Mods::default()).map(|h| h.id)
+    };
+    // The raw pointer picks the line, and the snap takes the nearer rectangle corner.
+    let by_end = Point::new(98.5, 100.0);
+    let c = cx(&d, &none, &p);
+    assert_eq!(open_end_at(&c, by_end, c.tol(5.0).max(c.point_tol()), None), Some((id, 0, false)));
+    assert_eq!(DrawSnap::default().press(&c, by_end, &[], None), Point::new(100.0, 100.0));
+    assert_eq!(named(&none, by_end), Some(id), "the line's end");
+    let edge = Point::new(130.0, 101.0);
+    assert_eq!(named(&none, edge), Some(rect), "a new path on the edge");
+    assert_eq!(named(&selected, edge), None, "an anchor added to the selected path");
+}
+
+/// The rectangle's corner pulls the point within reach of the first anchor of the path being drawn:
+/// the press closes that path, so the hover names no object.
+#[test]
+fn the_hover_object_is_none_where_the_snapped_press_closes_the_path() {
+    let points = [Point::new(96.0, 100.0), Point::new(60.0, 60.0), Point::new(60.0, 150.0)];
+    let (d, _, s) = drawing(craft_geom::SubPath::polyline(&points, false));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(102.5, 100.0);
+    assert!(at.distance(points[0]) > c.tol(5.0).max(c.point_tol()), "the pointer itself misses the anchor");
+    let mut pen = PenTool { drawing: true, ..PenTool::default() };
+    pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(pen.snap.landed(&c, at), Some(Point::new(100.0, 100.0)));
+    assert!(pen.snap.hover_object(&c, at).is_some());
+    assert!(pen.hover_object(&c, at, Mods::default()).is_none());
+    let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert_eq!(acts.first(), Some(&Action::Begin("Close Path".into())));
+}
+
+/// The artboard's center, which belongs to no object, pulls the point within reach of a path end: the
+/// press continues that path, so the hover names it. Where the end is the first one of the path being
+/// drawn, the press closes that path and the hover names nothing.
+#[test]
+fn the_hover_object_follows_a_point_that_snaps_to_no_object() {
+    let points = [Point::new(254.0, 250.0), Point::new(354.0, 250.0), Point::new(354.0, 350.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&points, false));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(247.0, 250.0);
+    for (drawing, want) in [(false, Some(id)), (true, None)] {
+        let mut pen = PenTool { drawing, ..PenTool::default() };
+        pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&c, at), Some(Point::new(250.0, 250.0)));
+        assert!(pen.snap.hover_object(&c, at).is_none());
+        assert_eq!(pen.hover_object(&c, at, Mods::default()).map(|h| h.id), want, "drawing: {drawing}");
+        let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let first = if drawing { Action::Begin("Close Path".into()) } else { Action::Exec("path.reverse".into(), json!({"subpath": 0})) };
+        assert_eq!(acts.first(), Some(&first));
+    }
+}
+
+#[test]
+fn the_hover_object_names_the_path_a_press_joins() {
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let (other, active) = (d.alloc_id(), d.alloc_id());
+    let line = |id, a, b| vectorcraft_doc::Node::path(id, craft_geom::shapes::line(a, b), vectorcraft_doc::Appearance::default_art());
+    d.insert(Some(layer), usize::MAX, line(other, Point::new(112.0, 100.0), Point::new(96.0, 100.0))).unwrap();
+    d.insert(Some(layer), usize::MAX, line(active, Point::new(98.5, 20.0), Point::new(98.5, 180.0))).unwrap();
+    let (mut s, paint) = (Selection::default(), paint());
+    s.set([active]);
+    let c = cx(&d, &s, &paint);
+    let p = Point::new(98.5, 100.0);
+    let tol = c.tol(5.0).max(c.point_tol());
+    assert_eq!(open_end_at(&c, p, tol, None), None);
+    assert_eq!(open_end_at(&c, p, tol, Some((active, 0))), Some((other, 0, false)));
+
+    let mut pen = PenTool { drawing: true, path: Some(active), subpath: Some(0), ..PenTool::default() };
+    pen.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(pen.cursor(&c, p, Mods::default()), Cursor::PenJoin);
+    assert_eq!(pen.hover, Some(Point::new(100.0, 100.0)));
+    assert_eq!(pen.hover_object(&c, p, Mods::default()).map(|h| h.id), Some(other));
+    assert_eq!(
+        pen.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+        vec![Action::Exec("path.join".into(), json!({"ids": [active.0, other.0], "ends": ["last", "last"], "subpaths": [0, 0], "drawing": true}))]
+    );
 }
 
 #[test]
@@ -1477,6 +1576,118 @@ fn a_drag_from_the_first_anchor_always_closes() {
     assert!(!t.busy() && t.active(&c).is_none(), "the path is done");
 }
 
+/// [`drawing`] with the path the only member of a compound path, which is selected in its place.
+fn drawing_in_compound(anchors: craft_geom::SubPath) -> (vectorcraft_doc::Document, NodeId, Selection) {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let (id, whole) = (d.alloc_id(), d.alloc_id());
+    let member = Node::path(id, craft_geom::PathData::single(anchors), vectorcraft_doc::Appearance::default_art());
+    let mut compound = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() });
+    compound.appearance = vectorcraft_doc::Appearance::default_art().into();
+    d.insert(Some(l), 1, compound).unwrap();
+    let mut s = Selection::default();
+    s.set([whole]);
+    (d, id, s)
+}
+
+/// The Pen and the Smart Pen, each drawing on from the end at `last` of the selected path.
+fn pens_drawing_from(last: Point, c: &ToolContext) -> [Box<dyn Tool>; 2] {
+    let mut smart = crate::addons::smart_pen::SmartPenTool::default();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        smart.pointer(c, &PointerEvent::new(kind, last.x, last.y));
+    }
+    [Box::new(PenTool { drawing: true, ..PenTool::default() }), Box::new(smart)]
+}
+
+fn handle_marks(tool: &dyn Tool, c: &ToolContext) -> Vec<Point> {
+    tool.overlays(c).into_iter().filter_map(|o| if let Overlay::Handle { p, .. } = o { Some(p) } else { None }).collect()
+}
+
+/// The canvas shows the handles of a path selected itself with the preference on, and never those of
+/// a path inside a selected compound path.
+#[test]
+fn pen_and_smart_pen_show_only_the_first_anchors_handles_during_a_closing_drag() {
+    let first = Point::new(100.0, 300.0);
+    let last = Point::new(200.0, 400.0);
+    let drag = Point::new(130.0, 260.0);
+    let incoming = first - (drag - first);
+    let mut subpath = craft_geom::SubPath::polyline(&[first, Point::new(200.0, 300.0), last], false);
+    subpath.anchors.get_mut(1).unwrap().h_out = Point::new(220.0, 320.0);
+    let p = paint();
+    for (in_compound, (d, id, s)) in [(false, drawing(subpath.clone())), (true, drawing_in_compound(subpath))] {
+        for mut tool in pens_drawing_from(last, &plain(&d, &s, &p)) {
+            let mut d = d.clone();
+            let c = plain(&d, &s, &p);
+            let down = tool.pointer(&c, &PointerEvent::new(PointerKind::Down, first.x, first.y));
+            assert!(down.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close" || cmd == "addon.pen.close")));
+            d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].closed = true;
+            let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+            assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.close")));
+            // Apply the closing preview before asking for overlays.
+            d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 0).unwrap().h_in = incoming;
+            let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+            let color = d.layer_color(id);
+            let handles = |cx: &ToolContext| {
+                tool.overlays(cx).into_iter().filter(|o| matches!(o, Overlay::Handle { .. } | Overlay::Line { .. })).collect::<Vec<_>>()
+            };
+            let shaped = [Overlay::Line { a: first, b: incoming, color, dashed: false }, Overlay::Handle { p: incoming, color }];
+            assert_eq!(handles(&c), shaped, "{}, in a compound path: {in_compound}", tool.id());
+            let on = handles(&ToolContext { handles_multiple: true, ..plain(&d, &s, &p) });
+            assert_eq!(on, if in_compound { shaped.to_vec() } else { vec![] }, "{}, in a compound path: {in_compound}", tool.id());
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y));
+            assert!(handle_marks(&*tool, &c).is_empty());
+        }
+    }
+}
+
+/// An anchor added to a path inside a selected compound path shows its handles while a drag pulls
+/// them out. Until the document holds the new anchor, the anchor before it shows none.
+#[test]
+fn pen_and_smart_pen_show_the_handles_of_an_anchor_added_in_a_compound_path() {
+    let last = Point::new(200.0, 400.0);
+    let before = Anchor::smooth(last, Point::new(220.0, 420.0));
+    let (d, id, s) = drawing_in_compound(craft_geom::SubPath::new(vec![Anchor::corner(Point::new(100.0, 300.0)), before], false));
+    let p = paint();
+    let (at, end) = (Point::new(300.0, 300.0), Point::new(330.0, 280.0));
+    for mut tool in pens_drawing_from(last, &plain(&d, &s, &p)) {
+        let began = &d;
+        let mut d = d.clone();
+        tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, end.x, end.y));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.appendAnchor" || cmd == "addon.pen.append")));
+        let pending = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
+        assert!(handle_marks(&*tool, &pending).is_empty(), "{}", tool.id());
+        // Apply the preview before asking for overlays.
+        let added = Anchor::smooth(at, end);
+        d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].anchors.push(added);
+        let c = ToolContext { handles_multiple: false, interaction_doc: Some(began), ..plain(&d, &s, &p) };
+        assert_eq!(handle_marks(&*tool, &c), [added.h_in, added.h_out], "{}", tool.id());
+    }
+}
+
+/// With the preference off, a handle pulled out of an anchor of a path selected whole shows: the
+/// last anchor's with the Pen, any anchor's with an Alt-drag of the Smart Pen.
+#[test]
+fn pen_and_smart_pen_show_a_handle_pulled_out_of_an_anchor() {
+    let last = Point::new(200.0, 400.0);
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), last], false));
+    let p = paint();
+    let end = Point::new(230.0, 380.0);
+    let smart = crate::addons::smart_pen::SmartPenTool::default();
+    let pen = PenTool { drawing: true, ..PenTool::default() };
+    for (mut tool, alt) in [(Box::new(pen) as Box<dyn Tool>, false), (Box::new(smart), true)] {
+        let mut d = d.clone();
+        let mods = Mods { alt, ..Mods::default() };
+        tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Down, last.x, last.y).with_mods(mods));
+        let acts = tool.pointer(&plain(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, end.x, end.y).with_mods(mods));
+        assert!(acts.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "path.setHandle")));
+        // Apply the preview before asking for overlays.
+        d.node_mut(id).unwrap().path_data_mut().unwrap().anchor_mut(0, 1).unwrap().h_out = end;
+        let c = ToolContext { handles_multiple: false, ..plain(&d, &s, &p) };
+        assert_eq!(handle_marks(&*tool, &c), [end], "{}", tool.id());
+    }
+}
+
 /// #6634: on a smooth first anchor the closing drag turns the outgoing handle in line with the
 /// incoming one; Alt pressed mid-drag sends the outgoing handle where the drag had turned it.
 #[test]
@@ -1573,6 +1784,41 @@ fn clicking_a_selected_blend_spine_adds_a_point() {
     assert_eq!(a, vec![Action::Exec("object.blend.spine.addAnchor".into(), json!({"id": g.0, "x": 160.0, "y": 310.0}))]);
     // A key's own point is left alone (the click snaps to the spine line).
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 310.0)), vec![]);
+}
+
+/// A path end near a selected blend's spine pulls the point within reach of the spine: the press adds
+/// an anchor to the spine, so the hover does not name the path.
+#[test]
+fn the_hover_object_is_none_where_the_snapped_press_edits_a_spine() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let key = |id: NodeId, x: f64| {
+        let r = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 304.0, x + 4.0, 308.0));
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art()))
+    };
+    let (g, k1, k2, line) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let blend = NodeKind::Blend { children: vec![key(k1, 100.0), key(k2, 200.0)], spec: Default::default() };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(g, blend)).unwrap();
+    let end = Point::new(160.0, 310.5);
+    let path = craft_geom::shapes::line(end, Point::new(160.0, 400.0));
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    let at = Point::new(160.0, 313.5);
+    for (on_spine, want) in [(false, Some(line)), (true, None)] {
+        if on_spine {
+            s.set([g]);
+        }
+        let cx = cx(&d, &s, &p);
+        let mut pen = PenTool::default();
+        pen.pointer(&cx, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&cx, at), Some(end));
+        assert_eq!(pen.cursor(&cx, at, Mods::default()), Cursor::PenContinue);
+        assert_eq!(pen.hover_object(&cx, at, Mods::default()).map(|h| h.id), want, "spine selected: {on_spine}");
+        if on_spine {
+            let acts = pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            assert_eq!(acts, vec![Action::Exec("object.blend.spine.addAnchor".into(), json!({"id": g.0, "x": end.x, "y": end.y}))]);
+        }
+    }
 }
 
 fn click(t: &mut PenTool, cx: &ToolContext, x: f64, y: f64, m: Mods) -> Vec<Action> {

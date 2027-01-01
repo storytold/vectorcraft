@@ -125,9 +125,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// What a navigator picture slot shows: document `uid`, the artboards only, dashed lines drawn as
-/// solid lines. The document's revision, the region, and stroke trimming are the picture's version
-/// ([`NavThumbs::revision`]), so a new revision replaces the picture of the same slot and the old
-/// one stays as its stand-in until the new one lands.
+/// solid lines. The document's revision, the region, stroke trimming and what pictures show besides the
+/// document are the picture's version ([`NavThumbs::revision`]), so a new revision replaces the picture of the same
+/// slot and the old one stays as its stand-in until the new one lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct NavKey {
     uid: u64,
@@ -138,6 +138,11 @@ struct NavKey {
 /// The slot of document `uid` under `options`.
 fn nav_key(uid: u64, options: &PanelOptions) -> NavKey {
     NavKey { uid, artboard_only: options.view_artboard_contents_only, solid_dashes: options.solid_dashes }
+}
+
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<NavKey>::in_context(ctx, "navigator", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
 }
 
 /// The color the view box is drawn in: [`PanelOptions::color`], or Light Red when it is not a color.
@@ -152,12 +157,14 @@ struct NavThumbs {
     region: DRect,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
+    /// What the picture shows besides the document ([`super::picture_key`]).
+    pictures: u64,
 }
 
 impl NavThumbs {
-    /// The source of `doc` at `revision`, over `region` (document units).
+    /// The source of `doc` at `revision`, over `region` (document units), as it is drawn now.
     fn new(doc: &Arc<vectorcraft_doc::Document>, revision: u64, region: DRect) -> Self {
-        Self { doc: doc.clone(), revision, region, trim: trim_key() }
+        Self { doc: doc.clone(), revision, region, trim: trim_key(), pictures: super::picture_key() }
     }
 }
 
@@ -167,6 +174,7 @@ impl ThumbSource<NavKey> for NavThumbs {
         self.revision.hash(&mut hasher);
         [self.region.x0, self.region.y0, self.region.x1, self.region.y1].map(f64::to_bits).hash(&mut hasher);
         self.trim.hash(&mut hasher);
+        self.pictures.hash(&mut hasher);
         Revision::new(hasher.finish())
     }
 
@@ -175,11 +183,13 @@ impl ThumbSource<NavKey> for NavThumbs {
         let trim = self.trim & 1 != 0;
         // The longest side of the region gets `side` pixels.
         let scale = f64::from(request.side) / region.width().max(region.height()).max(f64::EPSILON);
+        // The job shows colors and pure black as they were when the picture was asked for.
+        let (options, cms) = (image_options(key), vectorcraft_color::cms::active());
         ThumbRender::Later(Box::new(move |_cancel| {
-            let options = image_options(key);
             let doc = doc.without_template_sublayers();
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = with_trim_inner_lobes(trim, || renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options)));
+            let draw = || renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            let image = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }
@@ -205,27 +215,27 @@ fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_onl
     region
 }
 
-/// How the image `key` names is drawn: as exported (template layers and guides left out),
-/// transparent, with images far smaller than they are sampling their mip levels, with Draw
-/// Dashed Lines as Solid Lines, dashed strokes without their dashes, and with View Artboard
-/// Contents Only, the art cut to the artboards (none in the gaps between them).
+/// How the image `key` names is drawn when it is asked for now: as exported (template layers and guides left
+/// out), but with pure CMYK black as the canvas shows it, transparent, with images far smaller than they are
+/// sampling their mip levels, with Draw Dashed Lines as Solid Lines, dashed strokes without their dashes, and
+/// with View Artboard Contents Only, the art cut to the artboards (none in the gaps between them).
 fn image_options(key: NavKey) -> vectorcraft_render::RenderOptions {
     vectorcraft_render::RenderOptions {
         skip_templates: true,
         image_mips: true,
         solid_dashes: key.solid_dashes,
         trim: key.artboard_only,
-        ..Default::default()
+        ..vectorcraft_render::RenderOptions::for_preview()
     }
 }
 
 thread_local! {
     /// Renders the pictures on the thread of the lane that makes them.
-    static NAV_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static NAV_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     /// Renders the images with Draw Dashed Lines as Solid Lines on, on the thread that renders
     /// them: each renderer draws every image it makes with one setting, so the art it keeps from
     /// one image is drawn the same way in the next.
-    static SOLID_RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+    static SOLID_RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// `view` with its centre moved into the region's frame: the framework's document is
@@ -244,9 +254,10 @@ fn view_params(edited: &CanvasView, region: DRect, print: Option<f64>, ui_scalin
     json!({"zoom": crate::state::zoom_display_percent(zoom, print), "center": [edited.center.x + region.x0, edited.center.y + region.y0]})
 }
 
+/// Draws the Navigator panel with a document preview and the current canvas viewport.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        super::empty_state(ui, "map", tl!("No document"), tl!("Open a document to navigate it."));
+        super::empty_state(ui, "dc-navigator", tl!("No document"), tl!("Open a document to navigate it."));
         return;
     };
     let (doc, uid, revision) = (st.doc.clone(), st.uid, st.revision);
@@ -283,6 +294,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .proxy(proxy_color(options))
         .preview(NavigatorPreview::Paint(paint))
         .show(ui);
+    crate::graphics::note_drawing(ui.ctx(), out.response.id);
     if let Some(edited) = out.view.value()
         && *edited != given
     {
@@ -299,6 +311,31 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// Closing a document drops its Navigator picture and preserves the open document's picture.
+    #[test]
+    fn navigator_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<NavKey>::in_context(&ctx, "navigator", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let key = nav_key(app.session.active().unwrap().uid, &PanelOptions::default());
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key, revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
+
     /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
     #[test]
     fn the_navigator_picture_leaves_template_sublayers_out_of_a_layers_fill() {
@@ -313,6 +350,28 @@ mod tests {
         let blank = picture(vectorcraft_doc::Document::new(100.0, 100.0));
         assert_eq!(picture(crate::testing::filled_layer_with_sublayer(true)), blank);
         assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The navigator's picture shows pure CMYK black as the canvas does.
+    #[test]
+    fn the_navigator_picture_follows_the_black_on_screen() {
+        use crate::testing::black_on_screen;
+        if !crate::testing::in_own_process("panels::navigator::tests::the_navigator_picture_follows_the_black_on_screen") {
+            return;
+        }
+        let doc = Arc::new(black_on_screen::page());
+        let (key, request) = (NavKey { uid: 1, artboard_only: false, solid_dashes: false }, ThumbRequest::for_cell(20.0, 1.0));
+        black_on_screen::assert_followed(|| {
+            let source = NavThumbs::new(&doc, 1, DRect::new(0.0, 0.0, 20.0, 20.0));
+            (source.revision(&key, &request), source.render(&key, &request))
+        });
+    }
+
+    /// The navigator's picture shows its colors as in the color settings in force when it was asked for.
+    #[test]
+    fn the_navigator_picture_keeps_its_color_settings() {
+        let (key, request) = (NavKey { uid: 1, artboard_only: false, solid_dashes: false }, ThumbRequest::for_cell(20.0, 1.0));
+        crate::testing::black_on_screen::assert_colors_kept(|doc| NavThumbs::new(doc, 1, DRect::new(0.0, 0.0, 20.0, 20.0)).render(&key, &request));
     }
 
     /// The navigator fits the art its picture draws, not the template layers it leaves out, also in a

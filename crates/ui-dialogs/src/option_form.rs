@@ -2,13 +2,14 @@
 //! Options, Tile Edge Color and Gap Options: a form over JSON values on the window's dialog host. Each dialog is
 //! an [`OptionSpec`]: its keys, its rows, what OK runs. OK files the values as a held answer; [`pump`] checks the
 //! colours, runs the spec and answers it, so a refusal keeps the dialog open with its reason.
+//! A dialog of a tool's options has a Reset button, which puts the tool's defaults in the form.
 
 use std::ops::RangeInclusive;
 
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Sampler as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Sampler as _, Show as _, ShowContainer as _, retire_drafts};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Row;
@@ -16,6 +17,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, HostRequests};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
+use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
 use craft::ui::text::NumberField;
@@ -24,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::host::preview_canvas;
 use super::tile_edge_color::checked;
+use super::tool_options::default_options;
 pub(crate) use super::tool_options::title as tool_title;
 use super::{layer_color, live_paint_bucket, live_paint_gaps, live_paint_selection, shape_builder_options, tile_edge_color};
 use crate::VectorcraftApp;
@@ -37,6 +40,9 @@ pub struct OptionSpec {
     pub key: &'static str,
     /// The title.
     pub title: fn() -> String,
+    /// The tool whose options the dialog edits: Reset puts its defaults back. A dialog that edits something else has
+    /// `None` and no Reset button; there Cancel, with Alt held, puts back the values the dialog opened with.
+    pub tool: Option<&'static str>,
     /// The values the dialog edits; a field automation sets is one of them.
     pub keys: &'static [&'static str],
     /// The keys whose value is a colour: OK refuses a value that is not one.
@@ -129,7 +135,7 @@ impl Rows<'_> {
     pub(crate) fn radios(&mut self, ui: &mut Ui, key: &str, label: &str, options: &[(&str, &str)]) {
         let mut chosen = self.text(key).to_owned();
         RadioGroup::new(word(label), Bind::bound(&mut chosen)).show(ui, |ui, _| {
-            Row::new().show(ui, |ui, _| {
+            Row::new().wrap(true).show(ui, |ui, _| {
                 for (value, text) in options {
                     Radio::new((*value).to_owned()).label(word(text)).show(ui);
                 }
@@ -141,12 +147,12 @@ impl Rows<'_> {
     }
 
     /// A number field over `values[key]`, counting `unit`, kept within `range`.
-    pub(crate) fn number(&mut self, ui: &mut Ui, key: &str, label: &str, range: RangeInclusive<f64>, unit: UnitKind, enabled: bool) {
+    pub(crate) fn number(&mut self, ui: &mut Ui, key: &'static str, label: &str, range: RangeInclusive<f64>, unit: UnitKind, enabled: bool) {
         let current = self.float(key, *range.start());
         let symbol = Env::of(ui).units().symbol(unit);
         let field = NumberField::new(word(label), Bind::given(Some(current))).range(range).unit_kind(unit).unit(symbol).enabled(enabled);
         let number = if let Some(show) = &mut self.inline_number {
-            show(ui, field, current, enabled)
+            show(ui, key, field, current, enabled)
         } else {
             field.show(ui).edit.events.landed().copied().flatten()
         };
@@ -177,6 +183,10 @@ pub struct OptionForm {
     id: DialogId,
     /// The values the spec's keys hold.
     pub(crate) values: Map<String, Value>,
+    /// The defaults of the spec's tool, which Reset puts back.
+    defaults: Option<Map<String, Value>>,
+    /// The layer the dialog was last drawn in, whose field drafts Reset ends.
+    scope: Option<egui::Id>,
     /// What the spec's `run` needs beside the values: the groups Gap Options applies to.
     pub(crate) extra: Value,
     /// Lengths kept in points and shown in the General unit, read when the dialog opened.
@@ -213,6 +223,8 @@ pub fn open(app: &mut VectorcraftApp, spec: &'static OptionSpec, values: Map<Str
         spec,
         id: dialog_id(spec.key),
         values,
+        defaults: spec.tool.map(|tool| tool_values(spec, &default_options(tool))),
+        scope: None,
         extra,
         lengths,
         preview: false,
@@ -237,28 +249,50 @@ fn tool_values(spec: &OptionSpec, options: &Value) -> Map<String, Value> {
     spec.keys.iter().filter_map(|key| Some((key.to_string(), options.get(*key)?.clone()))).collect()
 }
 
+/// `form` with the Reset button, which sets `defaults` and ends what is typed in a field but not yet its value.
+fn with_reset<'a>(form: FormDialog<'a, Map<String, Value>>, defaults: &'a Map<String, Value>, ctx: &Context) -> FormDialog<'a, Map<String, Value>> {
+    let ctx = ctx.clone();
+    form.reset_with(move |_, _, _| defaults.clone()).reset_button(true).on_reset(move |_| {
+        if let Some(scope) = focus::open_scope(&ctx) {
+            retire_drafts(&ctx, scope, None);
+        }
+    })
+}
+
 /// The Properties picker and the tool state it was opened on.
 pub struct ToolColorPick {
     id: DialogId,
     document: (u64, u64),
     tool: &'static str,
+    /// The color option of `tool` that the picker sets.
+    key: &'static str,
     before: Value,
 }
 
-type InlineNumber<'a> = dyn FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64> + 'a;
+/// Draws the number field of an option, by its key, over the value it shows and whether it takes input. Answers the
+/// field's new value.
+type InlineNumber<'a> = dyn FnMut(&mut Ui, &'static str, NumberField<'_>, f64, bool) -> Option<f64> + 'a;
+
+/// The rows the Properties panel shows for `tool`. The Fill Area tool shows the options it shares with the Shape
+/// Builder.
+fn tool_spec(tool: &str) -> Option<&'static OptionSpec> {
+    Some(match tool {
+        "livePaintBucket" => &live_paint_bucket::SPEC,
+        "livePaintSelection" => &live_paint_selection::SPEC,
+        "shapeBuilder" => &shape_builder_options::SPEC,
+        "fillArea" => &shape_builder_options::FILL_AREA,
+        _ => return None,
+    })
+}
 
 /// The rows of `tool`'s options in the Properties panel. `show_number` draws a number field and answers its new value.
-pub fn live_paint_properties(
+pub fn tool_properties(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     tool: &'static str,
-    show_number: &mut impl FnMut(&mut Ui, NumberField<'_>, f64, bool) -> Option<f64>,
+    show_number: &mut impl FnMut(&mut Ui, &'static str, NumberField<'_>, f64, bool) -> Option<f64>,
 ) {
-    let spec = match tool {
-        "livePaintBucket" => &live_paint_bucket::SPEC,
-        "livePaintSelection" => &live_paint_selection::SPEC,
-        _ => return,
-    };
+    let Some(spec) = tool_spec(tool) else { return };
     let options = app.session().tool_options_of(tool);
     let mut values = tool_values(spec, &options);
     let mut rows = Rows { values: &mut values, lengths: crate::lengths::general_lengths(app), inline_number: Some(show_number), request: None };
@@ -274,35 +308,37 @@ pub fn live_paint_properties(
         app.status(error);
     }
     if let Some(mut request) = request
+        && let Some(key) = spec.colors.first().copied()
         && let Some(doc) = app.session().active()
         && let Some(dialogs) = app.dialogs()
     {
         let document = (doc.uid, doc.reverts);
-        let before = app.session().tool_options_of(tool)["color"].clone();
-        request.key = "livePaintToolColor".into();
+        let before = app.session().tool_options_of(tool)[key].clone();
+        request.key = "toolOptionColor".into();
         let picker = ColorPickerDialog::from_request(request).swatch_view(app.picker_swatches());
         let id = dialogs.with(|host| host.open(picker));
-        app.open_dialogs_mut().live_paint_color = Some(ToolColorPick { id, document, tool, before });
+        app.open_dialogs_mut().tool_color = Some(ToolColorPick { id, document, tool, key, before });
     }
 }
 
 fn settle_tool_color(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs) {
-    let Some(pick) = &app.open_dialogs().live_paint_color else { return };
+    let Some(pick) = &app.open_dialogs().tool_color else { return };
     let Some(answer) = dialogs.with(|host| host.take_by_id::<ColorPickerDialog>(pick.id)) else { return };
-    let Some(pick) = app.open_dialogs_mut().live_paint_color.take() else { return };
+    let Some(pick) = app.open_dialogs_mut().tool_color.take() else { return };
     let Some(answer) = answer.ok() else { return };
+    let Some(spec) = tool_spec(pick.tool) else { return };
     let options = app.session().tool_options_of(pick.tool);
     if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == pick.document)
         || app.session().tool_id() != pick.tool
-        || options["color"] != pick.before
-        || pick.tool == "livePaintBucket" && !options["highlight"].as_bool().unwrap_or(false)
+        || options[pick.key] != pick.before
+        || (spec.inactive)(&tool_values(spec, &options), pick.key)
     {
         return;
     }
     let mut values = Map::new();
     layer_color::apply_answers(
         &mut values,
-        "color",
+        pick.key,
         &[HostAnswer::Color { key: craft::color_ui::ui::ColorChoice::CUSTOM_KEY.into(), color: answer.picked.color }],
     );
     if let Err(error) = set_tool_options(app, pick.tool, &values) {
@@ -341,7 +377,7 @@ impl StackDialog for OptionForm {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !measuring;
         let answers = if measuring { Vec::new() } else { self.requests.take_answers() };
-        let OptionForm { spec, values, lengths, preview, preview_paused, canvas, open, held, requests, .. } = self;
+        let OptionForm { spec, values, defaults, scope, lengths, preview, preview_paused, canvas, open, held, requests, .. } = self;
         let canvas = *canvas;
         let (spec, lengths) = (*spec, *lengths);
         let show_pause = *preview && *preview_paused;
@@ -355,7 +391,11 @@ impl StackDialog for OptionForm {
         if spec.preview {
             form = form.preview(Some(Bind::bound(preview)));
         }
+        if let Some(defaults) = defaults {
+            form = with_reset(form, defaults, ui.ctx());
+        }
         let shown = form.show(ui, |ui, form, values| {
+            *scope = focus::open_scope(ui.ctx());
             if let Some(canvas) = canvas {
                 form.keep_view_open(canvas);
             }
@@ -409,6 +449,20 @@ impl StackDialog for OptionForm {
 
     fn held_state(&self) -> Option<HeldOk> {
         self.held.state()
+    }
+
+    fn can_reset(&self) -> bool {
+        self.defaults.is_some()
+    }
+
+    /// Reset as the button: the tool's defaults, with the dialog left open.
+    fn reset(&mut self, ctx: &Context) -> bool {
+        let Some(defaults) = &self.defaults else { return false };
+        self.values.clone_from(defaults);
+        if let Some(scope) = self.scope {
+            retire_drafts(ctx, scope, None);
+        }
+        true
     }
 
     /// The values by key, and `preview` where the dialog has the check box.

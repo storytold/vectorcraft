@@ -26,7 +26,7 @@ pub(super) struct MaskPlaces<'a> {
     pub(super) own: &'a HashMap<NodeId, Option<BezPath>>,
     /// The frames and paths by story and frame ([`super::ai::text_frames`]).
     pub(super) scanned: &'a HashMap<(u32, usize), BezPath>,
-    /// The center of the file's template box.
+    /// The text document's canvas center in the units of the art, y up ([`type_center`](crate::import::ate::type_center)).
     pub(super) template: Option<(f64, f64)>,
     /// Art space → the document, or the patterns' space.
     pub(super) to_doc: Affine,
@@ -329,18 +329,18 @@ impl MaskType {
         objects
     }
 
-    /// The text objects made that `doc`'s layers still have in their opacity masks, each with its own
-    /// scale ([`StoryReads::own_scale`]).
-    pub(super) fn in_masks<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
+    /// The text objects made that `doc`'s layers still have in their opacity masks, each with its id and
+    /// its own scale ([`StoryReads::own_scale`]).
+    pub(super) fn in_masks<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(NodeId, f64, &'a TextObject)> {
         self.in_art(doc.layers.iter(), read)
     }
 
     /// [`Self::in_masks`] for the text objects made in patterns' tiles and in the masks there.
-    pub(super) fn in_tiles<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
+    pub(super) fn in_tiles<'a>(&self, doc: &'a Document, read: &StoryReads<'_>) -> Vec<(NodeId, f64, &'a TextObject)> {
         self.in_art(doc.patterns.iter().flat_map(|p| p.art.iter()), read)
     }
 
-    fn in_art<'a>(&self, art: impl Iterator<Item = &'a Arc<Node>>, read: &StoryReads<'_>) -> Vec<(f64, &'a TextObject)> {
+    fn in_art<'a>(&self, art: impl Iterator<Item = &'a Arc<Node>>, read: &StoryReads<'_>) -> Vec<(NodeId, f64, &'a TextObject)> {
         if self.made.is_empty() {
             return vec![];
         }
@@ -352,7 +352,7 @@ impl MaskType {
                 }
             });
         }
-        self.made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)?, *texts.get(id)?))).collect()
+        self.made.iter().filter_map(|(story, frame, id)| Some((*id, read.own_scale(*story, *frame)?, *texts.get(id)?))).collect()
     }
 }
 

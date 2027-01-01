@@ -1,0 +1,1 @@
+When a linked document is stretched, turned or reflected inside a live object, a plain path can keep its shape with one visible Warp, Free Distort, Tweak, or Transform effect. This applies to paths with solid paint or no paint, without brushes, appearance-item effects, opacity masks, or perspective. The Transform case covers effects without copies.

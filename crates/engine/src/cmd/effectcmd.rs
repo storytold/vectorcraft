@@ -6,24 +6,30 @@
 //! the objects inside them (see `appearance`).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
-use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::appearance::{MAX_ALIGNED, ON_ART, SharedStack, align_effects};
+use vectorcraft_doc::pucker_bloat::{PUCKER_BLOAT, halve_params};
+use vectorcraft_doc::random_transform::number;
+use vectorcraft_doc::scribble::{SCRIBBLE, turn_params};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
+use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
 
 use super::appearance::{
-    ItemTarget, aligned, aligned_effect_reference, appearance_targets, design_reference, edit_targets, index_param, item_indices, item_target,
-    item_target_at, reference_of, with_reference,
+    ItemTarget, aligned, aligned_effect_reference, appearance_roots, appearance_targets, design_reference, edit_targets, index_param, item_indices,
+    item_target, item_target_at, reference_of, targets_contents, with_reference,
 };
 use super::expand::has_seeded;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::WRAPS_DROPPED;
+use super::textwrap_results::{WRAPS_DROPPED, append_warning, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -57,7 +63,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Apply Effect",
             [],
             None,
-            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids (the object that item and index describe comes first), index, item, grouped?}",
+            "{effect: id (see effect.list, e.g. \"stylize.dropShadow\", \"distort.roughen\", \"warp.arc\", or \"plugin.<id>\" for an installed effect plug-in), params?: {…} (missing keys take the dialog defaults; without onArt, an Outline Stroke, a Scribble or a Convert to Shape gets it as true as an effect of a whole path or compound path, and stays without it elsewhere), puckerBloatAmount?: \"full\" (A Pucker & Bloat always takes its amount in full when applied. It refuses values other than full or null. Action set files write this field.), item?: appearance item index|null (apply to that fill/stroke only; omitted: the Appearance panel's active item, else the whole object), ids?|id?: [..] (layers too), target?: \"object\"|\"contents\" (contents: the objects inside groups and layers), aligned?: bool (item is a row of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target gets the effect on its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, a row of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (with params bevel {custom: name}: the custom bevel's points, used in place of the bevels file's; the journal records them so a replay draws the same bevel after the file changes), defaultOnArt?: bool (default true: whether a new effect whose params leave onArt out gets it as above; the journal records it, and a saved step without it plays with it false, as does a call from a filter plug-in)} append a live effect to each selected object's appearance (a group's or layer's apply to its members as one piece: one combined shadow; a Pathfinder effect, which combines a group's contents, groups several loose selected objects first, in the same undo step); the art of a graph design in a graph series is left out, and objects that are all such art are an error (docs/mcp.md) → {ids (the object that item and index describe comes first), index, item, grouped?}",
             has_doc,
             apply
         ),
@@ -84,7 +90,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Effect Options",
             [],
             None,
-            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
+            "{index: int, params?: {…} (merged into the current parameters; without a type, style or visibility setting, validated 3D values equal to their current values including defaults change nothing and add no undo step), warpStyle?: string (an existing Warp style suffix, e.g. arc or flag; changes only an applied Warp in place; params are checked against the new style), threeDType?: plane|extrude|revolve|inflate (the 3D and Materials panel's object type: changes only an applied 3D effect in place into Rotate, Extrude & Bevel, Revolve or Inflate; the settings the new effect also takes keep their values, rotation angles wrapped into -180..180 outside Revolve, and the others start at its defaults; params then merge into the new effect's; the type the effect already has, with nothing else given, changes nothing and records no undo step), scribbleAngle?: counterclockwise|clockwise (which way a Scribble's angle in params turns, counterclockwise by default; clockwise is for actions recorded when it did; any other word is refused, and the angles of other effects do not turn), puckerBloatAmount?: full|half (how much of a Pucker & Bloat's amount in params each anchor moves, full by default; half is for actions recorded when it moved half, and halves the amount; any other word is refused, and the amounts of other effects stay), visible?: bool (any other value but null is refused, when a step plays too), item?: appearance item index|null (as effect.remove), itemFallback?: bool (for a captured active row with aligned and named targets: use the same row index when no equal row exists), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the stack of the first of ids, else of the first selected object's reference stack (see docs/mcp.md for compound members and Contents edits): each other target edits its equal effect or, for ordinary object effects, the same effect ID at the same index if it fits the stacking order; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), savedBevel?: [[x, y]…] (as effect.apply)} → {ids}",
             has_doc,
             set_params
         ),
@@ -102,7 +108,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Expand Appearance",
             ["Object"],
             None,
-            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency (type, an image or a symbol instance hidden or locked in a selected group stays so, except that the region of clipping type can lose its lock; a locked path whose Transform effect makes copies stays locked as its art, with the copies inside it unlocked, and a locked path that becomes a group of its fills and strokes stays locked as that group, with the pieces inside it unlocked), geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; when a fill, a stroke or one of their shadows or outer glows has a blend mode, each fill and stroke of a path, compound path or type becomes an object or an image of its own that blends with the art behind it, unless one image has to hold them, as for a fill with both a Multiply shadow and a blur; an object with Rasterize as the only raster effect in its own list becomes an image made as object.rasterize makes it with the effect's options (in RGB where that command makes a CMYK image), with the raster effects of its fills and strokes in it, when the image is at most 64 million pixels and 32,768 pixels per side). If the copies of a live object carry raster effects, listed before the Transform effect that makes them, and use resources held only by a placed file, the object, its copies, and their raster effects become one image, in which a shadow's or glow's blend mode does not mix with the art behind the object. In the expanded art, type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex, when the pattern nesting limit prevents a complete render, or when a geometry effect can't be applied in full: its result is too complex, a Transform effect can't make all its copies, its plug-in fails, is missing or is turned off, or a linked opacity mask can't take the effect. The object keeps its effects. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; white strokes stayed in the Vector Halftone dots because they could not be cut apart from the objects over them; one image holds fills, strokes, shadows or glows whose blend modes then don't reach the art behind the object; raster effects were left past the limits; the new art lost text wrap options because wrapping text around it would take too much work; or Expand Appearance skipped objects because a stroke was too complex to outline, the pattern nesting limit prevented a complete render or a geometry effect could not be applied in full), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
+            "{ids?|id?: [..] (one that is hidden, locked or on a locked artboard is refused), target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency (type, an image or a symbol instance hidden or locked in a selected group stays so, except that the region of clipping type can lose its lock; a locked path whose Transform effect makes copies stays locked as its art, with the copies inside it unlocked, and a locked path that becomes a group of its fills and strokes stays locked as that group, with the pieces inside it unlocked), geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, with members that knock each other out in a knockout group of their own above that image, except in a layer with sublayers or with a clipping path that paints and in a live group such as a graph or a Live Paint group, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; when a fill, a stroke or one of their shadows or outer glows has a blend mode, each fill and stroke of a path, compound path or type becomes an object or an image of its own that blends with the art behind it, unless one image has to hold them, as for a fill with both a Multiply shadow and a blur; an object with Rasterize as the only raster effect in its own list becomes an image made as object.rasterize makes it with the effect's options (in RGB where that command makes a CMYK image), with the raster effects of its fills and strokes in it, when the image is at most 64 million pixels and 32,768 pixels per side). If the copies of a live object carry raster effects, listed before the Transform effect that makes them, and use resources held only by a placed file, the object, its copies, and their raster effects become one image, in which a shadow's or glow's blend mode does not mix with the art behind the object. In the expanded art, type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks, which stands for the object's slice in the Object › Slice commands; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. A fill that Don't Fill Open Paths hides stays on a path that stays open and is left out where an effect closes the path; an object that draws nothing because of the setting stays as it is, with its fill and effects, when expanding would take the fill away. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex, when the pattern nesting limit prevents a complete render, or when a geometry effect can't be applied in full: its result is too complex, a Transform effect can't make all its copies, the effects of one expansion would make more than 4,000,000 objects, its plug-in fails, is missing or is turned off, or a linked opacity mask can't take the effect. The object keeps its effects. When nothing else expands that is an error. The same goes for a group, symbol instance or live object whose Outline Stroke or plug-in effect reads its own strokes and fills in the faces of a 3D effect on an object around the one given, and for an object with something those faces leave out (a group's or layer's own fills and strokes, raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone, a 3D effect of its own, the effects of a fill or stroke, the art of a brush, the different fills and strokes of type that would become outlines, and, unless the 3D effect is Rotate, a second fill or stroke that would become an object of its own with a solid of its own): expanding it would change the faces, so expand the object with the 3D effect instead. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; a contour gradient was drawn with its first color stop or at a lower resolution; white strokes stayed in the Vector Halftone dots because they could not be cut apart from the objects over them; one image holds fills, strokes, shadows or glows whose blend modes then don't reach the art behind the object; a blend in the resources that joined from a placed document stayed live and takes new random values for its Transform effects; raster effects were left past the limits; the new art lost text wrap options because wrapping text around it would take too much work; or Expand Appearance skipped objects because a stroke was too complex to outline, the pattern nesting limit prevented a complete render, a geometry effect could not be applied in full or the faces of a 3D effect around them would change), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
             can_expand,
             expand_appearance
         ),
@@ -120,7 +126,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Move Effect",
             [],
             None,
-            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within identical object effect lists; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step → {ids (the object that item and index describe comes first), index, item}",
+            "{from: int|[int] (position in the source list; a list moves several effects of that list, which keep their order and land together), to: int (the position of the (first) moved effect in the destination list afterwards), fromItem?: appearance item index|null (the source list: that fill/stroke's effects, null the object's; omitted: the active item, else the object's), toItem?: item index|null (the destination list; default: the source list), copy?: bool (copy instead of move, as Alt-dragging the row), ids?|id?: [..], target?: \"object\"|\"contents\", aligned?: bool (different appearances allow only a reorder within the same shared fill or stroke, or within object effect lists that are identical or differ only in onArt; a graph design's art given first still requires equal appearances)} reorder an effect or move it between the object and its fills/strokes, as one undo step (an effect moved or copied to a fill or stroke loses its onArt) → {ids (the object that item and index describe comes first), index, item}",
             has_doc,
             move_effect
         ),
@@ -326,6 +332,42 @@ impl Session {
         let cmd = if index.is_some() { "effect.setParams" } else { "effect.apply" };
         effect_targets(self, p, item_target(self, p, cmd)?, index, cmd)
     }
+
+    /// Can the effects of `node`, an object of the active document, those of its fill or stroke `item`
+    /// when given, have `onArt` on?
+    pub fn accepts_on_art(&self, node: &Node, item: Option<usize>) -> bool {
+        self.active().is_some_and(|st| accepts_on_art(&st.doc, node, item))
+    }
+
+    /// Returns the `onArt` default (on) for a new effect without reading `onArt` or `defaultOnArt` in `p`.
+    /// With `index`, returns the shared setting for the edited effects, with an absent option treated as off.
+    /// Returns `None` if the targets can't be resolved, there are no targets, the option is unsupported,
+    /// or the edited effects disagree.
+    pub fn effect_on_art(&self, id: &str, p: &Value, index: Option<usize>) -> Option<bool> {
+        if !effects::takes_on_art(id) {
+            return None;
+        }
+        let targets = self.effect_dialog_targets(p, index).ok()?;
+        let d = &self.doc().ok()?.doc;
+        let mut shared = None;
+        for (node, at, k) in targets {
+            let n = d.node(node)?;
+            let on = if index.is_some() {
+                // An edit leaves a target with no effect at the index as it is.
+                let Some(e) = n.appearance.effects_at(at).and_then(|fx| fx.get(k)) else { continue };
+                if e.id != id {
+                    return None;
+                }
+                effects::flag(&e.params, ON_ART, false)
+            } else {
+                true
+            };
+            if !accepts_on_art(d, n, at) || *shared.get_or_insert(on) != on {
+                return None;
+            }
+        }
+        shared
+    }
 }
 
 pub(crate) fn effect_targets(s: &Session, p: &Value, item: ItemTarget, index: Option<usize>, cmd: &str) -> Result<Vec<EffectTarget>> {
@@ -438,7 +480,7 @@ fn effect_index_mapping(
     }
     #[cfg(test)]
     EFFECT_LISTS_MATCHED.set(EFFECT_LISTS_MATCHED.get() + 1);
-    let mut matches = align(first, other, PartialEq::eq);
+    let mut matches = align_effects(first, other);
     // A same-index ID match for a parameter edit must fit between the exact matches.
     if let Some(index) = positional
         && first.get(index).zip(other.get(index)).is_some_and(|(a, b)| a.id == b.id)
@@ -459,24 +501,36 @@ fn check_effect_index(anchor: Option<&Node>, at: Option<usize>, index: usize, cm
     Ok(())
 }
 
-/// One undo step (`label`) running `f` on the effect list `item` addresses on each target (an
-/// appearance item's own effects, or the object's). Errors with `none` when `f` changed no object.
-/// Returns the changed ids.
-#[allow(clippy::too_many_arguments)]
-fn edit_effects(
-    s: &mut Session,
-    p: &Value,
-    item: ItemTarget,
-    cmd: &str,
-    label: &str,
-    none: &str,
-    index: Option<usize>,
-    f: impl FnMut(&mut Vec<Effect>, usize) -> bool,
-) -> Result<Vec<NodeId>> {
-    let targets = effect_targets(s, p, item, index, cmd)?;
-    edit_effects_on(s, &targets, cmd, label, none, f)
+/// One undo step (`label`) adding the new effect `effect` last to the effect list `item` addresses
+/// on each target (an appearance item's own effects, or the object's). With `on_art`, it has `onArt`
+/// on where the target accepts it ([`accepts_on_art`]). Errors when there is no target. Returns the
+/// changed ids.
+fn add_effect(s: &mut Session, p: &Value, item: ItemTarget, cmd: &str, label: &str, effect: &Effect, on_art: bool) -> Result<Vec<NodeId>> {
+    let targets = effect_targets(s, p, item, None, cmd)?;
+    s.edit(label, |d, _| {
+        let mut done = vec![];
+        for &(id, at, _) in &targets {
+            let on_art = on_art && d.node(id).is_some_and(|n| accepts_on_art(d, n, at));
+            let Some(n) = d.node_mut(id) else { continue };
+            let Some(fx) = n.appearance.effects_mut(at) else { continue };
+            let mut effect = effect.clone();
+            if on_art && let Some(params) = effect.params.as_object_mut() {
+                params.insert(ON_ART.into(), true.into());
+            }
+            fx.push(effect);
+            check_revolve_count(n, cmd)?;
+            done.push(id);
+        }
+        if done.is_empty() {
+            return Err(EngineError::Other("Apply Effect: select objects".into()));
+        }
+        Ok(done)
+    })
 }
 
+/// One undo step (`label`) running `f` on the effect list of each target (an appearance item's own
+/// effects, or the object's) with the target's index in it. Errors with `none` when `f` changed no
+/// object. Returns the changed ids.
 fn edit_effects_on(
     s: &mut Session,
     targets: &[EffectTarget],
@@ -501,7 +555,7 @@ fn edit_effects_on(
     })
 }
 
-/// [`edit_effects`] for several effects of one list (`indices`): `f` gets each target's list and
+/// [`edit_effects_on`] for several effects of one list (`indices`): `f` gets each target's list and
 /// the positions of `indices` there, ascending; with `aligned`, a position a target doesn't share
 /// is left out of it, and a target sharing none of them is left out. A position no target has is
 /// an error with `none`, and nothing changes.
@@ -572,6 +626,74 @@ pub fn pathfinder_effect_options(s: &Session) -> effects::PathfinderEffectOption
     }
 }
 
+/// The `effect.apply` parameter that says whether a new effect has `onArt` on when its `params` leave it out.
+pub(super) const DEFAULT_ON_ART: &str = "defaultOnArt";
+
+/// Gives the params `p` of a new step of `command`, made without running it, the `defaultOnArt` that the
+/// journal records when the command runs.
+pub fn set_new_effect_step_defaults(command: &str, p: &mut Value) {
+    if matches!(command, "effect.apply" | "appearance.addEffect")
+        && requested_effect(p).is_some_and(effects::takes_on_art)
+        && p.get("params").and_then(|params| params.get(ON_ART)).is_none()
+        && let Some(fields) = p.as_object_mut()
+    {
+        fields.entry(DEFAULT_ON_ART).or_insert(Value::Bool(true));
+    }
+}
+
+const ON_ART_TARGET: &str = "`onArt` requires an effect on a whole path or compound path (`item: null`, excluding guides and clipping paths)";
+
+/// Can the effects of `node` in `d`, those of its fill or stroke `item` when given, have `onArt` on
+/// ([`Node::accepts_on_art`], [`ON_ART_TARGET`])? A compound clipping path read from a file has no
+/// mark: its clip names it.
+fn accepts_on_art(d: &Document, node: &Node, item: Option<usize>) -> bool {
+    let clips = || {
+        let parent = d.parent_of(node.id).and_then(|parent| d.node(parent));
+        parent.and_then(Node::clipping_path).is_some_and(|path| path.id == node.id)
+    };
+    node.accepts_on_art(item) && !clips()
+}
+
+/// Does new effect `id` with `params` have `onArt` on in each list that accepts it
+/// ([`accepts_on_art`])? It does when `params` leaves the option out and `p`'s `defaultOnArt` is
+/// on, as it is unless given. The journal entry records `defaultOnArt`, and a saved step without it has it
+/// off, so a step from before new effects had `onArt` on draws as it did. A command that a filter plug-in
+/// calls records nothing, so it has it off too, live and in a replay.
+fn new_on_art(s: &mut Session, p: &Value, id: &str, params: &Value, cmd: &str) -> Result<bool> {
+    let on = switch_or(p, DEFAULT_ON_ART, s.notes_preferences(), cmd)?;
+    if !effects::takes_on_art(id) || params.get(ON_ART).is_some() {
+        return Ok(false);
+    }
+    s.note_journal(DEFAULT_ON_ART, on.into());
+    Ok(on)
+}
+
+/// Refuses `onArt: true` in the `params` given for new effect `id` when one of the targets `per`, each
+/// with the list the effect goes to, doesn't accept it ([`accepts_on_art`]).
+fn check_given_on_art(s: &Session, id: &str, params: &Value, per: &[(NodeId, Option<ItemTarget>)], cmd: &str) -> Result<()> {
+    if !effects::takes_on_art(id) || params.get(ON_ART) != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    let d = &s.doc()?.doc;
+    for &(target, at) in per {
+        let Some(at) = at else { continue };
+        let n = d.node(target).ok_or(EngineError::NoNode(target))?;
+        if !accepts_on_art(d, n, at.effects_item(&n.appearance, cmd)?) {
+            return Err(bad(cmd, ON_ART_TARGET));
+        }
+    }
+    Ok(())
+}
+
+/// Takes `onArt` off effect `e`, when it reads it: `e` goes to a list that can't have it on.
+fn leave_art(e: &mut Effect) {
+    if effects::takes_on_art(&e.id)
+        && let Some(params) = e.params.as_object_mut()
+    {
+        params.remove(ON_ART);
+    }
+}
+
 /// The effect an apply request names, including the older `id` parameter.
 pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
     str_param(p, "effect").or_else(|| str_param(p, "id"))
@@ -619,6 +741,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`params` must be an object"));
     }
     validate_effect_params(C, id, &params)?;
+    let on_art = new_on_art(s, p, id, &params, C)?;
     // Crop Marks take their style from the preferences when applied.
     if id == effects::CROP_MARKS && params.get("style").is_none() {
         params["style"] = json!(s.crop_mark_style().id());
@@ -654,7 +777,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 super::intertwine::check_joining(d, &loose, C)?;
-                let gid = super::object::group_nodes(d, &loose)?;
+                let gid = super::object::group_operands(d, &loose)?;
                 d.node_mut(gid).ok_or(EngineError::NoNode(gid))?.appearance.effects.push(effect.clone());
                 sel.set([gid]);
                 Ok(gid)
@@ -668,6 +791,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = edit_targets(s, p, C)?;
     let of = aligned_effect_reference(s, p, &targets, item, C)?;
     let per: Vec<(NodeId, Option<ItemTarget>)> = targets.iter().copied().zip(item.per_target_of(s, of, &targets)).collect();
+    check_given_on_art(s, id, &params, &per, C)?;
     if effects::is_three_d(id) {
         let d = &s.doc()?.doc;
         let within = effects::three_d_document(d, per.iter().filter(|(_, at)| at.is_some()).filter_map(|(target, _)| d.node(*target)));
@@ -690,12 +814,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let ids = s.edit_effect(id, |s| {
-        edit_effects(s, p, item, C, &label, "Apply Effect: select objects", None, |fx, _| {
-            fx.push(effect.clone());
-            true
-        })
-    })?;
+    let ids = s.edit_effect(id, |s| add_effect(s, p, item, C, &label, &effect, on_art))?;
     // The item the effect landed on in the object whose row the item is (the first selected object
     // for the active item, which applies where it fits), and the effect's index in that object, as a
     // later aligned command reads it.
@@ -836,7 +955,7 @@ fn shared_reorder_slots(d: &Document, ids: &[NodeId], source: ItemTarget, anchor
         ids.iter().map(|id| d.node(*id).filter(|_| seen.insert(*id) && d.is_editable(*id)).map(|n| &*n.appearance)).collect::<Option<_>>()?;
     let first = *appearances.get(anchor)?;
     if source == ItemTarget::Top {
-        return appearances.iter().all(|ap| ap.effects == first.effects).then(|| vec![None; appearances.len()]);
+        return appearances.iter().all(|ap| ap.same_effect_rows(first)).then(|| vec![None; appearances.len()]);
     }
     let item = source.effects_item(first, "effect.move").ok()??;
     appearances.swap(0, anchor);
@@ -889,15 +1008,20 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = s.edit(if copy { "Duplicate Effect" } else { "Move Effect" }, |d, _| {
         let mut done = vec![];
         for (k, id) in roots.iter().enumerate() {
-            let Some(n) = d.node_mut(*id) else { continue };
+            let Some(n) = d.node(*id) else { continue };
             let (si, di) = match &slots {
                 Some(slots) => (slots[k], slots[k]),
                 None => (src.effects_item(&n.appearance, C)?, dst.effects_item(&n.appearance, C)?),
             };
+            let keeps_on_art = si == di || accepts_on_art(d, n, di);
+            let Some(n) = d.node_mut(*id) else { continue };
             let Some(fx) = n.appearance.effects_mut(si).filter(|fx| from.iter().all(|i| *i < fx.len())) else { continue };
             // Taken out from the top down, so the lower positions stay valid; put back in order.
             let mut taken: Vec<Effect> = from.iter().rev().filter_map(|&i| if copy { fx.get(i).cloned() } else { Some(fx.remove(i)) }).collect();
             taken.reverse();
+            if !keeps_on_art {
+                taken.iter_mut().for_each(leave_art);
+            }
             let Some(fx) = n.appearance.effects_mut(di) else { continue };
             let at = to.min(fx.len());
             fx.splice(at..at, taken);
@@ -1006,6 +1130,42 @@ pub(crate) fn set_params(s: &mut Session, p: &Value) -> Result<Value> {
     set_params_on(s, p, index, &targets)
 }
 
+/// The params of an `effect.setParams` for the effects whose values the step gives as earlier versions
+/// counted them. Which effect a step changes is known only when it runs.
+struct EarlierValues {
+    /// What a Scribble takes when `scribbleAngle` says that the angle is clockwise.
+    scribble: Option<Value>,
+    /// What a Pucker & Bloat takes when `puckerBloatAmount` says that an anchor moves half the amount.
+    pucker_bloat: Option<Value>,
+}
+
+impl EarlierValues {
+    /// Those in `params`, by the words beside them in `p`. A null angle, which a saved step may give,
+    /// draws as the default angle did.
+    fn of(p: &Value, params: &Value, cmd: &str) -> Result<Self> {
+        let converted = |earlier: bool, key: &str, convert: fn(&mut Value)| {
+            (earlier && params.get(key).is_some()).then(|| {
+                let mut params = params.clone();
+                convert(&mut params);
+                params
+            })
+        };
+        Ok(Self {
+            scribble: converted(super::params::scribble_angle_is_clockwise(cmd, p)?, "angle", turn_params),
+            pucker_bloat: converted(super::params::pucker_bloat_amount_is_half(cmd, p)?, "amount", halve_params),
+        })
+    }
+
+    /// The params that effect `id` takes in place of the step's own.
+    fn given(&self, id: &str) -> Option<&Value> {
+        match id {
+            SCRIBBLE => self.scribble.as_ref(),
+            PUCKER_BLOAT => self.pucker_bloat.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarget]) -> Result<Value> {
     const C: &str = "effect.setParams";
     let mut params = p.get("params").cloned().unwrap_or(Value::Null);
@@ -1020,6 +1180,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             Ok(format!("warp.{style}"))
         })
         .transpose()?;
+    let earlier = EarlierValues::of(p, &params, C)?;
     check_switches(p, &["visible"], C)?;
     let visible = p.get("visible").and_then(Value::as_bool);
     let warp_style = p.get("warpStyle").and_then(Value::as_str);
@@ -1033,6 +1194,16 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         super::params::check_effect_halftone_inks(C, effect, &params)?;
         super::params::check_effect_vector_bevel(C, effect, &params)?;
         super::params::check_effect_pathfinder(C, effect, &params)?;
+    }
+    if params.get("onArt") == Some(&Value::Bool(true)) {
+        let d = &s.doc()?.doc;
+        for &(id, at, index) in targets {
+            let Some(n) = d.node(id) else { continue };
+            let effect = n.appearance.effects_at(at).and_then(|list| list.get(index));
+            if effect.is_some_and(|e| effects::takes_on_art(&e.id)) && !accepts_on_art(d, n, at) {
+                return Err(bad(C, ON_ART_TARGET));
+            }
+        }
     }
     if edited.iter().any(|e| texture_load_effect(e)) {
         load_texture(&mut params, C)?;
@@ -1092,6 +1263,9 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
         {
             use vectorcraft_render::effects::addons::halftone::{INKS, ink_keys};
             let shows_all = halftone_hides_every_cmyk_ink(&e.params);
+            // The check takes a switch as `true` or `false` only, and a file can store it as a number.
+            let mut cur = cur.clone();
+            effects::type_params(&e.id, &mut cur);
             let screens: serde_json::Map<String, Value> = INKS
                 .iter()
                 .map(|(ink, ..)| ink_keys(ink).1)
@@ -1112,6 +1286,8 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             let mut prospective =
                 if to == e.id { effects::merged_params(&e.id, &e.params) } else { effects::three_d_params_as(&e.id, &e.params, to) };
             if let (Some(cur), Value::Object(new)) = (prospective.as_object_mut(), effects::upgrade_params(to, &params)) {
+                // A stored number or switch is checked as the effect draws it.
+                effects::type_params(to, cur);
                 cur.extend(new);
             }
             if let Some(name) = effects::missing_symbol(d, &prospective, Some(&e.params)) {
@@ -1160,7 +1336,8 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
             // another target's visibility changes.
             let unchanged = params.as_object().is_some_and(serde_json::Map::is_empty) && visible.is_none_or(|v| v == e.visible);
             let shows_all = !unchanged && e.id == vectorcraft_render::effects::addons::halftone::HALFTONE && halftone_hides_every_cmyk_ink(&e.params);
-            if let (Value::Object(mut new), cur) = (effects::upgrade_params(&e.id, &params), &mut e.params) {
+            let given = earlier.given(&e.id).unwrap_or(&params);
+            if let (Value::Object(mut new), cur) = (effects::upgrade_params(&e.id, given), &mut e.params) {
                 if !cur.is_object() {
                     *cur = effects::merged_params(&e.id, &Value::Null);
                 }
@@ -1175,6 +1352,7 @@ fn set_params_on(s: &mut Session, p: &Value, index: usize, targets: &[EffectTarg
                             m.insert(vectorcraft_render::effects::addons::halftone::ink_keys(ink).1, json!(true));
                         }
                     }
+                    effects::edit_settled(&e.id, m, &mut new);
                     effects::pick_reference(&e.id, m, &mut new);
                     m.extend(new);
                 }
@@ -1195,14 +1373,30 @@ fn bevel_effect(id: &str) -> bool {
 }
 
 /// Whether validated parameters leave a 3D effect unchanged, including values supplied by its defaults.
+/// A surface directly on a top-level `mapArt` entry compares as stored. The effect skips a map
+/// with a surface of `1.0`, so giving it `1` changes the effect.
 fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     if !effects::is_three_d(&effect.id) {
         return false;
     }
     let upgraded = effects::upgrade_params(&effect.id, params);
     let Some(given) = upgraded.as_object() else { return true };
-    let current = effects::merged_params(&effect.id, &effect.params);
-    given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
+    let current = effects::drawn_params(&effect.id, &effect.params);
+    if let Some(stored) = current.get("mapArt").and_then(Value::as_array)
+        && let Some(edited) = given.get("mapArt").and_then(Value::as_array)
+        && stored.iter().zip(edited).any(|(a, b)| a.get("surface") != b.get("surface"))
+    {
+        return false;
+    }
+    has_drawn_values(&effect.id, &current, given)
+}
+
+/// Whether `current`, the parameters that effect `id` draws with, have each of the values `given`, whichever way
+/// a file stores them: a depth of 30 is that of a stored `"30 pt"`.
+fn has_drawn_values(id: &str, current: &Value, given: &serde_json::Map<String, Value>) -> bool {
+    let mut given = given.clone();
+    effects::type_params(id, &mut given);
+    given.iter().all(|(key, value)| current.get(key).is_some_and(|drawn| same_three_d_value(drawn, value)))
 }
 
 /// Whether stored Vector Halftone `params` have CMYK screens with every ink hidden, which the
@@ -1211,26 +1405,29 @@ fn halftone_hides_every_cmyk_ink(params: &Value) -> bool {
     use vectorcraft_render::effects::addons::halftone::{HALFTONE, INKS, ink_keys};
     let merged = effects::merged_params(HALFTONE, params);
     merged.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("cmyk"))
-        && INKS.iter().all(|(ink, ..)| merged.get(ink_keys(ink).1).and_then(Value::as_bool) == Some(false))
+        && INKS.iter().all(|(ink, ..)| !effects::flag(&merged, &ink_keys(ink).1, true))
 }
 
 /// Whether validated parameters leave a Vector Halftone unchanged, including values supplied by its
 /// defaults (an ink's angle and visibility among them).
 fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
-    if effect.id != vectorcraft_render::effects::addons::halftone::HALFTONE {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, INKS, ink_keys};
+    if effect.id != HALFTONE {
         return false;
     }
     let Some(given) = params.as_object() else { return true };
-    // Stored CMYK settings with every ink hidden draw all four inks, and an edit stores the inks it
-    // leaves out as shown, so a value equal to a stored hidden ink is still a change.
-    if !given.is_empty() && halftone_hides_every_cmyk_ink(&effect.params) {
-        return false;
+    let mut current = effects::drawn_params(&effect.id, &effect.params);
+    // Stored CMYK settings with every ink hidden draw all four inks, so the edit is compared with all of them
+    // shown: hiding one is a change, and repeating another value is none.
+    if halftone_hides_every_cmyk_ink(&effect.params) {
+        for (ink, ..) in INKS {
+            current[ink_keys(ink).1] = true.into();
+        }
     }
-    let current = effects::merged_params(&effect.id, &effect.params);
-    given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
+    has_drawn_values(&effect.id, &current, given)
 }
 
-/// JSON numbers compare by value; arrays and objects keep their structure and every component.
+/// Compare JSON numbers by value and arrays and objects by their structure and components.
 fn same_three_d_value(stored: &Value, given: &Value) -> bool {
     if stored == given {
         return true;
@@ -1248,27 +1445,30 @@ fn same_three_d_value(stored: &Value, given: &Value) -> bool {
 /// defaults is unchanged), each option given equal to the one it stores (a precision that Scale
 /// Strokes & Effects took past its range evaluates at the bound but is still edited), and every
 /// other value given equal to the one it has (a number by its value, so a Soft Mix `mixingRate` of 50
-/// over a stored 50.0 is unchanged)?
+/// over a stored 50.0 is unchanged)? A stored value counts as the number or the switch that the effect
+/// draws with ([`effects::drawn_params`]).
 fn pathfinder_edit_changes_nothing(e: &Effect, params: &Value) -> bool {
     if !effects::takes_pathfinder_options(&e.id) {
         return false;
     }
-    let Some(given) = params.as_object().filter(|m| !m.is_empty()) else { return true };
-    let current = effects::merged_params(&e.id, &e.params);
+    let Some(mut given) = params.as_object().filter(|m| !m.is_empty()).cloned() else { return true };
+    effects::type_params(&e.id, &mut given);
+    let current = effects::drawn_params(&e.id, &e.params);
     let mut after = current.clone();
     if let Value::Object(m) = &mut after {
         m.extend(given.clone());
     }
     // Two integers compare exactly, and a float compares with any number by value.
     let same_value = |a: &Value, b: &Value| a == b || ((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|x| b.as_f64() == Some(x)));
-    let others_same = given
-        .iter()
-        .filter(|(k, _)| !effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str()))
-        .all(|(k, v)| current.get(k).is_some_and(|c| same_value(c, v)));
+    let others_same = given.iter().filter(|(k, _)| !effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str())).all(|(k, v)| match current.get(k) {
+        Some(c) => same_value(c, v),
+        // An effect without it applies to the members, as with false.
+        None => k == effects::PATHFINDER_AFTER_PAINT && *v == Value::Bool(false),
+    });
     let stored_same = given
         .iter()
         .filter(|(k, _)| effects::PATHFINDER_OPTION_KEYS.contains(&k.as_str()))
-        .all(|(k, v)| e.params.get(k).is_none_or(|stored| same_value(stored, v)));
+        .all(|(k, v)| e.params.get(k).is_none() || current.get(k).is_some_and(|stored| same_value(stored, v)));
     others_same && stored_same && effects::PathfinderEffectOptions::from_params(&current) == effects::PathfinderEffectOptions::from_params(&after)
 }
 
@@ -1288,7 +1488,7 @@ pub(crate) fn texture_load_effect(id: &str) -> bool {
 }
 
 /// Glass's `textureImage` in `params` as Glass stores it: an image file (`{path}`, or `{name?,
-/// dataBase64}`) is read with [`fileio::texture_image`] and picked (`texture: "loaded"`) unless
+/// dataBase64}`) is read with [`read_texture_image`] and picked (`texture: "loaded"`) unless
 /// `params` give a `texture`; a string must be a texture as Glass stores it.
 fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
     let pick = params.get("texture").is_none();
@@ -1296,19 +1496,37 @@ fn load_texture(params: &mut Value, cmd: &str) -> Result<()> {
     match v {
         Value::String(s) if effects::pixel::texture(s).is_some() => {}
         Value::Object(_) => {
-            let bytes = fileio::source(v, cmd)?.bytes;
-            let texture = fileio::texture_image(&bytes).map_err(|e| match e {
-                EngineError::Cancelled => e,
-                e => bad(cmd, format!("textureImage: {e}")),
-            })?;
-            *v = json!(texture);
+            *v = json!(read_texture_image(v, cmd)?);
             if pick {
                 params["texture"] = json!(effects::pixel::LOADED);
             }
         }
-        _ => return Err(bad(cmd, "textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it")),
+        _ => return Err(bad(cmd, TEXTURE_FORMS)),
     }
     Ok(())
+}
+
+/// Reads a texture image from `{path}` or `{name?, dataBase64}` and returns the effect's stored string.
+pub fn read_texture_image(value: &Value, cmd: &str) -> Result<String> {
+    let bytes = fileio::source(value, cmd)?.bytes;
+    fileio::texture_image(&bytes).map_err(|e| match e {
+        EngineError::Cancelled => e,
+        e => bad(cmd, format!("textureImage: {e}")),
+    })
+}
+
+/// The refusal of a `textureImage` that is neither a file nor a stored texture.
+const TEXTURE_FORMS: &str = "textureImage: give {path} or {name, dataBase64} of an image file, or a texture as effect.list gives it";
+
+/// Refuses the `textureImage` `texture` of command `cmd` when it is of no type [`load_texture`] takes, or when it names a
+/// file with a `path`, `name` or `dataBase64` that is not text. It reads no file, so the steps of a batch are checked
+/// with it before the first one runs.
+pub(super) fn check_texture_type(cmd: &str, texture: &Value) -> Result<()> {
+    match texture {
+        Value::String(_) => Ok(()),
+        Value::Object(_) => ["path", "name", "dataBase64"].into_iter().try_for_each(|key| super::text_or_null(texture, key, cmd).map(drop)),
+        _ => Err(bad(cmd, TEXTURE_FORMS)),
+    }
 }
 
 // ---------- Expand Appearance ----------
@@ -1332,11 +1550,10 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
         NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => !n.appearance.is_basic() || vectorcraft_brush::has_brush(n),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let clip = usize::from(n.clips());
-            !n.appearance.items.is_empty()
-                || !n.appearance.effects.is_empty()
-                || children.iter().take(clip).any(|c| clip_expandable(c, &|id| skip.contains(id)))
-                || children.iter().skip(clip).any(|c| expandable_except(c, skip))
+            let clip = n.clipping_path_index();
+            let member =
+                |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { clip_expandable(c, &|id| skip.contains(id)) } else { expandable_except(c, skip) };
+            !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() || children.iter().enumerate().any(member)
         }
         NodeKind::Text(_) => {
             !n.appearance.items.is_empty()
@@ -1410,21 +1627,391 @@ fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
     None
 }
 
-/// [`expandable_except`] of object `id` of `d` where it is: as a clipping path or in one
+/// [`expandable_except`] of object `id` of `drawn` where it is: as a clipping path or in one
 /// ([`clip_expandable`]), or as ordinary art.
-pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
+pub(super) fn expandable_in(drawn: &DrawnFills, id: NodeId, skip: &[NodeId]) -> bool {
+    let d = drawn.d;
     d.node(id).is_some_and(|n| match clip_place(d, id) {
-        Some(ClipPlace::Clips(group)) => {
-            d.node(group).and_then(Node::clipping_path).is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id)))
-        }
+        Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::clipping_path).is_some_and(|clip| {
+            let skipped = |id: &NodeId| skip.contains(id);
+            !skip.contains(&group)
+                && clip_expandable(clip, &skipped)
+                && (!hides_fills(d, clip) || clip_expandable(&drawn_clip(drawn, clip).0, &skipped))
+        }),
         Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| skip.contains(id)),
-        None => expandable_except(n, skip),
+        None if !expandable_except(n, skip) => false,
+        None if !hides_fills(d, n) => true,
+        None => {
+            let unseen = drawn.unseen_in(n, false);
+            let form = d.expandable_with_open_fills_hidden(n, false, &BAKES, &unseen);
+            expandable_except(&form, &skip.iter().chain(&unseen.left).copied().collect::<Vec<_>>())
+        }
     })
 }
 
+/// Does object `n` of `d` follow Don't Fill Open Paths, which is on, while `d` has the fills it hides?
+fn hides_fills(d: &Document, n: &Node) -> bool {
+    !d.hides_open_fills() && d.hides_open_fill_of(n.id)
+}
+
+/// A document with the form that Don't Fill Open Paths draws it in, made once for all the objects that
+/// are looked at, when the first of them needs it.
+pub(super) struct DrawnFills<'a> {
+    d: &'a Document,
+    /// The drawn form, and whether the setting leaves the art of the symbols and patterns alone. That
+    /// art shows in objects that the setting does not change.
+    shown: OnceCell<(Cow<'a, Document>, bool)>,
+}
+
+impl<'a> DrawnFills<'a> {
+    pub(super) fn of(d: &'a Document) -> Self {
+        Self { d, shown: OnceCell::new() }
+    }
+
+    /// [`unseen_in`] of an object of the document.
+    fn unseen_in(&self, n: &Node, clip: bool) -> open_fills::Unseen {
+        let d = self.d;
+        let (shown, direct) = self.shown.get_or_init(|| {
+            let shown = d.with_open_fills_hidden();
+            let direct = d.symbols.iter().zip(&shown.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art))
+                && d.patterns.iter().zip(&shown.patterns).all(|(a, b)| a.art.iter().zip(&b.art).all(|(a, b)| Arc::ptr_eq(a, b)));
+            (shown, direct)
+        });
+        unseen_as_shown((d, shown, *direct), n, clip)
+    }
+}
+
+/// Does object `n` of `drawn` draw nothing because Don't Fill Open Paths hides its fills?
+pub(super) fn only_hidden_fills(drawn: &DrawnFills, n: &Node) -> bool {
+    hides_fills(drawn.d, n) && !effects::has_crop_marks(n) && drawn.unseen_in(n, false).objects.contains(&n.id)
+}
+
+/// The objects in object `n` of `drawn`, with what they hold, that Expand Appearance leaves as they are
+/// because Don't Fill Open Paths keeps them from drawing.
+pub(super) fn left_unseen(drawn: &DrawnFills, n: &Node) -> HashSet<NodeId> {
+    let mut all = HashSet::new();
+    if hides_fills(drawn.d, n) {
+        let left = drawn.unseen_in(n, false).left;
+        n.walk(&mut |c| {
+            if left.contains(&c.id) {
+                c.walk(&mut |c| {
+                    all.insert(c.id);
+                });
+            }
+        });
+    }
+    all
+}
+
+/// Clipping path `clip` of `drawn` as Expand Appearance takes it apart
+/// ([`Document::expandable_with_open_fills_hidden`]), and what in it only the setting hides.
+fn drawn_clip(drawn: &DrawnFills, clip: &Node) -> (Node, open_fills::Unseen) {
+    let d = drawn.d;
+    let unseen = if hides_fills(d, clip) { drawn.unseen_in(clip, true) } else { Default::default() };
+    (d.expandable_with_open_fills_hidden(clip, true, &BAKES, &unseen).into_owned(), unseen)
+}
+
+/// Does Expand Appearance bake effect `e` into the paths it reshapes? Raster effects become images, and
+/// color adjustments do not change the path.
+fn bakes(e: &Effect) -> bool {
+    e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id)
+}
+
+/// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
+fn can_close(e: &Effect) -> bool {
+    // Offset Path by less than this leaves the path as it is.
+    let still = e.id == "path.offsetPath" && number(&e.params, "offset").is_some_and(|by| by.abs() < 1e-9);
+    // Crop Marks adds art around the path.
+    bakes(e) && !still && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
+}
+
+/// [`can_close`], without the effects that leave a path of open subpaths open: they only open closed
+/// ones.
+fn can_close_open(e: &Effect) -> bool {
+    can_close(e) && !open_fills::keeps_open(&e.id)
+}
+
+/// What Expand Appearance does with effects.
+const BAKES: open_fills::Bakes =
+    open_fills::Bakes { bakes, closes: can_close_open, parts: can_close, images: |e| e.visible && effects::is_raster(&e.id) };
+
+/// The symbols that the instances in an object under Expand Appearance place for it alone: art as Don't
+/// Fill Open Paths draws it, under names of their own.
+#[derive(Default)]
+struct DrawnSymbols(HashMap<(String, PlacedArt), String>);
+
+/// What reshapes the art that a symbol instance places.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct PlacedArt {
+    /// Is an effect baked into it?
+    baked: bool,
+    /// Can such an effect close a path of open subpaths ([`can_close_open`])?
+    closes: bool,
+    /// Can one close an open piece of a path that also has closed subpaths ([`can_close`])?
+    parts: bool,
+    /// Can the overrides of an instance change what it paints?
+    overridden: bool,
+}
+
+impl DrawnSymbols {
+    /// Point the instances in `n` that a baked effect reshapes at such symbols. `around`: what reshapes
+    /// `n`. A Pathfinder operation and a compound shape join the art of their instances as it is drawn.
+    fn place(&mut self, d: &mut Document, n: &mut Node, around: PlacedArt) {
+        let around = if open_fills::joins_members(Some(&*d), n) { PlacedArt { baked: true, closes: true, parts: true, ..around } } else { around };
+        let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let items = n.appearance.items.iter().filter(|_| instance).flat_map(|i| i.effects());
+        let fx: Vec<&Effect> = n.appearance.effects.iter().chain(items).collect();
+        let at = PlacedArt {
+            baked: around.baked || fx.iter().any(|e| bakes(e)),
+            closes: around.closes || fx.iter().any(|e| can_close_open(e)),
+            parts: around.parts || fx.iter().any(|e| can_close(e)),
+            overridden: around.overridden || !n.extras().symbol_overrides.is_empty(),
+        };
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            // The art of a placed document follows the setting of its own file.
+            if at.baked && !symbol.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX) {
+                *symbol = self.symbol(d, symbol, at);
+            }
+            return;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            let mut places = false;
+            c.walk(&mut |c| places |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            if places {
+                self.place(d, Arc::make_mut(c), at);
+            }
+        }
+    }
+
+    /// The name of the symbol that stands for `name`; that itself when the document has none.
+    fn symbol(&mut self, d: &mut Document, name: &str, at: PlacedArt) -> String {
+        let key = (name.to_string(), at);
+        if let Some(made) = self.0.get(&key) {
+            return made.clone();
+        }
+        let Some(own) = d.symbol(name).cloned() else { return name.to_string() };
+        // A fill that an instance gives a path of open and closed subpaths goes by the art as it is drawn.
+        let closes = at.closes || at.overridden && at.parts && open_fills::has_closed_part(&own.art);
+        let mut made = format!("{name}\0{closes}");
+        while d.symbol(&made).is_some() || self.0.values().any(|other| *other == made) {
+            made.push('\0');
+        }
+        self.0.insert(key, made.clone());
+        let baked = if closes { None } else { super::live::with_baked_blends(d, &own.art, true, &bakes, &HashSet::new()) };
+        let baked = baked.map_or_else(|| own.art.clone(), Arc::new);
+        let mut art = if closes {
+            let mut art = d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone());
+            open_fills::keep_masks(&mut art, &own.art);
+            art
+        } else {
+            let form = (!at.overridden).then(|| open_fills::expandable_symbol_art(d, &baked, at.parts, &BAKES)).flatten();
+            form.unwrap_or_else(|| (*baked).clone())
+        };
+        // An override can give a path a stroke, which its raster effects then draw with.
+        if !at.overridden {
+            without_blank_images(d, &mut art, &baked);
+        }
+        self.place(d, &mut art, at);
+        d.symbols.push(vectorcraft_doc::Symbol { name: made.clone(), art: Arc::new(art), dynamic: own.dynamic });
+        if let Some(slices) = d.symbol_nine_slice(name) {
+            d.set_symbol_nine_slice(&made, Some(slices));
+        }
+        made
+    }
+
+    /// Take the symbols from `d` again, and point the instances of them left in `art` at the document's.
+    fn remove(self, d: &mut Document, art: Option<&mut Node>) {
+        fn rename(n: &mut Node, names: &HashMap<String, String>) {
+            if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+                if let Some(own) = names.get(symbol) {
+                    symbol.clone_from(own);
+                }
+                return;
+            }
+            for c in n.children_mut().into_iter().flatten() {
+                let mut places = false;
+                c.walk(&mut |c| places |= matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains_key(symbol)));
+                if places {
+                    rename(Arc::make_mut(c), names);
+                }
+            }
+        }
+        if self.0.is_empty() {
+            return;
+        }
+        let names: HashMap<String, String> = self.0.into_iter().map(|((own, _), made)| (made, own)).collect();
+        for made in names.keys().filter(|made| d.symbol_nine_slice(made).is_some()).collect::<Vec<_>>() {
+            d.set_symbol_nine_slice(made, None);
+        }
+        d.symbols.retain(|s| !names.contains_key(&s.name));
+        if let Some(art) = art {
+            rename(art, &names);
+        }
+    }
+}
+
+/// Object `n` of `d` expanded as Don't Fill Open Paths draws it
+/// ([`Document::expandable_with_open_fills_hidden`]). `expand` gets the form to expand, and the art it
+/// gives keeps the fills that the setting hides. An object that draws nothing with the setting on, `n`
+/// or one in it, is left as it is where expanding would take its fill away ([`unseen_in`]). `before`:
+/// the document as it was before a command that expands several objects of it.
+fn expand_as_drawn(
+    d: &mut Document,
+    n: Node,
+    before: Option<&DrawnFills>,
+    skip: &mut AppearanceSkip,
+    expand: impl FnOnce(&mut Document, Node, &mut AppearanceSkip) -> Option<Node>,
+) -> Option<Node> {
+    if !hides_fills(d, &n) {
+        return expand(d, n, skip);
+    }
+    let look = |d: &Document, n: &Node| before.map_or_else(|| unseen_in(d, n, false), |b| b.unseen_in(n, false));
+    let mut unseen = look(d, &n);
+    if unseen.left.contains(&n.id) {
+        return None;
+    }
+    // A blend's steps have the colors that are drawn.
+    let n = match super::live::with_baked_blends(d, &n, false, &bakes, &unseen.left) {
+        Some(baked) => {
+            unseen = look(d, &baked);
+            baked
+        }
+        None => n,
+    };
+    let mut form = d.expandable_with_open_fills_hidden(&n, false, &BAKES, &unseen).into_owned();
+    d.name_expandable(&n, &mut form, &unseen);
+    let mut symbols = DrawnSymbols::default();
+    symbols.place(d, &mut form, PlacedArt::default());
+    let left: Vec<NodeId> = unseen.left.iter().copied().filter(|id| skip.other.insert(*id)).collect();
+    let mut art = expand(d, form.clone(), skip);
+    for id in &left {
+        skip.other.remove(id);
+    }
+    symbols.remove(d, art.as_mut());
+    let mut art = art?;
+    if open_fills::settle_expanded(&mut art, &n, &form, &unseen) {
+        effects::fresh_ids(d, &mut art, &mut HashSet::new());
+    }
+    Some(art)
+}
+
+/// The objects in `n`, an object of `d`, that draw something only without Don't Fill Open Paths, which
+/// is on. `clip`: `n` is a clipping path or in one.
+fn unseen_in(d: &Document, n: &Node, clip: bool) -> open_fills::Unseen {
+    DrawnFills::of(d).unseen_in(n, clip)
+}
+
+/// [`unseen_in`] of an object of a document that is drawn as `shown`. `direct`: see [`DrawnFills`].
+fn unseen_as_shown((d, shown, direct): (&Document, &Document, bool), n: &Node, clip: bool) -> open_fills::Unseen {
+    /// Does `n` draw anything besides its own Crop Marks?
+    fn draws(d: &Document, n: &Node) -> bool {
+        // Art at 0% opacity counts: it is there with the setting off too.
+        let mut left = effects::MAX_LOOKED_AT;
+        let mut unmarked = Cow::Borrowed(n);
+        if effects::has_crop_marks(n) {
+            unmarked.to_mut().appearance.effects.retain(|e| !(e.visible && e.id == effects::CROP_MARKS));
+        }
+        effects::art_draws(d, &unmarked, true, &mut left, &mut |_, _, _| None) || adds_art(d, n, &mut Default::default())
+    }
+    /// Has an object that draws in `n`, or in a pattern that paints `n`, Crop Marks, or it or `n` a
+    /// plug-in effect that paints its own pieces? Both draw without a fill. `seen`: the symbols and
+    /// the patterns looked at.
+    fn adds_art<'a>(d: &'a Document, n: &'a Node, seen: &mut [HashSet<&'a str>; 2]) -> bool {
+        let paints = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output);
+        let draws = |i: &AppearanceItem| i.visible() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) && !open_fills::fills_nothing(n, i);
+        let mut marked = |c: &'a Node| effects::has_crop_marks(c) || adds_art(d, c, seen);
+        // A plug-in on a fill or stroke that paints nothing does not run.
+        let rows = n.appearance.items.iter().filter(|i| effects::paints(i)).flat_map(|i| i.effects());
+        if n.appearance.effects.iter().chain(rows).any(paints) || n.children().into_iter().flatten().any(|c| c.visible && marked(c)) {
+            return true;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && seen[0].insert(symbol)
+            && d.symbol(symbol).is_some_and(|s| effects::has_crop_marks(&s.art) || adds_art(d, &s.art, seen))
+        {
+            return true;
+        }
+        n.appearance.items.iter().filter(|i| draws(i)).any(|i| {
+            // A placement without an inverse draws no tiles.
+            matches!(i.paint(), Paint::Pattern { pattern, xf }
+                if xf.inverse().is_finite()
+                    && seen[1].insert(pattern)
+                    && d.pattern(pattern).is_some_and(|p| p.art.iter().any(|c| effects::has_crop_marks(c) || adds_art(d, c, seen))))
+        })
+    }
+    /// `drawn`: `n` as `shown` draws it. `direct`: an object in it that is the same one draws the same.
+    fn look((d, shown, direct): (&Document, &Document, bool), n: &Node, drawn: &Node, clip: bool, out: &mut open_fills::Unseen) {
+        if open_fills::joins_members(Some(d), n) {
+            return;
+        }
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if (!path || open_fills::fills_open_path(n)) && !draws(shown, drawn) && (path || draws(d, n)) {
+            let rows = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
+            let fx: Vec<&Effect> = n.appearance.effects.iter().chain(rows).collect();
+            // An effect that opens closed subpaths keeps the fills of open ones.
+            let open = (path || is_container(n)) && !open_fills::has_closed_part(n);
+            let closes = fx.iter().any(|e| if open { can_close_open(e) } else { can_close(e) });
+            if effects::has_crop_marks(n) && !closes {
+                out.bare.insert(n.id);
+            } else if clip {
+                out.clips.insert(n.id);
+            } else {
+                out.objects.insert(n.id);
+                if closes || fx.iter().any(|e| (BAKES.images)(e)) {
+                    out.left.insert(n.id);
+                }
+            }
+        }
+        if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
+            let clip_at = n.clipping_path_index();
+            for (i, (c, drawn)) in children.iter().zip(drawn.children().into_iter().flatten()).enumerate() {
+                if !(direct && Arc::ptr_eq(c, drawn)) {
+                    look((d, shown, direct), c, drawn, clip || clip_at == Some(i), out);
+                }
+            }
+        }
+    }
+    let drawn = d.with_open_fills_hidden_in(n);
+    let mut out = open_fills::Unseen::default();
+    if !(direct && matches!(drawn, Cow::Borrowed(_))) {
+        look((d, shown, direct), n, &drawn, clip, &mut out);
+    }
+    out
+}
+
+/// `art`, the art of a symbol of `d`, without the raster effects that would make images of nothing: those
+/// of an object that Don't Fill Open Paths leaves with nothing to draw, and of a hidden fill. `own`: the
+/// art as the symbol has it, with the same ids.
+fn without_blank_images(d: &Document, art: &mut Node, own: &Node) {
+    fn strip(d: &Document, n: &mut Node, unseen: &open_fills::Unseen) {
+        if open_fills::joins_members(Some(d), n) {
+            return;
+        }
+        let blank = [&unseen.objects, &unseen.clips, &unseen.bare].iter().any(|ids| ids.contains(&n.id));
+        let open = open_fills::fills_open_path(n);
+        let images = |fx: &[Effect]| fx.iter().any(BAKES.images);
+        if (blank || open) && (images(&n.appearance.effects) || n.appearance.items.iter().any(|i| images(i.effects()))) {
+            let ap = &mut n.appearance;
+            if blank {
+                ap.effects.retain(|e| !(BAKES.images)(e));
+            }
+            for i in ap.items.iter_mut().filter(|i| blank || i.is_fill()) {
+                i.effects_mut().retain(|e| !(BAKES.images)(e));
+            }
+        }
+        if is_container(n) {
+            for c in n.children_mut().into_iter().flatten() {
+                strip(d, Arc::make_mut(c), unseen);
+            }
+        }
+    }
+    let unseen = unseen_in(d, own, false);
+    strip(d, art, &unseen);
+}
+
 /// Does a directly targeted clipping path have an expandable appearance?
-pub(super) fn clipping_expandable_at(d: &Document, id: NodeId) -> bool {
-    clip_place(d, id).is_some() && expandable_at(d, id, &[])
+pub(super) fn clipping_expandable_at(drawn: &DrawnFills, id: NodeId) -> bool {
+    clip_place(drawn.d, id).is_some() && expandable_in(drawn, id, &[])
 }
 
 fn can_expand(s: &Session) -> std::result::Result<(), String> {
@@ -1436,7 +2023,12 @@ fn can_expand(s: &Session) -> std::result::Result<(), String> {
     // A dimension selected with the art it measures is left as it is.
     let mut kept = super::dimension::with_their_art(d, &ids);
     kept.extend(super::appearance::design_art_in(d, &ids));
-    if ids.iter().any(|id| expandable_at(d, *id, &kept)) { Ok(()) } else { Err("select (or target) objects whose appearance isn't basic".into()) }
+    let drawn = DrawnFills::of(d);
+    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) {
+        Ok(())
+    } else {
+        Err("select (or target) objects whose appearance isn't basic".into())
+    }
 }
 
 fn is_container(n: &Node) -> bool {
@@ -1482,7 +2074,7 @@ fn raster_image(
     if fx.is_empty() {
         return Ok(None);
     }
-    let mut lower = std::borrow::Cow::Borrowed(n);
+    let mut lower = rasterfx::with_taken_knockout(n, budget.knocked_out);
     // The others are part of the silhouette that casts its own, without their shadows in the image.
     let casts_own = !effects::raster_effects(&n.appearance.effects).is_empty();
     if row < n.appearance.items.len() {
@@ -1502,10 +2094,18 @@ fn raster_image(
         budget.with_render_allowance(|| (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true)))?;
     let kept = (budget.images, budget.pixels);
     budget.take(images, pixels)?;
+    let contours = rasterfx::contour_counts();
     let Ok(mut image) = budget.with_render_allowance(|| rasterfx::raster_image(d, n, below, true)) else {
         (budget.images, budget.pixels) = kept;
         return Err(OverBudget);
     };
+    if let Some(image) = &image {
+        let drawn = rasterfx::contour_counts();
+        let drawn = (drawn.0 - contours.0, drawn.1 - contours.1);
+        if drawn != (0, 0) {
+            budget.contours.push((rasterfx::image_keys(image), drawn));
+        }
+    }
     // Images that weren't made take nothing from the budget.
     let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
     budget.images += unmade;
@@ -1519,7 +2119,7 @@ fn raster_image(
             image.blend = blend;
         } else if !below {
             image.blend = rasterfx::row_blend(n).unwrap_or(image.blend);
-            budget.blends_lost |= rasterfx::image_loses_blend(n);
+            budget.blends_lost |= rasterfx::image_loses_blend(n) || rasterfx::members_lose_blend(d, n);
         } else if let Some(mode) = modes.next() {
             if modes.all(|m| m == mode) {
                 image.blend = mode;
@@ -1554,7 +2154,11 @@ pub(super) const PATTERN_NESTING_LIMIT: &str = "Expand Appearance: the pattern n
 /// The warning for objects skipped because a geometry effect could not be applied in full.
 pub(crate) const EFFECTS_LEFT: &str = "Expand Appearance left some objects as they were because a geometry effect could not be applied in full";
 /// Expand Appearance's error when nothing expands because a geometry effect could not be applied in full.
-pub(super) const EFFECT_INCOMPLETE: &str = "Expand Appearance: a geometry effect could not be applied in full";
+pub const EFFECT_INCOMPLETE: &str = "Expand Appearance: a geometry effect could not be applied in full";
+/// The warning when Expand Appearance leaves objects to keep the faces of a surrounding 3D effect,
+/// and its error when nothing else expands.
+pub(super) const FACES_LEFT: &str =
+    "Expand Appearance left some objects as they were because expanding them would change what a 3D effect around them draws";
 
 /// An image that would exceed the raster budget or a partial expansion that must be discarded.
 #[derive(Debug)]
@@ -1567,6 +2171,19 @@ struct OverBudget;
 pub(crate) struct RasterBudget {
     images: u32,
     pixels: u64,
+    /// The objects that expansions may still make, starting from
+    /// [`vectorcraft_doc::live::max_generated`]. An object whose expansion makes more stays as it is.
+    /// What is made and then discarded stays counted, except the paint of a clipping path that expands
+    /// once to check it. While an expansion that takes from them is running, its placement limit holds
+    /// what is left ([`Self::room`]).
+    objects_left: usize,
+    /// Whether an expansion that takes from [`Self::objects_left`] is running
+    /// ([`Self::within_object_limit`]).
+    counting_objects: bool,
+    /// How many expansions made more objects than were left.
+    refusals: usize,
+    /// The objects left as they are because of that ([`Self::note_refused`]).
+    refused: HashSet<NodeId>,
     /// The rendering that art may still take, discarded art included. `None`: no such limit.
     pub(crate) renders: Option<Renders>,
     pub(crate) left: usize,
@@ -1580,6 +2197,21 @@ pub(crate) struct RasterBudget {
     /// Whether the outline limit drops the text wrap options of an expanded object
     /// ([`Node::take_text_wrap`]).
     pub(crate) wrap_dropped: bool,
+    /// The keys of the images made of raster effects that drew a contour gradient with its first stop
+    /// or at a lower resolution, with how many of each they drew ([`rasterfx::contour_counts`]).
+    contours: Vec<(BTreeSet<String>, (usize, usize))>,
+    /// Whether the objects around the one that is expanding, or the page, make it an element of a knockout
+    /// group.
+    knocked_out: bool,
+    /// How many times the resources of placed files joined the document ([`join_file_resources`]). Art
+    /// made then can use brushes that the document's library got with them.
+    files_joined: usize,
+    /// Whether a blend in the resources that joined stayed live, so that its Transform effects take new
+    /// random values.
+    pub(crate) random_blend_refused: bool,
+    /// The names that art of the placed files so far gives for resources they lack. The document gets the
+    /// expanded members of a group only once all of them are made.
+    names_in_art: super::place::adopt::NamesInArt,
 }
 
 /// The images that may still be rendered or recolored, and their pixels: those of raster effects, the
@@ -1593,11 +2225,73 @@ pub(crate) struct Renders {
     pub(crate) refused: bool,
 }
 
+/// What expansions may still make: [`RasterBudget`]'s images, their pixels, and the objects of effects.
+#[derive(Clone, Copy)]
+struct Room {
+    images: u32,
+    pixels: u64,
+    objects: usize,
+}
+
+impl Room {
+    /// Combine each count of `self` with the same one of `other`.
+    fn with(self, other: Self, images: fn(u32, u32) -> u32, pixels: fn(u64, u64) -> u64, objects: fn(usize, usize) -> usize) -> Self {
+        Self { images: images(self.images, other.images), pixels: pixels(self.pixels, other.pixels), objects: objects(self.objects, other.objects) }
+    }
+
+    /// What `self` has more than `other`, 0 where it has less.
+    fn past(self, other: Self) -> Self {
+        self.with(other, u32::saturating_sub, u64::saturating_sub, usize::saturating_sub)
+    }
+
+    fn min(self, other: Self) -> Self {
+        self.with(other, u32::min, u64::min, usize::min)
+    }
+
+    fn plus(self, other: Self) -> Self {
+        self.with(other, u32::saturating_add, u64::saturating_add, usize::saturating_add)
+    }
+}
+
+/// Charge unreserved objects in the art, excluding the opacity mask retained from `n`.
+fn counted_art(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    vectorcraft_doc::live::charging_unreserved(make, |art| {
+        art.as_ref().map_or(0, |art| {
+            let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+            art.count_with_masks().saturating_sub(mask)
+        })
+    })
+    .flatten()
+}
+
 impl RasterBudget {
+    fn room(&self) -> Room {
+        let objects = if self.counting_objects { vectorcraft_doc::live::placement_unspent() } else { self.objects_left };
+        Room { images: self.images, pixels: self.pixels, objects }
+    }
+
+    fn set_room(&mut self, room: Room) {
+        (self.images, self.pixels) = (room.images, room.pixels);
+        self.set_objects_left(room.objects);
+    }
+
+    /// Set how many objects expansions may still make, the one running included.
+    fn set_objects_left(&mut self, objects: usize) {
+        if self.counting_objects {
+            vectorcraft_doc::live::set_placement_left(objects);
+        } else {
+            self.objects_left = objects;
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             images: MAX_RASTER_IMAGES,
             pixels: MAX_RASTER_PIXELS,
+            objects_left: vectorcraft_doc::live::max_generated(),
+            counting_objects: false,
+            refusals: 0,
+            refused: HashSet::new(),
             renders: None,
             left: 0,
             strokes_left: 0,
@@ -1605,6 +2299,27 @@ impl RasterBudget {
             effects_left: 0,
             blends_lost: false,
             wrap_dropped: false,
+            contours: vec![],
+            knocked_out: false,
+            files_joined: 0,
+            random_blend_refused: false,
+            names_in_art: Default::default(),
+        }
+    }
+
+    /// `expand` with [`Self::knocked_out`] set to `knocked_out`.
+    fn with_knockout<T>(&mut self, knocked_out: bool, expand: impl FnOnce(&mut Self) -> T) -> T {
+        let enclosing = std::mem::replace(&mut self.knocked_out, knocked_out);
+        let made = expand(self);
+        self.knocked_out = enclosing;
+        made
+    }
+
+    /// Object `id` stays as it is. When effects made too many objects since [`Self::refusals`] was
+    /// `before`, that is why, and Expand keeps the fills and strokes in it too.
+    fn note_refused(&mut self, id: NodeId, before: usize) {
+        if self.refusals > before {
+            self.refused.insert(id);
         }
     }
 
@@ -1630,6 +2345,13 @@ impl RasterBudget {
         self.renders.is_some_and(|renders| renders.refused)
     }
 
+    /// How many contour gradients were drawn with their first stop, and at a lower resolution, for
+    /// the images with keys in `left_out`, but for those of which an image in `shown` remains.
+    pub(crate) fn contours_left_out(&self, left_out: &BTreeSet<String>, shown: &BTreeSet<String>) -> (usize, usize) {
+        let gone = self.contours.iter().filter(|(keys, _)| !keys.is_disjoint(left_out) && keys.is_disjoint(shown));
+        gone.fold((0, 0), |sum, (_, drawn)| (sum.0 + drawn.0, sum.1 + drawn.1))
+    }
+
     fn left_counts(&self) -> (usize, usize, usize, usize) {
         (self.left, self.strokes_left, self.patterns_left, self.effects_left)
     }
@@ -1644,19 +2366,41 @@ impl RasterBudget {
 
     /// Evaluate an expansion that may apply geometry effects, bake live outlines or render pattern
     /// tiles. `None`, with the object counted once for each reason, when one of them is incomplete.
+    /// Effects that make more objects than [`Self::objects_left`] are incomplete.
     fn try_complete<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> Option<T> {
         let before = vectorcraft_render::strict_pattern_nesting_failures();
         let mut whole = true;
         let result = effects::try_live_outlines(|| {
-            let result = effects::try_whole_effects(|| evaluate(self));
-            whole = result.is_ok();
-            result.ok()
+            let result = effects::try_whole_effects(|| self.within_object_limit(evaluate)).ok().flatten();
+            whole = result.is_some();
+            result
         });
         let incomplete_pattern = vectorcraft_render::strict_pattern_nesting_failures() != before;
         self.strokes_left += usize::from(result.is_err());
         self.patterns_left += usize::from(incomplete_pattern);
         self.effects_left += usize::from(!whole);
         result.ok().flatten().filter(|_| !incomplete_pattern)
+    }
+
+    /// `evaluate`, taking the objects that its effects make from [`Self::objects_left`]. `None` once
+    /// they are more than that, or once effects would make more copies in paths on the way than
+    /// [`with_placement_work_limiting_copies`](vectorcraft_doc::live::with_placement_work_limiting_copies)
+    /// allows. An evaluation inside another one takes from the same objects.
+    fn within_object_limit<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work_limiting_copies};
+
+        if self.counting_objects {
+            let art = evaluate(self);
+            let fits = reserve_placement_work(|| 0);
+            self.refusals += usize::from(!fits);
+            return fits.then_some(art);
+        }
+        self.counting_objects = true;
+        let mut left = self.objects_left;
+        let made = with_placement_work_limiting_copies(&mut left, || (evaluate(self), 0));
+        (self.objects_left, self.counting_objects) = (left, false);
+        self.refusals += usize::from(made.is_none());
+        made.map(|(art, _)| art)
     }
 
     /// Evaluate art that samples or recolors images within the remaining render budget.
@@ -1706,11 +2450,13 @@ struct AppearanceSkip {
     /// Is this a trial of a clipping path's paint alone, which is undone?
     clip_trial: bool,
     /// Budget remaining when a trial reaches each skipped member.
-    clip_trial_remaining: HashMap<NodeId, (u32, u64)>,
-    /// Raster capacity reserved for clipping paint while its clipped members expand.
-    clip_reservations: HashMap<NodeId, (u32, u64)>,
+    clip_trial_remaining: HashMap<NodeId, Room>,
+    /// Raster capacity and objects reserved for clipping paint while its clipped members expand.
+    clip_reservations: HashMap<NodeId, Room>,
     /// IDs of each separated clipping region being checked for wrap loss.
     clip_regions: Vec<HashSet<NodeId>>,
+    /// The symbols whose instances with color adjustments are being expanded, the outermost first.
+    adjusted_symbols: Vec<String>,
 }
 
 impl AppearanceSkip {
@@ -1749,7 +2495,9 @@ impl AppearanceSkip {
 /// evaluation. Return those members' expansion results by their new ids.
 /// With `splits`, its own fill and stroke shadows and outer glows become images. Return an
 /// error when those pieces cannot finish expanding, or when a partially expanded member
-/// still holds a random Transform effect that renumbering would give a different seed.
+/// still holds a random Transform effect that renumbering would give a different seed. The hidden
+/// fills and strokes that were in `m` to place its Crop Marks are left out. A group in `m` whose effects
+/// are still live keeps the copy whose bounds they use ([`effects::remove_measured_groups`]).
 fn expand_pieces(
     d: &mut Document,
     m: &mut Node,
@@ -1759,6 +2507,7 @@ fn expand_pieces(
     stroke_art: effects::StrokeArt,
     raster: &mut RasterBudget,
 ) -> std::result::Result<std::collections::HashMap<NodeId, Vec<Listed>>, OverBudget> {
+    effects::remove_measured_paint(m);
     let id = m.id;
     let mut seen = std::collections::HashSet::from([id]);
     let mut expanded = std::collections::HashMap::new();
@@ -1819,9 +2568,14 @@ fn expand_raster_pieces(
     skip: &mut AppearanceSkip,
     raster: &mut RasterBudget,
 ) -> Node {
+    let source = vectorcraft_doc::live::envelope_source(&m);
+    let enclosing = raster.knocked_out;
+    raster.knocked_out = m.knocks_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         expand_raster_piece(d, c, brushes, skip, raster);
     }
+    raster.knocked_out = enclosing;
+    vectorcraft_doc::live::keep_envelope_source(&mut m, source);
     m
 }
 
@@ -1857,6 +2611,9 @@ fn expand_raster_piece(
 /// copies in that art keep the raster effects of their fills and strokes
 /// ([`rasterfx::split_at`]), for [`expand_raster_pieces`].
 fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget: &mut u64, splits: &mut bool, raster: &mut RasterBudget) {
+    let source = vectorcraft_doc::live::envelope_source(m);
+    let enclosing = raster.knocked_out;
+    raster.knocked_out = m.knocks_out(enclosing);
     for c in m.children_mut().into_iter().flatten() {
         if !matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if c.children().is_some() {
@@ -1868,6 +2625,8 @@ fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget:
             *c = Arc::new(a);
         }
     }
+    raster.knocked_out = enclosing;
+    vectorcraft_doc::live::keep_envelope_source(m, source);
 }
 
 /// Symbol instance `c`, art an instance placed (`depth` instances deep), as art: the raster
@@ -1877,9 +2636,10 @@ fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget:
 /// it has no geometry effect, with the instances in that art expanded in turn. `None`, the instance
 /// staying as it is, when its active fill and stroke have no such effect, it is more than
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] instances deep, its symbol is missing, or its art would
-/// take the objects placed so far past `budget`, or the image of its raster effects would take
-/// `raster` past its limits. When that image can't be made, they stay on the art its geometry
-/// effects make, and without one it stays as it is.
+/// take the objects placed so far past `budget`, the image of its raster effects would take
+/// `raster` past its limits, or resources of a placed file that its art uses can't join `d`. When the
+/// image of its raster effects can't be made, they stay on the art its geometry effects make, and
+/// without one it stays as it is.
 fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64, splits: &mut bool, raster: &mut RasterBudget) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &c.kind else { return None };
     let has_raster = effects::has_instance_row_raster(c);
@@ -1893,6 +2653,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     }
     let art = vectorcraft_render::instance_art(&sym.art, c);
     let row = rasterfx::split_at(d, c);
+    let before = has_raster.then(|| Unexpanded::of(d, effects::shows_placed_document(&d.symbol_boxes(), c), true, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
     *budget -= count;
     let mut v = c.clone();
@@ -1904,14 +2665,26 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
         Some((image, true)) => Some(image),
         None => None,
     };
-    let mut a = effects::drawing_three_d_members(false, || {
-        effects::expand_outlined(Some(&*d), &v, Some(&art))
-            .or_else(|| if below.is_some() { effects::instance_as_art(Some(&*d), &v, Some(&art)) } else { None })
-    })?;
+    let evaluate = |d: &Document| {
+        effects::drawing_three_d_members(false, || {
+            effects::expand_outlined(Some(d), &v, Some(&art))
+                .or_else(|| if below.is_some() { effects::instance_as_art(Some(d), &v, Some(&art)) } else { None })
+        })
+    };
+    let Ok(art) = art_with_file_resources(d, &v, None, raster, &evaluate) else {
+        // The instance stays as it is, so the image made for it leaves the document, and what the image lost
+        // is not reported.
+        if let Some(before) = before {
+            before.restore(d, raster);
+        }
+        return None;
+    };
+    let mut a = art?;
     *splits |= row < c.appearance.items.len();
+    keep_one_element(&mut a, false, raster.knocked_out);
     expand_nested_instances(d, &mut a, depth + 1, budget, splits, raster);
     if let Some(image) = below {
-        rasterfx::put_below(d, &mut a, image);
+        rasterfx::lay_below(d, &mut a, vec![image], raster.knocked_out);
     }
     Some(a)
 }
@@ -1973,7 +2746,7 @@ fn fresh_ids_listed(d: &mut Document, c: &mut Node, seen: &mut HashSet<NodeId>, 
 /// would take `raster` past its limits, a stroke is too complex to outline or a geometry effect
 /// could not be applied in full.
 pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_brush::Brush], out: &mut Vec<NodeId>, raster: &mut RasterBudget) {
-    expand_node_except(d, id, brushes, &mut AppearanceSkip::default(), out, raster);
+    expand_node_except(d, id, brushes, (None, &mut AppearanceSkip::default()), out, raster);
 }
 
 /// Expand the appearance of the paths, compound paths and compound shapes in the layers and in their
@@ -1982,12 +2755,14 @@ pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_b
 /// Live Paint group, graph, dimension or Objects on Path group makes its art from stay as they are,
 /// and so do the members of a group or layer with fills, strokes or geometry effects of its own,
 /// clipping paths and type. An error when one of the objects can't be expanded in full. Returns
-/// whether the outline limit drops the text wrap options of an object ([`Node::take_text_wrap`]).
+/// whether an object lost its text wrap options to a limit ([`expanded_node`], [`fit_made_wraps`]).
 pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result<bool> {
+    let before = d.clone();
     let brushes = vectorcraft_brush::library(d);
     let mut raster = RasterBudget::new();
+    let mut expanded = vec![];
     let colorized_ok = super::paint::check_colorized(d).is_ok();
-    expand_brushed_art(d, names, &brushes, &mut raster)?;
+    expand_brushed_art(d, names, &brushes, &mut expanded, &mut raster)?;
     let reason = if raster.strokes_left > 0 {
         "a stroke is too complex to outline"
     } else if raster.patterns_left > 0 {
@@ -1998,13 +2773,21 @@ pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result
         "the images of raster effects would take too much memory"
     } else {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Strokes", e))?;
-        return Ok(raster.wrap_dropped);
+        let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, expanded))?;
+        return Ok(raster.wrap_dropped || fitted);
     };
     Err(EngineError::Other(format!("Expand Strokes: {reason}")))
 }
 
-/// [`expand_brush_strokes`] of the layers of `d`, their opacity masks first.
-fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft_brush::Brush], raster: &mut RasterBudget) -> Result<()> {
+/// [`expand_brush_strokes`] of the layers of `d`, their opacity masks first. `out` gets the objects whose
+/// appearance expands.
+fn expand_brushed_art(
+    d: &mut Document,
+    names: &[String],
+    brushes: &[vectorcraft_brush::Brush],
+    out: &mut Vec<NodeId>,
+    raster: &mut RasterBudget,
+) -> Result<()> {
     let (mut objects, mut masked) = (vec![], vec![]);
     d.layers.iter().for_each(|n| find_brushed(n, names, &mut objects, &mut masked));
     for id in masked {
@@ -2012,7 +2795,10 @@ fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft
         // Expansion finds an object by its place in the layers, so the mask's art takes theirs meanwhile.
         let layers = std::mem::replace(&mut d.layers, vec![art]);
         d.drop_lookup_cache();
-        let done = expand_brushed_art(d, names, brushes, raster);
+        // This art takes no part in a page that is a knockout group.
+        let page_knockout = std::mem::take(&mut d.page_knockout);
+        let done = expand_brushed_art(d, names, brushes, out, raster);
+        d.page_knockout = page_knockout;
         let art = std::mem::replace(&mut d.layers, layers).pop();
         d.drop_lookup_cache();
         done?;
@@ -2035,7 +2821,7 @@ fn expand_brushed_art(d: &mut Document, names: &[String], brushes: &[vectorcraft
         if hidden && let Some(n) = d.node_mut(id) {
             n.visible = true;
         }
-        expand_node(d, id, brushes, &mut vec![], raster);
+        expand_node(d, id, brushes, out, raster);
         if hidden && let Some(n) = d.node_mut(id) {
             n.visible = false;
         }
@@ -2082,20 +2868,30 @@ fn find_brushed(n: &Node, names: &[String], objects: &mut Vec<NodeId>, masked: &
 /// effect of a group or layer around one still reshapes it with the rest of its members, and the
 /// copies of it that such an effect makes are left as they are too. A clipping path expands in its
 /// clip group ([`clip_place`]), which gets the art of what it paints; the art it clips and the clip
-/// group's own appearance stay as they are.
+/// group's own appearance stay as they are. `before`: see [`expand_as_drawn`].
 fn expand_node_except(
     d: &mut Document,
     id: NodeId,
     brushes: &[vectorcraft_brush::Brush],
-    skip: &mut AppearanceSkip,
+    (before, skip): (Option<&DrawnFills>, &mut AppearanceSkip),
     out: &mut Vec<NodeId>,
     raster: &mut RasterBudget,
 ) {
     let Some(n) = d.node(id).cloned() else { return };
     // An operation around the object takes the shapes from its art that it took from it live.
     let _marks = super::intertwine::marks_around(d, id);
+    let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
+    let next = d.peek_next_id();
+    let document_before = can_be_refused(d, &n).then(|| d.clone());
+    let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped, raster.random_blend_refused);
+    let names_in_art = raster.names_in_art.clone();
+    let left = raster.left_counts();
     let mut listed = vec![];
-    let (at, m) = match clip_place(d, id) {
+    let place = clip_place(d, id);
+    // A clipping path expands with its clip group.
+    let expanding = if let Some(ClipPlace::Clips(group)) = place { group } else { id };
+    raster.knocked_out = super::live::in_knockout_group(d, expanding);
+    let (at, m) = match place {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
         Some(ClipPlace::Inside) => {
             let m = if clip_member_expandable(&n, &|id| skip.contains(id)) {
@@ -2106,7 +2902,11 @@ fn expand_node_except(
                         item.effects_mut().clear();
                     }
                 }
-                let Some(m) = raster.try_complete(|_| effects::expanded_clip(&n)) else { return };
+                let refusals = raster.refusals;
+                let Some(m) = raster.try_complete(|_| effects::expanded_clip(&n)) else {
+                    raster.note_refused(id, refusals);
+                    return;
+                };
                 raster.wrap_dropped |= m.as_ref().is_some_and(|m| clip_lost_wrap(&n, [m], None));
                 let mut m = m.unwrap_or(n);
                 fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
@@ -2117,10 +2917,24 @@ fn expand_node_except(
             };
             (id, m)
         }
-        None => (id, expanded_node(d, n, brushes, skip, &mut listed, raster)),
+        None => {
+            let m = expand_as_drawn(d, n, before, skip, |d, n, skip| expanded_node(d, n, brushes, skip, &mut listed, raster));
+            if d.setup.dont_fill_open_paths
+                && let Some(m) = &m
+            {
+                // An object put back as it was took the place of the art listed for it.
+                let mut ids = HashSet::new();
+                m.walk(&mut |c| {
+                    ids.insert(c.id);
+                });
+                listed.retain(|(id, _)| ids.contains(id));
+            }
+            (id, m)
+        }
     };
-    out.extend(listed.into_iter().map(|(id, _)| id));
     if let Some(mut m) = m {
+        // The effects of the groups that expand have run, and a group that stays live measures itself.
+        effects::remove_measured_groups(&mut m);
         // Art made from type takes its emoji's pixels into the document.
         d.adopt_pixels(&mut m);
         // Bent type that becomes one object repeats its group's id on the path in it.
@@ -2129,10 +2943,133 @@ fn expand_node_except(
         }
         // The Pathfinder effects that are left tell where the copies of raised members stay marked.
         effects::settle_raised_copies(&mut m);
+        let refusals = raster.refusals;
+        if !settle_expanded_ids(d, &mut m, (at, next), &mut listed, skip, raster) {
+            if let Some(before) = document_before {
+                // `skip` can list the ids given out since.
+                restore_document(d, before);
+                raster.names_in_art = names_in_art;
+            }
+            (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped, raster.random_blend_refused) = budget;
+            raster.effects_left += 1;
+            raster.leave_parent(left);
+            // The blend's own limit or a shortage of ids can also leave the object whole.
+            raster.refusals += usize::from(raster.refusals == refusals);
+            raster.note_refused(at, refusals);
+            return;
+        }
+        // A layer that this copy shares copies its members when one of them changes.
+        drop(document_before);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
     }
+    out.extend(listed.into_iter().map(|(id, _)| id));
+}
+
+/// Can [`settle_expanded_ids`] refuse the art that object `n` of `d` expands to? It can refuse any art when
+/// few ids are left, and otherwise only art with a blend that becomes a group. Such a blend is in `n`, in a
+/// symbol that `n` shows as an instance or as an inline graphic of type, or in a placed document, which
+/// counts as holding one. Opacity masks and the symbols that a symbol shows are looked through as well.
+fn can_be_refused(d: &Document, n: &Node) -> bool {
+    /// More ids than the objects of one expansion can take.
+    const ENOUGH_IDS: u64 = 1 << 32;
+    if d.ids_left() < ENOUGH_IDS {
+        return true;
+    }
+    let mut found = false;
+    let mut seen = HashSet::new();
+    let mut parts = vec![n];
+    while let Some(part) = parts.pop() {
+        let mut names: Vec<&str> = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(part, &mut |n| match &n.kind {
+            NodeKind::Blend { .. } | NodeKind::PlacedDocument(_) => found = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+        for name in names {
+            if seen.insert(name)
+                && let Some(symbol) = d.symbol(name)
+            {
+                parts.push(&symbol.art);
+            }
+        }
+    }
+    false
+}
+
+/// Give the objects in `m`, art that takes the place of object `at` of `d`, ids that no other object has.
+/// Art of a symbol instance has the ids of the symbol's own art, which every other instance expands with
+/// too: here its objects, those in opacity masks included, get ids of their own, in `listed`, `skip` and
+/// `raster` as well ([`Document::renumber_borrowed`]). `next` is the next id of `d` from before `m` was
+/// made. The objects of `at` and those made since keep theirs. The connector ends whose ports the art has
+/// moved are detached ([`Document::release_moved_connector_ends`]). A blend from a symbol whose keys take
+/// random values becomes the group of its keys and steps ([`Node::group_random_blends`]). False when that
+/// makes more objects than are left, or when too few ids are left.
+fn settle_expanded_ids(
+    d: &mut Document,
+    m: &mut Node,
+    (at, next): (NodeId, u64),
+    listed: &mut [Listed],
+    skip: &mut AppearanceSkip,
+    raster: &mut RasterBudget,
+) -> bool {
+    fn ids_of(m: &Node) -> Vec<NodeId> {
+        let mut ids = vec![];
+        m.walk(&mut |n| ids.push(n.id));
+        ids
+    }
+    let mut own = HashSet::from([at]);
+    if let Some(n) = d.node(at) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            own.insert(n.id);
+        });
+    }
+    let made = next..d.peek_next_id();
+    let before = (!listed.is_empty()).then(|| ids_of(m));
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    let mut pairs = d.renumber_borrowed(m, borrowed);
+    if let Some(before) = before.filter(|_| !pairs.is_empty()) {
+        let after = ids_of(m);
+        let mut renamed = HashMap::new();
+        for &(old, new) in &pairs {
+            renamed.entry(old).or_insert(new);
+        }
+        // Two instances in one group have the same ids until now: the place tells which object is listed.
+        for (id, at) in listed.iter_mut() {
+            let old = *id;
+            let placed = after.get(*at).filter(|_| before.get(*at) == Some(&old));
+            *id = placed.or_else(|| renamed.get(&old)).copied().unwrap_or(old);
+        }
+    }
+    let made = next..d.peek_next_id();
+    let borrowed = |id: NodeId| !made.contains(&id.0) && !own.contains(&id);
+    if m.holds_random_blend(&borrowed) {
+        if raster.within_object_limit(|_| m.group_random_blends(&borrowed)) != Some(true) {
+            return false;
+        }
+        pairs.extend(d.renumber_borrowed(m, borrowed));
+    }
+    let made = next..d.peek_next_id();
+    let mut left = false;
+    vectorcraft_doc::swatches::walk_with_masks(m, &mut |n| left |= !made.contains(&n.id.0) && !own.contains(&n.id));
+    if left {
+        return false;
+    }
+    let expanded: HashSet<NodeId> = listed.iter().map(|(id, _)| *id).collect();
+    for (old, new) in pairs {
+        skip.copied(old, new);
+        if raster.refused.contains(&old) && !expanded.contains(&new) {
+            raster.refused.insert(new);
+        }
+    }
+    d.release_moved_connector_ends(m);
+    d.note_links(m);
+    true
 }
 
 /// Clip group `group` of `d` with only its clipping path expanded ([`expanded_node`]): the art it
@@ -2149,8 +3086,19 @@ fn expanded_clip_alone(
 ) -> Option<Node> {
     let mut g = d.node(group)?.clone();
     let appearance = std::mem::take(&mut g.appearance);
+    // The clipping path as Don't Fill Open Paths draws what it paints.
+    let clip_at = g.clipping_path_index()?;
+    let clip = g.clipping_path()?.clone();
+    let (mut form, unseen) = drawn_clip(&DrawnFills::of(d), &clip);
+    let formed = form != *clip;
+    if formed {
+        d.name_expandable(&clip, &mut form, &unseen);
+    }
+    if formed && let Some(slot) = g.children_mut().and_then(|ch| ch.get_mut(clip_at)) {
+        *slot = Arc::new(form.clone());
+    }
     let members: HashSet<_> = g.children_over_clipping_path().skip(1).map(|c| c.id).collect();
-    let painted = g.clipping_path().is_some_and(|c| effects::clip_paints(c));
+    let painted = g.clipping_path().is_some_and(|c| effects::clip_paints_kept(c));
     let clipped: Vec<NodeId> = members.iter().copied().filter(|id| !skip.other.contains(id)).collect();
     let before = out.len();
     skip.other.extend(&clipped);
@@ -2159,6 +3107,9 @@ fn expanded_clip_alone(
         skip.other.remove(id);
     }
     let mut m = m?;
+    if formed {
+        open_fills::settle_expanded(&mut m, &clip, &form, &unseen);
+    }
     m.appearance = appearance;
     if painted {
         // List the separated paint pieces, including those with basic appearances.
@@ -2206,7 +3157,7 @@ enum CopiedArt {
 
 /// Replace `n`, a group, layer or live object whose Transform effect's copies each carry the raster
 /// effects listed before it, or those of a group's or layer's own fills and strokes
-/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_container`], and for a live
+/// ([`effects::copies_carry_raster`]), with its art ([`effects::evaluate_to_adjust`], and for a live
 /// object [`effects::expand_outlined`]):
 /// the copies become groups of their own with those effects, and they and what they hold get ids
 /// of their own, so they expand as its members do; the raster effects after the Transform effect
@@ -2216,10 +3167,12 @@ enum CopiedArt {
 /// `listed` says it is there.
 /// Any object with a 3D effect is replaced in the same way when each copy of its solids carries its
 /// raster effects: with the group of those copies ([`effects::expand_carrying_solids`]). What those
-/// solids, and the 3D art in a group or layer, use of a placed document's file joins `d`
+/// solids, and the art of a group or layer, use of a placed document's file joins `d`
 /// ([`join_file_resources`]).
 /// If the copies of a live object need resources held only by a placed file, return `FromPlacement`.
 /// The object, its copies, and their raster effects become one image when there are raster effects to draw.
+/// When only what a graph or Shaper group in the copies keeps needs such resources ([`keeps_placed_looks`]),
+/// the art is made again in the document that [`solids_document`] gives, and the resources join `d`.
 /// Returns `Err` without changing `n` if the resources can't join, or if a copy keeps a random Transform
 /// effect after partial expansion. Changing that copy's IDs would change its seed.
 fn copies_carrying_raster(
@@ -2235,40 +3188,52 @@ fn copies_carrying_raster(
     let container = is_container(n);
     let live = copies && !container;
     let mut within = if !live && holds_solids(d, n) { solids_document(d, n) } else { None };
-    let art = effects::drawing_three_d_members(false, || {
-        let d = within.as_mut().unwrap_or(d);
-        if !copies {
+    let joins = raster.files_joined;
+    let objects = raster.room().objects;
+    let art = if copies && container {
+        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n));
+        art_with_file_resources(d, n, within.take(), raster, &evaluate)?
+    } else if live {
+        live_copies_art(d, n)
+    } else {
+        effects::drawing_three_d_members(false, || {
+            let d = within.as_mut().unwrap_or(d);
             effects::expand_carrying_solids(d, n)
-        } else if container {
-            effects::evaluate_container(Some(&*d), n)
-        } else {
-            // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
-            let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
-            effects::expand_outlined(Some(&*d), n, None)
-        }
-    });
+        })
+    };
     let Some(mut m) = art else { return Ok(CopiedArt::Unchanged) };
     if live {
         if needs_placed_resources(d, &m) {
             return Ok(CopiedArt::FromPlacement);
         }
-        if let Some(plain) = without_placed_brushes(d, &m) {
+        let file = if keeps_placed_looks(d, &m) { solids_document(d, n) } else { None };
+        if let Some(file) = file {
+            // The art made again takes the place of the first, which takes nothing from the object limit.
+            raster.set_objects_left(objects);
+            let Some(art) = live_copies_art(&file, n) else { return Ok(CopiedArt::Unchanged) };
+            (m, within) = (art, Some(file));
+        } else if let Some(plain) = without_placed_brushes(d, &m) {
             m = plain;
         }
     }
-    let mut joined = None;
     if let Some(within) = &mut within {
-        if !join_file_resources(d, within, &mut m) {
+        if !join_file_resources(d, within, &mut m, raster) {
+            raster.effects_left += 1;
             return Err(OverBudget);
         }
-        joined = Some(vectorcraft_brush::library(d));
+        raster.files_joined += 1;
     }
+    let joined = (raster.files_joined != joins).then(|| vectorcraft_brush::library(d));
+    let recolors = effects::adjusts_evaluated_art(Some(d), n);
+    let mut m = recolored_art(d, n, m, raster, recolors)?;
     let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
+    let inside = !live && m.knocks_out(raster.knocked_out);
     for c in m.children_mut().into_iter().flatten().filter(|c| !c.is_ruler_guide()) {
         let c = Arc::make_mut(c);
         let left = raster.left_counts();
-        let mut expanded = (has_seeded(c) && repeats_an_id(c, &seen)).then(|| expand_in_place(d, c, brushes, skip, raster));
+        let mut expanded =
+            (has_seeded(c) && repeats_an_id(c, &seen)).then(|| raster.with_knockout(inside, |raster| expand_in_place(d, c, brushes, skip, raster)));
         if expanded.is_some() && raster.left_counts() != left && has_seeded(c) {
             return Err(OverBudget);
         }
@@ -2285,9 +3250,21 @@ fn copies_carrying_raster(
     Ok(CopiedArt::Replaced)
 }
 
+/// The copies of live object `n` made in `d`, for [`copies_carrying_raster`]. The brushed strokes of a placed
+/// file name it, so that [`needs_placed_resources`] and [`join_file_resources`] find their brushes.
+fn live_copies_art(d: &Document, n: &Node) -> Option<Node> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    effects::drawing_three_d_members(false, || effects::expand_outlined(Some(d), n, None))
+}
+
 /// Does `n`, art made from a live object, use an image, material texture, symbol, pattern or brush
 /// of a placed file ([`vectorcraft_doc::placed_document::RESOURCE_PREFIX`]) that `d` does not hold?
 fn needs_placed_resources(d: &Document, n: &Node) -> bool {
+    lacks_placed_resources(d, n, true)
+}
+
+/// [`needs_placed_resources`], with the brushes of placed files counted only with `brushes`.
+fn lacks_placed_resources(d: &Document, n: &Node, brushes: bool) -> bool {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::AppearanceItem;
     use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
@@ -2322,13 +3299,42 @@ fn needs_placed_resources(d: &Document, n: &Node) -> bool {
                 .any(|p| matches!(p, Paint::Pattern { pattern, .. } if pattern.starts_with(RESOURCE_PREFIX) && d.pattern(pattern).is_none()))
             || c.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).any(|item| match item {
                 // A stroke at 0% opacity counts: a Rasterize effect can still clip its background to it.
-                AppearanceItem::Stroke(s) if effects::paints(item) => {
+                AppearanceItem::Stroke(s) if brushes && effects::paints(item) => {
                     s.brush.as_deref().zip(s.brush_placement.as_deref()).is_some_and(|(name, key)| missing_brush(key, name))
                 }
                 _ => false,
             });
     });
     missing
+}
+
+/// Does a Shaper group in `n` keep an appearance whose stroke has a brush for its faces or edges?
+fn keeps_brushed_looks(n: &Node) -> bool {
+    let mut keeps = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        let mut looks = c.extras().shaper.iter().flat_map(|spec| spec.looks()).flat_map(|look| &look.items);
+        keeps = keeps || looks.any(|item| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    });
+    keeps
+}
+
+/// Do the paints that a graph in `n` keeps, or the appearances that a Shaper group in it keeps, use a
+/// pattern or material texture of a placed file that `d` does not hold, or a brush, which can be of one?
+/// The graph or group takes them when it is drawn again.
+fn keeps_placed_looks(d: &Document, n: &Node) -> bool {
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+
+    let missing_pattern =
+        |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if pattern.starts_with(RESOURCE_PREFIX) && d.pattern(pattern).is_none());
+    let missing_image = |key: &str| key.starts_with(RESOURCE_PREFIX) && !d.images.contains_key(key);
+    let mut missing = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        let mut looks = c.extras().shaper.iter().flat_map(|spec| spec.looks());
+        missing = missing
+            || vectorcraft_doc::swatches::graph_paints(c).any(missing_pattern)
+            || looks.any(|look| look.items.iter().any(|item| missing_pattern(item.paint())) || look.material_texture_keys().any(missing_image));
+    });
+    missing || keeps_brushed_looks(n)
 }
 
 /// `n` with the strokes in it and in its opacity masks that name a brush of a placed file made plain,
@@ -2344,7 +3350,7 @@ fn without_placed_brushes(d: &Document, n: &Node) -> Option<Node> {
             if matches!(item, AppearanceItem::Stroke(s) if s.brush_placement.as_deref().is_some_and(|key| !d.prepared_placement(key)))
                 && let AppearanceItem::Stroke(s) = &mut out.get_or_insert_with(|| look.clone()).items[i]
             {
-                (s.brush, s.brush_placement) = (None, None);
+                (s.brush, s.brush_placement, s.brush_space) = (None, None, None);
             }
         }
         out
@@ -2358,6 +3364,15 @@ fn without_placed_brushes(d: &Document, n: &Node) -> Option<Node> {
         && let NodeKind::Text(t) = &mut out.get_or_insert_with(|| n.clone()).kind
     {
         t.type_path_paint = Some(Box::new(look));
+    }
+    if n.extras().shaper.iter().flat_map(|spec| spec.looks()).any(|look| cleared(look).is_some())
+        && let Some(spec) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().shaper
+    {
+        for look in spec.looks_mut() {
+            if let Some(plain) = cleared(look) {
+                *look = plain;
+            }
+        }
     }
     if let Some(art) = n.extras().mask.as_ref().and_then(|m| without_placed_brushes(d, &m.art))
         && let Some(mask) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().mask
@@ -2399,7 +3414,8 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
 /// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
-/// ([`Node::take_text_wrap`]), or `raster` records that the outline limit drops them.
+/// ([`take_joinable_wrap`]), or `raster` records that the outline limit drops them or that its pieces are too
+/// many to join for a negative offset or an inverted wrap.
 fn expanded_node(
     d: &mut Document,
     n: Node,
@@ -2410,12 +3426,14 @@ fn expanded_node(
 ) -> Option<Node> {
     let wrapped = n.extras().wrap.is_some().then(|| n.clone());
     let before = raster.wrap_dropped;
+    let parts_knock_out = parts_can_knock_out(&n);
     let Some(mut m) = expanded_parts(d, n, brushes, skip, out, raster) else {
         raster.wrap_dropped = before;
         return None;
     };
+    keep_one_element(&mut m, parts_knock_out, raster.knocked_out);
     if let Some(from) = wrapped {
-        let dropped = m.take_text_wrap(&from);
+        let dropped = take_joinable_wrap(&mut m, &from);
         // The parts of a group keep options of their own. Those of any other object hold copies of
         // its options, which go in either case.
         let of_parts = is_container(&from) && raster.wrap_dropped;
@@ -2493,11 +3511,13 @@ fn expanded_clip_lost_wrap(source: &Node, separated: &Node, group: &Node, ids: &
     !regions.is_empty() && (lost_at_separation || clip_lost_wrap(source, regions, Some(separated.id)))
 }
 
-/// List the first artwork with the clipping path's ID, which also identifies its separated paint.
+/// List the clipping path with the art made of what it paints, which has its ID so far: the frame
+/// behind the clip, or else the region, which is on top of the clipped fills.
 fn list_clipping_path(group: &Node, clip: NodeId, out: &mut Vec<Listed>, before: usize) {
-    let (mut at, mut found) = (0, None);
+    let (mut at, mut found, mut in_clip) = (0, None, false);
     group.walk(&mut |c| {
-        if found.is_none() && c.id == clip {
+        in_clip |= c.clipping_path().is_some_and(|path| path.id == clip);
+        if found.is_none() && c.id == clip && (!in_clip || c.is_clipping_path()) {
             found = Some(at);
         }
         at += 1;
@@ -2519,41 +3539,45 @@ fn expanded_parts(
     raster: &mut RasterBudget,
 ) -> Option<Node> {
     let id = n.id;
-    if let Some((images, pixels)) = skip.clip_reservations.remove(&id) {
-        let reserved = (images.min(raster.images), pixels.min(raster.pixels));
-        raster.images -= reserved.0;
-        raster.pixels -= reserved.1;
+    if let Some(room) = skip.clip_reservations.remove(&id) {
+        let reserved = room.min(raster.room());
+        raster.set_room(raster.room().past(reserved));
         let result = expanded_node(d, n, brushes, skip, out, raster);
-        raster.images += reserved.0;
-        raster.pixels += reserved.1;
-        skip.clip_reservations.insert(id, (images, pixels));
+        raster.set_room(raster.room().plus(reserved));
+        skip.clip_reservations.insert(id, room);
         return result;
     }
     if skip.keeps(&n) && skip.clip_trial {
-        skip.clip_trial_remaining.insert(id, (raster.images, raster.pixels));
+        skip.clip_trial_remaining.insert(id, raster.room());
     }
     if skip.keeps(&n) || !expandable(&n) {
         return None;
     }
+    let refusals = raster.refusals;
     let Some(parts) = raster.try_complete(|_| separate_expandable_parts(d, &n, skip)) else {
-        let clip = n.clipping_path()?.id;
-        skip.other.insert(clip);
+        let clip = n.clipping_path().map(|c| c.id);
+        raster.note_refused(clip.unwrap_or(id), refusals);
+        let clip = clip?;
+        // Without its clipping path too, an expansion inside one that is past the object limit fails.
+        if !skip.other.insert(clip) {
+            return None;
+        }
         let result = expanded_node(d, n, brushes, skip, out, raster);
         skip.other.remove(&clip);
         return result;
     };
-    if let Some((group, clip)) = parts {
+    if let Some((mut group, clip)) = parts {
+        // Type and its frame are one element, and a clip group and its clipping path's stroke are one too.
+        effects::keep_knockout_element(&n, raster.knocked_out, &mut group);
+        keep_one_element(&mut group, parts_can_knock_out(&n), raster.knocked_out);
         let before = out.len();
-        let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints(c));
-        let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
-        let budget = (raster.images, raster.pixels, raster.blends_lost);
+        let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints_kept(c));
+        let discards = painted || has_seeded_frame(&group);
+        let unexpanded = Unexpanded::of(d, discards && effects::shows_placed_document(&d.symbol_boxes(), &n), discards, raster);
         let (left, wrap_dropped) = (raster.left_counts(), raster.wrap_dropped);
         let restore = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
             out.truncate(before);
-            if let Some(keys) = &images {
-                d.images.retain(|key, _| keys.contains(key));
-            }
-            (raster.images, raster.pixels, raster.blends_lost) = budget;
+            unexpanded.restore(d, raster);
             raster.wrap_dropped = wrap_dropped;
         };
         let mut reserved = vec![];
@@ -2565,6 +3589,7 @@ fn expanded_parts(
             let saved = skip.clone();
             skip.clip_trial = true;
             skip.other.extend(n.children_over_clipping_path().skip(1).map(|c| c.id));
+            let start = raster.room();
             let mut trial = group.clone();
             trial.appearance = Default::default();
             if !trial.clips()
@@ -2573,21 +3598,23 @@ fn expanded_parts(
                 Arc::make_mut(inner).appearance = Default::default();
             }
             let _ = expanded_node(d, trial, brushes, skip, out, raster);
-            let remaining = (raster.images, raster.pixels);
+            let remaining = raster.room();
             let trial_remaining = std::mem::take(&mut skip.clip_trial_remaining);
             restore(d, out, raster);
             *skip = saved;
             if raster.left_counts() != left {
                 raster.leave_parent(left);
+                raster.note_refused(clip, refusals);
                 skip.other.insert(clip);
                 let result = expanded_node(d, n, brushes, skip, out, raster);
                 skip.other.remove(&clip);
                 return result;
             }
+            // The paint is made again below, in place of what the check made.
+            raster.set_objects_left(start.objects);
             // Frame and fill paint precede these members; reserve the remaining paint.
             for c in n.children_over_clipping_path().skip(1) {
-                let at = trial_remaining.get(&c.id).copied().unwrap_or((budget.0, budget.1));
-                let used = (at.0.saturating_sub(remaining.0), at.1.saturating_sub(remaining.1));
+                let used = trial_remaining.get(&c.id).copied().unwrap_or(start).past(remaining);
                 let previous = skip.clip_reservations.insert(c.id, used);
                 reserved.push((c.id, previous));
             }
@@ -2622,6 +3649,7 @@ fn expanded_parts(
         if raster.left_counts() != left && has_seeded_frame(&group) {
             restore(d, out, raster);
             raster.leave_parent(left);
+            raster.note_refused(id, refusals);
             return None;
         }
         // Export preparation shares the source id between the group, frame and text. Editable
@@ -2643,12 +3671,15 @@ pub(crate) fn has_seeded_frame(n: &Node) -> bool {
 
 /// `n` with an object in it that expands differently from the rest made into parts that expand as
 /// ordinary artwork do: type whose frame expands becomes a group of the frame and the characters,
-/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]) or one image holds both
-/// ([`rasterfx::image_needs_frame`], [`rasterfx::rows_over_budget`]). The clipping path of a clip group
+/// unless a 3D effect draws it as one object ([`effects::separate_type_path`]), one image holds both
+/// ([`rasterfx::image_needs_frame`], [`rasterfx::rows_over_budget`]), or the frame draws nothing and
+/// Transform effects place the image of the characters. The clipping path of a clip group
 /// becomes its region and the art of what it paints ([`expanded_clipping`]), with the id of that
 /// clipping path.
 fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> Option<(Node, Option<NodeId>)> {
-    if n.type_path_shape().is_some_and(|frame| expandable(&frame)) && !rasterfx::image_needs_frame(n) && !rasterfx::rows_over_budget(d, n) {
+    let places_image = || effects::rasterize_stage(n).is_some() || effects::placed_image_group(n).is_some();
+    let apart = |frame: Node| expandable(&frame) && (effects::type_path_draws(&frame) || !places_image());
+    if n.type_path_shape().is_some_and(apart) && !rasterfx::image_needs_frame(n) && !rasterfx::rows_over_budget(d, n) {
         return Some((effects::separate_type_path(d, n)?, None));
     }
     let clip = n.clipping_path()?.id;
@@ -2657,10 +3688,14 @@ fn separate_expandable_parts(d: &Document, n: &Node, skip: &AppearanceSkip) -> O
 
 /// Clip group or clipping layer `n` with its clipping path expanded ([`effects::expand_clipping`]):
 /// the art of what that path paints then expands as ordinary art does. `None` when nothing in the
-/// clipping path expands ([`clip_expandable`]).
+/// clipping path expands ([`clip_expandable`]). The region goes on top of the art it clips.
 fn expanded_clipping(n: &Node, skip: &AppearanceSkip) -> Option<Node> {
-    let clip = n.clipping_path()?;
-    if clip_expandable(clip, &|id| skip.contains(id)) { effects::expand_clipping(n) } else { None }
+    if !clip_expandable(n.clipping_path()?, &|id| skip.contains(id)) {
+        return None;
+    }
+    let mut m = effects::expand_clipping(n)?;
+    m.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    Some(m)
 }
 
 /// Expand the object inside its Crop Marks group before assigning new ids to it and the marks.
@@ -2677,12 +3712,13 @@ fn expand_crop_marks(
 ) -> std::result::Result<Node, OverBudget> {
     let id = group.id;
     let mut seen = std::collections::HashSet::from([id]);
+    let inside = group.knocks_out(raster.knocked_out);
     let mut expanded = vec![];
     for (i, c) in group.children_mut().into_iter().flatten().enumerate() {
         let c = Arc::make_mut(c);
         if i == 0 {
             let (left, strokes, patterns, geometry) = raster.left_counts();
-            expanded = expand_in_place(d, c, brushes, skip, raster);
+            expanded = raster.with_knockout(inside, |raster| expand_in_place(d, c, brushes, skip, raster));
             let partial = raster.strokes_left > strokes || raster.patterns_left > patterns || raster.effects_left > geometry;
             if partial || (raster.left > left && has_seeded(c)) {
                 return Err(OverBudget);
@@ -2737,7 +3773,8 @@ fn holds_solids(d: &Document, n: &Node) -> bool {
     false
 }
 
-/// The copy of `d` that the solids of `n` are built in when `n` shows a placed document: it has the
+/// The copy of `d` that the solids of `n`, and art that uses the resources of placed files
+/// ([`art_with_file_resources`]), are made in when `n` shows a placed document: it has the
 /// resources of the placed files ([`effects::three_d_document`]). `None` when `d` itself serves.
 fn solids_document(d: &Document, n: &Node) -> Option<Document> {
     match effects::three_d_document(d, [n]) {
@@ -2746,13 +3783,114 @@ fn solids_document(d: &Document, n: &Node) -> Option<Document> {
     }
 }
 
-/// Bring the images, patterns, symbols, brushes and swatches that the members of `art`, solids built
-/// in `within` ([`solids_document`]), use into `d`. The objects of `d` among those members stay on their
-/// perspective planes. `false` when the resources can't join; `d` may have some of them then.
-fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) -> bool {
-    let Some(faces) = art.children_mut() else { return true };
+/// What `evaluate` makes of `n` in `d`, or in `within`, the copy of `d` that [`solids_document`] gives.
+/// Art made in `d` that uses images, material textures, patterns or symbols which only a placed file
+/// has ([`lacks_placed_resources`]), also in what a graph or Shaper group in it keeps
+/// ([`keeps_placed_looks`]), is made again in such a copy. The resources that the art made in a
+/// copy uses join `d` ([`join_file_resources`]), which [`RasterBudget::files_joined`] counts. `Ok(None)`
+/// when `evaluate` makes nothing. An error, with `d` as it was and the object counted in
+/// [`RasterBudget::effects_left`], when the resources can't join.
+fn art_with_file_resources(
+    d: &mut Document,
+    n: &Node,
+    within: Option<Document>,
+    raster: &mut RasterBudget,
+    evaluate: &dyn Fn(&Document) -> Option<Node>,
+) -> std::result::Result<Option<Node>, OverBudget> {
+    let room = raster.room();
+    let mut within = match within {
+        Some(within) => within,
+        None => {
+            let Some(art) = evaluate(d) else { return Ok(None) };
+            if !lacks_placed_resources(d, &art, false) && !keeps_placed_looks(d, &art) {
+                return Ok(Some(art));
+            }
+            let Some(within) = solids_document(d, n) else { return Ok(Some(art)) };
+            // The art made again takes the place of the first, which takes nothing from the object limit.
+            raster.set_objects_left(room.objects);
+            within
+        }
+    };
+    let Some(mut art) = evaluate(&within) else { return Ok(None) };
+    if keeps_brushed_looks(&art) {
+        // Made once more with strokes that name the file of their brush, which the file's brushes join by.
+        raster.set_objects_left(room.objects);
+        let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        let Some(named) = evaluate(&within) else { return Ok(None) };
+        art = named;
+    }
+    let before = d.clone();
+    if join_file_resources(d, &mut within, &mut art, raster) {
+        raster.files_joined += 1;
+        return Ok(Some(art));
+    }
+    restore_document(d, before);
+    raster.effects_left += 1;
+    Err(OverBudget)
+}
+
+/// Make `d` the document it was at `before`. The ids given out since stay used.
+fn restore_document(d: &mut Document, before: Document) {
+    let next = d.peek_next_id();
+    *d = before;
+    d.raise_next_id(next);
+}
+
+/// What an expansion that can be discarded adds to and takes from, as it was before.
+struct Unexpanded {
+    /// Kept when resources of placed files can join the document.
+    document: Option<Document>,
+    /// The keys of the document's images, without a document.
+    images: Option<HashSet<String>>,
+    /// The images and pixels that the raster budget had left, and whether a blend mode was lost.
+    budget: (u32, u64, bool),
+    random_blend_refused: bool,
+    names_in_art: super::place::adopt::NamesInArt,
+}
+
+impl Unexpanded {
+    /// `joins`: whether resources of placed files can join `d`. `images`: whether to discard the images
+    /// that the expansion makes.
+    fn of(d: &Document, joins: bool, images: bool, raster: &RasterBudget) -> Self {
+        Self {
+            document: joins.then(|| d.clone()),
+            images: (images && !joins).then(|| d.images.keys().cloned().collect()),
+            budget: (raster.images, raster.pixels, raster.blends_lost),
+            random_blend_refused: raster.random_blend_refused,
+            names_in_art: raster.names_in_art.clone(),
+        }
+    }
+
+    /// Discard what the expansion made. [`RasterBudget::random_blend_refused`] and
+    /// [`RasterBudget::names_in_art`] go back only with the document: resources that stay in it keep their
+    /// warning and their names. The ids given out since stay used, since an
+    /// [`AppearanceSkip`] can list them.
+    fn restore(&self, d: &mut Document, raster: &mut RasterBudget) {
+        if let Some(before) = &self.document {
+            restore_document(d, before.clone());
+            raster.random_blend_refused = self.random_blend_refused;
+            raster.names_in_art = self.names_in_art.clone();
+        } else if let Some(keys) = &self.images {
+            d.images.retain(|key, _| keys.contains(key));
+        }
+        (raster.images, raster.pixels, raster.blends_lost) = self.budget;
+    }
+}
+
+/// Bring the images, patterns, symbols, brushes and swatches that the members of `art`, a group or layer
+/// made in `within` ([`solids_document`]), use into `d`, or those that `art` itself uses when it is another
+/// object. The objects of `d` among them stay on their perspective planes. Sets
+/// [`RasterBudget::random_blend_refused`] when a blend in the resources that joined stays live. `false` when
+/// the resources can't join; `d` may have some of them then.
+fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node, raster: &mut RasterBudget) -> bool {
     d.raise_next_id(within.peek_next_id());
-    let mut nodes: Vec<Node> = faces.drain(..).map(Arc::unwrap_or_clone).collect();
+    let whole = !is_container(art);
+    let mut nodes: Vec<Node> = if whole {
+        let empty = Node::group(art.id, vec![]);
+        vec![std::mem::replace(art, empty)]
+    } else {
+        art.children_mut().map(std::mem::take).unwrap_or_default().into_iter().map(Arc::unwrap_or_clone).collect()
+    };
     let mut planes = HashMap::new();
     for n in &nodes {
         vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
@@ -2763,7 +3901,10 @@ fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) 
         });
     }
     super::place::adopt::take_file_names(d, within, &mut nodes);
-    let joined = super::place::adopt::adopt(d, within, &mut nodes, "Expand Appearance").is_ok();
+    let joined = super::place::adopt::adopt_among(d, within, &mut nodes, &mut raster.names_in_art, "Expand Appearance");
+    if let Ok((_, refused)) = &joined {
+        raster.random_blend_refused |= *refused;
+    }
     if !planes.is_empty() {
         for n in &mut nodes {
             super::place::adopt::each_mut(n, &mut |n| {
@@ -2773,17 +3914,25 @@ fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node) 
             });
         }
     }
-    faces.extend(nodes.into_iter().map(Arc::new));
-    joined
+    if whole {
+        nodes.into_iter().for_each(|one| *art = one);
+    } else if let Some(members) = art.children_mut() {
+        members.extend(nodes.into_iter().map(Arc::new));
+    }
+    joined.is_ok()
 }
 
-/// Can expanding `n` bring resources of a placed file into the document: does it, or an object in it
-/// that expands with it inside its Crop Marks or under its geometry effects, have a 3D effect and show
-/// a placed document?
+/// Can expanding `n` bring resources of a placed file into the document: does it show a placed document,
+/// and does its art come from its 3D effect, its Crop Marks, the effects, fills and strokes of a group or
+/// layer, or the outlines of an object that is no path?
 fn joins_resources(d: &Document, n: &Node) -> bool {
-    let inside = effects::has_crop_marks(n) || is_container(n) && effects::has_geometry(&n.appearance.effects);
-    let solids = effects::has_solid(n) || effects::has_revolve(n) || inside && holds_solids(d, n);
-    solids && effects::shows_placed_document(&d.symbol_boxes(), n)
+    let evaluated = match n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
+        _ => true,
+    };
+    let own = evaluated || effects::has_crop_marks(n) || effects::has_solid(n) || effects::has_revolve(n);
+    own && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
 /// The art of symbol instance `n` when it has a color adjustment: the instance's fill tints its art
@@ -2809,8 +3958,83 @@ fn without_idle_pathfinder(n: &Node) -> Option<Node> {
     Some(n)
 }
 
-/// Expand an ordinary node after separating any expandable type-path appearance.
+/// Give `n` the colors that its color adjustments make, without those adjustments, and list it in `out`.
+/// Returns whether it changed, or `None` when the result does not fit in the budget.
+fn adjust_first(d: &mut Document, n: &mut Node, out: &mut Vec<Listed>, raster: &mut RasterBudget) -> Option<bool> {
+    let symbol_art = adjusted_symbol_art(d, n);
+    let before = n.count_with_masks();
+    let adjusted = raster
+        .try_render(|| {
+            vectorcraft_doc::live::charging_unreserved(
+                || effects::adjust_in_document(d, n, symbol_art),
+                |art| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before)),
+            )
+        })
+        .flatten()?;
+    let Some(m) = adjusted else { return Some(false) };
+    out.push((n.id, 0));
+    *n = m;
+    Some(true)
+}
+
+/// Give the shown objects in `n` the colors that their own color adjustments make ([`adjust_first`]), those
+/// inside an object before its own. Symbol instances keep theirs, which their art takes when it expands.
+/// `None` when the result does not fit in the budget.
+fn adjust_members(d: &mut Document, n: &mut Node, raster: &mut RasterBudget) -> Option<()> {
+    fn adjusts(n: &Node) -> bool {
+        let own = effects::has_adjustment(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        n.visible && (own || n.children().into_iter().flatten().any(|c| adjusts(c)))
+    }
+    for member in n.children_mut().into_iter().flatten().filter(|c| adjusts(c)) {
+        let member = Arc::make_mut(member);
+        adjust_members(d, member, raster)?;
+        if effects::has_adjustment(member) {
+            adjust_first(d, member, &mut vec![], raster)?;
+        }
+    }
+    Some(())
+}
+
+/// Apply the adjustments of `n` to `art` when `recolors` is set. Returns an error when the copies
+/// of its images exceed the budget.
+fn recolored_art(d: &mut Document, n: &Node, art: Node, raster: &mut RasterBudget, recolors: bool) -> std::result::Result<Node, OverBudget> {
+    if !recolors {
+        return Ok(art);
+    }
+    raster.with_render_allowance(|| effects::adjust_evaluated_art(d, n, art))
+}
+
+/// Expand an ordinary node after separating any expandable type-path appearance. The art of a symbol
+/// instance with a color adjustment holds instances with that adjustment too, which expand in turn. One
+/// inside the art of its own symbol, where the canvas draws nothing, stays an instance. So does one
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] such instances deep, which counts as an effect left.
 fn expanded_art(
+    d: &mut Document,
+    n: Node,
+    brushes: &[vectorcraft_brush::Brush],
+    skip: &mut AppearanceSkip,
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> Option<Node> {
+    let symbol = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } if effects::has_adjustment(&n) => symbol.clone(),
+        _ => return expanded_effects(d, n, brushes, skip, out, raster),
+    };
+    if skip.adjusted_symbols.contains(&symbol) {
+        return None;
+    }
+    if skip.adjusted_symbols.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+        raster.effects_left += 1;
+        return None;
+    }
+    skip.adjusted_symbols.push(symbol);
+    let art = expanded_effects(d, n, brushes, skip, out, raster);
+    skip.adjusted_symbols.pop();
+    art
+}
+
+/// [`expanded_art`] of `n` whatever symbols it is in the art of.
+fn expanded_effects(
     d: &mut Document,
     mut n: Node,
     brushes: &[vectorcraft_brush::Brush],
@@ -2819,58 +4043,53 @@ fn expanded_art(
     raster: &mut RasterBudget,
 ) -> Option<Node> {
     let id = n.id;
+    let parts_knock_out = parts_can_knock_out(&n);
     // What `out` held before `n`: an object left as it is lists nothing.
     let listed_before = out.len();
-    // Colour adjustments: the colours inside become the adjusted ones (an embedded image a
-    // recoloured copy), then the rest of the appearance expands.
+    // Color adjustments apply to the object or to the art its other effects make.
+    let mut recolors = effects::adjusts_evaluated_art(Some(d), &n);
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
-    let symbol_art = adjusted_symbol_art(d, &n);
     // If expansion leaves `n` as it is, discard the images made for it and its pieces.
-    let images_before = (effects::has_adjustment(&n)
+    let makes_images = effects::has_adjustment(&n)
         || !rasterfx::raster_fx(&n).is_empty()
         || matches!(n.kind, NodeKind::SymbolInstance { .. })
         || effects::has_crop_marks(&n)
         || carries_copies(&n)
-        || holds_seeded(d, &n))
-    .then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
-    // What the raster budget had left before those expansions: it gets back what they took.
-    let budget_before = (raster.images, raster.pixels, raster.blends_lost);
+        || holds_seeded(d, &n);
     let left_before = raster.left_counts();
-    // The document before the solids of a placed document in `n` bring resources of its file in.
-    let document_before = joins_resources(d, &n).then(|| d.clone());
+    let refusals = raster.refusals;
+    // The document before the art of a placed document in `n` brings resources of its file in, and what
+    // the raster budget had left.
+    let unexpanded = Unexpanded::of(d, joins_resources(d, &n), makes_images, raster);
     // `n` stays as it is: `out` lists nothing of it, and the document and the raster budget lose
     // what expanding it added and took.
     let leave = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
         out.truncate(listed_before);
-        if let Some(before) = &document_before {
-            // The ids given out since stay used: `skip` can list them.
-            let next = d.peek_next_id();
-            *d = before.clone();
-            d.raise_next_id(next);
-        } else if let Some(keys) = &images_before {
-            d.images.retain(|k, _| keys.contains(k));
-        }
-        (raster.images, raster.pixels, raster.blends_lost) = budget_before;
+        unexpanded.restore(d, raster);
         raster.leave_parent(left_before);
+        raster.note_refused(id, refusals);
     };
-    if effects::has_adjustment(&n) {
-        let Some(adjusted) = raster.try_render(|| effects::adjust_in_document(d, &n, symbol_art)) else {
+    if effects::has_adjustment(&n) && !recolors {
+        let Some(adjusted) = adjust_first(d, &mut n, out, raster) else {
             leave(d, out, raster);
             return None;
         };
-        if let Some(m) = adjusted {
-            out.push((id, 0));
-            listed_n = true;
-            n = m;
-            changed = true;
-            if !expandable(&n) {
-                return Some(n);
-            }
+        (changed, listed_n) = (adjusted, adjusted);
+        if adjusted && !expandable(&n) {
+            return Some(n);
         }
     }
-    if let Some(m) = effects::crop_marks_art(Some(&*d), &n) {
+    // The marks and the group that holds them with the object count toward the object limit.
+    let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
+    let marks = raster.within_object_limit(|_| vectorcraft_doc::live::charging_unreserved(|| effects::crop_marks_art(Some(&*d), &n), added));
+    let Some(marks) = marks.flatten() else {
+        raster.effects_left += 1;
+        leave(d, out, raster);
+        return None;
+    };
+    if let Some(m) = marks {
         let Ok(m) = expand_crop_marks(d, m, brushes, skip, out, listed_n, raster) else {
             leave(d, out, raster);
             return None;
@@ -2879,17 +4098,32 @@ fn expanded_art(
     }
     // Vector Bevel: the object becomes its shaded bevel facet group with fresh ids of its own.
     // Wrapped in `try_complete` so unavailable preceding plug-in effects leave the object untouched.
-    let Some(bevel) = raster.try_complete(|_| effects::vector_bevel_art(d, &n)) else {
+    let bevel = raster.try_complete(|raster| {
+        let art = counted_art(&n, || effects::vector_bevel_art(d, &n));
+        // The facets of a member keep its adjustment, also when the object has none.
+        art.map(|m| {
+            let recolors = recolors || effects::holds_adjustment(&m);
+            recolored_art(d, &n, m, raster, recolors)
+        })
+        .transpose()
+    });
+    let Some(Ok(bevel)) = bevel else {
         leave(d, out, raster);
         return None;
     };
     if let Some(mut m) = bevel {
+        // The facets of a member keep its adjustments, which a group without any does not apply.
+        if !recolors && adjust_members(d, &mut m, raster).is_none() {
+            leave(d, out, raster);
+            return None;
+        }
         let mut seen = std::collections::HashSet::from([id, NodeId(0)]);
+        let inside = m.knocks_out(raster.knocked_out);
         for c in m.children_mut().into_iter().flatten() {
             let c = Arc::make_mut(c);
             if has_seeded(c) && repeats_an_id(c, &seen) {
                 let left = raster.left_counts();
-                let _ = expand_in_place(d, c, brushes, skip, raster);
+                let _ = raster.with_knockout(inside, |raster| expand_in_place(d, c, brushes, skip, raster));
                 if raster.left_counts() != left && has_seeded(c) {
                     leave(d, out, raster);
                     return None;
@@ -2909,8 +4143,20 @@ fn expanded_art(
         }
         return Some(m);
     }
+    // Without facets, the adjustments recolor the object itself.
+    if effects::has_vector_bevel(&n) && recolors {
+        let Some(adjusted) = adjust_first(d, &mut n, out, raster) else {
+            leave(d, out, raster);
+            return None;
+        };
+        (changed, listed_n) = (adjusted, adjusted);
+        recolors = false;
+        if adjusted && !expandable(&n) {
+            return Some(n);
+        }
+    }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
-    let Some(halftone) = raster.try_render(|| vectorcraft_render::addons::halftone::art(d, &n)) else {
+    let Some(halftone) = raster.try_render(|| counted_art(&n, || vectorcraft_render::addons::halftone::art(d, &n))) else {
         leave(d, out, raster);
         return None;
     };
@@ -2938,6 +4184,7 @@ fn expanded_art(
         let copied_art =
             if copied { copies_carrying_raster(d, &mut n, brushes, skip, &mut members, (out, &mut listed_n), raster)? } else { CopiedArt::Unchanged };
         changed |= matches!(copied_art, CopiedArt::Replaced);
+        recolors &= !matches!(copied_art, CopiedArt::Replaced);
         let row = rasterfx::split_at(d, &n);
         raster_image(d, &n, row, matches!(copied_art, CopiedArt::FromPlacement), raster).map(|image| (row, image))
     });
@@ -2946,7 +4193,7 @@ fn expanded_art(
         return None;
     };
     // The brushes of placed files that the solids of those copies use have joined the library.
-    let copied_brushes = (copied && document_before.is_some()).then(|| vectorcraft_brush::library(d));
+    let copied_brushes = (copied && unexpanded.document.is_some()).then(|| vectorcraft_brush::library(d));
     let brushes = copied_brushes.as_deref().unwrap_or(brushes);
     // A symbol instance with a color adjustment has become its art, and a live object or an object
     // with solids whose copies carry its raster effects the group of those copies.
@@ -2957,9 +4204,11 @@ fn expanded_art(
     let mut splits = row < n.appearance.items.len();
     // A brushed stroke that splits off with its shadows becomes its art once they are images.
     let mut outline_failed = false;
+    // The brushes of `d` once those of placed files that the art uses have joined it.
+    let joined = OnceCell::<Vec<vectorcraft_brush::Brush>>::new();
     let mut stroke_art = |d: &mut Document, path: &PathData, rule: FillRule, st: &StrokeLayer| {
         if effects::raster_effects(&st.effects).is_empty() {
-            match super::pathops::outlined_stroke(d, brushes, path, rule, st) {
+            match super::pathops::outlined_stroke(d, joined.get().map_or(brushes, |b| &b[..]), path, rule, st) {
                 Ok(art) => art,
                 Err(_) => {
                     outline_failed = true;
@@ -2970,78 +4219,104 @@ fn expanded_art(
             Some(rasterfx::stroke_piece(d, path, rule, st))
         }
     };
-    // The brushes of `d` once those of placed files that the faces use have joined it.
-    let mut joined = None;
-    let expanded = match image {
+    let (expanded, below) = match image {
         // Blur, feather and inner glow change the object itself, and copies that use a placed file's
         // resources are drawn whole: the object becomes the image (a layer keeps it as its only member).
-        Some((image, false)) => Some(rasterfx::replace_with_image(v, image)),
+        Some((image, false)) => (Some(rasterfx::replace_with_image(v, image)), None),
         image => {
             // The solids of an object that shows a placed document are built in a copy of `d` that
             // has the resources of its file, and so is the 3D art of members that the effects of a group
-            // or layer reshape.
-            let in_3d = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && (effects::has_solid(&v) || effects::has_revolve(&v));
+            // or layer reshape. Other art is made in such a copy when it uses those resources
+            // ([`art_with_file_resources`]).
+            let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            let has_three_d = effects::has_solid(&v) || effects::has_revolve(&v);
+            let adjusts_solids = has_three_d && recolors;
             let reshaped = container && effects::has_geometry(&v.appearance.effects) && holds_solids(d, &v);
-            let mut within = if in_3d || reshaped { solids_document(d, &v) } else { None };
-            // Found outside `try_complete`, so that art which draws no solids counts no failure.
-            let solids = in_3d && draws_solids(within.as_ref().unwrap_or(d), &v);
-            let m = raster.try_complete(|raster| {
-                if solids {
-                    // A 3D effect on a group or layer, type, a symbol instance or a live object: the
-                    // shaded faces of its solids.
-                    Ok::<_, OverBudget>(effects::expand_leaf(within.as_mut().unwrap_or(d), &v, &mut stroke_art))
-                } else if (container || matches!(n.kind, NodeKind::Text(_))) && (effects::has_solid(&v) || effects::has_revolve(&v)) {
-                    // One that draws no solids leaves a group's members to expand on their own.
-                    Ok(None)
-                } else if container {
-                    // A group's or layer's own fills and strokes become art among its members.
-                    effects::drawing_three_d_members(false, || effects::evaluate_container(Some(within.as_ref().unwrap_or(d)), &v))
-                        .map(|mut m| {
-                            if let Some(within) = &mut within {
-                                if !join_file_resources(d, within, &mut m) {
-                                    return Err(OverBudget);
-                                }
-                                joined = Some(vectorcraft_brush::library(d));
-                            }
-                            let brushes = joined.as_deref().unwrap_or(brushes);
-                            members.extend(expand_pieces(d, &mut m, (false, splits), brushes, skip, &mut stroke_art, raster)?);
-                            Ok(m)
-                        })
-                        .transpose()
-                } else if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                    && !effects::has_transform_art(&v)
-                    && !effects::has_transform_copies(&v)
-                {
-                    let blends = splits && !rasterfx::raster_fx(&n).iter().all(effects::RasterFx::is_below) && rasterfx::splits_for_blends(&n);
-                    Ok(rasterfx::expand_split_path(d, &v, &mut stroke_art, blends))
-                } else {
-                    // Type, images, symbol instances, live objects (and paths whose Transform effect copies
-                    // them, each copy an object of its own, or changes their fills and strokes): through
-                    // their outlines.
-                    let symbol = match &n.kind {
-                        NodeKind::SymbolInstance { symbol, .. } => {
-                            d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_render::instance_art(&s.art, &n))
+            let mut within = if has_three_d && (!path || adjusts_solids) || reshaped { solids_document(d, &v) } else { None };
+            // Objects with deferred adjustments use the result of the expansion itself.
+            // So do paths that a Transform effect copies or changes: it runs on their solids, as on the canvas.
+            let own_shape = path && !effects::has_transform_art(&v) && !effects::has_transform_copies(&v);
+            let build_solids = adjusts_solids || has_three_d && !own_shape && draws_solids(within.as_ref().unwrap_or(d), &v);
+            let mut solids = false;
+            let m =
+                raster.try_complete(|raster| {
+                    if build_solids {
+                        let doc: &mut Document = within.as_mut().unwrap_or(d);
+                        let faces = effects::expand_leaf_solids(doc, &v).ok_or(OverBudget)?;
+                        if let Some(faces) = faces {
+                            solids = true;
+                            return recolored_art(doc, &v, faces, raster, recolors).map(Some);
                         }
-                        _ => None,
-                    };
-                    // A symbol instance whose active fill or stroke has only effects that paint below it
-                    // (now in the image) becomes its art as well.
-                    let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
-                    let outlined = effects::drawing_three_d_members(false, || {
-                        effects::expand_outlined_with_type_row_raster(Some(&*d), &v, symbol.as_ref(), type_row_raster)
-                            .or_else(|| if row_raster { effects::instance_as_art(Some(&*d), &v, symbol.as_ref()) } else { None })
-                    });
-                    let art = outlined
-                        .map(|mut m| {
-                            let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;
-                            expand_nested_instances(d, &mut m, 1, &mut budget, &mut splits, raster);
-                            expand_pieces(d, &mut m, (true, false), brushes, skip, &mut stroke_art, raster)?;
-                            Ok(m)
-                        })
-                        .transpose()?;
-                    Ok(art.or_else(|| without_idle_pathfinder(&v)))
-                }
-            });
+                        if adjusts_solids {
+                            let adjusted = adjust_first(d, &mut n, out, raster).ok_or(OverBudget)?;
+                            changed |= adjusted;
+                            listed_n |= adjusted;
+                            recolors = false;
+                            v = n.clone();
+                            rasterfx::strip_raster_below(&mut v, row);
+                        }
+                    }
+                    if (container || matches!(n.kind, NodeKind::Text(_))) && has_three_d {
+                        // One that draws no solids leaves a group's members to expand on their own.
+                        Ok(None)
+                    } else if container {
+                        // A group's or layer's own fills and strokes become art among its members.
+                        let joins = raster.files_joined;
+                        let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), &v));
+                        art_with_file_resources(d, &v, within.take(), raster, &evaluate)?
+                            .map(|m| {
+                                if raster.files_joined != joins {
+                                    let _ = joined.set(vectorcraft_brush::library(d));
+                                }
+                                let mut m = recolored_art(d, &v, m, raster, recolors)?;
+                                let brushes = joined.get().map_or(brushes, |b| &b[..]);
+                                let inside = m.knocks_out(raster.knocked_out);
+                                members.extend(raster.with_knockout(inside, |raster| {
+                                    expand_pieces(d, &mut m, (false, splits), brushes, skip, &mut stroke_art, raster)
+                                })?);
+                                Ok(m)
+                            })
+                            .transpose()
+                    } else if own_shape {
+                        let blends = splits && !rasterfx::raster_fx(&n).iter().all(effects::RasterFx::is_below) && rasterfx::splits_for_blends(&n);
+                        let split = rasterfx::expand_split_path(d, &v, &mut stroke_art, blends, adjusts_solids);
+                        split.map(|m| recolored_art(d, &v, m, raster, recolors)).transpose()
+                    } else {
+                        // Type, images, symbol instances, live objects (and paths whose Transform effect copies
+                        // them, each copy an object of its own, or changes their fills and strokes): through
+                        // their outlines.
+                        let symbol = match &n.kind {
+                            NodeKind::SymbolInstance { symbol, .. } => {
+                                d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_render::instance_art(&s.art, &n))
+                            }
+                            _ => None,
+                        };
+                        // A symbol instance whose active fill or stroke has only effects that paint below it
+                        // (now in the image) becomes its art as well.
+                        let row_raster = image.is_some() && effects::has_instance_row_raster(&n);
+                        let evaluate = |d: &Document| {
+                            effects::drawing_three_d_members(false, || {
+                                effects::expand_outlined_with_type_row_raster(Some(d), &v, symbol.as_ref(), type_row_raster)
+                                    .or_else(|| if row_raster { effects::instance_as_art(Some(d), &v, symbol.as_ref()) } else { None })
+                            })
+                        };
+                        let joins = raster.files_joined;
+                        let art = art_with_file_resources(d, &v, None, raster, &evaluate)?
+                            .map(|m| {
+                                let mut m = recolored_art(d, &v, m, raster, recolors)?;
+                                let mut budget = vectorcraft_doc::MAX_SYMBOL_NODES;
+                                expand_nested_instances(d, &mut m, 1, &mut budget, &mut splits, raster);
+                                if raster.files_joined != joins {
+                                    let _ = joined.set(vectorcraft_brush::library(d));
+                                }
+                                let brushes = joined.get().map_or(brushes, |b| &b[..]);
+                                expand_pieces(d, &mut m, (true, false), brushes, skip, &mut stroke_art, raster)?;
+                                Ok(m)
+                            })
+                            .transpose()?;
+                        Ok(art.or_else(|| without_idle_pathfinder(&v)))
+                    }
+                });
             raster.strokes_left += usize::from(outline_failed);
             let Some(mut m) = m.and_then(std::result::Result::ok).filter(|_| !outline_failed) else {
                 leave(d, out, raster);
@@ -3049,13 +4324,14 @@ fn expanded_art(
             };
             // The images, patterns, symbols, brushes and swatches that the faces use join `d`.
             if let (true, Some(within), Some(art)) = (solids, &mut within, m.as_mut()) {
-                if !join_file_resources(d, within, art) {
+                if !join_file_resources(d, within, art, raster) {
+                    raster.effects_left += 1;
                     leave(d, out, raster);
                     return None;
                 }
-                joined = Some(vectorcraft_brush::library(d));
+                let _ = joined.set(vectorcraft_brush::library(d));
             }
-            let brushes = joined.as_deref().unwrap_or(brushes);
+            let brushes = joined.get().map_or(brushes, |b| &b[..]);
             // A 3D effect's shadow blurred by the light's Softness keeps its blur in the art: it
             // expands in turn, to an image.
             let m = if effects::has_solid(&v) || effects::has_revolve(&v) { m.map(|m| expand_raster_pieces(d, m, brushes, skip, raster)) } else { m };
@@ -3076,17 +4352,14 @@ fn expanded_art(
                 leave(d, out, raster);
                 return None;
             }
+            // An image below goes in once the members have expanded ([`lay_image_below`]).
             match image {
-                Some((image, _)) => {
-                    let mut m = m.unwrap_or(v);
-                    rasterfx::put_below(d, &mut m, image);
-                    Some(m)
-                }
-                None => m,
+                Some((image, _)) => (Some(m.unwrap_or(v)), Some(image)),
+                None => (m, None),
             }
         }
     };
-    let brushes = joined.as_deref().unwrap_or(brushes);
+    let brushes = joined.get().map_or(brushes, |b| &b[..]);
     if let Some(m) = expanded {
         n = m;
         changed = true;
@@ -3094,35 +4367,105 @@ fn expanded_art(
             out.push((id, 0));
         }
     }
+    keep_one_element(&mut n, parts_knock_out, raster.knocked_out);
     if container {
-        // The place of each member in the walk of `n`: after `n` and the members before it.
-        let mut at = 1;
-        let clip = usize::from(n.clips());
-        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-            // A layer's ruler guide expands to nothing, but the walk of `n` still visits it. So does a
-            // clipping path: what expands of it did before `n` ([`expanded_clipping`]).
-            if c.is_ruler_guide() || i < clip {
-                c.walk(&mut |_| at += 1);
-                continue;
-            }
-            let from = out.len();
-            match members.remove(&c.id) {
-                Some(listed) => out.extend(listed),
-                None => {
-                    if let Some(e) = expanded_node(d, (**c).clone(), brushes, skip, out, raster) {
-                        *c = Arc::new(e);
-                        changed = true;
-                    }
-                }
-            }
-            for (_, place) in &mut out[from..] {
-                *place += at;
-            }
-            // Every node the walk visits, ruler guides in a sublayer too (`Node::count` leaves them out).
-            c.walk(&mut |_| at += 1);
-        }
+        changed |= expand_members(d, &mut n, members, (brushes, skip), out, raster);
+    }
+    if let Some(image) = below {
+        lay_image_below(d, &mut n, image, &mut out[listed_before..], raster.knocked_out);
     }
     changed.then_some(n)
+}
+
+/// Can the parts of `n` knock each other out: is it a group, a layer or a blend? The canvas draws any
+/// other object as one element, whatever its Knockout Group.
+fn parts_can_knock_out(n: &Node) -> bool {
+    is_container(n) || matches!(n.kind, NodeKind::Blend { .. })
+}
+
+/// Turn Knockout Group off on `art`, the group that an object became, when its pieces would knock each
+/// other out there and the object's own parts can't ([`parts_can_knock_out`]). `enclosing` is whether the
+/// objects around it do.
+fn keep_one_element(art: &mut Node, parts_can: bool, enclosing: bool) {
+    if !parts_can && art.knocks_out(enclosing) {
+        art.knockout = vectorcraft_doc::Knockout::Off;
+    }
+}
+
+/// Expand the members of group or layer `n`, and list what expands in them in `out`. `members` has what
+/// the ones that are already expanded list. Returns whether a member changed.
+fn expand_members(
+    d: &mut Document,
+    n: &mut Node,
+    mut members: HashMap<NodeId, Vec<Listed>>,
+    (brushes, skip): (&[vectorcraft_brush::Brush], &mut AppearanceSkip),
+    out: &mut Vec<Listed>,
+    raster: &mut RasterBudget,
+) -> bool {
+    let mut changed = false;
+    let enclosing = raster.knocked_out;
+    raster.knocked_out = n.knocks_out(enclosing);
+    // The place of each member in the walk of `n`: after `n` and the members before it.
+    let mut at = 1;
+    let clip = n.clipping_path_index();
+    let _shapes = effects::TypeOnOnePath::in_members_of(n);
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        // A layer's ruler guide expands to nothing, but the walk of `n` still visits it. So does a
+        // clipping path: what expands of it did before `n` ([`expanded_clipping`]).
+        if c.is_ruler_guide() || clip == Some(i) {
+            c.walk(&mut |_| at += 1);
+            continue;
+        }
+        let from = out.len();
+        match members.remove(&c.id) {
+            Some(listed) => out.extend(listed),
+            None => {
+                if let Some(e) = expanded_node(d, (**c).clone(), brushes, skip, out, raster) {
+                    *c = Arc::new(e);
+                    changed = true;
+                }
+            }
+        }
+        for (_, place) in &mut out[from..] {
+            *place += at;
+        }
+        // Every node the walk visits, ruler guides in a sublayer too (`Node::count` leaves them out).
+        c.walk(&mut |_| at += 1);
+    }
+    raster.knocked_out = enclosing;
+    changed
+}
+
+/// Put `image`, the shadows and outer glows of the object that became `n`, below the art in `n`
+/// ([`rasterfx::lay_below`]), and give `listed`, what expanded in `n`, its places in the new walk of `n`.
+/// The members of one live object, such as a graph or a Live Paint group, are not grouped.
+fn lay_image_below(d: &mut Document, n: &mut Node, image: Node, listed: &mut [Listed], enclosing: bool) {
+    // `n` itself is the first before and after.
+    let moves = listed.iter().any(|(_, place)| *place > 0);
+    let mut before: Vec<*const Node> = vec![];
+    if moves {
+        n.walk(&mut |c| before.push(c));
+    }
+    if vectorcraft_tools::builder::is_live_group(n) {
+        rasterfx::put_below(d, n, image);
+    } else {
+        rasterfx::lay_below(d, n, vec![image], enclosing);
+    }
+    if !moves {
+        return;
+    }
+    // The nodes stay where they are in memory, below new groups.
+    let mut after: HashMap<*const Node, usize> = HashMap::new();
+    let mut at = 0;
+    n.walk(&mut |c| {
+        after.insert(c, at);
+        at += 1;
+    });
+    for (_, place) in listed.iter_mut().filter(|(_, place)| *place > 0) {
+        if let Some(moved) = before.get(*place).and_then(|c| after.get(c)) {
+            *place = *moved;
+        }
+    }
 }
 
 /// Does `n`, an object in it, or the art of a symbol placed in it hold a plug-in effect that
@@ -3146,12 +4489,33 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
             symbols.push(symbol.clone());
         }
+        // The effects of a group or layer make art of the instances in it that have no effects: a color
+        // adjustment reaches all of them, and geometry effects reach the ones that contribute visible art.
+        if !in_art && c.children().is_some_and(|children| !children.is_empty()) {
+            let around = &c.appearance.effects;
+            let hidden = effects::color_map(around).is_some();
+            if hidden || effects::reaches_instances(around) {
+                note_member_symbols(c, hidden, false, keep, &mut symbols);
+            }
+        }
     });
     holds
         || (!in_art && rasterizes_plugin_effect(d, n, &mut std::collections::HashSet::new()))
         || symbols.into_iter().any(|name| {
             seen.insert(name.clone()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| holds_plugin_effect(d, &s.art, true, seen, keep))
         })
+}
+
+/// Add to `symbols` the names of the symbols whose instances `n` holds at any depth, those of `keep` and
+/// their members aside. Hidden members count with `hidden` or when they contribute to blend steps.
+fn note_member_symbols(n: &Node, hidden: bool, in_blend: bool, keep: &HashSet<NodeId>, symbols: &mut Vec<String>) {
+    let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    for c in n.children().into_iter().flatten().filter(|c| (hidden || blend || c.visible) && !keep.contains(&c.id)) {
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            symbols.push(symbol.clone());
+        }
+        note_member_symbols(c, hidden, blend, keep, symbols);
+    }
 }
 
 /// [`holds_plugin_effect`] of target `id` of `d` where it is: one that is a clipping path, or in
@@ -3177,7 +4541,7 @@ fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String
 
 /// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
 /// effect counts, the art that a clip group in it clips included, as that effect is baked into each
-/// member. A group that clips by the overlap of its members has the overlap reshaped instead. The
+/// member. A plain group that clips by the overlap of its members has the overlap reshaped instead. The
 /// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
 /// `items` unset (the paths of a compound path) they do not, nor do those of type. The effects in a
 /// live object's contributing sources count when its own or an enclosing geometry effect bakes
@@ -3201,13 +4565,11 @@ fn clip_region_holds_plugin_effect(
     let blended = matches!(clip.kind, NodeKind::Blend { .. });
     let hidden = takes_hidden_source(clip, false);
     let enveloped = matches!(clip.kind, NodeKind::Envelope { .. });
-    let baked = |i: usize, c: &Node| {
-        (hidden || adds_to_region(clip, i, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped)
-    };
+    let baked = |c: &Node| (hidden || adds_to_region(clip, c, cut)) && baked_art_holds_plugin_effect(c, true, cut, hidden, blended, false, enveloped);
+    let joined = !clip.clips() && clip.clips_by_overlap();
     region_takes_plugin_effect(clip, items, false)
-        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip)))
-            && clip.children().into_iter().flatten().enumerate().skip(shaper).any(|(i, c)| baked(i, c)))
-        || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
+        || ((cut || (bakes_region && vectorcraft_doc::live::is_live(clip))) && clip.children().into_iter().flatten().skip(shaper).any(|c| baked(c)))
+        || (is_container(clip) && geometry && !joined && holds_plugin_effect(d, clip, true, seen, keep))
         || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
 
@@ -3224,15 +4586,15 @@ fn takes_hidden_source(n: &Node, grouped: bool) -> bool {
     }
 }
 
-/// Does `c`, member `i` of `n`, add to the region that `n` adds to: a visible member, or a hidden one
+/// Does `c`, a member of `n`, add to the region that `n` adds to: a visible member, or a hidden one
 /// that still shapes it, which is a path of a compound path, the clipping path of a clip group or the
 /// boundary of a Repeater? A Pathfinder operation leaves out the first two when it takes `c` as an
 /// `operand`.
-fn adds_to_region(n: &Node, i: usize, c: &Node, operand: bool) -> bool {
+fn adds_to_region(n: &Node, c: &Node, operand: bool) -> bool {
     c.visible
         || match &n.kind {
             NodeKind::Compound { .. } => !operand,
-            NodeKind::Group { clip: true, .. } => i == 0 && !operand,
+            NodeKind::Group { clip: true, .. } => !operand && n.clipping_path().is_some_and(|clip| std::ptr::eq(&**clip, c)),
             NodeKind::Repeat(r) => r.boundary().is_some_and(|b| std::ptr::eq(&**b, c)),
             _ => false,
         }
@@ -3286,14 +4648,14 @@ fn baked_art_holds_plugin_effect(n: &Node, items: bool, operand: bool, hidden: b
     let originals = originals || operand || (reshapes && !n.appearance.items.is_empty());
     let takes_all = operand || effects::cuts_members(n);
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } if !takes_all => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: true, .. } if !takes_all => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } if !originals => n.editing_children(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
     let items_of_members = items && !matches!(n.kind, NodeKind::Compound { .. });
     region_takes_plugin_effect(n, items, operand)
-        || members.iter().enumerate().any(|(i, c)| {
-            (hidden || adds_to_region(n, i, c, takes_all))
+        || members.iter().any(|c| {
+            (hidden || adds_to_region(n, c, takes_all))
                 && baked_art_holds_plugin_effect(c, items_of_members, takes_all, hidden, blended, originals, enveloped)
         })
 }
@@ -3345,19 +4707,70 @@ fn draws_plugin_effect(d: &Document, n: &Node, seen: &mut std::collections::Hash
 }
 
 fn expand_appearance(s: &mut Session, p: &Value) -> Result<Value> {
-    expand_appearance_except(s, p, &mut Vec::new(), false)
+    expand_appearance_except(s, p, &mut Vec::new(), false, &mut EffectObjects::new())
 }
 
-/// Object Expand keeps sampled copies with projection or visible row effects linked.
-pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
+/// The objects that the effects of one Expand make: those of Expand Appearance, and then those of the
+/// strokes, gradient fills and pattern fills that it expands.
+pub(super) struct EffectObjects {
+    /// How many objects they may still make.
+    pub(super) left: usize,
+    /// The objects that stay as they are because their effects made more than that, and what is in them.
+    pub(super) whole: HashSet<NodeId>,
+    /// The objects that Expand Appearance leaves for surrounding 3D faces, and their descendants.
+    pub(super) held: HashSet<NodeId>,
+}
+
+impl EffectObjects {
+    pub(super) fn new() -> Self {
+        Self { left: vectorcraft_doc::live::max_generated(), whole: HashSet::new(), held: HashSet::new() }
+    }
+}
+
+/// Object Expand keeps sampled copies with projection or visible row effects linked. The effects take from
+/// `objects`, which gets the objects that stay as they are because they made too many or shape 3D faces.
+pub(super) fn expand_appearance_except(
+    s: &mut Session,
+    p: &Value,
+    linked: &mut Vec<NodeId>,
+    select_paint: bool,
+    objects: &mut EffectObjects,
+) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
     with_trim_param(s, p, C, |s| {
         let mut roots = edit_targets(s, p, C)?;
         let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
-        if !named && s.doc()?.selection.target.is_none() {
+        if named {
+            // Locked and hidden objects inside a named one expand with it and stay locked or hidden.
+            // With `target: "contents"`, check the resolved targets that expand and any named member
+            // whose compound expands. Otherwise, check each named object whose own or owner's appearance expands.
+            let mut checked = appearance_roots(s, p, false)?;
+            let d = &s.doc()?.doc;
+            let drawn = DrawnFills::of(d);
+            let expands = |n| expandable_in(&drawn, n, &[]);
+            let contents = targets_contents(p)?;
+            checked.retain(|id| {
+                d.node(*id).is_some_and(|n| {
+                    if !contents && expands(n.id) {
+                        return true;
+                    }
+                    let owner = super::appearance_owner(d, n).id;
+                    owner != n.id && expands(owner)
+                })
+            });
+            if contents {
+                checked.extend(roots.iter().copied().filter(|id| expands(*id)));
+            }
+            super::edit::check_editable(d, &checked, C)?;
+        } else if s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        expand_appearance_of(s, roots, linked, select_paint)
+        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, select_paint, objects));
+        let mut reply = reply?;
+        for note in inks.warnings() {
+            append_warning(&mut reply, note);
+        }
+        Ok(reply)
     })
 }
 
@@ -3374,19 +4787,95 @@ fn expansion_targets(s: &Session, targets: Vec<NodeId>) -> Result<Vec<NodeId>> {
         let inside = |id: &NodeId| *id != shape && d.ancestry(*id).is_some_and(|up| up.contains(&shape));
         selected.iter().copied().filter(inside).collect()
     };
+    let drawn = DrawnFills::of(d);
     let expanded = |shape: NodeId| {
         let members = in_shape(shape);
-        let expand = !members.is_empty() && members.iter().any(|id| expandable_at(d, *id, &[]));
+        let expand = !members.is_empty() && members.iter().any(|id| expandable_in(&drawn, *id, &[]));
         if expand { members } else { vec![shape] }
     };
     let shape = |id: &NodeId| d.node(*id).is_some_and(Node::is_compound_shape);
     Ok(targets.into_iter().flat_map(|id| if shape(&id) { expanded(id) } else { vec![id] }).collect())
 }
 
+/// The objects in `roots` of `d` that Expand Appearance leaves as they are because expanding them
+/// would change the faces of a surrounding 3D effect ([`effects::list_face_readers`]).
+pub(super) fn held_by_faces(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
+    let mut held = HashSet::new();
+    let mut around = FacesAround::default();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        // What a solid reads includes what the plane of a Rotate reads.
+        for solids in [true, false] {
+            let mut readers = HashSet::new();
+            if around.hold(d, n.id, solids, || effects::list_face_readers(d, n, solids, &mut readers)) {
+                held.extend(readers);
+                break;
+            }
+        }
+    }
+    held
+}
+
+/// Whether the visible 3D effects of the objects of one document build faces, each looked at once.
+#[derive(Default)]
+pub(super) struct FacesAround {
+    builds: HashMap<NodeId, bool>,
+}
+
+impl FacesAround {
+    /// Does a 3D effect on an object around object `id` of `d` build faces from what `reads` tells of?
+    /// With `solids`, only one that builds solids ([`effects::is_solid_effect`]) counts. `reads` is asked
+    /// only when there is such an effect. A hidden object, one in a hidden object inside the one with the
+    /// effect and one in a clipping path give no faces of their own. The steps of a blend can show hidden ones.
+    pub(super) fn hold(&mut self, d: &Document, id: NodeId, solids: bool, reads: impl FnOnce() -> bool) -> bool {
+        self.hold_by(d, id, if solids { effects::is_solid_effect } else { effects::is_three_d }, reads)
+    }
+
+    /// [`Self::hold`] for the 3D effects whose ids `counts` picks.
+    pub(super) fn hold_by(&mut self, d: &Document, id: NodeId, counts: fn(&str) -> bool, reads: impl FnOnce() -> bool) -> bool {
+        let Some(around) = d.ancestry(id) else { return false };
+        let around: Vec<&Node> = around.iter().filter_map(|id| d.node(*id)).collect();
+        // The first of them that shows `id`: the innermost one that is itself hidden, or else the outermost.
+        let mut from = 0;
+        let hidden = vectorcraft_doc::live::hidden_member_states(around.iter().copied());
+        for (i, (n, in_blend)) in around.iter().zip(hidden).enumerate() {
+            if !n.visible && !in_blend {
+                from = i;
+            }
+        }
+        let mut ancestors =
+            around[from..].iter().rev().skip(1).filter(|n| n.appearance.effects.iter().any(|e| e.visible && counts(&e.id))).peekable();
+        ancestors.peek().is_some()
+            && !super::flatten::in_clipping_path(d, id)
+            && reads()
+            && ancestors.any(|n| *self.builds.entry(n.id).or_insert_with(|| effects::builds_faces(d, n)))
+    }
+}
+
+/// Expand Appearance's error when it changes nothing: the first reason `raster` has for leaving an
+/// object, followed by `held`, which indicates that an object was left to keep 3D faces.
+fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
+    let reasons = [
+        (raster.strokes_left > 0, STROKE_TOO_COMPLEX),
+        (raster.patterns_left > 0, PATTERN_NESTING_LIMIT),
+        (raster.effects_left > 0, EFFECT_INCOMPLETE),
+        (raster.left > 0, RASTER_EFFECTS_LEFT),
+        (held, FACES_LEFT),
+    ];
+    let reason = reasons.into_iter().find_map(|(applies, reason)| applies.then_some(reason));
+    EngineError::Other(reason.unwrap_or("Expand Appearance: the selection has a basic appearance").into())
+}
+
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
-/// adds nothing to the region expands as it does with any other symbol instance in it.
-fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
+/// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
+/// [`expand_appearance_except`].
+fn expand_appearance_of(
+    s: &mut Session,
+    roots: Vec<NodeId>,
+    linked: &mut Vec<NodeId>,
+    select_paint: bool,
+    objects: &mut EffectObjects,
+) -> Result<Value> {
     let doc = &s.doc()?.doc;
     // Mask art is not in the document's node index.
     let (keep, sampled_in_clip): (HashSet<_>, HashSet<_>) =
@@ -3425,15 +4914,17 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
-    let mut raster = RasterBudget::new();
-    let (ids, copies) = s.edit("Expand Appearance", |d, sel| {
+    let held = held_by_faces(&s.doc()?.doc, &roots);
+    let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
         // art into that art, which draws it, so that art has no place to go back to.
         let mut skip = AppearanceSkip {
-            other: super::appearance::design_art_in(d, &roots).into_iter().collect(),
+            other: super::appearance::design_art_in(d, &roots).into_iter().chain(held.iter().copied()).collect(),
             sampled: keep,
             sampled_in_clip,
             ..Default::default()
@@ -3448,10 +4939,11 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         let threaded = super::threads::frames(d);
         let mut selected = sel.objects.clone();
         let placed_brushes = vectorcraft_flatten::outline::PlacedBrushes::name();
+        let drawn = DrawnFills::of(&before);
         for id in &roots {
             let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
-            expand_node_except(d, *id, &brushes, &mut skip, &mut out, &mut raster);
+            expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
             if direct_clip {
                 selected.extend_from_slice(&out[from..]);
             }
@@ -3470,36 +4962,45 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         // stays type under a new id takes its frame's place.
         super::threads::leave_threads(d, &threaded);
         if out.is_empty() || (kept && d.layers == before.layers) {
-            if raster.strokes_left > 0 {
-                return Err(EngineError::Other(STROKE_TOO_COMPLEX.into()));
-            }
-            if raster.patterns_left > 0 {
-                return Err(EngineError::Other(PATTERN_NESTING_LIMIT.into()));
-            }
-            if raster.effects_left > 0 {
-                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
-            }
-            if raster.left > 0 {
-                return Err(EngineError::Other(RASTER_EFFECTS_LEFT.into()));
-            }
-            return Err(EngineError::Other("Expand Appearance: the selection has a basic appearance".into()));
+            return Err(nothing_expanded(&raster, !held.is_empty()));
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
+        let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, out.iter().copied()))?;
+        raster.wrap_dropped |= fitted;
         Ok((out, skip.sampled_copies))
-    })?;
+    };
+    // The art can have other bounds than the object: effects reach past it, and an instance counts as a square.
+    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
+    objects.left = raster.objects_left;
+    let d = &s.doc()?.doc;
+    for n in raster.refused.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            objects.whole.insert(c.id);
+        });
+    }
+    for n in held.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |c| {
+            objects.held.insert(c.id);
+        });
+    }
+    let ((ids, copies), peers_dropped) = expanded?;
+    raster.wrap_dropped |= peers_dropped;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
     // Raster effects become images rendered from the art.
     let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(rasterfx::contour_warnings(contours))
         .chain(rasterfx::uncut_strokes_warning(uncut_before))
         .chain((raster.left > 0).then_some(RASTER_EFFECTS_LEFT))
         .chain((raster.strokes_left > 0).then_some(STROKES_LEFT))
         .chain((raster.patterns_left > 0).then_some(PATTERNS_LEFT))
         .chain((raster.effects_left > 0).then_some(EFFECTS_LEFT))
+        .chain((!held.is_empty()).then_some(FACES_LEFT))
         .chain(raster.wrap_dropped.then_some(WRAPS_DROPPED))
         .chain(raster.blends_lost.then_some(rasterfx::BLENDS_LOST))
+        .chain(raster.random_blend_refused.then_some(vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED))
         .collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
@@ -3512,6 +5013,9 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
 }
 
 mod graphics;
+mod offsets;
+
+pub use offsets::OffsetRun;
 
 #[cfg(test)]
 mod three_d_source_tests;

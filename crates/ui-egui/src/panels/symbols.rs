@@ -15,7 +15,7 @@ use craft::behavior::{IconId, Selection, SelectionModel as _};
 use craft::keymap::Mods;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Trigger,
+    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
@@ -45,12 +45,12 @@ use crate::panel_drag::PanelDrag;
 /// The icon of the panel's tab and of its empty state.
 pub(crate) const ICON: &str = "dc-symbols-panel";
 
-/// [`Thumbs`] of symbol library `lib` and the current color context.
+/// [`Thumbs`] of symbol library `lib`, with the current color context and plug-ins.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<SymbolLibrary, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
+    MEMO.with(|m| m.borrow_mut().get(lib, super::picture_key(), || Thumbs::of(&lib.doc)))
 }
 
 #[cfg(test)]
@@ -317,22 +317,22 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
+    // A shortcut does not edit a nested instance's symbol.
+    let edit_name = tl!("Edit Symbol");
+    let edit_tip = if nested.is_none() { crate::menus::name_with_keys(app, edit_name, "symbol.edit") } else { edit_name.to_owned() };
+    let reset_tip = crate::menus::name_with_keys(app, tl!("Reset Transformation"), "symbol.instance.resetTransform");
     // PLAN: assumed `crate::chrome::rank::GROUP: u8` (ch.P9, chrome-w16).
     let mut shown = craft::ui::layout_components::Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         // Edit Symbol: the instances' symbol in symbol editing mode, when they share one.
         let edit = !shared.is_empty()
-            && IconButton::new(IconSpec::svg(IconId::new("dc-place-symbol")))
-                .label(tl!("Edit Symbol"))
-                .tooltip(tl!("Edit Symbol"))
-                .show(ui)
-                .clicked();
+            && IconButton::new(IconSpec::svg(IconId::new("dc-place-symbol"))).label(edit_name).tooltip(edit_tip.clone()).show(ui).clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
             .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
-        let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
+        let reset = Button::new(tl!("Reset")).tooltip(reset_tip.clone()).enabled(transformed).show(ui).clicked();
         (edit, replace, reset)
     });
     let (edit, replace, reset) = shown.settle(|_, picked| std::mem::take(picked)).unwrap_or_default();
@@ -354,9 +354,11 @@ struct SymbolSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
+    /// What the thumbnails show besides the document ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
-    #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
+    #[memo_props(covered_by = "revision", reason = "worked out once from the document version and what `pictures` counts")]
     keys: &'a Thumbs,
 }
 
@@ -388,8 +390,8 @@ const AT_START: usize = 4;
 /// The panel: the document's symbols in a preset browser, over the footer's actions.
 ///
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
-/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
-/// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
+/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on
+/// the panel's body becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
 /// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
@@ -407,7 +409,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A tile shows no name, so only the lists rename in place. Thumbnail View and the lists keep their own browser
     // state, so a rename open in a row does not move into a tile.
     let in_place = view == PresetView::List;
-    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys }, in_place);
+    let source = symbol_source(SymbolSource { uid, reverts, revision, pictures: super::picture_key(), doc: &doc, keys: &keys }, in_place);
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {
@@ -417,6 +419,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let browser_id = ui.make_persistent_id(("symbols-browser", in_place));
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
+    crate::graphics::note_drawing(ui.ctx(), list);
     // A symbol dragged from this panel's list, of the contents of the document it shows.
     let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
@@ -440,9 +443,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .collection_body()
         .footer(|ui, _| *footer.borrow_mut() = Some(FooterBar::actions(actions.clone()).at_start(AT_START).show_footer(ui)))
         .show(ui, |ui, _| {
-            // Art dropped anywhere on the list becomes a symbol; dropped on a symbol, the browser's
-            // own target takes it.
-            DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
+            // Art dropped anywhere in the panel's body becomes a symbol, in the blank space beside and below the
+            // symbols or the empty message too; dropped on a symbol, the browser's own target takes it.
+            let art = DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).sizing(Sizing::Fill);
+            art.show(ui, |ui, _| {
                 // With no symbols the body says how to make one, as the other panels' empty states do.
                 if doc.symbols.is_empty() {
                     super::empty_state(ui, ICON, tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
@@ -766,7 +770,7 @@ fn select_unused(app: &mut VectorcraftApp) -> Result<Value, String> {
     let r = app.run("symbol.unused", json!({}))?;
     let unused: Vec<String> = serde_json::from_value(r["names"].clone()).unwrap_or_default();
     if unused.is_empty() {
-        app.status(tl!("No unused symbols"));
+        app.status("No unused symbols");
     }
     set_picks(app, unused);
     Ok(Value::Null)

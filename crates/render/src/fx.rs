@@ -24,6 +24,11 @@
 //!   effects before it in the stack, and the shadows and glows after it, are drawn around it by
 //!   splitting the stack there ([`Renderer::raster_fx`]).
 //!
+//! The effects draw in the order they are listed in, each around what the ones before it paint. One
+//! pass draws shadows and outer glows, then the content through the effects that change its pixels,
+//! then inner glows. A stack in another order, such as a blur before a shadow, is drawn in several
+//! passes, split where [`effects::last_pass`] says.
+//!
 //! While [`crate::RenderOptions::interacting`], an object whose content only moved draws its
 //! cached shadows, glows and filtered content at its new place instead of running the effects
 //! again ([`Renderer::move_shadow`], [`Renderer::move_pixel_content`]).
@@ -65,35 +70,50 @@ mod bounds;
 mod brush_reach;
 mod entries;
 mod overlays;
+mod painted;
 mod pixels;
 mod placement;
 mod predicates;
 mod raster;
 mod renderer;
+mod row_images;
 mod work;
 
-pub use brush_reach::{each_brushed_stroke, solid_hides_brushes};
+pub use brush_reach::{
+    BrushPlace, BrushRoom, beneath_effects, can_hold_brush, each_brushed_stroke, each_brushed_stroke_in_art, kept_brush_art, live_brush_art,
+    solid_hides_brushes, solid_keeps_brushes,
+};
 pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    LiveBrushes, SideBudget, brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines,
-    drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint, instance_painted_brush,
-    measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without, paints_near_each_object,
-    path_cull_bounds, plain_cull_bounds, rasterize_stage, reach_on_sides, sharing_live_brushes, three_d_art_bounds, with_reach_around,
+    LiveBrushes, SideBudget, boxes_beside_brush_art, brush_art_bounds_without, brush_art_meets_without, brush_room_holds, brushed_cull_bounds,
+    cull_bounds, drawn_bounds, drawn_outline, drawn_outline_in, drawn_outline_on_pixels, drawn_outline_with, drawn_outlines, drawn_raster_effects,
+    effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint, instance_painted_brush, made_live_brush_art,
+    made_live_brush_art_with, made_live_brush_art_within, made_live_brush_art_without, measuring_left_out, painted_brush_tip, painted_cull_bounds,
+    painted_reach, painted_reach_without, paints_in_without, paints_near_each_object, path_cull_bounds, path_outline_with_images,
+    placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides, sharing_live_brushes, shown_symbol_art_holds, symbol_art_is,
+    three_d_art_bounds, white_box_without, with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
-pub(crate) use brush_reach::made_brush_art_bounds;
-pub(crate) use brush_reach::{brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, pieces_bounds, pieces_outline, with_brush_art_bounds};
+pub(crate) use brush_reach::{LIVE_OBJECTS_MEASURED, made_brush_art_bounds};
+pub(crate) use brush_reach::{
+    brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, container_brush_boxes, keeping_brush_art_for, keeping_live_brush_art,
+    object_brush_bounds, object_brush_cull_bounds, pieces_bounds, pieces_outline, with_brush_art_bounds,
+};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, PlacedImages, PlacedReach, Reads, ShadowEntry, StagePlaces};
+#[cfg(test)]
+pub(crate) use pixels::SHADOWS_UNSWEPT;
 pub(crate) use pixels::{DrawWork, paint_names};
+pub use predicates::keeps_undrawn;
 pub(crate) use predicates::{
-    draws_type_rows, has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects,
+    draws_type_rows, has_drawn_fx, has_fx, has_object_fx, has_own_effects, plain_in_outline, snaps_type_rows, without_member_effects,
+    without_own_effects,
 };
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
@@ -109,9 +129,10 @@ pub use raster::{
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
-pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
-pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures};
+pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, SHADOW_PIXEL_BUDGET, shape_bounds_measures, silhouettes};
+pub(crate) use renderer::{outline_type_art, own_image_grid};
+pub(crate) use row_images::{Rows, united};
 pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]
 pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};

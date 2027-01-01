@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, ends_bare_declaration, exact_unquote, for_in,
-    goes_on_after, goes_on_with, is, member_mark, unquote, word,
+    goes_on_after, goes_on_with, is, member_mark, unquote, var_statement, word,
 };
 
 /// The names that give variables values the analysis doesn't read: a `with` statement makes an
@@ -263,6 +263,14 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
     out
 }
 
+/// Adds loop `id` to `ids` unless it is the last one there. The loops of a body come in order, so this
+/// leaves few repeats without a search of the list; [`declarations`] sorts it and drops them.
+fn add_loop(ids: &mut Vec<usize>, id: usize) {
+    if ids.last() != Some(&id) {
+        ids.push(id);
+    }
+}
+
 impl<'s> Declarations<'s, '_, '_> {
     fn depth(&self) -> usize {
         self.brackets.depth()
@@ -480,9 +488,9 @@ impl<'s> Declarations<'s, '_, '_> {
     /// `t` inside a function body at bracket depth `depth`: the name it assigns, when it assigns one
     /// by name outside a `var` statement's declarations, joins [`Declared::body_assigned`].
     fn body_assignment(&mut self, t: &Sig<'s>, depth: usize) {
-        let [h0, h1, _] = self.h;
+        let [h0, h1, h2] = self.h;
         let name = |s: Option<Sig<'s>>| s.filter(|s| s.kind == T::Ident).map(|s| s.text);
-        let declares = word(h1, "var") || (is(h1, ",") && self.var_depth == Some(depth));
+        let declares = var_statement(h1, h2) || (is(h1, ",") && self.var_depth == Some(depth));
         let assigned = if t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--")) {
             // `d = …`, `d += …` and `d++`, not `o.d = …` (a member: [`Declared::rebound`]) or `var d = …`.
             name(h0).filter(|_| !member_mark(h1) && !(t.text == "=" && declares))
@@ -659,10 +667,7 @@ impl<'s> Declarations<'s, '_, '_> {
         let id = self.out.loop_spans.len().saturating_sub(1);
         match self.bodies.last_mut() {
             Some(body) if body.looped.contains_key(name) || self.acc.room(body.looped.len()) => {
-                let ids = body.looped.entry(name).or_default();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+                add_loop(body.looped.entry(name).or_default(), id);
             }
             Some(_) => self.out.looped_full = true,
             None => self.keep_looped(None, name, vec![id]),
@@ -680,9 +685,7 @@ impl<'s> Declarations<'s, '_, '_> {
                 if outer.looped.contains_key(name) || self.acc.room(outer.looped.len()) {
                     let kept = outer.looped.entry(name).or_default();
                     for id in ids {
-                        if !kept.contains(&id) {
-                            kept.push(id);
-                        }
+                        add_loop(kept, id);
                     }
                 } else {
                     self.out.looped_full = true;
@@ -699,9 +702,7 @@ impl<'s> Declarations<'s, '_, '_> {
         match self.out.looped.get_mut(&(body, name)) {
             Some(kept) => {
                 for id in ids {
-                    if !kept.contains(&id) {
-                        kept.push(id);
-                    }
+                    add_loop(kept, id);
                 }
             }
             None if self.acc.room(len) => {
@@ -839,9 +840,9 @@ impl<'s> Declarations<'s, '_, '_> {
     /// directly in it, and for the global code when the declaration is directly in the global code.
     /// Each body keeps up to [`crate::Limits::entries`] names, and so does the global code.
     fn declaration(&mut self, t: &Sig<'s>) {
-        let [h0, ..] = self.h;
+        let [h0, h1, ..] = self.h;
         let depth = self.depth();
-        let var = word(h0, "var") || (is(h0, ",") && self.var_depth == Some(depth));
+        let var = var_statement(h0, h1) || (is(h0, ",") && self.var_depth == Some(depth));
         let function = word(h0, "function") && h0.is_some_and(|f| f.stmt);
         if !(var || function) || self.untracked.is_some() {
             return;

@@ -64,30 +64,34 @@ pub(super) struct GuideObjects {
 type Copies<K> = HashMap<K, Vec<usize>>;
 type PointKey = ([u64; 2], Kind);
 type LineKey = (u64, [u64; 2], Kind);
+/// The anchors that a drag moved, by object, subpath and index, and the one place they are at.
+type MovedAnchors<'a> = (&'a HashSet<(NodeId, usize, usize)>, Point);
 
-/// Targets gathered for a gesture, with filtered copies made when guides are locked or hidden.
+/// Targets gathered for a gesture, with a copy without the guides made once they are hidden.
 pub(crate) struct ShownTargets {
     pub(super) all: Targets,
-    without_hidden: [OnceLock<Targets>; 2],
+    without_hidden: OnceLock<Targets>,
 }
 
 impl ShownTargets {
     pub(crate) fn new(all: Targets) -> Self {
-        Self { all, without_hidden: Default::default() }
+        Self { all, without_hidden: OnceLock::new() }
     }
 
     pub(crate) fn of(&self, cx: &ToolContext) -> &Targets {
         if !self.all.holds_hidden_guides(cx) {
             return &self.all;
         }
-        let [locked, hidden] = &self.without_hidden;
-        if cx.guides_visible { locked } else { hidden }.get_or_init(|| {
+        self.without_hidden.get_or_init(|| {
             let mut t = self.all.clone();
             t.forget_hidden_guides(cx);
             t
         })
     }
 }
+
+/// A snapped point, its guides, its held axes, and its owner.
+pub(super) type SnapHit = (Point, Vec<Overlay>, [bool; 2], Option<NodeId>);
 
 /// Snap targets gathered from the document (excluding the objects being edited).
 #[derive(Clone, Default)]
@@ -147,6 +151,47 @@ pub struct Targets {
     /// Smart Guides › Snap to Last Location: a move goes back to where it began when it comes near
     /// ([`Self::snap_back`]). Set only for moving the selection itself ([`Self::for_move`]).
     pub(super) last_location: bool,
+    /// Whether [`BUDGET`] ran out while the art's anchors and segments were gathered, so that some can
+    /// be missing.
+    pub(super) cut_short: bool,
+    /// Owners of points, path segments, and box sides.
+    pub(super) owners: Option<Box<TargetOwners>>,
+}
+
+/// Points hold the owner of each target point, in the same order; none for a point of an artboard, a
+/// bleed or a slice. Segments and sides hold ordered index ranges into their target lists.
+#[derive(Clone, Default)]
+pub(super) struct TargetOwners {
+    points: Vec<Option<NodeId>>,
+    segments: Vec<(Range<usize>, NodeId)>,
+    sides: Vec<(Range<usize>, NodeId)>,
+}
+
+/// The owner of the segment at `index`.
+fn owner_of(spans: &[(Range<usize>, NodeId)], index: usize) -> Option<NodeId> {
+    let (span, id) = spans.get(spans.partition_point(|(r, _)| r.end <= index))?;
+    span.contains(&index).then_some(*id)
+}
+
+/// Move owner spans to the new positions of the retained entries.
+fn remap_owners(spans: &mut Vec<(Range<usize>, NodeId)>, kept: impl Iterator<Item = usize>) {
+    if spans.is_empty() {
+        return;
+    }
+    let mut remapped: Vec<(Range<usize>, NodeId)> = Vec::new();
+    for (i, old) in kept.enumerate() {
+        if let Some(id) = owner_of(spans, old) {
+            if let Some((r, last)) = remapped.last_mut()
+                && r.end == i
+                && *last == id
+            {
+                r.end += 1;
+            } else {
+                remapped.push((i..i + 1, id));
+            }
+        }
+    }
+    *spans = remapped;
 }
 
 /// How near a whole pixel a target lies, and how near a target rounded art lies, for the two to
@@ -293,23 +338,23 @@ impl<'a> Visited<'a> {
         std::iter::successors(Some(self), |v| v.holder)
     }
 
-    /// The clipping masks round the node that count, in the view `view`: the ones of the containers that
-    /// hold it, as hit testing applies them. None when nothing clips it. A container's masks are prepared
-    /// once for all it holds.
-    pub(super) fn masks(&self, view: HitOptions) -> Option<Rc<AncestorClips>> {
+    /// The clipping masks round the node, one of `doc`, that count in the view `view`: the ones of the
+    /// containers that hold it, as hit testing applies them. None when nothing clips it. A container's
+    /// masks are prepared once for all it holds.
+    pub(super) fn masks(&self, doc: &Document, view: HitOptions) -> Option<Rc<AncestorClips>> {
         let holder = self.holder?;
         // Layers round the isolated node that are shown in outline do not lift the masks from it, as they
         // do from the art beside it, so it shares none with that.
         let isolated = view.scope == Some(self.node.id);
-        let is_mask = || holder.node.children().and_then(|c| c.first()).is_some_and(|mask| mask.id == self.node.id);
+        let is_mask = || holder.node.clips_by(self.node);
         if !isolated && (!holder.masks_children || !holder.node.clips() || is_mask()) {
-            return holder.masks(view);
+            return holder.masks(doc, view);
         }
         let prepare = || {
             let mut lineage: Vec<&Node> = self.outward().map(|v| v.node).collect();
             lineage.reverse();
             let counts = |n: &Node| self.outward().any(|v| v.masks_children && v.node.id == n.id);
-            let masks = AncestorClips::of_lineage_where(&lineage, view, counts);
+            let masks = AncestorClips::of_lineage_where(doc, &lineage, view, counts);
             (!masks.is_empty()).then(|| Rc::new(masks))
         };
         let kept = if isolated { &self.over_isolated } else { &holder.over_children };
@@ -325,7 +370,7 @@ fn holds_any(n: &Node, ids: &HashSet<NodeId>) -> bool {
 /// Does the clipping mask of `n` stay put while the nodes in `moving` are dragged? One that is moved,
 /// resized or reshaped hides nothing: where it stood is not where it will be.
 fn mask_stays(n: &Node, moving: &HashSet<NodeId>) -> bool {
-    moving.is_empty() || !n.clips() || !n.children().and_then(|c| c.first()).is_some_and(|mask| holds_any(mask, moving))
+    moving.is_empty() || n.clipping_path().is_none_or(|mask| !holds_any(mask, moving))
 }
 
 /// [`walk_but`] from the children of `holder` (`None` for the layers), with the containers of each node,
@@ -798,7 +843,9 @@ impl Targets {
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
         let mut t = Self::collect_inner(cx.snap_art(), exclude, &[], None, gather).styled(cx);
         if cx.spacing_guides {
-            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
+            // The neighbors that change with the move are in `exclude` too.
+            let moving: Vec<NodeId> = cx.selection.objects.iter().chain(exclude).copied().collect();
+            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &moving);
         }
         t.last_location = cx.snap_to_last_location && !cx.snaps_to_pixel(crate::PixelOp::Moving) && !exclude.is_empty();
         t
@@ -843,7 +890,7 @@ impl Targets {
     pub fn for_drawing<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
         let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing);
-        t.push_paths(art.doc, exclude, true);
+        t.push_paths(art.doc, exclude, true, None, |_| AncestorClips::default(), true);
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
         }
@@ -913,34 +960,90 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints);
-        t.push_paths(art.doc, &[id], false);
+        Self::for_handle_at(art, art.doc, &[id], None)
+    }
+
+    /// Handle targets with the dragged anchors at their current position. `ids` are the paths with a handle
+    /// that moves, the dragged one's first. An anchor of the others gives a target where its clipping masks show it.
+    pub(super) fn for_handle_at(art: SnapArt<'_>, path_doc: &Document, ids: &[NodeId], moved: Option<MovedAnchors<'_>>) -> Self {
+        let mut t = Self::collect_inner(art, ids, &[], None, Gather::Midpoints);
+        let masks = |id: NodeId| if ids.first() == Some(&id) { AncestorClips::default() } else { AncestorClips::as_drawn(path_doc, id, art.masks) };
+        t.push_paths(path_doc, ids, false, moved, masks, false);
         t.index()
     }
 
-    /// The anchors of the paths `ids` as targets, on them and in line, and their segments too
-    /// when `segments`: at most [`BUDGET`] of each.
-    fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool) {
+    /// The anchors of the paths `ids` that `masks` show as targets, on them and in line, and their segments
+    /// too when `segments`. With `track_owners`, record each path's targets. The moved anchors share one
+    /// target even beyond the usual budget.
+    fn push_paths(
+        &mut self,
+        doc: &Document,
+        ids: &[NodeId],
+        segments: bool,
+        moved: Option<MovedAnchors<'_>>,
+        masks: impl Fn(NodeId) -> AncestorClips,
+        track_owners: bool,
+    ) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
-        for path in ids.iter().filter_map(|id| crate::drawn::path(doc, *id)) {
-            for sp in &path.subpaths {
-                for a in sp.anchors.iter().take(anchors) {
-                    self.push_anchor(a.p);
+        let mut moved_target = moved.map(|(_, at)| at);
+        for (id, path) in ids.iter().filter_map(|&id| Some((id, crate::drawn::path(doc, id)?))) {
+            let before = [self.points.len(), self.segments.len(), self.sides.len()];
+            let masks = masks(id);
+            for (si, sp) in path.subpaths.iter().enumerate() {
+                for (ai, a) in sp.anchors.iter().take(anchors).enumerate() {
+                    if moved.is_some_and(|(keys, _)| keys.contains(&(id, si, ai))) {
+                        if let Some(at) = moved_target.take() {
+                            self.push_anchor(at);
+                        }
+                    } else if masks.contains_inclusive(a.p) {
+                        self.push_anchor(a.p);
+                    }
                     anchors -= 1;
                 }
                 self.push_segments(sp, |_| false, &mut segment_budget);
             }
+            if track_owners {
+                self.record_owner(id, before);
+            }
         }
+        if let Some(at) = moved_target {
+            self.push_anchor(at);
+        }
+        self.cut_short |= anchors == 0 || (segments && segment_budget == 0);
     }
 
     /// Sort the targets so that [`within`] finds those near a point by bisection: the anchors
     /// and centres by x, the lines by where they run. Every constructor ends with it (the sort
     /// is stable: of targets alike, the first gathered still wins).
     fn index(mut self) -> Self {
+        if let Some(owners) = &mut self.owners {
+            owners.points.resize(self.points.len(), None);
+            // The same stable sort as the points' own keeps each owner with its point.
+            let mut owned: Vec<(f64, Option<NodeId>)> = self.points.iter().map(|(p, _)| p.x).zip(owners.points.drain(..)).collect();
+            owned.sort_by(|a, b| a.0.total_cmp(&b.0));
+            owners.points = owned.into_iter().map(|(_, id)| id).collect();
+        }
         self.points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
         self.xs.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.ys.sort_by(|a, b| a.0.total_cmp(&b.0));
         self
+    }
+
+    /// Record the owner of the new points, segments, and sides.
+    fn record_owner(&mut self, id: NodeId, [points, segments, sides]: [usize; 3]) {
+        if [points, segments, sides] == [self.points.len(), self.segments.len(), self.sides.len()] {
+            return;
+        }
+        let owners = self.owners.get_or_insert_with(Box::default);
+        // The points gathered since the last owner have none.
+        owners.points.resize(points, None);
+        owners.points.resize(self.points.len(), Some(id));
+        if segments < self.segments.len() {
+            owners.segments.push((segments..self.segments.len(), id));
+        }
+        if sides < self.sides.len() {
+            owners.sides.push((sides..self.sides.len(), id));
+        }
     }
 
     /// Anchor `a` as a target: a point lands on it and lines up with it.
@@ -1002,7 +1105,7 @@ impl Targets {
             {
                 return;
             }
-            let clipped = visited.masks(art.masks);
+            let clipped = visited.masks(art.doc, art.masks);
             let masks = clipped.as_deref().unwrap_or(&unmasked);
             if !masks.may_show(ink) {
                 return;
@@ -1022,6 +1125,7 @@ impl Targets {
             }
             // The last x-height pushed, to push each run of glyphs alike once.
             let mut last_x_height: Option<(Point, Vec2)> = None;
+            let first_point = self.points.len();
             for g in &lay.glyphs {
                 if budget == 0 {
                     break;
@@ -1103,6 +1207,7 @@ impl Targets {
                     }
                 }
             }
+            self.record_owner(n.id, [first_point, self.segments.len(), self.sides.len()]);
         });
     }
 
@@ -1123,6 +1228,39 @@ impl Targets {
         self.style.labels.then(|| Overlay::Label { p, text: text.into(), color: self.style.color })
     }
 
+    /// The guides of a point that went to `at` for the target `q`, an anchor, a box corner, a center, a
+    /// crossing or the middle of a segment: the label `text` on `q`, and the alignment lines `at` lies on
+    /// with it ([`Self::lines_through`]).
+    pub(super) fn landed_on(&self, q: Point, text: &str, at: Point, moved: Option<Rect>) -> Vec<Overlay> {
+        self.label(q, text).into_iter().chain(self.lines_through(q, at, moved).into_iter().flatten()).collect()
+    }
+
+    /// The upright and the level alignment line through `q`, each where targets line up there and `at`
+    /// lies on it too: `at` can be beside `q` where a point is kept to its way. A line runs across the
+    /// targets in line, `at` and `moved`, the box that moves along with the point.
+    fn lines_through(&self, q: Point, at: Point, moved: Option<Rect>) -> [Option<Overlay>; 2] {
+        if !self.style.lines {
+            return [None, None];
+        }
+        let through = |upright: bool| {
+            let (lines, v, on) = if upright { (&self.xs, q.x, at.x) } else { (&self.ys, q.y, at.y) };
+            let in_line = lines_near(lines, v, PIXEL_ALIGNED);
+            if in_line.is_empty() || (on - v).abs() > PIXEL_ALIGNED {
+                return None;
+            }
+            let along = |p: Point| if upright { p.y } else { p.x };
+            let from = moved.map_or((along(at), along(at)), |r| span(&r, !upright));
+            let ends = in_line.iter().map(|(_, p, _)| along(*p)).chain([along(at)]);
+            let (lo, hi) = ends.fold(from, |(lo, hi), v| (lo.min(v), hi.max(v)));
+            if hi - lo <= PIXEL_ALIGNED {
+                return None;
+            }
+            let end = |w: f64| if upright { Point::new(v, w) } else { Point::new(w, v) };
+            self.line(end(lo), end(hi))
+        };
+        [through(true), through(false)]
+    }
+
     /// Targets for dragging the artboards `moving`: everything except those artboards and `exclude`
     /// (the art that moves along with them). The Snapping Scope preferences don't limit them: an
     /// artboard lines up with the others.
@@ -1133,8 +1271,9 @@ impl Targets {
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
     /// whole): the other art, its path segments too, and the anchors and segments that stay put on
-    /// the paths being reshaped (their bounds move along, so they are no targets). A single anchor
-    /// also keeps to the extensions of the straight segments it ends (#2120).
+    /// the paths being reshaped (their bounds move along, so they are no targets). A selected segment
+    /// changes with the drag and is no target either. A single anchor also keeps to the extensions of
+    /// the straight segments it ends (#2120).
     pub fn for_anchor_drag<'a>(art: impl Into<SnapArt<'a>>, sel: &Selection) -> Self {
         let art = art.into();
         let doc = art.doc;
@@ -1143,7 +1282,8 @@ impl Targets {
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
-        let single = sel.objects.len() <= 1 && sel.anchors.values().map(|s| s.len()).sum::<usize>() == 1;
+        let with_moving = sel.objects.iter().filter(|id| sel.anchors.get(id).is_none_or(|set| !set.is_empty())).count();
+        let single = with_moving <= 1 && sel.anchors.values().map(|s| s.len()).sum::<usize>() == 1;
         // A path inside another selected object, such as a path in a selected group, moves whole
         // with that object, so none of its anchors or segments stay put.
         let selected: HashSet<NodeId> = sel.objects.iter().copied().collect();
@@ -1152,11 +1292,12 @@ impl Targets {
             let Some(path) = crate::drawn::path(doc, *id) else { continue };
             for (si, sp) in path.subpaths.iter().enumerate() {
                 let moving = |ai: usize| set.contains(&(si, ai));
+                let picked = |seg: usize| sel.segments.get(id).is_some_and(|picked| picked.contains(&(si, seg)));
                 for a in sp.anchors.iter().enumerate().filter(|(ai, _)| !moving(*ai)).map(|(_, a)| a.p).take(anchors) {
                     t.push_anchor(a);
                     anchors -= 1;
                 }
-                t.push_segments(sp, moving, &mut segments);
+                t.push_segments(sp, |seg| picked(seg) || moving(seg) || moving((seg + 1) % sp.anchors.len()), &mut segments);
                 if single {
                     t.push_extensions(sp, moving);
                 }
@@ -1181,15 +1322,14 @@ impl Targets {
         }
     }
 
-    /// The segments of `sp` that stay put while the anchors `moving` accepts move, as targets, at
-    /// most `budget` of them (counted down).
-    fn push_segments(&mut self, sp: &SubPath, moving: impl Fn(usize) -> bool, budget: &mut usize) {
-        let n = sp.anchors.len();
+    /// The segments of `sp` that stay put, those that `changes` does not accept, as targets, at most `budget` of them
+    /// (counted down).
+    fn push_segments(&mut self, sp: &SubPath, changes: impl Fn(usize) -> bool, budget: &mut usize) {
         for seg in 0..sp.segment_count() {
             if *budget == 0 {
                 return;
             }
-            if moving(seg) || moving((seg + 1) % n) {
+            if changes(seg) {
                 continue;
             }
             self.segments.push(segment_target(sp, seg));
@@ -1301,15 +1441,18 @@ impl Targets {
         }
         // A bleed shares its artboard's center.
         if kind != Kind::Bleed {
-            self.push_center(r.center());
+            self.push_center(r.center(), Some(r));
         }
     }
 
-    /// The center `c` of some art as a target: a point lands on it and lines up with it.
-    fn push_center(&mut self, c: Point) {
+    /// The center `c` of some art as a target: a point lands on it and lines up with it. Its lines also
+    /// hold where they leave `extent`, the box of the art that shows, so that they can be drawn across
+    /// the art ([`Self::lines_through`]). The center comes first: of targets alike, the first wins.
+    fn push_center(&mut self, c: Point, extent: Option<Rect>) {
+        let r = extent.unwrap_or(Rect::from_points(c, c));
         self.points.push((c, Kind::Center));
-        self.xs.push((c.x, c, Kind::Center));
-        self.ys.push((c.y, c, Kind::Center));
+        self.xs.extend([c.y, r.y0, r.y1].map(|y| (c.x, Point::new(c.x, y), Kind::Center)));
+        self.ys.extend([c.x, r.x0, r.x1].map(|x| (c.y, Point::new(x, c.y), Kind::Center)));
     }
 
     /// [`Self::push_rect`] for art with the bounds `r` of which `masks` show what lies in the box
@@ -1325,7 +1468,7 @@ impl Targets {
             }
         }
         if masks.contains_inclusive(r.center()) {
-            self.push_center(r.center());
+            self.push_center(r.center(), extent);
         }
     }
 
@@ -1395,7 +1538,7 @@ impl Targets {
         let budgets = ((BUDGET, BUDGET, BUDGET), BUDGET);
         let (mut art_budgets, mut guide_budgets) = (budgets, budgets);
         // Where the targets of each guide object lie in the points, xs, ys, segments and sides.
-        let mut from_guides: Vec<[Range<usize>; 5]> = vec![];
+        let mut from_guides: Vec<(NodeId, [Range<usize>; 5])> = vec![];
         let symbols = doc.symbol_boxes();
         let above = art.above();
         let unmasked = AncestorClips::default();
@@ -1422,7 +1565,7 @@ impl Targets {
                 return;
             }
             // Art that lies outside its clipping masks takes nothing from the budgets.
-            let clipped = visited.masks(art.masks);
+            let clipped = visited.masks(art.doc, art.masks);
             let masks = clipped.as_deref().unwrap_or(&unmasked);
             if !masks.may_show(reach) {
                 return;
@@ -1455,13 +1598,15 @@ impl Targets {
             } else if anchors_left {
                 t.push_shown_rect(b, extent, masks);
             }
+            let [points, xs, ys, segments, sides] = before;
+            t.record_owner(n.id, [points, segments, sides]);
             if n.is_guide() {
-                let [points, xs, ys, segments, sides] = before;
-                from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]);
+                from_guides.push((n.id, [points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]));
             }
         });
+        t.cut_short = [art_budgets.0, guide_budgets.0].into_iter().any(|(anchors, segments, pieces)| anchors == 0 || segments == 0 || pieces == 0);
         if !from_guides.is_empty() {
-            let list = |k: usize| from_guides.iter().map(move |r| r[k].clone());
+            let list = |k: usize| from_guides.iter().map(move |(_, r)| r[k].clone());
             t.guide_objects = Some(Box::new(GuideObjects {
                 points: copies(&t.points, list(0), point_key),
                 xs: copies(&t.xs, list(1), line_key),
@@ -1473,9 +1618,23 @@ impl Targets {
         t.index()
     }
 
+    /// Of the points, only the anchors stay, each with its owner.
+    fn keep_anchors(&mut self) {
+        if let Some(owners) = &mut self.owners {
+            owners.points.resize(self.points.len(), None);
+            let mut kinds = self.points.iter().map(|(_, kind)| *kind);
+            owners.points.retain(|_| kinds.next() == Some(Kind::Anchor));
+        }
+        self.points.retain(|(_, k)| *k == Kind::Anchor);
+    }
+
     /// Only these targets' anchors pull (View → Snap to Point).
     pub(crate) fn anchors_only(mut self) -> Self {
-        self.points.retain(|(_, k)| *k == Kind::Anchor);
+        self.keep_anchors();
+        if let Some(owners) = &mut self.owners {
+            owners.segments.clear();
+            owners.sides.clear();
+        }
         self.xs.clear();
         self.ys.clear();
         self.segments.clear();
@@ -1489,7 +1648,10 @@ impl Targets {
     /// Only these targets' anchors and path segments pull, the middles of the segments, and where
     /// segments cross: no centers, bounds, turned boxes, lines up, extensions or glyph guides.
     pub(super) fn anchors_and_paths(mut self) -> Self {
-        self.points.retain(|(_, k)| *k == Kind::Anchor);
+        self.keep_anchors();
+        if let Some(owners) = &mut self.owners {
+            owners.sides.clear();
+        }
         self.xs.clear();
         self.ys.clear();
         self.sides.clear();
@@ -1502,25 +1664,25 @@ impl Targets {
         self
     }
 
-    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides (shown and
-    /// unlocked, as the selection tools pick them) pull the pointer into line where they run. It
-    /// snaps without Smart Guides, so it draws none of their labels and lines.
+    /// View → Snap to Point: only these targets' anchors pull, and the ruler guides shown, locked
+    /// or not, pull the pointer into line where they run. It snaps without Smart Guides, so it
+    /// draws none of their labels and lines.
     pub(super) fn for_snap_to_point(mut self, cx: &ToolContext) -> Self {
         self.style = GuideStyle { lines: false, labels: false, ..GuideStyle::of(cx) };
         self.anchors_only().with_rulers(cx)
     }
 
-    /// These targets and the ruler guides, when they are shown (and so unlocked to the selection
-    /// tools): they pull a point into line where they run, and onto an angled one.
+    /// These targets and the ruler guides, when they are shown: they pull a point into line where
+    /// they run, and onto an angled one. Lock Guides keeps them from being picked, not from pulling.
     pub(super) fn with_rulers(mut self, cx: &ToolContext) -> Self {
-        if cx.guides {
+        if cx.guides_visible {
             let (angled, square): (Vec<_>, Vec<_>) =
                 cx.doc.ruler_guides().into_iter().filter(|g| cx.doc.guide_shown(g)).partition(|g| g.slant().is_some());
-            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) }).collect();
+            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_effective_span(g) }).collect();
             self.ruler_lines = angled
                 .into_iter()
                 .map(|g| {
-                    let span = cx.doc.guide_span(&g);
+                    let span = cx.doc.guide_effective_span(&g);
                     (g, span)
                 })
                 .collect();
@@ -1561,32 +1723,39 @@ impl Targets {
     /// Whether [`Self::forget_hidden_guides`] has anything to take out.
     fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
         let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
-        (rulers && !cx.guides) || (!cx.guides_visible && (self.guide_objects.is_some() || self.boxes_without_guides.is_some()))
+        !cx.guides_visible && (rulers || self.guide_objects.is_some() || self.boxes_without_guides.is_some())
     }
 
-    /// These targets without the guides `cx` does not show: the ruler guides once the guides are
-    /// hidden or locked, and the guide objects (paths made into guides) once they are hidden. The
-    /// anchors and segments of a guide object being reshaped or drawn stay.
+    /// These targets without the ruler guides and the guide objects (paths made into guides) once
+    /// the guides are hidden. Locked guides stay, and so do the anchors and segments of a guide
+    /// object being reshaped or drawn.
     pub(crate) fn forget_hidden_guides(&mut self, cx: &ToolContext) {
-        if !cx.guides {
-            self.forget_rulers();
-        }
         if cx.guides_visible {
             return;
         }
+        self.forget_rulers();
         if let Some(boxes) = self.boxes_without_guides.take() {
             self.boxes = boxes;
         }
         if let Some(g) = self.guide_objects.take() {
-            take_out(&mut self.points, &g.points, point_key);
+            let mut points: Vec<_> = std::mem::take(&mut self.points).into_iter().enumerate().collect();
+            take_out(&mut points, &g.points, |(_, p)| point_key(p));
             take_out(&mut self.xs, &g.xs, line_key);
             take_out(&mut self.ys, &g.ys, line_key);
-            // Each piece that stays keeps its middle at its new place in the list.
-            let mut segments: Vec<_> = std::mem::take(&mut self.segments).into_iter().enumerate().map(|(at, s)| (s, self.cut.remove(&at))).collect();
-            take_out(&mut segments, &g.segments, |(s, _)| segment_key(s));
-            self.cut = segments.iter().enumerate().filter_map(|(at, (_, middle))| middle.map(|m| (at, m))).collect();
-            self.segments = segments.into_iter().map(|(s, _)| s).collect();
-            take_out(&mut self.sides, &g.sides, segment_key);
+            // Each piece that stays keeps its middle and owner at its new index.
+            let mut segments: Vec<_> = std::mem::take(&mut self.segments).into_iter().enumerate().collect();
+            take_out(&mut segments, &g.segments, |(_, s)| segment_key(s));
+            self.cut = segments.iter().enumerate().filter_map(|(at, (old, _))| self.cut.remove(old).map(|m| (at, m))).collect();
+            let mut sides: Vec<_> = std::mem::take(&mut self.sides).into_iter().enumerate().collect();
+            take_out(&mut sides, &g.sides, |(_, s)| segment_key(s));
+            if let Some(owners) = &mut self.owners {
+                owners.points = points.iter().map(|(old, _)| owners.points.get(*old).copied().flatten()).collect();
+                remap_owners(&mut owners.segments, segments.iter().map(|&(old, _)| old));
+                remap_owners(&mut owners.sides, sides.iter().map(|&(old, _)| old));
+            }
+            self.points = points.into_iter().map(|(_, p)| p).collect();
+            self.segments = segments.into_iter().map(|(_, s)| s).collect();
+            self.sides = sides.into_iter().map(|(_, s)| s).collect();
         }
     }
 
@@ -1685,14 +1854,15 @@ impl Targets {
             if !reaches(&with_corners(b, corners)) {
                 return;
             }
-            // The masks are prepared once for all the art of a container, but for its first object, which may
-            // be its clipping path, and for the isolated object, which is masked on its own.
+            let before = [t.points.len(), t.segments.len(), t.sides.len()];
+            // The masks are prepared once for all the art of a container, but for its clipping path and for
+            // the isolated object, which is masked on its own.
             let lineage = doc.ancestry(c.id).unwrap_or_default();
             let holder = lineage.iter().rev().nth(1).and_then(|id| doc.node(*id));
-            let first = holder.and_then(|h| h.children()).and_then(|ch| ch.first()).is_some_and(|n| n.id == c.id);
+            let is_mask = holder.is_some_and(|h| h.clips_by(c));
             let prepare = || Rc::new(AncestorClips::as_drawn(doc, c.id, art.masks));
             let masks = match holder {
-                Some(h) if !first && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
+                Some(h) if !is_mask && art.masks.scope != Some(c.id) => prepared.entry(h.id).or_insert_with(prepare).clone(),
                 _ => prepare(),
             };
             let shows = |p: &Point| masks.contains_inclusive(*p);
@@ -1714,6 +1884,7 @@ impl Targets {
                 }
             }
             t.points.extend(Some(b.center()).filter(shows).map(|c| (c, Kind::Center)));
+            t.record_owner(c.id, before);
         };
         for n in roots.iter().filter(|id| art.holds(**id) && doc.is_visible(**id) && !on_template(**id)).filter_map(|id| doc.node(*id)) {
             let m = drawn_transform(doc, n.id);
@@ -1730,9 +1901,40 @@ impl Targets {
         t.index()
     }
 
-    /// Snap a single point: onto the nearest anchor, box corner or centre, else onto a crossing, else
-    /// onto the middle of a segment, else onto the nearest segment, else into line with targets.
-    /// Returns the snapped point and guide overlays.
+    /// The owner of the target point at `index`. None for one of an artboard, a bleed or a slice.
+    fn point_owner(&self, index: usize) -> Option<NodeId> {
+        self.owners.as_ref()?.points.get(index).copied().flatten()
+    }
+
+    /// The owner of the path segment at `index`.
+    fn path_owner(&self, index: usize) -> Option<NodeId> {
+        owner_of(&self.owners.as_ref()?.segments, index)
+    }
+
+    /// The owner of the box side (`side`) or path segment at `index` whose middle a point landed on.
+    fn midpoint_owner(&self, index: usize, side: bool) -> Option<NodeId> {
+        let owners = self.owners.as_ref()?;
+        owner_of(if side { &owners.sides } else { &owners.segments }, index)
+    }
+
+    /// The owner of the target that a point slid to `q` sits right on, in the order of
+    /// [`Self::lined_up`]. None for a point only in line with a target.
+    fn owner_on(&self, q: Point) -> Option<NodeId> {
+        let on = |at: Point| at.distance(q) <= PIXEL_ALIGNED;
+        if let Some((index, _)) = self.point_source(q, 1e-9) {
+            return self.point_owner(index);
+        }
+        if let Some((_, segment)) = self.crossing_source(q, 0.01, self).filter(|(at, _)| on(*at)) {
+            return self.path_owner(segment?);
+        }
+        let (_, index, side) = self.midpoint_source(q, 0.01).filter(|(at, ..)| on(*at))?;
+        self.midpoint_owner(index, side)
+    }
+
+    /// Snap to the nearest anchor, box corner or center if one is in reach. Otherwise, try a
+    /// crossing, a segment midpoint, the nearest segment, or alignment with targets, in that order.
+    /// Returns the snapped point and guide overlays. A line shows only where targets line up
+    /// through the point and Alignment Guides is on.
     pub fn snap_point(&self, p: Point, tol: f64) -> (Point, Vec<Overlay>) {
         self.snap_from(p, None, tol)
     }
@@ -1750,13 +1952,12 @@ impl Targets {
     /// crossing, a midpoint, a segment, a construction guide or a target's line), whether or not its
     /// guides show. A point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
-        let (q, guides, held) = self.snap_result(p, from, tol, tol, true);
+        let (q, guides, held, _) = self.snap_result(p, from, tol, tol, true);
         (q, guides, held.contains(&true))
     }
 
-    /// The same snap, with the axes it holds. Point and path hits hold both axes, while
-    /// independent alignment holds only the axes it reached.
-    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, [bool; 2]) {
+    /// The snapped point, its guides, the axes it holds, and the object it lands on.
+    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> SnapHit {
         self.snap_result(p, from, tol, tol, false)
     }
 
@@ -1766,40 +1967,39 @@ impl Targets {
         self.snap_result(q, from, PIXEL_ALIGNED, reach, false).1
     }
 
-    /// Where `p` goes with targets `tol` away or nearer, its guides and the axes it holds. `mark`
-    /// sizes the square corner mark ([`Self::touch_guides`]).
-    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
+    /// Snap `p` within `tol` and report the winning target's owner. `mark` sizes the corner mark.
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> SnapHit {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
             return match self.slide(f.at, q - f.at, q, tol, true) {
-                Some((q, target)) => (q, self.lined_up(q, target), [true; 2]),
-                None => (q, vec![], [false; 2]),
+                Some((q, target)) => (q, self.lined_up(q, target, None), [true; 2], self.owner_on(q)),
+                None => (q, vec![], [false; 2], None),
             };
         }
-        if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (q, self.label(q, k.label()).into_iter().collect(), [true; 2]);
+        if let Some((index, (q, k))) = self.point_source(p, tol) {
+            return (q, self.landed_on(q, k.label(), q, None), [true; 2], self.point_owner(index));
         }
-        if let Some(q) = self.crossing(p, tol) {
-            return (q, self.label(q, "intersect").into_iter().collect(), [true; 2]);
+        if let Some((q, segment)) = self.crossing_source(p, tol, self) {
+            return (q, self.landed_on(q, "intersect", q, None), [true; 2], segment.and_then(|i| self.path_owner(i)));
         }
         if let Some(f) = from.filter(|f| f.contact)
-            && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
+            && let Some((q, perpendicular, dir, segment)) = self.touching(f.at, p, tol)
         {
-            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2]);
+            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2], self.path_owner(segment));
         }
-        if let Some(q) = self.midpoint(p, tol) {
-            return (q, self.label(q, "midpoint").into_iter().collect(), [true; 2]);
+        if let Some((q, index, side)) = self.midpoint_source(p, tol) {
+            return (q, self.landed_on(q, "midpoint", q, None), [true; 2], self.midpoint_owner(index, side));
         }
-        if let Some(q) = self.on_segment(p, tol) {
-            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2]);
+        if let Some((index, _, q)) = self.segment_source(p, tol) {
+            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2], self.path_owner(index));
         }
         if let Some(q) = self.on_ruler_line(p, tol) {
             let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
             if held.contains(&true) {
-                return (out, ov, [true; 2]);
+                return (out, ov, [true; 2], None);
             }
-            return (q, self.label(q, Kind::Guide.label()).into_iter().collect(), [true; 2]);
+            return (q, self.label(q, Kind::Guide.label()).into_iter().collect(), [true; 2], None);
         }
         // A construction guide through the point it leaves, else a dragged segment's extension:
         // it lands on the guide, sliding into line with a target crossing it nearby.
@@ -1810,11 +2010,15 @@ impl Targets {
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
-                Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), [true; 2]),
-                None => (q, vec![construction(q)], [construction_target || !own_construction; 2]),
+                Some((q, target)) => {
+                    let guides = std::iter::once(construction(q)).chain(self.lined_up(q, target, None)).collect();
+                    (q, guides, [true; 2], self.owner_on(q))
+                }
+                None => (q, vec![construction(q)], [construction_target || !own_construction; 2], None),
             };
         }
-        self.snap_line_up(p, tol, &self.xs, &self.ys)
+        let (q, guides, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);
+        (q, guides, held, None)
     }
 
     /// `p` lined up with the nearest of the lines `xs` (upright) and `ys` (level) and the
@@ -1854,14 +2058,14 @@ impl Targets {
     /// Where a line from `at` through a point near `p` touches a target segment: square to it
     /// (`perpendicular`, the foot of the perpendicular from `at`) or just grazing a curve
     /// (`tangent`), within `tol` of `p`. The point, whether it is the perpendicular one, and the
-    /// segment's direction there. Targets gather segments for drawn points and dragged anchors only.
-    pub(super) fn touching(&self, at: Point, p: Point, tol: f64) -> Option<(Point, bool, Vec2)> {
+    /// segment's direction and index. Targets gather segments for drawn points and dragged anchors only.
+    pub(super) fn touching(&self, at: Point, p: Point, tol: f64) -> Option<(Point, bool, Vec2, usize)> {
         if !(self.tangent || self.perpendicular) || ![at.x, at.y, p.x, p.y, tol].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let mut best: Option<(f64, Point, bool, Vec2)> = None;
+        let mut best: Option<(f64, Point, bool, Vec2, usize)> = None;
         // Every segment in reach is tried: their order is the document's, not the distance.
-        for (_, seg) in self.segments.iter().filter(|(b, _)| b.inflate(tol, tol).contains(p)) {
+        for (index, (_, seg)) in self.segments.iter().enumerate().filter(|(_, (b, _))| b.inflate(tol, tol).contains(p)) {
             let curved = !matches!(seg, PathSeg::Line(_));
             for (perpendicular, wanted) in [(true, self.perpendicular && !curved), (false, self.tangent && curved)] {
                 if !wanted {
@@ -1871,12 +2075,12 @@ impl Targets {
                     let (q, d) = (seg.eval(t), seg_direction(seg, t));
                     let dist = q.distance(p);
                     if dist <= tol && q.distance(at) > tol && best.is_none_or(|b| dist < b.0) {
-                        best = Some((dist, q, perpendicular, d));
+                        best = Some((dist, q, perpendicular, d, index));
                     }
                 }
             }
         }
-        best.map(|(_, q, perpendicular, d)| (q, perpendicular, d))
+        best.map(|(_, q, perpendicular, d, index)| (q, perpendicular, d, index))
     }
 
     /// The guides of a point landed where the line from `at` touches a segment at `q` running
@@ -1997,14 +2201,35 @@ impl Targets {
         within(&self.points, |q| q.0.x, p.x, tol).iter().any(|(q, _)| q.distance(p) <= tol)
     }
 
+    /// Is a segment of one of the paths that `counts` among the targets within `tol` of `p`?
+    pub(super) fn has_segment_near(&self, p: Point, tol: f64, counts: impl Fn(NodeId) -> bool) -> bool {
+        self.segments.iter().enumerate().any(|(i, (b, seg))| {
+            b.inflate(tol, tol).contains(p) && seg.nearest(p, 1e-6).distance_sq <= tol * tol && self.path_owner(i).is_none_or(&counts)
+        })
+    }
+
+    /// The point `p` a selection is held by, its bounds now `r`, on the anchor, box corner or center
+    /// nearest it within `tol`, and its guides ([`Self::landed_on`]). None when none is in reach.
+    pub(crate) fn snap_held_point(&self, p: Point, r: Rect, tol: f64) -> Option<(Point, Vec<Overlay>)> {
+        let (q, k) = self.nearest_point(p, tol)?;
+        Some((q, self.landed_on(q, k.label(), q, Some(r + (q - p)))))
+    }
+
     /// The anchor, box corner or centre nearest `p`, within `tol`.
     pub(super) fn nearest_point(&self, p: Point, tol: f64) -> Option<(Point, Kind)> {
+        self.point_source(p, tol).map(|(_, hit)| hit)
+    }
+
+    /// [`Self::nearest_point`], with its index among the points.
+    fn point_source(&self, p: Point, tol: f64) -> Option<(usize, (Point, Kind))> {
+        // Where the points that `within` returns start.
+        let first = self.points.partition_point(|q| q.0.x < p.x - tol);
         within(&self.points, |q| q.0.x, p.x, tol)
             .iter()
-            .copied()
-            .filter_map(|hit| {
+            .enumerate()
+            .filter_map(|(i, &hit)| {
                 let distance = hit.0.distance(p);
-                (distance <= tol).then_some((hit, distance))
+                (distance <= tol).then_some(((first + i, hit), distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(hit, _)| hit)
@@ -2057,27 +2282,43 @@ impl Targets {
     }
 
     /// The guides of a point `q` slid into line with the target at `from`: the line from it and
-    /// "align", or the target's own label when `q` sits right on it.
-    fn lined_up(&self, q: Point, from: Point) -> Vec<Overlay> {
-        if let Some((on, k)) = self.nearest_point(q, 1e-9) {
-            return self.label(on, k.label()).into_iter().collect();
+    /// "align", or the guides of the target `q` sits right on ([`Self::landed_on`], with `moved`).
+    fn lined_up(&self, q: Point, from: Point, moved: Option<Rect>) -> Vec<Overlay> {
+        if !self.style.lines && !self.style.labels {
+            return Vec::new();
+        }
+        // Within 0.01 pt the pieces of ruler guides are long enough to cross, and a guide that ends
+        // beside `q` is out of reach.
+        let on = |hit: Option<Point>| hit.filter(|on| on.distance(q) <= PIXEL_ALIGNED);
+        let target = self
+            .nearest_point(q, 1e-9)
+            .map(|(on, k)| (on, k.label()))
+            .or_else(|| on(self.crossing(q, 0.01)).map(|on| (on, "intersect")))
+            .or_else(|| on(self.midpoint(q, 0.01)).map(|on| (on, "midpoint")));
+        if let Some((on, text)) = target {
+            let mut guides = self.landed_on(on, text, q, moved);
+            if self.style.lines && from.distance(q) > PIXEL_ALIGNED && !guides.iter().any(|guide| matches!(guide, Overlay::Line { .. })) {
+                guides.extend(self.line(from, q));
+            }
+            return guides;
         }
         self.line(from, q).into_iter().chain(self.label(q, "align")).collect()
     }
 
     /// A point `p` near no target anchor, box corner or center landed where two target paths cross
     /// ("intersect"), else on the middle of a segment or of a turned box's side ("midpoint"), else on
-    /// the nearest target path ("path"), within `tol`: the point and its label, as
-    /// [`Self::snap_point`] lands it. The ruler guides of `rulers` count as paths that cross
+    /// the nearest target path ("path"), within `tol`: the point and its guides, as
+    /// [`Self::snap_point`] lands it, the lines running across the moved bounds too, which are `r` with
+    /// the point at `p`. The ruler guides of `rulers` count as paths that cross
     /// ([`Self::rulers`]) when the targets hold segments. None when nothing is in reach.
-    pub(crate) fn snap_onto_path(&self, p: Point, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
+    pub(crate) fn snap_onto_path(&self, p: Point, r: Rect, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
         if !self.segments.is_empty()
             && let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self))
         {
-            return Some((q, self.label(q, "intersect").into_iter().collect()));
+            return Some((q, self.landed_on(q, "intersect", q, Some(r + (q - p)))));
         }
         if let Some(q) = self.midpoint(p, tol) {
-            return Some((q, self.label(q, "midpoint").into_iter().collect()));
+            return Some((q, self.landed_on(q, "midpoint", q, Some(r + (q - p)))));
         }
         let q = self.on_segment(p, tol)?;
         Some((q, self.label(q, Kind::Edge.label()).into_iter().collect()))
@@ -2096,13 +2337,13 @@ impl Targets {
             (len.is_finite() && len > 1e-9).then_some((l, len, q))
         });
         let Some((l, len, q)) = straight_at.filter(|_| self.crossing_with(p, tol, rulers.unwrap_or(self)).is_none()) else {
-            return self.snap_onto_path(p, tol, rulers);
+            return self.snap_onto_path(p, r, tol, rulers);
         };
         let u = (l.p1 - l.p0) / len;
         // How far the point may slide each way: twice `tol`, and not past the segment's ends.
         let at = (q - l.p0).dot(u);
         let within = ((-at).max(-2.0 * tol), (len - at).min(2.0 * tol));
-        let Some((s, mut ov)) = self.slide_into_line(q, r + (q - p), u, tol, within, rulers) else { return self.snap_onto_path(p, tol, rulers) };
+        let Some((s, mut ov)) = self.slide_into_line(q, r + (q - p), u, tol, within, rulers) else { return self.snap_onto_path(p, r, tol, rulers) };
         let q = q + s;
         ov.extend(self.label(q, Kind::Edge.label()));
         Some((q, ov))
@@ -2155,6 +2396,11 @@ impl Targets {
     /// middle of another path does not pull `p` off the path it is on. The middles of [`Self::sides`]
     /// all count.
     fn midpoint(&self, p: Point, tol: f64) -> Option<Point> {
+        self.midpoint_source(p, tol).map(|(q, ..)| q)
+    }
+
+    /// The midpoint, its index, and whether it belongs to a box side.
+    fn midpoint_source(&self, p: Point, tol: f64) -> Option<(Point, usize, bool)> {
         // How far each segment in reach is, where it is in `list`, and the segment.
         let in_reach = |list: &[(Rect, PathSeg)]| -> Vec<(f64, usize, PathSeg)> {
             list.iter()
@@ -2169,12 +2415,12 @@ impl Targets {
         paths
             .into_iter()
             .filter(|(distance, ..)| *distance <= nearest + 1e-6)
-            .filter_map(|(_, at, s)| self.cut.get(&at).copied().unwrap_or_else(|| halfway(&s)))
-            .chain(in_reach(&self.sides).into_iter().filter_map(|(_, _, s)| halfway(&s)))
-            .map(|q| (q.distance(p), q))
-            .filter(|(distance, _)| *distance <= tol)
+            .filter_map(|(_, at, s)| self.cut.get(&at).copied().unwrap_or_else(|| halfway(&s)).map(|q| (q, at, false)))
+            .chain(in_reach(&self.sides).into_iter().filter_map(|(_, at, s)| halfway(&s).map(|q| (q, at, true))))
+            .map(|(q, at, side)| (q.distance(p), q, at, side))
+            .filter(|(distance, ..)| *distance <= tol)
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, q)| q)
+            .map(|(_, q, at, side)| (q, at, side))
     }
 
     /// The nearest point within `tol` of `p` on a target segment.
@@ -2184,13 +2430,19 @@ impl Targets {
 
     /// [`Self::on_segment`], with the segment the point is on.
     fn nearest_segment(&self, p: Point, tol: f64) -> Option<(PathSeg, Point)> {
+        self.segment_source(p, tol).map(|(_, seg, q)| (seg, q))
+    }
+
+    /// The nearest segment's index, geometry, and point.
+    fn segment_source(&self, p: Point, tol: f64) -> Option<(usize, PathSeg, Point)> {
         self.segments
             .iter()
-            .filter(|(b, _)| b.inflate(tol, tol).contains(p))
-            .map(|(_, c)| (c, c.nearest(p, 1e-6)))
-            .filter(|(_, n)| n.distance_sq <= tol * tol)
-            .min_by(|a, b| a.1.distance_sq.total_cmp(&b.1.distance_sq))
-            .map(|(c, n)| (*c, c.eval(n.t)))
+            .enumerate()
+            .filter(|(_, (b, _))| b.inflate(tol, tol).contains(p))
+            .map(|(i, (_, c))| (i, c, c.nearest(p, 1e-6)))
+            .filter(|(_, _, n)| n.distance_sq <= tol * tol)
+            .min_by(|a, b| a.2.distance_sq.total_cmp(&b.2.distance_sq))
+            .map(|(i, c, n)| (i, *c, c.eval(n.t)))
     }
 
     /// Where two target paths, a path and a ruler guide, or two ruler guides cross, the crossing
@@ -2201,6 +2453,11 @@ impl Targets {
 
     /// [`Self::crossing`] with the axis-aligned and angled ruler guides from `rulers`.
     fn crossing_with(&self, p: Point, tol: f64, rulers: &Targets) -> Option<Point> {
+        self.crossing_source(p, tol, rulers).map(|(q, _)| q)
+    }
+
+    /// The nearest crossing and the index of its nearest path, if any.
+    fn crossing_source(&self, p: Point, tol: f64, rulers: &Targets) -> Option<(Point, Option<usize>)> {
         // A ruler guide running past, as a short line through the reach of `p`.
         let ruler = |r: &Ruler| {
             let (pos, ..) = r.line_at(p, tol)?;
@@ -2209,12 +2466,16 @@ impl Targets {
             ((pos - across).abs() <= tol)
                 .then(|| PathSeg::Line(if r.vertical { Line::new((pos, a), (pos, b)) } else { Line::new((a, pos), (b, pos)) }))
         };
-        let near: Vec<PathSeg> = self
+        let near: Vec<_> = self
             .segments
             .iter()
-            .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
-            .map(|(_, c)| *c)
-            .chain(rulers.rulers.iter().filter_map(ruler))
+            .enumerate()
+            .filter(|(_, (b, _))| b.inflate(tol, tol).contains(p))
+            .filter_map(|(i, (_, c))| {
+                let d = c.nearest(p, 1e-6).distance_sq;
+                (d <= tol * tol).then_some((*c, Some((i, d))))
+            })
+            .chain(rulers.rulers.iter().filter_map(ruler).map(|seg| (seg, None)))
             // Clip angled rulers to both the pointer's reach and their actual artboard span.
             .chain(rulers.ruler_lines.iter().filter_map(|(g, span)| {
                 if g.offset(p).abs() > tol {
@@ -2226,14 +2487,14 @@ impl Targets {
                     lo = lo.max(*a);
                     hi = hi.min(*b);
                 }
-                (lo <= hi).then(|| PathSeg::Line(Line::new(g.point_at(lo), g.point_at(hi))))
+                (lo <= hi).then(|| (PathSeg::Line(Line::new(g.point_at(lo), g.point_at(hi))), None))
             }))
             // shortcut: the first 32 lines in reach are paired, raise it if busier crossings matter
             .take(32)
             .collect();
-        let mut best: Option<Point> = None;
-        for (i, a) in near.iter().enumerate() {
-            for b in near.iter().skip(i + 1) {
+        let mut best: Option<(Point, Option<usize>)> = None;
+        for (i, (a, first)) in near.iter().enumerate() {
+            for (b, second) in near.iter().skip(i + 1) {
                 let hits: Vec<Point> = match (a, b) {
                     (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
                     // A copy in place runs along the curve and crosses it nowhere.
@@ -2241,8 +2502,12 @@ impl Targets {
                     _ => meeting(a, b, p).into_iter().collect(),
                 };
                 for q in hits {
-                    if q.distance(p) <= tol && best.is_none_or(|b| q.distance(p) < b.distance(p)) {
-                        best = Some(q);
+                    if q.distance(p) <= tol && best.is_none_or(|(b, _)| q.distance(p) < b.distance(p)) {
+                        let path = match (first, second) {
+                            (Some((_, da)), Some((ib, db))) if db < da => Some(*ib),
+                            _ => first.or(*second).map(|(i, _)| i),
+                        };
+                        best = Some((q, path));
                     }
                 }
             }
@@ -2292,25 +2557,28 @@ impl Targets {
 
     /// Snap a point that may only move along `dir` (the grabbed point of a move Shift keeps to its
     /// line): onto the point of that line nearest an anchor or center within `tol` of `p`, labeled
-    /// at the anchor or center, else to where the nearest target line or ruler guide crosses the
-    /// line, at most twice `tol` away ([`Self::slide`]). Returns where it goes and the guides.
-    pub(crate) fn snap_point_along(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>) {
-        let (q, guides, _) = self.snap_point_along_hit(p, dir, tol);
+    /// at the anchor or center, with the alignment lines the point lies on there, else to where the
+    /// nearest target line or ruler guide crosses the line, at most twice `tol` away ([`Self::slide`]).
+    /// `r` is the bounds that move along, with the point at `p`. Returns where it goes and the guides.
+    pub(crate) fn snap_point_along(&self, p: Point, r: Option<Rect>, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>) {
+        let (q, guides, _) = self.snap_point_along_hit(p, r, dir, tol);
         (q, guides)
     }
 
     /// [`Self::snap_point_along`], and whether the point landed on a target, also when it was
     /// already there and its guides do not show.
-    pub(crate) fn snap_point_along_hit(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>, bool) {
+    pub(crate) fn snap_point_along_hit(&self, p: Point, r: Option<Rect>, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>, bool) {
         let l2 = dir.hypot2();
         if !l2.is_finite() || l2 <= 1e-18 {
             return (p, vec![], false);
         }
+        let moved = |to: Point| r.map(|r| r + (to - p));
         if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (p + dir * ((q - p).dot(dir) / l2), self.label(q, k.label()).into_iter().collect(), true);
+            let at = p + dir * ((q - p).dot(dir) / l2);
+            return (at, self.landed_on(q, k.label(), at, moved(at)), true);
         }
         match self.slide(p, dir, p, tol, false) {
-            Some((q, from)) => (q, self.lined_up(q, from), true),
+            Some((q, from)) => (q, self.lined_up(q, from, moved(q)), true),
             None => (p, vec![], false),
         }
     }
@@ -2780,8 +3048,10 @@ impl Targets {
         (out, guides)
     }
 
+    /// [`Self::snap_scale_edges`], and whether the resize landed on a target, also when it was already
+    /// there and its guides do not show.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn snap_scale_edges_hit(
+    pub(crate) fn snap_scale_edges_hit(
         &self,
         bx: &OrientedBox,
         edges: Option<(Rect, bool)>,
@@ -2925,7 +3195,8 @@ impl Targets {
             return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect(), hit);
         }
         if let Some((q, k)) = on {
-            return (out, self.label(q, k.label()).into_iter().collect(), true);
+            // A handle kept to its way can stop beside the target, in line with it at most.
+            return (out, self.landed_on(q, k.label(), to_doc * at(nx, ny, snapped_handle), Some(landed(out))), true);
         }
         let mut marks = vec![];
         if !self.boxes.is_empty() && !from_center {
@@ -3108,7 +3379,7 @@ mod angled_crossing_tests {
         for span in [None, Some((g.along(hit) - 10.0, g.along(hit) + 10.0))] {
             let mut rulers = Targets::default();
             rulers.ruler_lines.push((g.clone(), span));
-            let (q, _) = paths.snap_onto_path(p, 2.0, Some(&rulers)).unwrap();
+            let (q, _) = paths.snap_onto_path(p, Rect::new(390.0, 190.0, 410.0, 210.0), 2.0, Some(&rulers)).unwrap();
             assert!(q.distance(hit) < 1e-8, "separate ruler targets: {q:?}");
             let (q, _) = paths.snap_held_onto_path(p, Rect::new(390.0, 190.0, 410.0, 210.0), 2.0, Some(&rulers)).unwrap();
             assert!(q.distance(hit) < 1e-8, "held point: {q:?}");

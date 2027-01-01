@@ -179,15 +179,15 @@
 	Advanced Options	અદ્યતન વિકલ્પો
 	After First:	પ્રથમ પછી:
 	Align	સંરેખિત કરો
-	Align Bottom	નીચેથી સંરેખિત કરો
-	Align Center	કેન્દ્રમાં સંરેખિત કરો
+	Align Text to Bottom	નીચેથી સંરેખિત કરો
+	Center Text Vertically	ઊભું સંરેખણ: મધ્ય
 	Align Objects:	ઑબ્જેક્ટ સંરેખિત કરો:
 	Align Stroke to Center	સ્ટ્રોકને કેન્દ્રમાં સંરેખિત કરો
 	Align Stroke to Inside	સ્ટ્રોકને અંદરની બાજુએ સંરેખિત કરો
 	Align Stroke to Outside	સ્ટ્રોકને બહારની બાજુએ સંરેખિત કરો
 	Align Stroke:	સ્ટ્રોક સંરેખિત કરો:
 	Align To:	સંરેખિત કરો:
-	Align Top	ઉપરથી સંરેખિત કરો
+	Align Text to Top	ઉપરથી સંરેખિત કરો
 	Align center	કેન્દ્રમાં સંરેખિત કરો
 	Align left	ડાબે સંરેખિત કરો
 	Align right	જમણે સંરેખિત કરો
@@ -666,7 +666,7 @@
 	Close Path	પાથ બંધ કરો
 	Close Path…	પાથ બંધ કરો…
 	Close or Join	બંધ કરો અથવા જોડો
-	Close paths when ends are within:	છેડા આ અંતરમાં હોય ત્યારે પાથ બંધ કરો:
+	Close paths when ends are within	છેડા આ અંતરમાં હોય ત્યારે પાથ બંધ કરો
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	ખુલ્લી પ્રોફાઇલના ગોળ છેડા બંધ કરો. આંશિક સ્વીપ તેમની કાપેલી બાજુઓ પણ બંધ કરે છે.
 	Closing bracket with no opening one	ખુલતા કૌંસ વગરનો બંધ થતો કૌંસ
 	Coincidence:	સંયોગ:
@@ -902,6 +902,12 @@
 	Crop	ક્રોપ
 	Crop Image	ઇમેજ ક્રોપ કરો
 	Crop Marks	ક્રોપ માર્ક્સ
+page-box	Art	આર્ટવર્ક
+page-box	Bleed	બ્લીડ
+page-box	Bounding Box	સીમા બૉક્સ
+page-box	Crop	ક્રૉપ
+page-box	Media	મીડિયા
+page-box	Trim	ટ્રિમ
 	Crop To	આના પર ક્રોપ કરો
 	Crosshatch…	ક્રોસહૅચ…
 	Crystallize	ક્રિસ્ટલાઇઝ
@@ -1267,7 +1273,9 @@
 	Edit or Apply Color Group	કલર ગ્રૂપ સંપાદિત કરો અથવા લાગુ કરો
 	Edit or Apply Color Group…	કલર ગ્રૂપ સંપાદિત કરો અથવા લાગુ કરો…
 	Edit or Apply Colors	રંગો સંપાદિત કરો અથવા લાગુ કરો
-	Edit selected paths within:	પસંદ કરેલા પાથ આમાં સંપાદિત કરો:
+	Edit selected paths	પસંદ કરેલા પાથ સંપાદિત કરો
+	Edit selected paths within	પસંદ કરેલા પાથ આમાં સંપાદિત કરો
+	Within:	આ અંતરમાં:
 	Edit the applied effect, or add another one?	લાગુ ઇફેક્ટ સંપાદિત કરીએ, અથવા બીજી ઉમેરીએ?
 	Edit the point	પોઇન્ટ સંપાદિત કરો
 	Edit the stop	સ્ટોપ સંપાદિત કરો
@@ -2209,7 +2217,7 @@
 	Join the lines of each paragraph	દરેક ફકરાની લાઇનો જોડો
 	Justification	જસ્ટિફિકેશન
 	Justification…	જસ્ટિફિકેશન…
-	Justify Vertically	ઊભું જસ્ટિફાય કરો
+	Justify Text Vertically	ઊભું જસ્ટિફાય કરો
 	Justify all lines	બધી લાઇન જસ્ટિફાય કરો
 	Justify with last line aligned left	છેલ્લી લાઇન ડાબે સંરેખિત સાથે જસ્ટિફાય કરો
 	Kana	કાના
@@ -8363,7 +8371,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	give base: "none", "hard", "soft" or a set's name	base આપો: "none", "hard", "soft" અથવા સેટનું નામ
 @msg	give both `start` and `end` [x, y] (or neither)	`start` અને `end` [x, y] બંને આપો (અથવા એક પણ નહીં)
 @msg	give color, none, swatch or gradient	color, none, swatch અથવા gradient આપો
-@msg	give color, none, swatch, gradient or opacity	color, none, swatch, gradient અથવા opacity આપો
+@msg	give color, none, swatch, gradient, pattern or opacity	color, none, swatch, gradient, pattern અથવા opacity આપો
 @msg	give corners of the path: anchors where its sides meet at an angle	પાથના ખૂણા આપો: એવા એન્કર જ્યાં તેની બાજુઓ ખૂણે મળે છે
 @msg	give dataBase64	dataBase64 આપો
 @msg	give either at (a click) or area (a path drawn around the overlaps)	at (એક ક્લિક) અથવા area (ઓવરલેપની આસપાસ દોરેલો પાથ) માંથી એક આપો

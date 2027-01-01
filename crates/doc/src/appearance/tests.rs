@@ -144,6 +144,115 @@ fn drawn_fills_and_strokes_count_every_row() {
     assert!(!d.has_drawn_fill() && !d.has_drawn_stroke());
 }
 
+/// A stroke of no weight paints the members of a container when its Rasterize paints on white, and
+/// not with a clear background or when it is hidden.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
+    for (background, visible, paints) in [("white", true, true), ("transparent", true, false), ("white", false, false)] {
+        let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let stroke = a.stroke_mut().unwrap();
+        stroke.visible = visible;
+        stroke.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": background}), visible: true });
+        assert_eq!(a.paints_members(), paints, "{background}, visible {visible}");
+    }
+}
+
+#[test]
+fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    let filter = r#"<filter id="f"><feFlood/></filter>"#;
+    let padding = crate::SvgFilter::MAX_XML - filter.len();
+    let picture = |length: usize| format!(r#"<filter id="f"><feImage href="data:{}"/></filter>"#, "A".repeat(length - "data:".len()));
+    let payload = "A".repeat(padding);
+    for (params, paints) in [
+        (serde_json::json!({"xml": picture(crate::SvgFilter::MAX_PICTURES)}), true),
+        (serde_json::json!({"xml": picture(crate::SvgFilter::MAX_PICTURES + 1)}), false),
+        // Only the links of images count as pictures.
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<!-- <feImage href="data:{payload}"/> --><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage result='href="data:{payload}"'/><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage data-href="data:{payload}"/><feFlood"#))}), false),
+        (serde_json::json!({"xml": filter.replace("<feFlood", &format!(r#"<feImage hrefx="data:{payload}"/><feFlood"#))}), false),
+        (serde_json::json!({}), false),
+        (serde_json::json!({"xml": "<filtering/>"}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feBlend in2="SourceGraphic"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<s:filter id="f"><s:feFlood/></s:filter>"#}), true),
+        (serde_json::json!({"xml": filter}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
+        (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding + 1))}), false),
+    ] {
+        appearance.stroke_mut().unwrap().effects = vec![Effect { id: Appearance::SVG_FILTER.into(), params, visible: true }];
+        assert_eq!(appearance.items.iter().any(AppearanceItem::paints_without_input), paints);
+        assert_eq!(appearance.paints_members(), paints);
+    }
+}
+
+/// With an outline that has an area, Create Clipping Mask keeps the white image inside it, and
+/// without one nothing is left. An effect that is not read paints nothing.
+#[test]
+fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
+    assert!(effects_paint_without_input(&masked, true, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&masked, false, |_| true, |_| false));
+    let black = Paint::solid(Color::BLACK);
+    let fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, ..FillLayer::new(black.clone()) });
+    let stroke = |width| AppearanceItem::Stroke(StrokeLayer { opacity: 0.0, ..StrokeLayer::new(black.clone(), width) });
+    for (mut item, paints) in [(fill, true), (stroke(1.0), true), (stroke(0.0), false)] {
+        item.effects_mut().extend_from_slice(&masked);
+        let appearance = Appearance { items: vec![item], ..Appearance::default() };
+        assert_eq!(appearance.paints_members(), paints);
+    }
+    let filter = [effect("svg.filter", serde_json::json!({}))];
+    assert!(effects_paint_without_input(&filter, false, |_| true, |_| false));
+    assert!(!effects_paint_without_input(&filter, false, |_| false, |_| false));
+}
+
+/// Rasterize effects count apart across a Transform effect that places their image. With Transform
+/// Objects off they share one limit. They also share one limit when a Rasterize clips art without
+/// an area, so a clip past the limit leaves the filter's pixels.
+#[test]
+fn rasterize_effects_after_a_transform_count_apart() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let clear = vec![effect("rasterize", serde_json::json!({})); MAX_RASTERIZE];
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 10}));
+    let white = [vec![effect("rasterize", serde_json::json!({"background": "white"})), moved.clone()], clear.clone()].concat();
+    let clip = effect("rasterize", serde_json::json!({"clippingMask": true}));
+    let clipped = [vec![effect("svg.filter", serde_json::json!({})), clip, moved], clear].concat();
+    for area in [true, false] {
+        assert!(effects_paint_without_input(&white, area, |_| true, |_| true), "a white image, area {area}");
+        assert!(effects_paint_without_input(&clipped, area, |_| true, |_| true), "a clip past the limit, area {area}");
+    }
+    let mut fill = AppearanceItem::Fill(FillLayer { opacity: 0.0, effects: white, ..FillLayer::new(Paint::solid(Color::BLACK)) });
+    assert!(fill.paints_without_input());
+    fill.effects_mut()[1].params = serde_json::json!({"objects": false, "moveH": 10});
+    assert!(!fill.paints_without_input());
+}
+
+/// Feather and Inner Glow on a stroke cut to what it paints, so a Transform effect there places no
+/// image and all the Rasterize effects share one limit. On a fill, or hidden, they do not.
+#[test]
+fn rasterize_effects_of_a_stroke_cut_to_its_paint_share_one_limit() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    for id in ["stylize.feather", "stylize.innerGlow"] {
+        let mut effects = vec![
+            effect("rasterize", serde_json::json!({"background": "white"})),
+            effect("distort.transform", serde_json::json!({"moveH": 10})),
+            effect(id, serde_json::json!({})),
+        ];
+        effects.extend(std::iter::repeat_n(effect("rasterize", serde_json::json!({})), MAX_RASTERIZE));
+        let black = || Paint::solid(Color::BLACK);
+        let fill = AppearanceItem::Fill(FillLayer { effects: effects.clone(), ..FillLayer::new(black()) });
+        assert!(fill.paints_without_input(), "{id} on a fill");
+        for width in [0.0, 2.0] {
+            let mut stroke = AppearanceItem::Stroke(StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(black(), width) });
+            assert!(!stroke.paints_without_input(), "{id} on a {width} pt stroke");
+            stroke.effects_mut()[2].visible = false;
+            assert!(stroke.paints_without_input(), "{id}, hidden, on a {width} pt stroke");
+        }
+    }
+}
+
 #[test]
 fn set_creates_missing() {
     let mut a = Appearance::default();
@@ -630,6 +739,124 @@ fn mixed_appearances_share_their_equal_rows() {
     assert!(none.items.is_empty() && none.effects.is_empty());
     // Equal stacks share everything, each row where it is.
     assert_eq!(SharedStack::of(&[&a, &a.clone(), &a.clone()]).items, vec![vec![0, 0, 0], vec![1, 1, 1]]);
+}
+
+/// Effects that differ only in `onArt`, which a new Scribble has on a path and not on a group, are one
+/// shared row. Another setting, another visibility, or an effect that doesn't read the option keeps them apart.
+#[test]
+fn effects_that_differ_only_in_on_art_are_one_shared_row() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let with = |e: Effect| Appearance { effects: vec![e], ..Appearance::default() };
+    let on_path = with(effect("stylize.scribble", serde_json::json!({"angle": 30, "onArt": true})));
+    let on_group = with(effect("stylize.scribble", serde_json::json!({"angle": 30})));
+    assert_eq!(SharedStack::of(&[&on_path, &on_group]).effects, vec![vec![0, 0]]);
+    assert!(on_path.same_effect_rows(&on_group) && on_group.same_effect_rows(&on_path));
+
+    let turned = with(effect("stylize.scribble", serde_json::json!({"angle": 45})));
+    let more = with(effect("stylize.scribble", serde_json::json!({"angle": 30, "seed": 1})));
+    let hidden = with(Effect { visible: false, ..on_group.effects[0].clone() });
+    for other in [turned, more, hidden, Appearance::default()] {
+        assert!(!on_path.same_effect_rows(&other) && !other.same_effect_rows(&on_path), "{other:?}");
+    }
+    let new = with(effect("path.outlineStroke", serde_json::json!({"onArt": true})));
+    let without_params = with(effect("path.outlineStroke", serde_json::Value::Null));
+    assert!(new.same_effect_rows(&without_params) && without_params.same_effect_rows(&new));
+    // Among several, the equal one is the match, and the one that differs in the option only beside it.
+    let (on, off) = (on_path.effects[0].clone(), on_group.effects[0].clone());
+    let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
+    let two = [off.clone(), on.clone()];
+    assert_eq!(align_effects(std::slice::from_ref(&on), &two), vec![Some(1)]);
+    assert_eq!(align_effects(std::slice::from_ref(&off), &two), vec![Some(0)]);
+    // An equal effect doesn't cost a row its match.
+    let rows = align_effects(&[on.clone(), off.clone()], &[off.clone(), off.clone(), feather.clone()]);
+    assert_eq!(rows, vec![Some(0), Some(1)]);
+    assert_eq!(align_effects(&[feather.clone(), on, off.clone()], &[feather, off]), vec![Some(0), None, Some(1)]);
+    let plugin = |on: bool| with(effect("plugin.lines", serde_json::json!({"onArt": on})));
+    assert!(!plugin(true).same_effect_rows(&plugin(false)));
+    // The angle stored as a float is the same angle, with the option in one or in both.
+    let float = |params: serde_json::Value| with(effect("stylize.scribble", params));
+    for other in [float(serde_json::json!({"angle": 30.0})), float(serde_json::json!({"angle": 30.0, "onArt": true}))] {
+        assert!(on_path.same_effect_rows(&other) && other.same_effect_rows(&on_path), "{other:?}");
+    }
+    assert!(!on_path.same_effect_rows(&float(serde_json::json!({"angle": 30.5}))));
+}
+
+/// An effect's settings are equal by their values: a number stored as `5` (typed in a dialog) and as
+/// `5.0` (an effect's default) is one number, also inside a list or an object. Another value, a
+/// number given as text, a missing setting and an integer past what a float holds exactly against
+/// its neighbour or the nearest float stay different.
+#[test]
+fn effects_are_equal_by_the_values_of_their_settings() {
+    use serde_json::json;
+    let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let feather = |radius: serde_json::Value| fx("stylize.feather", json!({ "radius": radius }));
+    assert_eq!(feather(json!(5)), feather(json!(5.0)));
+    assert_eq!(feather(json!(-3.0)), feather(json!(-3)));
+    assert_eq!(
+        fx("distort.freeDistort", json!({"corners": [[0, 0.5], [1.0, 0]], "light": {"x": 2}})),
+        fx("distort.freeDistort", json!({"corners": [[0.0, 0.5], [1, 0.0]], "light": {"x": 2.0}}))
+    );
+    for other in [json!(5.5), json!("5"), json!([5]), json!(null), json!(true)] {
+        assert_ne!(feather(json!(5)), feather(other.clone()), "{other}");
+        assert_ne!(feather(json!(5.0)), feather(other.clone()), "{other}");
+    }
+    assert_ne!(fx("distort.freeDistort", json!({"corners": [[0, 0], [1, 0]]})), fx("distort.freeDistort", json!({"corners": [[0, 0], [1.0, 0.5]]})));
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"radius": 5.0, "linear": false})), "a setting only one has");
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"blur": 5.0})), "another setting of the same value");
+    assert_ne!(feather(json!([1, 2])), feather(json!([1.0, 2.0, 3.0])), "a longer list");
+    assert_ne!(feather(json!(5)), fx("blur.gaussian", json!({"radius": 5.0})), "another effect");
+    // 2^53 + 1 is no float: it equals itself, not its neighbour and not the float nearest to it.
+    let (exact, next) = (1u64 << 53, (1u64 << 53) + 1);
+    assert_ne!(feather(json!(exact)), feather(json!(next)));
+    assert_eq!(feather(json!(next)), feather(json!(next)));
+    assert_eq!(feather(json!(exact)), feather(json!(exact as f64)));
+    assert_ne!(feather(json!(next)), feather(json!(exact as f64)));
+    // Past what a signed integer holds: 2^63 is a float, and the largest integer rounds to another one.
+    assert_eq!(feather(json!(1u64 << 63)), feather(json!((1u64 << 63) as f64)));
+    assert_ne!(feather(json!(u64::MAX)), feather(json!(u64::MAX as f64)));
+    assert_eq!(feather(json!(0)), feather(json!(-0.0)));
+    // A setting that is null is not a setting left out, whichever effect has it.
+    assert_ne!(fx("stylize.feather", json!({"radius": null})), fx("stylize.feather", json!({"blur": null})));
+    assert_ne!(fx("stylize.feather", json!({"radius": 5, "linear": null})), feather(json!(5)));
+    assert_ne!(feather(json!(5)), fx("stylize.feather", json!({"radius": 5, "linear": null})));
+    // Either effect first: the same answer.
+    for (a, b) in [(json!(5), json!(5.0)), (json!(next), json!(exact as f64)), (json!([1, 2.0]), json!([1.0, 2])), (json!("5"), json!(5.0))] {
+        assert_eq!(feather(a.clone()) == feather(b.clone()), feather(b.clone()) == feather(a.clone()), "{a} and {b}");
+    }
+    // The surface a classic 3D effect maps art onto is read as an integer only, and a map with
+    // `1.0` there is not drawn: the two forms are different maps. The map's other numbers are not.
+    let mapped = |surface: serde_json::Value, x: serde_json::Value| {
+        fx("threeD.classicExtrude", json!({"mapArt": [{"surface": surface, "symbol": "Logo", "x": x}]}))
+    };
+    assert_ne!(mapped(json!(1), json!(2)), mapped(json!(1.0), json!(2)));
+    assert_ne!(mapped(json!(1.0), json!(2)), mapped(json!(1), json!(2)));
+    assert_eq!(mapped(json!(1), json!(2)), mapped(json!(1), json!(2.0)));
+    assert_eq!(mapped(json!(1.0), json!(2)), mapped(json!(1.0), json!(2.0)));
+    // Only there: a `mapArt` or a `surface` anywhere else is a setting like any other.
+    let nested = |surface: serde_json::Value| fx("threeD.classicExtrude", json!({"extra": {"mapArt": [{"surface": surface}]}}));
+    assert_eq!(nested(json!(1)), nested(json!(1.0)));
+    let deeper = |surface: serde_json::Value| fx("threeD.classicExtrude", json!({"mapArt": [{"surface": 1, "extra": {"surface": surface}}]}));
+    assert_eq!(deeper(json!(1)), deeper(json!(1.0)));
+    // Hidden and shown differ as effects and have the same settings.
+    let hidden = Effect { visible: false, ..feather(json!(5.0)) };
+    assert_ne!(hidden, feather(json!(5)));
+    assert!(hidden.same_settings(&feather(json!(5))) && !hidden.same_settings(&feather(json!(6))));
+}
+
+/// A fill whose own effect is stored in the other number form is still the same fill: the row is
+/// shared, as is the object's effect.
+#[test]
+fn rows_with_effects_in_another_number_form_are_shared() {
+    let feather = |radius: serde_json::Value| Effect { id: "stylize.feather".into(), params: serde_json::json!({ "radius": radius }), visible: true };
+    let fill =
+        |radius: serde_json::Value| AppearanceItem::Fill(FillLayer { effects: vec![feather(radius)], ..FillLayer::new(Paint::solid(Color::WHITE)) });
+    let a = Appearance { items: vec![fill(5.0.into())], effects: vec![feather(8.0.into())], ..Appearance::default() };
+    let b = Appearance { items: vec![fill(5.into())], effects: vec![feather(8.into())], ..Appearance::default() };
+    let shared = SharedStack::of(&[&a, &b]);
+    assert_eq!((shared.items, shared.effects), (vec![vec![0, 0]], vec![vec![0, 0]]));
+    let c = Appearance { items: vec![fill(5.5.into())], effects: vec![feather(8.5.into())], ..Appearance::default() };
+    let shared = SharedStack::of(&[&a, &c]);
+    assert!(shared.items.is_empty() && shared.effects.is_empty(), "other values are other rows");
 }
 
 /// Matches keep their stacking order: two equal rows in the opposite order match once.

@@ -21,10 +21,13 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
-use craft_geom::{BezPath, Point, Rect};
+use craft_geom::curvature::{CombTooth, MAX_COMB_TEETH, comb_closes, curvature_comb};
+use craft_geom::{BezPath, Point, Rect, SubPath};
 use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
+use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::printtiling;
 use vectorcraft_engine::font_metric_guides::{GuideSettings, MetricGuides};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
@@ -34,6 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -200,6 +204,7 @@ pub(crate) struct WindowMemos {
     hidden_chars: HiddenChars,
     spelling: SpellingMarks,
     selection_marks: Option<super::selection::SelectionMarks>,
+    object_centers: Option<super::selection::ObjectCenters>,
 }
 
 impl WindowMemos {
@@ -209,6 +214,7 @@ impl WindowMemos {
         swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
         swap(&mut self.spelling, &mut canvas.spelling);
         swap(&mut self.selection_marks, &mut canvas.selection_marks);
+        swap(&mut self.object_centers, &mut canvas.object_centers);
     }
 }
 
@@ -311,10 +317,10 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
     let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
     if guides_gate {
         m.metric_guides = metric_guides(app, view, win);
-    } else if let Some(hidden) = app.canvas.metric_guides.take()
-        && hidden.error.is_some_and(|error| error == app.ui.status)
-    {
-        app.status("");
+    } else {
+        app.canvas.metric_guides = None;
+        let doc = app.session.documents().get(win.0).map(|st| st.uid);
+        keep_guide_errors(app, |told| Some(told.doc) != doc);
     }
     let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
@@ -357,11 +363,41 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let trim = vectorcraft_render::effects::stroke::trim_key();
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
-            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            super::raster::plugin_key(&mut app.canvas.plugin_keys, &app.session, st),
+            vectorcraft_text::shared_layout_inputs(),
+        ];
+        let key = (key, stamp, inputs);
+        let first_paper = first_paper(&app.session, &st.doc);
+        let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
+            let reads = reads_revision();
+            // A process-wide change only prompts a comparison of this document's held reads.
+            if reads != kept.checked_reads && printtiling::held_reads(&app.session, &st.doc) != kept.placed_reads {
+                return None;
+            }
+            kept.checked_reads = reads;
+            Some(Arc::clone(pages))
+        });
+        let pages = kept.unwrap_or_else(|| {
+            // Sample before scanning so changes during a scan still prompt a later comparison.
+            let mut checked_reads = reads_revision();
+            let placed_reads = printtiling::held_reads(&app.session, &st.doc);
+            let result = printtiling::pages(&app.session, &st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
-            result.unwrap_or_default()
+            let after = reads_revision();
+            if after != checked_reads {
+                if printtiling::held_reads(&app.session, &st.doc) == placed_reads {
+                    checked_reads = after;
+                } else if let Some(ctx) = &app.ui_ctx {
+                    // The layout may have missed the new read. Keep the earlier snapshot for the retry.
+                    ctx.request_repaint();
+                }
+            }
+            let pages = Arc::new(result.unwrap_or_default());
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, first_paper, checked_reads, placed_reads }, Arc::clone(&pages)));
+            pages
         });
         if ppd.is_some()
             && let Some(ctx) = &app.ui_ctx
@@ -389,21 +425,8 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
             st.doc.slice_layout(|_| st.plugin_effects.view(reach))
         });
-        // A single explicit slice needs only one membership check. For multiple slices, index the
-        // selection once rather than scanning it separately for each slice (auto slices have no id).
-        let selected = layout
-            .iter()
-            .filter_map(|a| a.id)
-            .nth(1)
-            .is_some()
-            .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
-        // A targeted layer's slice is selected alone, not the slices of the art its target selects.
-        let targeted = app.session.targeted_layer_slice();
-        let is_selected = |id| match (targeted, &selected) {
-            (Some(layer), _) => id == layer,
-            (None, Some(ids)) => ids.contains(&id),
-            (None, None) => st.selection.slices.contains(&id) || st.selection.objects.contains(&id),
-        };
+        let selected: HashSet<NodeId> =
+            if layout.iter().any(|a| a.id.is_some()) { st.selected_slice_ids().into_iter().collect() } else { HashSet::new() };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -415,7 +438,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(is_selected) {
+            if a.id.is_some_and(|id| selected.contains(&id)) {
                 m.slice_selected.push(a.number);
             }
         }
@@ -501,31 +524,57 @@ fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<M
     let Some(st) = app.session.documents().get(win.0) else { return Vec::new() };
     let settings = crate::font_studio::guide_settings(&app.ui, st);
     let doc = (st.uid, st.revision);
-    let mut news = None;
-    let mut clear_error = false;
-    let kept = app.canvas.metric_guides.take().filter(|kept| kept.doc.0 == st.uid);
-    let kept = match kept {
+    let kept = match app.canvas.metric_guides.take() {
         Some(kept) if kept.doc == doc && kept.settings == settings => kept,
-        before => {
+        _ => {
             let (guides, error) = match MetricGuides::of(&st.doc, settings.clone()) {
                 Ok(guides) => (guides, None),
                 Err(error) => (MetricGuides::default(), Some(error)),
             };
-            clear_error = error.is_none() && before.as_ref().and_then(|before| before.error.as_deref()) == Some(app.ui.status.as_str());
-            if before.is_none_or(|before| before.error != error) {
-                news.clone_from(&error);
-            }
             crate::MetricGuidesCache { doc, settings: settings.map(GuideSettings::into_owned), guides: Arc::new(guides), error }
         }
     };
     let shown = guides_in_view(&kept.guides, &st.doc, view, active);
+    let error = kept.error.clone();
     app.canvas.metric_guides = Some(kept);
-    if let Some(error) = news {
-        app.status(error);
-    } else if clear_error {
-        app.status("");
+    let Some(message) = error else {
+        keep_guide_errors(app, |told| told.doc != doc.0);
+        return shown;
+    };
+    if let Some(told) = app.canvas.guide_errors.iter_mut().find(|told| told.doc == doc.0 && told.message == message) {
+        told.current = true;
+    } else {
+        app.canvas.guide_errors.retain(|told| told.doc != doc.0);
+        app.status(message.clone());
+        app.canvas.guide_errors.push(crate::caches::GuideError { doc: doc.0, message, sets: app.ui.status_sets, current: true });
     }
     shown
+}
+
+/// Keeps the reasons [`metric_guides`] gave that `keep` accepts. When the status bar shows one of the others, it gives the
+/// last reason that is kept instead, or nothing. A newer message stays, also one with the same text.
+fn keep_guide_errors(app: &mut VectorcraftApp, mut keep: impl FnMut(&mut crate::caches::GuideError) -> bool) {
+    let ui = &app.ui;
+    let mut shown = false;
+    app.canvas.guide_errors.retain_mut(|told| {
+        let kept = keep(told);
+        shown |= !kept && told.sets == ui.status_sets && told.message == ui.status;
+        kept
+    });
+    if !shown {
+        return;
+    }
+    let next = app.canvas.guide_errors.last().map(|told| told.message.clone()).unwrap_or_default();
+    app.status(next);
+    if let Some(told) = app.canvas.guide_errors.last_mut() {
+        told.sets = app.ui.status_sets;
+    }
+}
+
+/// After every canvas of a pass: a reason goes when none of them asked for the guides of its document, which was
+/// closed or is no longer shown. When it is shown again, the status bar gives the reason again.
+pub(crate) fn end_guide_error(app: &mut VectorcraftApp) {
+    keep_guide_errors(app, |told| std::mem::take(&mut told.current));
 }
 
 /// The guides of the glyph artboards of `doc` in view, the baseline of each artboard first. The names of those on the
@@ -1263,16 +1312,47 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
 /// Teeth View → Show Curvature Comb draws on each segment.
 const COMB_SAMPLES: usize = 16;
 /// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
-/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+/// 100 screen points has teeth 20 screen points long at any zoom, before [`limited_tooth`].
+/// VectorCraft's own value.
 const COMB_SCALE: f64 = 2000.0;
+/// The length in screen points that no tooth passes.
+const COMB_LONGEST: f64 = 60.0;
+/// The same limit as a share of the longer side of the subpath's bounds.
+const COMB_LONGEST_SHARE: f64 = 0.15;
+
+/// The length of a tooth that the curvature alone would make `length` long, where no tooth passes
+/// `longest`: unchanged up to a third of `longest`, then nearer and nearer to `longest`, so a
+/// tighter bend still has a longer tooth.
+fn limited_tooth(length: f64, longest: f64) -> f64 {
+    let knee = longest / 3.0;
+    if length <= knee {
+        return length;
+    }
+    let room = longest - knee;
+    knee + room / (1.0 + room / (length - knee))
+}
+
+/// Shortens `teeth`, the comb of `sp`, to [`limited_tooth`] at `zoom`, so that they do not cover a
+/// path that is small on screen. The bounds are the box round the subpath's anchors and handles,
+/// which the anchor list keeps. They are the document's, so turning the canvas keeps the lengths.
+fn limit_comb(sp: &SubPath, teeth: &mut [CombTooth], zoom: f64) {
+    let Some(bounds) = sp.anchors.control_bounds() else { return };
+    let longest = COMB_LONGEST.min(COMB_LONGEST_SHARE * bounds.width().max(bounds.height()) * zoom);
+    for t in teeth {
+        let tooth = t.tip - t.at;
+        let length = tooth.hypot() * zoom;
+        if length > 0.0 {
+            t.tip = t.at + tooth * (limited_tooth(length, longest) / length);
+        }
+    }
+}
 
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
-/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
-/// and a line through the teeth's tips, in the path's layer color. At most
-/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// tooth along the normal at evenly spaced points of every segment, longer where the curvature is
+/// greater ([`COMB_SCALE`], [`limit_comb`]), and a line through the teeth's tips, in the path's
+/// layer color. At most [`MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];
@@ -1299,7 +1379,8 @@ pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64
     for (sp, color) in chosen {
         let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
         let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
-        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        limit_comb(sp, &mut teeth, zoom);
         let mut envelope = BezPath::new();
         for t in &teeth {
             o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });

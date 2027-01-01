@@ -15,6 +15,7 @@ use crate::{Services, VectorcraftApp, dialogs};
 
 pub(crate) mod export;
 mod open;
+pub(crate) mod own_file;
 mod read_only_save;
 pub(crate) mod save;
 
@@ -23,8 +24,8 @@ mod tests_read_only_save;
 
 pub use export::{EXPORT_CANCELLED, cancel_exports, export, export_for_screens, export_pdf, hide_exports, reveal, save_command_output};
 pub(crate) use export::{
-    EXPORT_SELECTION, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file, save_command_output_named,
-    selection_path, take_selection,
+    EXPORT_SELECTION, can_reveal, export_files, exported_with_notes, file_url, open_in_app, open_original, reveal_path, run_to_file,
+    save_command_output_named, selection_path, take_selection,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use open::open_unasked;
@@ -34,14 +35,15 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes, read_for_open};
-pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
 pub(crate) use open::{
-    being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened, opened_after_notice,
-    report_opened, show_opened,
+    activate_saved_meanwhile, being_opened, being_read, document_index_for_path, import_bytes, import_presets, open_notes, open_with_on, opened,
+    opened_after_notice, report_opened, show_opened, wait_for_save_of,
 };
+pub(crate) use open::{add_session_fonts, caller_notes_recent, read_other, show_open};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use open::{install_listed_archive, plugin_exts};
+pub(crate) use open::{open_document_on_disk, open_document_on_disk_then, open_document_then};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;
@@ -165,6 +167,49 @@ mod tests {
         assert!(app.ui.status.starts_with(&notice) && app.ui.status.ends_with(&opened_with_notes(2, layers)), "{}", app.ui.status);
         assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), vec![layers.clone(), page.clone()])));
         assert!(open_dialogs(&app).is_empty());
+    }
+
+    /// An image opened by its path, as a template, from a drop, or from the hosting page keeps its file buffer.
+    #[test]
+    fn an_opened_image_keeps_the_buffer_its_file_was_read_into() {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbImage::from_pixel(4, 4, image::Rgb([90, 20, 200])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        // Cloning the PNG gives each case a buffer with no spare room.
+        let png = png.into_inner();
+        let (mut app, _) = app();
+        let read_at = Rc::new(std::cell::Cell::new(std::ptr::null()));
+        let (file, at) = (png.clone(), read_at.clone());
+        app.services.read = Some(Box::new(move |_: &str| {
+            let bytes = file.clone();
+            at.set(bytes.as_ptr());
+            Ok(bytes)
+        }));
+        let image_at = |app: &VectorcraftApp| {
+            let images = &app.session.doc().unwrap().doc.images;
+            assert_eq!(images.len(), 1);
+            images.values().next().unwrap().bytes.as_ptr()
+        };
+        open_path(&mut app, "/art/dot.png").unwrap();
+        assert_eq!(image_at(&app), read_at.get(), "opened by its path");
+        new_from_template(&mut app, Some("/art/dot.png".into())).unwrap();
+        assert_eq!(image_at(&app), read_at.get(), "opened as a template");
+        let dropped = crate::services::Inbox::default();
+        app.services.inbox = Some(dropped.clone());
+        let file = png.clone();
+        let dropped_at = file.as_ptr();
+        dropped.lock().unwrap().push(("dropped.png".into(), file));
+        app.drain_inbox();
+        assert_eq!(app.session.documents().len(), 3);
+        assert_eq!(image_at(&app), dropped_at, "received from a drop");
+
+        let page = crate::services::Inbox::default();
+        app.services.page_inbox = Some(page.clone());
+        let sent = png.clone();
+        let sent_at = sent.as_ptr();
+        page.lock().unwrap().push(("sent.png".into(), sent));
+        app.drain_inbox();
+        assert_eq!(app.session.documents().len(), 4);
+        assert_eq!(image_at(&app), sent_at, "sent by the hosting page");
     }
 
     /// File › New from Template… shows the notes of the file it opens, as File › Open does.
@@ -300,11 +345,58 @@ mod tests {
         assert!(app.told.0.is_empty());
     }
 
+    /// The functions that hand a file to another app refuse automation themselves, for callers without a check of their own.
+    #[test]
+    fn a_file_is_handed_to_another_app_only_for_a_person() {
+        let handed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let service = || {
+            let handed = handed.clone();
+            Some(Box::new(move |path: &str| {
+                handed.borrow_mut().push(path.to_string());
+                Ok(())
+            }) as crate::services::RevealFn)
+        };
+        let services = crate::Services { reveal: service(), open_file: service(), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        for hand in [super::reveal_path, super::open_in_app, super::open_original] {
+            app.ui.answering_control = true;
+            let error = hand(&mut app, "Templates Folder", "/art/a.png").unwrap_err();
+            assert!(error.contains("only the person at the keyboard"), "{error}");
+            assert!(handed.borrow().is_empty());
+            app.ui.answering_control = false;
+            hand(&mut app, "Templates Folder", "/art/a.png").unwrap();
+            assert_eq!(handed.take(), ["/art/a.png"]);
+        }
+
+        let photocraft = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let opened = photocraft.clone();
+        app.session.prefs.edit_original_system_defaults = false;
+        app.services.open_in_photocraft = Some(Box::new(move |path| {
+            opened.borrow_mut().push(path.to_string());
+            Ok(true)
+        }));
+        app.ui.answering_control = true;
+        let error = super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap_err();
+        assert!(error.contains("only the person at the keyboard"), "{error}");
+        assert!(photocraft.borrow().is_empty());
+        app.ui.answering_control = false;
+        super::open_original(&mut app, "Edit Original", "/art/a.png").unwrap();
+        assert_eq!(photocraft.take(), ["/art/a.png"]);
+        assert!(handed.borrow().is_empty());
+    }
+
     #[test]
     fn written_files_open_as_file_urls() {
         let url = super::file_url("/tmp/My Art #1.pdf");
         assert!(url.starts_with("file:///") && url.ends_with("/tmp/My%20Art%20%231.pdf"), "{url}");
         assert!(!url.contains('\\'), "{url}");
+    }
+
+    /// Outside Windows a `\` is a character of a file's name, so the URL names that file.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_backslash_in_a_name_stays_in_the_file_url() {
+        assert_eq!(super::file_url("/tmp/a\\b.svg"), "file:///tmp/a%5Cb.svg");
     }
 
     /// Open Recent entries saved with no resolved paths (preferences from before they were kept) are

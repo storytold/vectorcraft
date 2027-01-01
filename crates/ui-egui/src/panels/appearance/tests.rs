@@ -14,6 +14,116 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
 }
 
+/// The inline editor's rows show a number stored as text, and a switch stored as a number, as the effect
+/// draws them.
+#[test]
+fn the_inline_editor_shows_the_values_that_the_effect_draws_with() {
+    let app = app_with_a_selected_rectangle();
+    let shown = |id: &str, params: Value, row: &str| {
+        let e = Effect { id: id.into(), params, visible: true };
+        let values = editor_params(&e);
+        let rows = editor_rows(&app, &e, &values);
+        crate::dialogs::form::json_of(&rows, &fields_of(&rows, &values))[row].clone()
+    };
+    let radii = [json!({"radius": "8 pt"}), json!({"radius": 8.0})].map(|params| shown("blur.gaussian", params, "radius"));
+    assert_eq!(radii, [json!(8), json!(8)]);
+    let own_ppi = json!({"useDocumentResolution": 0, "resolution": "300"});
+    let presets = [json!({"useDocumentResolution": 1}), json!({"useDocumentResolution": true}), own_ppi]
+        .map(|params| shown(vectorcraft_effects::RASTERIZE, params, "resolutionPreset"));
+    assert_eq!(presets, ["document", "document", "300"].map(Value::from));
+}
+
+/// The row of a new Outline Stroke, Scribble or Convert to Shape edits `onArt` for a path, and for two
+/// paths that differ in their fill. With a group, whose effect doesn't take the option, the row leaves
+/// it out.
+#[test]
+fn the_on_art_row_shows_where_every_selected_object_takes_it() {
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        check_on_art_row(effect);
+    }
+}
+
+fn check_on_art_row(effect: &str) {
+    let mut app = app_with_a_selected_rectangle();
+    let path = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let other = rect(&mut app, 60);
+    app.run("paint.setFill", json!({"ids": [other], "color": "#ff0000"})).unwrap();
+    let member = rect(&mut app, 90);
+    let group = app.run("object.group", json!({"ids": [member]})).unwrap()["id"].clone();
+    app.run("effect.apply", json!({"ids": [path, other, group], "effect": effect, "item": null})).unwrap();
+    for (ids, shown) in [(json!([path]), true), (json!([path, other]), true), (json!([path, group]), false)] {
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mix = mixed(&app);
+        assert_eq!(mix.is_some(), ids.as_array().unwrap().len() > 1, "{ids}");
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        let rows = editor_rows(&app, &e, &row_values(&app, mix.as_ref(), None, 0, &e));
+        assert_eq!(rows.iter().filter(|row| row.key == "onArt").count(), usize::from(shown), "{effect} {ids}");
+    }
+}
+
+/// The row leaves `onArt` out for a compound clipping path without its mark, as read from a file: the first member of
+/// its clip group.
+#[test]
+fn the_on_art_row_is_left_out_for_an_unmarked_compound_clipping_path() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let rect =
+        |app: &mut VectorcraftApp, x: i32| app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let second = rect(&mut app, 30);
+    app.run("select.set", json!({"ids": [first, second]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"ids": [compound], "effect": "path.outlineStroke", "item": null})).unwrap();
+    let above = rect(&mut app, 10);
+    let group = NodeId(app.run("object.group", json!({"ids": [compound, above]})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [compound]})).unwrap();
+    let option = |app: &VectorcraftApp| {
+        let n = node(app);
+        assert_eq!(n.id.0, compound);
+        row_values(app, None, None, 0, &n.appearance.effects[0]).get("onArt").cloned()
+    };
+    assert_eq!(option(&app), Some(json!(true)));
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    // A file can store the option as a number.
+    doc.node_mut(NodeId(compound)).unwrap().appearance.effects[0].params["onArt"] = json!(1);
+    assert_eq!(option(&app), Some(json!(true)));
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("a group") };
+    *clip = true;
+    assert_eq!(option(&app), None);
+}
+
+/// The checkbox shows off for an effect that stores no `onArt`, and turns the option on and off again.
+/// Two paths, one without the option and one with it off, share the row.
+#[test]
+fn the_on_art_checkbox_edits_an_effect_that_stores_no_option() {
+    let label = "Apply to Fills and Strokes";
+    for effect in ["path.outlineStroke", "stylize.scribble", "convertToShape.ellipse"] {
+        let mut app = app_with_a_selected_rectangle();
+        let path = node(&app).id;
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("effect.apply", json!({"ids": [path.0], "effect": effect, "item": null, "defaultOnArt": false})).unwrap();
+        app.run("effect.apply", json!({"ids": [other], "effect": effect, "item": null, "params": {"onArt": false}})).unwrap();
+        let option = |app: &VectorcraftApp, id: NodeId| {
+            let doc = &app.session.active().unwrap().doc;
+            doc.node(id).unwrap().appearance.effects[0].params.get("onArt").cloned()
+        };
+        assert_eq!(option(&app, path), None, "{effect}");
+        app.run("select.set", json!({"ids": [path.0, other]})).unwrap();
+        let e = app.session.appearance_selection().next().unwrap().appearance.effects[0].clone();
+        assert_eq!(row_values(&app, mixed(&app).as_ref(), None, 0, &e).get("onArt"), Some(&json!(false)), "{effect}");
+
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+        let mut panel = Panel::new(app, show);
+        for on in [true, false] {
+            panel.click(label);
+            assert_eq!(option(&panel.app(), path), Some(json!(on)), "{effect}");
+        }
+    }
+}
+
 #[test]
 fn activating_shared_contents_selects_members_of_both_groups() {
     let mut app = app_with_a_selected_rectangle();
@@ -940,6 +1050,26 @@ fn a_style_picked_for_a_shared_warp_row_changes_each_object_s_warp() {
     assert_eq!(undo_steps(&panel.app()), undo + 1, "one undo step");
 }
 
+/// The stacking order that a Transform row of two objects compares a picked one with is the order both store.
+#[test]
+fn the_stored_stacking_order_of_a_shared_transform_row_is_the_one_both_objects_have() {
+    for (other, stored) in [(Some("below"), Some("below")), (Some("above"), None), (None, None)] {
+        let mut app = app_with_a_selected_rectangle();
+        let a = node(&app).id.0;
+        let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        for (id, order) in [(a, Some("below")), (b, other)] {
+            let mut given = json!({"copies": 2, "moveH": 10});
+            if let Some(order) = order {
+                given["stackOrder"] = json!(order);
+            }
+            app.run("effect.apply", json!({"ids": [id], "effect": "distort.transform", "item": null, "params": given})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let target = aligned(&app, json!({"item": null, "index": 0}));
+        assert_eq!(stored_stack_order(&app, &target, 0).as_deref(), stored, "{other:?}");
+    }
+}
+
 /// A Rasterize effect's editor shows the resolution the effect has as its dialog does, as the preset that names it, and
 /// a preset picked there sets the effect's resolution, or has it use the document's.
 #[test]
@@ -1134,7 +1264,7 @@ fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
         let shown = fields_of(&rows, &values);
         let mut filled = shown.clone();
         craft::ui::patterns::form_dialogs::open_fields(&rows, &mut filled);
-        assert_eq!(editor_edit(&e.id, &rows, &shown, &filled), (serde_json::Map::new(), None), "{}", e.id);
+        assert_eq!(editor_edit(&e.id, &rows, &shown, &filled, None), (serde_json::Map::new(), None), "{}", e.id);
     }
 }
 

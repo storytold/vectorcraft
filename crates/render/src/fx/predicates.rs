@@ -120,7 +120,7 @@ pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
 }
 
 /// Is `n` a group or layer that draws its members as they are, with no effects of its own but raster
-/// effects painted around them, such as a drop shadow? One with a fill or stroke that paints, or with
+/// effects painted around them, such as a drop shadow? One with a fill or stroke that draws, or with
 /// a geometry, Pathfinder or 3D effect, draws the art that [`effects::evaluate_container`] makes of
 /// its members.
 fn paints_around_members(n: &Node) -> bool {
@@ -129,7 +129,7 @@ fn paints_around_members(n: &Node) -> bool {
         && !effects::has_pathfinder(n)
         && !effects::has_geometry(&n.appearance.effects)
         && !has_non_container_art_fx(n)
-        && !n.appearance.items.iter().any(effects::paints)
+        && !n.appearance.items.iter().any(effects::draws)
 }
 
 /// Does this node need the effects path (a path or compound path with visible effects)?
@@ -141,6 +141,32 @@ pub(crate) fn has_fx(n: &Node) -> bool {
         || n.appearance.items.iter().any(|i| match i {
             AppearanceItem::Fill(f) => visible(&f.effects),
             AppearanceItem::Stroke(s) => visible(&s.effects),
+        })
+}
+
+/// Does a node's own appearance draw effects that count against the frame's limit?
+pub(crate) fn has_drawn_fx(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        return has_object_fx(n);
+    }
+    let reshapes = |e: &Effect| {
+        e.visible
+            && ((effects::is_geometry(&e.id) && effects::transform_translation(e).is_none_or(|(by, copies)| by != Vec2::ZERO || copies != 0))
+                || effects::is_adjustment(&e.id)
+                || effects::is_three_d(&e.id))
+    };
+    let draws = |fx: &[Effect]| {
+        fx.iter().any(reshapes)
+            || (fx.iter().any(|e| e.visible && effects::is_raster(&e.id))
+                && effects::raster_effects_of(fx, n.id.0).iter().any(|fx| effects::changes_pixels(fx) || effects::paints_with_mode(fx)))
+    };
+    draws(&n.appearance.effects)
+        || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_pathfinder(n)
+        || n.appearance.items.iter().any(|i| {
+            !i.effects().is_empty() && effects::draws(i) && (i.opacity() > 0.0 || effects::item_paints_without_input(i)) && draws(i.effects())
         })
 }
 
@@ -161,7 +187,7 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
 /// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
 /// strokes, other than the one by which Document Setup › Don't Fill Open Paths leaves open subpaths
 /// out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
-pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+pub fn keeps_undrawn(n: &Node) -> bool {
     use vectorcraft_doc::open_fills::is_part_effect;
     n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)
@@ -199,13 +225,20 @@ pub(crate) fn draws_type_rows(n: &Node) -> bool {
     outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::has_vector_bevel(n) && !effects::addons::halftone::has_halftone(n)
 }
 
+/// Does a drawing with the view and edge smoothing `grid` put the outlines of `n` on whole pixels, when
+/// they are those of type ([`draws_type_rows`])?
+pub(crate) fn snaps_type_rows(n: &Node, grid: (Affine, crate::AntiAlias)) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    draws_type_rows(n) && crate::frame::text_snap(grid, t).is_some_and(|xf| vectorcraft_text::snaps_to_pixels(t, xf))
+}
+
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
 /// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
 /// Type paints those below its characters on one path of its outline, the lowest piece of its art
-/// unless its frame or path paints under it.
+/// unless its frame or path paints under it or its Vector Bevel makes other art.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
     if effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
@@ -215,7 +248,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
-    let under_type = outlined_for_rows(n) && !effects::has_painted_type_frame(n);
+    let under_type = draws_type_rows(n) && !effects::has_painted_type_frame(n);
     let lowest = if under_type { n.appearance.contents_at() } else { 0 };
     on_path
         || n.appearance.items.iter().take(rows).skip(lowest).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
@@ -232,7 +265,7 @@ pub(super) fn is_container(n: &Node) -> bool {
 /// their evaluated outlines ([`effects::evaluate_container`]).
 pub(super) fn evaluates_live(n: &Node) -> bool {
     use vectorcraft_doc::live::{is_live, subtree_has_live};
-    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::paints);
+    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::draws);
     is_live(n) || (is_container(n) && to_members && !effects::has_pathfinder(n) && subtree_has_live(n))
 }
 
@@ -266,10 +299,11 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 /// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
 /// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
 /// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
-/// the miter limit around the strokes in its art. The image has room for the letters it draws on whole
-/// pixels ([`effects::with_letters_room`]).
+/// the miter limit around the strokes in its art. Brush art is measured as it is made, without the room
+/// that culling leaves for that of an instance, and that of an object at 0% opacity adds nothing. The
+/// image has room for the letters it draws on whole pixels ([`effects::with_letters_room`]).
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let drawn = drawn_bounds(&symbols.unmeasured(), n);
+    let drawn = crate::brush_fx::without_brush_art(|| drawn_bounds(&symbols.unmeasured(), n));
     let b = craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))?;
     Some(effects::with_letters_room(symbols, n, b, &ViewItems::leave_out))
 }

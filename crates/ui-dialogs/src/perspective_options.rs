@@ -1,6 +1,7 @@
 //! Perspective Grid Options (double-click the Perspective Grid tool): whether the Plane Switching
 //! Widget shows and which corner of the window it sits in, and what Automatic Plane Positioning
 //! takes a point from. OK runs `perspective.widget.options` (the options live in the preferences).
+//! Reset puts the defaults back in the fields.
 //!
 //! Fields: `show` (bool), `position` (`topLeft`, `topRight`, `bottomLeft`, `bottomRight`),
 //! `anchorPoint` (bool) and `gridlineIntersection` (bool).
@@ -8,10 +9,11 @@
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Value, json};
-use vectorcraft_tools::distort::perspective::widget::WidgetCorner;
+use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetOptions};
 
 use super::form;
 use super::host::{HeldOk, open_held};
+use super::tool_options::ToolRows;
 use crate::VectorcraftApp;
 
 /// The dialog kind of Perspective Grid Options.
@@ -22,7 +24,7 @@ const CMD: &str = "perspective.widget.options";
 
 /// The dialog's rows; the position row is off while the widget is hidden.
 fn params() -> Vec<Param> {
-    let corners = WidgetCorner::ALL.iter().map(|c| (c.id().to_string(), c.label().into())).collect();
+    let corners = WidgetCorner::ALL.iter().map(|c| (c.id().to_string(), tl!(c.label()).into())).collect();
     vec![
         Param::new("show", tl!("Show Active Plane Widget"), ParamKind::bool(true)),
         Param::new("position", tl!("Widget Position:"), ParamKind::choice(corners, None)).enabled_when("show", true),
@@ -32,8 +34,23 @@ fn params() -> Vec<Param> {
     ]
 }
 
+/// `options` as the rows `params` hold them.
+fn fields_of(params: &[Param], options: &WidgetOptions) -> DialogFields {
+    json!(options).as_object().map(|options| form::fields_of(params, options)).unwrap_or_default()
+}
+
+/// The option rows of the Perspective Grid tool with their current values. The headings stay in a panel section, because
+/// the last two rows take their meaning from the one above them.
+pub fn rows(app: &VectorcraftApp) -> ToolRows {
+    let params = params();
+    let fields = fields_of(&params, &app.session().prefs.perspective_widget);
+    ToolRows::new(params, fields, |app, _, values| app.run(CMD, Value::Object(values)).map(|_| ())).with_headings()
+}
+
 fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
-    ParamDialog::new(KIND, tl!("Perspective Grid Options"), params()).values(Bind::bound(fields))
+    let rows = params();
+    let defaults = fields_of(&rows, &WidgetOptions::default());
+    ParamDialog::new(KIND, tl!("Perspective Grid Options"), rows).values(Bind::bound(fields)).reset_to(defaults).reset_button(true)
 }
 
 /// Open the dialog with the current options.

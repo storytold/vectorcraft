@@ -49,4 +49,6 @@ jobs:
       lint-command: cargo xtask ci checks
       unreached-rs-allow: |
         **/fixtures/**
+        crates/*/fuzz/fuzz_targets/**
         crates/plugins/example-panel/**
+        packaging/stage-rustc.rs

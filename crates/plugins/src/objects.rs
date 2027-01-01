@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::cmyk::oversized_tiff;
+use vectorcraft_doc::open_fills::is_open_row;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
     SymbolBoxes, TextKind, TextObject,
@@ -145,7 +146,8 @@ fn rule_name(r: FillRule) -> &'static str {
     }
 }
 
-fn rect_json(r: Option<Rect>) -> Value {
+/// Returns the box as `[left, top, right, bottom]`, or `null` when there is no box.
+pub(crate) fn rect_json(r: Option<Rect>) -> Value {
     r.map_or(Value::Null, |r| json!([r.x0, r.y0, r.x1, r.y1]))
 }
 
@@ -170,9 +172,10 @@ pub fn geometry(n: &Node) -> Option<(PathData, FillRule, bool)> {
 
 /// The fills and strokes of appearance `ap` as plug-ins see them, each in paint order: a fill is
 /// its paint, a stroke `{paint, width, join, cap, miterLimit}`. Filters and live effects are given
-/// the same.
+/// the same. A row that only holds open subpaths ([`is_open_row`]) is no fill of the object.
 pub(crate) fn paint_lists(ap: &Appearance) -> (Vec<Value>, Vec<Value>) {
-    let fills = ap.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(paint_json(&f.paint)) } else { None }).collect();
+    let fills = ap.items.iter().filter(|i| !is_open_row(i));
+    let fills = fills.filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(paint_json(&f.paint)) } else { None }).collect();
     let stroke = |s: &StrokeLayer| json!({"paint": paint_json(&s.paint), "width": s.width, "join": join_name(s.join), "cap": cap_name(s.cap), "miterLimit": s.miter_limit});
     let strokes = ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(stroke(s)) } else { None }).collect();
     (fills, strokes)
@@ -602,10 +605,9 @@ fn rgba_pixels(b: &ImageBlob, (w, h): (u32, u32), own: Option<&mut Vec<ProfileId
     if cmyk {
         return cmyk_rgba(b, w, h, icc);
     }
-    let mut opts = craft_image_codecs::DecodeOptions::default();
     // The decoder's own buffers besides the RGBA it gives.
-    opts.limits.max_alloc = 64 << 20;
-    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &opts).ok()?;
+    let limits = craft_image_codecs::Limits { max_alloc: 64 << 20, ..Default::default() };
+    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &limits).ok()?;
     (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
@@ -755,7 +757,7 @@ pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
             g.angle = g.angle.rem_euclid(360.0);
             g.gradient.repeats = g.gradient.repeat_count();
             let no_focal = matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond);
-            if let Some(geom) = &mut g.geom {
+            for geom in [g.geom.as_mut(), g.shape.as_mut()].into_iter().flatten() {
                 check_point(geom.start, at)?;
                 check_point(geom.end, at)?;
                 if let Some(f) = geom.focal {

@@ -75,6 +75,35 @@ fn type_redraws_when_its_font_becomes_available() {
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+/// The copies of a scatter brush are as far apart as the type in it is wide, also after the font of
+/// that type becomes available.
+#[test]
+fn brush_copies_of_type_are_spaced_again_when_its_font_becomes_available() {
+    use craft_geom::shapes;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Copies Serif 4";
+    let style = CharStyle { size: 30.0, font_family: FAMILY.into(), ..Default::default() };
+    let art = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Ham", style))));
+    let mut d = Document::new(300.0, 100.0);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Words".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(10.0, 50.0), Point::new(290.0, 50.0)), look);
+    line.appearance.stroke_mut().unwrap().brush = Some("Words".into());
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 300, 100, Affine::IDENTITY, &opts);
+    let before = r.brushes.library_key_now(&d, 1);
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    assert_ne!(r.brushes.library_key_now(&d, 1), before, "rasters made with the brush are made again");
+    let after = r.render(&d, 300, 100, Affine::IDENTITY, &opts).pixels;
+    assert_eq!(after, Renderer::new().render(&d, 300, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
 /// Cached cull bounds measure type again when its font becomes available.
 #[test]
 fn type_bounds_change_when_its_font_becomes_available() {
@@ -325,7 +354,7 @@ fn a_documents_own_composite_font_draws_without_being_registered() {
     );
     let thumbnail = |d: &Document, id| Renderer::new().render_thumbnail(d, id, 64).map(|r| r.pixels);
     assert_eq!(thumbnail(&composite, id), thumbnail(&plain, plain_id), "thumbnail");
-    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view).map(|r| r.pixels);
+    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view, false).map(|r| r.pixels);
     assert_eq!(placed(&composite), placed(&plain), "a placed document's art");
     // A page that places the document, drawn exactly (no bitmap of the placed art).
     let page = |d: &Document, id: NodeId, key: &str| {
@@ -514,6 +543,39 @@ fn symbol_type_redraws_when_its_font_becomes_available() {
     let after = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
     assert_ne!(before, after, "drawn in the font that arrived");
     assert_eq!(after, Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
+/// Feather and Inner Glow on a group clip the type in a symbol instance to the glyphs of a font that
+/// becomes available, whether the type is drawn between pixels or on whole ones.
+#[test]
+fn effects_on_a_group_clip_symbol_type_to_a_font_that_becomes_available() {
+    let _adding = adding_fonts();
+    const FAMILY: &str = "Outline Serif4";
+    let effects = [("stylize.feather", serde_json::json!({"radius": 1})), ("stylize.innerGlow", serde_json::json!({"color": "#ff0000", "blur": 2}))];
+    let mut kept = vec![];
+    for (id, params) in effects {
+        let mut d = Document::new(300.0, 150.0);
+        let style = CharStyle { size: 60.0, font_family: FAMILY.into(), ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(-140.0, 25.0), "Hamburg", style))));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Word".into(), art: Arc::new(text) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Word".into(), xf: Affine::translate((150.3, 75.4)) });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        for anti_alias in [AntiAlias::Art, AntiAlias::Type] {
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias, ..Default::default() };
+            let mut r = Renderer::new();
+            let before = r.render(&d, 300, 150, Affine::IDENTITY, &opts).pixels;
+            kept.push((format!("{id} with {anti_alias:?}"), d.clone(), opts, r, before));
+        }
+    }
+    assert!(vectorcraft_text::FontDb::global().add_font(serif_as(FAMILY)) > 0);
+    for (case, d, opts, r, before) in &mut kept {
+        let after = r.render(d, 300, 150, Affine::IDENTITY, opts).pixels;
+        assert_ne!(*before, after, "{case}: drawn in the font that arrived");
+        assert_eq!(after, Renderer::new().render(d, 300, 150, Affine::IDENTITY, opts).pixels, "{case}: as a new renderer draws it");
+    }
 }
 
 /// Type that a geometry effect outlines redraws in a font that becomes available: the art drawn for

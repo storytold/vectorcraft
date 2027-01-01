@@ -10,6 +10,108 @@ use super::*;
 
 include!("../../tests/support/panels/gradient/tests.rs");
 
+/// Two selected rectangles with ramps of their own, stop 1 selected: the first has [`four_stops`] and the second a red
+/// stop, a faded green one at 20 percent, a yellow one at 50 percent and a blue one.
+fn two_ramps() -> (VectorcraftApp, [NodeId; 2]) {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let first = app.session.active().unwrap().selection.objects[0];
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let second = app.session.active().unwrap().selection.objects[0];
+    let stops = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 0.5, "color": "#ffff00"},
+        {"offset": 1, "color": "#0000ff"},
+    ]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    (app, [first, second])
+}
+
+/// The stops of the gradient fills of `ids`.
+fn ramps_of(app: &VectorcraftApp, ids: [NodeId; 2]) -> [Vec<GradientStop>; 2] {
+    let doc = &app.session.doc().unwrap().doc;
+    ids.map(|id| match doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.gradient.stops.clone(),
+        other => panic!("expected a gradient fill, got {other:?}"),
+    })
+}
+
+/// The stop shown as selected, as the gradient stop popover names it to the Color panel. The ramps of [`two_ramps`]
+/// differ, so the Fill proxy shows "?" and the Color panel's own target names no stop.
+fn shown_stop_target(app: &VectorcraftApp) -> crate::panels::color::Target {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    assert!(matches!(target_now(app), ColorTarget::Paint(None, None)), "the two ramps differ");
+    let index = app.session.shown_stop().expect("a stop is selected");
+    ColorTarget::stop(app, crate::panels::active_paint(app), index)
+}
+
+/// `ramps` with stop 1 of each put at `offset`, after its other stops before that offset.
+fn with_moved_stops(mut ramps: [Vec<GradientStop>; 2], offset: f32) -> [Vec<GradientStop>; 2] {
+    for stops in &mut ramps {
+        let stop = stops.remove(1);
+        let to = stops.iter().filter(|s| s.offset < offset).count();
+        stops.insert(to, GradientStop { offset, ..stop });
+    }
+    ramps
+}
+
+/// While a plug-in run holds the documents, the panel's edits of a freeform point, of the gradient's type and of a paint
+/// that is not a gradient yet are refused, and the refusal shows in the status line.
+#[test]
+fn a_panel_edit_refused_while_a_run_holds_the_documents_shows_its_error() {
+    // Runs `run` with a rectangle of each of `fills` selected.
+    let refused = |what: &str, fills: &[&Value], run: &dyn Fn(&mut VectorcraftApp)| {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            for fill in fills {
+                app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+                app.run("paint.setFill", (*fill).clone()).unwrap();
+            }
+            app.run("select.all", json!({})).unwrap();
+        });
+        let doc = app.session.active().unwrap().doc.clone();
+        app.status("");
+        run(&mut app);
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::PluginBusy.to_string(), "{what}: the refusal shows");
+        assert_eq!(app.session.active().unwrap().doc, doc, "{what}: the document stays");
+    };
+    let freeform = json!({"gradient": {"kind": "freeform"}});
+    for phase in [Live::Dragging, Live::Released] {
+        refused(&format!("{phase:?} opacity"), &[&freeform], &|app| {
+            set_point(app, json!({"index": 0, "opacity": 0.4, "stroke": false}), phase);
+            let sets = app.ui.status_sets;
+            set_point(app, json!({"index": 0, "opacity": 0.5, "stroke": false}), phase);
+            assert_eq!(app.ui.status_sets, sets, "the same refusal again does not write the status line");
+        });
+    }
+    refused("point removal", &[&freeform], &|app| edit_point(app, "paint.freeform.deletePoint", json!({"index": 0})));
+    refused("type", &[&json!({"gradient": {}})], &|app| edit(app, json!({"kind": "radial"}), Live::Released));
+    let (blue, red) = (json!({"color": "#336699"}), json!({"color": "#993333"}));
+    refused("solid fill", &[&blue], &apply_fill_draft);
+    refused("mixed fills", &[&blue, &red], &|app| {
+        assert!(matches!(fill_draft(app), Some(FillDraft::Mixed)));
+        apply_fill_draft(app);
+    });
+}
+
+/// The ramp shown for a selection of different fills is the last gradient without its placement, aspect ratio included.
+#[test]
+fn the_ramp_of_mixed_fills_has_no_aspect_ratio() {
+    let mut app = app(json!({"color": "#336699"}));
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#993333"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut last = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Conic, ..Default::default() });
+    last.pin(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    last.geom.as_mut().unwrap().aspect = -0.5;
+    last.shape = last.own_shape();
+    last.geom = None;
+    app.session.last_gradient = last;
+    let ramp = fill_draft(&app).expect("different fills").ramp(&app);
+    assert_eq!((ramp.gradient.kind, ramp.shape), (GradientKind::Conic, None));
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
@@ -123,13 +225,11 @@ fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
 }
 
 #[test]
-fn dropped_colours_recolour_or_add_an_opaque_stop() {
+fn a_colour_dropped_beside_the_stops_adds_an_opaque_stop() {
     let mut g = Gradient::default();
     g.stops[1].opacity = 0.5;
     let red = Color::rgb(1.0, 0.0, 0.0);
-    let (v, i) = drop_color(&g, Some(1), 0.3, red, None);
-    assert_eq!((v.len(), i, v[1].color, v[1].opacity), (2, 1, red, 1.0));
-    let (v, i) = drop_color(&g, None, 0.3, red, None);
+    let (v, i) = drop_color(&g, 0.3, red, None);
     assert_eq!((v.len(), i, v[1].color, v[1].offset, v[1].opacity), (3, 1, red, 0.3, 1.0));
 }
 
@@ -143,14 +243,36 @@ fn a_swatch_color_on_a_stop_or_a_point_keeps_its_model_in_a_cmyk_document() {
     let orange = Color::rgb8(255, 128, 0);
     app.run("swatch.new", json!({"name": "Screen", "color": "#ff8000", "keepModel": true})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})));
+    assert_eq!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})), Ok(true));
     let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[1].color, orange);
     app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
     app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})));
+    assert_eq!(recolor_selected(&mut app, orange, &json!({"swatch": "Screen"})), Ok(true));
     let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
     assert_eq!(g.freeform.map(|f| f.points[1].color), Some(orange));
+}
+
+/// A swatch color applied to the selected stop or freeform point in the pass where a canvas press committed a
+/// field's preview is written, and the field's own release still finds that commit.
+#[test]
+fn a_swatch_color_is_written_beside_a_preview_the_canvas_press_committed() {
+    let red = Color::rgb8(255, 0, 0);
+    let blue = Color::rgb8(0, 0, 255);
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[1].color, red);
+    assert!(std::mem::take(&mut app.canvas.committed_preview), "the field's release still finds the commit");
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+    app.canvas.committed_preview = true;
+    assert_eq!(recolor_selected(&mut app, blue, &json!({})), Ok(true));
+    let Paint::Gradient(g) = active_paint(&app) else { panic!("a gradient fill") };
+    assert_eq!(g.freeform.map(|f| f.points[1].color), Some(blue));
+    assert!(app.canvas.committed_preview, "the field's release still finds the commit");
 }
 
 /// While the Shape Builder paints with a freeform fill, which lies on no object, the panel shows
@@ -168,7 +290,7 @@ fn the_shape_builders_freeform_fill_is_edited_by_its_stops() {
     assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 0, 0), "the stops edit keeps the supplied stops");
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let orange = Color::rgb8(255, 128, 0);
-    assert!(recolor_selected(&mut app, orange, &json!({})), "the selected stop takes the color");
+    assert_eq!(recolor_selected(&mut app, orange, &json!({})), Ok(true), "the selected stop takes the color");
     let Paint::Gradient(g) = active_paint(&app) else { panic!("the tool's fill is not a gradient") };
     assert_eq!(g.gradient.kind, GradientKind::Freeform);
     assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 0, 0));
@@ -1710,6 +1832,20 @@ fn a_restored_location_stop_is_announced() {
     assert!(!rig.app().ui.gradient_panel.location_restored, "drawing consumes the notification once");
 }
 
+/// A stop lost while the panel was closed is announced when the panel opens: its first pass measures the panel before
+/// it draws it, and the measuring run leaves the notification to the drawing one.
+#[test]
+fn a_stop_lost_with_the_panel_closed_is_announced_when_it_opens() {
+    let app = lost_in_a_joined_preview(four_stops(), 1, moved_and_recolored());
+    assert!(app.ui.gradient_panel.location_lost, "the loss waits for a panel pass");
+    let rig = Rig::new(app);
+    let message = tl!("The stop was changed by another edit. No stop is selected.");
+    let tree = rig.fixture.tree();
+    let said = |key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message);
+    assert!(tree.keys().into_iter().any(said), "the lost stop is announced");
+    assert!(!rig.app().ui.gradient_panel.location_lost, "drawing consumes the notification once");
+}
+
 /// Removing a Location gesture that joined another edit's preview keeps the original selection until that preview
 /// ends: canceling it keeps the original stop, and committing it selects the moved stop.
 #[test]
@@ -1887,6 +2023,27 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
 }
 
+/// While a plug-in run holds the documents, a swatch dropped on a stop or between two is refused: the stops stay and
+/// the refusal shows in the status line.
+#[test]
+fn a_refused_drop_on_the_slider_shows_its_error() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+        app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    });
+    let mut rig = Rig::with(app, with_swatches);
+    let (a, b) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+    for (place, to) in [("on a stop", b), ("between two stops", pos2((a.x + b.x) / 2.0, a.y))] {
+        rig.app().status("");
+        rig.drag(rig.swatch("Drop Red"), to);
+        let status = rig.app().ui.status.clone();
+        assert_eq!(status, busy, "{place}: the refusal shows");
+        assert_eq!(hexes(&rig.app()), ["#ffffff", "#000000"], "{place}: the stops stay");
+    }
+}
+
 /// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
 /// another document it links no stop, even where a swatch there has the same name and another color.
 #[test]
@@ -1971,7 +2128,7 @@ fn a_cmyk_documents_freeform_point_shows_its_printable_color() {
     app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
     app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
     app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
-    assert!(recolor_selected(&mut app, blue, &json!({"swatch": "Vivid Blue"})));
+    assert_eq!(recolor_selected(&mut app, blue, &json!({"swatch": "Vivid Blue"})), Ok(true));
     let mut panel = Panel::new(app, show);
     assert_shown_printable(&mut panel, blue, 1);
     assert_eq!(fill(&panel.app()).freeform.map(|f| f.points[1].color), Some(blue), "the point keeps its color");
@@ -1979,19 +2136,37 @@ fn a_cmyk_documents_freeform_point_shows_its_printable_color() {
 
 #[test]
 fn the_stop_eyedropper_arms_the_eyedropper_for_the_stop() {
+    let dropper = "Eyedropper: click the art to sample the stop's colour";
     let mut app = app(json!({"gradient": {}}));
     app.select_tool("gradient");
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
-    let rig = Rig::new(app);
+    let mut rig = Rig::new(app);
     assert!(rig.fixture.by_label("#FFFFFF").is_some(), "the stop's colour row");
-    stop_eyedropper(&mut rig.app());
+    rig.click(dropper);
     {
         let app = rig.app();
         assert_eq!((app.session.tool_id(), app.session.tool_options()), ("eyedropper", json!({"stop": "gradient", "brushKeyColor": false})));
     }
-    // A second click on the eyedropper while the pick is armed still hands back to the Gradient tool.
-    stop_eyedropper(&mut rig.app());
+    assert_eq!(rig.fixture.tree().toggled_of(rig.target(dropper).node), Some(Mixed::Same(true)));
+    // Clicking the pressed button leaves the stop pick armed.
+    rig.click(dropper);
     assert_eq!(rig.app().session.tool_options()["stop"], "gradient");
+}
+
+#[test]
+fn the_stop_eyedropper_replaces_an_armed_paint_pick() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    arm_eyedropper(&mut app, "paint", None);
+    assert_eq!(app.session.tool_options()["paint"], "selection");
+
+    let mut rig = Rig::new(app);
+    let dropper = "Eyedropper: click the art to sample the stop's colour";
+    assert_eq!(rig.fixture.tree().toggled_of(rig.target(dropper).node), Some(Mixed::Same(false)));
+    rig.click(dropper);
+    let options = rig.app().session.tool_options();
+    assert_eq!(options["stop"], "selection");
+    assert!(options.get("paint").is_none());
 }
 
 /// #8024: Escape ends the stop eyedropper's pick and returns to the Gradient tool. The stop keeps
@@ -2112,7 +2287,7 @@ fn a_swatch_applied_during_a_location_gesture_recolors_the_moved_stop() {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
-    assert!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})));
+    assert_eq!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})), Ok(true));
     assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the moved stop takes the color");
 }
 
@@ -2510,6 +2685,255 @@ fn review_view_sync_keeps_location_restoration_notification() {
     assert!(!app.ui.gradient_panel.location_restored, "later synchronization does not repeat the announcement");
 }
 
+#[test]
+fn fading_a_stop_keeps_the_other_stops_of_each_selected_ramp() {
+    let mut setup = app(json!({"gradient": {"stops": four_stops()}}));
+    let first = setup.session.active().unwrap().selection.objects[0];
+    setup.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let second = setup.session.active().unwrap().selection.objects[0];
+    let second_stops = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.2, "color": "#00ff00", "opacity": 0.75},
+        {"offset": 1, "color": "#0000ff"},
+    ]);
+    setup.run("paint.setFill", json!({"gradient": {"stops": second_stops}})).unwrap();
+    setup.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    setup.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let ramps = |app: &VectorcraftApp| {
+        [first, second].map(|id| match app.session.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+            Paint::Gradient(g) => g.gradient.stops.clone(),
+            other => panic!("expected a gradient fill, got {other:?}"),
+        })
+    };
+    let original = ramps(&setup);
+    let mut changed = original.clone();
+    for stops in &mut changed {
+        stops[1].opacity = 0.25;
+    }
+    let mut rig = Rig::new(setup);
+    rig.type_into("Opacity", "25");
+    assert_eq!(ramps(&rig.app()), changed);
+    assert_eq!(rig.app().session.selected_stop(), Some(1));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps(&rig.app()), original);
+}
+
+/// A Location typed for the selected stop moves that stop of each selected ramp and keeps the other stops, also where
+/// the stop passes a neighbor in one ramp only. One undo restores both.
+#[test]
+fn a_typed_location_moves_the_stop_of_each_selected_ramp() {
+    let (app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let mut rig = Rig::new(app);
+    rig.type_into("Location", "55");
+    let moved = with_moved_stops(original.clone(), 0.55);
+    assert_ne!(moved[0][1].offset, moved[1][1].offset, "the stop passes a neighbor in one ramp only");
+    assert_eq!(ramps_of(&rig.app(), ids), moved);
+    let shown = fill(&rig.app()).gradient.stops;
+    assert_eq!(rig.app().session.selected_stop(), shown.iter().position(|s| s.offset == 0.55), "the moved stop is selected");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&rig.app(), ids), original);
+}
+
+/// Each update of a Location scrub moves the stop of each selected ramp from where the scrub began, past neighbors and
+/// back, and a color chosen meanwhile recolors that stop only.
+#[test]
+fn a_location_scrub_moves_and_recolors_the_stop_of_each_selected_ramp() {
+    use crate::panels::color::apply as apply_color;
+    let (mut app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let id = GestureId::default();
+    apply_location(&mut app, &location_gesture(40.0, &[55.0]), true);
+    assert_eq!(ramps_of(&app, ids), with_moved_stops(original.clone(), 0.55));
+    for (percent, offset) in [(80.0, 0.8), (10.0, 0.1), (55.0, 0.55)] {
+        let mut update = EditEvents::new();
+        update.push(EditEvent::update(id, Some(percent)));
+        apply_location(&mut app, &update, true);
+        assert_eq!(ramps_of(&app, ids), with_moved_stops(original.clone(), offset), "at {percent} percent");
+    }
+    let mut recolored = original.clone();
+    for (hex, percent, offset) in [("#ff00ff", 70.0, 0.7), ("#00ffff", 30.0, 0.3)] {
+        let color = Color::from_hex(hex).unwrap();
+        for stops in &mut recolored {
+            stops[1].color = color;
+        }
+        let target = shown_stop_target(&app);
+        apply_color(&mut app, &target, color, Live::Dragging, false);
+        let mut update = EditEvents::new();
+        update.push(EditEvent::update(id, Some(percent)));
+        apply_location(&mut app, &update, true);
+        assert_eq!(ramps_of(&app, ids), with_moved_stops(recolored.clone(), offset), "{hex} at {percent} percent");
+    }
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(id, Mixed::Same(Some(40.0)), Some(55.0)));
+    apply_location(&mut app, &end, true);
+    assert_eq!(ramps_of(&app, ids), with_moved_stops(recolored, 0.55));
+    assert!(!app.session.in_interaction(), "the scrub's end commits its preview");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the scrub is one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&app, ids), original);
+}
+
+/// A stop dragged along the slider past its neighbor moves in each selected ramp, which keeps its other stops.
+#[test]
+fn a_slider_drag_moves_the_stop_of_each_selected_ramp() {
+    let (app, ids) = two_ramps();
+    let original = ramps_of(&app, ids);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    let (from, next) = (rig.at("Color stop 2 of 4"), rig.at("Color stop 3 of 4"));
+    rig.drag(from, from + (next - from) * 1.25);
+    let shown = fill(&rig.app()).gradient.stops;
+    let selected = rig.app().session.selected_stop();
+    assert_eq!(selected, Some(2), "the dragged stop is selected past its neighbor");
+    assert_eq!(ramps_of(&rig.app(), ids), with_moved_stops(original.clone(), shown[2].offset));
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(ramps_of(&rig.app(), ids), original);
+}
+
+/// With nothing selected, a Location scrub moves the stop of the default fill from where the scrub began.
+#[test]
+fn a_location_scrub_of_the_default_fill_moves_one_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0, 70.0, 30.0, 90.0]), true);
+    let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#404040", "#808080", "#000000"], "only the scrubbed stop moves");
+}
+
+/// With an object selected, a Location scrub past a neighbor leaves the default fill with the stops of the art, also
+/// when the scrub returns to where it began.
+#[test]
+fn a_location_scrub_gives_new_art_the_moved_ramp() {
+    for (end, order) in [(80.0, ["#ffffff", "#404040", "#808080", "#000000"]), (40.0, ["#ffffff", "#808080", "#404040", "#000000"])] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[70.0, end]), true);
+        let mut commit = EditEvents::new();
+        commit.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(end)));
+        apply_location(&mut app, &commit, true);
+        assert!(!app.session.in_interaction(), "the scrub's end commits its preview");
+        assert_eq!(hexes(&app), order, "the art after a scrub to {end} percent");
+        let Paint::Gradient(default) = &app.session.paint.fill else { panic!("expected a gradient default fill") };
+        assert_eq!(default.gradient.stops, fill(&app).gradient.stops, "the default after a scrub to {end} percent");
+    }
+}
+
+/// A Location scrub in an open preview that reverses the stops of the active fill or stroke moves the stop shown and
+/// keeps the reversal.
+#[test]
+fn a_location_scrub_joins_a_preview_that_reverses_the_stops() {
+    for command in ["paint.setFill", "paint.setStroke"] {
+        let mut app = app(json!({"color": "#ff0000"}));
+        app.run(command, json!({"gradient": {"stops": four_stops()}})).unwrap();
+        assert_eq!(app.session.fill_active, command == "paint.setFill");
+        let shown = |app: &VectorcraftApp| -> Vec<String> {
+            current(app).map(|g| g.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect()).unwrap_or_default()
+        };
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"reverse": true})).unwrap();
+        assert_eq!(shown(&app), ["#000000", "#404040", "#808080", "#ffffff"], "{command}");
+        apply_location(&mut app, &location_gesture(40.0, &[70.0, 80.0]), true);
+        assert_eq!(shown(&app), ["#000000", "#808080", "#404040", "#ffffff"], "{command}: the dark stop shown at 40 percent moves");
+    }
+}
+
+/// Another caller's preview that moves the scrubbed stop elsewhere takes the place of the scrub's move: a color edit then
+/// recolors the stop shown at the index it names, also when the last step of that preview repeats the scrub's move.
+#[test]
+fn a_color_edit_after_another_move_of_the_scrubbed_stop_recolors_the_stop_shown() {
+    let step = |index: usize, offset: f64| json!({"stroke": false, "stop": {"index": index, "offset": offset}});
+    let batch = json!({"commands": [
+        {"command": "paint.editGradient", "params": step(2, 0.9)},
+        {"command": "paint.editGradient", "params": step(1, 0.7)},
+    ]});
+    for (command, params) in [("paint.editGradient", step(1, 0.5)), ("command.batch", batch)] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+        assert_eq!(hexes(&app), ["#ffffff", "#404040", "#808080", "#000000"]);
+        app.session.preview(command, &params).unwrap();
+        assert_eq!(hexes(&app), ["#ffffff", "#808080", "#404040", "#000000"], "{command}");
+        edit_stop(&mut app, 2, json!({"color": "#ff0000"}), true, None, Live::Dragging).unwrap();
+        assert_eq!(hexes(&app), ["#ffffff", "#808080", "#ff0000", "#000000"], "{command}");
+    }
+}
+
+/// A swatch dropped on a stop of the slider recolors that stop of each selected ramp and keeps its other stops.
+#[test]
+fn a_swatch_dropped_on_a_stop_recolors_it_in_each_selected_ramp() {
+    let (mut app, ids) = two_ramps();
+    app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    let mut expected = ramps_of(&app, ids);
+    let mut rig = Rig::with(app, with_swatches);
+    rig.drag(rig.swatch("Drop Red"), rig.at("Color stop 2 of 4"));
+    for stops in &mut expected {
+        stops[1].set_color(Color::from_hex("#ff0000").unwrap(), None);
+        stops[1].opacity = 1.0;
+    }
+    assert_eq!(ramps_of(&rig.app(), ids), expected);
+}
+
+/// A document color, a hex value and an applied swatch recolor the selected stop of each selected ramp and keep its
+/// other stops.
+#[test]
+fn a_chosen_color_recolors_the_stop_of_each_selected_ramp() {
+    use crate::panels::color_wheel::{Used, apply_typed, apply_used};
+    let (mut app, ids) = two_ramps();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff8000", "global": true})).unwrap();
+    let mut expected = ramps_of(&app, ids);
+
+    let blue = Color::from_hex("#0080ff").unwrap();
+    let target = shown_stop_target(&app);
+    apply_typed(&mut app, &target, blue, None);
+    for stops in &mut expected {
+        stops[1].set_color(blue, None);
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "a typed value keeps each stop's opacity");
+
+    let half = app.session.active().unwrap().doc.tint_paint("Ink", 0.5).unwrap().color().unwrap();
+    let used = Used { color: half, hex: half.to_hex(), count: 1, link: Some(("Ink".into(), 0.5)) };
+    let target = shown_stop_target(&app);
+    apply_used(&mut app, &target, &used, false);
+    for stops in &mut expected {
+        stops[1].set_color(half, Some(("Ink".into(), 0.5)));
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "a document color stays linked at its tint");
+
+    let red = Color::from_hex("#c00000").unwrap();
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    for stops in &mut expected {
+        stops[1].set_color(red, None);
+        stops[1].opacity = 1.0;
+    }
+    assert_eq!(ramps_of(&app, ids), expected, "an applied swatch makes each stop opaque");
+}
+
+/// A recolor takes the place of an open preview that names another object, whose stop keeps its color.
+#[test]
+fn a_panel_recolor_replaces_a_preview_targeting_another_object() {
+    let (mut app, ids) = two_ramps();
+    let [first, second] = ids;
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut expected = ramps_of(&app, ids);
+
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"id": second.0, "stop": {"index": 1, "color": "#ff8000"}})).unwrap();
+    assert_ne!(ramps_of(&app, ids)[1], expected[1], "the preview changes the unselected object's ramp");
+
+    let red = Color::from_hex("#c00000").unwrap();
+    assert_eq!(recolor_selected(&mut app, red, &json!({})), Ok(true));
+    expected[0][1].set_color(red, None);
+    expected[0][1].opacity = 1.0;
+    assert_eq!(ramps_of(&app, ids), expected);
+}
+
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
 /// changes that stop on every update, and the panel's passes between the updates keep finding the changed stop.
 #[test]
@@ -2629,7 +3053,7 @@ fn a_swatch_only_recolors_one_stop_of_each_selected_run() {
         stops[0].opacity = 1.0;
     }
 
-    assert!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})));
+    assert_eq!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})), Ok(true));
 
     assert_eq!(stops(&app), expected);
 
@@ -2697,6 +3121,131 @@ fn the_midpoints_menu_sets_the_curve() {
     assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Smooth"));
     assert_eq!(fill(&panel.app()).gradient, Gradient { midpoints: MidpointCurve::Smooth, ..before });
     assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// The controls of the captioned settings start at one x.
+#[test]
+fn the_settings_line_up_after_their_captions() {
+    let rig = Rig::new(app(json!({"gradient": {}})));
+    let edges = ["Presets", "Method", "Midpoints", "Spread"].map(|name| rig.target(name).rect.left());
+    for edge in &edges[1..] {
+        assert!((edge - edges[0]).abs() <= 0.5, "{edges:?}");
+    }
+}
+
+/// The Opacity and Location fields of a stop are beside each other where they fit, and one under the other at one x in
+/// a narrow panel, with Delete Stop beside Location at both widths.
+#[test]
+fn the_stop_fields_stack_in_a_narrow_panel() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    for (width, stacked) in [(420.0, false), (200.0, true)] {
+        rig.fixture.room(vec2(width, 1200.0)).settle();
+        let [opacity, location, delete] = ["Opacity", "Location", "Delete Stop"].map(|name| rig.target(name).rect);
+        assert_eq!(location.top() >= opacity.bottom(), stacked, "at {width}: {opacity:?} {location:?}");
+        assert_eq!((location.left() - opacity.left()).abs() <= 0.5, stacked, "at {width}: {opacity:?} {location:?}");
+        assert!(delete.left() >= location.right() && delete.y_range().contains(location.center().y), "at {width}: {location:?} {delete:?}");
+    }
+}
+
+/// The type buttons stay on one line in a narrow panel, where they go under the thumbnail.
+#[test]
+fn the_type_buttons_keep_one_line_in_a_narrow_panel() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    rig.fixture.room(vec2(200.0, 1200.0)).settle();
+    let [thumbnail, first, last] = ["Gradient Fill", "Linear Gradient", "Freeform Gradient"].map(|name| rig.target(name).rect);
+    assert!((first.top() - last.top()).abs() <= 0.5, "{first:?} {last:?}");
+    assert!(first.top() >= thumbnail.bottom(), "{thumbnail:?} {first:?}");
+    assert!(last.right() <= 200.0 && (last.width() - first.width()).abs() <= 0.5, "{first:?} {last:?}");
+}
+
+/// The two percent fields of a freeform gradient's point have captions.
+#[test]
+fn the_point_fields_have_captions() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        let field = rig.target(name).rect;
+        let caption = rig.fixture.texts().iter().find(|run| run.text == name).unwrap_or_else(|| panic!("no caption `{name}`")).rect;
+        assert!(caption.right() <= field.left() && field.y_range().contains(caption.center().y), "{name}: {caption:?} {field:?}");
+    }
+}
+
+/// A caption's colon is not part of its control's name.
+#[test]
+fn a_control_is_named_by_its_caption_without_the_colon() {
+    for (caption, name) in [("Type:", "Type"), ("Type\u{a0}:", "Type"), ("类型：", "类型"), ("Direction", "Direction")] {
+        assert_eq!(named(caption), name);
+    }
+}
+
+/// The type buttons have the caption's translation, "Typ" in German, where the word "Type" alone is "Text".
+#[test]
+fn the_type_buttons_have_the_translation_of_their_caption() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    let shown = [show as fn(&mut VectorcraftApp, &mut Ui), type_row].map(|draw| {
+        let panel = Panel::new(app(json!({"gradient": {}})), draw);
+        [panel.shows("Typ"), panel.shows("Text")]
+    });
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, [[true, false]; 2]);
+}
+
+/// The Gradient section of Properties names its type buttons by their caption too, and its Draw buttons set the mode.
+#[test]
+fn the_properties_section_names_type_and_sets_draw() {
+    use crate::i18n::LangExt as _;
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.select_tool("gradient");
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    panel.click("Lines");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).freeform.unwrap().mode, FreeformMode::Lines);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    panel.frame();
+    let shown = panel.shows_role("Typ", craft::ui::contract::Role::RADIO_GROUP);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(shown);
+}
+
+/// A contour gradient has Distance in place of Spread, and Corners only while it runs outward.
+#[test]
+fn a_contour_gradient_shows_its_own_settings() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "contour"})).unwrap();
+    app.run("paint.editGradient", json!({"contour": {"direction": "outward"}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Distance") && panel.shows("Round Corners") && !panel.shows("Spread"));
+    assert!(!panel.painted("Distance").is_empty(), "no Distance caption");
+    panel.type_into("Distance", "20 pt");
+    assert_eq!(fill(&panel.app()).contour().unwrap().distance, 20.0);
+    panel.click("Inward");
+    panel.frame();
+    assert_eq!(fill(&panel.app()).contour().unwrap().direction, ContourDirection::Inward);
+    assert!(panel.shows("Distance") && !panel.shows("Round Corners"));
+}
+
+/// With no point selected, the fields of a point are blank and dimmed, and so is Delete Point.
+#[test]
+fn the_point_fields_are_blank_without_a_point() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+    let rig = Rig::new(app);
+    for name in ["Opacity", "Spread"] {
+        assert!(rig.disabled(name), "{name}");
+        assert_eq!(rig.number(name), None, "{name}");
+    }
+    assert!(rig.disabled("Delete Point"));
 }
 
 /// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one

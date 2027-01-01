@@ -1226,10 +1226,10 @@ lighting	Light	Valo
 	Home	Aloitus
 	Import Keyboard Shortcuts…	Tuo pikanäppäimet…
 	Justify all lines	Tasaa kaikki rivit
-	Align Top	Tasaa ylös
-	Align Center	Tasaa pystysuunnassa keskelle
-	Align Bottom	Tasaa alas
-	Justify Vertically	Tasaa pystysuunnassa
+	Align Text to Top	Tasaa ylös
+	Center Text Vertically	Tasaa pystysuunnassa keskelle
+	Align Text to Bottom	Tasaa alas
+	Justify Text Vertically	Tasaa pystysuunnassa
 	Justify with last line aligned left	Tasaa, viimeinen rivi vasemmalle
 	Keyboard Shortcut Conflicts	Pikanäppäinristiriidat
 	Keyboard Shortcut Set	Pikanäppäinjoukko
@@ -2870,14 +2870,22 @@ digits	Malayalam	Malajalam
 	Bevel	Viiste
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	Pienempi arvo seuraa viivaa tarkasti; suurempi antaa vähemmän pisteitä ja tasaisempia käyriä.
 	Accurate	Tarkka
-	Close paths when ends are within:	Sulje polut, kun päät ovat etäisyydellä:
-	Edit selected paths within:	Muokkaa valittuja polkuja etäisyydellä:
+	Close paths when ends are within	Sulje polut, kun päät ovat etäisyydellä
+	Edit selected paths	Muokkaa valittuja polkuja
+	Edit selected paths within	Muokkaa valittuja polkuja etäisyydellä
+	Within:	Etäisyydellä:
 	Fidelity:	Tarkkuus:
 	Fill new strokes	Täytä uudet viivat
 	Alt key toggles to Smooth Tool	Alt-näppäin vaihtaa Tasoitustyökaluun
 	Live curve fitting	Käyrän sovitus piirrettäessä
 	The document has no colour swatches.	Asiakirjassa ei ole värimalleja.
 	Style Name:	Tyylin nimi:
+page-box	Art	Kuvitus
+page-box	Bleed	Leikkuuvara
+page-box	Bounding Box	Rajausruutu
+page-box	Crop	Rajaus
+page-box	Media	Materiaali
+page-box	Trim	Leikattu koko
 	Crop To	Rajaa kohteeseen
 	e.g. 1-3, 5	esim. 1-3, 5
 	First Page	Ensimmäinen sivu

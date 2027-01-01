@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use craft::behavior::{EditEvent, EditPolicy, Preview};
+use craft::behavior::{EditEvent, EditPolicy, Mixed, Preview};
 use craft::font_manager::picker::{
     FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPickerStore, FontPreviewSize, FontScript, SampleText,
 };
@@ -31,7 +31,9 @@ use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
 use serde_json::json;
-use vectorcraft_text::{FontDb, FontFace};
+use vectorcraft_doc::{CharStyle, Digits};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
+use vectorcraft_text::{FontDb, FontFace, drawn_chars};
 
 use crate::VectorcraftApp;
 use crate::caches::FontsKey;
@@ -64,6 +66,13 @@ impl FontPreviewOwner {
 pub(crate) fn owns_preview(app: &VectorcraftApp) -> bool {
     app.font_preview_owner.is_some_and(|owner| owner.owns(app))
 }
+
+/// Whether a wheel run over a font family field ([`apply_family`]) previews on the text and made the last preview.
+pub(crate) fn wheel_previews(app: &VectorcraftApp) -> bool {
+    app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|edit| edit.label == PREVIEW_LABEL)
+        && app.edit_previews.keys().any(|id| edits::removed_preview_may_commit(app, *id))
+}
+
 /// The sample a row shows when its family lacks the characters of the text.
 const FALLBACK_SAMPLE: &str = "Sample";
 /// What a sample is drawn on with Show samples on white.
@@ -120,7 +129,7 @@ pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPicke
                 crate::prefs_dialog::snapshot(app);
                 app.prefs_changed = true;
             }
-            Err(e) => app.ui.status = e,
+            Err(e) => app.status(e),
         }
     }
 }
@@ -248,7 +257,7 @@ fn show_picker(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
     label: impl Into<Label>,
-    family: &str,
+    family: Mixed<String>,
     sample: Option<&str>,
 ) -> craft::font_manager::picker::FontPickerOutput {
     let mut hold = hold(app);
@@ -257,7 +266,7 @@ fn show_picker(
         let PickerHold { settings, filters, document, recently_added, library } = &mut hold;
         let sets = family_sets(document.as_deref(), recently_added, library);
         let samples = sample_texts(sample);
-        family_picker(label, Bind::given(family.to_owned()), Bind::bound(settings), Bind::bound(filters), &sets)
+        family_picker(label, Bind::given(family), Bind::bound(settings), Bind::bound(filters), &sets)
             .filter_layout(FilterLayout::Chips)
             .sample_texts(&samples)
             .show(ui)
@@ -279,12 +288,14 @@ fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
         .collect()
 }
 
-/// The font family picker and the font style select of the selected text (Character and Properties
-/// panels, Control bar, Contextual Task Bar), applying what they pick.
+/// The font family picker and the font style select of the Control bar and the Contextual Task Bar, applying what they
+/// pick to the selected or edited type, or to new type. They show a mixed value where the frames of an empty story
+/// selected whole differ ([`crate::panels::character::shown_font`]).
 pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(s) = crate::panels::character::font_field_style(app) else { return };
+    let (family, face) = crate::panels::character::shown_font(app, &s);
     let sample = sample_text(app);
-    let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
+    let out = show_picker(app, ui, tl!("Font Family"), family.clone().map_or(Mixed::Mixed, Mixed::Same), sample.as_deref());
     if out.picked.is_some() && crate::panels::character::check_panel_preview_text_range(app).is_err() {
         return;
     }
@@ -299,30 +310,44 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !applied && let (Some(family), Some(style)) = (out.picked, style) {
         apply_font(app, &family, Some(&style), Live::Released);
     }
-    let styles = FontDb::global().styles(&s.font_family);
+    let styles = crate::panels::character::style_choices(app, &s);
     let entries: Vec<Entry<String>> = styles.iter().map(|name| Entry::new(name.clone(), name.clone())).collect();
-    let mut shown = s.font_style.clone();
-    let select = Select::new(tl!("Style"), Bind::bound(&mut shown).policy(EditPolicy::OnCommit), &entries);
+    let mut shown = face.clone().map_or(Mixed::Mixed, Mixed::Same);
+    let select = Select::new(tl!("Style"), Bind::bound_mixed(&mut shown).policy(EditPolicy::OnCommit), &entries);
     let mut preview = Preview::Unchanged;
     let select = if app.session.prefs.font_preview { select.hover_preview(&mut preview) } else { select };
     let out = select.show(ui);
-    if shown != s.font_style && crate::panels::character::check_panel_preview_text_range(app).is_err() {
+    let picked = match shown {
+        Mixed::Same(style) if face.as_ref() != Some(&style) => Some(style),
+        _ => None,
+    };
+    if picked.is_some() && crate::panels::character::check_panel_preview_text_range(app).is_err() {
         return;
     }
     // This field applies a choice when its bound style changes. The current row ends any other preview.
     let preview = match preview {
-        Preview::Shows(style) if style == s.font_style => Preview::Ended,
+        Preview::Shows(style) if face.as_ref() == Some(&style) => Preview::Ended,
         preview => preview,
     };
-    apply_style_preview(app, out.response.id, preview.map(|style| json!({"font": s.font_family, "style": style})));
-    if shown != s.font_style {
-        apply_font(app, &s.font_family, Some(&shown), Live::Released);
+    // A style chosen while the families differ leaves each frame its family.
+    let params = |style: String| match &family {
+        Some(family) => font_properties(family, Some(&style)),
+        None => json!({"style": style}),
+    };
+    apply_style_preview(app, out.response.id, preview.map(params));
+    if let Some(style) = picked {
+        apply_properties(app, params(style), Live::Released);
     }
 }
 
 /// Sets `family` (and `style`, else the closest the family has) on the text the font fields act on, in
 /// the phase of the gesture.
 pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
+    apply_properties(app, font_properties(family, style), phase);
+}
+
+/// Sets the font settings `p` on the text the font fields act on, in the phase of the gesture.
+fn apply_properties(app: &mut VectorcraftApp, p: serde_json::Value, phase: Live) {
     if phase == Live::Released {
         if crate::panels::character::check_panel_preview_text_range(app).is_err() || crate::panels::character::text_editing_kept(app).is_err() {
             return;
@@ -334,7 +359,7 @@ pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&
         // runs no preview either.
         app.begin_interaction(PREVIEW_LABEL).ok();
     }
-    let Some((cmd, params)) = style_command(app, font_properties(family, style)) else {
+    let Some((cmd, params)) = style_command(app, p) else {
         app.status(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
         return;
     };
@@ -383,7 +408,7 @@ pub(crate) fn apply_style_preview(app: &mut VectorcraftApp, owner: egui::Id, pre
             };
             let Some((cmd, params)) = style_command(app, params) else { return };
             if let Err(e) = app.session.preview(cmd, &params) {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             // A failed write also replaces the previous preview. The picker still owns the interaction it opened.
             app.font_preview_owner = Some(FontPreviewOwner { widget: owner, document, interaction, preview_count: app.session.preview_count() });
@@ -401,12 +426,17 @@ pub(crate) fn end_previews(app: &mut VectorcraftApp, ended: &[egui::Id]) {
     }
 }
 
-/// Puts back the preview while the picker owns the last write, and clears the picker record.
+/// Puts back the preview while the picker owns the last write, and clears the picker record. Fonts that
+/// arrived during the preview are taken up in the next frame.
 pub(crate) fn cancel_preview(app: &mut VectorcraftApp) {
-    if app.font_preview_owner.take().is_some_and(|owner| owner.owns(app)) {
+    let Some(owner) = app.font_preview_owner.take() else { return };
+    if owner.owns(app) {
         // No interaction left to cancel is the state this wants.
         app.session.cancel_interaction().ok();
         app.sync_views();
+    }
+    if let Some(ctx) = &app.ui_ctx {
+        app.wake_waiting_fonts(ctx);
     }
 }
 
@@ -530,10 +560,19 @@ pub(crate) fn covered_sample<'a>(row: &mut impl Remember, family: &str, style: &
     matches!(result, Pending::Ready(true)).then_some(text)
 }
 
+/// Does `text` show something other than white space, and does `face` draw all of it? The sample is
+/// painted in the face with a glyph for the first character of each grapheme cluster, so every
+/// character but a mark needs its own glyph, and so does a mark that starts the text. Another mark can
+/// be drawn with its composed letter.
 fn sample_covers(face: Option<&FontFace>, text: &str) -> bool {
     #[cfg(test)]
     SAMPLE_COVERAGE_CHECKS.with(|count| count.set(count.get() + 1));
-    face.is_some_and(|face| text.chars().filter(|c| !c.is_whitespace()).all(|c| face.covers(c)))
+    face.is_some_and(|face| {
+        drawn_chars(text, Digits::Default).any(|c| !c.is_whitespace())
+            && text.trim_start().chars().next().is_some_and(|c| face.covers(c))
+            && text.chars().all(|c| c.is_whitespace() || vectorcraft_text::is_mark(c) || face.covers(c))
+            && vectorcraft_text::undrawn_chars(Some(face), text, &CharStyle::default()).iter().all(|c| c.is_whitespace())
+    })
 }
 
 fn sample_face_bytes(face: &FontFace) -> FaceBytes {
@@ -604,6 +643,7 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
     if let Some(first) = crate::panels::character::text_story(app).and_then(|story| story.first().copied()) {
         p["id"] = json!(first.0);
         p["story"] = json!(true);
+        p[TYPE_SELECTION] = json!(true);
         return Some(("text.setRangeStyle", p));
     }
     // The range in the text the command edits: a preview runs on the document the interaction began
@@ -611,6 +651,7 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'st
     match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) => {
             p["id"] = json!(id.0);
+            p[TYPE_SELECTION] = json!(true);
             if b > a {
                 p["start"] = json!(a);
                 p["end"] = json!(b);

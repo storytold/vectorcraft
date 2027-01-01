@@ -73,6 +73,21 @@ fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     assert_eq!((fill.contour().map(|c| c.distance), fill.swatch.as_deref()), (Some(14.0), Some("Edge")));
 }
 
+/// A swatch given together with a gradient paints as the swatch alone: the aspect ratio of the gradient is not read.
+#[test]
+fn a_swatch_given_with_a_gradient_takes_no_aspect_from_it() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 40.0);
+    let radial = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Ball", "gradient": radial})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball"})).unwrap();
+    let alone = fill_gradient(&s, id);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball", "gradient": {"aspect": 40}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), alone);
+}
+
 #[test]
 fn contour_gradient_edits_keep_valid_geometry() {
     let mut s = session();
@@ -96,6 +111,34 @@ fn contour_gradient_edits_keep_valid_geometry() {
     assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
     assert!(s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap_err().to_string().contains("Contour"));
     assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+}
+
+/// Sharp corners go through a command, the file and undo, and widen the bounds of a corner that
+/// points out. Round ones, the default, leave no entry, and any other value is refused.
+#[test]
+fn contour_corners_are_set_read_back_and_undone() {
+    let mut s = session();
+    let r = s.execute("shape.polygon", &json!({"cx": 300, "cy": 300, "radius": 60, "sides": 3})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let contour = |s: &Session| vectorcraft_tools::params::gradient_params(&fill_gradient(s, id))["contour"].clone();
+    s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 20}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
+    let round = node(&s, id).visual_bounds().unwrap();
+
+    for wrong in [json!("miter"), json!("Sharp"), json!(true), Value::Null] {
+        let error = s.execute("paint.editGradient", &json!({"contour": {"corners": wrong}})).unwrap_err().to_string();
+        assert!(error.contains("round or sharp"), "{wrong}: {error}");
+        assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}), "{wrong} changes nothing");
+    }
+    s.execute("paint.editGradient", &json!({"contour": {"corners": "sharp"}})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0, "corners": "sharp"}));
+    // The corner of a regular triangle reaches two distances.
+    let sharp = node(&s, id).visual_bounds().unwrap();
+    assert!((round.y0 - sharp.y0 - 20.0).abs() < 1e-3, "{sharp:?} with sharp corners, {round:?} with round ones");
+    let opened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(opened.node(id).unwrap().appearance.fill_paint(), node(&s, id).appearance.fill_paint());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(contour(&s), json!({"direction": "outward", "distance": 20.0}));
 }
 
 #[test]
@@ -467,6 +510,24 @@ fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
     s.execute("paint.editGradient", &json!({"stop": {"index": 0, "offset": 0.5}})).unwrap();
     assert_eq!(fill_gradient(&s, id), before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A location given to one stop moves that stop of each selected ramp, past the stops there, and keeps the other stops.
+#[test]
+fn a_stop_location_moves_the_stop_of_each_selected_ramp() {
+    let mut s = session();
+    let ramp = |s: &mut Session, x: f64, middle: f64| {
+        let id = rect(s, x, 0.0, 100.0, 100.0);
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.2, "color": "#00ff00"}, {"offset": middle, "color": "#0000ff"}]);
+        s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+        id
+    };
+    let ids = [ramp(&mut s, 0.0, 0.4), ramp(&mut s, 200.0, 0.8)];
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 1, "offset": 0.6}})).unwrap();
+    let hexes = ids.map(|id| fill_gradient(&s, id).gradient.stops.iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>());
+    assert_eq!(hexes[0], ["#ff0000", "#0000ff", "#00ff00"], "past the stop at 40 percent");
+    assert_eq!(hexes[1], ["#ff0000", "#00ff00", "#0000ff"], "before the stop at 80 percent");
 }
 
 #[test]
@@ -849,7 +910,7 @@ fn marked_gradient(kind: GradientKind, x: f64, count: usize) -> Paint {
     Paint::Gradient(Box::new(g))
 }
 
-fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
+pub(super) fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
     use std::sync::Arc;
     use vectorcraft_doc::Node;
 
@@ -878,6 +939,36 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     assert_eq!(s.proxy_source_id(false), Some((generated, None)));
     s.select_tool("gradient", ViewInfo::default()).unwrap();
     assert_eq!(s.proxy_source_id(false), Some((editable, None)));
+}
+
+/// An edit of graph design art alone changes nothing, but its params are checked also when the drawing
+/// default is a gradient of a kind that does not take them.
+#[test]
+fn gradient_edits_of_design_art_alone_check_params_the_default_does_not_take() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 100.0, 100.0, 100.0);
+    wrap_in_graph_design(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), art);
+    let before = node(&s, art).clone();
+    let one_stop = json!([{"offset": 0, "color": "#ff0000"}]);
+    let cases = [
+        ("linear", json!({"contour": {"corners": "sharp"}}), json!({"contour": {"corners": "miter"}})),
+        ("linear", json!({"contour": {"distance": 5}}), json!({"contour": {"distance": -5}})),
+        ("linear", json!({"contour": {"direction": "inward"}}), json!({"contour": {"direction": "up"}})),
+        ("linear", json!({"contour": {}}), json!({"contour": {}, "stops": one_stop})),
+        ("contour", json!({"angle": 40}), json!({"angle": 40, "stops": one_stop})),
+        ("contour", json!({"mode": "lines"}), json!({"mode": "circles"})),
+    ];
+    for (kind, right, wrong) in cases {
+        s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": kind}})).unwrap();
+        let default = s.paint.fill.clone();
+        for (params, taken) in [(right, true), (wrong, false)] {
+            let mut p = params.clone();
+            p["ids"] = json!([art.0]);
+            let reply = s.execute("paint.editGradient", &p);
+            assert_eq!(reply.is_ok(), taken, "{kind} default, {params}: {reply:?}");
+            assert_eq!((node(&s, art), &s.paint.fill), (&before, &default), "{kind} default, {params}");
+        }
+    }
 }
 
 fn freeform_frame(s: &mut Session, x: f64, count: usize) -> NodeId {
@@ -1340,6 +1431,57 @@ fn undo_and_redo_of_an_annotator_stop_drag_select_the_stops_selected_before() {
     assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the dragged stop, as before the drag");
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(selected_stop(&s, id), stop("#404040", 60.0), "redo selects the 60 % stop, as before the undo");
+}
+
+/// The stops of `gradient` as (hex, percent) pairs.
+fn stop_list(gradient: &GradientPaint) -> Vec<(String, f64)> {
+    gradient.gradient.stops.iter().map(|stop| (stop.color.to_hex(), (f64::from(stop.offset) * 100.0).round())).collect()
+}
+
+/// The stops of the default fill for new art, as [`stop_list`] gives them.
+fn default_stops(s: &Session) -> Vec<(String, f64)> {
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("expected a gradient default fill") };
+    stop_list(g)
+}
+
+/// A stop dragged past its neighbor in several steps leaves the default fill with the stops of the art, and so does one
+/// dragged past it and back.
+#[test]
+fn a_stop_drag_past_its_neighbor_gives_new_art_the_dragged_gradient() {
+    let moved = [("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 80.0), ("#000000", 100.0)];
+    let unmoved = [("#ffffff", 0.0), ("#808080", 40.0), ("#404040", 60.0), ("#000000", 100.0)];
+    for (end, expected) in [(180.0, moved), (140.0, unmoved)] {
+        let (mut s, id) = annotated_four_stops(0);
+        gesture(
+            &mut s,
+            &[(PointerKind::Down, 140.0, 160.0), (PointerKind::Drag, 170.0, 160.0), (PointerKind::Drag, end, 160.0), (PointerKind::Up, end, 160.0)],
+        );
+        let expected = expected.map(|(hex, percent)| (hex.to_owned(), percent));
+        assert_eq!(stop_list(&fill_gradient(&s, id)), expected, "the art after a drag to {end}");
+        assert_eq!(default_stops(&s), expected, "the default after a drag to {end}");
+    }
+}
+
+/// Previews that move a stop or reverse the stops start from the default fill the first one found, as they do from the
+/// art, and a cancel puts that default back.
+#[test]
+fn previews_that_reorder_stops_edit_the_default_once() {
+    let (mut s, id) = annotated_four_stops(0);
+    let before = default_stops(&s);
+    s.begin_interaction("Gradient").unwrap();
+    for (params, order) in [
+        (json!({"stroke": false, "stop": {"index": 1, "offset": 0.7}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "stop": {"index": 0, "color": "#ff0000"}}), ["#ff0000", "#808080", "#404040", "#000000"]),
+        (json!({"stroke": false, "stop": {"index": 2, "offset": 0.2}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+    ] {
+        s.preview("paint.editGradient", &params).unwrap();
+        assert_eq!(default_stops(&s).into_iter().map(|(hex, _)| hex).collect::<Vec<_>>(), order, "{params}");
+        assert_eq!(default_stops(&s), stop_list(&fill_gradient(&s, id)), "the default is the art's gradient after {params}");
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!(default_stops(&s), before, "the cancel restores the default");
 }
 
 /// Undo of a stop added on the annotator selects the stop selected before the click, not the stop that takes the
@@ -2156,6 +2298,25 @@ fn swatches_and_new_art_fit_a_placed_gradient_to_themselves() {
     assert!(doc.start.distance(tb.center()) < 1e-9 && (doc.aspect - 0.5).abs() < 1e-9, "{doc:?} on {tb:?}");
 }
 
+#[test]
+fn an_explicit_fit_gradient_keeps_its_aspect_for_new_art() {
+    let mut s = session();
+    let mut p = json!({"fitGradient": true, "gradient": {"kind": "radial", "aspect": 65, "angle": 90}});
+    s.execute("paint.setFill", &p).unwrap();
+    let a = rect(&mut s, 40.0, 60.0, 40.0, 60.0);
+    let b = rect(&mut s, 140.0, 60.0, 40.0, 60.0);
+    let geom = fill_geom(&s, a);
+    assert_eq!(geom.start, Point::new(60.0, 90.0));
+    assert!((geom.aspect - 0.65).abs() < 1e-9 && (geom.angle_deg() - 90.0).abs() < 1e-9, "{geom:?}");
+
+    p["span"] = json!("selection");
+    p["ids"] = json!([a.0, b.0]);
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("`fitGradient` requires span"), "{error}");
+    assert_eq!(fill_geom(&s, a), geom);
+    assert_eq!(fill_geom(&s, b).start, Point::new(160.0, 90.0));
+}
+
 /// Dither (Illustrator 30's Gradient panel checkbox): set and cleared through the gradient
 /// commands, refused on strokes (it applies to fills), kept by swatches, the params and a native
 /// save and load.
@@ -2420,6 +2581,84 @@ fn a_warp_moves_a_conic_by_its_center() {
     let (conic, radial, linear) = (warped("conic"), warped("radial"), warped("linear"));
     assert!(conic.start.distance(radial.start) < 1e-9, "{conic:?} vs {radial:?}");
     assert!(conic.start.distance(linear.start) > 0.1, "a linear gradient moves by its middle: {linear:?}");
+}
+
+/// A gradient placed past the warp's horizon, on a path or on a layer, and a freeform point there follow
+/// the warp at the center of the art. A freeform point in front of the horizon goes where the warp takes it.
+#[test]
+fn a_gradient_placed_past_the_warps_horizon_goes_with_the_art() {
+    // The warp is (x, y) / (1 - x / 200). At the center (50, 10) it gives (200, 40) / 3, and x grows by
+    // 16 / 9 and y by 4 / 45 for each point to the right.
+    let warp = |s: &mut Session, id: NodeId| {
+        s.execute("object.distort", &json!({"ids": [id.0], "from": [0, 0, 100, 100], "corners": [[0, 0], [200, 0], [200, 200], [0, 100]]})).unwrap();
+    };
+    let want = Point::new(200.0 / 3.0 + 170.0 * 16.0 / 9.0, 40.0 / 3.0 + 170.0 * 4.0 / 45.0);
+    let radial = json!({"gradient": {"kind": "radial", "start": [220, 10], "end": [230, 10]}});
+    for place in ["a path", "a layer", "a layer of an instance"] {
+        let mut s = session();
+        let path = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("paint.setFill", &radial).unwrap();
+        let mut id = path;
+        if place != "a path" {
+            let look = node(&s, path).appearance.clone();
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            id = d.layers[0].id;
+            d.node_mut(id).unwrap().appearance = look;
+            if place == "a layer of an instance" {
+                // The art is drawn where the path is. The square that stands for the instance is around
+                // (300, 0), past the horizon.
+                let art = craft_geom::shapes::rectangle(craft_geom::Rect::new(-260.0, 0.0, -240.0, 20.0));
+                let art = std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), art, vectorcraft_doc::Appearance::default_art()));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art });
+                let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Far".into(), xf: craft_geom::Affine::translate((300.0, 0.0)) };
+                let instance = std::sync::Arc::new(vectorcraft_doc::Node::new(d.alloc_id(), kind));
+                *d.node_mut(id).unwrap().children_mut().unwrap() = vec![instance];
+            }
+        }
+        warp(&mut s, id);
+        let start = fill_geom(&s, id).start;
+        assert!(start.distance(want) < 1e-6, "on {place}: {start:?}, not {want:?}");
+    }
+    // All of this path is past the horizon, so its gradient stays.
+    let mut s = session();
+    let id = rect(&mut s, 210.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setFill", &radial).unwrap();
+    warp(&mut s, id);
+    assert_eq!(fill_geom(&s, id).start, Point::new(220.0, 10.0));
+    // At (220, 10), the derivative maps the axes to (100, 5) and (0, -10).
+    // For this mirror, the closest counterclockwise angle to zero is -atan(5 / 100).
+    let expected_angle = -0.05_f64.atan().to_degrees();
+    let angle = node(&s, id).bbox_angle;
+    assert!((angle - expected_angle).abs() < 1e-6, "expected {expected_angle} degrees, got {angle}");
+    let mut s = session();
+    let id = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+    let points = json!([{"at": [40, 10], "color": "#ff0000"}, {"at": [220, 10], "color": "#0000ff"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}})).unwrap();
+    warp(&mut s, id);
+    let at: Vec<Point> = fill_gradient(&s, id).freeform.expect("freeform").points.iter().map(|p| p.at).collect();
+    assert_eq!(at.len(), 2);
+    assert!(at[0].distance(Point::new(50.0, 12.5)) < 1e-6 && at[1].distance(want) < 1e-6, "{at:?}, not {want:?}");
+}
+
+#[test]
+fn a_placed_linear_gradient_follows_the_derivative_near_the_warps_horizon() {
+    let mut s = session();
+    let id = rect(&mut s, 198.0, 10.0, 1.75, 10.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "start": [199.25, 12], "end": [199.75, 12]}})).unwrap();
+    s.execute("object.distort", &json!({"from": [0, 0, 100, 100], "corners": [[0, 0], [200, 0], [200, 200], [0, 100]]})).unwrap();
+
+    // The warp is (x, y) / (1 - x / 200). The midpoint is 0.5 pt before the horizon.
+    let (x, y) = (199.5, 12.0);
+    let w = 1.0 - x / 200.0;
+    let center = Point::new(x / w, y / w);
+    let slope = craft_geom::Vec2::new(1.0, y / 200.0) / (w * w);
+    let start = center - slope * 0.25;
+    // The derivative keeps the isolines vertical, so the gradient vector stays horizontal.
+    let end = start + craft_geom::Vec2::new(slope.x * 0.5, 0.0);
+    let g = fill_geom(&s, id);
+    // The coordinates are near 80,000, so the solved warp gives them less exactly.
+    assert!(g.start.distance(start) < 1e-3, "{g:?}, not {start:?}");
+    assert!(g.end.distance(end) < 1e-3, "{g:?}, not {end:?}");
 }
 
 /// A negative aspect mirrors a conic's sweep where the gradient is given one, and a mirrored
@@ -2999,7 +3238,8 @@ fn contour_character_stroke_bounds_follow_anisotropic_text_scaling() {
     use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
 
     let g = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
-    let paint = GradientPaint { contour: Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0 }), ..GradientPaint::new(g) };
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 20.0, ..Default::default() });
+    let paint = GradientPaint { contour, ..GradientPaint::new(g) };
     let style = CharStyle { stroke: Paint::Gradient(Box::new(paint)), stroke_width: 2.0, stroke_align: StrokeAlign::Inside, ..Default::default() };
     let mut text = TextObject::point(Point::ORIGIN, "A", style);
     let initial = text.char_stroke_outset();

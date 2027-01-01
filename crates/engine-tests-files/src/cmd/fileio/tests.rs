@@ -55,6 +55,7 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &bytes);
         assert_eq!(r["format"], format, "{name}");
         assert_eq!(r["title"], if format == "vectorcraft" { "Untitled-1" } else { name }, "{name}");
+        assert!(r.get("imageId").is_none(), "{name}: non-raster files answer no imageId: {r}");
         assert!(s.doc().unwrap().doc.node_count() >= 2, "{name}: the rectangle came through");
     }
     for (name, kind) in [
@@ -68,7 +69,12 @@ fn opens_every_readable_format() {
         let r = open(&mut s, name, &image_bytes(5, 4, kind));
         assert_eq!(r["format"], format(name.rsplit('.').next().unwrap()).unwrap().id, "{name}");
         let im = image_of(&s);
+        let expected_id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+        assert_eq!(r["imageId"], json!(expected_id), "{name}: {r}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{name}: selection stays empty");
         assert_eq!((im.width, im.height), (5, 4), "{name}");
+        let info = s.execute("image.info", &json!({"id": r["imageId"]})).unwrap();
+        assert_eq!((info["id"].clone(), info["pixelWidth"].clone(), info["pixelHeight"].clone()), (json!(expected_id), json!(5), json!(4)), "{name}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width(), doc.artboards[0].rect.height()), (5.0, 4.0));
         // Browser-safe formats keep their bytes; TIFF and BMP are stored as PNG.
@@ -151,6 +157,47 @@ fn planar_tiffs_read_as_their_chunky_versions() {
             }
         }
     }
+}
+
+/// A gray TIFF with extra channels is stored as gray, with alpha only when one of them is the alpha,
+/// and keeps its gray profile.
+#[test]
+fn a_gray_tiff_with_extra_channels_is_stored_as_gray_with_its_profile() {
+    use vectorcraft_doc::GraySource;
+    let (gray, alpha, spot) = (vec![0u16, 51, 102, 153, 204, 255], vec![255u16, 128, 0, 255, 64, 255], vec![9u16, 8, 7, 6, 5, 4]);
+    let (gray_icc, rgb_icc) = (icc_profile(b"GRAY", 300), icc_profile(b"RGB ", 600));
+    let cases = [
+        ("alpha", &[2][..], vec![gray.clone(), alpha.clone()], true),
+        ("alpha after another channel", &[0, 2][..], vec![gray.clone(), spot.clone(), alpha.clone()], true),
+        ("no alpha", &[0][..], vec![gray.clone(), spot], false),
+    ];
+    for (what, extra, channels, has_alpha) in cases {
+        for (planar, photometric) in [(false, 1), (true, 1), (false, 0)] {
+            let what = format!("{what}, planar {planar}, photometric {photometric}");
+            let file = hand_tiff(photometric, 8, extra, planar, &channels);
+            let img = raster_image(&tiff_with_icc(&file, &gray_icc)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(img.blob.gray_source(), Some(GraySource { one_bit: false, alpha: has_alpha }), "{what}");
+            let (icc, _, pixels) = stored_pixels(&what, &img);
+            assert_eq!(icc.as_deref(), Some(gray_icc.as_slice()), "{what}: the profile");
+            let level = |i: usize| if photometric == 0 { 255 - gray[i] as u8 } else { gray[i] as u8 };
+            let want: Vec<u8> = (0..6).flat_map(|i| [level(i), if has_alpha { alpha[i] as u8 } else { 255 }]).collect();
+            assert_eq!(pixels.into_luma_alpha8().into_raw(), want, "{what}: the pixels");
+            let other = raster_image(&tiff_with_icc(&file, &rgb_icc)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(stored_pixels(&what, &other).0, None, "{what}: a profile of other colors is left out");
+        }
+    }
+}
+
+/// Fill colors a placed gray TIFF that has an extra channel.
+#[test]
+fn fill_colors_a_placed_gray_tiff_with_an_extra_channel() {
+    let file = hand_tiff(1, 8, &[0], false, &[vec![0, 51, 102, 153, 204, 255], vec![9; 6]]);
+    let mut s = session(100.0, 100.0, 1);
+    let placed = s.execute("file.place", &json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": placed["ids"], "color": "#ff0000"})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let paint = s.doc().unwrap().doc.node(id).unwrap().extras().colorize.as_deref().cloned();
+    assert!(matches!(paint, Some(vectorcraft_color::Paint::Solid { .. })), "{paint:?}");
 }
 
 /// A 16-bit CMYK TIFF with alpha places with its alpha rounded from 16 bits, planar as chunky.
@@ -240,6 +287,61 @@ fn a_tiff_with_alpha_after_another_extra_sample_places_with_its_alpha() {
             }
         }
     }
+}
+
+/// Open and Place warn of the channels of a TIFF that aren't shown, in RGB, Lab, gray and CMYK, and
+/// not of its alpha.
+#[test]
+fn a_tiff_with_channels_that_are_not_shown_opens_and_places_with_a_warning() {
+    const ONE: &str = "an extra channel of this TIFF image isn't shown";
+    const TWO: &str = "2 extra channels of this TIFF image aren't shown";
+    for (photometric, color) in [(1, 1), (2, 3), (5, 4), (8, 3)] {
+        for (extra, want) in [(&[2][..], None), (&[0][..], Some(ONE)), (&[2, 0][..], Some(ONE)), (&[0, 0][..], Some(TWO))] {
+            let what = format!("photometric {photometric}, extra samples {extra:?}");
+            let file = hand_tiff(photometric, 8, extra, false, &vec![vec![100; 6]; color + extra.len()]);
+            let note = |r: &Value| {
+                let warnings = r["warnings"].as_array().unwrap();
+                warnings.iter().filter_map(Value::as_str).find(|w| w.contains("TIFF image")).map(str::to_string)
+            };
+            let mut s = Session::new();
+            let opened = note(&open(&mut s, "a.tif", &file));
+            let args = json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)});
+            let placed = note(&s.execute("file.place", &args).unwrap());
+            for got in [opened, placed] {
+                assert_eq!(got.is_some(), want.is_some(), "{what}: {got:?}");
+                assert!(want.is_none_or(|want| got.is_some_and(|got| got.contains(want))), "{what}");
+            }
+        }
+    }
+}
+
+/// A 16-bit gray BigTIFF with alpha opens with its samples at 16 bits.
+#[test]
+fn a_gray_bigtiff_with_alpha_keeps_its_depth() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    let samples = [300u16, 65_535, 40_000, 1000];
+    let data = samples.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>();
+    let img = Image::from_raw(2, 1, ChannelLayout::GrayA, SampleType::U16, data).unwrap();
+    let file = encode(&img, Format::Tiff, &EncodeOptions { tiff_bigtiff: true, ..Default::default() }).unwrap();
+    let opened = raster_image(&file).unwrap();
+    match image::load_from_memory(&opened.blob.bytes).unwrap() {
+        image::DynamicImage::ImageLumaA16(img) => assert_eq!(img.into_raw(), samples),
+        other => panic!("16-bit gray with alpha: {:?}", other.color()),
+    }
+    assert_eq!(opened.note, None);
+}
+
+/// A BigTIFF of CMYK inks opens with its inks, as a TIFF does.
+#[test]
+fn a_cmyk_bigtiff_opens_with_its_inks() {
+    use tiff::encoder::{TiffEncoder, colortype::CMYK8};
+    let inks = [10, 20, 30, 40, 50, 60, 70, 80];
+    let mut out = Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut out).unwrap().write_image::<CMYK8>(2, 1, &inks).unwrap();
+    let mut s = Session::new();
+    open(&mut s, "a.tif", &out.into_inner());
+    let blob = &s.doc().unwrap().doc.images[&image_of(&s).key];
+    assert_eq!(blob.cmyk().map(|i| i.data), Some(inks.to_vec()));
 }
 
 /// A TIFF whose first directory is a reduced copy with alpha opens and places as the full image
@@ -334,7 +436,7 @@ fn tiffs_whose_samples_pass_the_allowance_are_too_large() {
         file[at..at + 4].copy_from_slice(&side.to_le_bytes());
     }
     let e = raster_image(&file).err().expect("refused");
-    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw");
+    assert_eq!(e.to_string(), "an image of 20000 × 20000 pixels is too large to draw: it needs 2.3 GB of memory, and one image can use up to 2 GB");
 }
 
 /// A planar CMYK TIFF opens and places with its ink amounts, stored as a TIFF the image decoder
@@ -518,6 +620,16 @@ fn content_beats_a_wrong_extension() {
     assert!(detect("x.bin", b"nothing").is_none());
 }
 
+/// A file is taken for one this build reads by the format its start shows: a DWG drawing only where the
+/// drawing decoder is built in, so that elsewhere an importer's size limit applies to it.
+#[test]
+fn a_drawing_counts_as_readable_only_with_its_decoder() {
+    let dwg = b"AC1032\0\0\0\0\0";
+    assert_eq!(detect("x.dwg", dwg).map(|f| f.id), Some("dwg"));
+    assert_eq!(detects_readable("x.dwg", dwg), vectorcraft_cad::dwg::DECODES);
+    assert_eq!((detects_readable("x.bin", b"%PDF-1.7"), detects_readable("x.bin", b"nothing")), (true, false));
+}
+
 #[test]
 fn templates_open_untitled() {
     let mut s = session(100.0, 100.0, 1);
@@ -608,6 +720,70 @@ fn the_swatch_library_filter_lists_ai_and_eps_files() {
     assert!(!crate::cmd::swatchlib::LIBRARY_EXTS.contains(&"ai") && !opens_as_other("ai"));
 }
 
+/// `ids` less DWG in a build that can't write it (web, FreeBSD on aarch64).
+fn written_here<const N: usize>(ids: [&'static str; N]) -> Vec<&'static str> {
+    ids.into_iter().filter(|id| *id != "dwg" || vectorcraft_cad::dwg::DECODES).collect()
+}
+
+/// The PDF, EPS and DXF export commands refuse a format they do not write, and write no file. A
+/// saved step with such a format writes the command's own, as it did when it was recorded.
+#[test]
+fn an_export_of_one_format_refuses_another() {
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("export-own-format");
+    for (command, own, others, head) in [
+        ("document.exportPdf", "pdf", "`format` must be pdf here", "%PDF"),
+        ("document.exportEps", "eps", "`format` must be eps here", "%!PS"),
+        ("document.exportDxf", "dxf", "`format` must be dxf or dwg here", "SECTION"),
+    ] {
+        let path = dir.join(format!("out.{own}"));
+        let params = |format: Value| {
+            let mut p = json!({"format": format, "path": path});
+            if own == "eps" {
+                p["previewFormat"] = json!("none");
+            }
+            p
+        };
+        for (format, want) in [
+            (json!("svg"), others),
+            (json!("nope"), "unknown format `nope`"),
+            (json!(""), "unknown format ``"),
+            (json!("dws"), dxf::read_only_hint("dws").unwrap()),
+            (json!(5), "`format` must be a string"),
+            (json!(null), "`format` must be a string"),
+        ] {
+            let e = s.execute(command, &params(format.clone())).unwrap_err().to_string();
+            assert!(e.contains(command) && e.contains(want), "{command} {format}: {e}");
+            assert!(!path.exists(), "{command} {format}");
+        }
+        for format in [json!("svg"), json!(5), json!(null)] {
+            s.replay(command, &params(format.clone())).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let start = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]).into_owned();
+            assert!(start.contains(head), "{command} {format}: {start}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // Its own format passes in any case and with a leading dot, as every format does.
+        s.execute(command, &params(json!(format!(".{}", own.to_uppercase())))).unwrap();
+        assert!(path.exists(), "{command}");
+    }
+}
+
+/// `document.exportDxf` writes a DWG file for `dwg`, and in a saved step for `dws` too, which it
+/// took as `dwg` when the step was recorded.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dxf_export_writes_dwg_when_asked() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let made = s.execute("document.exportDxf", &json!({"format": ".DWG"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&made)));
+    let replayed = s.replay("document.exportDxf", &json!({"format": "dws"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&replayed)));
+}
+
 /// The extensions usage texts list for export: one per writable format, each picking that format
 /// (`.png` picks PNG; PNG-8 is asked for by `format`).
 #[test]
@@ -615,7 +791,7 @@ fn export_extensions_name_every_writable_format() {
     let exts = export_extensions();
     assert_eq!(
         exts,
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -640,7 +816,7 @@ fn export_extensions_name_every_writable_format() {
             "cmx",
             "pct",
             "dwg"
-        ]
+        ])
     );
     for e in exts {
         assert!(format_for_name(&format!("x.{e}")).is_some_and(|f| f.write), "{e}");
@@ -654,7 +830,7 @@ fn formats_query_lists_readers_writers_and_options() {
     let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(
         ids("writable"),
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -680,12 +856,22 @@ fn formats_query_lists_readers_writers_and_options() {
             "cmx",
             "pict",
             "dwg"
-        ]
+        ])
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
     assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
+}
+
+/// `file.formatOptions` answers the options of the formats `document.formats` lists as writable: DWG
+/// only in a build that writes it, and DXF in every build.
+#[test]
+fn format_options_answer_dwg_only_in_a_build_that_writes_it() {
+    let mut s = Session::new();
+    let mut answered = |id: &str| s.execute("file.formatOptions", &json!({"format": id})).ok().map(|f| f["id"].clone());
+    assert_eq!(answered("dwg"), vectorcraft_cad::dwg::DECODES.then(|| json!("dwg")));
+    assert_eq!(answered("dxf"), Some(json!("dxf")));
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
@@ -1030,6 +1216,32 @@ fn a_save_refuses_disagreeing_options_and_names_unread_native_ones() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A native export that the encoder refuses, or that is canceled, leaves the file at its path as it
+/// was, and no temporary file behind.
+#[test]
+fn a_native_export_that_fails_leaves_the_file_as_it_was() {
+    let d = vectorcraft_testkit::TempDir::new("native-export-fails");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = d.join("a.vectorcraft");
+    std::fs::write(&path, b"before").unwrap();
+    let canceled = crate::cancel::CancelToken::new();
+    canceled.cancel();
+    for command in ["document.export", "document.exportSelection"] {
+        let e = s.execute(command, &json!({"path": path, "version": 1, "compress": true})).unwrap_err();
+        assert!(!matches!(e, EngineError::Cancelled), "{command}: {e}");
+        let e = crate::cancel::scope(&canceled, None, || s.execute(command, &json!({"path": path}))).unwrap_err();
+        assert!(matches!(e, EngineError::Cancelled), "{command}: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "{command}");
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 1, "{command} left a temporary file");
+    }
+    // With options the encoder takes, both write the file.
+    for command in ["document.export", "document.exportSelection"] {
+        let r = s.execute(command, &json!({"path": path})).unwrap();
+        assert_eq!(r["bytes"], std::fs::metadata(&path).unwrap().len(), "{command}: {r}");
+    }
+}
+
 /// A native save whose file write fails partway (a full disk) leaves the file as it was, and no
 /// temporary file behind.
 #[test]
@@ -1066,7 +1278,7 @@ fn a_save_that_fails_while_streaming_leaves_the_file_as_it_was() {
         let plan = save_plan(&s, SaveMode::Copy, &json!({"path": path, "compress": compress})).unwrap();
         let job = save_job(&mut s, plan).unwrap();
         let e = job.write_streamed(&mut |p, fill| super::write_file_with(p, &mut |w| fill(&mut FailAfter { inner: w, left: 10_000 }))).unwrap_err();
-        assert!(e.to_string().contains("disk full") || e.to_string().contains("couldn't be encoded"), "{e}");
+        assert_eq!(e.to_string(), format!("{path}: disk full"), "compress: {compress}");
         assert_eq!(std::fs::read(&path).unwrap(), before, "compress: {compress}");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no temporary file is left");
     }
@@ -1181,6 +1393,141 @@ fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
     assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
     assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");
     assert_eq!(over_own, [own.as_str()], "a copy over the document's own file is listed under the document's path");
+}
+
+/// A save, a copy, an export and a batch over the document's own file leave a version that another program
+/// wrote there as it is, also when the path is spelled another way. Another file is written.
+#[test]
+fn unattended_writes_keep_another_programs_version_of_the_own_file() {
+    const OTHER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><circle r="9"/></svg>"#;
+    let d = vectorcraft_testkit::TempDir::new("fileio-other-version");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let at = |name: &str| d.join(name).to_string_lossy().to_string();
+    let (own, alias) = (at("a.svg"), at("sub/../a.svg"));
+    std::fs::write(&own, r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="9" height="9"/></svg>"#).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": own})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    std::fs::write(&own, OTHER).unwrap();
+    let batch = json!({"commands": [{"command": "document.save", "params": {}}]});
+    for (id, params) in [
+        ("document.save", json!({})),
+        ("document.save", json!({"path": own})),
+        ("document.save", json!({"path": alias})),
+        ("file.saveCopy", json!({"path": alias})),
+        ("document.export", json!({"path": alias})),
+        ("command.batch", batch),
+    ] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains(crate::CHANGED_ON_DISK), "{id} {params}: {error}");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{id} {params}");
+    }
+    assert!(s.doc().unwrap().is_dirty(), "a refused save leaves the changes unsaved");
+    s.execute("document.export", &json!({"path": at("export.svg")})).unwrap();
+    s.execute("document.save", &json!({"path": at("b.svg")})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+}
+
+/// Another program's version with the size and the modification time of the app's own is still another version.
+#[test]
+fn a_version_of_the_same_size_and_time_is_not_replaced() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-same-stamp");
+    let own = d.join("a.svg");
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let saved = std::fs::metadata(&own).unwrap();
+    let other = vec![b'x'; usize::try_from(saved.len()).unwrap()];
+    let file = d.join("other");
+    std::fs::write(&file, &other).unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(saved.modified().unwrap()).unwrap();
+    std::fs::rename(&file, &own).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 30, "height": 30})).unwrap();
+    let error = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(error.contains(crate::CHANGED_ON_DISK), "{error}");
+    assert_eq!(std::fs::read(&own).unwrap(), other);
+}
+
+/// The files that a copy writes for each artboard are compared with the document's own file too.
+#[test]
+fn a_copy_with_a_file_per_artboard_keeps_another_programs_version_of_the_own_file() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-artboard-version");
+    let base = d.join("logo.eps").to_string_lossy().to_string();
+    let copies = json!({"path": base, "options": {"useArtboards": true}});
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    s.execute("file.saveCopy", &copies).unwrap();
+    let files = || std::fs::read_dir(&*d).unwrap().map(|file| file.unwrap().path().to_string_lossy().to_string());
+    let own = files().filter(|path| *path != base).min().expect("a file for each artboard");
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.saveCopy", &copies).unwrap();
+    std::fs::write(&own, "another program's version").unwrap();
+    let error = s.execute("file.saveCopy", &copies).unwrap_err().to_string();
+    assert!(error.contains(crate::CHANGED_ON_DISK), "{error}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version");
+}
+
+/// The writes of the session itself, a file with the same contents and another time, a missing file
+/// and a file that was read again are no other program's version.
+#[test]
+fn unattended_saves_go_on_over_a_file_nobody_changed() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-own-version");
+    let own = d.join("a.svg").to_string_lossy().to_string();
+    let mut s = session(100.0, 100.0, 1);
+    let mut draw = 0;
+    let mut save = |s: &mut Session, id: &str| {
+        draw += 1;
+        s.execute("shape.rectangle", &json!({"x": draw, "y": 10, "width": 30, "height": 30})).unwrap();
+        s.execute(id, &json!({"path": own})).unwrap_or_else(|e| panic!("{id} {draw}: {e}"));
+    };
+    for id in ["document.save", "document.save", "document.export", "document.export", "file.saveCopy", "document.save"] {
+        save(&mut s, id);
+    }
+    let bytes = std::fs::read(&own).unwrap();
+    let copy = d.join("copy");
+    std::fs::write(&copy, &bytes).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(later).unwrap();
+    std::fs::rename(&copy, &own).unwrap();
+    save(&mut s, "document.save");
+    std::fs::remove_file(&own).unwrap();
+    save(&mut s, "document.save");
+    std::fs::write(&own, String::from_utf8(bytes).unwrap().replace("</svg>", "<circle r=\"9\"/></svg>")).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 3, "height": 3})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    save(&mut s, "document.save");
+}
+
+/// A batch that fails after File › Revert brings the old art back, and with it the version it came from: a
+/// save keeps the version that Revert read. A version that the batch wrote stays the session's own.
+#[test]
+fn a_failed_batch_brings_back_the_version_of_the_file_before_its_revert() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-batch-revert");
+    let own = d.join("a.svg").to_string_lossy().to_string();
+    let mut s = session(100.0, 100.0, 1);
+    let rect = json!({"x": 10, "y": 10, "width": 30, "height": 30});
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let other = std::fs::read_to_string(&own).unwrap().replace("</svg>", "<circle r=\"9\"/></svg>");
+    let revert = json!({"command": "file.revert", "params": {}});
+    let draw = json!({"command": "shape.rectangle", "params": rect});
+    let save = json!({"command": "document.save", "params": {}});
+    let fails = json!({"command": "no.such.command", "params": {}});
+    for saves in [false, true] {
+        s.execute("shape.rectangle", &rect).unwrap();
+        std::fs::write(&own, &other).unwrap();
+        let steps = if saves { json!([revert, draw, save, fails]) } else { json!([revert, fails]) };
+        s.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+        let there = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(there == other, !saves);
+        let result = s.execute("document.save", &json!({}));
+        if saves {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(crate::EngineError::ChangedOnDisk)), "{result:?}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), other);
+        }
+    }
 }
 
 /// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is

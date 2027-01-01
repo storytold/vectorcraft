@@ -4,29 +4,42 @@
 //! 1. the bundle's full-size composite, when its manifest names one;
 //! 2. the canvas combined from its layers, when the document is RGB at 8 or 16 bits, every
 //!    visible layer is a raster layer that blends Normal and reading those layers stays within
-//!    one allowance for the whole file ([`combine`]);
+//!    one allowance for each 64 MB of the file ([`combine`]);
 //! 3. otherwise its composite preview, with a note that names the preview's size, the canvas's
 //!    and why the layers were not combined, unless the preview is the canvas's size.
 //!
 //! A full-size composite or preview that the manifest names but the bundle does not hold, or that
 //! does not decode, is an error, as is a full-size composite of another size than the canvas. The
 //! image is sized by the document's resolution, so a preview places at the canvas's size (at
-//! 1 ppi when that would take less).
+//! 1 ppi when that would take less). The image of an RGB document carries the RGB ICC profile that the
+//! document names, unless its PNG says what its colors are in.
 
 use std::fmt;
 
-use craft_doc::{Limits, Masks, PcraftLayers, RenditionKind, Samples};
+use craft_doc::{Limits, Masks, PcraftBundle, PcraftLayers, RenditionKind, Samples};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space, png_embeds_profile};
+use vectorcraft_doc::source::{Chunks, Source, need_memory};
 
-use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, raster_image};
-use super::zip::Archive;
+use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, png_with_clip, raster_image};
+use super::ranges::Ranges;
 use super::{EngineError, Result};
 
-/// The most [`reading_work`] a file's layers are combined with: 64 layers of the largest canvas
-/// that [`combine`] takes.
+/// The bytes of a file that make one chunk, for which [`MAX_WORK`] and the limits on the manifest hold.
+const CHUNK_BYTES: u64 = 64 << 20;
+
+/// The most [`reading_work`] the layers of one chunk of a file are combined with: 64 layers of the
+/// largest canvas that [`combine`] takes.
 const MAX_WORK: u64 = MAX_RASTER_ALLOC / 16 * 64;
+
+/// How many times its own size a manifest takes in memory: its text and what is read from it.
+const MANIFEST_COPIES: u64 = 4;
+
+/// The bytes that [`combine`] takes for one pixel: 16 of the combined canvas, 8 of a 16-bit layer, 2 of
+/// its mask, and 8 of the image made, twice while it is stored.
+const PIXEL_MEMORY: u64 = 16 + 8 + 2 + 2 * 8;
 
 /// The side of the square tiles a layer's pixels are stored in.
 const TILE: u64 = 256;
@@ -40,35 +53,78 @@ pub fn is_pcraft(bytes: &[u8]) -> bool {
 /// [`RasterImage::note`] saying so when only a preview smaller than the canvas was read. Stops with
 /// [`EngineError::Cancelled`] when the work running on this thread is canceled.
 pub(super) fn image(bytes: &[u8]) -> Result<RasterImage> {
-    image_within(bytes, &limits(), MAX_WORK)
+    Ok(image_of(Source::Borrowed(bytes))?.0)
 }
 
 /// [`image`], each read within `limits`, and its layers combined only when that takes at most
 /// `max_work` ([`reading_work`]).
+#[cfg(any(test, feature = "test-access"))]
 pub(super) fn image_within(bytes: &[u8], limits: &Limits, max_work: u64) -> Result<RasterImage> {
-    let img = read(bytes, limits, max_work)?;
-    // Canceled while the image was decoded or encoded, which doesn't stop.
-    cancel::check()?;
-    Ok(img)
+    Ok(source_within(Source::Borrowed(bytes), limits, max_work, self::limits().max_json)?.0)
 }
 
-/// [`image_within`], without the check that the work wasn't canceled at its end.
-fn read(bytes: &[u8], limits: &Limits, max_work: u64) -> Result<RasterImage> {
-    let canvas: Canvas = craft_doc::pcraft_document_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?;
+/// The image of the `.pcraft` bundle `file`, as [`image`] gives it, and whether its document is RGB and
+/// names no color profile: the image can lack the profile the document has. No for an image read from a
+/// PNG that says without a profile that its numbers are sRGB ([`named_rgb_space`]). Of a file with a
+/// full-size image, neither the layers nor the preview are read. The preview is read before the layers are
+/// combined. The limits on the manifest and on the work of combining the layers hold for each 64 MB of
+/// the file.
+pub fn image_of(file: Source<'_>) -> Result<(RasterImage, bool)> {
+    image_in_chunks(file, CHUNK_BYTES, limits(), MAX_WORK)
+}
+
+/// [`image_of`] with the limits for each `chunk_bytes` of the file.
+pub(super) fn image_in_chunks(file: Source<'_>, chunk_bytes: u64, one: Limits, one_work: u64) -> Result<(RasterImage, bool)> {
+    let chunks = Chunks::of(file.len(), chunk_bytes);
+    source_within(file, &limits_of(chunks, one), chunks.most(one_work), one.max_json)
+}
+
+/// [`limits`] for a file of `chunks`: its manifest may be as many times longer and list as many times
+/// more. The limits on one entry and on one read stay.
+pub(super) fn limits_of(chunks: Chunks, mut limits: Limits) -> Limits {
+    limits.max_json = chunks.most(limits.max_json);
+    limits.max_items = chunks.most(limits.max_items);
+    limits
+}
+
+/// [`image_of`] with the file's limits and the manifest size that one chunk may read.
+fn source_within(file: Source<'_>, limits: &Limits, max_work: u64, one_max_json: u64) -> Result<(RasterImage, bool)> {
+    let ranges = Ranges::new(file);
+    let read = PcraftBundle::open(&ranges, limits, &cancel::is_cancelled).map_err(read_err).and_then(|bundle| {
+        // A manifest past the limit is refused before it is read.
+        let size = bundle.manifest_size();
+        let manifest_memory = (size > one_max_json && size <= limits.max_json.min(limits.max_entry)).then_some(size.saturating_mul(MANIFEST_COPIES));
+        if let Some(bytes) = manifest_memory {
+            need_memory(bytes)?;
+        }
+        let canvas: Canvas = bundle.document().map_err(read_err)?;
+        let (img, srgb) = read(&bundle, &canvas, max_work, manifest_memory)?;
+        Ok((img, canvas.mode == "Rgb" && canvas.icc_profile.is_none() && !srgb))
+    });
+    ranges.check()?;
+    let read = read?;
+    // Canceled while the image was decoded or encoded, which doesn't stop.
+    cancel::check()?;
+    Ok(read)
+}
+
+/// The image of `bundle`, whose document has `canvas`, and whether it was read from a PNG that says
+/// without a profile that its numbers are sRGB. Without the check that the work wasn't canceled at its end.
+fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memory: Option<u64>) -> Result<(RasterImage, bool)> {
     let (w, h) = (canvas.size.width, canvas.size.height);
     if w == 0 || h == 0 {
         return Err(err(format!("the .pcraft document's canvas of {w} × {h} pixels is empty")));
     }
-    let composite = craft_doc::rendition_with_cancel(bytes, RenditionKind::Composite, limits, &cancel::is_cancelled).map_err(read_err)?;
+    let composite = bundle.rendition(RenditionKind::Composite).map_err(read_err)?;
     if let Some(full) = composite.as_ref().filter(|c| c.is_full_composite) {
         let img = stored_png(&full.bytes, canvas.ppi(), "full-size image")?;
         if (img.width, img.height) != (w, h) {
             return Err(err(format!("the .pcraft document's full-size image is {} × {} pixels, not {w} × {h} as its canvas", img.width, img.height)));
         }
-        return Ok(img);
+        return Ok((tagged(img, &full.bytes, bundle, canvas)?, names_srgb(&full.bytes)));
     }
-    let reason = match combine(bytes, &canvas, limits, max_work)? {
-        Ok(img) => return Ok(img),
+    let reason = match combine(bundle, canvas, max_work, manifest_memory)? {
+        Ok(img) => return Ok((img, false)),
         Err(reason) => reason,
     };
     let Some(preview) = composite else {
@@ -79,17 +135,11 @@ fn read(bytes: &[u8], limits: &Limits, max_work: u64) -> Result<RasterImage> {
     // one) scaled by its size, and at least 1 ppi, the least a stored image's resolution reads as.
     let (x, y) = canvas.ppi().unwrap_or((72.0, 72.0));
     let ppi = ((x * f64::from(pw) / f64::from(w)).max(1.0), (y * f64::from(ph) / f64::from(h)).max(1.0));
-    let mut img = stored_png(&preview.bytes, Some(ppi), "preview")?;
+    let mut img = tagged(stored_png(&preview.bytes, Some(ppi), "preview")?, &preview.bytes, bundle, canvas)?;
     let reduced = (img.width, img.height) != (w, h);
     let (pw, ph) = (img.width, img.height);
     img.note = reduced.then(|| format!("only the {pw} × {ph} preview of this {w} × {h} pixel .pcraft document was read: {reason}"));
-    Ok(img)
-}
-
-/// Whether the document of `.pcraft` bundle `bytes` is RGB and names no color profile: the image
-/// [`image`] reads can lack the profile the document has.
-pub fn untagged_rgb(bytes: &[u8]) -> bool {
-    craft_doc::pcraft_document(bytes, &limits()).is_ok_and(|canvas: Canvas| canvas.mode == "Rgb" && canvas.icc_profile.is_none())
+    Ok((img, names_srgb(&preview.bytes)))
 }
 
 /// `max_entry` limits the decoded size of an entry. `max_total` is twice that and covers one
@@ -119,6 +169,40 @@ fn stored_png(png: &[u8], ppi: Option<(f64, f64)>, what: &str) -> Result<RasterI
         Some(r) => raster_image(&super::ppi::with_png_resolution(png, r)),
         None => raster_image(png),
     }
+}
+
+/// `img`, the full-size image or the preview of `bundle` read from its PNG `png`, written again with the
+/// RGB ICC profile its RGB document names, which the numbers of the document's flattened images are in.
+/// `img` comes back as it is when `png` says what its colors are in, when it holds grays, and when the
+/// profile or the pixels can't be read.
+fn tagged(img: RasterImage, png: &[u8], bundle: &PcraftBundle<'_>, canvas: &Canvas) -> Result<RasterImage> {
+    if canvas.mode != "Rgb" || canvas.icc_profile.is_none() || tells_its_colors(png) {
+        return Ok(img);
+    }
+    let icc = match bundle.icc_profile() {
+        Ok(icc) => icc.filter(|icc| vectorcraft_doc::cmyk::icc_color_space(icc) == Some(*b"RGB ")),
+        Err(craft_doc::Error::Cancelled) => return Err(EngineError::Cancelled),
+        Err(_) => None,
+    };
+    let Some(icc) = icc else { return Ok(img) };
+    let allowance = vectorcraft_doc::raster_allowance(&img.blob.bytes);
+    let pixels = vectorcraft_doc::decode::decode_within(&img.blob.bytes, allowance).ok().flatten();
+    let Some((pixels, _)) = pixels.filter(|(pixels, _)| pixels.color().has_color()) else { return Ok(img) };
+    let clip = img.clip.as_ref().map(|(path, _)| path.clone());
+    match as_png(pixels, Some(icc), img.ppi) {
+        Ok(written) => Ok(png_with_clip(written, clip)),
+        Err(_) => Ok(img),
+    }
+}
+
+/// Does PNG `png` say what space its colors are in, with an ICC profile or as a standard space?
+fn tells_its_colors(png: &[u8]) -> bool {
+    png_embeds_profile(png) || named_rgb_space(png).is_some()
+}
+
+/// Does PNG `png` say without an ICC profile that its numbers are sRGB?
+fn names_srgb(png: &[u8]) -> bool {
+    named_rgb_space(png) == Some(NamedSpace::Srgb)
 }
 
 /// The document members that size the image and decide whether its layers can be combined.
@@ -305,7 +389,7 @@ fn reading_work<'a>(layers: impl Iterator<Item = &'a Layer>, (w, h): (u32, u32),
     })
 }
 
-/// Combines the canvas of `.pcraft` bundle `bytes` from its layers or reports why it can't.
+/// Combines the canvas of `bundle` from its layers or reports why it can't.
 /// The document must be RGB at 8 or 16 bits, and the canvas's pixels as 32-bit floating-point RGBA
 /// must fit within [`MAX_RASTER_ALLOC`]. The [`reading_work`] of all visible layers must fit
 /// within `max_work` before any is read. Each visible layer must be a raster layer that blends
@@ -317,7 +401,12 @@ fn reading_work<'a>(layers: impl Iterator<Item = &'a Layer>, (w, h): (u32, u32),
 /// value scaled toward opaque by the mask's density). An RGB ICC profile the document names is
 /// kept in the PNG. Another profile prevents combining, as does a visible layer without saved
 /// pixels or with samples other than 8 or 16 bits.
-fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Result<std::result::Result<RasterImage, String>> {
+fn combine(
+    bundle: &PcraftBundle<'_>,
+    canvas: &Canvas,
+    max_work: u64,
+    manifest_memory: Option<u64>,
+) -> Result<std::result::Result<RasterImage, String>> {
     let no = |reason: &str| Ok(Err(reason.to_string()));
     if canvas.mode != "Rgb" {
         return Ok(Err(format!("the document's color mode is {}, not RGB", canvas.mode)));
@@ -332,36 +421,34 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Res
     if pixels.saturating_mul(16) > MAX_RASTER_ALLOC {
         return no("the canvas is too large to combine its layers");
     }
-    let Layers { layers } = craft_doc::pcraft_document_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?;
+    let Layers { layers } = bundle.document().map_err(read_err)?;
     let visible: Vec<usize> = layers.iter().enumerate().filter(|(_, l)| l.visible).map(|(i, _)| i).collect();
     if let Some(reason) = visible.iter().find_map(|&i| unsupported(&layers[i])) {
         return Ok(Err(reason));
     }
-    // The layers' reader goes through the bundle's list of files up to twice, to read it and to
-    // index it by name for the first tile. It also reads the manifest. Files larger packed than
+    // The bundle's list of files is gone through twice, to read it and to index it by name for the
+    // first tile of a layers' reader, which also reads the manifest. Files larger packed than
     // unpacked take more to read than their size says.
-    let sizes = |a: Archive| {
-        let listed = (a.directory_size()? as u64).saturating_mul(2);
-        Some(((a.exact_size("manifest.json")? as u64).saturating_add(listed), a.padding()))
-    };
-    let Some((opening, padding)) = Archive::open(bytes, usize::from(u16::MAX)).ok().and_then(sizes) else {
-        return no("the sizes of the files in the document can't be read");
-    };
+    let opening = bundle.manifest_size().saturating_add(bundle.directory_size().saturating_mul(2));
     let too_many = || no("the document's visible layers are too many to combine at its size");
-    let work = reading_work(visible.iter().map(|&i| &layers[i]), (w, h), opening, padding);
+    let work = reading_work(visible.iter().map(|&i| &layers[i]), (w, h), opening, bundle.padding());
     if work > max_work {
         return too_many();
     }
     let mut remaining = max_work - work;
     let icc = match canvas.icc_profile {
-        Some(_) => craft_doc::pcraft_icc_profile_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?,
+        Some(_) => bundle.icc_profile().map_err(read_err)?,
         None => None,
     };
     if icc.as_deref().is_some_and(|icc| vectorcraft_doc::cmyk::icc_color_space(icc) != Some(*b"RGB ")) {
         return no("the document's color profile isn't an RGB profile");
     }
     let n = usize::try_from(pixels).map_err(err)?;
-    let mut out = vec![[0.0f32; 4]; n];
+    let no_memory = || no("there isn't enough free memory to combine its layers");
+    if manifest_memory.is_some_and(|bytes| need_memory(bytes.saturating_add(pixels.saturating_mul(PIXEL_MEMORY))).is_err()) {
+        return no_memory();
+    }
+    let Ok(mut out) = vectorcraft_doc::cmyk::zeroed::<[f32; 4]>(n) else { return no_memory() };
     let mut reader: Option<PcraftLayers<'_>> = None;
     for i in visible {
         let l = &layers[i];
@@ -376,7 +463,7 @@ fn combine(bytes: &[u8], canvas: &Canvas, limits: &Limits, max_work: u64) -> Res
                     remaining = left;
                     drop(reader.take());
                 }
-                let opened = PcraftLayers::open_with_cancel(bytes, limits, &cancel::is_cancelled).map_err(read_err)?;
+                let opened = bundle.layers().map_err(read_err)?;
                 reader.insert(opened).layer_rgba(&[i], Masks::Enabled)
             }
             Some(read) => read,

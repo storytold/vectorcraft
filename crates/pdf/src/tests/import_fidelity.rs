@@ -8,8 +8,9 @@ use std::sync::Arc;
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with, pdf_with_catalog};
 
 use crate::*;
 
@@ -650,12 +651,15 @@ fn blended_mask_art_of_an_earlier_file_opens_apart_from_the_backdrop() {
     }
 }
 
-/// The resources of a page of [`pattern_page`], a cell or a mask: the graphics states of
-/// [`blended_mask`] and `/Half`, which paints at half opacity, and the patterns `/P0`, `/P1` and on, of
-/// which there are `count`, from object `first`.
+/// The resources of a page of [`pattern_page`], a cell, or a mask. `/Half` sets fill and stroke opacity to 0.5,
+/// `/HalfStroke` sets only stroke opacity to 0.5, and `/Apart` turns off text knockout. The resources also include
+/// the blend modes of [`blended_mask`] and `count` patterns starting at object `first`.
 fn pattern_resources(first: usize, count: usize) -> String {
     let patterns: String = (0..count).map(|i| format!("/P{i} {} 0 R ", first + i)).collect();
-    format!("/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> >> /Pattern << {patterns} >>", blend_modes())
+    format!(
+        "/ExtGState << {}/Half << /ca 0.5 /CA 0.5 >> /HalfStroke << /CA 0.5 >> /Apart << /TK false >> >> /Pattern << {patterns} >>",
+        blend_modes()
+    )
 }
 
 /// The tiling patterns that draw `cells`, one after another from object `first`, with a tile of 20 × 20
@@ -1258,6 +1262,27 @@ fn a_see_through_stroke_replaces_the_fill_of_its_operator_in_nested_art() {
     assert_colors(&d, &[(25, half_blue), (30, half_blue), (45, half_red)], "a type 3 glyph");
 }
 
+/// An opaque stroke drawn after a see-through fill of the same path in a knockout group is an object of its
+/// own over earlier art of the group, which it replaces whole. Without such art the two are one object.
+#[test]
+fn an_opaque_stroke_after_a_see_through_fill_replaces_the_art_below_it_in_a_knockout_group() {
+    let x = first_extra(1);
+    let square = "40 40 20 20 re";
+    let clipped = format!("0 1 0 rg 0 0 100 100 re f q 0 0 m 100 0 l 100 100 l 0 90 l h W n /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S Q");
+    for (art, together, page) in [
+        (format!("/Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 1, [255; 3]),
+        (format!("0 1 0 rg 0 0 100 100 re f /Fill gs 1 0 0 rg {square} f 0 0 1 RG 10 w {square} S"), 0, [0, 255, 0]),
+        (clipped, 0, [0, 255, 0]),
+    ] {
+        let dict =
+            format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << {TWO_OPACITIES} >>");
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&stream(&dict, &art)]));
+        let both = all(&d).iter().filter(|n| n.appearance.items.len() == 2).count();
+        assert_eq!(both, together, "{art}");
+        assert_colors(&d, &[(20, page), (37, [0, 0, 255]), (43, [0, 0, 255]), (50, [255, 128, 128])], &art);
+    }
+}
+
 /// A fill and a stroke of one path that blend with each other in an isolated group come in as one path that
 /// isolates its blending. Both keep their blend mode, also when the fill is a pattern whose cell blends.
 #[test]
@@ -1370,14 +1395,44 @@ fn a_text_object_and_a_type3_glyph_under_a_soft_mask_are_masked_once() {
     assert_eq!(painted_under_masks(&squares), [2]);
 }
 
+/// With text knockout off, each glyph is an element of its own (ISO 32000-1, 9.3.8), so a line of type over
+/// another one has its own soft mask, also in one text object. The fill and the stroke of one operator are
+/// one element all the same (11.7.4.4), and those of two operators are two.
+#[test]
+fn overlapping_lines_of_type_with_text_knockout_off_have_a_soft_mask_each() {
+    for (show, masks) in [
+        ("(HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("(HH) Tj 0 -30 Td (HH) Tj", 1),
+        // The kerning goes back 26.88 of the 28.88 pt that the two letters advance.
+        ("[(HH) 1344 (HH)] TJ", 2),
+        ("2 Tr [(HH) 1344 (HH)] TJ", 2),
+        ("/Half gs 2 Tr (HH) Tj", 1),
+        // The second letter's stroke moves to a separate line and shares a mask with its fill.
+        ("2 Tr (H) Tj /HalfStroke gs (H) Tj", 1),
+        ("/Half gs 2 Tr (HH) Tj 0 -8 Td (HH) Tj", 2),
+        ("/Half gs (HH) Tj 1 Tr 1 0 0 1 10 50 Tm (HH) Tj", 2),
+    ] {
+        let content = format!("/Apart gs BT /F1 20 Tf 10 50 Td {show} ET");
+        assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, &content, &[]))).len(), masks, "{content}");
+    }
+    // The fill of the second letter is on a line with a letter shown with text knockout on.
+    let mixed = "/Half gs BT /F1 20 Tf 10 50 Td (H) Tj /Apart gs 2 Tr (H) Tj ET";
+    assert_eq!(painted_under_masks(&open(&under_soft_mask(HALF_MASK, mixed, &[]))).len(), 1, "{mixed}");
+}
+
 /// The letter A of a type 3 font whose glyph draws `art`, with the graphics state `state`: a gray soft mask
 /// (`/Soft`), one that is an opacity of 0.5 (`/Alpha`) or a blend mode (`/Multiply`).
 fn type3_glyph(state: &str, art: &str) -> Document {
+    type3_procedure(state, &format!("1000 0 d0 {art}"))
+}
+
+/// [`type3_glyph`] with the whole glyph procedure.
+fn type3_procedure(state: &str, procedure: &str) -> Document {
     let g = first_extra(1);
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>";
     let gray = stream(form, HALF_MASK);
     let half = stream(&format!("{form} /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>"), "/Half gs 0 0 100 100 re f");
-    let glyph = stream("", &format!("1000 0 d0 {art}"));
+    let glyph = stream("", procedure);
     let font = format!(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
          /Resources << /ExtGState << /Half << /ca 0.5 /CA 0.5 >> >> >> /CharProcs << /A {} 0 R >> \
@@ -1392,6 +1447,19 @@ fn type3_glyph(state: &str, art: &str) -> Document {
     );
     let bytes = one_page(&format!("{state} gs BT /T3 40 Tf 20 20 Td (A) Tj ET"), &resources, &[&gray, &half, &glyph, &font]);
     open_with(&bytes, |o| o.text_as = TextAs::Outlines).document
+}
+
+/// What an uncolored type 3 glyph fills after a path that it fills and strokes keeps the blend mode of the text.
+#[test]
+fn an_uncolored_type3_glyph_keeps_the_blend_mode_after_a_fill_and_stroke() {
+    // Cyan type multiplied with the yellow of the page is green.
+    let page = "1 1 0 rg 0 0 100 100 re f 0 1 1 rg /Multiply";
+    let glyph = "1000 0 0 0 1000 1000 d1 80 w 100 100 300 400 re B 600 100 300 400 re f";
+    let drawn = vectorcraft_testkit::raster::render_artboard(&type3_procedure(page, glyph));
+    for x in [30, 50] {
+        vectorcraft_testkit::raster::assert_rgb(&drawn, x, 68, [0, 255, 0], 4);
+    }
+    vectorcraft_testkit::raster::assert_rgb(&drawn, 40, 68, [255, 255, 0], 4);
 }
 
 /// A fill and a stroke of one path stay one object with one opacity or blend mode in a type 3 glyph, which
@@ -1741,6 +1809,204 @@ fn a_soft_mask_goes_through_its_transfer_function() {
                 assert!((shown - curve(0.5)).abs() < 0.01, "{kind} {tr} {object}: {shown}");
             }
         }
+    }
+}
+
+/// The inks of a mask weigh as they show when a transfer function turns them into grays: through the
+/// CMYK profile the file's `ICCBased` spaces hold, which the document takes, also those of DeviceCMYK
+/// art beside it and before it, and else through the color settings in force. Either is noted.
+#[test]
+fn a_transfer_function_weighs_inks_through_the_profile_of_the_file() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::watch_inks;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let square = "<< /FunctionType 2 /Domain [0 1] /N 2 >>";
+    let spaces = "/ColorSpace << /P [/ICCBased {0}] >>";
+    let read = |art: &str, resources: &str, profile: &[&str]| {
+        let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+        let (r, noted) = watch_inks(|| cms::with_active(front, || transferred("Luminosity", square, art, resources, profile)));
+        (mask_fills(&the_mask(&r.document).1.art).iter().map(|f| f.1).collect::<Vec<_>>(), r.document, noted.expect("inks became grays"))
+    };
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let squared = |cms: Arc<cms::Cms>| cms::with_active(cms, || crate::import_mask::luminance(&cyan)).powi(2);
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let through_file = squared(Arc::new(front.with_cmyk_icc(&icc).unwrap()));
+    let through_front = squared(front.clone());
+    assert!((through_file - through_front).abs() > 0.02, "{through_file} {through_front}");
+
+    let profile = cmyk_profile_object(&icc);
+    let art = "/P cs 1 0 0 0 scn 0 0 50 50 re f 1 0 0 0 k 50 0 50 50 re f";
+    let (grays, d, noted) = read(art, spaces, &[&profile]);
+    assert!(d.color_profiles.cmyk.as_deref().is_some_and(|name| name.contains("Mask Test")), "{:?}", d.color_profiles);
+    assert!(grays.len() == 2 && grays.iter().all(|v| (v - through_file).abs() < 0.01), "{grays:?}, not {through_file}");
+    assert!(noted.settings().is_none(), "the settings' own CMYK space colors none of the mask");
+
+    // The mask is read before the page paints with the profile.
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let group = stream(form, "1 0 0 0 k 0 0 50 50 re f");
+    let mask = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {square} /G {g} 0 R >> >> >>");
+    let resources = format!("{mask} /ColorSpace << /P [/ICCBased {} 0 R] >>", g + 1);
+    let content = "q /GS0 gs 1 0 0 rg 0 0 100 100 re f Q /P cs 1 0 0 0 scn 0 0 10 10 re f";
+    let file = one_page(content, &resources, &[&group, &profile]);
+    let d = cms::with_active(front, || open(&file));
+    let grays = mask_fills(&the_mask(&d).1.art);
+    assert!(grays.len() == 1 && (grays[0].1 - through_file).abs() < 0.01, "{grays:?}, not {through_file}");
+
+    let (grays, _, noted) = read("1 0 0 0 k 0 0 50 50 re f", "", &[]);
+    assert!(grays.len() == 1 && (grays[0] - through_front).abs() < 0.01, "{grays:?}, not {through_front}");
+    assert_eq!(noted.settings().map(|through| through.settings().cmyk.as_str()), Some(cms::DEVICE_CMYK));
+}
+
+/// The inks of a mask go through the CMYK profile that a file holds only when an imported page paints
+/// with it, which is when the document takes the profile.
+#[test]
+fn the_inks_of_a_mask_leave_a_profile_that_no_imported_page_paints_with() {
+    use vectorcraft_color::cms;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let squared = |cms: Arc<cms::Cms>| cms::with_active(cms, || crate::import_mask::luminance(&cyan)).powi(2);
+    let through_file = squared(Arc::new(front.with_cmyk_icc(&icc).unwrap()));
+    let through_front = squared(front.clone());
+    assert!((through_file - through_front).abs() > 0.02, "{through_file} {through_front}");
+
+    let g = first_extra(2);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let (group, profile) = (stream(form, "1 0 0 0 k 0 0 50 50 re f"), cmyk_profile_object(&icc));
+    let square = "<< /FunctionType 2 /Domain [0 1] /N 2 >>";
+    let resources = format!(
+        "/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {square} /G {g} 0 R >> >> >> /ColorSpace << /P [/ICCBased {} 0 R] >>",
+        g + 1
+    );
+    let page = |content: &str| PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+    let (plain, painted) = ("0 0 10 10 re f", "/P cs 1 0 0 0 scn 0 0 10 10 re f");
+    for (second, pages, takes) in [(plain, None, false), (painted, Some(vec![0]), false), (painted, None, true)] {
+        let file = pdf_with(&[page("/GS0 gs 1 0 0 rg 0 0 100 100 re f"), page(second)], &[&group, &profile], None);
+        let d = cms::with_active(front.clone(), || open_with(&file, |o| o.pages.clone_from(&pages))).document;
+        let tagged = d.color_profiles.cmyk.as_deref().is_some_and(|name| name.contains("Mask Test"));
+        assert_eq!(tagged, takes, "{second}, {pages:?}");
+        let grays: Vec<f32> = mask_fills(&the_mask(&d).1.art).iter().map(|f| f.1).collect();
+        let [gray] = grays[..] else { panic!("{second}, {pages:?}: {grays:?}") };
+        let want = if takes { through_file } else { through_front };
+        assert!((gray - want).abs() < 0.01, "{second}, {pages:?}: {gray}, not {want}");
+    }
+}
+
+/// The inks of a mask go through the CMYK profile that only the art of a layer that is off paints with where the
+/// import keeps that art, which is when the document takes the profile.
+#[test]
+fn the_inks_of_a_mask_leave_a_profile_that_only_art_left_out_paints_with() {
+    use vectorcraft_color::cms;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let squared = |cms: Arc<cms::Cms>| cms::with_active(cms, || crate::import_mask::luminance(&cyan)).powi(2);
+    let (through_file, through_front) = (squared(Arc::new(front.with_cmyk_icc(&icc).unwrap())), squared(front.clone()));
+    assert!((through_file - through_front).abs() > 0.02, "{through_file} {through_front}");
+
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let (group, profile) = (stream(form, "1 0 0 0 k 0 0 50 50 re f"), cmyk_profile_object(&icc));
+    let resources = format!(
+        "/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR << /FunctionType 2 /Domain [0 1] /N 2 >> /G {g} 0 R >> >> >> \
+         /ColorSpace << /P [/ICCBased {} 0 R] >> /Properties << /Off {} 0 R >>",
+        g + 1,
+        g + 2
+    );
+    let content = "/OC /Off BDC /P cs 1 0 0 0 scn 0 0 10 10 re f EMC /GS0 gs 1 0 0 rg 0 0 100 100 re f";
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let catalog = format!("/OCProperties << /OCGs [{0} 0 R] /D << /Order [{0} 0 R] /OFF [{0} 0 R] >> >> ", g + 2);
+    let file = pdf_with_catalog(&[page], &[&group, &profile, "<< /Type /OCG /Name (Off) >>"], &catalog, None);
+    for (layers, want) in [(true, through_file), (false, through_front)] {
+        let d = cms::with_active(front.clone(), || open_with(&file, |o| o.layers = layers)).document;
+        let tagged = d.color_profiles.cmyk.as_deref().is_some_and(|name| name.contains("Mask Test"));
+        assert_eq!(tagged, layers, "layers {layers}");
+        let grays: Vec<f32> = mask_fills(&the_mask(&d).1.art).iter().map(|f| f.1).collect();
+        let [gray] = grays[..] else { panic!("layers {layers}: {grays:?}") };
+        assert!((gray - want).abs() < 0.01, "layers {layers}: {gray}, not {want}");
+    }
+}
+
+/// A mask of a gradient in inks that stays a mask, over other art of a knockout group, notes no color settings
+/// as ones that its inks went through. One that becomes the opacity of stops does.
+#[test]
+fn a_gradient_mask_kept_in_a_knockout_group_notes_no_color_settings() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::watch_inks;
+
+    let axial = |space: &str, from: &str, to: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 100 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >> >> >>"
+        )
+    };
+    let g = first_extra(1);
+    let resources = format!(
+        "/Pattern << /A {} /M {} >> /ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>",
+        axial("/DeviceRGB", "1 0 0", "0 0 1"),
+        axial("/DeviceCMYK", "1 0 0 0", "0 0 0 0"),
+    );
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB";
+    let mask = stream(&format!("{form} >>"), "/Pattern cs /M scn 0 0 100 100 re f");
+    for knockout in [false, true] {
+        let group = stream(
+            &format!("{form} /K {knockout} >> /Resources << {resources} >>"),
+            "0 1 0 rg 0 0 100 100 re f /GS0 gs /Pattern cs /A scn 0 0 100 100 re f",
+        );
+        let file = one_page("/Fm Do", &format!("{resources} /XObject << /Fm {} 0 R >>", g + 1), &[&mask, &group]);
+        let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+        let (d, noted) = watch_inks(|| cms::with_active(front, || open(&file)));
+        let masks = all(&d).iter().filter(|n| n.extras().mask.is_some()).count();
+        assert_eq!(masks, usize::from(knockout), "knockout {knockout}");
+        assert_eq!(noted.is_some_and(|noted| noted.settings().is_some()), !knockout, "knockout {knockout}");
+    }
+}
+
+/// A gradient seen through a mask of the same gradient in inks takes the opacity of its stops from the
+/// luminance of the inks through the CMYK profile of the file.
+#[test]
+fn stop_opacity_made_from_inks_goes_through_the_profile_of_the_file() {
+    use vectorcraft_color::cms;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let ends = [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0)];
+    let weights = |cms: Arc<cms::Cms>| cms::with_active(cms, || ends.map(|c| crate::import_mask::luminance(&c)));
+    let through_file = weights(Arc::new(front.with_cmyk_icc(&icc).unwrap()));
+    let through_front = weights(front.clone());
+    assert!((through_file[0] - through_front[0]).abs() > 0.02, "{through_file:?} {through_front:?}");
+
+    let g = first_extra(1);
+    let axial = |space: &str, from: &str, to: &str| {
+        format!(
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace {space} /Coords [0 0 100 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >> >> >>"
+        )
+    };
+    let resources = format!(
+        "/Pattern << /A {} /M {} >> /ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /G {g} 0 R >> >> >>",
+        axial("/DeviceRGB", "1 0 0", "0 0 1"),
+        axial(&format!("[/ICCBased {} 0 R]", g + 1), "1 0 0 0", "0 0 0 0"),
+    );
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let group = stream(form, "/Pattern cs /M scn 0 0 100 100 re f");
+    let file = one_page("/GS0 gs /Pattern cs /A scn 0 0 100 100 re f", &resources, &[&group, &cmyk_profile_object(&icc)]);
+    let d = cms::with_active(front, || open(&file));
+    let nodes = all(&d);
+    assert!(!nodes.is_empty());
+    assert!(nodes.iter().all(|n| n.extras().mask.is_none()), "the opacity is in the stops, not a mask");
+    let stops = nodes.iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) => Some(g.gradient.stops.clone()),
+        _ => None,
+    });
+    let stops = stops.expect("a gradient fill");
+    let [first, .., last] = stops.as_slice() else { panic!("{stops:?}") };
+    for (stop, want) in [(first, through_file[0]), (last, through_file[1])] {
+        assert!((stop.opacity - want).abs() < 0.01, "{stops:?}, not {want}");
     }
 }
 
@@ -3264,6 +3530,17 @@ fn text_becomes_point_type() {
     assert!(all(&r.document).iter().any(|n| n.name.as_deref() == Some("<Text Outlines>")));
 }
 
+/// Type kept as outlines is one path, also with round letters that its font draws with few long curves.
+#[test]
+fn a_line_with_round_letters_is_one_path_of_outlines() {
+    for text in ["Notice", "SOS @ 8&"] {
+        let content = format!("BT /F1 12 Tf 10 30 Td ({text}) Tj ET");
+        let r = open_with(&one_page(&content, HELVETICA, &[]), |o| o.text_as = TextAs::Outlines);
+        let paths = all(&r.document).iter().filter(|n| n.name.as_deref() == Some("<Text Outlines>")).count();
+        assert_eq!(paths, 1, "{text}");
+    }
+}
+
 #[test]
 fn character_spacing_does_not_become_spaces() {
     for size in [12.0, 13.0, 14.0, 15.0] {
@@ -3401,7 +3678,8 @@ fn a_composite_font_is_noted_by_its_cid_font_name() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         fonts.into_values().map(|f| f.name).collect::<Vec<_>>()
     };
     let type0 = |base: &str, enc: &str, descendant: &str| {
@@ -3429,7 +3707,15 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     let pdf = craft::pdf::syntax::Pdf::new(pdf_with(&[page], &[&form], None)).unwrap();
     let mut fonts = crate::import_scan::FontNames::new();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-    let walk = crate::import_scan::walk_page(&pdf.pages()[0], &mut ocgs, false, false, &mut fonts, pdf.decode_limits().max_decoded_stream());
+    let walk = crate::import_scan::walk_page(
+        &pdf.pages()[0],
+        &mut ocgs,
+        false,
+        false,
+        &mut fonts,
+        pdf.decode_limits().max_decoded_stream(),
+        Chunks::default(),
+    );
     assert_eq!(walk.font_dicts.len(), 1);
     assert_eq!(walk.fonts.len(), 1);
 }
@@ -3504,7 +3790,8 @@ fn a_type3_font_on_every_page_has_its_glyph_procedures_read_once() {
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     crate::import_scan::TEST_CHARPROC_DECODES.with(|d| d.set(0));
     for page in pdf.pages().iter() {
-        let scan = crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        let scan =
+            crate::import_scan::scan_page(page, &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default()).unwrap();
         let mapped: std::collections::HashSet<(u128, bool)> = scan.type3_cache_map.values().copied().collect();
         let noted: std::collections::HashSet<(u128, bool)> = fonts.keys().map(|k| (*k, false)).collect();
         assert_eq!(scan.type3_cache_map.len(), 2 * 257);
@@ -3529,7 +3816,8 @@ fn fonts_are_noted_past_font_resources_the_reader_cannot_parse() {
         let pdf = craft::pdf::syntax::Pdf::new(bytes).unwrap();
         let mut fonts = crate::import_scan::FontNames::new();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream()).unwrap();
+        crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, pdf.decode_limits().max_decoded_stream(), Chunks::default())
+            .unwrap();
         let noted: Vec<_> = fonts.into_values().map(|f| (f.name, f.embedded)).collect();
         assert_eq!(noted, [("Helvetica".to_string(), false)], "{junk}");
     }
@@ -4411,6 +4699,226 @@ fn a_form_drawn_over_and_over_stops_at_the_import_s_objects() {
     let cut = open_within(1000);
     assert_eq!(paths(&cut), 1000);
     assert!(left_out(&cut), "{:?}", cut.warnings);
+}
+
+/// An open path of 321 points in a box of 20 × 20 pt, which counts as 20 objects besides its own.
+fn long_path() -> String {
+    let lines: String = (1..=320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
+    format!("0 0 m {lines}")
+}
+
+/// How many paths other than clipping paths the import of `bytes` makes within `limit` objects, how many
+/// of them have a stroke, and whether it says that it left the rest out.
+fn paths_within(limit: usize, bytes: &[u8]) -> (usize, usize, bool) {
+    let r = read_within(limit, bytes);
+    let mut paths = all(&r.document);
+    paths.retain(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. }));
+    let stroked = paths.iter().filter(|n| n.appearance.stroke().is_some()).count();
+    (paths.len(), stroked, r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS))
+}
+
+/// A long path drawn over and over counts for its points at each drawing, also as a clip round other
+/// art and as a path that the file only clips to. The drawings past the limit are left out.
+#[test]
+fn a_long_path_drawn_over_and_over_is_charged_for_its_points() {
+    let long = long_path();
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", &format!("{long}f"));
+    let filled = one_page(&"/F Do ".repeat(100), &format!("/XObject << /F {} 0 R >>", first_extra(1)), &[&form]);
+    let clipping = one_page(&format!("q {long}W n 1 0 0 rg 0 0 20 20 re f Q ").repeat(100), "", &[]);
+    let unpainted = one_page(&format!("q {long}W n q {long}W n Q Q ").repeat(100), "", &[]);
+    for (case, bytes) in [("filled", filled), ("clipping", clipping), ("unpainted", unpainted)] {
+        assert_eq!(paths_within(10_000, &bytes), (100, 0, false), "{case}");
+        // Each drawing takes 21 objects.
+        assert_eq!(paths_within(500, &bytes), (23, 0, true), "{case}");
+    }
+}
+
+/// The points of a path count once when its fill and its stroke become one object, and those of a clip
+/// with nothing in it don't count.
+#[test]
+fn the_points_of_a_path_the_art_does_not_keep_are_not_charged() {
+    let long = long_path();
+    let both = one_page(&format!("{long}B ").repeat(10), "", &[]);
+    assert_eq!(paths_within(210, &both), (10, 10, false));
+    // With room for one of the clips at a time, and for none of them.
+    let empty_clips = one_page(&format!("{}0 0 5 5 re f", format!("q {long}W n Q ").repeat(100)), "", &[]);
+    for limit in [50, 1] {
+        assert_eq!(paths_within(limit, &empty_clips), (1, 0, false), "{limit}");
+    }
+    let followed_by_short = one_page(&format!("{long}f 0 0 5 5 re f"), "", &[]);
+    assert_eq!(paths_within(20, &followed_by_short), (1, 0, true));
+}
+
+/// A dashed mesh stroke counts the points of its clip even when its centerline is short.
+#[test]
+fn a_dashed_mesh_stroke_is_charged_for_its_outline() {
+    let s = first_extra(1);
+    let sh = stream(COONS_MESH, &hex(&coons_patch()));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {s} 0 R >> >>");
+    let bytes = one_page("/Pattern CS /P0 SCN 2 w [0.5 0.5] 0 d 10 50 m 90 50 l S", &resources, &[&sh]);
+    let report = open_with(&bytes, |_| {});
+    assert!(!report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(all(&report.document).iter().any(|n| match &n.kind {
+        NodeKind::Group { children, clip: true } => match children.as_slice() {
+            [clip, mesh] if matches!(mesh.kind, NodeKind::Mesh(_)) => {
+                clip.path_data().is_some_and(|path| path.to_bezpath().elements().len() >= 200)
+            }
+            _ => false,
+        },
+        _ => false,
+    }));
+
+    let report = read_within(5, &bytes);
+    assert!(report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(!all(&report.document).iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+}
+
+/// Without room for a long clip the art in it is left out, and art after it that fits still comes in.
+#[test]
+fn art_in_a_clip_without_room_is_left_out() {
+    let bytes = one_page(&format!("q {}W n 0 0 20 20 re f Q 0 0 5 5 re f", long_path()), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(5, &bytes), (1, 0, true));
+    assert_eq!(paths_within(22, &bytes), (2, 0, false));
+}
+
+/// All that the art left out with its clip took is free again: the points of its paths, and the objects in
+/// a clip group of its own.
+#[test]
+fn art_left_out_with_its_clip_gives_back_all_it_took() {
+    let long = long_path();
+    let after = "0 0 5 5 re f ".repeat(5);
+    // A path of 33 points counts as two objects besides its own.
+    let points: String = (1..=32).map(|i| format!("{i} {} l ", i % 2 * 5)).collect();
+    for inside in [format!("0 0 m {points}f"), "0 0 m 20 0 l 0 20 l h W n 0 0 9 9 re f 1 1 9 9 re f".to_string()] {
+        let bytes = one_page(&format!("q {long}W n {inside} Q {after}"), "", &[]);
+        assert_eq!(paths_within(5, &bytes), (5, 0, true), "{inside}");
+    }
+}
+
+/// The swatch of a pattern first drawn in art left out with its clip stays in the document, and counts.
+#[test]
+fn a_swatch_read_in_art_left_out_with_its_clip_stays_counted() {
+    let content = format!("q {}W n /Pattern cs /P0 scn 0 0 20 20 re f Q {}", long_path(), "0 0 5 5 re f ".repeat(5));
+    let bytes = pattern_page(&content, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    assert_eq!(paths_within(5, &bytes), (4, 0, true));
+}
+
+/// A letter of a Type 3 font drawn again after such a clip, in the span that began in it, is read before the
+/// clip ends. Its art is kept, and counts.
+#[test]
+fn a_letter_read_before_a_clip_without_room_ends_stays_counted() {
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = super::textstroke::type3_font(t3, 'B', 600.0, "0 0 100 100 re f 200 0 100 100 re f 400 0 100 100 re f");
+    let letter = |color: &str| format!("BT /T3 20 Tf 1 0 0 1 20 50 Tm {color} rg (B) Tj ET");
+    let content =
+        format!("q {}W n /Span << /ActualText (XY) >> BDC {} Q {} EMC {}", long_path(), letter("1 0 0"), letter("0 0 1"), "0 0 5 5 re f ".repeat(10));
+    let bytes = one_page(&content, &format!("/Font << /T3 {t3} 0 R >>"), &[&font, &glyph, &to_unicode]);
+    // The letter's art takes four objects, a group of three paths, and leaves four.
+    assert_eq!(paths_within(8, &bytes), (7, 0, true));
+}
+
+/// How many of 20 short paths, drawn after `drawn`, come in within 15 objects. `drawn` has a Type 3 font
+/// `/T3`, whose `B` is three squares, and a pattern `/P0`, whose cell is one path.
+fn short_paths_after(drawn: &str) -> usize {
+    let t3 = first_extra(1);
+    let [font, glyph, to_unicode] = super::textstroke::type3_font(t3, 'B', 600.0, "0 0 100 100 re f 200 0 100 100 re f 400 0 100 100 re f");
+    let cells = tilings(t3 + 3, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    let resources = format!("/Font << /T3 {t3} 0 R >> {}", pattern_resources(t3 + 3, 1));
+    let content = format!("{drawn} 0 g {}", "0 0 5 5 re f ".repeat(20));
+    let (paths, _, full) = paths_within(15, &one_page(&content, &resources, &[&font, &glyph, &to_unicode, &cells[0]]));
+    assert!(full);
+    paths
+}
+
+/// A letter drawn again in a span that ends in such a clip is left out with the clip, and all that its art
+/// took is free again. The cells of the pattern it is painted with stay counted: one is read for the type
+/// and one for each square.
+#[test]
+fn a_letter_placed_in_a_clip_without_room_gives_back_its_art() {
+    let letter = |color: &str| format!("BT /T3 20 Tf 1 0 0 1 20 50 Tm {color} (B) Tj ET");
+    for (color, fit) in [("0 0 1 rg", 15), ("/Pattern cs /P0 scn", 11)] {
+        let drawn = format!("q {}W n /Span << /ActualText (XY) >> BDC {} {} EMC Q", long_path(), letter("1 0 0 rg"), letter(color));
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The art of a letter that only repeats the one before it in its text object isn't placed, and is free
+/// again. The cells of its pattern stay counted: one is read for the type of each letter and one for each
+/// square.
+#[test]
+fn a_letter_that_repeats_another_gives_back_its_art_but_not_its_cells() {
+    let letter = "1 0 0 1 20 50 Tm (B) Tj";
+    // The type takes one object.
+    for (color, fit) in [("1 0 0 rg", 14), ("/Pattern cs /P0 scn", 9)] {
+        let drawn = format!("/Span << /ActualText (XY) >> BDC BT /T3 20 Tf {color} {letter} {letter} ET EMC");
+        assert_eq!(short_paths_after(&drawn), fit, "{color}");
+    }
+}
+
+/// The points of a path that paints nothing don't count: a stroke in a gap of its dashes whose pen is
+/// stretched, and a fill or a stroke with a mesh without triangles.
+#[test]
+fn the_points_of_a_path_that_paints_nothing_are_free_again() {
+    let long = long_path();
+    let short = "0 0 5 5 re f ";
+    let in_gap = one_page(&format!("2 0 0 1 0 0 cm [1 10000] 100 d {long}S {short}{short}"), "", &[]);
+    assert_eq!(paths_within(21, &in_gap), (2, 0, false));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {} 0 R >> >>", first_extra(1));
+    let mesh = stream(TRIANGLE_MESH, ">");
+    for paint in ["/Pattern cs /P0 scn", "/Pattern CS /P0 SCN"] {
+        let operator = if paint.ends_with("scn") { "f" } else { "S" };
+        let bytes = one_page(&format!("{paint} {long}{operator} 0 g {short}{short}"), &resources, &[&mesh]);
+        assert_eq!(paths_within(21, &bytes), (2, 0, false), "{paint}");
+    }
+}
+
+/// A long path left out because the cell of its pattern took the last object gives back its points.
+#[test]
+fn a_path_whose_cell_takes_its_room_gives_back_its_points() {
+    let content = format!("/Pattern cs /P0 scn {}f 0 g {}", long_path(), "0 0 5 5 re f ".repeat(25));
+    let bytes = pattern_page(&content, 20, &["1 0 0 rg 0 0 5 5 re f"]);
+    // The path counts as 20 objects besides its own, for which the cell leaves no room.
+    assert_eq!(paths_within(21, &bytes), (20, 0, true));
+}
+
+/// A stroke that joins the fill of its path leaves the room for the cell of its pattern. One that stays apart
+/// from the fill counts for its points.
+#[test]
+fn a_stroke_along_a_long_fill_counts_only_where_it_stays_apart() {
+    let long = long_path();
+    let cell = "1 0 0 rg 0 0 5 5 re f";
+    let tiled = |state: &str, cell: &str| pattern_page(&format!("{long}f {state} /Pattern CS /P0 SCN {long}S"), 20, &[cell]);
+    let joined = tiled("", cell);
+    assert_eq!(paths_within(22, &joined), (1, 1, false));
+    let drawn: Vec<usize> = read_within(22, &joined).document.patterns.iter().map(|p| p.art.len()).collect();
+    assert_eq!(drawn, [1]);
+    // The fill takes 21 objects, as the stroke does, and the cell one.
+    let apart = tiled("/HalfStroke gs", cell);
+    assert_eq!(paths_within(43, &apart), (2, 1, false));
+    assert_eq!(paths_within(42, &apart), (1, 0, true));
+    // A see-through stroke has its room before the long path of its cell. One in a cell that blends is known
+    // to stay apart once the cell is read.
+    assert_eq!(paths_within(43, &tiled("/HalfStroke gs", &format!("{cell} {long}f"))), (2, 1, true));
+    let blended = tiled("", &format!("/Multiply gs {cell}"));
+    assert_eq!(paths_within(43, &blended), (2, 1, false));
+    assert_eq!(paths_within(42, &blended), (1, 0, true));
+    // The pen of this one is stretched, so the stroke is an outline over the fill.
+    let outlined = one_page(&format!("1 0 0 2 0 0 cm {long}f {long}S"), "", &[]);
+    assert_eq!(paths_within(42, &outlined).0, 2);
+    assert_eq!(paths_within(41, &outlined), (1, 0, true));
+}
+
+/// A stroke after a fill that is left out does not go to an earlier fill of the same outline.
+#[test]
+fn a_stroke_after_a_fill_left_out_is_not_joined_to_an_earlier_fill() {
+    // Closed, the path has 16 elements and counts as an object more. A stroke of the open one is still of
+    // the same outline.
+    let lines: String = (1..15).map(|i| format!("{} {} l ", i * 5, i % 2 * 20 + 10)).collect();
+    let open = format!("0 0 m {lines}");
+    let bytes = one_page(&format!("1 0 0 rg 0 0 1 RG {open}f {open}h f {open}S"), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(3, &bytes), (2, 1, false));
 }
 
 /// A colour that changes in step with the sampling grid along y only (one colour at every grid

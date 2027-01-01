@@ -16,7 +16,6 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft::behavior::press::MAX_CLICK_TIME;
 use craft::behavior::{EditEvent, IconId, PointerButton, Selection, SelectionChange};
 use craft::pages::ui::list::{PageList, PageListEvent, PageListRow};
 use craft::ui::buttons::IconButton;
@@ -66,8 +65,6 @@ struct RowPress {
     row: usize,
     /// Where the press started, in screen points.
     origin: egui::Pos2,
-    /// When the press started, in seconds of the pass clock.
-    time: f64,
 }
 
 /// The Artboard tool's Move Artwork with Artboard and Scale Artwork with Artboard options (#602), with Include
@@ -172,7 +169,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
         Row::new().fit_rank(rank::DETAIL).show(ui, |ui, _| {
             Divider::vertical().show(ui);
             if icon_button(ui, "dc-artboard-options", tl!("Artboard Options"), true) {
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             if icon_button(ui, "dc-rearrange", tl!("Rearrange All Artboards"), n > 1) {
                 open_rearrange(app);
@@ -218,7 +215,7 @@ pub(crate) fn move_art(app: &VectorcraftApp) -> bool {
 
 /// The Fill list of an artboard (Properties › Artboards › Fill, Artboard Options): no background
 /// color, White and Black.
-pub(crate) const FILLS: [&str; 3] = ["None", "White", "Black"];
+pub(crate) const FILLS: [&str; 3] = [tl_later!("None"), tl_later!("White"), tl_later!("Black")];
 
 /// The background colors [`FILLS`] stand for in the active document.
 pub(crate) fn fill_colors(app: &VectorcraftApp) -> [Option<Color>; 3] {
@@ -277,8 +274,8 @@ pub(crate) fn deletable(app: &VectorcraftApp, n: usize) -> Vec<usize> {
     picked(app, n).into_iter().filter(|i| !locked(i)).collect()
 }
 
-/// The artboards a name typed in artboard `i`'s row's name field goes to: the selected artboards
-/// ([`picked`]) when `i` is one of them, else `i` alone. Locked artboards are renamed too.
+/// The artboards a change to artboard `i` goes to where a dialog or Properties changes several at once: the selected
+/// artboards ([`picked`]) when `i` is one of them, else `i` alone, locked artboards included.
 pub(crate) fn renamed_with(app: &VectorcraftApp, i: usize) -> Vec<usize> {
     let all = picked(app, app.session.active().map_or(0, |d| d.doc.artboards.len()));
     if all.contains(&i) { all } else { vec![i] }
@@ -424,8 +421,8 @@ pub(crate) fn open_menu_facts(app: &VectorcraftApp) -> Option<&MenuFacts> {
 
 /// Run an artboard command chosen from a menu or the command palette while the Artboard tool is in
 /// use, with the view and the tool's selection following it as they do in the Artboards panel: a
-/// new artboard becomes active, the copies are selected, and a deletion makes a remaining artboard
-/// active. None for any other command or tool.
+/// new artboard becomes active, the copies are selected, also those that Transform Again makes, and a
+/// deletion makes a remaining artboard active. None for any other command or tool.
 pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if app.session.tool_id() != "artboard" {
         return None;
@@ -441,6 +438,15 @@ pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Op
             let all = picked(app, n);
             app.run(id, p.clone()).inspect(|r| select_copies(app, &all, r))
         }
+        "object.transformAgain" => {
+            let all = app.session.active().map(repeated_artboards).unwrap_or_default();
+            app.run(id, p.clone()).inspect(|r| {
+                // It repeated a copy of artboards.
+                if app.session.active().is_some_and(|d| d.doc.artboards.len() > n) {
+                    select_copies(app, &all, r);
+                }
+            })
+        }
         "artboard.delete" => app.run(id, p.clone()).inspect(|_| {
             let listed = p["indices"].as_array().and_then(|l| l.iter().filter_map(Value::as_u64).min());
             let first = listed.or(p["index"].as_u64()).unwrap_or(0) as usize;
@@ -449,6 +455,12 @@ pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Op
         "artboard.deleteEmpty" => delete_empty(app),
         _ => return None,
     })
+}
+
+/// The artboards that Transform Again moves or copies in `st`, in order.
+fn repeated_artboards(st: &vectorcraft_engine::DocState) -> Vec<usize> {
+    let Some(vectorcraft_engine::LastTransform::Artboards(again)) = &st.last_transform else { return vec![] };
+    st.doc.artboards.iter().enumerate().filter(|(_, a)| again.ids.contains(&a.id)).map(|(i, _)| i).collect()
 }
 
 /// `artboard.selectAll`: the Artboard tool, chosen first when another tool is in use, selects every
@@ -477,6 +489,20 @@ fn select_several(app: &mut VectorcraftApp, mut keys: Vec<usize>, n: usize) {
     }
     keys.insert(0, active);
     app.session.set_tool_option("selected", &json!(keys));
+}
+
+/// The list went to the row of artboard `i` (of `n`): it becomes the active artboard. When it is one of several the
+/// Artboard tool has selected, they all stay selected: a press on such a row, its menu and its name field act on all
+/// of them, and a click that ends there reports the row as the only one picked.
+fn go_to(app: &mut VectorcraftApp, i: usize, n: usize) {
+    let mut all = tool_selection(app, n);
+    if all.len() > 1 && all.contains(&i) {
+        all.retain(|j| *j != i);
+        all.push(i);
+        select_several(app, all, n);
+    } else {
+        select(app, i);
+    }
 }
 
 /// Choose the Artboard tool when another is in use.
@@ -645,8 +671,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The row of document `uid` whose plain click ended in this pass, with the preference
 /// `artboardsPanelSelectsTool` on. A press makes its row active at once ([`PageListEvent::Go`]), as an arrow
 /// key, a right-click and a press on a row's icons do, so the click is told apart here: a primary press with no
-/// modifier on the row and not on its lock or options icon, released where it went down before the list starts to drag
-/// a held row, that opened no menu and that Escape did not cancel. `list` is the id of the list's panel.
+/// modifier on the row and not on its lock or options icon, released where it went down however long it was held, that
+/// opened no menu and that Escape did not cancel. Losing the pointer before the release is no click.
+/// `list` is the id of the list's panel.
 fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, uid: u64, events: &[PageListEvent]) -> Option<usize> {
     if !app.session.prefs.artboards_panel_selects_tool {
         app.ui.artboards_ui.pressed = None;
@@ -665,22 +692,22 @@ fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, ui
     let up = frame.release == Some(PointerButton::Primary);
     let held = pointer::held_press_in(ctx, list).is_some();
     let menu = events.iter().any(|event| matches!(event, PageListEvent::ContextMenu(_)));
+    let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
     // Escape or the window losing focus ends the press without a click, also in the frame that brings its release. The
-    // key stage takes an Escape out of egui's events, so it is read from there.
-    let canceled = !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
+    // key stage takes an Escape out of egui's events, so it is read from there. Losing the pointer before the release
+    // ends the press too; a touch loses it after its release.
+    let gone = ctx.input(|i| i.raw.events.iter().take_while(|event| !ends(event)).any(|event| matches!(event, egui::Event::PointerGone)));
+    let canceled = gone || !keys::escape_places(ctx).is_empty() || ctx.input(|i| i.raw.events.contains(&egui::Event::WindowFocused(false)));
     // Where the pointer went while the button was down, and where the button came up: a pointer that moves away and back
     // drags the row, and it may move on after the release.
     let mut path: Vec<egui::Pos2> = ctx.input(|i| {
-        let ends = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
         let moved = |event: &egui::Event| if let egui::Event::PointerMoved(at) = event { Some(*at) } else { None };
         i.raw.events.iter().take_while(|event| !ends(event)).filter_map(moved).collect()
     });
     path.extend(if up { frame.pick_pos } else { frame.pos });
     let open = app.ui.artboards_ui.pressed.take().filter(|press| {
-        // The list starts dragging a row held this long, moved or not.
-        let brief = frame.time - press.time <= MAX_CLICK_TIME;
         let still = path.iter().all(|at| at.distance(press.origin) <= frame.slop);
-        press.uid == uid && brief && still && !menu && !canceled
+        press.uid == uid && still && !menu && !canceled
     });
     if starts {
         // Every icon at a row's end is a trailing part, whatever its number.
@@ -691,8 +718,7 @@ fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, ui
                 && pointer::press_winner_at(ctx, press.origin).is_none_or(|(_, part)| part.is_none_or(|part| part.key != icon))
         });
         let row = events.iter().find_map(|event| if let PageListEvent::Go(row) = event { Some(*row) } else { None });
-        app.ui.artboards_ui.pressed =
-            plain.filter(|_| held).zip(row).map(|(press, row)| RowPress { uid, row, origin: press.origin, time: press.time });
+        app.ui.artboards_ui.pressed = plain.filter(|_| held).zip(row).map(|(press, row)| RowPress { uid, row, origin: press.origin });
     } else if !up && held {
         app.ui.artboards_ui.pressed = open;
     }
@@ -738,7 +764,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
         .collect();
     for event in events {
         match event {
-            PageListEvent::Go(row) if !chosen.contains(&row) => select(app, row),
+            PageListEvent::Go(row) if !chosen.contains(&row) => go_to(app, row, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) if keys.len() > 1 => select_several(app, keys, n),
             PageListEvent::Selection(SelectionChange::Set(keys)) => {
                 if let Some(&row) = keys.first() {
@@ -749,10 +775,11 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
                 use_artboard_tool(app);
                 toggle(app, row, n);
             }
-            PageListEvent::Rename { row, text, .. } => {
+            // The rows selected when the field opened: a click on another row that ends the rename selects that row first.
+            PageListEvent::Rename { rows, text, .. } => {
                 let text = text.trim();
                 if !text.is_empty() {
-                    rename(app, &renamed_with(app, row), text).ok();
+                    rename(app, &rows, text).ok();
                 }
             }
             PageListEvent::Reorder(edit) => reorder(app, &edit),
@@ -761,13 +788,13 @@ pub(crate) fn apply(app: &mut VectorcraftApp, events: Vec<PageListEvent>) {
             }
             PageListEvent::New { duplicate: Some(row), .. } => duplicate(app, row),
             PageListEvent::New { options: true, .. } => {
-                app.run("ui.newArtboard", json!({})).ok();
+                super::run_or_report(app, "ui.newArtboard", json!({}));
             }
             PageListEvent::New { .. } => add_new(app),
             PageListEvent::Delete(_) => delete_selected(app),
             PageListEvent::Options(row) => {
                 select(app, row);
-                app.run("tool.options", json!({"tool": "artboard"})).ok();
+                super::run_or_report(app, "tool.options", json!({"tool": "artboard"}));
             }
             PageListEvent::Fit(row) => {
                 app.run("view.goToArtboard", json!({"index": row})).ok();
@@ -790,7 +817,7 @@ fn reorder(app: &mut VectorcraftApp, edit: &EditEvent<craft::ui::contract::Reord
 
 /// Open Rearrange All Artboards (#681).
 pub(crate) fn open_rearrange(app: &mut VectorcraftApp) {
-    app.run("ui.menuDialog", json!({ "command": "artboard.rearrange" })).ok();
+    super::run_or_report(app, "ui.menuDialog", json!({ "command": "artboard.rearrange" }));
 }
 
 /// Open Rearrange for the selected artboards ([`picked`]), whose OK waits for a click on the

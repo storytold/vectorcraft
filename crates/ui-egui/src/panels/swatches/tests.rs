@@ -366,6 +366,88 @@ fn a_clicked_spot_color_swatch_becomes_a_linked_color_guide_base() {
     assert_eq!(spot(&app), None, "a process color");
 }
 
+/// A recent color clicked in the panel paints the active proxy (Alt: the inactive one) and becomes the Color Guide's
+/// base, in place of a spot color.
+#[test]
+fn an_applied_recent_color_becomes_the_color_guides_base() {
+    use craft::ui::contract::Role;
+
+    for (mods, stroke) in [(egui::Modifiers::NONE, false), (egui::Modifiers::ALT, true)] {
+        let mut app = app();
+        let (id, cmyk) = art_with_two_recent_colors(&mut app);
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        clicked(&mut app, "Ink", none());
+        assert!(app.ui.color_guide_spot.is_some(), "the spot color is the base");
+        let mut panel = Panel::new(app, show);
+        panel.click_role_with(&chip_name(&cmyk), Role::LIST_BOX_OPTION, mods);
+        let app = panel.app();
+        let paints = crate::panels::current_paints(&app);
+        let painted = if stroke { paints.1 } else { paints.0 };
+        assert_eq!(painted, Paint::solid(cmyk), "stroke: {stroke}");
+        assert_eq!(crate::panels::color_guide::base_color(&app), cmyk, "stroke: {stroke}");
+        assert!(app.ui.color_guide_spot.is_none(), "stroke: {stroke}: the base links to no spot color");
+    }
+}
+
+/// While a plug-in run holds the documents, a clicked swatch or recent color is refused: the refusal shows in the
+/// status line, the paints stay, and the color does not become the Color Guide's base.
+#[test]
+fn a_refused_swatch_or_recent_color_leaves_the_color_guides_base() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+    });
+    app.ui.color_guide_base = Some(Color::WHITE);
+    let paints = crate::panels::current_paints(&app);
+    type Click = fn(&mut VectorcraftApp);
+    let clicks: [(&str, Click); 3] = [
+        ("a swatch", |app| clicked(app, "Ink", none())),
+        ("a swatch with Alt", |app| clicked(app, "Ink", alt())),
+        ("a recent color", |app| apply_recent(app, Color::BLACK, false)),
+    ];
+    for (what, click) in clicks {
+        app.status("");
+        click(&mut app);
+        assert_eq!(app.ui.status, busy, "{what}: the refusal shows");
+        assert_eq!(crate::panels::current_paints(&app), paints, "{what}: the paints stay");
+        assert_eq!(app.ui.color_guide_base, Some(Color::WHITE), "{what}: the base stays");
+        assert!(app.ui.color_guide_spot.is_none(), "{what}: the base links to no spot color");
+    }
+}
+
+/// While a plug-in run holds the documents, an Alt-clicked swatch leaves the selected gradient stop or freeform point
+/// and the Color Guide's base as they are, and the refusal shows in the status line.
+#[test]
+fn a_refused_stop_or_point_recolor_leaves_the_color_guides_base() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let cases = [
+        ("stop", "paint.setFill", json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})),
+        ("point", "paint.editGradient", json!({"kind": "freeform"})),
+    ];
+    for (case, command, params) in cases {
+        let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+            app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+            app.run(command, params).unwrap();
+            let select = if case == "stop" { "gradient.selectStop" } else { "paint.freeform.selectPoint" };
+            app.run(select, json!({"index": 1})).unwrap();
+        });
+        let ink = Color::from_hex("#0066cc").unwrap();
+        let recolored = crate::panels::gradient::recolor_selected(&mut app, ink, &json!({"swatch": "Ink"}));
+        assert_eq!(recolored, Err(busy.clone()), "{case}: the selected {case} takes the click");
+        app.ui.color_guide_base = Some(Color::WHITE);
+        let paints = crate::panels::current_paints(&app);
+        app.status("");
+        clicked(&mut app, "Ink", alt());
+        assert_eq!(app.ui.status, busy, "{case}: the refusal shows");
+        assert_eq!(crate::panels::current_paints(&app), paints, "{case}: the paints stay");
+        assert_eq!(app.ui.color_guide_base, Some(Color::WHITE), "{case}: the base stays");
+        let selected = if case == "stop" { app.session.selected_stop() } else { app.session.selected_freeform_point() };
+        assert_eq!(selected, Some(1), "{case}: it stays selected");
+    }
+}
+
 /// The hex colors of the stops of the selection's gradient fill, and its stroke's color.
 fn stops_and_stroke(app: &VectorcraftApp) -> (Vec<String>, String) {
     let (fill, stroke) = crate::panels::current_paints(app);
@@ -657,6 +739,28 @@ fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
     assert_ne!(made.name, "Ink", "a new swatch, not this document's Ink");
     assert_eq!(made.paint.color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps red");
     assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
+}
+
+/// A radial gradient dragged from an object onto the panel makes a swatch with its aspect ratio and with its focal point
+/// at the same place in the ellipse.
+#[test]
+fn a_gradient_dropped_on_the_panel_keeps_its_aspect_ratio_and_focal_point() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    let gradient = json!({"kind": "radial", "start": [25, 25], "end": [50, 25], "aspect": 50, "focal": [30, 27]});
+    app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+    let dragged = crate::panels::current_paints(&app).0;
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
+    dropped_below(&mut app, PanelDrag::paint_from(dragged, source), none());
+    let Paint::Gradient(made) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    let on = made.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0));
+    let focal = on.focal.expect("the focal point") - on.start;
+    // The radius along the vector, and the one across it, 90 degrees clockwise.
+    let radius = on.end - on.start;
+    let side = craft_geom::Vec2::new(-radius.y, radius.x) * on.aspect;
+    let [along, across] = [radius, side].map(|radius| focal.dot(radius) / radius.hypot2());
+    assert!((on.aspect - 0.5).abs() < 1e-9, "{on:?}");
+    assert!((along - 0.2).abs() < 1e-9 && (across - 0.16).abs() < 1e-9, "{along} along and {across} across: {on:?}");
 }
 
 /// A pattern dragged from the Fill/Stroke proxy of another document onto the panel, or a pattern swatch row held from
@@ -1159,6 +1263,24 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
+/// Rows of one kind share one slot for their secondary press: a new press replaces the press of a row that is gone, and
+/// a row forgets only its own.
+#[test]
+fn chip_rows_share_one_slot_for_a_secondary_press() {
+    use super::super::{keep_secondary_press, secondary_press};
+
+    let ctx = egui::Context::default();
+    let (gone, row) = (egui::Id::unique("gone"), egui::Id::unique("row"));
+    keep_secondary_press(&ctx, gone, Some(1_usize));
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!((secondary_press(&ctx, gone), secondary_press::<usize>(&ctx, row)), (Some(1_usize), None));
+    keep_secondary_press(&ctx, row, Some(2_usize));
+    assert_eq!((secondary_press::<usize>(&ctx, gone), secondary_press(&ctx, row)), (None, Some(2_usize)));
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 1);
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 0);
+}
+
 /// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.
 #[test]
 fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
@@ -1176,8 +1298,7 @@ fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
             if let Some(color) = super::super::recent_colors(app, &mut row, None)
                 && !sizing
             {
-                super::super::color_guide::choose_base(app, color);
-                apply_click(app, &row, json!({"color": color_json(&color)}));
+                apply_recent(app, color, false);
             }
         }
     });
@@ -1869,12 +1990,49 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0, pattern_key(&cmyk, &cms, "Gray", 24).expect("a key").0);
     assert_eq!(a.1, b.1, "both documents hold the same art");
     assert_ne!(a, b, "the swatch is keyed by the color mode");
+    let mut unfilled = (*rgb).clone();
+    unfilled.setup.dont_fill_open_paths = true;
+    assert_ne!(pattern_key(&Arc::new(unfilled), &cms, "Gray", 24).expect("a key").0, a, "the swatch is keyed by Don't Fill Open Paths");
     let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
     let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
     assert_ne!(pattern_key(&cmyk, &other, "Gray", 24).expect("a key").0, b, "the swatch is keyed by the color settings");
+    // The art can hold plug-in effects, which draw nothing while their plug-in is not installed.
+    {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+        let _steady = steady_plugins();
+        let key = || pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0;
+        let (before, id) = (key(), "test.ui.pattern.key");
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = key();
+        assert!(registry::remove(id));
+        assert_ne!(installed, before, "the swatch is keyed by the installed plug-ins");
+        assert_ne!(key(), installed, "removing the plug-in draws the swatch again");
+    }
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
+}
+
+/// A pattern swatch shows pure CMYK black as the canvas does.
+#[test]
+fn a_pattern_swatch_follows_the_black_on_screen() {
+    use crate::testing::black_on_screen;
+    use craft::ui::primitives::textures::ThumbRender;
+    use vectorcraft_doc::pattern::PatternDef;
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_pattern_swatch_follows_the_black_on_screen") {
+        return;
+    }
+    let mut doc = black_on_screen::page();
+    let mut def = PatternDef::new("Black", vec![doc.layers[0].children().unwrap()[0].clone()]);
+    def.tile = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(def);
+    let (doc, cms) = (Arc::new(doc), vectorcraft_color::cms::active());
+    black_on_screen::assert_followed(|| {
+        let key = pattern_key(&doc, &cms, "Black", 24).expect("a key").0;
+        (key, ThumbRender::Ready(pattern_image(&doc, "Black", 24).expect("the pattern draws")))
+    });
 }
 
 /// A swatch library's tiles show out-of-gamut colors as printable ones while a CMYK document is active. They repaint
@@ -1905,6 +2063,41 @@ fn a_library_panels_tiles_show_printable_colors_for_a_cmyk_document() {
     panel.frame();
     let after = assert_shown_printable(&mut panel, blue, 1);
     assert_ne!(after.to_hex(), before.to_hex(), "the other profile prints the blue differently");
+}
+
+/// A swatch library's tiles of a Lab spot color, its tint and a gradient linked to it show the color that the active
+/// document shows for it, in Lab values or in CMYK values, and follow the Spot Colors option.
+#[test]
+fn a_library_panels_tiles_show_a_lab_spot_as_the_document_does() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_library_panels_tiles_show_a_lab_spot_as_the_document_does") {
+        return;
+    }
+    // A blue that CMYK printing cannot show.
+    let lab = Color::Lab { l: 32.0, a: 79.0, b: -108.0 };
+    let cmyk = Document::cmyk_ink(lab);
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Lab Ink", "color": {"l": 32, "a": 79, "b": -108}, "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink Tint", "swatch": "Lab Ink", "tint": 50})).unwrap();
+    let stops = json!([{"offset": 0, "swatch": "Lab Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("swatch.new", json!({"name": "Ink Ramp", "gradient": {"stops": stops}})).unwrap();
+    let names = ["Lab Ink", "Ink Tint", "Ink Ramp"];
+    let data = app.run("swatch.library.save", json!({"names": names, "name": "inks"})).unwrap()["data"].clone();
+    let library = app.run("swatch.library.load", json!({"data": data, "name": "inks.vcswatches"})).unwrap()["library"].clone();
+    app.run("window.swatchLibrary", json!({"library": library})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    // The spot color's tile and the first color of the gradient's, then the tint's tile.
+    let counts = |panel: &mut Panel| [lab, cmyk, lab.tinted(0.5), cmyk.tinted(0.5)].map(|color| previews_of(panel, color));
+    for use_lab in [true, false, true] {
+        panel.app().run("swatch.spotOptions", json!({ "useLab": use_lab })).unwrap();
+        panel.frame();
+        let want = if use_lab { [2, 0, 1, 0] } else { [0, 2, 0, 1] };
+        assert_eq!(counts(&mut panel), want, "Lab values {use_lab}");
+    }
 }
 
 /// A swatch library's tile of a gradient between two spot inks shows them printed over each other. The inks are the
@@ -2054,6 +2247,7 @@ fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
 #[test]
 fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     use crate::tests::panel_harness::Panel;
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
     app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
@@ -2075,6 +2269,110 @@ fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
 }
 
+/// The swatch images of a closed document's patterns go with it.
+#[test]
+fn a_closed_documents_pattern_swatches_are_dropped() {
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let kept = || PATTERN_IMAGES.with(|c| c.borrow().len());
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    panel.frame();
+    assert!(kept() > 0, "the panel shows the pattern");
+    let ctx = panel.ctx().clone();
+    let mut app = panel.app();
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(kept() > 0, "nothing closed");
+    // As a render worker still holds it.
+    let art = doc(&app).pattern("Dots").expect("the pattern").art.clone();
+    app.session.execute("file.close", &json!({})).unwrap();
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(kept() > 0, "something still holds the art");
+    drop(art);
+    for _ in 0..64 {
+        crate::closed_memory::release(&mut app, &ctx);
+    }
+    assert_eq!(kept(), 0);
+}
+
+/// One frame of `panel`: how many pattern swatches it draws with their picture, and how many pictures are freed.
+fn drawn_patterns(panel: &mut Panel) -> (usize, usize) {
+    crate::tests::panel_harness::drawn_pictures(panel, "pattern-swatch-")
+}
+
+/// The Swatches panel over more pattern swatches than are kept when they are no longer shown, all in view and shown
+/// again from the panel's recording. The caller holds [`crate::testing::steady_inputs`].
+fn replayed_patterns() -> Panel {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    let mut app = app();
+    let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    d.swatches.retain(|w| w.paint.is_none());
+    for n in 0..PATTERN_IMAGES_KEPT + 20 {
+        let name = format!("Pattern {n}");
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let tile = Node::path(NodeId(9_000 + n as u64), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.patterns.push(PatternDef::new(&name, vec![Arc::new(tile)]));
+        d.swatches.push(Swatch { paint: pattern_paint(&name), name, global: false, spot: false });
+    }
+    // As `pattern.new` adds one.
+    d.patterns.push(PatternDef::new("No Art", vec![]));
+    d.swatches.push(Swatch { paint: pattern_paint("No Art"), name: "No Art".into(), global: false, spot: false });
+    app.ui.swatches_view = View::SmallThumb;
+    let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "swatches"));
+    for _ in 0..12 {
+        drawn_patterns(&mut panel);
+    }
+    let (runs, (patterns, freed)) = (crate::dock::counts::runs(), drawn_patterns(&mut panel));
+    assert_eq!(crate::dock::counts::runs(), runs, "the idle panel is shown from its recording");
+    assert_eq!(patterns, PATTERN_IMAGES_KEPT + 20, "every pattern swatch is in view, and the one without art has no picture");
+    assert_eq!(freed, 0);
+    panel
+}
+
+/// A Swatches panel shown from its recording keeps the pictures of its tiles while another view makes pictures past the
+/// limit, and renders none again when it next runs.
+#[test]
+fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
+    let _steady = crate::testing::steady_inputs();
+    let mut panel = replayed_patterns();
+    let ctx = panel.ctx().clone();
+    let (runs, renders) = (crate::dock::counts::runs(), PATTERN_RENDERS.with(std::cell::Cell::get));
+    let shown = drawn_patterns(&mut panel);
+    for px in 0..4 {
+        // As another view asks for a pattern swatch it has no picture of.
+        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), 0, 0, px);
+        PATTERN_IMAGES.with(|c| assert!(c.borrow_mut().get(&ctx, &other, |_| true).is_none()));
+        assert_eq!(drawn_patterns(&mut panel), shown, "frame {px}");
+    }
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+
+    // The pointer over the panel runs its body.
+    panel.frame_with(vec![egui::Event::PointerMoved(pos2(100.0, 200.0))]);
+    assert!(crate::dock::counts::runs() > runs, "the panel runs again");
+    assert_eq!(PATTERN_RENDERS.with(std::cell::Cell::get), renders, "with the pictures it had");
+}
+
+/// A Swatches panel shown from its recording keeps the pictures of its tiles when the pictures of art that no document
+/// holds are dropped, and when the cache is emptied.
+#[test]
+fn a_replayed_panel_keeps_pattern_pictures_the_cache_dropped() {
+    let _steady = crate::testing::steady_inputs();
+    let mut panel = replayed_patterns();
+    let runs = crate::dock::counts::runs();
+    let shown = drawn_patterns(&mut panel);
+    forget_dropped_patterns();
+    assert_eq!(drawn_patterns(&mut panel), shown);
+    PATTERN_IMAGES.with(|c| *c.borrow_mut() = PatternImages::default());
+    for _ in 0..3 {
+        assert_eq!(drawn_patterns(&mut panel), shown);
+    }
+    assert_eq!(crate::dock::counts::runs(), runs, "every frame came from the recording");
+}
+
 /// A pattern swatch's image made again, because it lacks a CMYK image for want of memory for its inks, takes the place
 /// of the one before: the textures kept don't grow in number.
 #[test]
@@ -2083,6 +2381,7 @@ fn a_pattern_swatch_made_again_replaces_the_image_before() {
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, NodeId, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, 37, 79].repeat(16)).unwrap()).unwrap());
@@ -2124,6 +2423,7 @@ fn the_panel_renders_a_pattern_swatch_again_after_its_gradients_spot_ink_changes
     use crate::tests::panel_harness::duotone;
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, NodeId};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = app();
     let [warm, ink, duo] = duotone("Duotone");
     let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -2211,7 +2511,7 @@ fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
     let mut version = Arc::new(d);
     let uses = |d: &Arc<Document>| pattern_key(d, &cms, "Fade", 24).expect("a key").1;
     let first = uses(&version);
-    assert!(Rc::ptr_eq(&first, &uses(&version)), "worked out once for the version");
+    assert!(Arc::ptr_eq(&first, &uses(&version)), "worked out once for the version");
     Arc::make_mut(&mut version).swatch_mut("Ink").unwrap().spot = false;
     assert_ne!(uses(&version).deps.key, first.deps.key, "and again for an edited one");
 }

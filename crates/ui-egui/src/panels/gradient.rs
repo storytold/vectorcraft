@@ -37,8 +37,9 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented, Swatch};
-use craft::ui::contract::{Bind, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Trigger, announce};
+use craft::ui::contract::{Bind, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, Trigger, announce};
 use craft::ui::display::{Divider, Icon, Shade, Text};
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
@@ -53,10 +54,10 @@ use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{MAX_REPEATS, MIDPOINT_RANGE, MIN_STOPS, insert_stop, move_stop, remove_stop};
 use vectorcraft_color::{
-    Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
-    GradientStop, MidpointCurve, Paint,
+    Color, ContourCorners, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint,
+    GradientSpread, GradientStop, MidpointCurve, Paint,
 };
 use vectorcraft_doc::inks::SpotInks;
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
@@ -121,6 +122,8 @@ pub struct GradientUi {
     pub(crate) location_scrub: Option<LocationScrub>,
     /// The Location gesture on a midpoint, whose late events must not edit a newly selected marker.
     midpoint_location: Option<MidpointLocation>,
+    /// The stop the open preview's last step moves, which the next move of it replaces, and that preview.
+    moved: Option<(MovedStop, PreviewCommand)>,
     /// A Location gesture's stop was lost and the selection cleared outside a panel pass; the next pass announces it.
     pub(crate) location_lost: bool,
     /// View synchronization restored a stop; the next panel pass announces it once.
@@ -153,6 +156,9 @@ pub(crate) struct RampGesture {
     selections: u64,
     /// The gradient's stops after the ramp's last preview.
     stops: Vec<GradientStop>,
+    /// The interaction open when the gesture began and its preview, which a move of the dragged stop runs after while
+    /// that interaction stays open.
+    joined: Option<((u64, u64), PreviewCommand)>,
     /// Whether the gesture was removed after its preview was committed, by [`crate::edits::end_removed`] or by another
     /// edit before it.
     pub(crate) committed_on_removal: bool,
@@ -248,7 +254,7 @@ struct MidpointLocation {
     preview: u64,
 }
 
-fn midpoint_location_interaction(app: &VectorcraftApp) -> Option<(u64, u64)> {
+fn open_interaction(app: &VectorcraftApp) -> Option<(u64, u64)> {
     let state = app.session.active()?;
     Some((state.uid, state.interaction.as_ref()?.id))
 }
@@ -386,7 +392,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
     }) {
         let may_select = location_scrub_may_select(app);
         if let Err(e) = app.session.commit_interaction() {
-            app.ui.status = e.to_string();
+            app.status(e.to_string());
         }
         app.sync_views();
         if may_select {
@@ -436,7 +442,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
         } else if location_scrub_may_select(app) {
             if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed_location_may_commit(s, app)) {
                 if let Err(e) = app.session.commit_interaction() {
-                    app.ui.status = e.to_string();
+                    app.status(e.to_string());
                 }
                 app.sync_views();
             }
@@ -445,7 +451,7 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
             && !app.session.previews_stop()
         {
             if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             app.sync_views();
         } else {
@@ -588,7 +594,13 @@ fn settle_location_restore(app: &mut VectorcraftApp) -> bool {
 /// Settles lost and restored Location selections for this panel pass and announces each change.
 fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
     settle_location_restore(app);
-    if end_lost_location_scrub(app) {
+    let lost = end_lost_location_scrub(app);
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        // A run that only measures the panel announces nothing: the run that draws it finds what changed.
+        app.ui.gradient_panel.location_lost |= lost;
+        return;
+    }
+    if lost {
         announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
     } else if std::mem::take(&mut app.ui.gradient_panel.location_restored) {
         announce(ui.ctx(), tl!("Another edit was canceled. The stop is selected again."), Politeness::Polite);
@@ -628,7 +640,7 @@ fn end_stale_location_scrub(app: &mut VectorcraftApp, event: &EditEvent<Option<f
     if ends && s.opened && s.interaction.is_some() {
         if matches!(event, EditEvent::Commit { .. }) {
             if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
+                app.status(e.to_string());
             }
             app.sync_views();
         } else {
@@ -695,7 +707,7 @@ fn end_lost_location_scrub_now(app: &mut VectorcraftApp) -> bool {
     }
     if s.opened {
         if let Err(e) = app.session.commit_interaction() {
-            app.ui.status = e.to_string();
+            app.status(e.to_string());
         }
         app.sync_views();
         select_stop(app, None);
@@ -785,21 +797,22 @@ fn select_midpoint(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectMidpoint", json!({ "index": i })).ok();
 }
 
-/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked, unless the proxy in
-/// front shows the default paint of the active painting tool. The ramp shows no diamonds while it cannot.
+/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked or for a freeform gradient,
+/// unless the proxy in front shows the default paint of the active painting tool. The ramp shows no diamonds while it
+/// cannot.
 fn midpoint_selectable(app: &VectorcraftApp) -> bool {
     let s = &app.session;
-    s.tool_paints(!s.fill_active) || !s.active().is_some_and(|st| st.selection.symbol_part.is_some())
+    if s.tool_paints(!s.fill_active) {
+        return true;
+    }
+    let symbol_part = s.active().is_some_and(|st| st.selection.symbol_part.is_some());
+    !symbol_part && current(app).is_none_or(|g| g.gradient.kind != GradientKind::Freeform)
 }
 
-/// A colour dropped on the ramp: recolours stop `on` (fully opaque), or adds an opaque stop of
-/// that colour at `offset`, linked to `link` (a global swatch and tint) when given. Returns the
-/// stops and the index of the stop that took the colour.
-fn drop_color(g: &Gradient, on: Option<usize>, offset: f32, c: Color, link: Option<(String, f32)>) -> (Vec<GradientStop>, usize) {
-    let (mut v, i) = match on.filter(|i| *i < g.stops.len()) {
-        Some(i) => (g.stops.clone(), i),
-        None => insert_stop(g, offset, None, false),
-    };
+/// A colour dropped on the ramp beside its stops: adds an opaque stop of that colour at `offset`, linked to `link` (a
+/// global swatch and tint) when given. Returns the stops and the added stop's index.
+fn drop_color(g: &Gradient, offset: f32, c: Color, link: Option<(String, f32)>) -> (Vec<GradientStop>, usize) {
+    let (mut v, i) = insert_stop(g, offset, None, false);
     v[i].set_color(c, link);
     v[i].opacity = 1.0;
     (v, i)
@@ -827,34 +840,45 @@ fn drag_link(app: &VectorcraftApp, drag: &PanelDrag) -> Option<(String, f32)> {
 /// point of a freeform gradient; the stop or point stays selected and keeps the color's model.
 /// The stop is the one shown as selected ([`vectorcraft_engine::Session::shown_stop`]).
 /// Returns false, and changes nothing, when the active paint is not a gradient or no stop or point
-/// is selected.
-pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Value) -> bool {
-    let Paint::Gradient(g) = active_paint(app) else { return false };
+/// is selected; an edit that fails returns its error.
+pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Value) -> Result<bool, String> {
+    let Paint::Gradient(g) = active_paint(app) else { return Ok(false) };
     if edits_points(app, &g) {
-        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return false };
-        edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": super::color_json(&c), "keepModel": true }));
-        return true;
+        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return Ok(false) };
+        let params = json!({ "index": i, "color": super::color_json(&c), "keepModel": true, "stroke": !app.session.fill_active });
+        return beside_committed_preview(app, |app| try_edit_point(app, "Gradient", params, Live::Released)).map(|()| true);
     }
-    let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return false };
+    let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return Ok(false) };
     let link = dropped_link(app, params);
-    recolor_stop(app, &g.gradient, i, c, link);
-    true
+    recolor_stop(app, i, c, link).map(|()| true)
 }
 
-fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link: Option<(String, f32)>) {
-    if app.session.proxy_text_selection().is_some() && !app.session.tool_paints(!app.session.fill_active) {
-        let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
-        if let Some((name, tint)) = link {
-            patch["swatch"] = json!(name);
-            patch["tint"] = json!(f64::from(tint) * 100.0);
-        }
-        if let Err(e) = edit_stop(app, i, patch, true, Some(i), Live::Released) {
-            app.status(e);
-        }
-    } else {
-        let (v, i) = drop_color(g, Some(i), 0.0, c, link);
-        set_stops_keeping_models(app, &v, Some(i), Live::Released);
+/// Recolor stop `i` of each targeted gradient with `c` at full opacity, linked to `link`, and select it; an edit that
+/// fails returns its error.
+fn recolor_stop(app: &mut VectorcraftApp, i: usize, c: Color, link: Option<(String, f32)>) -> Result<(), String> {
+    let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
+    if let Some((name, tint)) = link {
+        patch["swatch"] = json!(name);
+        patch["tint"] = json!(f64::from(tint) * 100.0);
     }
+    beside_committed_preview(app, |app| edit_stop(app, i, patch, true, Some(i), Live::Released))
+}
+
+/// Write `stops`, which hold a dropped color at stop `i`, with their color models kept, and select that stop; an edit
+/// that fails returns its error.
+fn write_dropped(app: &mut VectorcraftApp, stops: &[GradientStop], i: usize) -> Result<(), String> {
+    beside_committed_preview(app, |app| try_set_stops(app, stops, true, Live::Released))?;
+    select_written_stop(app, Some(i), Live::Released);
+    Ok(())
+}
+
+/// Run `write`, the edit of a clicked or dropped paint. A canvas press in the same pass may have committed a field's
+/// preview; that mark is for the field's own release, so `write` neither uses it up nor is skipped for it.
+fn beside_committed_preview(app: &mut VectorcraftApp, write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>) -> Result<(), String> {
+    let committed = std::mem::take(&mut app.canvas.committed_preview);
+    let written = write(app);
+    app.canvas.committed_preview = committed;
+    written
 }
 
 /// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
@@ -917,6 +941,12 @@ where
     Bind::given(value.map_or(Mixed::Mixed, Mixed::Same))
 }
 
+/// The name of the control captioned `caption`: the caption without its colon. Its [`Field`] draws one where the label
+/// scheme has it. The word alone can have another translation ("Type" is also the word for text).
+pub(crate) fn named(caption: &'static str) -> &'static str {
+    caption.trim_end_matches([':', '：', ' ', '\u{a0}', '\u{202f}'])
+}
+
 /// The Type row: Linear, Radial, Conic, Diamond and Freeform for the paint behind the active
 /// proxy (one of them lit when editing existing gradients). Contour follows them while Show
 /// Contour Gradient Type is on, or while the paint is a contour gradient, so its type shows. The
@@ -933,10 +963,11 @@ pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.prefs.show_contour_gradient || kind == Some(GradientKind::Contour) {
         entries.push(Entry::new(GradientKind::Contour, tl!("Contour Gradient")).icon(IconId::new("dc-contour")));
     }
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Type:")).shade(Shade::Muted).show(ui);
-        let pick = Segmented::new(tl!("Type"), lit(kind), &entries).show(ui);
-        if let Some(k) = pick.events.committed() {
+    let name = named(tl!("Type:"));
+    Field::new(name).show(ui, |ui, _| {
+        // In a row the buttons keep to one line, so the header puts them under the thumbnail before they would wrap.
+        let pick = Row::new().show(ui, |ui, _| Segmented::new(name, lit(kind), &entries).show(ui)).inner;
+        if let Some(k) = pick.as_ref().and_then(|pick| pick.events.committed()) {
             if kind.is_none()
                 && *k != GradientKind::Freeform
                 && let Some(draft) = fill_draft(app)
@@ -960,9 +991,9 @@ fn set_draw_mode(app: &mut VectorcraftApp, mode: FreeformMode) {
 pub(crate) fn draw_radios(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(g) = current(app).filter(|g| g.gradient.kind == GradientKind::Freeform) else { return };
     let mode = shown_points(&g).mode;
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Draw:")).shade(Shade::Muted).show(ui);
-        let group = RadioGroup::new(tl!("Draw"), Bind::given(mode)).show(ui, |ui, _| {
+    let name = named(tl!("Draw:"));
+    Field::new(name).show(ui, |ui, _| {
+        let group = RadioGroup::new(name, Bind::given(mode)).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 Radio::new(FreeformMode::Points).label(tl!("Points")).show(ui);
                 Radio::new(FreeformMode::Lines).label(tl!("Lines")).show(ui);
@@ -1009,7 +1040,7 @@ impl FillDraft {
         match self {
             Self::Solid(ramp) => *ramp,
             // Applying the last gradient fits it to each object, discarding its old placement.
-            Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
+            Self::Mixed => GradientPaint { geom: None, shape: None, freeform: None, ..app.session.last_gradient.clone() },
         }
     }
 }
@@ -1033,11 +1064,9 @@ fn fill_draft(app: &VectorcraftApp) -> Option<FillDraft> {
 fn apply_fill_draft(app: &mut VectorcraftApp) {
     match fill_draft(app) {
         Some(FillDraft::Solid(ramp)) => {
-            app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(ramp))).ok();
+            super::run_or_report(app, "paint.setFill", super::swatch_paint_params(&Paint::Gradient(ramp)));
         }
-        Some(FillDraft::Mixed) => {
-            app.run("paint.lastGradient", json!({ "stroke": false })).ok();
-        }
+        Some(FillDraft::Mixed) => super::run_or_report(app, "paint.lastGradient", json!({ "stroke": false })),
         None => edit(app, json!({}), Live::Released),
     }
 }
@@ -1047,6 +1076,13 @@ fn edit(app: &mut VectorcraftApp, params: Value, phase: Live) {
     let mut p = params;
     p["stroke"] = json!(!app.session.fill_active);
     live_run(app, "Gradient", "paint.editGradient", p, phase);
+}
+
+/// Change each target's own midpoint without copying the stops from the ramp on display.
+fn edit_midpoint(app: &mut VectorcraftApp, index: usize, midpoint: f32, phase: Live) {
+    if let Err(error) = edit_stop(app, index, json!({"midpoint": midpoint}), true, None, phase) {
+        app.status(error);
+    }
 }
 
 /// Write `stops` to the gradient behind the active proxy (live while dragging) and, once
@@ -1073,7 +1109,31 @@ pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], ke
     super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
 }
 
-/// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
+/// An open preview's command and params.
+type PreviewCommand = (String, Value);
+
+/// The open preview that an edit of a stop runs after: one that shows a stop, or one that only edits or reverses the
+/// stops of the active proxy and names no target.
+fn joined_preview(app: &VectorcraftApp) -> Option<PreviewCommand> {
+    let preview = app.session.active()?.interaction.as_ref()?.preview.clone()?;
+    (app.session.previews_stop() || ramp_preview(&preview.0, &preview.1, !app.session.fill_active)).then_some(preview)
+}
+
+/// The steps of `preview`, after the batch params that hold them.
+fn preview_steps(preview: Option<PreviewCommand>) -> (Value, Vec<Value>) {
+    match preview {
+        Some((command, params)) if command == "command.batch" => {
+            let steps = params["commands"].as_array().cloned().unwrap_or_default();
+            (params, steps)
+        }
+        Some((command, params)) => (json!({}), vec![json!({"command": command, "params": params})]),
+        None => (json!({}), Vec::new()),
+    }
+}
+
+/// Edit one stop on each targeted paint, selecting `select` when the gesture ends. In a preview whose last step moves a
+/// stop, an edit of the other fields runs before that step, at the stop's index before the move: the move can give the
+/// stop another index on each paint.
 pub(crate) fn edit_stop(
     app: &mut VectorcraftApp,
     index: usize,
@@ -1082,20 +1142,22 @@ pub(crate) fn edit_stop(
     select: Option<usize>,
     phase: Live,
 ) -> Result<(), String> {
-    patch["index"] = json!(index);
-    patch["skipFreeform"] = json!(true);
-    let params = json!({"stop": patch, "keepModel": keep_model, "stroke": !app.session.fill_active});
-    let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
-    let previous = previous.filter(|(command, previous)| {
-        app.session.previews_stop() || matching_preview(command, previous, "paint.editGradient", index, !app.session.fill_active)
+    let stroke = !app.session.fill_active;
+    let previous = joined_preview(app).or_else(|| {
+        if ramp_owns_open_preview(app) && ramp_marks(app, index) {
+            return app.session.active()?.interaction.as_ref()?.preview.clone();
+        }
+        None
     });
-    if let Some((command, previous)) = previous {
-        let mut batch = if command == "command.batch" { previous.clone() } else { json!({}) };
-        let mut commands = if command == "command.batch" {
-            previous["commands"].as_array().cloned().unwrap_or_default()
-        } else {
-            vec![json!({"command": command, "params": previous})]
-        };
+    let moves = patch.get("offset").is_some();
+    // The last stop takes no midpoint, so a midpoint edit runs on the stops as the move leaves them.
+    let moved = previous.as_ref().filter(|_| !moves && patch.get("midpoint").is_none()).and_then(|preview| open_move(app, preview));
+    patch["index"] = json!(moved.map_or(index, |moved| moved.index_before(index)));
+    patch["skipFreeform"] = json!(true);
+    let params = json!({"stop": patch, "keepModel": keep_model, "stroke": stroke});
+    if previous.is_some() {
+        let (mut batch, mut steps) = preview_steps(previous);
+        let last_move = moved.and_then(|_| steps.pop());
         let fields = |params: &Value| {
             let mut fields = params.clone();
             if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
@@ -1107,14 +1169,20 @@ pub(crate) fn edit_stop(
             }
             fields
         };
-        if commands.last().is_some_and(|last| {
-            last["command"] == "paint.editGradient" && last["params"].get("stop").is_some() && fields(&last["params"]) == fields(&params)
-        }) {
-            commands.pop();
+        if !moves
+            && steps.last().is_some_and(|last| {
+                last["command"] == "paint.editGradient" && last["params"].get("stop").is_some() && fields(&last["params"]) == fields(&params)
+            })
+        {
+            steps.pop();
         }
-        commands.push(json!({"command": "paint.editGradient", "params": params}));
-        batch["commands"] = json!(commands);
+        steps.push(json!({"command": "paint.editGradient", "params": params}));
+        steps.extend(last_move);
+        batch["commands"] = json!(steps);
         super::try_live_run(app, "Gradient", "command.batch", batch, phase)?;
+        if moved.is_some() {
+            keep_move(app, moved);
+        }
     } else {
         super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)?;
     }
@@ -1122,19 +1190,132 @@ pub(crate) fn edit_stop(
     Ok(())
 }
 
-fn matching_preview(command: &str, params: &Value, expected: &str, index: usize, stroke: bool) -> bool {
+/// The stop that the last step of an open preview moves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MovedStop {
+    /// The document and the interaction the preview runs in.
+    interaction: (u64, u64),
+    /// The stop's index before the move, which the step names.
+    from: usize,
+    /// The stop's location before the move, in the gradient shown.
+    offset: f32,
+    /// The stop's index in the gradient shown.
+    at: usize,
+    /// Whether the step edits the stroke's gradient.
+    stroke: bool,
+}
+
+impl MovedStop {
+    /// The index before the move of the stop shown at `index`.
+    fn index_before(self, index: usize) -> usize {
+        if index == self.at {
+            return self.from;
+        }
+        let other = if index > self.at { index - 1 } else { index };
+        if other >= self.from { other + 1 } else { other }
+    }
+
+    /// `stops`, those shown, as they are before the move.
+    fn stops_before(self, stops: &[GradientStop]) -> Vec<GradientStop> {
+        let mut before = stops.to_vec();
+        if self.at < before.len() && self.from < before.len() {
+            let stop = before.remove(self.at);
+            before.insert(self.from, GradientStop { offset: self.offset, ..stop });
+        }
+        before
+    }
+}
+
+/// The stop [`run_move`] moved with the last step of `preview`, the active document's open preview. `None` for a preview
+/// that differs in any step from the one the move was kept with, since other steps can give the stops shown other indices.
+fn open_move(app: &VectorcraftApp, preview: &PreviewCommand) -> Option<MovedStop> {
+    let (moved, kept) = app.ui.gradient_panel.moved.as_ref()?;
+    (open_interaction(app) == Some(moved.interaction) && moved.stroke != app.session.fill_active && kept == preview).then_some(*moved)
+}
+
+/// Keep `moved` as the stop that the last step of the open preview moves, with that preview.
+fn keep_move(app: &mut VectorcraftApp, moved: Option<MovedStop>) {
+    let preview = app.session.active().and_then(|st| st.interaction.as_ref()?.preview.clone());
+    app.ui.gradient_panel.moved = moved.zip(preview);
+}
+
+/// Move the stop shown at `index` of `stops`, the gradient's stops now, to `offset`. Each targeted paint moves its own
+/// stop with that index and keeps its other stops. In a preview whose last step moved the same stop, the move takes that
+/// step's place. Returns the stop's new index in the gradient shown.
+fn move_shown_stop(app: &mut VectorcraftApp, stops: &[GradientStop], index: usize, offset: f32, phase: Live) -> usize {
+    let previous = joined_preview(app);
+    let moved = previous.as_ref().and_then(|preview| open_move(app, preview)).filter(|moved| moved.at == index);
+    match moved {
+        Some(moved) => {
+            let (batch, mut steps) = preview_steps(previous);
+            steps.pop();
+            run_move(app, (batch, steps), &moved.stops_before(stops), moved.from, offset, phase)
+        }
+        None => run_move(app, preview_steps(previous), stops, index, offset, phase),
+    }
+}
+
+/// Run the move of stop `index` of `before` to `offset` after the steps `joined` ([`preview_steps`]), which show
+/// `before`, and keep it as the preview's [`MovedStop`]. An error goes to the status line. Returns the stop's new index.
+fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[GradientStop], index: usize, offset: f32, phase: Live) -> usize {
+    let stroke = !app.session.fill_active;
+    let offset = offset.clamp(0.0, 1.0);
+    let params = json!({"stop": {"index": index, "offset": offset, "skipFreeform": true}, "keepModel": true, "stroke": stroke});
+    let (mut batch, mut steps) = joined;
+    let result = if steps.is_empty() && batch == json!({}) {
+        super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
+    } else {
+        steps.push(json!({"command": "paint.editGradient", "params": params}));
+        batch["commands"] = json!(steps);
+        super::try_live_run(app, "Gradient", "command.batch", batch, phase)
+    };
+    if let Err(error) = result
+        && (phase == Live::Released || app.session.active().is_some())
+        && app.ui.status != error
+    {
+        app.status(error);
+    }
+    let at = move_stop(before, index, offset).1;
+    let moved = open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop {
+        interaction,
+        from: index,
+        offset: stop.offset,
+        at,
+        stroke,
+    });
+    keep_move(app, moved);
+    at
+}
+
+/// The params that aim a gradient edit at something other than what the panel edits.
+const PREVIEW_TARGET_KEYS: [&str; 5] = ["id", "ids", "item", "target", "defaultsOnly"];
+
+/// Whether a preview only edits or reverses the stops of the active proxy, the stroke with `stroke`. The engine
+/// adds the proxy a preview edited to params that name none.
+fn ramp_preview(command: &str, params: &Value, stroke: bool) -> bool {
     if command == "command.batch" {
-        return params["commands"].as_array().filter(|commands| !commands.is_empty()).is_some_and(|commands| {
-            commands
-                .iter()
-                .all(|entry| entry["command"].as_str().is_some_and(|command| matching_preview(command, &entry["params"], expected, index, stroke)))
+        return params["commands"].as_array().is_some_and(|commands| {
+            commands.iter().all(|entry| entry["command"].as_str().is_some_and(|command| ramp_preview(command, &entry["params"], stroke)))
         });
     }
-    let selected = if expected == "paint.editGradient" { &params["stop"]["index"] } else { &params["index"] };
-    command == expected
-        && selected.as_u64() == Some(index as u64)
+    command == "paint.editGradient"
         && params["stroke"].as_bool().unwrap_or(false) == stroke
-        && ["id", "ids", "item", "target", "defaultsOnly"].iter().all(|key| params.get(*key).is_none())
+        && (params.get("stops").is_some() || params.get("stop").is_some() || params["reverse"] == true)
+        && params.get("typePath").is_none()
+        && PREVIEW_TARGET_KEYS.iter().all(|key| params.get(*key).is_none())
+}
+
+/// Whether a preview holds only edits of freeform point `index` of the active proxy.
+fn point_preview(command: &str, params: &Value, index: usize, stroke: bool) -> bool {
+    if command == "command.batch" {
+        return params["commands"].as_array().filter(|commands| !commands.is_empty()).is_some_and(|commands| {
+            commands.iter().all(|entry| entry["command"].as_str().is_some_and(|command| point_preview(command, &entry["params"], index, stroke)))
+        });
+    }
+    command == "paint.freeform.setPoint"
+        && params["index"].as_u64() == Some(index as u64)
+        && params["stroke"].as_bool().unwrap_or(false) == stroke
+        && PREVIEW_TARGET_KEYS.iter().all(|key| params.get(*key).is_none())
 }
 
 /// Edit the stops with `params` (live while dragging) and, once released, select stop `select`.
@@ -1152,6 +1333,11 @@ fn select_written_stop(app: &mut VectorcraftApp, select: Option<usize>, phase: L
     }
 }
 
+/// Fade just the selected stop, preserving each gradient's other stops and color links.
+pub(crate) fn set_stop_opacity(app: &mut VectorcraftApp, index: usize, opacity: f32, phase: Live) -> Result<(), String> {
+    super::color::recolor_stop(app, index, |app| edit_stop(app, index, json!({"opacity": opacity.clamp(0.0, 1.0)}), true, None, phase))
+}
+
 /// Paint the active proxy with the linear White, Black gradient, as one undo step (a solid or no
 /// paint becomes that gradient). It runs `paint.setFill` or `paint.setStroke`, so characters
 /// selected with the Type tool take it alone and an unpainted stroke gets its 1 pt weight. With
@@ -1164,7 +1350,7 @@ pub(crate) fn reset_to_linear_white_black(app: &mut VectorcraftApp) {
 
 /// Save the gradient as a swatch; its stops keep their color models.
 fn save_to_swatches(app: &mut VectorcraftApp, g: &GradientPaint) -> Result<(), String> {
-    app.run("swatch.new", super::swatch_paint_params(&Paint::Gradient(Box::new(g.clone())))).map(drop)
+    app.run("swatch.new", super::stored_paint_params(&Paint::Gradient(Box::new(g.clone())))).map(drop)
 }
 
 /// The document's gradient swatches (groups included): name and gradient.
@@ -1297,21 +1483,15 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
-    if !part_hidden(app, HIDE_PRESETS) {
-        presets_picker(app, ui, is_grad.then_some(&g));
-    }
     // How the gradient lies on the stroke behind the Stroke proxy (a linear or radial one).
     let stroke_mode = (!app.session.fill_active && is_grad && !freeform && contour.is_none()).then(|| app.session.proxy_stroke_mode()).flatten();
-    let modes = icon_entries([
-        (StrokeGradientMode::Within, "dc-grad-stroke-within", tl!("Gradient within stroke")),
-        (StrokeGradientMode::Along, "dc-grad-stroke-along", tl!("Gradient along stroke")),
-        (StrokeGradientMode::Across, "dc-grad-stroke-across", tl!("Gradient across stroke")),
-    ]);
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Stroke:")).shade(Shade::Muted).show(ui);
-        let pick = Segmented::new(tl!("Stroke"), lit(stroke_mode), &modes).enabled(stroke_mode.is_some()).show(ui);
-        if let Some(m) = pick.events.committed() {
-            edit(app, json!({"strokeMode": m.name()}), Live::Released);
+    FieldGroup::new(tl!("Gradient")).show(ui, |ui, _| {
+        if !part_hidden(app, HIDE_PRESETS) {
+            presets_picker(app, ui, is_grad.then_some(&g));
+        }
+        stroke_mode_row(app, ui, stroke_mode);
+        if !points && !freeform {
+            ramp_settings(app, ui, &g, is_grad);
         }
     });
     // Along and across, the gradient follows the path: its angle and aspect ratio don't apply.
@@ -1329,15 +1509,6 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         stops_editor(app, ui, &g, is_grad);
         host_fields(app, ui, &g.gradient, is_grad);
         return;
-    }
-    let (method, midpoints, spread) =
-        if is_grad { shared_settings(app, &g) } else { (Some(g.gradient.method), Some(g.gradient.midpoints), Some(g.gradient.spread)) };
-    method_select(app, ui, method, is_grad);
-    midpoints_select(app, ui, midpoints, is_grad);
-    if let Some(contour) = contour {
-        contour_fields(app, ui, contour);
-    } else {
-        spread_select(app, ui, &g, spread, is_grad);
     }
     // The proxy beside the angle and aspect ratio fields.
     Row::new().show(ui, |ui, _| {
@@ -1380,14 +1551,59 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Stroke row: how the gradient lies on the stroke behind the Stroke proxy, dimmed while `mode` is `None`.
+fn stroke_mode_row(app: &mut VectorcraftApp, ui: &mut Ui, mode: Option<StrokeGradientMode>) {
+    let modes = icon_entries([
+        (StrokeGradientMode::Within, "dc-grad-stroke-within", tl!("Gradient within stroke")),
+        (StrokeGradientMode::Along, "dc-grad-stroke-along", tl!("Gradient along stroke")),
+        (StrokeGradientMode::Across, "dc-grad-stroke-across", tl!("Gradient across stroke")),
+    ]);
+    let name = named(tl!("Stroke:"));
+    Field::new(name).enabled(mode.is_some()).show(ui, |ui, _| {
+        let pick = Segmented::new(name, lit(mode), &modes).enabled(mode.is_some()).show(ui);
+        if let Some(m) = pick.events.committed() {
+            edit(app, json!({"strokeMode": m.name()}), Live::Released);
+        }
+    });
+}
+
+/// The Method, Midpoints and Spread rows of the gradient `g`, with the contour rows in Spread's place for a contour
+/// gradient. The menus are dimmed when `is_grad` is off.
+fn ramp_settings(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
+    let (method, midpoints, spread) =
+        if is_grad { shared_settings(app, g) } else { (Some(g.gradient.method), Some(g.gradient.midpoints), Some(g.gradient.spread)) };
+    method_select(app, ui, method, is_grad);
+    midpoints_select(app, ui, midpoints, is_grad);
+    if let Some(contour) = g.contour().filter(|_| is_grad) {
+        contour_fields(app, ui, contour);
+    } else {
+        spread_select(app, ui, g, spread, is_grad);
+    }
+}
+
+/// The Direction row of a contour gradient, with the corners of an outward one, and its Distance row.
 fn contour_fields(app: &mut VectorcraftApp, ui: &mut Ui, contour: ContourGradient) {
     let directions = [Entry::new(ContourDirection::Inward, tl!("Inward")), Entry::new(ContourDirection::Outward, tl!("Outward"))];
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Direction")).shade(Shade::Muted).show(ui);
-        let pick = Segmented::new(tl!("Direction"), Bind::given(contour.direction), &directions).show(ui);
-        if let Some(direction) = pick.events.committed() {
-            edit(app, json!({"contour": {"direction": direction}}), Live::Released);
-        }
+    Field::new(tl!("Direction")).show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
+            let pick = Segmented::new(tl!("Direction"), Bind::given(contour.direction), &directions).show(ui);
+            if let Some(direction) = pick.events.committed() {
+                edit(app, json!({"contour": {"direction": direction}}), Live::Released);
+            }
+            // An inward ramp meets in a sharp line at every corner.
+            if contour.direction == ContourDirection::Outward {
+                let corners = icon_entries([
+                    (ContourCorners::Round, "dc-join-round", tl!("Round Corners")),
+                    (ContourCorners::Sharp, "dc-join-miter", tl!("Sharp Corners")),
+                ]);
+                let pick = Segmented::new(tl!("Corners"), Bind::given(contour.corners), &corners).show(ui);
+                if let Some(corners) = pick.events.committed() {
+                    edit(app, json!({"contour": {"corners": corners}}), Live::Released);
+                }
+            }
+        });
+    });
+    Field::new(tl!("Distance")).show(ui, |ui, _| {
         let field = NumberField::length(tl!("Distance"), Bind::given(Some(contour.distance)), crate::canvas::general_lengths(app))
             .range(0.001..=ContourGradient::MAX_DISTANCE)
             .edit_target(field_target(app))
@@ -1403,7 +1619,7 @@ fn number_presets(values: &[f64], unit: &str) -> Vec<Entry<NumberPick>> {
 
 /// The Angle field with its icon, dimmed for freeform gradients or while the gradient follows a stroke.
 fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
-    Icon::new(IconSpec::svg(IconId::new("rotate-ccw"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
+    Icon::new(IconSpec::svg(IconId::new("dc-angle"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
     let angle = g.geom.map_or(g.angle, |x| x.angle_deg());
     let presets = number_presets(&ANGLE_PRESETS, "°");
     let field = NumberField::new(tl!("Angle"), Bind::given(Some((angle * 10.0).round() / 10.0)))
@@ -1417,16 +1633,18 @@ fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed:
 }
 
 /// The Aspect Ratio field with its icon. The default gradient (with nothing selected, or the Live
-/// Paint Bucket's) fits each object and has no aspect: the field is dimmed for it, and for a
-/// gradient that is not centred or follows a stroke.
+/// Paint Bucket's) fits each object and has an aspect only when a gradient swatch gives it one: the
+/// field shows that one and is dimmed for the default gradient, and for a gradient that is not
+/// centred or follows a stroke.
 fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
     let kind = g.gradient.kind;
     let radial = kind.is_centered() && placed && app.session.gradient_edit_has_objects(!app.session.fill_active);
     Row::new().show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("scaling"))).tooltip(tl!("Aspect Ratio")).enabled(radial).show(ui);
         // A mirrored conic's negative aspect shows as its size; an edit keeps the mirror.
-        let mirror = g.geom.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
-        let asp = g.geom.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
+        let shape = g.geom.or(g.shape);
+        let mirror = shape.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
+        let asp = shape.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
         let presets = number_presets(&ASPECT_PRESETS, "%");
         let field = NumberField::new(tl!("Aspect Ratio"), Bind::given(Some(asp)))
             .unit("%")
@@ -1483,9 +1701,9 @@ fn method_select(app: &mut VectorcraftApp, ui: &mut Ui, current: Option<Gradient
         (GradientMethod::HueCounterclockwise, tl!("Hue Counterclockwise")),
     ]
     .map(|(m, label)| Entry::new(m, label));
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Method:")).shade(Shade::Muted).show(ui);
-        let pick = Select::new(tl!("Method"), lit(current), &methods).enabled(is_grad).show(ui);
+    let name = named(tl!("Method:"));
+    Field::new(name).enabled(is_grad).show(ui, |ui, _| {
+        let pick = Select::new(name, lit(current), &methods).enabled(is_grad).show(ui);
         if let Some(m) = pick.events.committed().filter(|m| Some(**m) != current) {
             edit(app, json!({"method": m.id()}), Live::Released);
         }
@@ -1497,9 +1715,9 @@ fn method_select(app: &mut VectorcraftApp, ui: &mut Ui, current: Option<Gradient
 /// the gradients edited, `None` when they differ.
 fn midpoints_select(app: &mut VectorcraftApp, ui: &mut Ui, current: Option<MidpointCurve>, is_grad: bool) {
     let curves = [(MidpointCurve::Straight, tl!("Straight")), (MidpointCurve::Smooth, tl!("Smooth"))].map(|(c, label)| Entry::new(c, label));
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Midpoints:")).shade(Shade::Muted).show(ui);
-        let pick = Select::new(tl!("Midpoints"), lit(current), &curves).enabled(is_grad).show(ui);
+    let name = named(tl!("Midpoints:"));
+    Field::new(name).enabled(is_grad).show(ui, |ui, _| {
+        let pick = Select::new(name, lit(current), &curves).enabled(is_grad).show(ui);
         if let Some(c) = pick.events.committed().filter(|c| Some(**c) != current) {
             edit(app, json!({"midpoints": c.id()}), Live::Released);
         }
@@ -1514,20 +1732,22 @@ fn spread_select(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, curre
     let spreads = [(GradientSpread::Pad, tl!("Pad")), (GradientSpread::Repeat, tl!("Repeat")), (GradientSpread::Reflect, tl!("Reflect"))]
         .map(|(s, label)| Entry::new(s, label));
     let presets = number_presets(&REPEAT_PRESETS, "");
-    Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Spread:")).shade(Shade::Muted).show(ui);
-        let pick = Select::new(tl!("Spread"), lit(current), &spreads).enabled(is_grad).show(ui);
-        if let Some(s) = pick.events.committed().filter(|s| Some(**s) != current) {
-            edit(app, json!({"spread": s.label().to_lowercase()}), Live::Released);
-        }
-        let repeats = NumberField::new(tl!("Repeats"), Bind::given(Some(f64::from(g.gradient.repeat_count()))))
-            .range(1.0..=f64::from(MAX_REPEATS))
-            .commit_decimals(0)
-            .presets(&presets)
-            .enabled(is_grad && !g.gradient.spread.is_pad())
-            .edit_target(field_target(app))
-            .show(ui);
-        apply_number(app, &repeats.edit, |app, r, phase| edit(app, json!({"repeats": r.round()}), phase));
+    let name = named(tl!("Spread:"));
+    Field::new(name).enabled(is_grad).show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
+            let pick = Select::new(name, lit(current), &spreads).enabled(is_grad).show(ui);
+            if let Some(s) = pick.events.committed().filter(|s| Some(**s) != current) {
+                edit(app, json!({"spread": s.label().to_lowercase()}), Live::Released);
+            }
+            let repeats = NumberField::new(tl!("Repeats"), Bind::given(Some(f64::from(g.gradient.repeat_count()))))
+                .range(1.0..=f64::from(MAX_REPEATS))
+                .commit_decimals(0)
+                .presets(&presets)
+                .enabled(is_grad && !g.gradient.spread.is_pad())
+                .edit_target(field_target(app))
+                .show(ui);
+            apply_number(app, &repeats.edit, |app, r, phase| edit(app, json!({"repeats": r.round()}), phase));
+        });
     });
 }
 
@@ -1555,12 +1775,13 @@ fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPain
     let rows = preset_rows(app, ui.ctx());
     let source = fixed_presets(&rows.rows);
     let mut picked = None;
-    Row::new().enabled(enabled).show(ui, |ui, _| {
-        Text::new(tl!("Presets:")).shade(Shade::Muted).show(ui);
-        picked = PresetPicker::new(tl!("Presets"), Bind::given(shown.clone()), &source, Bind::kept()).row_menu(PresetRowMenu::Off).show(ui).picked;
+    let name = named(tl!("Presets:"));
+    Field::new(name).enabled(enabled).show(ui, |ui, _| {
+        picked = PresetPicker::new(name, Bind::given(shown.clone()), &source, Bind::kept()).row_menu(PresetRowMenu::Off).show(ui).picked;
     });
     if let Some(PresetKey::Preset(name)) = picked {
-        app.run("gradient.presets.apply", json!({ "name": name, "stroke": !app.session.fill_active })).ok();
+        let stroke = !app.session.fill_active;
+        super::run_or_report(app, "gradient.presets.apply", json!({ "name": name, "stroke": stroke }));
     }
 }
 
@@ -1607,32 +1828,56 @@ pub(crate) fn shown_points(g: &GradientPaint) -> std::borrow::Cow<'_, Freeform> 
     g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0))
 }
 
-/// Points behind the active proxy, fitted to the type bounds for selected characters.
+/// Points behind the active proxy, fitted to the art when that proxy has an art source.
 pub(crate) fn shown_proxy_points<'a>(app: &VectorcraftApp, g: &'a GradientPaint) -> std::borrow::Cow<'a, Freeform> {
-    if app.session.proxy_text_selection().is_some()
-        && let Some((f, _)) = app.session.proxy_freeform(!app.session.fill_active)
-    {
+    if let Some((f, _)) = app.session.proxy_freeform(!app.session.fill_active) {
         return std::borrow::Cow::Owned(f);
     }
     shown_points(g)
 }
 
-/// Run a `paint.freeform.*` command on the paint behind the active proxy.
-pub(crate) fn edit_point(app: &mut VectorcraftApp, cmd: &str, mut params: Value) {
+/// Run a `paint.freeform.*` command on the paint behind the active proxy. An error goes to the status line.
+fn edit_point(app: &mut VectorcraftApp, cmd: &str, mut params: Value) {
     params["stroke"] = json!(!app.session.fill_active);
     if cmd == "paint.freeform.setPoint" {
-        let _ = try_edit_point(app, "Gradient", params, Live::Released);
+        set_point(app, params, Live::Released);
         return;
     }
     live_run(app, "Gradient", cmd, params, Live::Released);
 }
 
+/// [`try_edit_point`] for the panel's own controls, showing its error in the status line.
+fn set_point(app: &mut VectorcraftApp, params: Value, phase: Live) {
+    if let Err(e) = try_edit_point(app, "Gradient", params, phase)
+        && app.ui.status != e
+    {
+        app.status(e);
+    }
+}
+
+/// A panel editing the displayed point follows the new point on each paint when its index differs.
+pub(crate) fn point_edit_params(app: &VectorcraftApp, mut params: Value) -> Value {
+    if params["index"].as_u64().is_some_and(|index| app.session.added_freeform_point_tag(index as usize).is_some())
+        && let Some(params) = params.as_object_mut()
+    {
+        params.remove("index");
+    }
+    params
+}
+
+/// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) and return the edit's
+/// error. The edit joins the open preview of the same point, where it replaces the last edit if that set the same
+/// fields.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
+    let params = point_edit_params(app, params);
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {
-        params["index"]
-            .as_u64()
-            .is_some_and(|index| matching_preview(command, previous, "paint.freeform.setPoint", index as usize, !app.session.fill_active))
+        let stroke = !app.session.fill_active;
+        if let Some(index) = params["index"].as_u64() {
+            point_preview(command, previous, index as usize, stroke)
+        } else {
+            point_preview_without_index(command, previous, stroke)
+        }
     });
     if let Some((command, previous)) = previous {
         let mut commands = if command == "command.batch" {
@@ -1652,6 +1897,19 @@ pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Valu
     }
 }
 
+fn point_preview_without_index(command: &str, params: &Value, stroke: bool) -> bool {
+    if command == "command.batch" {
+        return params["commands"].as_array().is_some_and(|commands| {
+            commands
+                .iter()
+                .all(|entry| entry["command"].as_str().is_some_and(|command| point_preview_without_index(command, &entry["params"], stroke)))
+        });
+    }
+    command == "paint.freeform.setPoint"
+        && params["stroke"].as_bool().unwrap_or(false) == stroke
+        && ["index", "ids", "id", "item", "target", "typePath"].iter().all(|key| params.get(*key).is_none())
+}
+
 /// The proxy beside the Draw toggle of a freeform gradient, whose mode is `mode`.
 fn draw_row(app: &mut VectorcraftApp, ui: &mut Ui, mode: FreeformMode) {
     let modes = icon_entries([
@@ -1660,60 +1918,74 @@ fn draw_row(app: &mut VectorcraftApp, ui: &mut Ui, mode: FreeformMode) {
     ]);
     Row::new().show(ui, |ui, _| {
         super::proxy(app, ui);
-        Text::new(tl!("Draw:")).shade(Shade::Muted).show(ui);
-        let pick = Segmented::new(tl!("Draw"), Bind::given(mode), &modes).show(ui);
-        if let Some(m) = pick.events.committed() {
-            set_draw_mode(app, *m);
-        }
+        let name = named(tl!("Draw:"));
+        Field::new(name).show(ui, |ui, _| {
+            let pick = Segmented::new(name, Bind::given(mode), &modes).show(ui);
+            if let Some(m) = pick.events.committed() {
+                set_draw_mode(app, *m);
+            }
+        });
     });
 }
 
-/// The freeform section: the proxy beside the Draw toggle, then the selected point's colour
-/// (click: its popover, as a stop's), opacity and spread, and Delete Point.
+/// The freeform section: the proxy beside the Draw toggle, then the selected point's fields.
 fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
     let f = shown_proxy_points(app, g);
     draw_row(app, ui, f.mode);
     let sel = app.session.selected_freeform_point().filter(|i| *i < f.points.len());
+    FieldGroup::new(tl!("Gradient")).id_salt("point").show(ui, |ui, _| point_fields(app, ui, &f, sel));
+    if sel.is_none() {
+        Notice::new(Tone::Neutral, tl!("Click the art with the Gradient tool to add or select points.")).show(ui);
+    }
+}
+
+/// The colour (click: its popover, as a stop's), opacity and spread of point `sel` of `f`, and Delete Point.
+fn point_fields(app: &mut VectorcraftApp, ui: &mut Ui, f: &Freeform, sel: Option<usize>) {
     let point = sel.and_then(|i| f.points.get(i)).copied();
-    Row::new().show(ui, |ui, _| {
-        Text::new(tl!("Color:")).shade(Shade::Muted).show(ui);
-        let color = point.map_or(Mixed::Mixed, |p| Mixed::Same(srgba(&indicator_color(app, p.color), 1.0)));
-        let chip = Swatch::new(tl!("Edit the point"), color).tooltip(tl!("Edit the point")).enabled(sel.is_some()).show(ui);
-        // The selected point's popover, as a stop's swatch opens the stop's (#4953).
-        if chip.clicked
-            && let Some(i) = sel
-        {
-            gradient_stop::open_at(app, i, Anchor::Opener(chip.response.rect));
-        }
-        if let Some(p) = point {
-            Text::new(p.color.to_hex().to_uppercase()).shade(Shade::Muted).show(ui);
-        }
+    Field::new(named(tl!("Color:"))).show(ui, |ui, _| {
+        Row::new().show(ui, |ui, _| {
+            let color = point.map_or(Mixed::Mixed, |p| Mixed::Same(srgba(&indicator_color(app, p.color), 1.0)));
+            let chip = Swatch::new(tl!("Edit the point"), color).tooltip(tl!("Edit the point")).enabled(sel.is_some()).show(ui);
+            // The selected point's popover, as a stop's swatch opens the stop's (#4953).
+            if chip.clicked
+                && let Some(i) = sel
+            {
+                gradient_stop::open_at(app, i, Anchor::Opener(chip.response.rect));
+            }
+            if let Some(p) = point {
+                Text::new(p.color.to_hex().to_uppercase()).shade(Shade::Muted).show(ui);
+            }
+        });
     });
     let target = (field_target(app), sel);
-    Row::new().show(ui, |ui, _| {
-        for (label, key, value) in [(tl!("Opacity"), "opacity", point.map(|p| p.opacity)), (tl!("Spread"), "spread", point.map(|p| p.spread))] {
+    let number = |app: &mut VectorcraftApp, ui: &mut Ui, key: &str, name: &'static str, value: Option<f32>| {
+        Field::new(name).sizing(Sizing::Content).enabled(sel.is_some()).show(ui, |ui, _| {
             // Blank while no point is selected.
             let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
-            let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
+            let field = NumberField::new(name, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
             // An edit that clearing the point canceled still ends its preview.
             apply_number(app, &field.edit, |app, v, phase| {
                 let Some(i) = sel else { return };
                 let params = json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0, "stroke": !app.session.fill_active });
-                // A refusal shows in the status bar.
-                let _ = try_edit_point(app, "Gradient", params, phase);
+                set_point(app, params, phase);
             });
-        }
-        let can_del = sel.is_some() && f.points.len() > 1;
-        let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Point")).tooltip(tl!("Delete Point")).enabled(can_del).show(ui);
-        if delete.clicked()
-            && let Some(i) = sel
-        {
-            edit_point(app, "paint.freeform.deletePoint", json!({ "index": i }));
-        }
+        });
+    };
+    // In a narrow panel Spread and Delete Point go under Opacity.
+    Row::new().wrap(true).show(ui, |ui, _| {
+        number(app, ui, "opacity", named(tl!("Opacity:")), point.map(|p| p.opacity));
+        Row::new().show(ui, |ui, _| {
+            number(app, ui, "spread", named(tl!("Spread:")), point.map(|p| p.spread));
+            let can_del = sel.is_some() && f.points.len() > 1;
+            let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Point")).tooltip(tl!("Delete Point")).enabled(can_del).show(ui);
+            if delete.clicked()
+                && let Some(i) = sel
+            {
+                let params = point_edit_params(app, json!({ "index": i }));
+                edit_point(app, "paint.freeform.deletePoint", params);
+            }
+        });
     });
-    if sel.is_none() {
-        Notice::new(Tone::Neutral, tl!("Click the art with the Gradient tool to add or select points.")).show(ui);
-    }
 }
 
 /// `c` at `opacity` as the framework's colour.
@@ -1773,10 +2045,15 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
     }
 }
 
-/// The host fields row under the slider: the selected stop's colour (click: its popover; the
+/// The host fields under the slider, which share one caption column.
+fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: bool) {
+    FieldGroup::new(tl!("Gradient")).id_salt("stop").show(ui, |ui, _| stop_fields(app, ui, g, is_grad));
+}
+
+/// The rows of [`host_fields`]: the selected stop's colour (click: its popover; the
 /// eyedropper samples one from the art) and caption, its opacity and location (a selected
 /// diamond's midpoint instead), and Delete Stop, which never goes below two stops.
-fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: bool) {
+fn stop_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: bool) {
     let stops = &g.stops;
     let selected = app.session.selected_stop().filter(|_| is_grad);
     let mid = selected_mid(app, stops.len()).filter(|_| is_grad);
@@ -1784,36 +2061,34 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
     let shown_at = shown_stop(app, stops).filter(|_| selected.is_some());
     let stop = shown_at.and_then(|i| stops.get(i));
     if let (Some(i), Some(s)) = (shown_at, stop) {
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Color:")).shade(Shade::Muted).show(ui);
-            let color = srgba(&indicator_color(app, s.color), 1.0);
-            let chip = Swatch::new(tl!("Edit the stop"), color).tooltip(tl!("Edit the stop")).show(ui);
-            if chip.clicked {
-                open_popover(app, i, chip.response.rect);
-            }
-            // A linked stop names its swatch and tint.
-            let caption = match &s.swatch {
-                Some(n) => format!("{n} {}%", vectorcraft_color::tint_percent(s.tint)),
-                None => s.color.to_hex().to_uppercase(),
-            };
-            Text::new(caption).shade(Shade::Muted).show(ui);
-            let armed = app.session.tool_id() == "eyedropper";
-            let dropper = DropperButton::new(tl!("Eyedropper: click the art to sample the stop's colour"), Bind::given(armed)).show(ui);
-            if dropper.request.is_some() {
-                if app.session.selected_stop() != Some(i) {
-                    select_stop(app, Some(i));
+        Field::new(named(tl!("Color:"))).show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| {
+                let color = srgba(&indicator_color(app, s.color), 1.0);
+                let chip = Swatch::new(tl!("Edit the stop"), color).tooltip(tl!("Edit the stop")).show(ui);
+                if chip.clicked {
+                    open_popover(app, i, chip.response.rect);
                 }
-                stop_eyedropper(app);
-            }
+                // A linked stop names its swatch and tint.
+                let caption = match &s.swatch {
+                    Some(n) => format!("{n} {}%", vectorcraft_color::tint_percent(s.tint)),
+                    None => s.color.to_hex().to_uppercase(),
+                };
+                Text::new(caption).shade(Shade::Muted).show(ui);
+                let armed = app.session.tool_id() == "eyedropper" && app.session.tool_options()["stop"].is_string();
+                let dropper = DropperButton::new(tl!("Eyedropper: click the art to sample the stop's colour"), Bind::given(armed)).show(ui);
+                if dropper.request.is_some() {
+                    sample_stop(app, i);
+                }
+            });
         });
     }
     let target = field_target(app);
-    // In a narrow panel the row wraps; each caption stays on the line of its field.
+    // In a narrow panel Location and Delete Stop go under Opacity.
     Row::new().wrap(true).show(ui, |ui, _| {
-        Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Opacity:")).shade(Shade::Muted).show(ui);
+        let name = named(tl!("Opacity:"));
+        Field::new(name).sizing(Sizing::Content).enabled(shown_at.is_some()).show(ui, |ui, _| {
             let shown = stop.map_or(100.0, |s| f64::from(s.opacity) * 100.0);
-            let opacity = NumberField::new(tl!("Opacity"), Bind::given(Some(shown)))
+            let opacity = NumberField::new(name, Bind::given(Some(shown)))
                 .range(0.0..=100.0)
                 .unit("%")
                 .enabled(shown_at.is_some())
@@ -1821,40 +2096,37 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
                 .show(ui);
             apply_number(app, &opacity.edit, |app, v, phase| {
                 let Some(i) = shown_at else { return };
-                let mut v2 = stops.clone();
-                if let Some(s) = v2.get_mut(i) {
-                    s.opacity = (v / 100.0).clamp(0.0, 1.0) as f32;
+                if let Err(error) = set_stop_opacity(app, i, (v / 100.0) as f32, phase) {
+                    app.status(error);
                 }
-                set_stops(app, &v2, Some(i), phase);
             });
         });
         Row::new().show(ui, |ui, _| {
-            Text::new(tl!("Location:")).shade(Shade::Muted).show(ui);
-            let loc = match (mid, stop) {
-                (Some(m), _) => stops.get(m).map_or(0.0, |s| percent(s.midpoint)),
-                (None, Some(s)) => percent(s.offset),
-                _ => 0.0,
-            };
-            // A diamond's Location takes the midpoint range, so a keystroke outside it ("6" on the way to "60") keeps
-            // its text while the field holds the value to the range.
-            let range = if mid.is_some() { percent(*MIDPOINT_RANGE.start())..=percent(*MIDPOINT_RANGE.end()) } else { 0.0..=100.0 };
-            let location = NumberField::new(tl!("Location"), Bind::given(Some(loc)))
-                .range(range)
-                .unit("%")
-                .enabled(shown_at.is_some() || mid.is_some())
-                .edit_target((target, selected, mid))
-                .show(ui);
-            apply_location(app, &location.edit.events, is_grad);
+            let on = shown_at.is_some() || mid.is_some();
+            let name = named(tl!("Location:"));
+            Field::new(name).sizing(Sizing::Content).enabled(on).show(ui, |ui, _| {
+                let loc = match (mid, stop) {
+                    (Some(m), _) => stops.get(m).map_or(0.0, |s| percent(s.midpoint)),
+                    (None, Some(s)) => percent(s.offset),
+                    _ => 0.0,
+                };
+                // A diamond's Location takes the midpoint range, so a keystroke outside it ("6" on the way to "60")
+                // keeps its text while the field holds the value to the range.
+                let range = if mid.is_some() { percent(*MIDPOINT_RANGE.start())..=percent(*MIDPOINT_RANGE.end()) } else { 0.0..=100.0 };
+                let location =
+                    NumberField::new(name, Bind::given(Some(loc))).range(range).unit("%").enabled(on).edit_target((target, selected, mid)).show(ui);
+                apply_location(app, &location.edit.events, is_grad);
+            });
+            let can_del = shown_at.is_some() && stops.len() > MIN_STOPS;
+            let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Stop")).tooltip(tl!("Delete Stop")).enabled(can_del).show(ui);
+            if delete.clicked()
+                && let Some(i) = shown_at
+                && let Some(v) = remove_stop(stops, i)
+            {
+                let next = i.min(v.len().saturating_sub(1));
+                set_stops(app, &v, Some(next), Live::Released);
+            }
         });
-        let can_del = shown_at.is_some() && stops.len() > MIN_STOPS;
-        let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Stop")).tooltip(tl!("Delete Stop")).enabled(can_del).show(ui);
-        if delete.clicked()
-            && let Some(i) = shown_at
-            && let Some(v) = remove_stop(stops, i)
-        {
-            let next = i.min(v.len().saturating_sub(1));
-            set_stops(app, &v, Some(next), Live::Released);
-        }
     });
 }
 
@@ -1887,7 +2159,7 @@ fn apply_midpoint_location(app: &mut VectorcraftApp, event: &EditEvent<Option<f6
     let ends = matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. });
     let owned = crate::edits::removed_preview_may_commit(app, location.id);
     let target_matches = mid == Some(location.index) && app.session.gradient_owner() == location.owner && location.selection_watch.count() == 0;
-    let interaction_matches = location.interaction.is_none() || location.interaction == midpoint_location_interaction(app);
+    let interaction_matches = location.interaction.is_none() || location.interaction == open_interaction(app);
     let continued = location.interaction.is_some() && location.preview != app.session.preview_count();
     if !target_matches || !interaction_matches || continued {
         if ends && matches!(event, EditEvent::Cancel { .. }) && owned {
@@ -1902,9 +2174,9 @@ fn apply_midpoint_location(app: &mut VectorcraftApp, event: &EditEvent<Option<f6
         crate::edits::apply_number_event(app, event, &mut |app, v, phase| {
             // A gesture that joined an existing interaction can preview its final value, but cannot close it.
             let phase = if !owned && app.session.in_interaction() { Live::Dragging } else { phase };
-            set_stops(app, &set_midpoint(&stops, location.index, (v / 100.0) as f32), None, phase);
+            edit_midpoint(app, location.index, (v / 100.0) as f32, phase);
         });
-        let interaction = midpoint_location_interaction(app);
+        let interaction = open_interaction(app);
         let preview = app.session.preview_count();
         if let Some(tracked) = app.ui.gradient_panel.midpoint_location.as_mut() {
             tracked.interaction = interaction;
@@ -1955,7 +2227,7 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
                 {
                     if matches!(event, EditEvent::Commit { .. }) {
                         if let Err(e) = app.session.commit_interaction() {
-                            app.ui.status = e.to_string();
+                            app.status(e.to_string());
                         }
                         app.sync_views();
                     } else {
@@ -2050,7 +2322,7 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
                     }
                     if opened {
                         if let Err(e) = app.session.commit_interaction() {
-                            app.ui.status = e.to_string();
+                            app.status(e.to_string());
                         }
                         app.sync_views();
                     }
@@ -2063,13 +2335,13 @@ pub(crate) fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Optio
             let Some(v) = *value else { return };
             let v = (v / 100.0) as f32;
             if let Some(m) = mid {
-                set_stops(app, &set_midpoint(&stops, m, v), None, phase);
+                edit_midpoint(app, m, v, phase);
             } else if let Some(i) = gesture.flatten().or(shown) {
-                let (v2, ni) = move_stop(&stops, i, v);
                 let before =
                     app.session.active().and_then(|state| state.interaction.as_ref()).map(|interaction| Arc::downgrade(&interaction.selection));
                 let before_count = app.session.preview_count();
-                set_stops(app, &v2, Some(ni), phase);
+                let ni = move_shown_stop(app, &stops, i, v, phase);
+                select_written_stop(app, Some(ni), phase);
                 let same_interaction = scrub_of(app).is_some_and(|s| owns_location_interaction(s, app));
                 // The Color panel, the Gradient tool and the commands on the selected stop follow the moved stop
                 // while the preview runs.
@@ -2235,6 +2507,61 @@ pub(crate) fn ramp_sampler(
     }
 }
 
+/// A pass can include several keys. Use a one-stop patch only when this midpoint is the sole edit.
+fn midpoint_edit(before: &GradientStops, after: &GradientStops, selected: Option<StopRef>) -> Option<(usize, f32)> {
+    let Some(StopRef::Midpoint(StopRow::Color, index)) = selected else { return None };
+    let midpoint = after.color.get(index)?.midpoint;
+    let unchanged = after.color.len() == before.color.len()
+        && after
+            .color
+            .iter()
+            .zip(&before.color)
+            .enumerate()
+            .all(|(i, (after, before))| if i == index { after.with_midpoint(before.midpoint) == *before } else { after == before });
+    unchanged.then_some((index, midpoint))
+}
+
+/// The stop of `before` that `after` moves, by its index in `before`, and its new location, when `after` moves only
+/// `selected`, a stop of `after`. Its tag names it, since the move can change its index. A stop dragged back to its
+/// place counts as moved there. An added, copied, removed or swapped stop gives `None`.
+fn location_edit(before: &GradientStops, after: &GradientStops, selected: Option<StopRef>) -> Option<(usize, f32)> {
+    let Some(StopRef::Color(at)) = selected else { return None };
+    let moved = *after.color.get(at)?;
+    let index = usize::try_from(moved.tag).ok()?.checked_sub(1)?;
+    let mut put_back = moved;
+    put_back.location = before.color.get(index)?.location;
+    let others = |stops: &GradientStops, but: usize| {
+        let mut stops = stops.color.clone();
+        stops.remove(but);
+        stops
+    };
+    (put_back == before.color[index] && others(after, at) == others(before, index)).then_some((index, moved.location))
+}
+
+/// Write the slider's stops `s`, tagged against `base`, whose selected marker is `selected`. A move of one stop moves
+/// that stop on each targeted paint; any other change writes the whole ramp to each of them.
+fn write_ramp(
+    app: &mut VectorcraftApp,
+    g: &Gradient,
+    base: &[GradientStop],
+    s: &GradientStops,
+    spots: Option<&SpotInks>,
+    selected: Option<StopRef>,
+    phase: Live,
+) {
+    if let Some((index, location)) = location_edit(&editor_stops(&shown_stops(app, base)), s, selected) {
+        // A drag's moves count from the stops it began with, so each runs after the preview that was open then. The
+        // drag's start can commit that preview, whose stops are then the document's.
+        let joined = match &app.ui.gradient_panel.ramp {
+            Some(ramp) => ramp.joined.clone().filter(|(interaction, _)| open_interaction(app) == Some(*interaction)).map(|(_, preview)| preview),
+            None => joined_preview(app),
+        };
+        run_move(app, preview_steps(joined), base, index, location, phase);
+    } else {
+        set_stops_keeping_models(app, &app_stops(g, base, s, spots), None, phase);
+    }
+}
+
 /// The gradient slider: the framework's editor over the stops (one row, colour stops with their
 /// opacity, midpoint diamonds, Alt-drop swaps colours), with the panel's fields under it instead
 /// of the editor's. Its edits keep the stops' models; a colour dropped on it recolours the stop it
@@ -2258,7 +2585,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
     let given = given_stops(&shown_stops(app, stops), app.ui.gradient_panel.previewed.as_ref());
-    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
+    let out = GradientEditor::new(tl!("Gradient"), Bind::given(given.clone()))
         .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
         .midpoints(midpoints)
@@ -2277,7 +2604,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
                     ramp.swatch = None;
                 }
                 ramp.gradient.stops = stops;
-                app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp)))).ok();
+                super::run_or_report(app, "paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp))));
             } else {
                 set_stops(app, &stops, None, Live::Released);
             }
@@ -2299,6 +2626,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
                 selection_watch: app.session.gradient_selections_on(owner),
                 selections: 0,
                 stops: stops.clone(),
+                joined: open_interaction(app).zip(joined_preview(app)),
                 committed_on_removal: false,
             });
         }
@@ -2313,8 +2641,12 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
             && crate::edits::removed_preview_may_commit(app, ramp.id)
     });
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
-        let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-        set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s, spots.as_ref()), None, phase);
+        if let Some((index, midpoint)) = midpoint_edit(&given, s, out.selected) {
+            edit_midpoint(app, index, midpoint, phase);
+        } else {
+            let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
+            write_ramp(app, &g.gradient, &base, s, spots.as_ref(), out.selected, phase);
+        }
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
     let settled = settled || (keeps_owned_preview && !app.session.in_interaction());
@@ -2373,13 +2705,16 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(c) = drag.color()
     {
         let link = drag_link(app, drag);
-        match *place {
-            StopDrop::OnStop(i) => recolor_stop(app, &g.gradient, i, c, link),
+        let written = match *place {
+            StopDrop::OnStop(i) => recolor_stop(app, i, c, link),
             StopDrop::At(at) => {
-                let (v, i) = drop_color(&g.gradient, None, at, c, link);
-                set_stops_keeping_models(app, &v, Some(i), Live::Released);
+                let (v, i) = drop_color(&g.gradient, at, c, link);
+                write_dropped(app, &v, i)
             }
-            _ => {}
+            _ => Ok(()),
+        };
+        if let Err(e) = written {
+            app.status(e);
         }
     }
 }
@@ -2388,18 +2723,37 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
 /// selected stop, then hands back to the current tool (or, while a pick is already armed, to the
 /// tool that armed it).
 pub(crate) fn stop_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "stop");
+    arm_eyedropper(app, "stop", None);
 }
 
+/// Selects the displayed stop if needed before arming its eyedropper.
+pub(super) fn sample_stop(app: &mut VectorcraftApp, index: usize) {
+    let select = (app.session.selected_stop() != Some(index)).then(|| ("gradient.selectStop", json!({ "index": index })));
+    arm_eyedropper(app, "stop", select);
+}
+
+/// The freeform point's eyedropper: the Eyedropper tool samples the next colour clicked on the
+/// art into the selected point, then hands back to the current tool (or, while a pick is already
+/// armed, to the tool that armed it).
 pub(crate) fn point_eyedropper(app: &mut VectorcraftApp) {
-    gradient_eyedropper(app, "freeformPoint");
+    arm_eyedropper(app, "freeformPoint", None);
 }
 
-fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
+/// Runs the target selection command if given, then chooses the Eyedropper for one pick and sets its `option`
+/// to the tool to return to. If either step fails, the status line shows the error and no option is set.
+pub(super) fn arm_eyedropper(app: &mut VectorcraftApp, option: &str, select: Option<(&str, Value)>) {
+    if let Some((cmd, params)) = select
+        && let Err(error) = app.run(cmd, params)
+    {
+        app.status(error);
+        return;
+    }
     let tool = app.session.tool_id();
     let back = (tool == "eyedropper").then(|| app.session.tool_returns_to()).flatten().unwrap_or_else(|| tool.to_string());
-    app.select_tool("eyedropper");
-    app.session.set_tool_option(option, &json!(back));
+    match app.try_select_tool("eyedropper") {
+        Ok(()) => app.session.set_tool_option(option, &json!(back)),
+        Err(error) => app.status(error),
+    }
 }
 
 /// Open the stop popover for stop `i`, which it selects, under `opener`, the screen rect of the control that opened it.

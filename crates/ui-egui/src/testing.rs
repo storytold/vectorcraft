@@ -13,6 +13,7 @@
 
 pub mod actions;
 pub mod background;
+pub mod black_on_screen;
 pub mod clipboard;
 pub mod control_bar;
 pub mod folder;
@@ -24,6 +25,7 @@ pub mod synthetic;
 
 use craft::ui::runtime::frame::{FrameInput, set_input, take_output};
 use craft::ui::shell::embed;
+use vectorcraft_engine::script::folder::Clock;
 
 /// Installed plug-ins are process-wide. Tests that install filter plug-ins under a name another
 /// test also installs, or that check how plug-ins sharing a name are told apart, hold this lock
@@ -97,10 +99,50 @@ pub fn window_context() -> egui::Context {
     ctx
 }
 
-/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own.
+/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own. Its listings of the Scripts and
+/// Startup Scripts folders take no time, unless the session already has a fixed clock for them: by the real time, a
+/// listing on a busy computer can reach its time limit and leave out the test's scripts. A test that needs the real time
+/// sets [`Clock::Wall`] on the app this returns.
 pub fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate::VectorcraftApp {
     app.ui_ctx = Some(ctx.clone());
+    if app.session.script_listing_clock() == Clock::Wall {
+        app.session.set_script_listing_clock(Clock::Fixed(std::time::Duration::ZERO));
+    }
     app
+}
+
+/// A listing by the real time leaves out scripts on a busy computer, and a test of the time limit sets its own clock.
+#[test]
+fn a_windowed_apps_script_listings_take_no_time_unless_their_clock_is_fixed() {
+    let late = Clock::Fixed(vectorcraft_engine::script::folder::MAX_SCAN * 2);
+    for (given, want) in [(Clock::Wall, Clock::Fixed(std::time::Duration::ZERO)), (late, late)] {
+        let mut session = vectorcraft_engine::Session::new();
+        session.set_script_listing_clock(given);
+        let app = windowed(crate::VectorcraftApp::new(session, crate::Services::default()));
+        assert_eq!(app.session.script_listing_clock(), want);
+    }
+}
+
+/// Sets the number region for the window and the host its app supplies on later frames.
+#[cfg(test)]
+pub(crate) fn set_number_region(app: &mut crate::VectorcraftApp, ctx: &egui::Context, tag: &str) {
+    use std::sync::Arc;
+
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{Digits, I18n, Region};
+
+    let (i18n, _) = I18n::from_owned([], &[]);
+    i18n.set_region(&Region::from_tag(tag), Digits::Latin);
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(app.ui_language()).build());
+    let root = crate::app::root_env(&app.session.prefs, 1.0, None);
+    set_input(ctx, FrameInput::new(root).host(Arc::clone(&app.host)));
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+}
+
+/// Opens the file at `path` as the desktop app's `open_reader` does, with the real path of the open file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_file(path: &str) -> Result<crate::OpenedFile, String> {
+    std::fs::File::open(path).map(|file| crate::OpenedFile::new(file, path)).map_err(|e| e.to_string())
 }
 
 /// Waits until the process's lookup of the installed CJK faces has ended: fontconfig's scan on Linux, which

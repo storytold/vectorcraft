@@ -10,6 +10,7 @@ use egui::{Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+use super::panel_harness::Panel;
 use super::script_dialogs::{cancel, confirm, fields, is_open, pump, set};
 use crate::dialogs::script_run::{self, PRINT_BY_PERSON, PRINT_ENABLE_DELAY_SECS, PRINT_KIND, PRINTS_DROPPED, PrintAnswer, ScriptPrint};
 use crate::print::{PrintJob, PrintService, Printer};
@@ -44,13 +45,6 @@ fn asking(app: &VectorcraftApp) -> bool {
 /// One pass of the dialog host at `time` with `events`, then the frame's pump → the texts drawn,
 /// with where.
 fn frame(app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-    fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let ctx = app.ui_ctx.clone().unwrap();
     let dialogs = app.dialogs().unwrap();
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
@@ -58,9 +52,8 @@ fn frame(app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) -> Vec<(
     let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
     out.textures_delta.clear();
     pump(app);
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    let texts = crate::testing::labels::text_shapes(&out);
+    texts.into_iter().map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect())).collect()
 }
 
 /// Where the button `label` was drawn: the last text that reads it (the heading reads Print too).
@@ -339,19 +332,25 @@ fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
         vec![right_alt(false)],
     ];
     let mut passes = vec![];
-    let (mut app, _) = frame_of_first_text(events.concat(), |app, ctx| {
-        passes.push((craft::ui::runtime::keys::pass_events(ctx).len(), app.canvas.typed_first_text.clone()));
-    });
+    let (mut app, _) = frame_of_first_text(
+        |_| {},
+        events.concat(),
+        |app, ctx| {
+            passes.push((craft::ui::runtime::keys::pass_events(ctx).len(), app.canvas.typed_first_text.clone()));
+        },
+    );
     assert!(app.ui.view.pixel_preview);
     let [(first, _), .., (last, kept)] = &passes[..] else { panic!("the pass did not run again") };
     assert!(*first > 0);
     assert_eq!(*last, 0, "the pass that ran again has no events");
     let kept = kept.as_ref().unwrap();
-    let [(down, true), (up, false)] = kept.changes[..] else { panic!("{kept:?}") };
+    let [(down, true), (up, false)] = kept.right_alt.changes[..] else { panic!("{kept:?}") };
     // The chord waits as in a browser on Windows, where AltGr comes as Ctrl and Alt held, and as in a desktop window.
     let ctx = app.ui_ctx.clone().unwrap();
     for (as_ctrl_alt, place, runs) in [(true, down, true), (true, down + 1, false), (true, up + 1, true), (false, down + 1, true)] {
-        app.canvas.typed_first_text = Some(crate::shortcuts::RightAlt { as_ctrl_alt, ..kept.clone() });
+        let mut first = kept.clone();
+        first.right_alt.as_ctrl_alt = as_ctrl_alt;
+        app.canvas.typed_first_text = Some(first);
         let mods = Mods { alt: true, ..Mods::CMD };
         let mut chord = Fired::new(CommandRef::new("view.pixelPreview"), FireSource::Key, FirePhase::Press, 0.3).mods(mods);
         chord.place = Some(place);
@@ -361,6 +360,92 @@ fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
         let _ = app.frame_input(out);
         assert_eq!(app.ui.view.pixel_preview != before, runs, "{as_ctrl_alt} {place}: {kept:?}");
     }
+}
+
+/// Gives `command` the shortcut `keys` in place of its own.
+fn set_shortcut(app: &mut VectorcraftApp, command: &str, keys: &str) {
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert(command, vec![keys.to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+}
+
+/// [`frame_of_first_text`] with the shortcut `keys` for `command`.
+fn first_text_with_shortcut(command: &str, keys: &str, events: Vec<egui::Event>) -> (VectorcraftApp, u64) {
+    frame_of_first_text(|app| set_shortcut(app, command, keys), events, |_, _| {})
+}
+
+/// In the frame that types the first text, text after a shortcut that opens a dialog, a window or a screen with keys of
+/// its own does not edit the type.
+#[test]
+fn the_first_text_after_a_shortcut_that_takes_the_keys_leaves_the_type() {
+    use egui::{Key, Modifiers};
+    type IsOpen = fn(&VectorcraftApp) -> bool;
+    let opens: [(&str, IsOpen); _] = [
+        ("help.commandPalette", |app| app.ui.palette_open),
+        ("app.home", |app| app.ui.home.is_some()),
+        ("help.about", VectorcraftApp::modal_pending),
+        ("file.open", VectorcraftApp::file_dialog_open),
+        ("edit.preferences", crate::prefs_dialog::is_open),
+        ("edit.keyboardShortcuts", |app| app.shortcuts_dialog.is_some()),
+    ];
+    for (command, open) in opens {
+        let events = [tap(Key::F13, Modifiers::NONE, None), tap(Key::A, Modifiers::NONE, Some("a"))].concat();
+        let setup = |app: &mut VectorcraftApp| {
+            // File › Open… waits for this service's answer, as for a dialog of the system.
+            crate::testing::picks::scripted(app);
+            set_shortcut(app, command, "F13");
+        };
+        let (mut app, id) = frame_of_first_text(setup, events, |_, _| {});
+        assert!(open(&app), "{command}: {}", app.ui.status);
+        app.session.keep_typing().unwrap();
+        assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "one two", "{command}");
+    }
+}
+
+/// In the frame that types the first text, a shortcut before the text acts on the selection the text replaces, whatever
+/// its modifiers, and only the keys that typed run no command.
+#[test]
+fn shortcuts_beside_the_first_typed_text_run_in_the_order_they_came() {
+    use egui::{Key, Modifiers};
+    let typed = || tap(Key::A, Modifiers::NONE, Some("a"));
+    for (shortcut, mods) in [("F13", Modifiers::NONE), ("Cmd+Alt+F13", cmd_alt())] {
+        let events = [tap(Key::F13, mods, None), typed()].concat();
+        let (mut app, id) = first_text_with_shortcut("type.size.increase", shortcut, events);
+        app.session.keep_typing().unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        let node = doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("{shortcut}: no type") };
+        let runs: Vec<(&str, bool)> = t.runs.iter().map(|r| (r.text.as_str(), r.style.size > 12.0)).collect();
+        assert_eq!(runs, [("a", true), (" two", false)], "{shortcut}: the step enlarged the selected word: {}", app.ui.status);
+    }
+
+    // The text that Alt+K would type stays out, as its command runs.
+    for (shortcut, key, mods, text) in [("F13", Key::F13, Modifiers::NONE, None), ("Alt+K", Key::K, Modifiers::ALT, Some("k"))] {
+        let events = [typed(), tap(key, mods, text)].concat();
+        let (mut app, id) = first_text_with_shortcut("view.pixelPreview", shortcut, events);
+        app.session.keep_typing().unwrap();
+        assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "a two", "{shortcut}");
+        assert!(app.ui.view.pixel_preview, "{shortcut}: {}", app.ui.status);
+    }
+    // A key that types, a browser's and an on-screen keyboard's too, only types. A plain K is the shortcut.
+    let down = |pressed| egui::Event::Key { key: Key::K, physical_key: Some(Key::K), pressed, repeat: false, modifiers: Modifiers::NONE };
+    let text = || egui::Event::Text("k".into());
+    for events in [tap(Key::K, Modifiers::NONE, Some("k")), vec![text(), down(true), down(false)], vec![text()]] {
+        let (mut app, id) = first_text_with_shortcut("view.pixelPreview", "K", events.clone());
+        app.session.keep_typing().unwrap();
+        assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "k two", "{events:?}");
+        assert!(!app.ui.view.pixel_preview, "{events:?}");
+    }
+    // A letter that copies types too, and copies nothing.
+    let (mut app, id) = first_text_with_shortcut("edit.copy", "K", tap(Key::K, Modifiers::NONE, Some("k")));
+    app.session.keep_typing().unwrap();
+    assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "k two");
+    assert_eq!(app.written_clipboard_text(), None);
+    // A platform sends Cmd+C as a clipboard event, which has no key event. It copies the word that the text after it replaces.
+    let (mut app, id) = frame_of_first_text(|_| {}, vec![egui::Event::Copy, text()], |_, _| {});
+    app.session.keep_typing().unwrap();
+    assert_eq!(app.session.active().unwrap().doc.story_text(vectorcraft_doc::NodeId(id)), "k two");
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("one"));
 }
 
 /// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.
@@ -655,6 +740,42 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// When a startup script's printer goes away before Print, the message stays in the hover notes after the
+/// run that waited behind the question shows its own.
+#[test]
+fn a_startup_scripts_unsent_print_stays_in_the_notes_after_the_next_run() {
+    let (mut app, sent, names) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = vectorcraft_testkit::TempDir::new("startup-print-gone");
+    std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
+    app.session.attach_startup_scripts_dir(dir.to_path_buf());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if asking(&app) {
+            break;
+        }
+    }
+    assert!(asking(&app));
+    names.borrow_mut().retain(|n| n != "Lab");
+    click_after_delay(&mut app, 10.0, "Print");
+    let gone = "The printer Lab is no longer installed: the script's print jobs were not sent";
+    assert_eq!(app.ui.status, gone);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the round has notes");
+    assert_eq!(status, &app.ui.status);
+    assert_eq!(notes.iter().filter(|n| *n == gone).count(), 1, "{notes:?}");
+    assert!(sent.borrow().is_empty());
+    assert!(app.ui.startup_notes.is_empty(), "the round ended");
+}
+
 /// Without a service that lets scripts print (the web's), or without any, printing to a printer
 /// from a script throws and nothing is asked or sent.
 #[test]
@@ -778,6 +899,44 @@ fn a_startup_scripts_jobs_are_asked_about_before_the_chosen_script_starts() {
     assert!(asking(&app), "the chosen script's job is asked about");
     assert!(app.queued_script_printers.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Names with no place to break wrap in their columns: the values of the job stay in one row, and the list stays
+/// inside the dialog.
+#[test]
+fn long_names_keep_a_print_job_in_one_row_of_the_dialog() {
+    let (mut app, _, names) = print_app(true);
+    let printer = "Second_floor_large_format_color_plotter_for_the_autumn_catalog_and_every_poster";
+    let title = "Autumn_catalog_cover_and_inside_pages_with_every_correction_of_the_final_proof.vcraft";
+    names.borrow_mut()[1] = printer.into();
+    app.session
+        .edit("Title", |doc, _| {
+            doc.title = title.into();
+            Ok(())
+        })
+        .unwrap();
+    let mut panel = Panel::new(app, |app, ui| app.ui(ui));
+    panel.exact_window(vec2(420.0, 800.0));
+    run(&mut panel.app(), &PRINT_TO_LAB.replace("Lab", printer));
+    for _ in 0..8 {
+        panel.advance(0.1);
+        panel.frame();
+    }
+    let painted_name = |name: &str| {
+        let (wrapped, _) = panel.texts().into_iter().find(|(text, _)| text.replace('\n', "") == name).expect("the name is painted whole");
+        assert!(wrapped.contains('\n'), "the name wraps inside its column");
+        let runs = panel.painted_runs(&wrapped);
+        let [(rect, clip, elided)] = runs.as_slice() else { panic!("expected one text run for {name}: {runs:?}") };
+        assert!(!elided && clip.bottom() >= rect.bottom() - 1.0, "every line shows: {rect:?} in {clip:?}");
+        *rect
+    };
+    let (document, printer) = (painted_name(title), painted_name(printer));
+    let [heading] = panel.painted("Pages")[..] else { panic!("the question lists one job: {:?}", panel.texts()) };
+    assert!((document.top() - printer.top()).abs() < 1.0, "{document:?} {printer:?}");
+    assert!(document.right() <= printer.left() && printer.right() <= heading.left(), "{document:?} {printer:?} {heading:?}");
+    let pages = panel.painted("1").into_iter().find(|pages| (pages.top() - document.top()).abs() < 1.0 && pages.left() >= heading.left() - 1.0);
+    assert!(pages.is_some(), "the number of pages stands under its heading: {:?}", panel.painted("1"));
+    assert!(heading.right() <= panel.rect("Cancel").right() + 1.0, "{heading:?}");
 }
 
 /// Space on Print, once Tab gave it the keyboard focus after [`PRINT_ENABLE_DELAY_SECS`], prints:

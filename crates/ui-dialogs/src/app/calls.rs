@@ -12,6 +12,10 @@ pub trait HostCalls {
     /// is lost.
     fn confirm_tell(&mut self, message: &str, detail: &str);
 
+    /// [`Self::confirm_tell`] over the open dialog `parent`, at once: the message shows above it, and `parent` shows
+    /// again when the message closes.
+    fn confirm_tell_over(&mut self, parent: craft::ui::dialog::DialogId, message: &str, detail: &str);
+
     /// The options raster format `f` starts with (after the resolution): the document's background
     /// (New Document → Background Contents; JPEG has no alpha), anti-aliasing and the format's own.
     fn png_options_defaults(&self, f: &vectorcraft_engine::cmd::fileio::Format) -> serde_json::Map<String, serde_json::Value>;
@@ -80,9 +84,6 @@ pub trait HostCalls {
     /// shows and the session goes on.
     fn panels_character_end_typing(&mut self);
 
-    /// `selected_template` of the app.
-    fn panels_repeater_selected_template(&self) -> Option<u64>;
-
     /// `params` of a transform of the selection by the box the canvas and the panels show, with `drawn` set when a blend
     /// draws a selected object away from where it is stored. A preview runs on the document and the selection its
     /// interaction began with, so those decide.
@@ -91,6 +92,13 @@ pub trait HostCalls {
     /// Sets preference `key` from its control, as `prefs.set` does, and has the host write the preferences file now, as OK
     /// in the Preferences window does.
     fn prefs_dialog_moved_set(&mut self, key: &str, on: bool) -> Result<serde_json::Value, String>;
+
+    /// Sets the preferences in `values` together, as `prefs.set` does, and has the host write the preferences file now. The
+    /// open Preferences window shows them. With no values it does nothing.
+    fn prefs_dialog_save(&mut self, values: serde_json::Map<String, serde_json::Value>) -> Result<(), String>;
+
+    /// Whether View › Smart Guides is on.
+    fn smart_guides_on(&self) -> bool;
 
     /// Runs `id` as a step that an action plays.
     fn replay(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String>;

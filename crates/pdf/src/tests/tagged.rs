@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
-    SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, ColorMode, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan,
+    SliceKind, SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -780,6 +780,44 @@ fn a_type_clip_whose_fill_is_knocked_out_has_one_paragraph() {
     assert_eq!(paragraphs[0].places, 2);
 }
 
+/// Each frame of a painted story that clips is one paragraph, also when it is stroked after the fills of all the frames.
+#[test]
+fn a_type_clip_of_several_filled_and_stroked_frames_has_a_paragraph_for_each() {
+    let frames = [(101, 30.0, "One"), (102, 60.0, "Two")].map(|(id, y, text)| {
+        let mut frame = type_at(y, text);
+        frame.id = NodeId(id);
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[0].style.stroke_width = 1.0;
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(NodeId(103), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| (p.actual.as_deref(), p.places)).collect::<Vec<_>>(), [(Some("One"), 2), (Some("Two"), 2)]);
+}
+
+#[test]
+fn a_type_clip_reads_stroke_only_frames_in_group_order() {
+    let frames = [(101, 30.0, "Stroked"), (102, 45.0, ""), (103, 60.0, "Filled")].map(|(id, y, text)| {
+        let mut frame = type_at(y, text);
+        frame.id = NodeId(id);
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        if id == 101 {
+            t.runs[0].style.fill = Paint::None;
+            t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+            t.runs[0].style.stroke_width = 1.0;
+        }
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(NodeId(104), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| (p.actual.as_deref(), p.places)).collect::<Vec<_>>(), [(Some("Stroked"), 1), (Some("Filled"), 1)]);
+}
+
 #[test]
 fn a_type_clip_whose_passes_both_write_text_is_read_once() {
     let mut clip = type_at(30.0, "Clip");
@@ -970,12 +1008,14 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
     for (font, family) in [(colour_bitmap_font(true), colour_bitmap_family(true)), (colr_font(false), colr_family(false))] {
         vectorcraft_text::FontDb::global().add_font(font.unwrap());
         let text = format!("{COLOUR_CHAR} F");
-        for (fill, actual) in [
-            (Paint::solid(Color::BLACK), None),
-            (Paint::None, Some(text.as_str())),
-            (vectorcraft_doc::pattern::pattern_paint("Tile"), Some(text.as_str())),
+        for (fill, fill_opacity, actual) in [
+            (Paint::solid(Color::BLACK), 1.0, None),
+            // A see-through fill doesn't fade the glyphs.
+            (Paint::solid(Color::BLACK), 0.5, Some(text.as_str())),
+            (Paint::None, 1.0, Some(text.as_str())),
+            (vectorcraft_doc::pattern::pattern_paint("Tile"), 1.0, Some(text.as_str())),
         ] {
-            let st = CharStyle { font_family: family.into(), fill, ..style() };
+            let st = CharStyle { font_family: family.into(), fill, fill_opacity, ..style() };
             let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
             let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
             d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(rect(10.0))]));
@@ -983,6 +1023,73 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
             let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
             assert_eq!(p.actual.as_deref(), actual, "{family}: {p:?}");
         }
+        // They are drawn after the soft mask of a gradient without ink that fades.
+        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        for (opacity, actual) in [(1.0, None), (0.0, Some(text.as_str()))] {
+            let stops = vec![GradientStop::new(0.0, none), GradientStop { opacity, ..GradientStop::new(1.0, none) }];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let st = CharStyle { font_family: family.into(), fill, overprint_fill: true, ..style() };
+            let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
+            let mut d = doc(vec![Node { blend: BlendMode::Multiply, ..Node::new(NodeId(0), NodeKind::Text(Box::new(t))) }]);
+            d.color_mode = ColorMode::Cmyk;
+            let pdf = tagged(&d, json!({}));
+            let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+            assert_eq!(p.actual.as_deref(), actual, "{family}, second stop at {opacity}: {p:?}");
+        }
+    }
+}
+
+/// The character of a bitmap glyph that is another glyph's picture is written after the rest of its
+/// run: the paragraph gives the reading order.
+#[test]
+fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdftagged Flip";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    for (text, actual) in [("FG", Some("FG")), ("EG", None)] {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), text, st))))]);
+        let paragraphs = read(&tagged(&d, json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text}");
+    }
+}
+
+/// The character of a glyph drawn as its outline, its bitmap past the size cap, is in no text: the
+/// paragraph spells it out.
+#[test]
+fn a_glyph_with_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    const FAMILY: &str = "Pdftagged Oversized";
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let text = format!("{COLOUR_CHAR}F");
+    let st = CharStyle { font_family: FAMILY.into(), ..style() };
+    let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), &text, st))))]);
+    let paragraphs = read(&tagged(&d, json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some(text.as_str())]);
+}
+
+/// So does one whose glyph has no outline to draw instead. A joiner, which draws nothing whatever its
+/// glyph's bitmap is, leaves the paragraph as written, on its own or in the cluster of a letter that shows.
+#[test]
+fn a_glyph_without_an_outline_and_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdftagged Bare";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let spelled = format!("{COLOUR_CHAR}F");
+    let joined = format!("{COLOUR_CHAR}\u{200D}F");
+    for (text, actual, bare_glyphs) in
+        [(spelled.as_str(), Some(spelled.as_str()), 1), (&joined, Some(&joined), 2), ("\u{200D}F", None, 1), ("F\u{200D}", None, 1)]
+    {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let t = TextObject::point(Point::new(20.0, 60.0), text, st);
+        let glyphs = vectorcraft_text::layout(db, &t).glyphs;
+        let bare = glyphs.iter().filter(|g| g.outline.elements().is_empty() && db.has_layers_or_bitmap(g.font_id, g.gid));
+        assert_eq!((glyphs.len(), bare.count()), (bare_glyphs + 1, bare_glyphs), "{text:?}: glyphs with a bitmap alone beside F");
+        let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text:?}");
     }
 }
 
@@ -1000,6 +1107,34 @@ fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
         let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": outlined}})));
         assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Before Inner after"), next]);
     }
+}
+
+#[test]
+fn both_paint_passes_of_an_inline_clipping_story_contribute_text_once() {
+    let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());
+    text.runs.push(TextRun::inline(InlineArt::new("Art"), style()));
+    text.runs.push(TextRun::new(" after", style()));
+    let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(text)))]);
+
+    let frames = [(30.0, "Stroked", Paint::None), (60.0, "Filled", style().fill)].map(|(y, text, fill)| {
+        let mut frame = type_at(y, text);
+        frame.id = d.alloc_id();
+        let NodeKind::Text(t) = &mut frame.kind else { panic!("type") };
+        t.runs[0].style.fill = fill;
+        t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[0].style.stroke_width = 1.0;
+        Arc::new(frame)
+    });
+    let mut clip = Node::group(d.alloc_id(), frames.to_vec());
+    clip.extras_mut().clip_pieces = true;
+    let mut art = rect(10.0);
+    art.id = d.alloc_id();
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(group) });
+
+    let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
+    let [outer] = &paragraphs[..] else { panic!("one paragraph") };
+    assert_eq!(outer.actual.as_deref(), Some("Before Stroked Filled after"));
 }
 
 #[test]

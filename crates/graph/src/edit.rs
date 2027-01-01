@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use vectorcraft_doc::graph::graph_art_without_type as art_bounds;
@@ -20,12 +21,13 @@ fn placed_by(children: &[Arc<Node>], a: Affine) -> Cow<'_, [Arc<Node>]> {
     if a == Affine::IDENTITY {
         return Cow::Borrowed(children);
     }
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     Cow::Owned(
         children
             .iter()
             .map(|c| {
                 let mut c = (**c).clone();
-                c.transform(a, false);
+                c.transform_with(a, false, &mut masks);
                 Arc::new(c)
             })
             .collect(),
@@ -82,8 +84,9 @@ pub fn graphs_holding(d: &Document, ids: &[NodeId]) -> Vec<(NodeId, Option<Rect>
         }
     }
     let mut out: Vec<(NodeId, Option<Rect>, Option<Rect>)> = vec![];
+    let mut seen = HashSet::new();
     for gid in found {
-        if out.iter().any(|(o, ..)| *o == gid) {
+        if !seen.insert(gid) {
             continue;
         }
         let (art, whole) = d.node(gid).map_or((None, None), frame_bounds);
@@ -118,10 +121,23 @@ pub fn edit_graph_art(n: &mut Node, edit: impl FnOnce(&mut Node)) {
         g.rect = rect;
     }
     edit(n);
+    keep_bounds(n);
+}
+
+/// Make the bounds graph `n` keeps those of its art now.
+fn keep_bounds(n: &mut Node) {
     let (art, whole) = frame_bounds(n);
     if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
         (g.placed, g.placed_art) = (whole, art);
     }
+}
+
+/// Give graph `n`, whose art was changed, the plot rect `rect` that its art now shows.
+pub(super) fn put_plot(n: &mut Node, rect: Rect) {
+    if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+        g.rect = rect;
+    }
+    keep_bounds(n);
 }
 
 /// Where a redraw of graph `n` draws its art: the transform from the page to the frame of its own axes

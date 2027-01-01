@@ -970,6 +970,25 @@ fn layer_move_adds_a_member_without_losing_existing_weave() {
     assert_eq!(kids(&s, g), [a, b, c]);
 }
 
+#[test]
+fn layer_and_node_moves_to_their_own_place_still_replace_a_group_of_one_member() {
+    for command in ["layer.move", "node.move"] {
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        let move_member = |s: &mut Session, member: NodeId| {
+            let params = if command == "layer.move" { json!({"ids": [member.0], "target": g.0}) } else { json!({"id": member.0, "parent": g.0}) };
+            s.execute(command, &params).unwrap();
+        };
+        let undo = undo_len(&s);
+        move_member(&mut s, b);
+        assert_eq!((kids(&s, g), undo_len(&s)), (vec![a, b], undo), "{command}");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_many(&[b]).unwrap();
+        let layer = parent(&s, g);
+        move_member(&mut s, a);
+        assert_eq!((parent(&s, a), undo_len(&s)), (layer, undo + 1), "{command}");
+    }
+}
+
 /// An object that overlaps no member still joins the group, beside a member's row too; Alt-drag
 /// adds a copy, which starts drawn in its own order everywhere.
 #[test]
@@ -1140,6 +1159,24 @@ fn wrapping_a_member_with_an_object_its_intertwine_group_cannot_hold_is_refused(
     select(&mut s, &[repeat, a, b]);
     refused(&mut s, "object.envelope.makeWithTopObject", json!({}), "a Repeat");
     refused(&mut s, "transparency.makeOpacityMask", json!({}), "a Repeat");
+}
+
+#[test]
+fn grouping_whole_clip_with_intertwine_member_refuses_a_hidden_repeat() {
+    let mut s = session();
+    let [art, mask] = [10, 20].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 30, "height": 30})).unwrap()));
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
+    let repeat = repeat_at(&mut s, 0.0);
+    s.edit("Hide the Repeat in the clip group", |doc, _| {
+        doc.move_node(repeat, Some(clip), 0)?;
+        doc.node_mut(repeat).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let (_, _, top) = intertwined(&mut s);
+    select(&mut s, &[art, mask, top]);
+
+    refused(&mut s, "object.group", json!({}), "a Repeat");
 }
 
 /// Make Blend takes the keys of a blend among the objects as its own. A Repeat among those keys goes
@@ -1489,6 +1526,25 @@ fn collecting_a_member_in_a_new_layer_settles_the_intertwine_it_leaves() {
     assert!(has_areas(&s, a));
 }
 
+/// Merge Selected takes a member out of its Intertwine group as a row drag does: the member drops its
+/// areas, and the group left with one member is replaced by it.
+#[test]
+fn merging_a_member_into_a_layer_settles_the_intertwine_it_leaves() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    assert!(has_areas(&s, a));
+    let layer = parent(&s, g).unwrap();
+    let undo = undo_len(&s);
+    s.execute("layer.merge", &json!({"ids": [a.0, layer.0]})).unwrap();
+    assert_eq!(kids(&s, layer), [b, a]);
+    assert!(!has_areas(&s, a), "ordinary art again");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((kids(&s, layer), kids(&s, g)), (vec![g], vec![a, b]));
+    assert!(has_areas(&s, a));
+}
+
 #[test]
 fn layer_move_between_intertwines_drops_old_areas() {
     let mut s = session();
@@ -1781,6 +1837,33 @@ fn installing_a_live_effect_plug_in_finds_the_overlaps_again() {
     assert!(!hovered(&mut s, 65.0, 10.0).is_empty(), "and the overlap is where the plug-in draws the square");
     assert_eq!(arrange(&mut s, json!({"at": [65, 10]}))["top"], json!([moved.0]));
     vectorcraft_plugins::registry::remove(ID);
+}
+
+/// An object raised in an area that an overlap cannot be combined with is an error, and the document
+/// and its history stay as they were.
+#[test]
+fn arrange_with_a_raised_area_too_complex_to_change_is_an_error() {
+    use craft_geom::{PathData, Rect, shapes::rectangle};
+
+    let mut s = session();
+    let (g, a, _) = intertwined(&mut s);
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+    let bar = |i: u32| {
+        let at = f64::from(i) * 0.5;
+        let across = rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+        across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+    };
+    let bars = PathData::new((0..1100).flat_map(bar).collect());
+    s.edit("bars", |d, _| {
+        d.node_mut(a).unwrap().extras_mut().intertwine = Some(Box::new(bars));
+        Ok(())
+    })
+    .unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    let error = s.execute("object.intertwine.arrange", &json!({"id": g.0, "at": [50, 30]})).unwrap_err().to_string();
+    assert!(error.contains(&craft_pathops::PathOpsError::TooComplex.to_string()), "{error}");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(undo_len(&s), undo);
 }
 
 #[test]

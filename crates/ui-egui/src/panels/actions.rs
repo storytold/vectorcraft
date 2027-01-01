@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{UiState, VectorcraftApp};
 
 pub(crate) mod edits;
+pub(crate) mod effect_values;
 pub(crate) mod files;
 use vectorcraft_ui_dialogs::panels::actions::keys;
 pub(crate) mod menu;
@@ -68,6 +69,8 @@ pub use playback::{
     waiting_at_stop,
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, shown_text, step_place, stop_params, unknown_commands};
+#[cfg(test)]
+pub(crate) use recording::STILL_READING;
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
     WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
@@ -106,6 +109,8 @@ struct ActionHost {
     pending: Vec<ActionStep>,
     playing: bool,
     with_dialog: DialogSteps,
+    /// Whether the Window menu lists all panels in one list, which the menu path of a step follows.
+    panels_in_one_list: bool,
 }
 
 impl ActionHost {
@@ -116,7 +121,8 @@ impl ActionHost {
             .and_then(|_| recording::recording_start(app))
             .map(|start| model::steps_from(app.session.journal_for_action(start)))
             .unwrap_or_default();
-        Self { recording, pending, playing: app.ui.action_playing.is_some(), with_dialog }
+        let panels_in_one_list = app.session.prefs.window_panels_in_one_list;
+        Self { recording, pending, playing: app.ui.action_playing.is_some(), with_dialog, panels_in_one_list }
     }
 }
 
@@ -129,7 +135,7 @@ impl ActionsHost for ActionHost {
             SELECT_OBJECT_STEP => crate::i18n::fmt(tl!("Select Object: {note}"), &[("note", first_line("note"))]),
             id => vectorcraft_engine::find_command(id)
                 .map(|c| crate::i18n::t_id(id, c.label).to_string())
-                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), id, &step.params))
+                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), self.panels_in_one_list, id, &step.params))
                 .unwrap_or_else(|| id.to_string()),
         }
     }
@@ -202,7 +208,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
         ActionsEvent::BeginRecording { into, .. } => begin_recording(app, into),
         ActionsEvent::StopRecording => run(app, STOP_RECORDING, json!({})),
         ActionsEvent::PlaySet(_) => {
-            app.status(tl!("Select an action to play"));
+            app.status("Select an action to play");
             Ok(())
         }
         ActionsEvent::NewAction => command(app, ActionsPanelCommands::NewAction),
@@ -363,7 +369,7 @@ fn duplicate_row(app: &mut VectorcraftApp, selection: ActionSelection) -> Result
             json!({ "set": set })
         }
         ActionSelection::Step(action, step) => {
-            return app.ui.actions.duplicate_step(action, step).map_err(|e| e.to_string());
+            return edits::duplicate_step(app, action, step);
         }
         _ => return Ok(()),
     };

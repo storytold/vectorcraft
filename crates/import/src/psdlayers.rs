@@ -26,7 +26,7 @@
 //! In an 8- or 16-bit CMYK file, a layer that comes in alone, stores its four ink channels and whose
 //! pixels are opaque keeps its ink amounts, at the file's depth, as a CMYK image carrying the file's
 //! CMYK ICC profile; so does a solid color fill drawn over the canvas in a CMYK color, at 8 bits.
-//! Layers with transparency, layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels,
+//! Layers with transparency, layers whose inks take more than [`vectorcraft_doc::max_raster_alloc`],
 //! layers whose inks need more memory than allowed, and the images merges make come in as RGB,
 //! their inks converted through the CMYK profile the file embeds or, when it has no usable one,
 //! through the color settings.
@@ -101,12 +101,14 @@
 //! merge holds together, must fit the memory allowed (a layer's pixels are checked alone, not
 //! together with the canvases and masks held while they are read), and all the pixels decoded, the
 //! canvases the merges make and the copies of the CMYK profile the images kept as inks carry must fit
-//! [`TOTAL_DECODED`] times that. A merge being tried may take that much
+//! [`TOTAL_DECODED`] times that for each chunk of them. A file has as many chunks as data of its size
+//! can stand for ([`PsdSource::chunks`]), one in the web app, and past the first one the free memory is
+//! checked before each allocation. A merge being tried may take that much
 //! past what was read before it. What the merges that aren't made, or that a hidden layer would
 //! need, decoded and made is counted apart, against the same limit. So is what is read before
 //! anything is drawn, to find the layers and groups that draw nothing; once that takes more, the
 //! rest are taken to draw, with a warning. The copies of the gray or RGB profile the images carry are
-//! counted apart too: together they take at most the memory allowed for one image, and the images
+//! counted apart too: together they take at most the memory allowed for one image for each chunk, and the images
 //! past that are converted to sRGB instead.
 
 use std::cell::{Cell, OnceCell};
@@ -121,21 +123,23 @@ use vectorcraft_color::cms::{Intent, Lab, ProfileKind, lab::lab_to_srgb};
 use vectorcraft_color::{BlendMode, Color, Paint as Fill};
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::zeroed;
+use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, need_memory};
 use vectorcraft_doc::source_icc::{Scratch, neutral_srgb, rgba_in_srgb};
 use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
 
 use super::load::{RasterImage, as_png, stored};
-use super::psdcomps::{LayerComp, layer_settings};
+use super::psdcomps::{LayerComp, UNREAD_SETTINGS, layer_settings};
 use super::psdread::{
-    Header, Mode, Reader, Tagged, byte, cmyk_profile, gray_image, header, ink_converter, ink_profile_note, layer_channel, layer_info, long_key,
+    Header, Mode, Reader, TRUNCATED, Tagged, byte, cmyk_profile, gray_image, ink_converter, ink_profile_note, layer_channel, layer_info, long_key,
     no_memory, row_bytes, sample, samples_profile, to_rgb,
 };
+use super::psdsource::{Part, PsdSource, Scan};
 use super::psdvector::{Frame, Gray, MAX_COMBINED, VectorMask, readable, soften};
 
 /// Most layer groups inside one another.
 pub(super) const MAX_DEPTH: usize = 64;
 /// The pixels all layers and masks decode to, merges' second readings included, and the canvases
-/// the merges make may take this many times the memory allowed for one image.
+/// the merges make may take this many times the memory allowed for one image, for each chunk of them.
 const TOTAL_DECODED: u64 = 8;
 /// What part of the memory allowed for one image the bits kept in [`Builder::shown`] may take: one
 /// in this many.
@@ -146,6 +150,7 @@ const MAX_CHANNELS: usize = 56;
 const MIN_RECORD: usize = 34;
 const DAMAGED: &str = "the PSD file's layer records are damaged";
 const OVER_ALLOWANCE: &str = "the PSD file's layers take more memory to read than allowed";
+const LAYER_TOO_LARGE: &str = "a layer of the PSD file is too large to read";
 /// Fixed room the TIFF writer's `estimated_size` reserves beside samples, tag payloads and strip
 /// tables for an uncompressed image.
 const TIFF_HEADROOM: u64 = 1 << 20;
@@ -180,12 +185,23 @@ thread_local! {
     /// The masks imports on this thread have read before anything is drawn, to find whether they
     /// hide all of their layer or group ([`Builder::masked_out`]).
     pub(super) static LOOK_MASKS: Cell<usize> = const { Cell::new(0) };
-    /// The most bytes a test lets [`Builder::look`] count, when that is less than its allowance.
+    /// Caps the first chunk of visibility scans in tests.
     pub(super) static LOOK_ALLOWANCE: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
+/// The bytes that the pixels of one chunk of a file's layers may decode to, when one image may take
+/// `max_alloc`.
+fn decoded_chunk(max_alloc: u64) -> u64 {
+    max_alloc.saturating_mul(TOTAL_DECODED)
+}
+
+/// The error of an import whose next layer or canvas has no free memory left.
+fn no_room() -> String {
+    SourceError::Memory.to_string()
+}
+
 /// Decode the transparency plane `data` of a layer of `rows` rows of `row` bytes.
-fn alpha_plane(data: &[u8], rows: usize, row: usize, h: &Header<'_>) -> Result<Vec<u8>, String> {
+fn alpha_plane(data: &Part<'_>, rows: usize, row: usize, h: &Header<'_>) -> Result<Vec<u8>, String> {
     #[cfg(any(test, feature = "test-access"))]
     ALPHA_DECODES.set(ALPHA_DECODES.get() + 1);
     layer_channel(data, rows, row, h.psb, h.depth)
@@ -597,7 +613,7 @@ struct Record<'a> {
     bounds: Bounds,
     /// Channel id (−1 transparency, −2 the layer mask, −3 the user mask alone, 0.. the colors) and
     /// its data, compression method first.
-    channels: Vec<(i16, &'a [u8])>,
+    channels: Vec<(i16, Part<'a>)>,
     blend: Blend,
     /// The layer's opacity, 0..1.
     opacity: f32,
@@ -613,8 +629,8 @@ struct Record<'a> {
     divider: u32,
     content: Content,
     effects: bool,
-    /// Its vector mask block (`vmsk` or `vsms`).
-    vector_data: Option<&'a [u8]>,
+    /// Its vector mask block (`vmsk` or `vsms`), until [`Self::settle_masks`] reads it.
+    vector_data: Option<Part<'a>>,
     /// How far a layer comp moves the vector mask, in pixels.
     vector_shift: (f64, f64),
     /// The vector mask that isn't in the layer's pixels already ([`Self::settle_masks`]).
@@ -633,14 +649,14 @@ struct Record<'a> {
     /// Its `shmd` (metadata setting) block, which holds its settings for the layer comps; read only
     /// when a comp is applied ([`with_comp`]). `None` when the record has no such block, an error
     /// when the block runs past the record's extra data.
-    shmd: Option<Result<&'a [u8], ()>>,
+    shmd: Option<Result<Part<'a>, ()>>,
 }
 
 /// The layer records of `info` (the layer count, the records, then their channels' data).
-fn records(info: &[u8], psb: bool) -> Result<Vec<Record<'_>>, String> {
-    let mut r = Reader::new(info);
+fn records<'a>(info: &Part<'a>, psb: bool) -> Result<Vec<Record<'a>>, String> {
+    let mut r = info.scan();
     let count = usize::from((r.u16()? as i16).unsigned_abs());
-    if count.saturating_mul(MIN_RECORD) > info.len() {
+    if count.saturating_mul(MIN_RECORD) as u64 > info.len() {
         return Err(DAMAGED.into());
     }
     let mut heads = Vec::with_capacity(count);
@@ -649,15 +665,15 @@ fn records(info: &[u8], psb: bool) -> Result<Vec<Record<'_>>, String> {
     }
     let mut out = Vec::with_capacity(count);
     for (mut rec, lengths) in heads {
-        rec.channels = lengths.into_iter().map(|(id, n)| r.take(n).map(|d| (id, d))).collect::<Result<_, _>>()?;
+        rec.channels = lengths.into_iter().map(|(id, n)| r.part(n).map(|d| (id, d))).collect::<Result<_, _>>()?;
         out.push(rec);
     }
     Ok(out)
 }
 
 /// One record, with the lengths of its channels' data (which follows every record).
-fn record<'a>(r: &mut Reader<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, usize)>), String> {
-    let bounds = Bounds::read(r)?;
+fn record<'a>(r: &mut Scan<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, u64)>), String> {
+    let bounds = Bounds::read(&mut Reader::new(&r.array::<16>()?))?;
     let n = usize::from(r.u16()?);
     if n > MAX_CHANNELS {
         return Err(DAMAGED.into());
@@ -676,7 +692,9 @@ fn record<'a>(r: &mut Reader<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, us
     // Bit 1: hidden.
     let hidden = r.u8()? & 2 != 0;
     r.u8()?;
-    let extra = r.section(false)?;
+    let len = r.length(false)?;
+    let place = r.rest().sub(0, len)?;
+    let extra = r.take(usize::try_from(len).map_err(|_| TRUNCATED)?)?;
     let mut rec = Record {
         name: String::new(),
         bounds,
@@ -701,15 +719,15 @@ fn record<'a>(r: &mut Reader<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, us
         knockout: 0,
         shmd: None,
     };
-    rec.read_extra(extra, psb)?;
+    rec.read_extra(extra, &place, psb)?;
     Ok((rec, lengths))
 }
 
 impl<'a> Record<'a> {
     /// The layer mask, blending ranges, name and tagged blocks after the record's fixed part. A
     /// damaged mask, blending ranges or name is an error; a damaged tagged block keeps what was
-    /// read before it.
-    fn read_extra(&mut self, extra: &'a [u8], psb: bool) -> Result<(), String> {
+    /// read before it. `place` is where `extra` is in the file, for the blocks that are read later.
+    fn read_extra(&mut self, extra: &[u8], place: &Part<'a>, psb: bool) -> Result<(), String> {
         let damaged = |_| DAMAGED.to_string();
         let mut e = Reader::new(extra);
         let mask = e.section(false).map_err(damaged)?;
@@ -746,6 +764,8 @@ impl<'a> Record<'a> {
                 }
                 break;
             };
+            let end = extra.len() - e.rest().len();
+            let in_file = || place.sub((end - data.len()) as u64, data.len() as u64);
             match &key {
                 b"luni" => {
                     if let Some(name) = unicode(data) {
@@ -777,9 +797,9 @@ impl<'a> Record<'a> {
                 }
                 b"lfx2" | b"lmfx" => effects = Some(effects == Some(true) || effects_on(data)),
                 b"lrFX" => old_effects = true,
-                b"vmsk" | b"vsms" => self.vector_data = Some(data),
+                b"vmsk" | b"vsms" => self.vector_data = Some(in_file()?),
                 b"knko" => self.knockout = data.first().copied().unwrap_or(0),
-                b"shmd" => self.shmd = Some(Ok(data)),
+                b"shmd" => self.shmd = Some(Ok(in_file()?)),
                 // A second adjustment block, with other blocks between them or not, makes the
                 // layer's adjustment unreadable.
                 k if ADJUSTMENTS.contains(&k) => {
@@ -807,8 +827,8 @@ impl<'a> Record<'a> {
     }
 
     /// The data of channel `id`.
-    fn channel(&self, id: i16) -> Option<&'a [u8]> {
-        self.channels.iter().find(|(c, _)| *c == id).map(|(_, data)| *data)
+    fn channel(&self, id: i16) -> Option<&Part<'a>> {
+        self.channels.iter().find(|(c, _)| *c == id).map(|(_, data)| data)
     }
 
     /// Tell the layer's user mask and its vector mask apart. The vector mask, moved as
@@ -818,7 +838,7 @@ impl<'a> Record<'a> {
     /// in [`Self::mask`]. `frame` holds the canvas, and `allowance` is what [`VectorMask::read`]
     /// takes it for.
     fn settle_masks(&mut self, frame: Frame, allowance: &mut usize) {
-        let Some(data) = self.vector_data else { return };
+        let Some(data) = self.vector_data.take() else { return };
         let MaskExtras { rendered, user, density, feather } = self.mask_extras;
         let rendered = rendered && self.mask.is_some() && self.channel(-2).is_some();
         // The user mask, when it can be told from the combined one: its place and its pixels are
@@ -835,11 +855,11 @@ impl<'a> Record<'a> {
             self.mask = own;
             return;
         }
-        let read = match own {
-            Some(own) => VectorMask::read(data, Frame { shift: self.vector_shift, ..frame }, density, allowance).map(|vector| (own, vector)),
-            None => Err(()),
-        };
-        if let Ok((own, vector)) = read {
+        let read = own.and_then(|own| {
+            let vector = VectorMask::read(&data.bytes().ok()?, Frame { shift: self.vector_shift, ..frame }, density, allowance);
+            Some((own, vector.ok()?))
+        });
+        if let Some((own, vector)) = read {
             self.mask = own;
             self.vector = vector;
             return;
@@ -854,7 +874,7 @@ impl<'a> Record<'a> {
 
     /// The masks that are switched on (or off, when not `on`): the user mask with its data, and the
     /// vector mask.
-    fn masks(&self, on: bool) -> (Option<(MaskInfo, &'a [u8])>, Option<&VectorMask>) {
+    fn masks(&self, on: bool) -> (Option<(MaskInfo, &Part<'a>)>, Option<&VectorMask>) {
         let user = self.mask.filter(|m| m.disabled != on).and_then(|m| Some((m, self.channel(m.channel)?)));
         (user, self.vector.as_ref().filter(|v| v.disabled != on))
     }
@@ -1146,14 +1166,41 @@ struct Canvas {
     /// Its colors are sRGB in a file whose other colors are numbers of its profile: a fill that
     /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
     srgb: bool,
-    /// Some of its colors are inks converted to RGB ([`Builder::drawn_from_inks`]).
-    inks: bool,
+    /// The place of the canvas (its left, top, right and bottom) around its colors that are inks
+    /// converted to RGB ([`Builder::drawn_from_inks`]), if it has any.
+    inks: Option<[i64; 4]>,
+}
+
+/// Is `x`, `y` of the canvas in `place`, a left, top, right and bottom?
+fn within([left, top, right, bottom]: [i64; 4], x: i64, y: i64) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
+/// `place`, a left, top, right and bottom, grown around the pixel at `x`, `y` of the canvas.
+fn reach(place: &mut Option<[i64; 4]>, x: i64, y: i64) {
+    let [left, top, right, bottom] = place.unwrap_or([x, y, x, y]);
+    *place = Some([left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1)]);
 }
 
 impl Canvas {
     fn from_image(left: i64, top: i64, img: &RgbaImage) -> Self {
         let px = img.pixels().map(|p| p.0.map(|v| f32::from(v) / 255.0)).collect();
-        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false, inks: false }
+        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false, inks: None }
+    }
+    /// Can the color at `x`, `y` of the canvas be an ink's ([`Self::inks`])?
+    fn inked(&self, x: i64, y: i64) -> bool {
+        self.inks.is_some_and(|place| within(place, x, y))
+    }
+    /// The place around the painted pixels in [`Self::inks`].
+    fn painted_inks(&self) -> Option<[i64; 4]> {
+        let painted = |x: i64, y: i64| self.get(x, y).is_some_and(|p| p[3] > 0.0);
+        let [left, top, right, bottom] = self.inks?;
+        // Each side moves in to the first painted pixel: at once where the place is all painted.
+        let top = (top..bottom).find(|&y| (left..right).any(|x| painted(x, y)))?;
+        let bottom = (top..bottom).rfind(|&y| (left..right).any(|x| painted(x, y)))? + 1;
+        let left = (left..right).find(|&x| (top..bottom).any(|y| painted(x, y)))?;
+        let right = (left..right).rfind(|&x| (top..bottom).any(|y| painted(x, y)))? + 1;
+        Some([left, top, right, bottom])
     }
     /// Its left, top, right and bottom.
     fn edges(&self) -> [i64; 4] {
@@ -1166,18 +1213,23 @@ impl Canvas {
         }
         self.px.get(y * self.width + x).copied()
     }
-    /// The canvas as an image, cropped to its painted pixels; `None` when nothing is painted.
-    fn to_image(&self) -> Option<(i64, i64, RgbaImage)> {
+    /// Returns the canvas as an image cropped to its painted pixels after checking room for it.
+    /// Returns `None` when nothing is painted.
+    fn to_image(&self, check: impl FnOnce(u64) -> Result<(), String>) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         let painted = |x: usize, y: usize| self.px.get(y * self.width + x).is_some_and(|p| p[3] > 0.0);
-        let rows: Vec<usize> = (0..self.height).filter(|&y| (0..self.width).any(|x| painted(x, y))).collect();
-        let (&y0, &y1) = (rows.first()?, rows.last()?);
-        let cols: Vec<usize> = (0..self.width).filter(|&x| (y0..=y1).any(|y| painted(x, y))).collect();
-        let (&x0, &x1) = (cols.first()?, cols.last()?);
-        let img = RgbaImage::from_fn((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32, |x, y| {
+        let mut rows = (0..self.height).filter(|&y| (0..self.width).any(|x| painted(x, y)));
+        let Some(y0) = rows.next() else { return Ok(None) };
+        let y1 = rows.next_back().unwrap_or(y0);
+        let mut cols = (0..self.width).filter(|&x| (y0..=y1).any(|y| painted(x, y)));
+        let Some(x0) = cols.next() else { return Ok(None) };
+        let x1 = cols.next_back().unwrap_or(x0);
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        check(16 * self.px.len() as u64 + 4 * w as u64 * h as u64)?;
+        let img = RgbaImage::from_fn(w as u32, h as u32, |x, y| {
             let p = self.px.get((y0 + y as usize) * self.width + x0 + x as usize).copied().unwrap_or_default();
             image::Rgba(p.map(byte))
         });
-        Some((self.left + x0 as i64, self.top + y0 as i64, img))
+        Ok(Some((self.left + x0 as i64, self.top + y0 as i64, img)))
     }
 }
 
@@ -1391,10 +1443,17 @@ fn note(out: &mut Vec<String>, n: usize, (one, many): (&str, &str)) {
     }
 }
 
+const TYPE_AS_PIXELS: (&str, &str) =
+    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable");
+const INKS_AS_RGB: (&str, &str) = (
+    "1 CMYK layer came in as RGB: its inks need more memory than allowed",
+    "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
+);
+
 /// The layer warnings in English, the form for one layer and the form for more, in the order a
 /// file's warnings list them.
 pub const LAYER_WARNINGS: [(&str, &str); 14] = [
-    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable"),
+    TYPE_AS_PIXELS,
     ("1 adjustment layer was not applied", "{n} adjustment layers were not applied"),
     (
         "1 fill layer was not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
@@ -1422,14 +1481,30 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
         "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed",
         "{n} layers clipped to the layer below came in unclipped: the merge needs more memory than allowed",
     ),
-    (
-        "1 CMYK layer came in as RGB: its inks need more memory than allowed",
-        "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
-    ),
+    INKS_AS_RGB,
 ];
 
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
 pub const MERGED_WARNING: &str = "layers in blend modes VectorCraft doesn't have ({modes}) were merged with the layers below them";
+
+/// Does the warning report layers left out, merged or drawn without a part of their look or of the chosen
+/// layer comp, or slices that can't be read? Type that came in as pixels, CMYK layers that came in as RGB
+/// and slices without a place on the canvas do not count.
+pub fn is_loss(note: &str) -> bool {
+    fn matches_template(note: &str, template: &str, field: &str, valid: impl FnOnce(&str) -> bool) -> bool {
+        template.split_once(field).and_then(|(start, end)| note.strip_prefix(start)?.strip_suffix(end)).is_some_and(valid)
+    }
+
+    LAYER_WARNINGS
+        .into_iter()
+        .filter(|w| ![TYPE_AS_PIXELS, INKS_AS_RGB].contains(w))
+        .chain([COMP_SETTINGS_UNREAD, PLACED_LAYER_COMPS])
+        .any(|(one, many)| note == one || matches_template(note, many, "{n}", |count| count.parse::<usize>().is_ok_and(|n| n > 1)))
+        || matches_template(note, MERGED_WARNING, "{modes}", |modes| !modes.is_empty())
+        || note == UNCHECKED_WARNING
+        || note.starts_with(super::psdslices::SLICES_UNREAD)
+        || note == vectorcraft_doc::depth::merged_note()
+}
 
 impl Notes {
     fn warnings(self) -> Vec<String> {
@@ -1476,7 +1551,7 @@ enum Inks {
     /// The layer's ink amounts as a CMYK image, at its place on the canvas.
     Kept(i64, i64, Box<craft_image_codecs::Image>),
     /// A layer read as RGBA instead, with its transparency plane when it was decoded to see whether
-    /// it is opaque. The flag says the pixel or memory limit prevented keeping opaque inks.
+    /// it is opaque. The flag says the memory limit prevented keeping opaque inks.
     Rgb(Option<Vec<u8>>, bool),
 }
 
@@ -1488,6 +1563,8 @@ struct Builder<'a, F> {
     /// Hidden layers come in, hidden.
     hidden: bool,
     max_alloc: u64,
+    /// The chunks of layer pixels that a file of this size can hold, each of [`decoded_chunk`] at most.
+    chunks: Chunks,
     /// Bytes held by the copies of what is below the pass-through groups being merged, and by the
     /// masks [`Self::veil`] reads.
     held: u64,
@@ -1586,21 +1663,51 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// Refuse to allocate `bytes` past the memory allowed.
     fn fits(&self, bytes: u64) -> Result<(), String> {
-        if bytes > self.max_alloc { Err("a layer of the PSD file is too large to read".into()) } else { Ok(()) }
+        if bytes > self.max_alloc { Err(LAYER_TOO_LARGE.into()) } else { Ok(()) }
     }
 
-    /// Count `bytes` of decoded pixels, or of a canvas a merge makes, against the whole import's
-    /// allowance, [`TOTAL_DECODED`] times the memory allowed for one image. While a merge is tried
-    /// (see [`Self::try_from_here`]), only what it spent counts against the allowance. An error once
-    /// the import is canceled, too.
+    /// The allowance of the whole import: [`decoded_chunk`] for each chunk of the file.
+    fn allowance(&self) -> u64 {
+        self.chunks.most(decoded_chunk(self.max_alloc))
+    }
+
+    /// Count `bytes` of decoded pixels, or of a canvas a merge makes, as [`Self::spend_reading`] does
+    /// for pixels that need no other memory to read.
     fn spend(&self, bytes: u64) -> Result<(), String> {
+        self.spend_reading(bytes, bytes)
+    }
+
+    /// Counts decoded bytes against the import allowance and checks for cancellation.
+    fn spend_reading(&self, bytes: u64, held: u64) -> Result<(), String> {
         cancel::check().map_err(|e| e.to_string())?;
         let total = self.spent.get().saturating_add(bytes);
         self.spent.set(total);
-        if total.saturating_sub(self.trial.get()) > self.max_alloc.saturating_mul(TOTAL_DECODED) {
+        self.check_reading(total, held)
+    }
+
+    /// Checks room for a buffer made from pixels that are already counted.
+    fn check_buffer(&self, held: u64) -> Result<(), String> {
+        cancel::check().map_err(|e| e.to_string())?;
+        self.check_reading(self.spent.get(), held)
+    }
+
+    /// Checks the projected decoded total and the peak bytes held by the read.
+    /// A merge trial counts only its own decoded bytes against the import allowance.
+    fn check_reading(&self, total: u64, held: u64) -> Result<(), String> {
+        let chunk = decoded_chunk(self.max_alloc);
+        if total <= chunk {
+            return Ok(());
+        }
+        let counted = total.saturating_sub(self.trial.get());
+        if counted > self.allowance() {
             return Err(OVER_ALLOWANCE.into());
         }
-        Ok(())
+        match free_memory() {
+            Some(free) if held > 0 && free < held.saturating_add(SPARE_MEMORY) => Err(no_room()),
+            // Without a reading of the free memory, one chunk is all there is room for.
+            None if counted > chunk => Err(OVER_ALLOWANCE.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Start trying a merge that may not be made: what it spends counts against the whole
@@ -1616,15 +1723,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if made { self.spend(0) } else { Ok(()) }
     }
 
-    /// Move the bytes spent since `spent` was the count to [`Self::wasted`], which has an allowance
-    /// of its own as large: what a merge that isn't made decoded doesn't take the room for reading
-    /// the layers apart.
+    /// Moves the bytes spent since `spent` to the discarded-merge budget.
+    /// Limits discarded work to one chunk when free memory is unknown.
     fn refund(&self, spent: u64) -> Result<(), String> {
         let since = self.spent.get().saturating_sub(spent);
         self.spent.set(self.spent.get().min(spent));
         let total = self.wasted.get().saturating_add(since);
         self.wasted.set(total);
-        if total > self.max_alloc.saturating_mul(TOTAL_DECODED) {
+        let chunk = decoded_chunk(self.max_alloc);
+        if total > chunk && (total > self.allowance() || free_memory().is_none()) {
             return Err(OVER_ALLOWANCE.into());
         }
         Ok(())
@@ -1691,7 +1798,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let rec = self.record(i)?;
         Ok(match rec.content {
             Content::Solid(Some(paint)) if rec.color_over_canvas() => matches!(paint, Paint::Cmyk(_)),
-            _ => true,
+            _ => self.h.mode == Mode::Cmyk,
         })
     }
 
@@ -1772,8 +1879,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         let colors = h.mode.colors();
         let row = row_bytes(w, h.depth);
-        self.fits(self.rgba_bytes(w, rows))?;
-        self.spend(4 * w as u64 * rows as u64)?;
+        let rgba_bytes = self.rgba_bytes(w, rows);
+        self.fits(rgba_bytes)?;
+        let reused = alpha.as_ref().map_or(0, |plane| plane.len() as u64);
+        self.spend_reading(4 * w as u64 * rows as u64, rgba_bytes.saturating_sub(reused))?;
         let plane = |id: i16| -> Result<Option<Vec<u8>>, String> {
             match rec.channels.iter().find(|(c, _)| *c == id) {
                 Some((_, data)) => layer_channel(data, rows, row, h.psb, h.depth).map(Some),
@@ -1801,11 +1910,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(Some((i64::from(rec.bounds.left), i64::from(rec.bounds.top), img)))
     }
 
+    /// An opaque layer whose inks don't fit, read as RGBA instead, which takes `bytes` bytes: an
+    /// error past [`vectorcraft_doc::MAX_RASTER_ALLOC`], however much more one image may take, as
+    /// for the merged image of a CMYK file.
+    fn opaque_as_rgb(&self, alpha: Option<Vec<u8>>, bytes: u64) -> Result<Inks, String> {
+        if bytes > vectorcraft_doc::MAX_RASTER_ALLOC {
+            return Err(LAYER_TOO_LARGE.into());
+        }
+        Ok(Inks::Rgb(alpha, true))
+    }
+
     /// Record `i`'s pixels as their ink amounts, at their place on the canvas, in a CMYK file of 8
     /// or 16 bits: a layer that stores its four inks and either no transparency or transparency that
     /// is opaque everywhere, at the file's depth, or a solid color fill drawn over the canvas in a
-    /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one of more than
-    /// [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels or that needs more than the memory allowed:
+    /// CMYK color, at 8 bits. [`Inks::Rgb`] for any other layer, and for one whose inks take more than
+    /// [`vectorcraft_doc::max_raster_alloc`] or that needs more than the memory allowed:
     /// [`Self::image_with`] reads those as RGBA. An error once the import is canceled, before
     /// anything is decoded.
     fn inks(&self, i: usize) -> Result<Inks, String> {
@@ -1816,7 +1935,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             return Ok(Inks::Rgb(None, false));
         }
         cancel::check().map_err(|e| e.to_string())?;
-        let too_many = |w: usize, rows: usize| w as u64 * rows as u64 > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+        let too_many = |inks: u64| inks > vectorcraft_doc::max_raster_alloc();
         // The inks with their copy of the profile, the TIFF made from them with another, and the
         // tag writer's temporary copy, held together.
         let encoded = |inks: u64| ink_tiff_bytes(inks, self.icc.map_or(0, |p| p.len() as u64));
@@ -1829,10 +1948,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 if w == 0 || rows == 0 {
                     return Ok(Inks::Rgb(None, false));
                 }
-                if too_many(w, rows) || encoded(bytes) > self.max_alloc {
-                    return Ok(Inks::Rgb(None, true));
+                if too_many(bytes) || encoded(bytes) > self.max_alloc {
+                    return self.opaque_as_rgb(None, pixels(self.color_place(rec)).saturating_mul(4));
                 }
-                self.spend(bytes)?;
+                self.spend_reading(bytes, encoded(bytes))?;
                 let data = ink.map(byte).repeat(w * rows);
                 let img = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, SampleType::U8, data).map_err(|e| e.to_string())?;
                 self.painted.set(self.painted.get() + 1);
@@ -1854,17 +1973,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let sample_bytes = usize::from(h.depth / 8);
         let row = row_bytes(w, h.depth);
         let out_len = 4 * w as u64 * rows as u64 * sample_bytes as u64;
-        let find = |id: i16| rec.channels.iter().find(|(c, _)| *c == id).map(|(_, data)| *data);
+        let find = |id: i16| rec.channel(id);
         let Some(inked) = (0..4).map(find).collect::<Option<Vec<_>>>() else { return Ok(Inks::Rgb(None, false)) };
         // The four ink channels and the inks put together; then the inks and their TIFF. The
         // transparency plane is dropped before the inks are read.
-        let native_fits = !too_many(w, rows) && (4 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) <= self.max_alloc;
+        let held = (4 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len));
+        let native_fits = !too_many(out_len) && held <= self.max_alloc;
         // When the inks don't fit, the layer is read as RGBA whether it is opaque or not. Check
         // that budget before reading transparency so transparent layers aren't counted as memory fallbacks.
         if !native_fits {
             self.fits(self.rgba_bytes(w, rows))?;
         }
         let alpha = if let Some(data) = find(-1) {
+            // The final CMYK or RGBA read accounts for the layer in the decoded budget.
+            let plane_bytes = row as u64 * rows as u64;
+            self.check_reading(self.spent.get().saturating_add(plane_bytes), plane_bytes)?;
             let alpha = alpha_plane(data, rows, row, h)?;
             // Opaque in 8 and 16 bits alike: every byte of every sample is 255. A layer that isn't
             // hands its decoded transparency on to the RGBA read.
@@ -1876,11 +1999,11 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             None
         };
         if !native_fits {
-            return Ok(Inks::Rgb(alpha, true));
+            return self.opaque_as_rgb(alpha, self.rgba_bytes(w, rows));
         }
         drop(alpha);
+        self.spend_reading(out_len, held)?;
         let planes = inked.into_iter().map(|data| layer_channel(data, rows, row, h.psb, h.depth)).collect::<Result<Vec<_>, _>>()?;
-        self.spend(out_len)?;
         let mut out = Vec::with_capacity(out_len as usize);
         for y in 0..rows {
             for x in 0..w {
@@ -1911,18 +2034,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// The masks `user` and `vector` of record `rec` ([`Record::masks`]) as one: the product of
     /// their values.
-    fn gray(&self, rec: &Record<'_>, (user, vector): (Option<(MaskInfo, &[u8])>, Option<&VectorMask>)) -> Result<Option<Gray>, String> {
+    fn gray(&self, rec: &Record<'_>, (user, vector): (Option<(MaskInfo, &Part<'_>)>, Option<&VectorMask>)) -> Result<Option<Gray>, String> {
         let user = user.map(|(m, data)| self.user_gray(m, data)).transpose()?;
         let Some(vector) = vector else { return Ok(user) };
         let area = self.vector_area(rec);
         let bytes = pixels(vector.region(area));
         self.fits(bytes)?;
-        self.spend(bytes)?;
+        let user_bytes = user.as_ref().map_or(0, |gray| gray.2.as_raw().len() as u64);
+        self.spend_reading(bytes, bytes.saturating_add(user_bytes))?;
         let vector = vector.gray(area)?;
         let Some(user) = user else { return Ok(Some(vector)) };
         let place = overlap((placed(&user), user.3), (placed(&vector), vector.3));
-        self.fits(pixels(place))?;
-        self.spend(pixels(place))?;
+        let both = user_bytes.saturating_add(vector.2.as_raw().len() as u64);
+        let bytes = pixels(place);
+        self.fits(bytes)?;
+        self.spend_reading(bytes, bytes.saturating_add(both))?;
         let [left, top, right, bottom] = place;
         let (Ok(w), Ok(h)) = (u32::try_from(right - left), u32::try_from(bottom - top)) else { return Err(DAMAGED.into()) };
         let product = |a: u8, b: u8| ((u16::from(a) * u16::from(b) + 127) / 255) as u8;
@@ -1941,15 +2067,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     }
 
     /// Mask `m`, whose channel holds `data`, as [`Self::mask`] gives it.
-    fn user_gray(&self, m: MaskInfo, data: &[u8]) -> Result<Gray, String> {
+    fn user_gray(&self, m: MaskInfo, data: &Part<'_>) -> Result<Gray, String> {
         let (w, rows) = m.bounds.size();
         let max_side = if self.h.psb { 300_000 } else { 30_000 };
         if w > max_side || rows > max_side {
             return Err(DAMAGED.into());
         }
         let row = row_bytes(w, self.h.depth);
-        self.fits((row as u64 + w as u64).saturating_mul(rows as u64))?;
-        self.spend(w as u64 * rows as u64)?;
+        let held = (row as u64 + w as u64).saturating_mul(rows as u64);
+        self.fits(held)?;
+        self.spend_reading(w as u64 * rows as u64, held)?;
         let plane = layer_channel(data, rows, row, self.h.psb, self.h.depth)?;
         let img = image::GrayImage::from_fn(w as u32, rows as u32, |x, y| {
             let r = plane.get(y as usize * row..(y as usize + 1) * row).unwrap_or_default();
@@ -1963,31 +2090,32 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// the copies of what is below the pass-through groups being merged? `true` when it has none, and
     /// when the layer mask's size is damaged (reading it says so).
     fn mask_fits(&self, i: usize, live: u64) -> Result<bool, String> {
-        Ok(self.mask_bytes(i)?.is_none_or(|bytes| bytes.saturating_add(live) <= self.room()))
+        Ok(self.mask_bytes(i)?.is_none_or(|(_, held)| held.saturating_add(live) <= self.room()))
     }
 
-    /// The bytes reading record `i`'s layer mask and vector mask, those switched on, with
-    /// [`Self::mask`] takes; `None` when the layer mask's size is damaged.
-    fn mask_bytes(&self, i: usize) -> Result<Option<u64>, String> {
+    /// Returns the decoded and peak byte counts for reading record `i`'s enabled masks.
+    /// Returns `None` if the raster mask's dimensions are invalid.
+    fn mask_bytes(&self, i: usize) -> Result<Option<(u64, u64)>, String> {
         let rec = self.record(i)?;
         let (user, vector) = rec.masks(true);
-        let mut bytes = 0u64;
+        let (mut decoded, mut plane) = (0u64, 0u64);
         if let Some((m, _)) = user {
             let (w, rows) = m.bounds.size();
             let max_side = if self.h.psb { 300_000 } else { 30_000 };
             if w > max_side || rows > max_side {
                 return Ok(None);
             }
-            bytes = (row_bytes(w, self.h.depth) as u64 + w as u64).saturating_mul(rows as u64);
+            decoded = w as u64 * rows as u64;
+            plane = row_bytes(w, self.h.depth) as u64 * rows as u64;
         }
         if let Some(v) = vector {
             let region = v.region(self.vector_area(rec));
-            bytes = bytes.saturating_add(pixels(region));
+            decoded = decoded.saturating_add(pixels(region));
             if let Some((m, _)) = user {
-                bytes = bytes.saturating_add(pixels(overlap((m.bounds.edges(), m.outside()), (region, v.beyond()))));
+                decoded = decoded.saturating_add(pixels(overlap((m.bounds.edges(), m.outside()), (region, v.beyond()))));
             }
         }
-        Ok(Some(bytes))
+        Ok(Some((decoded, decoded.saturating_add(plane))))
     }
 
     /// Does record `i` store pixels that are all fully transparent, so that it paints nothing?
@@ -2045,30 +2173,38 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let mut squeezed = false;
         // Held while the mask is read. One whose size is damaged takes nothing: reading it fails at
         // once.
-        let bytes = self.mask_bytes(i)?.unwrap_or(0);
+        let (decoded, bytes) = self.mask_bytes(i)?.unwrap_or_default();
+        let looked = self.looked.get();
         let out = if (layers.is_none() && outside != 0) || !self.has_mask(Some(i))? {
             false
         } else if bytes > self.room() {
             squeezed = true;
             false
-        } else if !self.look(0)? {
+        } else if !self.look(decoded, bytes)? {
             false
         } else {
             // Counted by `look` alone: the mask is read again, and counted against the import's
             // allowance, where the layer is drawn or its opacity mask is made.
             #[cfg(any(test, feature = "test-access"))]
             LOOK_MASKS.set(LOOK_MASKS.get() + 1);
-            let spent = self.spent.get();
+            let spent = self.spent.replace(0);
+            let trial = self.trial.replace(0);
             let read = self.mask(i);
-            let fits = self.look(self.spent.replace(spent).saturating_sub(spent))?;
+            let read_bytes = self.spent.replace(spent);
+            self.trial.set(trial);
+            self.looked.set(looked.saturating_add(read_bytes));
             let read = read.and_then(|mask| {
                 let Some(mask) = mask else { return Ok(None) };
                 let place = placed(&mask);
+                let columns = Shown::columns(place);
+                let bits = (columns.end - columns.start) as u64 * u64::from(mask.2.height());
+                if !self.look(0, bits)? {
+                    return Ok(None);
+                }
                 let shown = Shown::read(place, |x, y| mask.2.get_pixel(x as u32, y as u32).0[0] != 0)?;
                 Ok(Some((shown, place, mask.3)))
             });
             match read {
-                _ if !fits => false,
                 // 0 everywhere hides all of anything.
                 Ok(Some((mask, _, 0))) if mask.is_empty() => true,
                 Ok(Some((mask, place, outside))) => match &layers {
@@ -2093,9 +2229,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     None => false,
                 },
                 Ok(None) => false,
+                Err(e) if e == cancel::Cancelled.to_string() => return Err(e),
                 // One that is damaged is as damaged the next time.
                 Err(e) => {
-                    squeezed = no_memory(&e) || e == OVER_ALLOWANCE;
+                    squeezed = no_memory(&e) || e == OVER_ALLOWANCE || e == no_room();
                     false
                 }
             }
@@ -2155,7 +2292,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if outside != 0 && common(layer.place, place) != layer.place {
             return Ok(false);
         }
-        Ok(self.look(mask.compared(layer))? && !mask.meets(layer))
+        Ok(self.look(mask.compared(layer), 0)? && !mask.meets(layer))
     }
 
     /// The pixels of layer `l` that aren't fully transparent: every pixel when it stores no
@@ -2180,7 +2317,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 // import's allowance, where the layer is drawn.
                 // The bits made from it ([`Shown::columns`]) are held beside it.
                 let bits = (w as u64 / 8 + 2).saturating_mul(rows as u64);
-                if bytes.saturating_add(bits).saturating_add(beside) > self.room() || !self.look(bytes)? {
+                let held = bytes.saturating_add(bits);
+                if held.saturating_add(beside) > self.room() || !self.look(bytes, held)? {
                     return Ok(None);
                 }
                 #[cfg(any(test, feature = "test-access"))]
@@ -2210,17 +2348,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(Some(shown))
     }
 
-    /// Count `bytes` read to answer what [`Self::clear`] and [`Self::masked_out`] ask, before
-    /// anything is drawn, against an allowance of their own for the whole import, as large as the
-    /// one for the layers. `false` when it is used up, and from then on: what they ask is then
-    /// answered with `false`, which has the layers drawn.
-    fn look(&self, bytes: u64) -> Result<bool, String> {
+    /// Counts visibility scan bytes and checks for cancellation.
+    /// Scans beyond the first chunk require known free memory for the next read.
+    /// Returns `false` when a scan exceeds the allowance or available memory.
+    fn look(&self, bytes: u64, held: u64) -> Result<bool, String> {
         cancel::check().map_err(|e| e.to_string())?;
         let total = self.looked.get().saturating_add(bytes);
-        let allowance = self.max_alloc.saturating_mul(TOTAL_DECODED);
+        let chunk = decoded_chunk(self.max_alloc);
         #[cfg(any(test, feature = "test-access"))]
-        let allowance = allowance.min(LOOK_ALLOWANCE.get());
-        let fits = total <= allowance;
+        let chunk = chunk.min(LOOK_ALLOWANCE.get());
+        let fits = self.looked.get() != u64::MAX && total <= self.chunks.most(chunk) && (total <= chunk || need_memory(held).is_ok());
         self.looked.set(if fits { total } else { u64::MAX });
         Ok(fits)
     }
@@ -2416,7 +2553,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         for p in &mut c.px {
                             p[3] = fill;
                         }
-                        c.inks = c.inks && fill > 0.0;
+                        c.inks = c.inks.filter(|_| fill > 0.0);
                         (c, Clip::Shape(shape))
                     }
                 }
@@ -3388,7 +3525,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 }
                 let Some((left, top, img)) = self.image(*i)? else { return Ok(Drawn::Nothing) };
                 self.spend(canvas)?;
-                Canvas { srgb: self.srgb_fill(*i)?, inks: self.drawn_from_inks(*i)?, ..Canvas::from_image(left, top, &img) }
+                let c = Canvas::from_image(left, top, &img);
+                Canvas { srgb: self.srgb_fill(*i)?, inks: self.drawn_from_inks(*i)?.then_some(c.edges()), ..c }
             }
             Body::Group(g, _) if self.fails_again(*g, None) => return Ok(Drawn::TooLarge),
             Body::Group(g, items) => {
@@ -3439,7 +3577,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         // sRGB colors that no pixel shows don't change the colors of what they are drawn onto.
         c.srgb = c.srgb && self.shows(&c);
-        c.inks = c.inks && c.px.iter().any(|p| p[3] > 0.0);
+        c.inks = c.painted_inks();
         Ok(Drawn::Canvas(c))
     }
 
@@ -3452,14 +3590,16 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
 
     /// `img`, colors as [`Self::image`] gives them, at `left`, `top` on the canvas as an image of
     /// the document named `name`, carrying the file's gray or RGB ICC profile. The copies the images
-    /// carry take at most the memory allowed for one image together; past that, an image's colors
-    /// are converted to sRGB and it carries none.
+    /// carry take at most the memory allowed for one image together for each chunk of the file, and past
+    /// the first chunk only free memory; past that, an image's colors are converted to sRGB and it
+    /// carries none.
     fn image_node(&mut self, name: &str, left: i64, top: i64, mut img: RgbaImage) -> Result<Node, String> {
         let gray = self.gray_profile();
         let mut icc = None;
         if let Some((bytes, profile)) = &self.profile {
-            let total = self.tagged.saturating_add(bytes.len() as u64);
-            if total <= self.max_alloc {
+            let copy = bytes.len() as u64;
+            let total = self.tagged.saturating_add(copy);
+            if total <= self.max_alloc || (total <= self.chunks.most(self.max_alloc) && need_memory(copy).is_ok()) {
                 self.tagged = total;
                 icc = Some(bytes.to_vec());
             } else {
@@ -3605,6 +3745,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// `img` at `left`, `top` on the canvas as an image of the document named `name`, with the ICC
     /// profile `icc`.
     fn png_node(&mut self, name: &str, left: i64, top: i64, img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>) -> Result<Node, String> {
+        let img: image::DynamicImage = img.into();
+        let samples = img.as_bytes().len() as u64;
+        let profile = icc.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        self.check_buffer(samples.saturating_add(profile).saturating_mul(2))?;
         let raster = as_png(img, icc, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
     }
@@ -3618,9 +3762,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         img.meta.dpi = self.ppi.map(|(x, y)| (x as f32, y as f32));
         let size = img.dimensions();
         let mut opts = craft_image_codecs::EncodeOptions::default();
-        if ink_tiff_writer_bytes(img.data().len() as u64, self.icc.map_or(0, |p| p.len() as u64), 3) <= self.max_alloc {
+        let (inks, profile) = (img.data().len() as u64, self.icc.map_or(0, |p| p.len() as u64));
+        let compressed = ink_tiff_writer_bytes(inks, profile, 3);
+        let held = if compressed <= self.max_alloc {
             opts.tiff_compression = craft_image_codecs::TiffCompression::Deflate;
-        }
+            compressed
+        } else {
+            ink_tiff_bytes(inks, profile)
+        };
+        self.check_buffer(held)?;
         let tiff = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &opts).map_err(|e| e.to_string())?;
         let raster = stored(tiff, "image/tiff", size, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
@@ -3689,9 +3839,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     },
                 },
             },
-            Body::Merged(c) => match c.to_image() {
+            Body::Merged(c) => match c.to_image(|held| self.check_buffer(held))? {
                 Some((left, top, img)) => {
-                    self.notes.converted |= c.inks;
+                    self.notes.converted |= c.inks.is_some();
                     let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
                     vec![Arc::new(image?)]
                 }
@@ -3768,7 +3918,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         let mut vector = vector.cloned();
         let area = self.vector_area(rec);
-        let too_large = |user: Option<(MaskInfo, &[u8])>, vector: Option<&VectorMask>| {
+        let too_large = |user: Option<(MaskInfo, &Part<'_>)>, vector: Option<&VectorMask>| {
             let bytes = pixels(mask_art_place(user.map(|(m, _)| m), vector, area)).saturating_mul(5);
             self.fits(bytes).is_err()
         };
@@ -3796,8 +3946,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         // An opacity mask hides or shows all of what is outside its art: art over all of the layer
         // gives another value there.
         if !matches!(gray.3, 0 | 255) {
-            self.fits(pixels(area))?;
-            self.spend(pixels(area))?;
+            let bytes = pixels(area);
+            self.fits(bytes)?;
+            self.spend_reading(bytes, bytes.saturating_add(gray.2.as_raw().len() as u64))?;
             let [left, top, right, bottom] = area;
             let (Ok(w), Ok(h)) = (u32::try_from(right - left), u32::try_from(bottom - top)) else { return Err(DAMAGED.into()) };
             let whole = image::GrayImage::from_fn(w, h, |x, y| image::Luma([value_at(&gray, left + i64::from(x), top + i64::from(y))]));
@@ -3812,11 +3963,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             let black = RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
             (self.png_node("Layer Mask", left, top, black, None)?, true)
         } else {
-            self.fits(5 * u64::from(gray.width()) * u64::from(gray.height()))?;
+            let held = 5 * u64::from(gray.width()) * u64::from(gray.height());
+            self.fits(held)?;
+            self.check_buffer(held)?;
             let rgba = RgbaImage::from_fn(gray.width(), gray.height(), |x, y| {
                 let v = gray.get_pixel(x, y).0[0];
                 image::Rgba([v, v, v, 255])
             });
+            drop(gray);
             (self.png_node("Layer Mask", left, top, rgba, None)?, default == 0)
         };
         Ok(Some(OpacityMask { disabled, linked, ..OpacityMask::new(art, clip) }))
@@ -3860,7 +4014,9 @@ fn clip_onto(base: &mut Canvas, shape: &[f32], layer: &Canvas, blend: Blend, opa
             let k = (y - base.top) as usize * base.width + (x - base.left) as usize;
             let Some(b) = base.px.get_mut(k) else { continue };
             s[3] = coverage(blend, s[3] * opacity, x, y, record);
-            base.inks |= layer.inks && s[3] > 0.0 && shape.get(k).is_some_and(|&a| a > 0.0);
+            if layer.inked(x, y) && s[3] > 0.0 && shape.get(k).is_some_and(|&a| a > 0.0) {
+                reach(&mut base.inks, x, y);
+            }
             *b = over(blend, *b, s);
         }
     }
@@ -3873,9 +4029,11 @@ fn mask_at(mask: Option<&Gray>, x: i64, y: i64) -> u8 {
 }
 
 /// `after` faded back toward `before` (transparent where it has no pixels) by `opacity` times the
-/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color.
+/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color. The inks of each count where
+/// it shows.
 fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<&Gray>) {
     let width = after.width.max(1);
+    let (drawn, mut inks) = (after.inks, None);
     for (k, p) in after.px.iter_mut().enumerate() {
         let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
         let t = opacity * f32::from(mask_at(mask, x, y)) / 255.0;
@@ -3885,9 +4043,14 @@ fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<
             *p = [0.0; 4];
             continue;
         }
+        let shown = t * p[3] > 0.0 && drawn.is_some_and(|place| within(place, x, y));
+        if shown || ((1.0 - t) * b[3] > 0.0 && before.is_some_and(|c| c.inked(x, y))) {
+            reach(&mut inks, x, y);
+        }
         let mix = |i: usize| ((1.0 - t) * b[3] * b[i] + t * p[3] * p[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    after.inks = inks;
 }
 
 /// `c` changed by adjustment `a` (of record `record`): at each pixel, the adjusted color is
@@ -3936,7 +4099,9 @@ fn blend_onto(
         let Some(p) = out.px.get_mut((y0 + k / sw) * out.width + x0 + k % sw) else { continue };
         let (x, y) = (src.left + (k % sw) as i64, src.top + (k / sw) as i64);
         let a = coverage(blend, s[3] * opacity, x, y, record);
-        out.inks |= src.inks && a > 0.0 && clip.is_none_or(|[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y));
+        if src.inked(x, y) && a > 0.0 && clip.is_none_or(|place| within(place, x, y)) {
+            reach(&mut out.inks, x, y);
+        }
         *p = over(blend, *p, [s[0], s[1], s[2], a]);
     }
     Ok(true)
@@ -3965,17 +4130,22 @@ fn knock_onto(
     let (kw, x0, y0) = (knock.width.max(1), (knock.left - out.left) as usize, (knock.top - out.top) as usize);
     for (k, s) in knock.px.iter().enumerate() {
         let Some(p) = out.px.get_mut((y0 + k / kw) * out.width + x0 + k % kw) else { continue };
-        let t = coverage(blend, s[3].clamp(0.0, 1.0) * opacity, knock.left + (k % kw) as i64, knock.top + (k / kw) as i64, record);
+        let (x, y) = (knock.left + (k % kw) as i64, knock.top + (k / kw) as i64);
+        let t = coverage(blend, s[3].clamp(0.0, 1.0) * opacity, x, y, record);
         let below = p[3].clamp(0.0, 1.0);
         let alpha = (1.0 - t) * below + t * fill;
         if alpha <= 0.0 {
             *p = [0.0; 4];
             continue;
         }
-        out.inks |= knock.inks && t * fill > 0.0;
+        if knock.inked(x, y) && t * fill > 0.0 {
+            reach(&mut out.inks, x, y);
+        }
         let mix = |i: usize| ((1.0 - t) * below * p[i] + t * fill * s[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    // Inks that were cleared don't show.
+    out.inks = out.painted_inks();
     Ok(true)
 }
 
@@ -4013,7 +4183,7 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
         }
         spend(bytes)?;
         let srgb = acc.as_ref().map_or(src.srgb, |a| a.srgb);
-        let inks = acc.as_ref().is_some_and(|a| a.inks);
+        let inks = acc.as_ref().and_then(|a| a.inks);
         let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height], srgb, inks };
         if let Some(a) = acc.take() {
             for (y, row) in a.px.chunks(a.width.max(1)).enumerate() {
@@ -4029,34 +4199,33 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
     Ok(true)
 }
 
-/// PSD or PSB file `bytes` with its layers as layers of the document (see the module
-/// documentation), with warnings for what doesn't come in. `None` when the file has no layers (its
-/// merged image is all of it). CMYK that doesn't keep its inks converts through `cmyk` (ink amounts
-/// 0..1 → sRGB). With a layer comp `comp`, the layers are as it records them ([`with_comp`]).
+/// `file` with its layers as layers of the document (see the module documentation), with warnings
+/// for what doesn't come in. `None` when the file has no layers (its merged image is all of it).
+/// CMYK that doesn't keep its inks converts through `cmyk` (ink amounts 0..1 → sRGB). With a layer
+/// comp `comp`, the layers are as it records them ([`with_comp`]).
 pub(super) fn import_comp(
-    bytes: &[u8],
+    file: &PsdSource<'_>,
     hidden: bool,
     comp: Option<&LayerComp>,
     max_alloc: u64,
     cmyk: impl Fn([f32; 4]) -> [f32; 3],
 ) -> Result<Option<(Document, Vec<String>)>, String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
+    let h = file.header()?;
     // With a comp, the merged image isn't what the comp shows: no layers is an error.
     let no_layers = || if comp.is_some() { Err("the file has no layers for the layer comp".to_string()) } else { Ok(None) };
-    let Some(info) = layer_info(&h) else { return no_layers() };
-    let mut records = records(info, h.psb)?;
+    let Some(info) = layer_info(h) else { return no_layers() };
+    let mut records = records(&info, h.psb)?;
     if records.is_empty() {
         return no_layers();
     }
-    let ppi = super::ppi::resolution(bytes).filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
+    let ppi = super::ppi::psd_resolution(file).filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0);
     let (sx, sy) = crate::ppi::pt_per_px(ppi);
     let frame = Frame {
         size: (f64::from(h.width), f64::from(h.height)),
         shift: (0.0, 0.0),
         limit: (crate::MAX_COORD / sx.abs(), crate::MAX_COORD / sy.abs()),
     };
-    let (unread_settings, placed_layer_comps) = comp.map_or((0, 0), |comp| with_comp(&mut records, comp, (sx, sy), frame));
+    let (unread_settings, placed_layer_comps) = comp.map_or(Ok((0, 0)), |comp| with_comp(&mut records, comp, (sx, sy), frame))?;
     let items = tree(&records)?;
     // The layers that show take from the allowance before the hidden ones.
     let order = shown_first(&items, &|i| records.get(i).is_some_and(|r| r.hidden));
@@ -4067,17 +4236,18 @@ pub(super) fn import_comp(
         }
     }
     let doc = Document::new(f64::from(h.width) * sx, f64::from(h.height) * sy);
-    let (profile, unusable_profile) = match samples_profile(&h) {
+    let (profile, unusable_profile) = match samples_profile(h) {
         Ok(profile) => (profile, None),
         Err(note) => (None, Some(note)),
     };
-    let ink_profile = cmyk_profile(&h);
+    let ink_profile = cmyk_profile(h);
     let mut b = Builder {
-        h: &h,
+        h,
         records: &records,
         tree: &items,
         hidden,
         max_alloc,
+        chunks: file.chunks(decoded_chunk(max_alloc)),
         held: 0,
         veils: vec![],
         cmyk,
@@ -4142,7 +4312,7 @@ pub(super) fn import_comp(
 }
 
 /// The warning for layers whose layer comp settings can't be read, for one layer and for more.
-const COMP_SETTINGS_UNREAD: (&str, &str) = (
+pub(super) const COMP_SETTINGS_UNREAD: (&str, &str) = (
     "1 layer's settings for the layer comp can't be read: it came in as the file stores it",
     "{n} layers' settings for the layer comp can't be read: they came in as the file stores them",
 );
@@ -4151,39 +4321,46 @@ const COMP_SETTINGS_UNREAD: (&str, &str) = (
 pub(super) const UNCHECKED_WARNING: &str =
     "checking which layers draw nothing needs more memory than allowed: adjustment layers and knockouts may not be applied where they should be";
 
-const PLACED_LAYER_COMPS: (&str, &str) = (
+/// The warning for placed layers whose own layer comp the chosen comp picks, for one layer and for more.
+pub(super) const PLACED_LAYER_COMPS: (&str, &str) = (
     "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",
     "{n} placed layers show their stored pixels, not the layer comps the comp picks for them",
 );
 
 /// [`import_comp`] without a layer comp: the layers as the file stores them.
 #[cfg(any(test, feature = "test-access"))]
-pub fn import(bytes: &[u8], hidden: bool, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<Option<(Document, Vec<String>)>, String> {
-    import_comp(bytes, hidden, None, max_alloc, cmyk)
+pub fn import<'a>(
+    file: impl Into<PsdSource<'a>>,
+    hidden: bool,
+    max_alloc: u64,
+    cmyk: impl Fn([f32; 4]) -> [f32; 3],
+) -> Result<Option<(Document, Vec<String>)>, String> {
+    import_comp(&file.into(), hidden, None, max_alloc, cmyk)
 }
 
 /// [`import_comp`] within the memory allowed for one image, CMYK converted with the CMYK profile
 /// the file embeds or the active color settings ([`ink_converter`]): what `document.open` and
 /// `file.place` read a PSD or PSB file's layers with.
-pub fn import_active(bytes: &[u8], hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
-    let h = header(&mut Reader::new(bytes))?;
-    import_comp(bytes, hidden, comp, super::MAX_RASTER_ALLOC, ink_converter(&h))
+pub fn import_active<'a>(file: impl Into<PsdSource<'a>>, hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
+    let file = file.into();
+    import_comp(&file, hidden, comp, file.raster_allowance(), ink_converter(file.header()?))
 }
 
 /// Applies the visibility, position and appearance settings recorded for `comp`. A layer's
 /// offset moves its pixels and masks. A group's offset moves only its masks. Each child uses its
 /// own offset, if recorded. Returns the number of records kept as stored because their settings
 /// can't be read or their moves exceed the coordinate range, and the number of placed layers
-/// with an internal comp selection.
-fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64), frame: Frame) -> (usize, usize) {
+/// with an internal comp selection. Returns an error if the read is canceled.
+fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64), frame: Frame) -> Result<(usize, usize), String> {
     let mut unread = 0;
     let mut placed_layer_comps = 0;
     for rec in records {
-        let Some(shmd) = rec.shmd else { continue };
-        let s = match shmd.and_then(|data| layer_settings(data, comp)) {
+        let Some(shmd) = rec.shmd.take() else { continue };
+        let s = match shmd.map_err(|()| UNREAD_SETTINGS.to_string()).and_then(|data| layer_settings(&data.bytes()?, comp)) {
             Ok(Some(s)) => s,
             Ok(None) => continue,
-            Err(()) => {
+            Err(e) if e == cancel::Cancelled.to_string() => return Err(e),
+            Err(_) => {
                 unread += 1;
                 continue;
             }
@@ -4213,7 +4390,7 @@ fn with_comp(records: &mut [Record<'_>], comp: &LayerComp, scale: (f64, f64), fr
         // Effects the comp switches on aren't applied: the warnings count them.
         rec.effects |= s.effects;
     }
-    (unread, placed_layer_comps)
+    Ok((unread, placed_layer_comps))
 }
 
 /// Moves the layer and its masks if every moved edge fits in an `i32` and is within
@@ -4230,11 +4407,11 @@ fn move_comp_layer(rec: &mut Record<'_>, dx: i64, dy: i64, (sx, sy): (f64, f64),
     let bounds = if matches!(rec.divider, 1 | 2) { rec.bounds } else { moved(rec.bounds)? };
     // Nothing moves unless everything can.
     let shift = (dx as f64, dy as f64);
-    if let Some(data) = rec.vector_data
-        && readable(data, frame)
-        && !readable(data, Frame { shift, ..frame })
-    {
-        return None;
+    if let Some(data) = &rec.vector_data {
+        let data = data.bytes().ok()?;
+        if readable(&data, frame) && !readable(&data, Frame { shift, ..frame }) {
+            return None;
+        }
     }
     let user = match rec.mask_extras.user {
         Some(m) => Some(MaskInfo { bounds: moved(m.bounds)?, ..m }),
@@ -4268,14 +4445,14 @@ pub struct PsdInfo {
     pub slices: usize,
 }
 
-/// What PSD or PSB file `bytes` holds, read from its header, its slices and its layer records
-/// without decoding any pixels. A file without layer records, or whose layer records can't be
-/// read, has zero layers. Without `layerComp`, the file opens and places as its merged image.
-/// Opening or placing the file with `layerComp` returns an error.
-pub fn info(bytes: &[u8]) -> Result<PsdInfo, String> {
-    let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    let records = layer_info(&h).and_then(|info| records(info, h.psb).ok()).unwrap_or_default();
+/// What a PSD or PSB file holds, read from its header, its slices and its layer records without
+/// decoding any pixels. A file without layer records, or whose layer records can't be read, has zero
+/// layers. Without `layerComp`, the file opens and places as its merged image. Opening or placing
+/// the file with `layerComp` returns an error. This function returns an error if the slice read is canceled.
+pub fn info<'a>(file: impl Into<PsdSource<'a>>) -> Result<PsdInfo, String> {
+    let file = file.into();
+    let h = file.header()?;
+    let records = layer_info(h).and_then(|info| records(&info, h.psb).ok()).unwrap_or_default();
     let layers = records.iter().filter(|r| r.divider == 0);
     Ok(PsdInfo {
         psb: h.psb,
@@ -4284,6 +4461,6 @@ pub fn info(bytes: &[u8]) -> Result<PsdInfo, String> {
         layers: layers.clone().count(),
         hidden: layers.filter(|r| r.hidden).count(),
         groups: records.iter().filter(|r| matches!(r.divider, 1 | 2)).count(),
-        slices: super::psdslices::count(bytes),
+        slices: super::psdslices::count(&file)?,
     })
 }

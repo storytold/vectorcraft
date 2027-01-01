@@ -83,6 +83,136 @@ fn releasing_nested_separated_paint_keeps_it_out_of_clipping_bounds() {
     }
 }
 
+/// A layer that keeps the paint of `paint`, one object, out of its effect bounds, beside the clip group it
+/// goes with. With `nested`, `paint` is in a group with another object. → the layer.
+fn paint_holder(s: &mut Session, paint: NodeId, nested: bool) -> NodeId {
+    let contents = rect(s, 10.0, 10.0);
+    let mask = rect(s, 15.0, 15.0);
+    let clip = clip_group(s, &[contents, mask]);
+    if nested {
+        let other = rect(s, 60.0, 60.0);
+        group(s, &[paint, other]);
+    }
+    let holder = s.doc().unwrap().doc.layers[0].id;
+    change(s, holder, |n| {
+        n.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint: vec![paint] }));
+    });
+    holder
+}
+
+/// Object › Ungroup and Release Clipping Mask of separated clipping paint, directly in the layer that keeps
+/// it out of its effect bounds or in a group there, keep the objects they leave out of those bounds.
+#[test]
+fn ungroup_and_clip_release_keep_separated_paint_out_of_clipping_bounds() {
+    for nested in [false, true] {
+        for clips in [false, true] {
+            let mut s = session();
+            let members = [rect(&mut s, 0.0, 0.0), rect(&mut s, 5.0, 5.0)];
+            let paint = if clips { clip_group(&mut s, &members) } else { group(&mut s, &members) };
+            let holder = paint_holder(&mut s, paint, nested);
+            select(&mut s, &[paint]);
+            s.execute(if clips { "object.clippingMask.release" } else { "object.ungroup" }, &json!({})).unwrap();
+            assert!(node(&s, paint).is_none());
+            let mut kept_out = node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint.clone();
+            kept_out.sort_unstable();
+            assert_eq!(kept_out, members, "nested {nested} clips {clips}");
+        }
+    }
+}
+
+/// Whether `holder` keeps `id` out of its effect bounds.
+fn keeps_out(s: &Session, holder: NodeId, id: NodeId) -> bool {
+    node(s, holder).unwrap().clip_paint_bounds().unwrap().excludes_node(&node(s, id).unwrap())
+}
+
+/// Release to Layers of a group of separated clipping paint keeps the new layers out of the effect bounds
+/// of the layer that holds it, whether that layer lists the group, a group around it or its members.
+#[test]
+fn released_layers_of_separated_paint_stay_out_of_clipping_bounds() {
+    for listed in ["group", "around", "members"] {
+        for build in [false, true] {
+            let mut s = session();
+            let members = [rect(&mut s, 0.0, 0.0), rect(&mut s, 5.0, 5.0)];
+            let released = group(&mut s, &members);
+            let paint = match listed {
+                "group" => vec![released],
+                "around" => {
+                    let other = rect(&mut s, 40.0, 40.0);
+                    vec![group(&mut s, &[released, other])]
+                }
+                _ => members.to_vec(),
+            };
+            let holder = paint_holder(&mut s, paint[0], false);
+            change(&mut s, holder, |n| {
+                n.extras_mut().clip_paint_bounds.as_mut().unwrap().paint.clone_from(&paint);
+            });
+            assert!(listed == "around" || keeps_out(&s, holder, released), "{listed}");
+            let r = s.execute("layer.releaseToLayers", &json!({"id": released.0, "build": build})).unwrap();
+            let new: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect();
+            let out: Vec<bool> = new.iter().map(|l| keeps_out(&s, holder, *l)).collect();
+            assert_eq!(out, [true, true], "{listed} build {build}");
+            // A layer of listed members needs no entry of its own, and the only object of a layer is listed in its
+            // place. The lower layer of Build holds a copy.
+            let lower = node(&s, new[0]).unwrap().children().unwrap()[0].id;
+            let kept_out = match (listed, build) {
+                ("group", false) => members.to_vec(),
+                ("group", true) => vec![lower, new[1]],
+                ("around", false) => vec![paint[0], members[0], members[1]],
+                ("around", true) => vec![paint[0], lower, new[1]],
+                (_, false) => members.to_vec(),
+                (_, true) => vec![members[0], members[1], lower],
+            };
+            assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, kept_out, "{listed} build {build}");
+            // Ordinary art that enters the lower layer counts, also beside the paint.
+            let other = std::sync::Arc::new(Node::group(NodeId(9_000), vec![]));
+            change(&mut s, new[0], |n| n.children_mut().unwrap().push(other));
+            assert!(!keeps_out(&s, holder, new[0]), "{listed} build {build}");
+        }
+    }
+}
+
+/// Outline Stroke of separated clipping paint in a group or sublayer, which puts a new object in its place,
+/// keeps it out of the effect bounds of the layer around it that lists it.
+#[test]
+fn outlined_separated_paint_stays_out_of_clipping_bounds() {
+    for sublayer in [false, true] {
+        let mut s = session();
+        let paint = rect(&mut s, 0.0, 0.0);
+        let parent = group(&mut s, &[paint]);
+        let holder = paint_holder(&mut s, paint, false);
+        let parent = if sublayer {
+            let r = s.execute("layer.releaseToLayers", &json!({"id": parent.0})).unwrap();
+            NodeId(r["ids"][0].as_u64().unwrap())
+        } else {
+            parent
+        };
+        assert!(keeps_out(&s, holder, parent));
+        select(&mut s, &[paint]);
+        s.execute("object.path.outlineStroke", &json!({})).unwrap();
+        let outlined: Vec<NodeId> = node(&s, parent).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+        assert_ne!(outlined, [paint], "the paint has a new id");
+        assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, outlined, "sublayer {sublayer}");
+        assert!(keeps_out(&s, holder, parent), "sublayer {sublayer}");
+    }
+}
+
+/// Collect in New Layer of separated clipping paint keeps the new sublayer out of the effect bounds of the
+/// layer that holds it. With other art in it, the sublayer counts. A ruler guide in it is not art.
+#[test]
+fn a_layer_of_collected_separated_paint_stays_out_of_clipping_bounds() {
+    for with_art in [false, true] {
+        let mut s = session();
+        let (paint, art) = (rect(&mut s, 0.0, 0.0), rect(&mut s, 80.0, 80.0));
+        let holder = paint_holder(&mut s, paint, false);
+        let ids = if with_art { vec![paint.0, art.0] } else { vec![paint.0] };
+        let new = id_of(&s.execute("layer.collectInNew", &json!({ "ids": ids })).unwrap());
+        assert_eq!(keeps_out(&s, holder, new), !with_art, "with art {with_art}");
+        s.execute("guide.add", &json!({"layer": new.0, "vertical": true, "pos": 20})).unwrap();
+        assert!(node(&s, new).unwrap().holds_ruler_guides());
+        assert_eq!(keeps_out(&s, holder, new), !with_art, "with art {with_art} and a guide");
+    }
+}
+
 fn counts(r: &Value) -> (u64, u64, u64) {
     (r["groups"].as_u64().unwrap(), r["clipGroups"].as_u64().unwrap(), r["compoundPaths"].as_u64().unwrap())
 }
@@ -117,13 +247,13 @@ fn release_all_takes_apart_every_level_as_one_step() {
     assert_eq!(r["scope"], "selection");
     assert_eq!(undo_steps(&s), steps + 1, "one undo step");
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Release All Containers");
-    assert_eq!(layer(&s, 0), [a, b, p, q, clip, clipped], "only paths are left, in their stacking order");
+    assert_eq!(layer(&s, 0), [a, b, p, q, clipped, clip], "only paths are left, in their stacking order");
     assert!([a, b, p, q, clip, clipped].iter().all(|id| plain(&s, *id)), "the clipping path is a plain path");
     assert!(node(&s, outer).is_none() && node(&s, inner).is_none() && node(&s, holes).is_none() && node(&s, masked).is_none());
     assert_eq!((node(&s, b).unwrap().opacity, node(&s, p).unwrap().opacity), (0.5, 0.5), "members keep their groups' opacity");
     assert_eq!(*node(&s, q).unwrap().appearance, red(), "a compound path's paths take its paint");
-    assert_eq!(selected(&s), [a, b, p, q, clip, clipped], "what the selected group left is selected");
-    assert_eq!(r["ids"], json!([a.0, b.0, p.0, q.0, clip.0, clipped.0]));
+    assert_eq!(selected(&s), [a, b, p, q, clipped, clip], "what the selected group left is selected");
+    assert_eq!(r["ids"], json!([a.0, b.0, p.0, q.0, clipped.0, clip.0]));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer(&s, 0), [outer]);
 }
@@ -152,13 +282,13 @@ fn release_all_takes_only_the_kinds_asked_for() {
     // Without compound paths, the groups go and the compound path stays.
     let r = s.execute(C, &json!({"compoundPaths": false})).unwrap();
     assert_eq!(counts(&r), (1, 1, 0), "{r}");
-    assert_eq!(layer(&s, 0), [p, q, clip, clipped]);
+    assert_eq!(layer(&s, 0), [p, q, clipped, clip]);
     assert!(matches!(node(&s, clip).unwrap().kind, NodeKind::Compound { .. }));
     // Then only compound paths: the clipping path's paths, unpainted as it was.
     select(&mut s, &[clip]);
     let r = s.execute(C, &json!({"groups": false, "clipGroups": false})).unwrap();
     assert_eq!(counts(&r), (0, 0, 1), "{r}");
-    assert_eq!(layer(&s, 0), [p, q, e, f, clipped]);
+    assert_eq!(layer(&s, 0), [p, q, clipped, e, f]);
 }
 
 #[test]
@@ -487,6 +617,10 @@ fn release_all_keeps_a_clipping_group_whose_clipped_art_overlaps_a_locked_artboa
     let art = rect(&mut s, 10.0, 10.0);
     let mask = rect(&mut s, 500.0, 10.0);
     let g = clip_group(&mut s, &[art, mask]);
+    let container = node(&s, g).unwrap();
+    assert_eq!(container.children().unwrap().last().unwrap().id, mask);
+    assert_eq!(container.clipping_path().unwrap().id, mask);
+    assert!(node(&s, mask).unwrap().is_clipping_path());
     select(&mut s, &[]);
     s.edit("Lock Artboard", |d, _| {
         d.artboards[0].locked = true;
@@ -733,6 +867,47 @@ fn release_all_keeps_a_directly_named_blend_key() {
 }
 
 #[test]
+fn release_all_keeps_a_top_compound_mask_while_releasing_an_ordinary_compound() {
+    for clipping_layer in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 10.0);
+        let b = rect(&mut s, 40.0, 10.0);
+        let art = compound(&mut s, &[a, b]);
+        let p = rect(&mut s, 5.0, 5.0);
+        let q = rect(&mut s, 8.0, 8.0);
+        let mask = compound(&mut s, &[p, q]);
+        let container = if clipping_layer {
+            change(&mut s, mask, |n| n.set_clipping_path(true));
+            let id = s.doc().unwrap().doc.layers[0].id;
+            change(&mut s, id, |n| n.set_clips(true));
+            id
+        } else {
+            clip_group(&mut s, &[art, mask])
+        };
+        let before = node(&s, mask).unwrap();
+        assert_eq!(node(&s, container).unwrap().children().unwrap().last().unwrap().id, mask);
+        assert_eq!(node(&s, container).unwrap().clipping_path().unwrap().id, mask);
+        assert!(before.is_clipping_path());
+        select(&mut s, &[container]);
+        let r = s.execute(C, &json!({"ids": [container.0], "clipGroups": false})).unwrap();
+        assert_eq!(counts(&r), (0, 0, 1));
+        assert!(node(&s, art).is_none());
+        assert_eq!(node(&s, mask).unwrap(), before, "the entire compound mask stays intact");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.parent_of(a), Some(container));
+        assert_eq!(d.parent_of(b), Some(container));
+        assert_eq!(d.node(container).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [a, b, mask]);
+        if clipping_layer {
+            let r = s.execute(C, &json!({"ids": [container.0]})).unwrap();
+            assert_eq!(counts(&r), (0, 1, 1));
+            assert!(!node(&s, container).unwrap().clips());
+            assert!(node(&s, mask).is_none());
+            assert!([a, b, p, q].iter().all(|id| !node(&s, *id).unwrap().is_clipping_path()));
+        }
+    }
+}
+
+#[test]
 fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
     for clipping_layer in [false, true] {
         let mut s = session();
@@ -756,7 +931,7 @@ fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
         } else {
             clip_group(&mut s, &[art, mask])
         };
-        assert_eq!(node(&s, container).unwrap().children().unwrap()[0].id, mask);
+        assert_eq!(node(&s, container).unwrap().clipping_path().map(|c| c.id), Some(mask));
         let before = s.doc().unwrap().doc.clone();
         let steps = undo_steps(&s);
         for named in [false, true] {

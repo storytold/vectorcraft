@@ -22,7 +22,7 @@ use kurbo::{ParamCurve, PathSeg, Point};
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{alpha_mask, ctm, rule, to_path, white};
 use super::long_stroke::may_be_long;
-use super::nodes::opaque_paint;
+use super::nodes::{has_area, opaque_paint, rounded_out};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, StrokeAlign,
     Surface, TextObject, krilla,
@@ -222,7 +222,8 @@ impl Exporter<'_> {
     fn splits_type(&self, t: &TextObject) -> bool {
         t.runs.iter().all(|r| {
             let c = &r.style;
-            opaque_paint(&c.fill) && !self.area_paint(&c.fill, true) && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
+            let opaque = c.fill_opacity >= 1.0 && opaque_paint(&c.fill) && !self.area_paint(&c.fill, true);
+            opaque && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
         })
     }
 
@@ -257,6 +258,31 @@ impl Exporter<'_> {
                 s.push_mask(mask);
             }
             None => s.push_clip_path(path, &rule),
+        }
+    }
+
+    /// Draws opaque art with `draw` in the clipping path `bp` (`path`, filled by `rule`): once, or once for
+    /// each part of a path that is longer than some renderers draw on `page` ([`Self::written_parts`]).
+    pub(super) fn draw_opaque_clipped(
+        &self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        rule: krilla::paint::FillRule,
+        page: Rect,
+        draw: impl Fn(&mut Surface),
+    ) {
+        let clipped = |s: &mut Surface, path: &Path| {
+            s.push_clip_path(path, &rule);
+            draw(s);
+            s.pop();
+        };
+        let Some(parts) = self.written_parts(s, &[bp], page, page) else { return clipped(s, path) };
+        for part in &parts {
+            s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
+            for path in &part.paths {
+                clipped(s, path);
+            }
+            s.pop();
         }
     }
 
@@ -337,6 +363,12 @@ impl Exporter<'_> {
         }
         // The clipping paths in the art are divided again in each part, while there is some left.
         let outermost = self.repeats_left.replace(left).is_none();
+        let paper = self.paper;
+        // A hidden sublayer can be written in each part. Keep its box valid for all parts.
+        let within = outlines.iter().fold(paper, |area, path| area.intersect(rounded_out(path.bounding_box())));
+        if has_area(within) {
+            self.paper = within;
+        }
         if inner.is_some() {
             self.position_art_links(rest);
         }
@@ -351,6 +383,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         }
+        self.paper = paper;
         if outermost {
             self.repeats_left = None;
         }
@@ -539,6 +572,16 @@ impl ArtClip {
             });
         }
     }
+
+    /// Whether the clipping path may fill some of `b`, wherever the numbers of the file put its outline
+    /// and the art in `b`, which they can move by `moved` ([`super::nodes::moved_by_rounding`]).
+    /// `to_page` is as in [`Self::retain_filled`].
+    pub(super) fn may_show(&self, b: Rect, moved: f64, to_page: Affine) -> bool {
+        let off = super::nodes::moved_by_rounding(self.outline().control_box()) + moved;
+        let mut parts = vec![b.inflate(off, off)];
+        self.retain_filled(&mut parts, to_page);
+        !parts.is_empty()
+    }
 }
 
 /// `path` with every contour closed, as a clipping path closes it.
@@ -703,7 +746,47 @@ fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, Document, Effect, FillLayer, StrokeLayer, TextRun};
+
     use super::*;
+
+    /// A fill or stroke that shows more than itself where parts overlap is not painted part by part in a PDF
+    /// knockout group.
+    #[test]
+    fn only_a_plain_fill_or_stroke_is_painted_part_by_part_in_a_knockout_group() {
+        let (doc, settings) = (Document::new(100.0, 100.0), crate::PdfSettings::default());
+        let ex = Exporter::new(&doc, &settings);
+        let effects = || vec![Effect { id: "path.offsetPath".into(), params: serde_json::json!({}), visible: true }];
+        let changes: [fn(&mut FillLayer); _] = [|_| {}, |f| f.overprint = true, |f| f.opacity = 0.5, |f| f.blend = BlendMode::Multiply];
+        let fills = changes.map(|change| {
+            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+            change(&mut fill);
+            ex.splits(&AppearanceItem::Fill(fill))
+        });
+        assert_eq!(fills, [true, false, false, false], "plain, overprint, opacity, blend mode");
+        let changed = AppearanceItem::Fill(FillLayer { effects: effects(), ..FillLayer::new(Paint::solid(Color::BLACK)) });
+        assert!(!ex.splits(&changed), "a fill with an effect");
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let strokes = [stroke.clone(), StrokeLayer { align: StrokeAlign::Inside, ..stroke.clone() }, StrokeLayer { effects: effects(), ..stroke }];
+        assert_eq!(strokes.map(|st| ex.splits(&AppearanceItem::Stroke(st))), [true, false, false], "plain, inside its path, an effect");
+    }
+
+    /// So are characters only when all of them have an opaque fill alone.
+    #[test]
+    fn only_type_with_plain_fills_is_painted_part_by_part_in_a_knockout_group() {
+        let (doc, settings) = (Document::new(100.0, 100.0), crate::PdfSettings::default());
+        let ex = Exporter::new(&doc, &settings);
+        let plain = CharStyle { fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let overprints = CharStyle { overprint_fill: true, ..plain.clone() };
+        let stroked = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..plain.clone() };
+        let splits = [plain.clone(), overprints, stroked].map(|style| {
+            let mut text = TextObject::point(Point::ZERO, "Plain", plain.clone());
+            text.runs.push(TextRun { text: "Last".into(), style, inline: None });
+            ex.splits_type(&text)
+        });
+        assert_eq!(splits, [true, false, false], "the last run is plain, overprints or has a stroke");
+    }
 
     /// The parts of one path.
     fn parts(path: &BezPath, shown: Rect, limits: Limits) -> Option<Vec<Part>> {
@@ -746,6 +829,25 @@ mod tests {
             assert_eq!(fills_some_of(&outline, FillRule::NonZero, area), nonzero, "{path} in {area}");
             assert_eq!(fills_some_of(&outline, FillRule::EvenOdd, area), even_odd, "{path} in {area} by even-odd");
         }
+    }
+
+    /// Art beside the outline of a clipping path may show when the numbers of the file can move the outline
+    /// that far.
+    #[test]
+    fn a_clipping_path_with_far_points_may_show_art_beside_it() {
+        let shows = |path: &str, area| {
+            let outline = Arc::new((BezPath::from_svg(path).unwrap(), FillRule::NonZero));
+            let moved = super::super::nodes::moved_by_rounding(area);
+            ArtClip::new(outline, Affine::IDENTITY).may_show(area, moved, Affine::IDENTITY)
+        };
+        let area = Rect::new(101.0, 10.0, 120.0, 20.0);
+        assert!(!shows("M0 0L100 0L100 100L0 100Z", area));
+        assert!(shows("M-100000001 0L100 0L100 100L-100000001 100Z", area));
+        assert!(!shows("M-100000001 0L100 0L100 100L-100000001 100Z", area + kurbo::Vec2::new(1000.0, 0.0)));
+        // Numbers near 9000 are about 0.001 apart in the file.
+        let near = Rect::new(9000.0012, 10.0, 9020.0, 20.0);
+        assert!(shows("M8000 0L9000.0011 0L9000.0011 100L8000 100Z", near));
+        assert!(!shows("M8000 0L9000 0L9000 100L8000 100Z", near + kurbo::Vec2::new(0.1, 0.0)));
     }
 
     /// `n` × `n` small rings (a circle with a square hole), 10 apart, inside a large ring.

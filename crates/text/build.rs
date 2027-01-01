@@ -11,6 +11,9 @@
 //! fetched: the build reads only the local checkout. With `VECTORCRAFT_EMBED_FONTS=1` a desktop build
 //! compiles every face in and has no font folder (the nightly builds, and `cargo install`).
 //!
+//! Every face compiled in is stored deflated (`Embed::pack`, `pack_file`) and unpacked in memory when its glyphs are
+//! first used. The files of the font folder are not compressed: the program maps them.
+//!
 //! Web (wasm32) builds embed only the UI font, BIZ UDPGothic Regular (~4.7 MB): the browser has no
 //! system fonts, and all four fonts (~24 MB) would push the `.wasm` past static hosts' per-file
 //! limits (Cloudflare Pages: 25 MiB).
@@ -19,9 +22,9 @@
 //! `fonts/<sha16>/` beside the wasm instead of embedding (`cargo xtask web-fonts` copies them
 //! there; `apps/vectorcraft-web/src/fonts.rs` fetches them). A list line the manifest lacks is left
 //! out with a warning, never an error, and never costs the desktop its fonts. Web builds also get
-//! `SERVED_FONTS`: the listed `startup` and `demand` faces as the interface font stack fetches them
-//! (`Embed::serve`, under `fonts/ui/`), and embed `LANGUAGE_NAME_FACES`: a few kilobytes cut from the
-//! Chinese face (`build/language_names.rs`), so that listing the languages does not fetch that face.
+//! `SERVED_FONTS`: the listed interface faces as the interface font stack fetches them (`Embed::serve`,
+//! with the URLs of `WEB_FONTS`), and embed `LANGUAGE_NAME_FACES`: a few kilobytes cut from the Chinese
+//! face (`build/language_names.rs`), so that listing the languages does not fetch that face.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -95,10 +98,12 @@ fn main() {
     };
     // The checked manifest rows this build ships, one of which the language names are cut from.
     let mut shipped: Vec<ManifestEntry> = Vec::new();
-    match embedded.write("craft_fonts.rs") {
+    match embedded.pack().write("craft_fonts.rs") {
         Ok(entries) => shipped.extend(entries),
         Err(e) => println!("cargo::error={e}"),
     }
+    let compiled_in = if wasm || embed_all { font_folder::BUNDLED_FONTS } else { &[] };
+    write_if_changed(&out.join("bundled_fonts.rs"), &packed_bundled_fonts(compiled_in, &out));
     if !wasm {
         let folder = out.join(font_folder::BUILD_DIR);
         let roles_path = out.join("craft_fonts_folder_roles.rs");
@@ -150,10 +155,10 @@ fn main() {
         // so the apps don't depend on which craft-fonts commit CI pins: that build just fetches
         // fewer fonts.
         match web_font_entries(dir) {
-            Ok((entries, missing)) => {
-                web = entries;
-                if !missing.is_empty() {
-                    let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", missing.join(", "), dir.display());
+            Ok(entries) => {
+                web = entries.generated;
+                if !entries.missing.is_empty() {
+                    let msg = format!("{} not in CRAFT_FONTS_DIR={} (an older craft-fonts?)", entries.missing.join(", "), dir.display());
                     println!("cargo::warning=web build won't fetch: {msg}");
                 }
             }
@@ -163,12 +168,19 @@ fn main() {
     }
     write_if_changed(&out.join("web_fonts.rs"), &format!("&[\n{web}]\n"));
     if wasm {
-        let served = match interface_faces() {
+        let served = match read_list().and_then(|list| web_fonts::interface_faces(&list)) {
             Ok(faces) => fonts()
                 .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
                 .serve(out.join("served"), "fonts/ui/")
                 .write("craft_fonts_served.rs")
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
+                .and_then(|entries| {
+                    web_fonts::rewrite_served_urls(
+                        &out.join("craft_fonts_served.rs"),
+                        entries.iter().map(|entry| (entry.file.as_str(), entry.sha256.as_str())),
+                    )?;
+                    Ok(entries)
+                }),
             Err(e) => Err(e),
         };
         match served {
@@ -199,6 +211,32 @@ fn language_name_face(dir: &Path, shipped: &[ManifestEntry], out: &Path) -> Resu
     }
     let to = to.to_str().ok_or("OUT_DIR is not UTF-8")?;
     Ok(Some(format!("EmbeddedFace::new(\"{family} language names\", {style:?}, &[\"Hans\", \"Hang\"], include_bytes!({to:?}))")))
+}
+
+/// The table of the `assets/fonts` faces compiled in: `SourceSans3-Regular.ttf`, then `others`, deflated, each named by
+/// its file (`Inter-Regular.ttf` is Inter Regular). Empty without the `bundled-fonts` feature. A file that can't be
+/// packed is a build error.
+fn packed_bundled_fonts(others: &[&str], out: &Path) -> String {
+    if std::env::var_os("CARGO_FEATURE_BUNDLED_FONTS").is_none() {
+        return "&[]\n".to_owned();
+    }
+    let assets = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join("../../assets/fonts");
+    let mut table = format!("{{\nstatic FACES: [PackedFace; {}] = [\n", others.len() + 1);
+    for file in std::iter::once(&"SourceSans3-Regular.ttf").chain(others) {
+        let name = file.strip_suffix(".ttf").and_then(|stem| stem.split_once('-'));
+        let Some((family, style)) = name.filter(|(family, style)| !family.is_empty() && !style.is_empty()) else {
+            println!("cargo::error=invalid bundled font file name {file:?}: expected Family-Style.ttf with a non-empty family and style");
+            continue;
+        };
+        match craft_fonts_build::pack_file(assets.join(file), out.join("bundled-fonts")) {
+            Ok(font) => {
+                let _ = writeln!(table, "    PackedFace::new({family:?}, {style:?}, &[\"Latn\", \"Grek\", \"Cyrl\"], {font}),");
+            }
+            Err(e) => println!("cargo::error={e}"),
+        }
+    }
+    table.push_str("];\n&FACES\n}\n");
+    table
 }
 
 /// Write `src` to `path` unless it already holds it. Unchanged output keeps its mtime: rewritten
@@ -261,21 +299,20 @@ fn from_workspace(dir: PathBuf) -> PathBuf {
 /// The one craft-fonts face web builds embed (family, style).
 const WEB_FONT: (&str, &str) = ("BIZ UDPGothic", "Regular");
 
-/// The `web-fonts.txt` faces the interface's text needs (`startup` and `demand`), as (family, style).
-fn interface_faces() -> Result<Vec<(String, String)>, String> {
-    let list = read_list()?;
-    Ok(web_fonts::parse_list(&list)?.into_iter().filter(|e| e.startup || e.demand).map(|e| (e.family.to_owned(), e.style.to_owned())).collect())
-}
-
 /// `web-fonts.txt`'s text.
 fn read_list() -> Result<String, String> {
     let path = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join("web-fonts.txt");
     std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+struct WebFontEntries {
+    generated: String,
+    missing: Vec<String>,
+}
+
 /// One `WebFont { .. }` initialiser per `web-fonts.txt` line, from its craft-fonts manifest row, and
 /// the listed faces the manifest lacks (an older craft-fonts checkout), which are left out.
-fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
+fn web_font_entries(dir: &Path) -> Result<WebFontEntries, String> {
     let list = read_list()?;
     let manifest_path = dir.join("fonts/manifest.txt");
     // WEB_FONTS follows the manifest (URLs and hashes), on every target.
@@ -296,15 +333,16 @@ fn web_font_entries(dir: &Path) -> Result<(String, Vec<String>), String> {
         let scripts: Vec<String> = scripts.split(',').map(|s| format!("{:?}", s.trim())).collect();
         let _ = writeln!(
             out,
-            "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
+            "    WebFont {{ family: {:?}, style: {:?}, startup: {}, demand: {}, interface: {}, scripts: &[{}], url: {:?}, integrity: {:?} }},",
             e.family,
             e.style,
             e.startup,
             e.demand,
+            e.interface,
             scripts.join(", "),
             web_fonts::url(sha, file),
             integrity,
         );
     }
-    Ok((out, missing))
+    Ok(WebFontEntries { generated: out, missing })
 }
