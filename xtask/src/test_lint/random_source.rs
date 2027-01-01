@@ -73,8 +73,11 @@ const CHOICES: &[&str] =
 /// method is called on.
 const FOLDS: &[&str] = &["fold", "rfold", "scan", "try_fold", "try_rfold"];
 
+/// The other methods whose value is only what their closure makes of its parameter.
+const MAPS: &[&str] = &["and_then", "filter_map", "flat_map", "map", "map_or", "map_or_else", "map_while"];
+
 /// The methods that give a failure on when the value they are called on has one.
-const PASSES: &[&str] = &["and_then", "copied", "inspect", "inspect_err", "map", "map_err", "ok", "ok_or", "ok_or_else"];
+const PASSES: &[&str] = &["and_then", "copied", "filter", "flatten", "inspect", "inspect_err", "map", "map_err", "ok", "ok_or", "ok_or_else"];
 
 /// The words in front of the name of an item.
 const ITEMS: &[&str] = &["const", "enum", "fn", "mod", "static", "struct", "trait", "type", "union"];
@@ -251,8 +254,9 @@ struct Timed<'a> {
     src: &'a [u8],
     m: &'a [u8],
     clocks: Vec<usize>,
-    /// The calls of the [`CHOICES`], each with its arguments.
-    choices: Vec<(usize, Span)>,
+    /// Method calls, each with the code that gives their value nothing by itself: the arguments of the [`CHOICES`], and
+    /// what a method is called on that hands it to a closure ([`MAPS`], [`FOLDS`]).
+    left_out: Vec<(usize, Span)>,
     /// The patterns that bind a name. They read none.
     patterns: Vec<Span>,
     /// One for each step, in their order.
@@ -261,17 +265,20 @@ struct Timed<'a> {
 
 impl<'a> Timed<'a> {
     fn of(src: &'a [u8], m: &'a [u8], own: &Callable, clocks: Vec<usize>) -> Self {
-        let chooses = |(_, name, method): &(usize, String, bool)| *method && CHOICES.contains(&name.as_str());
-        let choices = calls_at(m, own.body.0, own.body.1).into_iter().filter(chooses).filter_map(|(at, ..)| {
-            let given = arguments(m, at);
-            Some((at, (given.first()?.0, given.last()?.1)))
+        let left_out = calls_at(m, own.body.0, own.body.1).into_iter().filter(|(_, _, method)| *method).filter_map(|(at, name, _)| {
+            let (name, given) = (name.as_str(), arguments(m, at));
+            if CHOICES.contains(&name) {
+                return Some((at, (given.first()?.0, given.last()?.1)));
+            }
+            let hands_over = (MAPS.contains(&name) || FOLDS.contains(&name)) && given.iter().any(|&argument| closure_body(m, argument).is_some());
+            hands_over.then(|| (at, receiver(m, at)))
         });
         let steps = steps(m, own);
         let patterns = steps.iter().filter_map(|step| match step {
             Step::Bind { pattern, .. } => Some(*pattern),
             Step::Assign { .. } => None,
         });
-        let mut timed = Timed { src, m, clocks, choices: choices.collect(), patterns: patterns.collect(), locals: vec![] };
+        let mut timed = Timed { src, m, clocks, left_out: left_out.collect(), patterns: patterns.collect(), locals: vec![] };
         for step in steps {
             match step {
                 Step::Bind { pattern: (from, to), source, holds } => {
@@ -312,10 +319,11 @@ impl<'a> Timed<'a> {
     }
 
     /// Whether the value of the code in `span` is made from a clock or a local that holds one, also in the text of a
-    /// `format!`. What the [`CHOICES`] in the code compare is no part of the value.
+    /// `format!`. What a method in the code leaves out ([`Self::left_out`]) is no part of the value.
     fn reads(&self, (from, to): Span) -> bool {
         let m = self.m;
-        let counts = |at: usize| !self.choices.iter().any(|&(call, (open, close))| from <= call && open <= at && at < close);
+        let leaves = |at: usize, (call, (open, close)): (usize, Span)| from <= call && call < to && open <= at && at < close;
+        let counts = |at: usize| !self.left_out.iter().any(|&left_out| leaves(at, left_out));
         self.clocks.iter().any(|&at| from <= at && at < to && counts(at))
             || names(m, (from, to)).any(|(at, name)| {
                 let before = m[..at].trim_ascii_end();
@@ -828,6 +836,10 @@ mod tests {
             ("rows.iter().fold(now_unix(), |last, _| {\n    let seed = last;\n    seed\n})", vec![2]),
             ("let now = now_unix();\nrows.iter().map(|row| row.time + now).map(|sum| {\n    let seed = sum;\n    seed\n})", vec![3]),
             ("let make = |mut n: u64| {\n    n = now_unix();\n    let seed = n;\n};", vec![3]),
+            // What a closure or a function makes of the time.
+            ("let id = SystemTime::now().elapsed().map(|d| d.as_nanos());", vec![1]),
+            ("let id = now_unix().checked_add(1).map(mix);", vec![1]),
+            ("let id = rows.iter().fold(now_unix(), |_, row| row.id);", vec![1]),
             // A text that captures a local.
             ("let n = now_unix();\nlet key = format!(r\"\\u{n}\");", vec![2]),
             ("let n = now_unix();\nlet key = format!(\"\\\\u{n}\");", vec![2]),
@@ -935,6 +947,11 @@ mod tests {
             "rows.iter().fold(now_unix(), |last, row| { let id = row.id; last })",
             "visit(now_unix(), |row| { let id = row.id; id })",
             "if let Some(d) = SystemTime::now().elapsed().ok() {\n    let id = Some(3);\n}",
+            // A closure that gives a value of its own.
+            "let id = SystemTime::now().elapsed().map(|_| 42);",
+            "SystemTime::now().elapsed().map(|_| 42).map(|n| { let id = n; id })",
+            "let id = now_unix().checked_add(1).map_or(3, |_| 4);",
+            "let id = times(now_unix()).fold(0, |n, _| n + 1);",
             // A text that captures no local.
             "let n = now_unix();\nlet key = \"{n}\";",
             "let n = now_unix();\nlet key = format!(\"{{n}}\");",
@@ -1048,6 +1065,8 @@ mod tests {
             "let id = getrandom::u64().or_else(|e| if first { getrandom::u64() } else { other(e) })?;",
             "let id = getrandom::u64().or_else(|e| match kind {\n    A => other(e),\n    _ => { Err(e) }\n})?;",
             "let id = getrandom::u64().or_else(move |_| checked(getrandom::u64()))?;",
+            "let id = getrandom::u64().ok().or_else(|| getrandom::u64().ok().filter(|&n| n != 0));",
+            "let id = getrandom::u64().ok().or_else(|| Some(getrandom::u64().ok()).flatten())?;",
             "let id = getrandom::u64().unwrap_or_else(|_| loop {\n    if let Ok(n) = getrandom::u64() {\n        break n;\n    }\n});",
             "let id = getrandom::u64().map(Some).or_else(|_| Ok(None))?;",
             "let key = getrandom::u64().map_or_else(|_| Key { salt: None }, Key::of);",

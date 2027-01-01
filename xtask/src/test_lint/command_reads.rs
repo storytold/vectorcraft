@@ -414,25 +414,27 @@ impl Engine {
     fn named(&self, path: &str, code: Option<usize>) -> Vec<usize> {
         let mut parts = path.rsplit("::");
         let of_name = self.by_name.get(parts.next().unwrap_or_default()).map_or(&[][..], Vec::as_slice);
-        let within = parts.next().filter(|part| !matches!(*part, "super" | "self" | "crate"));
-        let kind = within.filter(|part| part.starts_with(char::is_uppercase));
+        let kind = parts.next().filter(|part| part.starts_with(char::is_uppercase));
         let is_of_kind = |f: &Function| match (kind, f.of_type.as_deref()) {
             (Some(kind), Some(of_type)) => of_type == kind || kind == "Self",
             (kind, of_type) => kind.is_none() && of_type.is_none(),
         };
         let all: Vec<usize> = of_name.iter().copied().filter(|&i| is_of_kind(&self.functions[i])).collect();
-        let module = if kind.is_some() { parts.next().filter(|part| !matches!(*part, "super" | "self" | "crate")) } else { within };
-        let file_of = |i: usize| self.codes[self.functions[i].code].path.as_str();
-        let nearer: Vec<usize> = match module {
-            Some(module) => all.iter().copied().filter(|&i| module_name(file_of(i)) == module).collect(),
-            // What a file declares comes before what it imports. The code a macro stands for is in its file.
-            None => {
-                let bare = !path.starts_with("super::") && !path.starts_with("crate::");
-                let here = code.filter(|_| bare).map(|code| self.codes[code].path.as_str());
-                all.iter().copied().filter(|&i| Some(file_of(i)) == here).collect()
-            }
-        };
+        let nearer: Vec<usize> = all.iter().copied().filter(|&i| self.is_near(path, code, self.functions[i].code)).collect();
         if nearer.is_empty() { all } else { nearer }
+    }
+
+    /// Whether the last name of `path` in `code` is one that the file of the code `its_code` declares, when it declares it:
+    /// the file of the module in the path, or for a name alone the file of `code`. What a file declares comes before what
+    /// it imports. The code a macro stands for is in its file.
+    fn is_near(&self, path: &str, code: Option<usize>, its_code: usize) -> bool {
+        let file = |code: usize| self.codes[code].path.as_str();
+        // The module of `size::Size::read` is before the type.
+        let before = path.rsplit("::").skip(1).find(|part| !part.starts_with(char::is_uppercase));
+        match before.filter(|part| !matches!(*part, "super" | "self" | "crate")) {
+            Some(module) => module_name(file(its_code)) == module,
+            None => !path.starts_with("super::") && !path.starts_with("crate::") && code.is_some_and(|code| file(code) == file(its_code)),
+        }
     }
 
     /// The function of a crate of [`SPLIT`] that `path` at `at` in `code` names by its full path or by an
@@ -735,8 +737,15 @@ impl Engine {
                 Some((code, at)) => new.import.reaches(self.place(code, at)),
                 None => given,
             };
-            let of_name = self.renamed.get(path.rsplit("::").next().unwrap_or_default());
-            for new in of_name.into_iter().flatten().filter(gives) {
+            let name = path.rsplit("::").next().unwrap_or_default();
+            let all: Vec<&Renamed> = self.renamed.get(name).into_iter().flatten().filter(gives).collect();
+            let is_near = |its_code: usize| self.is_near(path, from.map(|(code, _)| code), its_code);
+            let nearer: Vec<&Renamed> = all.iter().copied().filter(|new| is_near(new.code)).collect();
+            // `b::put` is the function of the module `b`, when it has one.
+            let is_own = |f: &Function| f.of_type.is_none() && is_near(f.code);
+            let own = self.by_name.get(name).is_some_and(|all| all.iter().any(|&i| is_own(&self.functions[i])));
+            let found = if nearer.is_empty() && !own { all } else { nearer };
+            for new in found {
                 if !renames.iter().any(|seen| std::ptr::eq(*seen, new)) {
                     renames.push(new);
                     // `use super::put as place;` starts at a name that another import gives.
@@ -1340,6 +1349,12 @@ mod tests {
         ] {
             assert_eq!(keys_of_run(private, &[(path, user)]), ["height"], "the file does not get the name: {user}");
         }
+        // The `put` of a module is its own function, what it imports itself, or what it exports of another one.
+        let user = ("crates/engine/src/cmd/b.rs", "fn draw() { super::c::put(&json!({\"height\": 1})); }");
+        let keys = |module: &str| keys_of_run(&format!("pub {private}"), &[user, ("crates/engine/src/cmd/c.rs", module)]);
+        assert_eq!(keys("pub(super) fn put(p: &Value) { p.get(\"width\"); }"), ["height"]);
+        assert_eq!(keys("pub(super) use super::color::set as put;"), ["height"]);
+        assert_eq!(keys("pub(super) use super::a::*;"), [""; 0]);
     }
 
     #[test]
