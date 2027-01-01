@@ -649,9 +649,10 @@ fn rules_reach_styles(xml: &roxmltree::Document) -> bool {
 /// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
 pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
 
-/// The declarations of a clip path that marks a group, and of its shape. They win over the rules that match
-/// them: usvg leaves out a group whose clip path has nothing to show.
-const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+/// The declarations of a clip path or mask that marks a group, and of its shape. They win over the rules
+/// that match them: usvg leaves out a group whose clip path has nothing to show. One that depends on the
+/// size of the viewport, as a `transform-origin` can, gets another id in each viewport of another size.
+const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);transform-origin:0 0;clip-path:none";
 
 /// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix ([`prefix_of`]).
 /// `None` for a root without an end tag.
@@ -670,7 +671,8 @@ fn prefix_of(svg: &str, n: XNode) -> String {
 /// The ids of the clip paths of the groups export marked as not isolated
 /// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
 /// symbol's art, but keeps the clip path of each and its id. A marked group without one is given
-/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again; export writes none.)
+/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again, and one with
+/// percentages in another viewport; export writes neither.)
 fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
     let is = |n: &XNode, name: &str| n.is_element() && n.tag_name().name() == name;
     let clip_paths: HashSet<&str> = xml.descendants().filter(|n| is(n, "clipPath")).filter_map(|n| n.attribute("id")).collect();

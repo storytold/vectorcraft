@@ -2242,6 +2242,7 @@ impl Session {
             let changed = script_changed_document(st, b, trimmed_new_art || !swatch_edits.is_empty(), save_dates);
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
+            let entered = st.history.state_after_entry(&st.doc);
             let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
             st.history = std::mem::take(&mut b.history);
             st.history.symbol_edit_return = symbol_edit_return;
@@ -2251,7 +2252,8 @@ impl Session {
                 if let Some(text) = self.script_user_text.as_mut().filter(|text| text.uid == st.uid) {
                     text.run_step = Some(before.clone());
                 }
-                // When the run only entered symbol editing, the run's step is the entering step from now on.
+                // When the run entered symbol editing from the state it began in, the run's step is the
+                // entering step from now on, with the edits the run made after entering.
                 let back = &mut st.history.symbol_edit_return;
                 if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {
                     back.entry = None;
@@ -2259,7 +2261,8 @@ impl Session {
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
-                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.push_undo(STEP_LABEL.to_string(), before.clone(), Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.note_edit_after_entry(entered.as_ref().unwrap_or(&before));
                 st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
