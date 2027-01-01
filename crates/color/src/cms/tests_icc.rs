@@ -960,7 +960,7 @@ fn destination_perceptual_table_fallback_keeps_absolute_white_handling() {
     let level = Some(20.0);
     let (alone, every) = (destination([level, None, None]), destination([level; 3]));
     let gray = [lab::linear_to_srgb((66.0f32 / 116.0).powi(3)); 3];
-    let absolute_lightness = 66.0 / paper[1].cbrt() - 16.0;
+    let absolute_lightness = (66.0 / paper[1].cbrt() - 16.0) as f32;
     for (intent, lightness) in [(Intent::RelativeColorimetric, 50.0), (Intent::AbsoluteColorimetric, absolute_lightness)] {
         let inks = alone.from_srgb(gray, intent).unwrap();
         assert_eq!(inks, every.from_srgb(gray, intent).unwrap(), "{intent:?}");
