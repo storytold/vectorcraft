@@ -3450,8 +3450,9 @@ fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
 /// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
 /// document's CMYK profile, unless the file converts the images that carry it
 /// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
-/// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
-/// compatible images. The PDF writer can write gray RGB images with black ink alone.
+/// ([`FlattenOptions::separates_images`]) and the active RGB space is sRGB too. Returns row-major color
+/// flags at the grid crossings for compatible images. The PDF writer can write gray RGB images with
+/// black ink alone.
 fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
     /// How far apart the channels of a cell with a color are.
     const COLORED: u8 = 4;
