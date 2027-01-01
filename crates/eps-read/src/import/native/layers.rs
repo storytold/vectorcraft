@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use vectorcraft_doc::cancel;
 use vectorcraft_doc::ink_names::NameLimit;
+use vectorcraft_doc::{CanvasKind, cancel};
 
 use crate::PageFonts;
 use crate::import::rgb_profile::RgbProfile;
@@ -340,7 +340,8 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// by which its art came in scaled. Editing data whose artboard matches the page only in those
 /// units comes in `unit` times as large, and so does the artboard layout `place_pages` takes from
 /// it. When it matches only at the large canvas scale that it declares, both come in that many times as
-/// large. Names that aren't UTF-8 are read as Windows-1252 ([`layered_ai_from`]).
+/// large. A layout that would reach beyond the canvas at that size leaves the pages in a row, and a note says
+/// so. Names that aren't UTF-8 are read as Windows-1252 ([`layered_ai_from`]).
 /// Cancellation stops recovery of the editing copy.
 pub fn layered_ai(
     private: &[u8],
@@ -566,8 +567,9 @@ impl EditingCopy<'_> {
         let mut board_names = ai::Names::new(self.names);
         let (boards, active) = ai::artboards(data, &mut board_names);
         let page_of = on_layers.as_mut().map(|on: &mut OnLayers| std::mem::take(&mut on.page_of)).unwrap_or_default();
-        let placed = has_layers && place_pages(&boards, active, visible, units, &|n| page_that_drew(n, &page_of, &self.pdf_part.art_pages));
-        if placed {
+        let drew = |n: &Node| page_that_drew(n, &page_of, &self.pdf_part.art_pages);
+        let placed = if has_layers { place_pages(&boards, active, visible, units, &drew) } else { None };
+        if placed.is_some() {
             read.absorb(board_names);
         } else if !has_layers && board_scale(&boards, visible, units).is_some() {
             visible.opened_artboard = active_page(active, visible);
@@ -579,6 +581,11 @@ impl EditingCopy<'_> {
         let style_inks = use_styles(data, visible, have, page, warnings, &mut read);
         if has_layers {
             note_layers(warnings, why, on_layers.as_ref());
+            // A PDF part imported again has the notes of the first time.
+            warnings.retain(|note| note != PAGES_IN_A_ROW);
+            if placed == Some(false) {
+                warnings.push(PAGES_IN_A_ROW.to_string());
+            }
         }
         use_symbols(data, visible, own_palette, page, &style_inks, warnings, &mut read);
         use_variables(data, visible, warnings, &mut read);
@@ -692,6 +699,10 @@ const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty"
 /// ([`OnLayers::pages_apart`]).
 pub(crate) const PAGES_APART: &str =
     "the art of some pages wasn't matched with the file's layers: each of those pages comes in on a layer of its own";
+
+/// The note when the pages of the PDF part stay in a row ([`place_pages`]).
+pub(crate) const PAGES_IN_A_ROW: &str =
+    "the artboards come in side by side: in the file's own layout, an artboard or its art would lie beyond the canvas";
 
 /// The end of the [`LAYERS_UNREAD`] note of an EPS, or of a `.ai` in the legacy format, when its page's art
 /// is on the layers of its editing data ([`put_eps_on_layers`]).
@@ -1567,25 +1578,32 @@ fn page_moves(boards: &[(String, Rect)], doc: &Document, k: f64) -> Vec<Vec2> {
 /// each, to where they are, so the artboards keep their names and layout when the layers can't be
 /// read (#1068); the page of the artboard at `active` (the active one) is the active artboard. Left
 /// as they are unless there are as many artboards as pages, each the size of its page in points or in one
-/// of `units` ([`board_scale`]): then the layout is drawn that many times as large. `page_of`: the page of
-/// an object, when it is known ([`page_that_drew`]). Whether the pages took the artboards' names.
+/// of `units` ([`board_scale`]): then the layout is drawn that many times as large. The pages take the
+/// names and stay in their row when that layout would put a page, or art on one, beyond the canvas
+/// ([`CanvasKind::coord_limit`]). `page_of`: the page of an object, when it is known ([`page_that_drew`]).
+/// `None` when the pages are left as they are, else whether they are where the artboards are.
 fn place_pages(
     boards: &[(String, Rect)],
     active: Option<usize>,
     doc: &mut Document,
     units: [f64; 2],
     page_of: &dyn Fn(&Node) -> Option<usize>,
-) -> bool {
-    let Some(k) = board_scale(boards, doc, units) else { return false };
+) -> Option<bool> {
+    let k = board_scale(boards, doc, units)?;
     for ((name, _), a) in boards.iter().zip(&mut doc.artboards) {
         a.name.clone_from(name);
     }
     doc.opened_artboard = active_page(active, doc);
     if boards.len() <= 1 {
-        return true;
+        return Some(true);
     }
     let pages: Vec<Rect> = doc.artboards.iter().map(|a| a.rect).collect();
     let moves = page_moves(boards, doc, k);
+    let canvas = doc.canvas;
+    let page_beyond = pages.iter().zip(&moves).any(|(page, v)| !canvas.contains_rect(*page + *v));
+    if page_beyond || doc.layers.iter().any(|layer| moves_art_beyond(layer, &pages, &moves, page_of, canvas)) {
+        return Some(false);
+    }
     for layer in &mut doc.layers {
         place_art(Arc::make_mut(layer), &pages, &moves, page_of);
     }
@@ -1593,7 +1611,7 @@ fn place_pages(
         a.rect = a.rect + *v;
     }
     doc.recenter_canvas();
-    true
+    Some(true)
 }
 
 /// The id of the page of `doc` (a `.ai` read as its PDF part: a page per artboard) for the artboard
@@ -1611,21 +1629,43 @@ fn page_that_drew(n: &Node, page_of: &HashMap<NodeId, usize>, art_pages: &vector
     drawn_by(n).or_else(|| n.children().and_then(|pieces| pieces.first()).and_then(|piece| drawn_by(piece))).or_else(|| art_pages.page_of(n))
 }
 
-/// The objects in `layer` (and its sublayers) moved by the move of the page they are on: the one that
-/// `page_of` gives, else the one with most of the object.
+/// The objects in `layer` (and its sublayers) moved by the move of the page they are on ([`move_with_page`]).
 fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>) {
     let Some(children) = layer.children_mut() else { return };
     for child in children {
-        if matches!(child.kind, NodeKind::Layer { .. }) {
+        if child.is_layer() {
             place_art(Arc::make_mut(child), pages, moves, page_of);
-            continue;
-        }
-        let known = page_of(child).filter(|i| *i < pages.len());
-        let Some(i) = known.or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) else { continue };
-        if let Some(v) = moves.get(i).filter(|v| **v != Vec2::ZERO) {
-            Arc::make_mut(child).transform(Affine::translate(*v), PAGE_MOVE);
+        } else if let Some(v) = move_with_page(child, pages, moves, page_of) {
+            Arc::make_mut(child).transform(Affine::translate(v), PAGE_MOVE);
         }
     }
+}
+
+/// How far the object `n` goes when each of `pages` goes as far as `moves` says: as far as the page that
+/// `page_of` gives, else the one with most of the object. `None` when it stays where it is.
+fn move_with_page(n: &Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>) -> Option<Vec2> {
+    let known = page_of(n).filter(|i| *i < pages.len());
+    let page = known.or_else(|| n.visual_bounds().and_then(|r| page_with_most(pages, r)))?;
+    moves.get(page).copied().filter(|v| *v != Vec2::ZERO)
+}
+
+/// Whether [`place_art`] would take an object in `layer` (or its sublayers) that is on `canvas` beyond it.
+fn moves_art_beyond(layer: &Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>, canvas: CanvasKind) -> bool {
+    layer.children().into_iter().flatten().any(|child| {
+        if child.is_layer() {
+            return moves_art_beyond(child, pages, moves, page_of, canvas);
+        }
+        move_with_page(child, pages, moves, page_of).is_some_and(|v| goes_beyond(child, v, canvas))
+    })
+}
+
+/// Whether a move by `v` takes the object `n` from `canvas` beyond it. A group is looked into object by
+/// object, so the art that a clipping path hides counts too.
+fn goes_beyond(n: &Node, v: Vec2, canvas: CanvasKind) -> bool {
+    if let NodeKind::Group { children, .. } = &n.kind {
+        return children.iter().any(|c| goes_beyond(c, v, canvas));
+    }
+    n.geometric_bounds().is_some_and(|b| canvas.contains_rect(b) && !canvas.contains_rect(b + v))
 }
 
 /// Which of `pages` art with the box `r` is on: the one with most of it (pages keep only the art that

@@ -75,7 +75,7 @@ pub use layers::{
     ai_pdf_part_again, decode_ai_private, layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 #[cfg(test)]
-pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART};
+pub(crate) use layers::{EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, PAGES_APART, PAGES_IN_A_ROW};
 pub(super) use layers::{layered, on_header_artboard, program_alone};
 pub(super) use page_on_layers::letters;
 #[cfg(test)]

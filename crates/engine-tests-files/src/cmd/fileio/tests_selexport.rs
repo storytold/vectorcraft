@@ -414,6 +414,57 @@ fn export_selection_keeps_slices_that_meet_the_crop() {
     assert_eq!(slices(&selected), [overlap, outside]);
 }
 
+/// Fails unless the one type object on the layers of `got` is area type with the characters of `want`, each drawn
+/// where it is in the frame of `want`.
+#[track_caller]
+fn same_area_type(got: &vectorcraft_doc::Document, want: &vectorcraft_doc::TextObject, what: &str) {
+    let places = |t: &vectorcraft_doc::TextObject| {
+        let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("{what}: not area type") };
+        let at = frame.bounds().unwrap().origin();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.glyphs.iter().map(|g| g.origin - at).collect::<Vec<_>>()
+    };
+    let mut type_objects = vec![];
+    got.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            type_objects.push(t);
+        }
+    });
+    let [t] = type_objects.as_slice() else { panic!("{what}: {} type objects", type_objects.len()) };
+    assert_eq!(t.plain_text(), want.plain_text(), "{what}");
+    let (got, want) = (places(t), places(want));
+    assert_eq!(got.len(), want.len(), "{what}");
+    let moved = got.iter().zip(&want).position(|(a, b)| (*a - *b).hypot() > 0.01);
+    assert_eq!(moved, None, "{what}: {got:?}, want {want:?}");
+}
+
+/// Export Selection of one frame of a story writes the text it shows as type of its own, with its lines where the
+/// canvas has them: the paragraph that goes on into the frame has no first-line indent there, in the document that
+/// the file holds and in a `.ai` file's editing data for other apps.
+#[test]
+fn export_selection_of_a_threaded_frame_keeps_its_lines() {
+    let mut s = session();
+    let story = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+    let first = id(&run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 40}})));
+    run(&mut s, "text.setFormat", json!({"ids": [first], "firstLineIndent": 30}));
+    let second = id(&run(&mut s, "text.thread.add", json!({"from": first, "rect": [200, 10, 150, 120]})));
+    let Some(vectorcraft_doc::NodeKind::Text(frame)) = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(second)).map(|n| n.kind.clone()) else {
+        panic!("not type")
+    };
+    assert!(frame.first_para_continues);
+    run(&mut s, "select.set", json!({"ids": [second]}));
+    for format in ["vectorcraft", "ai"] {
+        let file = run(&mut s, "document.exportSelection", json!({"format": format}));
+        let mut opened = Session::new();
+        run(&mut opened, "document.open", json!({"name": format!("frame.{format}"), "dataBase64": file["dataBase64"]}));
+        same_area_type(&opened.doc().unwrap().doc, &frame, format);
+        if format == "ai" {
+            let data = vectorcraft_pdf::illustrator_data(&b64(&file), None).expect("editing data");
+            same_area_type(&vectorcraft_eps::ai_alone(&data).unwrap().0, &frame, "the editing data");
+        }
+    }
+}
+
 /// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
 /// when the clip group itself is selected; HP-GL cuts it.
 #[test]

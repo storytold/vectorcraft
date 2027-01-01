@@ -51,6 +51,8 @@ const BLENDS_APPROXIMATED: &str = concat!(
 );
 const BLENDS_SPLIT: &str =
     "CDR blends with different settings between their objects opened as separate blends, with a hidden copy of the object they share";
+const BLENDS_FILLED: &str =
+    "the steps of CDR blends between a closed object and an open curve with a hidden fill come from a hidden copy of the curve that shows the fill";
 const BLEND_STEP_LOCKS_LOST: &str = "locks on CDR blend steps were dropped where a key object was unlocked";
 const BLEND_SHADOWS: &str = "the steps of CDR blends next to an object with a drop shadow cast it too";
 const BLEND_STEPS_LOST: &str = "steps of some CDR blends were left out: they are hidden while the objects show, an object was left out or is past the import limits, or a live blend can't draw as many";
@@ -62,6 +64,12 @@ const UNSUPPORTED_FILLS: &str = concat!(
     "with their object were opened as plain tiles"
 );
 const FOUNTAIN_APPROXIMATED: &str = "Some CDR fountain fill placements or midpoints were approximated";
+/// Shown when a fill was hidden and the drawing has no setting for the fills of open curves that the
+/// reader knows.
+pub(crate) const OPEN_FILLS_HIDDEN: &str = concat!(
+    "the fills of CDR open curves were hidden, because the drawing doesn't say whether it shows them: ",
+    "Show All Hidden Attributes in the Appearance panel shows them"
+);
 const UNKNOWN_COLORS: &str = "colors in CDR color models VectorCraft doesn't read were opened as black";
 const SPOT_LOOKS: &str = "CDR library colors that the drawing stores only by number were opened as black spot colors";
 const ARROWHEADS: &str = "CDR outline arrowheads were left out";
@@ -331,9 +339,10 @@ pub fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 }
 
 /// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
-/// and outlines, mapped as a `.cdr` drawing's are. Of a file on disk, only the parts that the drawing
-/// needs are read. The caller runs [`Source::finish`] after it, also after an error. The import limits hold
-/// for each 64 MB of the file, as far as the free memory goes.
+/// and outlines, mapped as a `.cdr` drawing's are, except that open curves always show their fills.
+/// Of a file on disk, only the parts that the drawing needs are read. The caller runs
+/// [`Source::finish`] after it, also after an error. The import limits hold for each 64 MB of the
+/// file, as far as the free memory goes.
 pub fn import_cmx_from(file: Source<'_>) -> Result<(Document, Vec<String>)> {
     import_cmx_in_chunks(file, CHUNK_BYTES)
 }
@@ -467,6 +476,9 @@ fn build(
     if b.fountain_approximated {
         warnings.push(FOUNTAIN_APPROXIMATED.to_string());
     }
+    if b.open_fills_hidden && d.open_curves_filled.is_none() {
+        warnings.push(OPEN_FILLS_HIDDEN.to_string());
+    }
     if b.shadows_left_out {
         warnings.push(SHADOWS_LEFT_OUT.to_string());
     }
@@ -551,9 +563,11 @@ fn a_drawing_short_on_chunks_warns_when_it_may_have_left_more_out() {
 fn blend_warnings(b: &mut shapes::Builder, doc: &mut Document) -> Vec<String> {
     // First, because this removes the copies of the blends it takes apart.
     let unblended = unblend_deep(&mut doc.layers, 1, &mut b.shared_copies);
+    let filled = b.shared_copies.intersection(&b.filled_copies).count();
     [
         (b.blends_approximated, BLENDS_APPROXIMATED),
-        (!b.shared_copies.is_empty(), BLENDS_SPLIT),
+        (b.shared_copies.len() > filled, BLENDS_SPLIT),
+        (filled > 0, BLENDS_FILLED),
         (b.blend_step_locks_lost, BLEND_STEP_LOCKS_LOST),
         (b.blend_shadows, BLEND_SHADOWS),
         (b.blend_steps_lost, BLEND_STEPS_LOST),
@@ -611,6 +625,8 @@ fn place_pages(d: &cd::Drawing) -> Layout {
 impl shapes::Builder {
     fn document(&mut self, d: &cd::Drawing) -> Document {
         self.learn_spots(d);
+        // A `.cmx` file, which has version 0, never holds the setting.
+        self.hides_open_fills = d.open_curves_filled.map_or(d.version != 0, |filled| !filled);
         let Layout { placed, left_out, cut, enlarged } = place_pages(d);
         if left_out {
             self.notes.push(Warning::TooDeep);

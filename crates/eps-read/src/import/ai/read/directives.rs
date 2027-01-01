@@ -74,15 +74,22 @@ impl<'a> Reader<'a> {
 
     /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
     fn header_mark(&mut self, c: &[u8]) -> bool {
-        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, TEMPLATE_LAYERS_FLAGGED};
         let marks = [
             (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
             (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
             (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+            (STRAIGHT_PREVIEWS, &mut self.straight_previews_marked),
         ];
         let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
         *mark = true;
         true
+    }
+
+    /// Do the previews of placed files have straight alpha, by the header's own comment or by its creator? They
+    /// have colors multiplied by their alpha otherwise.
+    pub(super) fn previews_have_straight_alpha(&self) -> bool {
+        self.straight_previews_marked || self.straight_previews
     }
 
     /// Whether the comment `line` is a line of the hex record that follows a blend's or a brushed path's
@@ -1536,7 +1543,7 @@ impl<'a> Reader<'a> {
         self.placed_images.hold(std::mem::take(&mut self.doc.images));
         std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
-        sub.straight_previews = self.straight_previews;
+        sub.straight_previews = self.previews_have_straight_alpha();
     }
 
     /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after

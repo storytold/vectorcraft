@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 use crate::import::native::{
-    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART,
+    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART, PAGES_IN_A_ROW,
     SHOWN_ART_LEFT_OUT, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
 };
 
@@ -4071,7 +4071,8 @@ fn a_dynamic_symbol_whose_instances_hide_its_type_stays_with_type_asked_for_as_o
 
 /// With type asked for as outlines, a symbol whose type has neither a fill nor a stroke keeps its type
 /// and its instances, as the page draws nothing of the type. One whose type has a stroke alone is left
-/// out where it shows.
+/// out where it shows. So it is for white space: spaces without a line leave the symbol in, and spaces
+/// with an underline or a tab with a leader leave it out where they have a paint.
 #[test]
 fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
     let black = "<< /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> >>";
@@ -4079,30 +4080,41 @@ fn a_symbol_whose_type_has_no_paint_stays_with_type_asked_for_as_outlines() {
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Label", &(yellow + &text_object(0)), 5));
     let layers = layer("Art", true, &format!("{}\n{}", square(10, 10), placed_symbol("Label", 20, 50)));
     let frame = "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 5 12 ] >> >> >>".to_string();
-    for (what, style, stays) in
-        [("no paint", "/1 8.0 /56 false".to_string(), true), ("a stroke alone", format!("/1 8.0 /56 false /57 true /54 {black} /63 1.0"), false)]
-    {
-        let doc = document_of(std::slice::from_ref(&frame), &[story("Point\\r", &[0], "/0 0", &style)]);
-        let art = native_with_text(&format!("{defs}{layers}"), &doc);
-        // The square of the instance, and the outlines of "Point" where it is painted.
+    let stroked = format!("/56 false /57 true /54 {black} /63 1.0");
+    let underlined_and_stroked = format!("/16 1 {stroked}");
+    let spaces = " ".repeat(20);
+    let leader = "/30 << /0 [ << /0 30 /2 (.) >> ] >>";
+    // The characters, their paragraph and their style, and the type of the symbol that stays (`None`: it is left out).
+    for (written, para, style, stays) in [
+        ("Point", "", "/56 false", Some(vec!["Point"])),
+        ("Point", "", stroked.as_str(), None),
+        (spaces.as_str(), "", "", Some(vec![])),
+        (spaces.as_str(), "", "/16 1", None),
+        (spaces.as_str(), "", "/16 1 /56 false", Some(vec![spaces.as_str()])),
+        (spaces.as_str(), "", underlined_and_stroked.as_str(), None),
+        ("\\t", leader, "", None),
+        ("\\t", leader, "/56 false", Some(vec!["\t"])),
+    ] {
+        let what = format!("{written:?} {para} {style}");
+        let text = story(&format!("{written}\\r"), &[0], &format!("/0 0 {para}"), &format!("/1 8.0 {style}"));
+        let art = native_with_text(&format!("{defs}{layers}"), &unsplit(document_of(std::slice::from_ref(&frame), &[text])));
+        // The square of the instance, and the outlines of its type where that is painted.
         let mut page = pdf_part(10.0, 86.0);
         let front = page.layers[0].id;
-        for bar in [Some((18.0, 48.0, 22.0, 52.0)), (!stays).then_some((27.0, 57.0, 40.0, 61.0))].into_iter().flatten() {
+        for bar in [Some((18.0, 48.0, 22.0, 52.0)), stays.is_none().then_some((27.0, 57.0, 40.0, 61.0))].into_iter().flatten() {
             let bar = page_bar(&mut page, bar);
             page.insert(Some(front), usize::MAX, bar).unwrap();
         }
         let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], true, false, 1.0).unwrap();
         assert!(read, "{what}: {w:?}");
-        assert_eq!(symbol_names(&d), if stays { vec!["Label"] } else { vec![] }, "{what}: {w:?}");
-        assert_eq!(left_out_symbols(&w).len(), usize::from(!stays), "{what}: {w:?}");
+        assert_eq!(symbol_names(&d), if stays.is_some() { vec!["Label"] } else { vec![] }, "{what}: {w:?}");
+        assert_eq!(left_out_symbols(&w).len(), usize::from(stays.is_none()), "{what}: {w:?}");
         let objects = d.layers[0].children().unwrap();
         assert_eq!(objects.len(), 2, "{what}: {w:?}");
-        assert_eq!(matches!(objects[1].kind, NodeKind::SymbolInstance { .. }), stays, "{what}: {:?}", objects[1].kind);
-        if stays {
-            let mut texts = vec![];
-            symbol_texts(&d.symbols[0].art, &mut texts);
-            assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Point"], "{what}: {w:?}");
-        }
+        assert_eq!(matches!(objects[1].kind, NodeKind::SymbolInstance { .. }), stays.is_some(), "{what}: {:?}", objects[1].kind);
+        let mut texts = vec![];
+        d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).for_each(|art| symbol_texts(art, &mut texts));
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), stays.unwrap_or_default(), "{what}: {w:?}");
     }
 }
 
@@ -6887,6 +6899,89 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     }
 }
 
+/// The pages of a `.ai` read as its PDF part take the names of its artboards and stay in their row when the
+/// layout of the artboards, drawn at the scale of the pages, would put a page or art on one past the largest
+/// coordinate, and a note says so. Art that is past it in the row doesn't count.
+#[test]
+fn an_ai_file_read_as_its_pdf_part_stays_in_a_row_when_its_layout_leaves_the_canvas() {
+    use craft_geom::{Rect, shapes};
+    let board = |name: &str, x: i32| {
+        format!(
+            "%_/Dictionary :\n%_{x} 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_{} 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_({name}) /UnicodeString (Name) ,\n%_; ,\n",
+            x + 100
+        )
+    };
+    // The pages, ten times as large as the artboards: 1000 points wide and 200 apart, with a square on each and
+    // `art` on the second.
+    let pages = |art: Option<Node>| {
+        let mut pdf = in_points(two_pages(Some((10.0, 10.0))), 10.0);
+        if let Some(art) = art {
+            let (layer, art) = (pdf.layers[0].id, pdf.reid(&art));
+            pdf.insert(Some(layer), usize::MAX, art).unwrap();
+        }
+        pdf
+    };
+    // The left of the second page in the row, and a bar from there to `to`.
+    let row = 1200.0;
+    let id = vectorcraft_doc::NodeId(1);
+    let bar = |to: f64| {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        Node::path(id, shapes::rectangle(Rect::new(row, 500.0, to, 520.0)), look)
+    };
+    let clipped = |to: f64| {
+        let mut clip = bar(row + 50.0);
+        let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path: {clip:?}") };
+        *clipping = true;
+        Node::new(id, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(to))], clip: true })
+    };
+    let on_sublayer = |to: f64| {
+        let mut sublayer = Node::layer(id, "Sub", LayerColor::Preset(0));
+        sublayer.children_mut().unwrap().push(Arc::new(bar(to)));
+        sublayer
+    };
+    // The largest coordinate is 4,000,000. The second artboard's left in the artboards' units, the art on its page
+    // and the left of the page as it opens.
+    for (what, x, art, left) in [
+        ("a layout on the canvas", 500, None, 5000.0),
+        ("an artboard on the edge", 399_900, Some(bar(row + 1000.0)), 3_999_000.0),
+        ("an artboard over the edge", 399_901, None, row),
+        ("art over the edge", 399_900, Some(bar(row + 1001.0)), row),
+        ("clipped art over the edge", 399_900, Some(clipped(row + 1001.0)), row),
+        ("art on a sublayer over the edge", 399_900, Some(on_sublayer(row + 1001.0)), row),
+        ("art past the edge in the row", 500, Some(bar(5_000_000.0)), 5000.0),
+    ] {
+        let boards = format!(
+            "%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n",
+            board("First", 0),
+            board("Second", x)
+        );
+        // An operator this doesn't know, so the layers aren't read.
+        let in_units = native(&(boards + &layer("Art", true, &(square(10, 10) + "\n1 Zz"))));
+        let large_canvas = on_large_canvas(&in_units);
+        let pdf = pages(art);
+        for (data, unit) in [(&large_canvas, 1.0), (&in_units, 10.0)] {
+            let (d, w, read) = crate::layered_ai(&private(data), pdf.clone(), vec![], false, false, unit).unwrap();
+            assert!(!read && w.iter().any(|w| w.contains(LAYERS_UNREAD)), "{what}: {w:?}");
+            assert_eq!(w.iter().filter(|w| *w == PAGES_IN_A_ROW).count(), usize::from(left == row), "{what}: {w:?}");
+            let boards: Vec<_> = d.artboards.iter().map(|a| (a.name.as_str(), a.rect)).collect();
+            assert_eq!(boards, [("First", Rect::new(0.0, 0.0, 1000.0, 1000.0)), ("Second", Rect::new(left, 0.0, left + 1000.0, 1000.0))], "{what}");
+            // Each object is as far from its page as before.
+            let lefts = |d: &Document| {
+                let mut lefts = vec![];
+                d.walk(|n| lefts.extend(n.geometric_bounds().filter(|_| matches!(n.kind, NodeKind::Path { .. })).map(|b| b.x0)));
+                lefts
+            };
+            let (opened, before) = (lefts(&d), lefts(&pdf));
+            assert_eq!(opened.len(), before.len(), "{what}");
+            for (n, (at, was)) in opened.iter().zip(&before).enumerate() {
+                let by = if n == 0 { 0.0 } else { left - row };
+                assert!((at - was - by).abs() < 1e-6, "{what}: object {n} from {was} to {at}");
+            }
+        }
+    }
+}
+
 /// A `.ai` read as its PDF part opens on the page of the artboard its editing data names as the
 /// active one (`CropAreaActive`), also when the reading stops before the artboards.
 #[test]
@@ -7123,10 +7218,14 @@ pub(super) fn native_with_text(layers: &str, document: &str) -> String {
     )
 }
 
-/// [`text_document`] of `stories`, padded so that [`native_with_text`] doesn't split the end of its
-/// data, `~>`, across two lines.
+/// [`text_document`] of `stories`, [`unsplit`].
 pub(super) fn unsplit_text_document(stories: &[Story<'_>]) -> String {
-    let mut doc = text_document(stories);
+    unsplit(text_document(stories))
+}
+
+/// The text document `doc`, padded so that [`native_with_text`] doesn't split the end of its data,
+/// `~>`, across two lines.
+fn unsplit(mut doc: String) -> String {
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
         doc.push('\n');
     }
@@ -8404,20 +8503,19 @@ fn type_from_the_text_document_keeps_fill_overprint_per_run() {
         "<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 5 >>";
     assert!(doc.contains(original));
     let runs = [run(1, 0, "/59 true"), run(1, 1, "/59 false"), run(1, 1, ""), run(2, 0, "")].join(" ");
-    let mut doc = doc.replacen(original, &runs, 1).replacen(
+    let doc = unsplit(doc.replacen(original, &runs, 1).replacen(
         "/0 << /1 <<",
         "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << >> >> >> << /0 << /0 (Overprint) /5 0 /6 << /59 true >> >> >> ] >> /1 <<",
         1,
-    );
-    while ascii85(doc.as_bytes()).len() % 60 == 1 {
-        doc.push('\n');
-    }
+    ));
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&r.document.layers[1]);
     let [text] = texts.as_slice() else { panic!("{texts:?}") };
     let flags = text.runs.iter().flat_map(|run| run.text.chars().map(|c| (c, run.style.overprint_fill))).collect::<Vec<_>>();
     assert_eq!(flags, [('A', true), ('B', false), ('C', true), ('D', false)]);
+    let named = r.document.char_styles.iter().find(|style| style.name == "Overprint").unwrap();
+    assert_eq!(serde_json::json!(named.attrs), serde_json::json!({"overprint_fill": true}), "{:?}", r.warnings);
 }
 
 #[test]
@@ -11039,7 +11137,7 @@ fn a_blank_story_threaded_from_a_hidden_frame_into_a_shown_one_keeps_both() {
     assert_eq!(r.document.text_threads[0].len(), 2, "{:?}", r.warnings);
 }
 
-/// An unread group holding a frame of a blank story's thread is replaced by its page art as for
+/// An unread group holding a frame of a thread that draws nothing is replaced by its page art as for
 /// any other text object (the frame holds no type): the layers are read, and the thread, left with
 /// one frame, isn't one any more.
 #[test]
@@ -11125,11 +11223,7 @@ fn mirrored_type_comes_in_without_a_page() {
     );
     let style = "/0 0 /1 8.0";
     let stories = [story("Alpha\\r", &[0], "/0 0", style), story("Delta\\r", &[1], "/0 0", style), story("TOP\\r", &[2], "/0 0", style)];
-    let mut doc = document_of(&[point, area, path], &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
-    // Padded as `unsplit_text_document` pads, so that `native_with_text` keeps the data's end, `~>`, on one line.
-    while ascii85(doc.as_bytes()).len() % 60 == 1 {
-        doc.push('\n');
-    }
+    let doc = unsplit(document_of(&[point, area, path], &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1));
     let art = native_with_text(&layer("Art", true, &(square(10, 10) + &text_object(0) + &text_object(1) + &text_object(2))), &doc);
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     let want = [("Alpha", "point"), ("Delta", "area"), ("TOP", "path")].map(|(t, k)| (t.to_string(), k));
@@ -11249,6 +11343,76 @@ fn blank_stories_without_a_page() {
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     assert_eq!(text_kinds(&d), [("".to_string(), "area")], "{notes:?}");
     assert!(!notes.iter().any(|w| w.contains("left out")), "{notes:?}");
+}
+
+/// The characters of each of `texts` with the underline and the strikethrough of its first run.
+fn lined(texts: &[&vectorcraft_doc::TextObject]) -> Vec<(String, bool, bool)> {
+    texts.iter().map(|t| (t.plain_text(), t.runs[0].style.underline, t.runs[0].style.strikethrough)).collect()
+}
+
+/// Point type of spaces with an underline or a strikethrough comes in as type on a shown and on a
+/// hidden layer, without a page and with one, which has the lines as paths. Spaces without a line, and
+/// the end of a line with both, are left out without a note.
+#[test]
+fn underlined_and_struck_spaces_in_point_type_are_kept() {
+    let frames = [20.0, 40.0, 60.0, 80.0].map(|y| point_frame(20.0, y));
+    let stories = [
+        story("   \\r", &[0], "/0 0", "/1 6.0 /16 1"),
+        story("  \\r", &[1], "/0 0", "/1 6.0 /15 1"),
+        story("   \\r", &[2], "/0 0", "/1 6.0"),
+        story("\\003\\r", &[3], "/0 0", "/1 6.0 /15 1 /16 1"),
+    ];
+    let objects: String = (0..4).map(text_object).collect();
+    let doc = unsplit(document_of(&frames, &stories));
+    for shown in [true, false] {
+        let layers = layer("Back", true, &square(10, 10)) + &layer("Type", shown, &objects);
+        let art = native_with_text(&layers, &doc);
+        let (alone, notes) = crate::ai_alone(&private(&art)).unwrap();
+        let lines = if shown { "\n0 0 0 1 setcmykcolor 20 19 5 0.3 rectfill 20 41.5 3.3 0.3 rectfill" } else { "" };
+        let r = import(&eps(&(page_square(10, 10) + lines), &art)).unwrap();
+        for (what, d, notes) in [("without a page", &alone, &notes), ("with a page", &r.document, &r.warnings)] {
+            let what = format!("{what}, shown: {shown}: {notes:?}");
+            assert_eq!(names(d), ["Back", "Type"], "{what}");
+            assert_eq!(text_kinds(d), [("   ".to_string(), "point"), ("  ".to_string(), "point")], "{what}");
+            assert_eq!(lined(&text_of(&d.layers[1])), [("   ".to_string(), true, false), ("  ".to_string(), false, true)], "{what}");
+            assert!(!notes.iter().any(|w| w.contains("left out")), "{what}");
+        }
+    }
+}
+
+/// White space that draws something, an underline, a strikethrough or a tab's leader, comes in as type
+/// on a layer, in an opacity mask and in a symbol, in point type as in area type. Point type that draws
+/// nothing is left out.
+#[test]
+fn white_space_that_draws_something_is_type_wherever_it_is() {
+    let instance = "/SymbolInstance :\n(S0) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n";
+    let leader = "/30 << /0 [ << /0 20 /2 (.) >> ] >>";
+    let (point, area) = (point_frame(30.0, 30.0), area_frame(10.0, 50.0, 90.0, 90.0));
+    for (written, para, style, want, draws) in [
+        ("   \\r", "", "/16 1", ("   ", true, false), true),
+        ("\\t \\r", "", "/15 1", ("\t ", false, true), true),
+        ("\\t\\r", leader, "", ("\t", false, false), true),
+        ("\\t\\r", "", "", ("\t", false, false), false),
+        ("  \\r", leader, "", ("  ", false, false), false),
+        ("\\r", "", "/15 1 /16 1", ("", true, true), false),
+    ] {
+        for (kind, frame, kept) in [("point", &point, draws), ("area", &area, true)] {
+            let text = story(written, &[0], &format!("/0 0 {para}"), &format!("/1 6.0 {style}"));
+            let object = text_object(0);
+            let body = [square(10, 10) + "\n", masked_by(&object), instance.to_string(), object.clone()].concat();
+            let defs = symbol_def("S0", &object, 5);
+            let layers = format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{}", layer("Art", true, &body));
+            let art = native_with_text(&layers, &unsplit(document_of(std::slice::from_ref(frame), &[text])));
+            let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+            let (in_mask, mut in_symbol) = (mask_texts(&d), vec![]);
+            d.symbols.iter().for_each(|s| symbol_texts(&s.art, &mut in_symbol));
+            let want = if kept { vec![(want.0.to_string(), want.1, want.2)] } else { vec![] };
+            let places = [("a layer", text_of(&d.layers[0])), ("a mask", in_mask.iter().collect()), ("a symbol", in_symbol.iter().collect())];
+            for (place, texts) in places {
+                assert_eq!(lined(&texts), want, "{kind} type, {place}: {written:?} {para} {style}: {notes:?}");
+            }
+        }
+    }
 }
 
 /// The paragraph settings left out of area type are noted once for the file, whether its text object
@@ -12639,22 +12803,26 @@ fn wrap_offset_on_a_large_canvas() {
     assert_eq!(d.layers[0].children().unwrap()[0].extras().wrap.map(|w| w.offset), Some(0.5), "{w:?}");
 }
 
-/// Replacing a group containing either threaded frame must use the PDF page instead.
+/// Replacing a group containing either frame of a thread, of words or of underlined spaces, must use the
+/// PDF page instead.
 #[test]
 fn unread_group_holding_threaded_frame_falls_back() {
     let frames = [
         format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(50.0, 10.0, 54.0, 14.0)),
         format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(70.0, 10.0, 74.0, 14.0)),
     ];
-    let text = document_of(&frames, &[story("Threaded\\r", &[0, 1], "/0 0", "/1 10.0")]);
-    for removed in [0, 1] {
-        let grouped = os1_group(&format!("{}\n{}\nZZ", square(if removed == 0 { 50 } else { 70 }, 10), frame_object(0, removed)));
-        let other = frame_object(0, 1 - removed);
-        let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &format!("{grouped}\n{other}"))), &text);
-        let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0).unwrap();
-        assert!(!read, "removed frame {removed}: {notes:?}");
-        assert_eq!(names(&doc), ["Layer 1"]);
-        assert!(notes.iter().any(|n| n.contains("an unread object holds a frame of threaded type")), "removed frame {removed}: {notes:?}");
+    for (threaded, style) in [("Threaded\\r", "/1 10.0"), ("   \\r", "/1 10.0 /16 1")] {
+        let text = unsplit(document_of(&frames, &[story(threaded, &[0, 1], "/0 0", style)]));
+        for removed in [0, 1] {
+            let what = format!("{threaded:?}, removed frame {removed}");
+            let grouped = os1_group(&format!("{}\n{}\nZZ", square(if removed == 0 { 50 } else { 70 }, 10), frame_object(0, removed)));
+            let other = frame_object(0, 1 - removed);
+            let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Mixed", true, &format!("{grouped}\n{other}"))), &text);
+            let (doc, notes, read) = crate::layered_ai(&private(&art), pdf_three_squares(), vec![], false, true, 1.0).unwrap();
+            assert!(!read, "{what}: {notes:?}");
+            assert_eq!(names(&doc), ["Layer 1"], "{what}: {notes:?}");
+            assert!(notes.iter().any(|n| n.contains("an unread object holds a frame of threaded type")), "{what}: {notes:?}");
+        }
     }
 }
 
