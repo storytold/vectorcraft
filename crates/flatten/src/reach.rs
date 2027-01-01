@@ -1006,7 +1006,7 @@ pub fn beside(p: Point, a: Point, b: Point) -> f64 {
 
 /// How far an edge goes from `p` in direction `out`, up to `clear`. Also gives the line that sets
 /// the depth or meets the edge, with the other part of [`Own::way`], and whether the sides meet.
-fn goes<'a>(own: &'a [Own], p: Point, out: Vec2, clear: f64) -> (f64, Option<(&'a Own, bool)>, bool) {
+fn goes(own: &[Own], p: Point, out: Vec2, clear: f64) -> (f64, Option<(&Own, bool)>, bool) {
     let nearest = own.iter().map(|o| (o.way(p, out), o)).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
     let Some(((way, even), o)) = nearest else { return (clear, None, false) };
     let met = o.same && way <= clear + SEAM;
