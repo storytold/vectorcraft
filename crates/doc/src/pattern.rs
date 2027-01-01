@@ -331,7 +331,8 @@ impl PatternDef {
             stand_in_art: None,
         }
     }
-    /// The roots of [`Self::art`] and [`Self::stand_in_art`], which print in the same inks.
+    /// The roots of [`Self::art`] and [`Self::stand_in_art`] to visit when changing colors or
+    /// overprints, or looking for inks or colors.
     pub fn color_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
         self.art.iter().chain(&self.stand_in_art)
     }

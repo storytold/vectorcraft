@@ -81,8 +81,9 @@ const SPREAD_CAPPED: &str =
 pub(crate) const SPREAD_STRAIGHTENED: &str =
     "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
 pub(crate) const SPREAD_SIMPLIFIED: &str = "gradients that repeat or reflect are written with fewer stops along the curves of their Smooth midpoints when all their runs would need more than 16384";
+/// Warns that the spot plates of placed DCS files print in process colors on a page the output device separates.
 pub(crate) const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
-/// [`DCS_SPOTS`] for a page that no output device separates.
+/// Warns that image spot plates print in process colors on a page that no output device separates.
 pub(crate) const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;

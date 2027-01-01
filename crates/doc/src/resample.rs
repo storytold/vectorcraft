@@ -121,7 +121,8 @@ fn covered(t: u32, n: u32, tn: u32) -> impl Iterator<Item = (usize, f64)> {
 
 /// Each `N`-channel pixel of `px` with all its channels multiplied by its value in `alpha` (one
 /// sample a pixel, 0 to 255): ink amounts or colors made ready for scaling beside a separate alpha
-/// channel. Pixels past the end of `alpha` are left as they are.
+/// channel. `N` is at least 1. Pixels past the end of `alpha` and bytes after the last whole pixel
+/// are left as they are.
 pub fn premultiply<const N: usize>(px: &mut [u8], alpha: &[u8]) {
     for (p, &a) in px.as_chunks_mut::<N>().0.iter_mut().zip(alpha) {
         for c in p {
@@ -131,7 +132,8 @@ pub fn premultiply<const N: usize>(px: &mut [u8], alpha: &[u8]) {
 }
 
 /// [`premultiply`] undone after scaling: each `N`-channel pixel of `px` divided by its value in the
-/// scaled `alpha`, and 0 where that is 0.
+/// scaled `alpha`, and 0 where that is 0. `N` is at least 1. Pixels past the end of `alpha` and bytes
+/// after the last whole pixel are left as they are.
 pub fn unpremultiply<const N: usize>(px: &mut [u8], alpha: &[u8]) {
     for (p, &a) in px.as_chunks_mut::<N>().0.iter_mut().zip(alpha) {
         for c in p {

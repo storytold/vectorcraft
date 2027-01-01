@@ -164,5 +164,11 @@ mod tests {
         kept.set_plugin_data("org.example.pens", Some(vectorcraft_brush::serde_json::json!({"pens": 2})));
         assert!(kept.plugin_data("org.example.pens").is_some_and(|data| data["pens"] == 2));
         assert_eq!(DefinitionsKey::of(&kept).key(), first.key(), "what a plug-in keeps with the document is no definition");
+
+        doc.patterns[0].art.push(square(3, 10.0));
+        let mut stand_in = doc.clone();
+        let pattern = &mut stand_in.patterns[0];
+        pattern.stand_in_art = pattern.art.pop();
+        assert_ne!(DefinitionsKey::of(&stand_in).key(), DefinitionsKey::of(&doc).key(), "tile art moved to the stand-in");
     }
 }

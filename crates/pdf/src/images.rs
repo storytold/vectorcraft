@@ -1828,7 +1828,9 @@ fn resampled_inks(inks: Inks, alpha: Option<Vec<u8>>, r: &Rule, to: (u32, u32)) 
 
 /// The pixels of a separated image as they are written ([`plates_sized`]).
 pub(crate) struct SizedPlates {
+    /// The width in pixels after resampling, shared by the process inks, spot plates and soft mask.
     pub width: u32,
+    /// The height in pixels after resampling, shared by the process inks, spot plates and soft mask.
     pub height: u32,
     /// The amounts of the process inks, four bytes a pixel.
     pub inks: Vec<u8>,

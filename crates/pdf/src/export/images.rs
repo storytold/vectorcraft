@@ -397,8 +397,8 @@ impl Exporter<'_> {
     /// PSD, which [`Self::psd_plates`] writes, with its own warnings, in an opacity mask, and in a print
     /// job in sRGB ([`Self::plain_rgb`]), where every spot ink is in process colors. `Err` with a warning
     /// where the file can't hold the plates (its colors are RGB, it is a PDF/A file, it converts inks from
-    /// the image's own profile, its plates are too large, or the inks don't share a DeviceN space), for
-    /// the image in its composite colors, when that is written.
+    /// the image's own profile, its plates can't be read or written or are too large, or the inks don't
+    /// share a DeviceN space), for the image in its composite colors, when that is written.
     fn separated_image(
         &mut self,
         blob: &ImageBlob,
@@ -444,7 +444,7 @@ impl Exporter<'_> {
         let written = alpha.clone().map(|alpha| (width, height, alpha));
         let space = ImageColorspace::DeviceN;
         let tinted = Tinted { color: Arc::new(color), alpha, width, height, space, device_n: Some(device_n) };
-        Ok(Image::from_custom(tinted, interpolate).ok().map(|image| (image, written)))
+        Image::from_custom(tinted, interpolate).map(|image| Some((image, written))).map_err(|_| PLATES_IN_PROCESS)
     }
 
     /// An opaque PSD first knocks out the art below with its process image. Its named inks

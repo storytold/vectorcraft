@@ -4549,6 +4549,8 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
         let masked_id = masked.id;
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+        assert!(super::masks::own_definitions(&d, super::report::KeptPlates::Composite).is_none(), "composite colors");
+        assert!(super::masks::own_definitions(&d, super::report::KeptPlates::All).is_none(), "no image with spot plates");
         let super::masks::OwnMaskArt { doc: out, names, sources } =
             super::masks::own_definitions(&d, super::report::KeptPlates::OfJob).expect("a copy for the mask");
         let NodeKind::PlacedDocument(p) = &out.node(masked_id).unwrap().extras().mask.as_ref().unwrap().art.kind else { panic!("the placed file") };
