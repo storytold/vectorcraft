@@ -208,7 +208,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], places: &Places) -> Vec<
     for (at, name, method) in calls_at(&m, 0, m.len()) {
         // The interface's `fmt` fills in a template that is translated.
         let formats = name == "format!";
-        if !formats && (krate.is_none() || method || name != "fmt") {
+        let fills = || matches!(norm(&m[path_start(&m, at)..at]).as_str(), "" | "i18n::" | "crate::i18n::");
+        if !formats && (krate.is_none() || method || name != "fmt" || !fills()) {
             continue;
         }
         let Some((open, text, to)) = text_of(file, &m, at, &name) else { continue };
@@ -494,6 +495,7 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "read(path).map_err(|e| { let key = if old { format!(\"{name}\") } else { String::new() }; self.fail(key, e) })?;"),
             (ENGINE, "names.map(|name| { self.seen += 1; format!(\"{name}\") })"),
             (INTERFACE, "let text = fmt(\"{a}{b}\", &[]);"),
+            (INTERFACE, "app.status(units::fmt(\"{n}{unit}\", n));"),
             // Code whose messages the tests do not read.
             ("crates/pdf/src/save.rs", "Err(format!(\"{a}{b}\"))"),
             ("crates/engine/examples/save.rs", "Err(format!(\"{a}{b}\"))"),
