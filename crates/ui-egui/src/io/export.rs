@@ -235,7 +235,7 @@ fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) ->
     } else {
         before_write_at_once(app, uid, path, several);
     }
-    let own_file = if several { OwnTarget::capture(app, uid, false) } else { OwnTarget::of(app, uid, path, false)? };
+    let own_file = if several { OwnTarget::capture(app, uid) } else { OwnTarget::of(app, uid, path)? };
     Ok((own_file, export_may_replace(app, uid, path, several)))
 }
 
@@ -436,6 +436,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
             let output_format = |at| (at < enc.files.len()).then_some(f.id);
             named.iter().enumerate().try_for_each(|(at, (p, _))| asks.check_drawing(p, output_format(at)))?;
+            refuse_read_only_among(named.iter().map(|(p, _)| p))?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             // The names are known only now. One that leads to the document's file is compared as that file until
             // it is written.
@@ -1316,9 +1317,7 @@ fn export_files_remembering(
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let settings = export.take_settings().or(settings);
     let label = export_label(&folder);
-    let own_file = front_file(app);
-    let files = StagedFiles::default();
-    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files, reply: None, written: 0, whole: meshes, own_file }));
+    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0, whole: meshes }));
     let to = ExportTo { folder, hidden, open_location, enabled: in_background };
     if in_background {
         return write_prepared(app, work, to, asking, step, settings);
@@ -1431,6 +1430,13 @@ impl Prepared {
         }
         .map_err(|e| e.to_string())
     }
+}
+
+/// Refuses the files at `paths`, which are written together, when one of them is read-only
+/// ([`fileio::refuse_read_only`]): before the first of them is written, and before the question that asks to
+/// replace those that are there.
+fn refuse_read_only_among<'a>(paths: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    paths.into_iter().try_for_each(|path| fileio::refuse_read_only(path)).map_err(|e| e.to_string())
 }
 
 /// Makes the folder that staged mesh files go into.
@@ -1592,14 +1598,6 @@ struct ScreenWork {
     /// The files belong together (a mesh and its materials and pictures): Cancel stops before the
     /// first one is written, never between them.
     whole: bool,
-    /// The file of the exported document, which knows the version written over it.
-    own_file: OwnTarget,
-}
-
-/// The file of the document in front, for an export that asks before it replaces files and tells the
-/// document what it wrote there.
-fn front_file(app: &VectorcraftApp) -> OwnTarget {
-    app.session.active().map(|st| OwnTarget::capture(app, st.uid, false)).unwrap_or_default()
 }
 
 /// Encode and write the prepared export, using the background thread when enabled.
@@ -1650,6 +1648,7 @@ fn write_prepared(
             // Encoding can create parents or outlive a change to directory aliases.
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
             validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+            refuse_read_only_among(&paths[prepared.written..])?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -1682,11 +1681,7 @@ fn write_prepared(
                     }
                     Ok(true)
                 };
-                let done = commit_file(prepared.whole, index > 0, commit);
-                if !matches!(done, Ok(false)) {
-                    prepared.own_file.written_after(path, done.is_ok(), || Some(content_digest(&bytes)));
-                }
-                if !done? {
+                if !commit_file(prepared.whole, index > 0, commit)? {
                     return Ok(json!({ "replaces": [path] }));
                 }
                 prepared.written += 1;
@@ -1862,8 +1857,6 @@ pub(crate) struct JointAssets {
     reply: Value,
     folder: String,
     written: usize,
-    /// The file of the exported document, which knows the version written over it.
-    own_file: OwnTarget,
     snapshot: WriteSnapshot,
     /// The document as it was when the export was asked for.
     doc: Arc<vectorcraft_doc::Document>,
@@ -1889,14 +1882,16 @@ impl JointAssets {
         if self.between_meshes() { Ok(()) } else { cancel::check().map_err(|e| e.to_string()) }
     }
 
-    /// Refuse two outputs at one path: the files made so far, and the pictures still to encode.
+    /// Refuse two outputs at one path, and a read-only file at a path still to write: the files made so far, and
+    /// the pictures still to encode.
     fn validate_destinations(&self) -> Result<(), String> {
         let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
         let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         if let Some(export) = &self.export {
             paths.extend(export.replaced(all.as_ref()));
         }
-        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))
+        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))?;
+        refuse_read_only_among(&paths[self.written..])
     }
 
     /// Make, encode and write the files, on the background thread when exports run there. Before the
@@ -2000,11 +1995,7 @@ impl JointAssets {
                             fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
                             Ok(true)
                         };
-                        let done = commit_file(batch.written < batch.mesh_files, batch.written > 0, commit);
-                        if !matches!(done, Ok(false)) {
-                            batch.own_file.written_after(path, done.is_ok(), || Some(content_digest(&bytes)));
-                        }
-                        if !done? {
+                        if !commit_file(batch.written < batch.mesh_files, batch.written > 0, commit)? {
                             return Ok(json!({"replaces": [path]}));
                         }
                         batch.written += 1;
@@ -2175,7 +2166,6 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
         reply: Value::Null,
         folder,
         written: 0,
-        own_file: front_file(app),
         snapshot: WriteSnapshot::capture(app),
         doc,
         removed: Vec::new(),
@@ -2266,6 +2256,7 @@ impl OutputBatch {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
         paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
+        refuse_read_only_among(&paths[self.written..])?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
         if !replaces.is_empty() {
             return Ok(json!({"replaces": replaces}));
@@ -2467,8 +2458,7 @@ mod staging_tests {
         let asking = ReplaceAsk::new(&mut app, &path);
         let mut files = StagedFiles::default();
         files.push(&path, b"new page").unwrap();
-        let own_file = front_file(&app);
-        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false, own_file };
+        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false };
         write_prepared(
             &mut app,
             Arc::new(Mutex::new(work)),

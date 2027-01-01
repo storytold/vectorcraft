@@ -53,11 +53,8 @@ fn data_files(dir: &Path) -> (Session, Vec<Writer>) {
     let picture = dir.join("artboard.png");
     exec(&mut s, "document.export", json!({"path": picture}));
     let image = exec(&mut s, "file.place", json!({"path": picture, "link": false}))["ids"][0].clone();
-    let shape = exec(&mut s, "shape.rectangle", json!({"x": 70, "y": 10, "width": 20, "height": 20}))["id"].clone();
     let table = vec![
         ("brush.saveLibrary", "path", "svg", json!({})),
-        ("css.export", "path", "css", json!({"scope": "all"})),
-        ("cut.export", "path", "plt", json!({"ids": [shape]})),
         ("dataset.export", "path", "csv", json!({})),
         ("document.compare", "diffPath", "png", json!({"path": picture})),
         ("document.exportForWeb.saveColorTable", "path", "act", json!({"format": "gif"})),
@@ -120,17 +117,15 @@ fn a_data_file_keeps_another_programs_version_of_an_open_document() {
 #[test]
 fn an_export_of_several_files_keeps_another_programs_version_of_an_open_document() {
     let rows = json!([{"format": "svg"}, {"format": "png", "suffix": ""}]);
-    for (id, key, mut params) in [
-        ("document.exportForScreens", "folder", json!({"formats": rows})),
-        ("assets.export", "folder", json!({"formats": rows})),
-        ("assets.export3D", "folder", json!({})),
-        ("css.export", "path", json!({"scope": "all", "rasterize": true})),
-        ("file.package", "folder", json!({"name": "package"})),
+    for (id, mut params) in [
+        ("document.exportForScreens", json!({"formats": rows})),
+        ("assets.export", json!({"formats": rows})),
+        ("file.package", json!({"name": "package"})),
     ] {
         let dir = TempDir::new("own-file-exports");
         let out = dir.join("out");
         std::fs::create_dir(&out).unwrap();
-        params[key] = if key == "path" { json!(out.join("page.css")) } else { json!(out) };
+        params["folder"] = json!(out);
         let mut s = session_with_assets();
         exec(&mut s, "document.save", json!({"path": dir.join("poster.vectorcraft")}));
         let reply = exec(&mut s, id, params.clone());

@@ -28,8 +28,8 @@ use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, FileSet, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots,
-    check_files_not_lossy_overwrite, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots,
-    writable, write_data_file,
+    check_files_not_lossy_overwrite, check_replaceable, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply,
+    unique_file_names_keeping_dots, writable, write_data_file,
 };
 
 mod covered;
@@ -2043,6 +2043,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         // Only the request itself allows the loss: a preset or the remembered settings can't.
         lossy: lossy_source(st, asked),
     };
+    check_replaceable(export.targets().iter().map(String::as_str))?;
     let replaced = export.replaced(s.replace_check.as_ref());
     let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
     match (&mut s.screens_hand_off, asks) {

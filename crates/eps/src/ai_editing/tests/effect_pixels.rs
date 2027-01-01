@@ -268,11 +268,11 @@ fn a_members_shadow_missing_from_a_groups_look_warns() {
     }
 }
 
-/// The looks of a group and of type hold their pixels too.
+/// The looks of a group and of type with a shadow or a blur hold their pixels too.
 #[test]
 fn groups_and_type_have_pixels_in_their_looks() {
-    let shadow = || fx("stylize.dropShadow", json!({"x": 8.0, "y": 6.0, "blur": 4.0}));
-    let make = |typed: bool| {
+    let shadow = fx("stylize.dropShadow", json!({"x": 8.0, "y": 6.0, "blur": 4.0}));
+    let make = |typed: bool, effect: &Effect| {
         let mut doc = Document::new(100.0, 100.0);
         let mut n = if typed {
             ann(&mut doc)
@@ -281,17 +281,20 @@ fn groups_and_type_have_pixels_in_their_looks() {
             let members = vec![square(&mut doc, a, Color::BLACK), square(&mut doc, b, Color::rgb(1.0, 0.0, 0.0))];
             group(&mut doc, members, false)
         };
-        n.appearance = Appearance { effects: vec![shadow()], ..Appearance::default() }.into();
+        n.appearance = Appearance { effects: vec![effect.clone()], ..Appearance::default() }.into();
         put(&mut doc, n);
         doc
     };
-    for typed in [false, true] {
-        let doc = make(typed);
-        let out = export_ai_editing(&doc, &with_pixels()).unwrap();
-        assert_eq!(rasters(&out.program), 1, "typed {typed}");
-        let back = crate::ai_alone(&out.program).unwrap().0;
-        let n = &back.layers[0].children().unwrap()[0];
-        assert_eq!((matches!(n.kind, NodeKind::Text(_)), n.appearance.effects.len()), (typed, 1), "{n:?}");
+    for effect in [shadow, blurred()] {
+        for typed in [false, true] {
+            let what = format!("{}, typed {typed}", effect.id);
+            let doc = make(typed, &effect);
+            let out = export_ai_editing(&doc, &with_pixels()).unwrap();
+            assert_eq!(rasters(&out.program), 1, "{what}");
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let n = &back.layers[0].children().unwrap()[0];
+            assert_eq!((matches!(n.kind, NodeKind::Text(_)), n.appearance.effects.len()), (typed, 1), "{what}: {n:?}");
+        }
     }
 }
 

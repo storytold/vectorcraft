@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::EngineError;
 
-use super::fileio::{OwnFiles, ReadyFiles, ReplaceCheck, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file};
+use super::fileio::{
+    OwnFiles, ReadyFiles, ReplaceCheck, check_replaceable, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+};
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -113,6 +115,13 @@ fn relative_in_package(document: &str, asset: &str) -> String {
     let mut out = vec![".."; a.len() - common];
     out.extend_from_slice(&b[common..]);
     out.join("/")
+}
+
+/// Where the package entry `rel` goes under `root`. `rel` names its folders with `/`, whatever the
+/// platform, so each part is joined on its own: a path joined in one step keeps the `/` as it is on
+/// Windows, and the refusals that name the path would show both separators.
+fn package_path(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/').filter(|part| !part.is_empty()).fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
 fn safe_asset_name(name: &str) -> String {
@@ -949,13 +958,14 @@ fn collect_and_write(
         Some(root) => {
             // Never replace the open document, a file it was read from when reading it left things
             // out, or a file it links to: the folder may be the document's own.
-            let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
+            let paths: Vec<String> = entries.iter().map(|(rel, _)| package_path(&root, rel).to_string_lossy().into_owned()).collect();
             let ready = ReadyFiles::new(paths.iter().zip(&entries).map(|(path, (_, bytes))| (path.as_str(), bytes.as_slice(), ())));
             let lossy = lossy_sources.iter().flat_map(|source| source.files()).map(|f| f.file.clone());
             let sources: Vec<String> = std::iter::once(doc_path).chain(lossy).chain(copied_sources).collect();
             let unlisted = lossy_sources.into_iter().filter(|source| !source.lists_every_file()).collect();
             let guard = PackageDestinations { paths: ready.paths().map(PathBuf::from).collect(), sources, unlisted };
             guard.check_remaining(0)?;
+            check_replaceable(paths.iter().map(String::as_str))?;
             let check = guard.checking();
             *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));

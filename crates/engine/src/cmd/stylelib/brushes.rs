@@ -123,6 +123,9 @@ pub(super) struct Brushes {
     ours: Vec<Brush>,
     /// How many of `ours` the document had.
     had: usize,
+    /// The names of the document's stored brushes, those that can't be read included
+    /// ([`brush::stored_names`]).
+    stored: HashSet<String>,
     /// `ours` as a library would hold them ([`standalone`]).
     plain: Vec<Option<Brush>>,
     /// Library brush name → its name in the document, filled in as they come.
@@ -141,9 +144,15 @@ impl Brushes {
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
         let plain = ours.iter().map(|b| standalone(b, Some(d))).collect();
         let had = ours.len();
+        let stored = brush::stored_names(d).map(str::to_string).collect();
         let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
-        Self { theirs, ours, had, plain, names: HashMap::new(), lib_used, doc_used }
+        Self { theirs, ours, had, stored, plain, names: HashMap::new(), lib_used, doc_used }
+    }
+
+    /// Whether the document has a brush called `name`, one that can't be read or that came along included.
+    fn has(&self, name: &str) -> bool {
+        self.stored.contains(name) || self.ours.iter().any(|b| b.name == name)
     }
 
     fn is_at(&self, i: usize, def: &Brush) -> bool {
@@ -151,10 +160,12 @@ impl Brushes {
     }
 
     /// Compare document brush `kept` with library brush `name` by definition when both exist,
-    /// or by name when either is missing.
+    /// or by name when either is missing. A document brush that can't be read matches no brush
+    /// that the library has.
     fn matches_name(&self, kept: &str, name: &str) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
-        self.ours.iter().position(|b| b.name == kept).map_or(kept == name, |i| self.is_at(i, def))
+        let ours = self.ours.iter().position(|b| b.name == kept);
+        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def))
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same
@@ -190,8 +201,7 @@ impl Brushes {
 
     /// Would [`Self::restore_tile`] add a brush for the document's pattern tile `art`?
     pub(super) fn restores_tile(&self, art: &[Arc<Node>]) -> bool {
-        let named = |brushes: &[Brush], name: &str| brushes.iter().any(|b| b.name == name);
-        tile_brushes(art).into_iter().any(|name| !named(&self.ours, name) && named(&self.theirs, name))
+        tile_brushes(art).into_iter().any(|name| !self.has(name) && self.theirs.iter().any(|b| b.name == name))
     }
 
     /// Restore the brushes the strokes of the document's pattern tile `art` use that the document
@@ -217,7 +227,7 @@ impl Brushes {
     /// Add the library's brushes `names` that the document doesn't have, under those names.
     fn restore_names<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         for name in names {
-            if !self.ours.iter().any(|b| b.name == name)
+            if !self.has(name)
                 && let Some(def) = self.theirs.iter().find(|b| b.name == name)
             {
                 self.add(def.clone());
@@ -290,8 +300,7 @@ impl Brushes {
         // Reserving names referenced by document strokes or other library styles keeps those
         // strokes from picking up this brush by accident. The checks above find a reused style's
         // missing brush after [`Self::restore`] brings it in.
-        let placed =
-            unique_name(name, |n| self.ours.iter().any(|b| b.name == n) || self.doc_used.contains(n) || (n != name && self.lib_used.contains(n)));
+        let placed = unique_name(name, |n| self.has(n) || self.doc_used.contains(n) || (n != name && self.lib_used.contains(n)));
         self.add(Brush { name: placed.clone(), kind: def.kind.clone() });
         placed
     }
