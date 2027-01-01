@@ -14281,7 +14281,7 @@ fn block_tail_start(m: &[u8], from: usize, to: usize) -> usize {
                 if m[at] == b'{'
                     && block_statement
                     && next < to
-                    && (is_ident(m[next]) || m[next] == b'!' && m.get(next + 1) != Some(&b'='))
+                    && (is_ident(m[next]) || m[next] == b'"' || m[next] == b'!' && m.get(next + 1) != Some(&b'='))
                     && !m[next..to].strip_prefix(b"else").is_some_and(|tail| !tail.first().copied().is_some_and(is_ident))
                 {
                     start = next;

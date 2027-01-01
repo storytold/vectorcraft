@@ -280,7 +280,7 @@ fn a_message_names_a_field_by_its_caption() {
 }
 
 /// The templates in `code` that `fmt` fills in English: the literal or the `tl_later!` that is its first argument, or the
-/// one in the value of the local or the constant that it names.
+/// one in the value of the local or the constant that it names. A value that translates a text in any branch is left out.
 fn english_templates_in(code: &str) -> Vec<String> {
     let code = without_comments(code);
     let templates = calls_of(&code, "fmt").into_iter().filter_map(|args| args.first().copied()).flat_map(|template| {
@@ -295,7 +295,7 @@ fn english_templates_in(code: &str) -> Vec<String> {
         };
         if value.starts_with('"') {
             literal_at(value, 0).and_then(|(_, _, text)| text).into_iter().collect()
-        } else if value.contains("tl!(") || value.contains("tr(") {
+        } else if ["tl!(", "tr(", ".t("].iter().any(|call| value.contains(call)) {
             Vec::new()
         } else {
             tl_literals_in(value)
@@ -307,7 +307,7 @@ fn english_templates_in(code: &str) -> Vec<String> {
 #[test]
 fn the_template_scan_reads_the_templates_that_stay_in_english() {
     let code = "const GONE: &str = tl_later!(\"Gone: {a}\");\nfn f() {\n    fmt(tl_later!(\"Sent: {b}\"), &[]);\n    fmt(tl!(\"Shown: {c}\"), &[]);\n    \
-                fmt(tr(lang, tl_later!(\"Drawn: {d}\")), &[]);\n    let text = if one { tl_later!(\"One: {e}\") } else { tl_later!(\"Two: {f}\") };\n    \
+                fmt(tr(lang, tl_later!(\"Drawn: {d}\")), &[]);\n    fmt(catalog.t(lang, tl_later!(\"Named: {i}\")), &[]);\n   let text = if one { tl_later!(\"One: {e}\") } else { tl_later!(\"Two: {f}\") };\n    \
                 crate::i18n::fmt(text, &[]);\n    crate::i18n::fmt(GONE, &[]);\n    // fmt(tl_later!(\"Old: {g}\"), &[]);\n    fmt(given, &[]);\n    fmt(\"Bare: {h}\", &[]);\n}\n";
     assert_eq!(english_templates_in(code), ["Sent: {b}", "One: {e}", "Two: {f}", "Gone: {a}", "Bare: {h}"]);
 }

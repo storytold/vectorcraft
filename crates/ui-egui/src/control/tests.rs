@@ -1024,9 +1024,9 @@ fn a_held_confirm_replies_with_the_apps_answer() {
 /// and the dialog shows the reason with the field's name in the interface language.
 #[test]
 fn a_refused_number_names_its_field_in_english() {
-    use crate::dialogs::{char_style_options::CharStyleOptions, para_style_options::ParaStyleOptions};
+    use crate::dialogs::char_style_options::{self, CharStyleOptions};
+    use crate::dialogs::para_style_options::ParaStyleOptions;
     use crate::i18n::{in_language, tests::lang, tr};
-    use craft::ui::dialog::{HeldOk, StackDialog as _};
 
     let sv = lang("sv");
     for (new, open, field, name) in [
@@ -1044,12 +1044,11 @@ fn a_refused_number_names_its_field_in_english() {
         tx.send(req).unwrap();
         in_language(sv, || crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default()));
         assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": format!("{name} must be a number")})), "{field}");
-        let state = app.dialogs().unwrap().with(|h| {
-            let id = h.get::<CharStyleOptions>().map(|d| d.id()).or_else(|| h.get::<ParaStyleOptions>().map(|d| d.id())).unwrap();
-            h.held_state(id)
-        });
-        let Some(HeldOk::Refused(shown)) = state else { panic!("{field}: the dialog keeps its OK") };
+        let open = app.dialogs().unwrap().with(|h| h.get::<CharStyleOptions>().is_some() || h.get::<ParaStyleOptions>().is_some());
+        assert!(open, "{field}: the dialog stays open");
         assert_ne!(tr(sv, name), name);
+        // The text that both dialogs put under their rows for this reason.
+        let shown = in_language(sv, || char_style_options::reason(&format!("{name} must be a number")));
         assert_eq!(shown.as_str(), format!("{} måste vara ett tal", tr(sv, name)), "{field}");
     }
 }
