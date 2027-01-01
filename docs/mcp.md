@@ -34068,9 +34068,12 @@ In a blend key that the blend turns along its spine, both tools show and drag th
 draws them, and `object.mesh.movePoint` and `object.mesh.movePoints` with `drawn: true` take those coordinates.
 Outline edits are refused while the contents are edited or the object is hidden or locked.
 
-The Control bar shows Edit Envelope / Edit Contents, the warp's
-style, orientation, bend and distortions (or the mesh's rows and columns), Reset (an unbent warp, a flat mesh) and
-Envelope Options.
+While an envelope or its content is anywhere in the selection, the Control bar shows Edit Envelope / Edit Contents,
+the style, orientation, bend and distortions of the selected warps (or the rows and columns of the selected meshes),
+Reset (an unbent warp, a flat mesh) and Envelope Options. A setting in which the selected warps or meshes differ is
+mixed, or blank in a number field, and a value set there goes to each of them. Rows and Columns show only while every
+selected envelope is a mesh. Edit Envelope and Edit Contents are both off while the contents of only some selected
+envelopes are edited.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}

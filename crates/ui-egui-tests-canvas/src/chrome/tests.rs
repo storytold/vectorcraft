@@ -3976,6 +3976,223 @@ fn the_control_bar_opacity_shows_and_edits_a_targeted_layer() {
     assert_eq!(bar.value_role("Opacity:", Role::SPIN_BUTTON).as_deref(), Some("30%"));
 }
 
+/// The command that makes an envelope and its parameters.
+type MakeEnvelope = (&'static str, serde_json::Value);
+
+/// A document with an envelope around a rectangle of its own for each of `makes`, and the ids of the envelopes.
+fn app_with_envelopes<const N: usize>(makes: [MakeEnvelope; N]) -> (crate::VectorcraftApp, [vectorcraft_doc::NodeId; N]) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let mut x = 0;
+    let ids = makes.map(|(command, params)| {
+        x += 60;
+        app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap();
+        vectorcraft_doc::NodeId(app.run(command, params).unwrap()["id"].as_u64().unwrap())
+    });
+    (app, ids)
+}
+
+/// The Control bar over `app` with the objects `ids` selected, and room for every control.
+fn envelope_bar(mut app: crate::VectorcraftApp, ids: &[vectorcraft_doc::NodeId]) -> crate::tests::panel_harness::Panel {
+    app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(4000.0, 300.0)).frame();
+    bar
+}
+
+/// What shapes each of the envelopes `ids`, and how many steps can be undone.
+fn envelope_kinds<const N: usize>(
+    bar: &crate::tests::panel_harness::Panel,
+    ids: [vectorcraft_doc::NodeId; N],
+) -> ([vectorcraft_doc::EnvelopeKind; N], usize) {
+    let app = bar.app();
+    let st = app.session.active().unwrap();
+    let kinds = ids.map(|id| match &st.doc.node(id).unwrap().kind {
+        vectorcraft_doc::NodeKind::Envelope { kind, .. } => (**kind).clone(),
+        _ => panic!("{id:?} is no envelope"),
+    });
+    (kinds, st.history.undo.len())
+}
+
+/// The Control bar's warp settings cover every selected warp. One in which the warps differ is mixed, or blank in a number
+/// field. A value set there goes to each warp in one undo step, and each warp keeps its other settings.
+#[test]
+fn a_warp_setting_of_different_warps_is_mixed_in_the_control_bar_and_one_set_there_goes_to_each() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+    type Edit = fn(&mut Panel);
+    const MAKE: &str = "object.envelope.makeWithWarp";
+    let (app, ids) = app_with_envelopes([
+        (MAKE, json!({"style": "arch", "bend": 20, "h": 10, "v": 5, "horizontal": true})),
+        (MAKE, json!({"style": "flag", "bend": 40, "h": -10, "v": 5, "horizontal": false})),
+    ]);
+    let mut bar = envelope_bar(app, &ids);
+    // The style, bend, distortions and orientation of each warp, and how many steps can be undone.
+    let state = |bar: &Panel| {
+        let (kinds, steps) = envelope_kinds(bar, ids);
+        let warps = kinds.map(|kind| match kind {
+            vectorcraft_doc::EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => (style, [bend, h, v], horizontal),
+            other => panic!("not a warp: {other:?}"),
+        });
+        (warps, steps)
+    };
+    // The style, the bend and the vertical distortion in the bar, and whether Horizontal and Vertical are on.
+    let shown = |bar: &Panel| {
+        let number = |name: &str| bar.value_role(name, Role::SPIN_BUTTON).unwrap_or_default();
+        let on = |name: &str| bar.toggled_role(name, Role::RADIO_BUTTON) == Some(Mixed::Same(true));
+        (bar.value_role("Style", Role::COMBO_BOX).unwrap_or_default(), [number("Bend"), number("V")], [on("Horizontal"), on("Vertical")])
+    };
+    let warp = |style: &str, bend: f64, h: f64, horizontal: bool| (style.to_owned(), [bend, h, 5.0], horizontal);
+    let face = |style: &str, bend: &str, orientation: [bool; 2]| (style.to_owned(), [bend.to_owned(), "5%".to_owned()], orientation);
+    let own = [warp("arch", 20.0, 10.0, true), warp("flag", 40.0, -10.0, false)];
+    let different = face("Mixed", "", [false, false]);
+    let (before, steps) = state(&bar);
+    assert_eq!((&before, &shown(&bar)), (&own, &different));
+
+    // Leaving a blank field blank and clearing what was typed in it set nothing.
+    bar.click_role("Bend", Role::SPIN_BUTTON);
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&bar), (own.clone(), steps), "the field was left blank");
+    bar.click_role("Bend", Role::SPIN_BUTTON);
+    bar.type_text("30");
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.key(Key::Backspace, Modifiers::NONE);
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(state(&bar), (own.clone(), steps), "the field was cleared");
+
+    let pick_bulge: Edit = |bar| {
+        bar.click_role("Style", Role::COMBO_BOX);
+        bar.click_role("Bulge", Role::LIST_BOX_OPTION);
+    };
+    let edits: [(Edit, _, _); _] = [
+        (pick_bulge, [warp("bulge", 20.0, 10.0, true), warp("bulge", 40.0, -10.0, false)], face("Bulge", "", [false, false])),
+        (|bar| bar.click_role("Vertical", Role::RADIO_BUTTON), [warp("arch", 20.0, 10.0, false), own[1].clone()], face("Mixed", "", [false, true])),
+        (|bar| bar.type_into("Bend", "30"), [warp("arch", 30.0, 10.0, true), warp("flag", 30.0, -10.0, false)], face("Mixed", "30%", [false, false])),
+    ];
+    for (edit, set, face) in edits {
+        edit(&mut bar);
+        bar.frame();
+        assert_eq!((state(&bar), shown(&bar)), ((set, steps + 1), face));
+        bar.app().run("edit.undo", json!({})).unwrap();
+        bar.frame();
+        assert_eq!((state(&bar), shown(&bar)), ((own.clone(), steps), different.clone()));
+    }
+}
+
+/// The Control bar's Rows and Columns cover every selected mesh envelope, and each is blank while the meshes differ in it.
+/// A number typed there goes to each mesh in one undo step, and each mesh keeps its other number.
+#[test]
+fn rows_of_different_meshes_are_blank_in_the_control_bar_and_a_number_typed_there_goes_to_each() {
+    use crate::tests::panel_harness::Panel;
+    const MAKE: &str = "object.envelope.makeWithMesh";
+    let (app, ids) = app_with_envelopes([(MAKE, json!({"rows": 2, "cols": 3})), (MAKE, json!({"rows": 4, "cols": 6}))]);
+    let mut bar = envelope_bar(app, &ids);
+    // The rows and columns of each mesh, and how many steps can be undone.
+    let state = |bar: &Panel| {
+        let (kinds, steps) = envelope_kinds(bar, ids);
+        let grids = kinds.map(|kind| match kind {
+            vectorcraft_doc::EnvelopeKind::Mesh { rows, cols, .. } => (rows, cols),
+            other => panic!("not a mesh: {other:?}"),
+        });
+        (grids, steps)
+    };
+    let shown = |bar: &Panel| ["Rows", "Columns"].map(|name| bar.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+    let (grids, steps) = state(&bar);
+    assert_eq!((grids, shown(&bar)), ([(2, 3), (4, 6)], [String::new(), String::new()]));
+    bar.type_into("Rows", "5");
+    bar.frame();
+    assert_eq!((state(&bar), shown(&bar)), (([(5, 3), (5, 6)], steps + 1), ["5".to_owned(), String::new()]));
+    bar.app().run("edit.undo", json!({})).unwrap();
+    bar.frame();
+    assert_eq!((state(&bar), shown(&bar)), (([(2, 3), (4, 6)], steps), [String::new(), String::new()]));
+}
+
+/// The Control bar's envelope controls show for an envelope anywhere in the selection. With a warp among the envelopes
+/// they are the settings of a warp, and setting one leaves envelopes of another kind as they are. Rows and Columns show
+/// only while every selected envelope is a mesh, as setting one makes each selected envelope a mesh.
+#[test]
+fn the_control_bar_shows_settings_for_an_envelope_anywhere_in_the_selection() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, [mesh, warp]) = app_with_envelopes([
+        ("object.envelope.makeWithMesh", json!({"rows": 2, "cols": 3})),
+        ("object.envelope.makeWithWarp", json!({"style": "arch", "bend": 20, "h": 10, "v": 5, "horizontal": true})),
+    ]);
+    let id = |v: serde_json::Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let [plain, art, top, left, right] =
+        [20, 80, 90, 200, 260].map(|x| id(app.run("shape.rectangle", json!({"x": x, "y": 150, "width": 40, "height": 40})).unwrap()));
+    let outline = id(app.run("object.envelope.makeWithTopObject", json!({"ids": [art.0, top.0]})).unwrap());
+    let instance = id(app.run("symbol.new", json!({"name": "Pair", "ids": [left.0, right.0], "type": "dynamic"})).unwrap());
+    app.run("object.envelope.makeWithWarp", json!({"ids": [instance.0]})).unwrap();
+
+    let mut bar = envelope_bar(app, &[plain]);
+    // Whether the button of every envelope, the warp's Bend, the mesh's Rows and a Reset button show.
+    let shown = |bar: &Panel| {
+        [("Envelope Options", Role::BUTTON), ("Bend", Role::SPIN_BUTTON), ("Rows", Role::SPIN_BUTTON), ("Reset", Role::BUTTON)]
+            .map(|(name, role)| bar.shows_role(name, role))
+    };
+    assert_eq!(shown(&bar), [false; 4], "no envelope");
+    for (ids, want) in [
+        (vec![mesh], [true, false, true, true]),
+        (vec![outline], [true, false, false, false]),
+        (vec![mesh, outline], [true, false, false, false]),
+        (vec![plain, mesh], [true, false, true, true]),
+        (vec![instance], [true, true, false, true]),
+        (vec![plain, mesh, outline, warp], [true, true, false, true]),
+    ] {
+        bar.app().run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+        bar.frame();
+        assert_eq!(shown(&bar), want, "{ids:?}");
+    }
+
+    let ([mesh_kind, warp_kind, outline_kind], steps) = envelope_kinds(&bar, [mesh, warp, outline]);
+    bar.type_into("Bend", "30");
+    bar.frame();
+    let ([mesh_after, warp_after, outline_after], after) = envelope_kinds(&bar, [mesh, warp, outline]);
+    assert_eq!((mesh_after, outline_after, after), (mesh_kind, outline_kind, steps + 1));
+    let bends = [warp_kind, warp_after].map(|kind| match kind {
+        vectorcraft_doc::EnvelopeKind::Warp { bend, .. } => bend,
+        other => panic!("not a warp: {other:?}"),
+    });
+    assert_eq!(bends, [20.0, 30.0]);
+
+    bar.app().run("symbol.instance.selectPart", json!({"id": instance.0, "path": [0]})).unwrap();
+    bar.frame();
+    // The symbol's controls have a Reset button too.
+    let [options, bend, rows, _] = shown(&bar);
+    assert_eq!([options, bend, rows], [false; 3], "the envelope commands edit no envelope for an object of a symbol's art");
+}
+
+/// Edit Envelope and Edit Contents of the Control bar are both off while the contents of only some selected envelopes are
+/// being edited, and each of them goes to every selected envelope.
+#[test]
+fn edit_envelope_and_edit_contents_in_the_control_bar_go_to_every_selected_envelope() {
+    use crate::tests::panel_harness::Panel;
+    const MAKE: &str = "object.envelope.makeWithWarp";
+    let (mut app, ids) = app_with_envelopes([(MAKE, json!({})), (MAKE, json!({}))]);
+    app.run("object.envelope.editContents", json!({"editing": true})).unwrap();
+    let mut bar = envelope_bar(app, &ids);
+    // Whether the contents of each envelope are being edited, and which of the two buttons are on.
+    let state = |bar: &Panel| {
+        let editing = {
+            let app = bar.app();
+            let doc = &app.session.active().unwrap().doc;
+            ids.map(|id| matches!(doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
+        };
+        (editing, ["Edit Envelope", "Edit Contents"].map(|name| bar.toggled_role(name, Role::BUTTON) == Some(Mixed::Same(true))))
+    };
+    assert_eq!(state(&bar), ([false, true], [false, false]), "the second envelope, made last, had its contents edited");
+    for (button, both) in [("Edit Envelope", false), ("Edit Contents", true)] {
+        bar.click_role(button, Role::BUTTON);
+        bar.frame();
+        assert_eq!(state(&bar), ([both, both], [!both, both]), "{button}");
+        bar.app().run("edit.undo", json!({})).unwrap();
+        bar.app().run("select.set", json!({"ids": ids.map(|id| id.0)})).unwrap();
+        bar.frame();
+        assert_eq!(state(&bar), ([false, true], [false, false]), "{button} undone");
+    }
+}
+
 /// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
 /// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
 #[test]

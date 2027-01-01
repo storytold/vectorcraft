@@ -20,7 +20,7 @@
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, Mixed};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Radio, RadioGroup};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, clicked};
@@ -294,28 +294,78 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     app.effect_dialogs.envelope = Some(open);
 }
 
-/// What the Control bar shows for the selected envelope.
-#[derive(Clone, Debug, PartialEq)]
-enum Bar {
-    Warp { style: String, bend: f64, h: f64, v: f64, horizontal: bool },
-    Mesh { rows: u32, cols: u32 },
+/// The settings that the Control bar shows for the selected envelopes. One in which they differ is mixed, or `None` for a
+/// number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bar {
+    /// The settings of the selected warps. Envelopes of another kind beside them have none of these settings, and
+    /// setting one leaves them as they are.
+    Warp { style: Mixed<&'static str>, bend: Option<f64>, h: Option<f64>, v: Option<f64>, horizontal: Mixed<bool> },
+    /// The rows and columns while every selected envelope is a mesh: setting them makes each selected envelope a mesh.
+    Mesh { rows: Option<u32>, cols: Option<u32> },
+    /// No settings: no warp is selected, and a top object shapes at least one of the envelopes.
     TopObject,
 }
 
-/// The selected envelope (or the one whose contents are selected), whether its contents are being
-/// edited, and its settings.
-fn bar_of(app: &VectorcraftApp) -> Option<(bool, Bar)> {
-    let st = app.session.active()?;
-    let env = st.selection.objects.first().and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))?;
-    let NodeKind::Envelope { kind, editing, .. } = &env.kind else { return None };
-    let bar = match &**kind {
-        EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => {
-            Bar::Warp { style: style.clone(), bend: *bend, h: *h, v: *v, horizontal: *horizontal }
+/// What [`bar_of`] finds, for (document uid, revision).
+pub(crate) type BarCache = ((u64, u64), Option<(Mixed<bool>, Bar)>);
+
+/// Whether the contents of the selected envelopes are being edited, and the settings of the envelopes. `None` without an
+/// envelope. As in the commands that the bar runs, a selected object stands for itself or the nearest envelope around
+/// it, and an object of a symbol instance's art stands for none.
+fn bar_of(app: &VectorcraftApp) -> Option<(Mixed<bool>, Bar)> {
+    let st = app.session.active().filter(|st| st.selection.symbol_part.is_none())?;
+    let mut find = st.doc.nearest_finder();
+    let (mut edited, mut top_object) = (vec![], false);
+    let (mut warps, mut grids) = (vec![], vec![]);
+    for id in &st.selection.objects {
+        let envelope = find.nearest(*id, |n| matches!(n.kind, NodeKind::Envelope { .. }));
+        let Some(NodeKind::Envelope { kind, editing, .. }) = envelope.map(|n| &n.kind) else { continue };
+        edited.push(*editing);
+        match &**kind {
+            EnvelopeKind::Warp { style, bend, h, v, horizontal, .. } => warps.push((static_style(style), [*bend, *h, *v], *horizontal)),
+            EnvelopeKind::Mesh { rows, cols, .. } => grids.push((*rows, *cols)),
+            EnvelopeKind::TopObject { .. } => top_object = true,
         }
-        EnvelopeKind::Mesh { rows, cols, .. } => Bar::Mesh { rows: *rows, cols: *cols },
-        EnvelopeKind::TopObject { .. } => Bar::TopObject,
+    }
+    if edited.is_empty() {
+        return None;
+    }
+    let editing = shared(&edited, |editing| *editing).map_or(Mixed::Mixed, Mixed::Same);
+    let bar = if !warps.is_empty() {
+        let number = |k: usize| shared(&warps, |(_, numbers, _)| numbers[k]);
+        Bar::Warp {
+            style: shared(&warps, |(style, ..)| *style).map_or(Mixed::Mixed, Mixed::Same),
+            bend: number(0),
+            h: number(1),
+            v: number(2),
+            horizontal: shared(&warps, |(.., horizontal)| *horizontal).map_or(Mixed::Mixed, Mixed::Same),
+        }
+    } else if top_object {
+        Bar::TopObject
+    } else {
+        Bar::Mesh { rows: shared(&grids, |(rows, _)| *rows), cols: shared(&grids, |(_, cols)| *cols) }
     };
-    Some((*editing, bar))
+    Some((editing, bar))
+}
+
+/// What `of` gives for every one of `items`; `None` when it differs between them, and without items.
+fn shared<T, V: PartialEq>(items: &[T], of: impl Fn(&T) -> V) -> Option<V> {
+    let first = of(items.first()?);
+    items.iter().all(|item| of(item) == first).then_some(first)
+}
+
+/// [`bar_of`], looked up once per (document uid, revision): the bar asks for it on every pass.
+fn shown_bar(app: &mut VectorcraftApp) -> Option<(Mixed<bool>, Bar)> {
+    let key = app.session.active().map(|st| (st.uid, st.revision))?;
+    if let Some((kept, bar)) = app.canvas.envelope_bar
+        && kept == key
+    {
+        return bar;
+    }
+    let bar = bar_of(app);
+    app.canvas.envelope_bar = Some((key, bar));
+    bar
 }
 
 /// One member of the bar's envelope group: it leaves the bar whole, with the others of its rank, when the row is short.
@@ -323,11 +373,18 @@ fn member(ui: &mut egui::Ui, mut body: impl FnMut(&mut egui::Ui)) {
     Row::new().gap(Gap::Item).fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| body(ui));
 }
 
-/// A labelled whole-number field of the bar over `range`; the value a commit gave.
-fn field(ui: &mut egui::Ui, key: &'static str, caption: Label, value: f64, range: RangeInclusive<f64>, unit: Option<&'static str>) -> Option<f64> {
+/// A labelled whole-number field of the bar over `range`, blank without a `value`; the value a commit gave.
+fn field(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    caption: Label,
+    value: Option<f64>,
+    range: RangeInclusive<f64>,
+    unit: Option<&'static str>,
+) -> Option<f64> {
     let mut committed = None;
     Field::new(caption.clone()).id_salt(key).show(ui, |ui, _| {
-        let mut number = NumberField::new(caption.clone(), Bind::given(Some(value))).range(range.clone()).commit_decimals(0);
+        let mut number = NumberField::new(caption.clone(), Bind::given(value)).range(range.clone()).commit_decimals(0);
         if let Some(unit) = unit {
             number = number.unit(unit);
         }
@@ -339,37 +396,41 @@ fn field(ui: &mut egui::Ui, key: &'static str, caption: Label, value: f64, range
 }
 
 /// The Control bar's envelope controls (as in the reference app) while an envelope, or content
-/// whose envelope is being edited, is selected: Edit Envelope / Edit Contents; a warp's style,
-/// orientation, bend and distortions, or a mesh's rows and columns; Reset Envelope Shape; and
-/// Envelope Options. Each control is a member of the bar that leaves it whole when the row is short.
+/// whose envelope is being edited, is selected: Edit Envelope / Edit Contents, both off while the
+/// contents of only some selected envelopes are being edited; the style, orientation, bend and
+/// distortions of the selected warps, or the rows and columns of the selected meshes; Reset Envelope
+/// Shape; and Envelope Options. A setting in which the envelopes differ is mixed or blank, and a
+/// value set there goes to each of them. Each control is a member of the bar that leaves it whole
+/// when the row is short.
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    let Some((editing, bar)) = bar_of(app) else { return };
+    let Some((editing, bar)) = shown_bar(app) else { return };
     let mut run: Option<(&'static str, Value)> = None;
     let mut options = false;
     Row::new().gap(Gap::Item).fit_rank(crate::chrome::rank::EDIT_MODE).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         for (contents, icon, tip) in [(false, "dc-mesh", tl!("Edit Envelope")), (true, "shapes", tl!("Edit Contents"))] {
             let name = row_label(tip);
-            let button = IconButton::new(IconId::new(icon)).label(name.clone()).tooltip(name).selected(editing == contents).show(ui);
-            if clicked(&button) && editing != contents {
+            let on = editing == Mixed::Same(contents);
+            let button = IconButton::new(IconId::new(icon)).label(name.clone()).tooltip(name).selected(on).show(ui);
+            if clicked(&button) && !on {
                 run = Some(("object.envelope.editContents", json!({ "editing": contents })));
             }
         }
     });
-    match &bar {
+    match bar {
         Bar::Warp { style, bend, h, v, horizontal } => {
             member(ui, |ui| {
                 let entries = style_entries(false);
                 let caption = row_label(tl!("Style:"));
                 Field::new(caption.clone()).id_salt("style").show(ui, |ui, _| {
-                    let pick = Select::new(caption.clone(), Bind::given(static_style(style)), &entries).show(ui);
+                    let pick = Select::new(caption.clone(), Bind::given(style), &entries).show(ui);
                     if let Some(&id) = pick.events.committed() {
                         run = Some((OPTIONS_CMD, json!({ "style": id })));
                     }
                 });
             });
             member(ui, |ui| {
-                let group = RadioGroup::new(row_label(tl!("Warp Options")), Bind::given(*horizontal)).show(ui, |ui, _| {
+                let group = RadioGroup::<bool>::new(row_label(tl!("Warp Options")), Bind::given(horizontal)).show(ui, |ui, _| {
                     Row::new().gap(Gap::Item).show(ui, |ui, _| {
                         Radio::new(true).label(row_label(tl!("Horizontal"))).show(ui);
                         Radio::new(false).label(row_label(tl!("Vertical"))).show(ui);
@@ -379,7 +440,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     run = Some((OPTIONS_CMD, json!({ "horizontal": h })));
                 }
             });
-            for (key, label, value) in [("bend", tl!("Bend:"), *bend), ("h", tl!("H:"), *h), ("v", tl!("V:"), *v)] {
+            for (key, label, value) in [("bend", tl!("Bend:"), bend), ("h", tl!("H:"), h), ("v", tl!("V:"), v)] {
                 member(ui, |ui| {
                     if let Some(n) = field(ui, key, row_label(label), value, -100.0..=100.0, Some("%")) {
                         run = Some((OPTIONS_CMD, json!({ key: n.round().clamp(-100.0, 100.0) })));
@@ -388,9 +449,9 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
         }
         Bar::Mesh { rows, cols } => {
-            for (key, label, value) in [("rows", tl!("Rows:"), *rows), ("cols", tl!("Columns:"), *cols)] {
+            for (key, label, value) in [("rows", tl!("Rows:"), rows), ("cols", tl!("Columns:"), cols)] {
                 member(ui, |ui| {
-                    if let Some(n) = field(ui, key, row_label(label), f64::from(value), 1.0..=50.0, None) {
+                    if let Some(n) = field(ui, key, row_label(label), value.map(f64::from), 1.0..=50.0, None) {
                         run = Some((RESET_MESH, json!({ key: n.round().clamp(1.0, 50.0), "maintainShape": true })));
                     }
                 });
@@ -798,7 +859,7 @@ mod tests {
     fn the_control_bar_switches_to_edit_contents_and_back() {
         let (mut app, rect) = app_with_rect();
         app.run(MAKE_WARP, json!({"style": "arch"})).unwrap();
-        assert!(bar_of(&app).is_some_and(|(editing, bar)| !editing && matches!(bar, Bar::Warp { ref style, .. } if style == "arch")));
+        assert!(matches!(bar_of(&app), Some((Mixed::Same(false), Bar::Warp { style: Mixed::Same("arch"), .. }))));
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = craft::ui::testing::Fixture::new(move |ui| crate::chrome::control_bar(&mut shown.borrow_mut(), ui));
@@ -807,10 +868,10 @@ mod tests {
         let contents = fixture.by_label("Edit Contents").expect("the Edit Contents button");
         fixture.click(&contents);
         assert_eq!(app.borrow().session.doc().unwrap().selection.objects, vec![rect], "Edit Contents selects the content");
-        assert!(bar_of(&app.borrow()).is_some_and(|(editing, _)| editing), "the content keeps the envelope's controls");
+        assert_eq!(bar_of(&app.borrow()).map(|(editing, _)| editing), Some(Mixed::Same(true)), "the content keeps the envelope's controls");
         fixture.frame(Vec::new());
         let envelope = fixture.by_label("Edit Envelope").expect("the Edit Envelope button");
         fixture.click(&envelope);
-        assert!(bar_of(&app.borrow()).is_some_and(|(editing, _)| !editing));
+        assert_eq!(bar_of(&app.borrow()).map(|(editing, _)| editing), Some(Mixed::Same(false)));
     }
 }

@@ -387,6 +387,8 @@ pub struct CanvasCache {
     pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
     /// Whether a blend is selected, for (document uid, revision): the Control bar asks every frame.
     pub(crate) blend_selected: Option<((u64, u64), bool)>,
+    /// What the Control bar shows for the selected envelopes, for (document uid, revision).
+    pub(crate) envelope_bar: Option<crate::dialogs::envelope::BarCache>,
     /// The selected live shapes when they are all of one kind, for (document uid, revision): the Control bar reads them
     /// every frame.
     pub(crate) selected_shapes: Option<crate::addons::shapes::SelectedShapesCache>,

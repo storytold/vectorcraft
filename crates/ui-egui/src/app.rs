@@ -248,6 +248,7 @@ impl VectorcraftApp {
                 shape_numbers: None,
                 shape_edit_target: None,
                 blend_selected: None,
+                envelope_bar: None,
                 selected_shapes: None,
                 radius_corners: None,
                 selected_rectangles: None,
