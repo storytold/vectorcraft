@@ -1456,6 +1456,24 @@ fn no_tint_of_the_second_color_of_a_name_is_told_of() {
     }
 }
 
+/// Where a local swatch has the name, the spot ink of a mesh gets another one. Art at no tint of the process color follows
+/// the ink there, with the warning.
+#[test]
+fn no_tint_of_a_process_color_follows_a_renamed_mesh_ink_with_a_warning() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let local = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0.9 0.9 1 /DeviceRGB (Brand) /Spot]", "1");
+    for (left, link, told) in [("0.99999994", "Brand 2", true), ("0.5", "Brand", false)] {
+        let process = |left: &str| format!("1 0.9 0.9 (Brand) {left} 1 Xk\n{square}f\n");
+        let r = read_ok(&format!("{local}{}", layer(&format!("{}{}{mesh}", process("0"), process(left)))));
+        assert!(r.doc.swatch("Brand 2").is_some_and(|s| s.spot), "{left}: {:?}", r.warnings);
+        let paint = fill(&art(&r.doc)[1]);
+        let Paint::Solid { swatch, .. } = &paint else { panic!("{left}: {paint:?}") };
+        assert_eq!(swatch.as_deref(), Some(link), "{left}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{left}: {:?}", r.warnings);
+    }
+}
+
 /// The corners of a gradient mesh at no tint of the second color give the warning too.
 #[test]
 fn zero_tint_of_the_second_color_in_a_mesh_warns() {

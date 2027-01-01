@@ -2732,9 +2732,11 @@ impl<'a> Reader<'a> {
         if alike || process.values().any(OneOfTwo::alike) || uses.any(shares) {
             warnings.push("a spot ink and a global process color with the same name share one swatch where their colors or tints match".to_string());
         }
-        // A link at no tint has no color to be found by, so it stays with the name.
+        // A link at no tint has no color to be found by, so it stays with the name, or follows the ink where a local swatch
+        // has the name.
         let mut certain = self.certain_kinds(type_colors);
-        if certain.any(|n| n.is_blank() && apart.get(&n.name).is_some_and(|a| a.spot == n.spot)) {
+        let of_second = |n: &super::Named| apart.get(&n.name).map_or(!n.spot && process.contains_key(&n.name), |a| a.spot == n.spot);
+        if certain.any(|n| n.is_blank() && of_second(n)) {
             warnings
                 .push("colors at a 0% tint are linked to the first swatch of a name that a spot ink and a global process color share".to_string());
         }
