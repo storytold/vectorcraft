@@ -122,7 +122,7 @@ impl Renderer {
             ctx.set_transform(f.view);
             let mut taken = self.push_clipped_layer(ctx, Some((edge, FillRule::NonZero)), BlendMode::default(), 1.0);
             // Without clip paths, the layers of a piece cover only its own pixels.
-            self.take_clip_paths(ctx, &mut taken);
+            self.take_clip_paths(ctx, 0, &mut taken);
             let pieces = vectorcraft_doc::image_quad::distorted_pieces(&art);
             let read = self.read_warp_tiles(f, pieces, true);
             let outer = std::mem::replace(&mut self.in_warp_piece, true);

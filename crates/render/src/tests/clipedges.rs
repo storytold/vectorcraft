@@ -192,8 +192,8 @@ fn a_glow_is_whole_beside_the_edge_of_a_clip() {
 }
 
 /// Once a layer with a clip is closed, the clip paths of its context cut what is drawn next, in the transform and with
-/// the fill rule that were set last. While the layer is open, the clip paths are off the context when an edge of one may
-/// lie in the pixels of the layer's clip, and else they stay.
+/// the fill rule that were set last. While the layer is open, the first clip path that may have an edge in the pixels of
+/// the layer's clip is off the context with those pushed after it, and the others stay.
 #[test]
 fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
     let middle = Affine::translate((50.0, 50.0));
@@ -232,7 +232,8 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
     let (alone, _) = drawn(None);
     assert_eq!([(45, 42), (55, 62)].map(|(x, y)| alone[y * 100 + x].a), [255, 0], "the art inside the clip paths, and in the hole of the first");
     for (what, layer, clip_paths) in [
-        ("a layer over the edges of the hole", Rect::new(45.0, 45.0, 70.0, 70.0), [0, 2]),
+        ("a layer over the edges of the hole in the first", Rect::new(45.0, 45.0, 70.0, 70.0), [0, 2]),
+        ("a layer over the edge of the second", Rect::new(25.0, 47.0, 27.0, 51.0), [1, 2]),
         ("a layer between the edges", Rect::new(40.0, 40.0, 48.0, 48.0), [2, 2]),
     ] {
         let (after, counts) = drawn(Some(layer));

@@ -2945,7 +2945,7 @@ impl Renderer {
         let cut = shown.map(|shown| {
             let mut taken = layer(self, ctx, Some(shown), Compose::SrcOver);
             // Without clip paths, the layers of a piece cover only its own pixels.
-            self.take_clip_paths(ctx, &mut taken);
+            self.take_clip_paths(ctx, 0, &mut taken);
             taken
         });
         self.nested += 1;

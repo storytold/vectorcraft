@@ -466,20 +466,16 @@ impl Renderer {
 
     /// Push the clip paths of the drawing point on `ctx`, which has none.
     pub(crate) fn push_clip_paths(&self, ctx: &mut RenderContext) {
-        for (path, rule, xf) in &self.clip_paths {
-            ctx.set_transform(*xf);
-            ctx.set_fill_rule(fill_rule(*rule));
-            ctx.push_clip_path(path);
-        }
+        push_clips(ctx, &self.clip_paths);
     }
 
     /// Open a layer composited with `mode` and `opacity` that shows its content inside `clip`, a path in the space of
     /// `ctx`'s transform, or everywhere without one. [`Self::pop_clipped_layer`] closes it.
     ///
     /// The clip paths of the drawing point cut the layer's own clip, and they cut each object drawn in the layer as
-    /// well. When an edge of one may lie in the pixels of `clip`, they are all taken off `ctx` for the content, so that
-    /// what the layer shows fades once along that edge. Otherwise they stay on `ctx`: each shows all or nothing of a
-    /// pixel there, so cutting twice gives what cutting once gives.
+    /// well. The first one that may have an edge in the pixels of `clip` and those pushed after it are taken off `ctx`
+    /// for the content, so that what the layer shows fades once along that edge. The clip paths below it stay on `ctx`:
+    /// each shows all or nothing of a pixel there, so cutting twice gives what cutting once gives.
     pub(crate) fn push_clipped_layer(
         &mut self,
         ctx: &mut RenderContext,
@@ -494,38 +490,47 @@ impl Renderer {
         let mut taken = TakenClips(vec![]);
         if let Some((path, _)) = clip
             && !self.clip_paths.is_empty()
-            && self.clip_edge_near(ctx.transform().transform_rect_bbox(path.control_box()))
+            && let Some(first) = self.first_clip_near(ctx.transform().transform_rect_bbox(path.control_box()))
         {
-            self.take_clip_paths(ctx, &mut taken);
+            self.take_clip_paths(ctx, first, &mut taken);
         }
         taken
     }
 
-    /// Whether an edge of a clip path of the drawing point may lie in a pixel that `area` (in pixels) touches.
-    pub(crate) fn clip_edge_near(&self, area: Rect) -> bool {
+    /// The index of the first clip path of the drawing point that may have an edge in a pixel that `area` (in pixels)
+    /// touches.
+    fn first_clip_near(&self, area: Rect) -> Option<usize> {
         let pixels = area.inflate(1.0, 1.0);
-        self.clip_paths.iter().any(|(path, _, xf)| crate::geometry::edge_may_meet(path, xf.inverse().transform_rect_bbox(pixels)))
+        self.clip_paths.iter().position(|(path, _, xf)| crate::geometry::edge_may_meet(path, xf.inverse().transform_rect_bbox(pixels)))
     }
 
-    /// Take the clip paths that are left on `ctx` off it as well, for the content of the open layer whose clip paths
-    /// `taken` holds ([`Self::push_clipped_layer`]).
-    pub(crate) fn take_clip_paths(&mut self, ctx: &mut RenderContext, taken: &mut TakenClips) {
-        for _ in &self.clip_paths {
+    /// Whether an edge of a clip path of the drawing point may lie in a pixel that `area` (in pixels) touches.
+    pub(crate) fn clip_edge_near(&self, area: Rect) -> bool {
+        self.first_clip_near(area).is_some()
+    }
+
+    /// Take the clip paths of the drawing point from index `first` on off `ctx`, for the content of an open layer whose
+    /// clip paths `taken` holds ([`Self::push_clipped_layer`]).
+    pub(crate) fn take_clip_paths(&mut self, ctx: &mut RenderContext, first: usize, taken: &mut TakenClips) {
+        let mut clips = self.clip_paths.split_off(first);
+        for _ in &clips {
             ctx.pop_clip_path();
         }
-        taken.0.append(&mut self.clip_paths);
+        // Those that `taken` holds were pushed after these.
+        clips.append(&mut taken.0);
+        taken.0 = clips;
     }
 
     /// Close the layer that [`Self::push_clipped_layer`] opened and push the clip paths it took again. `ctx` keeps its
     /// transform and its fill rule.
-    pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, taken: TakenClips) {
+    pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, mut taken: TakenClips) {
         ctx.pop_layer();
         if taken.0.is_empty() {
             return;
         }
         let (transform, rule) = (*ctx.transform(), *ctx.fill_rule());
-        self.clip_paths = taken.0;
-        self.push_clip_paths(ctx);
+        push_clips(ctx, &taken.0);
+        self.clip_paths.append(&mut taken.0);
         ctx.set_transform(transform);
         ctx.set_fill_rule(rule);
     }
@@ -969,6 +974,15 @@ fn group_pixmaps(isolated: bool, blend: Blend) -> u64 {
         (true, _) => 1,
         (false, Blend::Normal) => 2,
         (false, _) => 3,
+    }
+}
+
+/// Push `clips` on `ctx` in their order.
+fn push_clips(ctx: &mut RenderContext, clips: &[ClipPath]) {
+    for (path, rule, xf) in clips {
+        ctx.set_transform(*xf);
+        ctx.set_fill_rule(fill_rule(*rule));
+        ctx.push_clip_path(path);
     }
 }
 
