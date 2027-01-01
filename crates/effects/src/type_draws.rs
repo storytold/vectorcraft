@@ -58,8 +58,9 @@ fn has_ink(t: &TextObject) -> bool {
 }
 
 /// `t` with room for all of its characters. Area type gets a rectangle that holds as many lines as it needs, each as
-/// long as its own frame or [`ROOMY_LINE`], without an inset, columns or objects to wrap around. Type on a path gets a
-/// long straight path. `None` for point type, which has room for all of its characters.
+/// long as its own frame, or as [`ROOMY_LINE`] and the indents of any paragraph, without an inset, columns or objects
+/// to wrap around. Type on a path gets a long straight path. `None` for point type, which has room for all of its
+/// characters.
 fn with_room(t: &TextObject) -> Option<TextObject> {
     let kind = match &t.kind {
         TextKind::OnPath { .. } => TextKind::OnPath { path: shapes::line(Point::ZERO, Point::new(ROOMY_LENGTH, 0.0)), start: 0.0, end: None },
@@ -67,7 +68,8 @@ fn with_room(t: &TextObject) -> Option<TextObject> {
             let bounds = frame.bounds()?;
             let own_line = if t.vertical { bounds.height() } else { bounds.width() };
             let largest = t.runs.iter().map(|run| run.style.size).fold(0.0, f64::max);
-            let line = own_line.max(ROOMY_LINE * largest);
+            let indents = t.para_styles().map(|para| para.laid_out_left_indent() + para.first_line_indent.max(0.0) + para.right_indent);
+            let line = own_line.max(ROOMY_LINE * largest + indents.fold(0.0, f64::max));
             let (width, height) = if t.vertical { (ROOMY_LENGTH, line) } else { (line, ROOMY_LENGTH) };
             TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) }
         }
@@ -184,6 +186,19 @@ mod tests {
         t.area.inset = 150.0;
     }
 
+    /// Underlined type whose left and right indents leave no room in its frame, nor in lines of [`ROOMY_LINE`].
+    fn indents(t: &mut TextObject) {
+        underline(t);
+        (t.para.left_indent, t.para.right_indent) = (150.0, 150.0);
+    }
+
+    /// The same as [`indents`] with the first-line indent, in the second paragraph alone.
+    fn first_line_indent(t: &mut TextObject) {
+        underline(t);
+        t.paras = vec![t.para.clone(); 2];
+        t.paras[1].first_line_indent = 300.0;
+    }
+
     /// Underlined type in a frame left of the text's origin that runs inside an object around the frame.
     fn inside_an_object(t: &mut TextObject) {
         underline(t);
@@ -229,6 +244,8 @@ mod tests {
             ("  ", Area(2.0), plain, Nothing),
             ("  ", Area(2.0), underline, LeftOut),
             ("  ", Area(100.0), inset, LeftOut),
+            ("  ", Area(100.0), indents, LeftOut),
+            ("\n  ", Area(100.0), first_line_indent, LeftOut),
             ("  ", Area(2.0), inside_an_object, LeftOut),
             ("\t", Area(2.0), leader_to_the_edge, LeftOut),
             ("  ", VerticalArea(2.0), underline, Nothing),
