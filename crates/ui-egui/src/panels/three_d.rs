@@ -540,13 +540,14 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
         let stored = settings.get(&request.key).and_then(Value::as_str);
+        let color = stored.and_then(revolve::parse_rgb_hex);
         let opened = if request.key == SHADING_CUSTOM {
             targets.retain(|(_, t)| vectorcraft_effects::default_params(&t.effect).is_some_and(|takes| takes.get(SHADING_CUSTOM).is_some()));
             request.color = Some(shown_shading_color(stored));
             // OK replaces a malformed color, also by the black that it shows as.
-            request.color.filter(|_| stored.and_then(revolve::parse_rgb_hex).is_some())
+            request.color.filter(|_| color.is_some())
         } else {
-            request.color = stored.and_then(Srgba::from_hex);
+            request.color = color;
             None
         };
         ColorRow::Setting { targets, key: request.key.clone(), opened }

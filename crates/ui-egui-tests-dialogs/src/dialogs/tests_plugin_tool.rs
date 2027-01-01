@@ -5,6 +5,7 @@
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::wat as tpl;
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::tests_export::{cancel, fields, frame, kind, set, try_confirm, try_set};
 use super::*;
