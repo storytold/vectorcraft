@@ -11,6 +11,8 @@ use vectorcraft_testkit::examples::described_params;
 use vectorcraft_testkit::fixtures::{Fixture, exec, select, top_level_ids};
 use vectorcraft_testkit::invariants::doc_json;
 
+use super::history_document::steps;
+
 /// The commands that the tests do not run, by how their IDs begin, and why.
 const LEFT_OUT: &[(&str, &[&str])] = &[
     ("they work on the undo steps themselves", &["edit.undo", "edit.redo", "edit.clearHistory", "edit.newDocumentFromState", "history."]),
@@ -71,12 +73,6 @@ fn small_document(picked: &[usize]) -> (Session, Vec<u64>) {
     let ids: Vec<NodeId> = picked.iter().map(|&place| objects[place]).collect();
     select(&mut s, &ids);
     (s, ids.iter().map(|id| id.0).collect())
-}
-
-/// How many undo and redo steps the document has.
-fn steps(s: &Session) -> (usize, usize) {
-    let history = &s.doc().unwrap().history;
-    (history.undo.len(), history.redo.len())
 }
 
 /// Runs the command `id` while there is one step to redo, and adds to `faults` when it is refused or changes nothing and

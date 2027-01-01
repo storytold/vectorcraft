@@ -19,7 +19,8 @@ fn x(s: &Session, id: NodeId) -> f64 {
     s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0
 }
 
-fn steps(s: &Session) -> (usize, usize) {
+/// How many undo and redo steps the active document has.
+pub(super) fn steps(s: &Session) -> (usize, usize) {
     let h = &s.doc().unwrap().history;
     (h.undo.len(), h.redo.len())
 }
