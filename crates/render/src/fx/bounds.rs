@@ -823,6 +823,14 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
     std::borrow::Cow::Owned(drawn)
 }
 
+/// The box of what `n` paints: [`export_cull_bounds`] with every stroke measured by the spikes and
+/// corners it draws, as [`unspiked_bounds`] does.
+pub(super) fn tight_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let work = OutputWork::measuring(true);
+    work.letters.set(true);
+    sharing_live_brushes(|| output_bounds(symbols, n, &work))
+}
+
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
 pub(crate) fn three_d_art_bounds_without(symbols: &SymbolBoxes, art: &Node, items: ViewItems) -> Option<Rect> {
     measured_without(symbols, art, items, three_d_art_bounds)
