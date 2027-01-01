@@ -409,7 +409,8 @@ pub(super) fn draw(f: &CompositeFont, size: f64, baseline: f64, px: (u16, u16), 
     let node = std::sync::Arc::new(vectorcraft_doc::Node::new(doc.alloc_id(), vectorcraft_doc::NodeKind::Text(Box::new(t))));
     let view = Affine::scale(f64::from(ppp));
     let empty = || vectorcraft_render::Rendered { width: u32::from(w), height: u32::from(h), pixels: vec![0; usize::from(w) * usize::from(h)] };
-    RENDERER.with(|r| r.borrow_mut().render_node_words(&doc, &node, w, h, view)).unwrap_or_else(empty)
+    let opts = vectorcraft_render::RenderOptions::for_preview();
+    RENDERER.with(|r| r.borrow_mut().render_node_words_with(&doc, &node, w, h, view, &opts)).unwrap_or_else(empty)
 }
 
 /// What the interface's tests read of this module.
