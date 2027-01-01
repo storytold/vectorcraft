@@ -64,7 +64,7 @@ fn plate(r: Rect) -> Unrolled {
 }
 
 /// The laps of opaque art on its own, half a point past the diagonal of its face.
-fn laps() -> Laps {
+fn laps() -> Laps<'static> {
     Laps::of(SEAM, false)[0].with_diagonal(SURFACE_LAP)
 }
 
@@ -138,8 +138,10 @@ fn a_patch_shows_what_the_faces_around_it_have() {
     };
     for (id, part) in (0..9).flat_map(|id| [(id, None), (id, Some(0)), (id, Some(1))]) {
         let page = part.map_or_else(|| faces[id].1.clone(), |k| half(k, &faces[id].1));
-        // The triangles of a face reach less far over each other.
-        let least = if part.is_some() { SURFACE_LAP } else { LAP };
+        // Past each side a patch goes half as far as the face does from there, but at least as far as
+        // its seam stroke. The triangles of a face reach less far over each other.
+        let past = sides(&faces[id].1).map(|side| LAP.min(edges.half(id, side).unwrap().max(SEAM / 2.0)));
+        let (least, most) = past.fold((if part.is_some() { SURFACE_LAP } else { LAP }, 0.0f64), |(least, most), lap| (least.min(lap), most.max(lap)));
         let shown = part_on(&patch_of(&edges, id, part), &ring);
         let area = box_of(&page).unwrap().inflate(1.5, 1.5);
         let mut looked = 0;
@@ -150,7 +152,7 @@ fn a_patch_shows_what_the_faces_around_it_have() {
             assert!(!shows || has(p), "face {id}, part {part:?}: art off its place at {p:?}");
             assert!(shows || !has(p) || far > least - 1e-6, "face {id}, part {part:?}: no art at {p:?}, {far} away");
             // Two lines at the lap, at right angles at the most, meet no farther from a corner.
-            assert!(!shows || far < LAP * std::f64::consts::SQRT_2 + 1e-6, "face {id}, part {part:?}: art at {p:?}, {far} away");
+            assert!(!shows || far < most * std::f64::consts::SQRT_2 + 1e-6, "face {id}, part {part:?}: art at {p:?}, {far} away");
             looked += usize::from(shows);
         }
         assert!(looked > 20, "face {id}, part {part:?}: {looked} points with art");
@@ -159,16 +161,36 @@ fn a_patch_shows_what_the_faces_around_it_have() {
 
 #[test]
 fn a_patch_goes_as_far_as_the_edges_of_the_face_move() {
+    let right = Rect::new(10.0, 0.0, 20.0, 10.0);
     for (seam, highlighted) in [(SEAM, false), (SEAM, true), (0.2, false), (0.0, false)] {
-        for surface in [0, 1] {
-            let page = corners(LEFT);
+        for (surface, width) in [0, 1].into_iter().flat_map(|surface| [10.0, 1.0, 0.3].map(|width| (surface, width))) {
+            let left = Rect::new(10.0 - width, 0.0, 10.0, 10.0);
+            let page = corners(left);
             let face = Face { surface: 0, uv: &page, page: &page, outline: None, highlighted };
-            let edges = edges_of(&[(0, LEFT, LEFT), (surface, Rect::new(10.0, 0.0, 20.0, 10.0), Rect::new(10.0, 0.0, 20.0, 10.0))]);
+            let edges = edges_of(&[(0, left, left), (surface, right, right)]);
+            let half = edges.half(0, [page[1], page[2]]).unwrap();
             for (reach, laps) in edges.reach(face, seam).iter().zip(Laps::of(seam, highlighted)) {
+                let (laps, moved) = (laps.on(half), reach.past[1].lap);
                 let lap = if surface == 0 { laps.own } else { laps.between };
-                assert!(near(reach.past[1].lap, lap), "seam {seam}, highlight {highlighted}, surface {surface}: {} or {lap}", reach.past[1].lap);
+                let case = format!("{width} wide, seam {seam}, highlight {highlighted}, surface {surface}");
+                assert!(moved > 0.0 && near(lap, moved), "{case}: {moved} or {lap}");
             }
         }
+    }
+}
+
+/// A thin face goes half its width past its long sides, and farther past its short ones.
+#[test]
+fn a_patch_goes_past_each_side_by_how_far_the_face_goes_on_from_there() {
+    let thin = Rect::new(0.0, 0.0, 10.0, 1.0);
+    let edges = edges_of(&[
+        (0, thin, thin),
+        (0, thin + Vec2::new(10.0, 0.0), thin + Vec2::new(10.0, 0.0)),
+        (0, LEFT + Vec2::new(0.0, 1.0), LEFT + Vec2::new(0.0, 1.0)),
+    ]);
+    let shown = part_on(&patch_of(&edges, 0, None), &plate(Rect::new(-5.0, -5.0, 30.0, 30.0)));
+    for (x, y, want) in [(10.0 + LAP - 0.01, 0.5, true), (10.0 + LAP + 0.01, 0.5, false), (5.0, 1.49, true), (5.0, 1.51, false)] {
+        assert_eq!(covers(&shown, (x, y)), want, "at {x}, {y}");
     }
 }
 
@@ -200,6 +222,8 @@ fn only_art_with_an_edge_beside_a_face_at_another_scale_takes_a_patch() {
     let clear = Unrolled { opacity: 0.5, paint: gradient(), ..plate(filled.bounds) };
     let away = Unrolled { paint: gradient(), ..plate(Rect::new(area.x1 + 1.0, 0.0, area.x1 + 2.0, 10.0)) };
     assert_eq!([&filled, &clear, &away].map(takes), [true, false, false], "gradients opaque over, clear over and outside the area");
+    let fitted = Unrolled { paint: fitted_gradient(), ..plate(filled.bounds) };
+    assert!(!takes(&fitted), "a gradient without a place over all of it");
 }
 
 #[test]
@@ -218,6 +242,87 @@ fn over_another_surface_the_art_goes_on_as_far_as_the_seam() {
     for (end, at) in [(10.2, 10.2), (15.0, 10.0 + SEAM / 2.0)] {
         let shown = part_on(&patch_of(&edges, 0, None), &plate(Rect::new(2.0, 2.0, end, 8.0))).0.bounding_box();
         assert!(near(shown.x1, at), "art to {end}: {shown:?}");
+    }
+}
+
+/// Three faces, one over the other, and to the right of them those at the outline of the solid: a row of
+/// triangles that show 30 of the surface on the 0.1 to 0.2 from x = 10 to the outline, which bends at
+/// y = 2.5, or one face with four corners beside each.
+fn beside_the_outline(triangles: bool) -> Edges {
+    let left = [0.0, -5.0, 5.0].map(|y| Rect::new(0.0, y, 10.0, y + 5.0));
+    let mut edges = edges_of(&left.map(|r| (0, r, r)));
+    if !triangles {
+        left.iter().for_each(|r| {
+            let [uv, page] = [40.0, 10.1].map(|x| corners(Rect::new(10.0, r.y0, x, r.y1)));
+            add(&mut edges, 0, (&uv, &page), None);
+        });
+        return edges;
+    }
+    let (inner, outer) = ([-5.0, 0.0, 5.0, 10.0].map(|y| (10.0, y)), [(10.1, -2.5), (10.2, 2.5), (10.1, 7.5)]);
+    let across = (0..3).map(|k| [inner[k], outer[k], inner[k + 1]]);
+    for page in across.chain((0..2).map(|k| [inner[k + 1], outer[k], outer[k + 1]])) {
+        let page = page.map(Point::from);
+        let uv = page.map(|p| Point::new(if p.x > 10.0 { 40.0 } else { 10.0 }, p.y));
+        let map = triangle_map(&uv, &page).unwrap();
+        let part = Part { number: 0, uv: uv.to_vec(), place: Place { map: Mapper::Affine(map), paint: map } };
+        edges.add_mapped(Face { surface: 0, uv: &uv, page: &page, outline: None, highlighted: false }, vec![part], &[]);
+    }
+    edges
+}
+
+/// The seam strokes of triangles at the outline go past it. A patch covers them as far as the face with
+/// its edges moved out does, with the art placed as on that face. No two of its parts overlap there: an
+/// even-odd rule would leave a hole.
+#[test]
+fn past_the_outline_a_patch_covers_what_the_face_with_its_edges_moved_out_does() {
+    let page = corners(Rect::new(0.0, 0.0, 10.0, 5.0));
+    let turned: Vec<Point> = page.iter().rev().copied().collect();
+    let patch = |edges: &Edges, page: &[Point], work: &mut PatchWork| {
+        let [reach, _] = edges.reach(Face { surface: 0, uv: page, page, outline: None, highlighted: false }, SEAM);
+        edges.patches(0, None, [Some(laps().with_reach(&reach)), None], work).and_then(|[patch, _]| patch)
+    };
+    let shown = |edges: &Edges, page: &[Point], piece: &Unrolled| part_on(&patch(edges, page, &mut PatchWork::default()).unwrap(), piece);
+    let whole = art(vec![corners(Rect::new(-50.0, -50.0, 90.0, 60.0))], FillRule::EvenOdd);
+    let edges = beside_the_outline(true);
+    for (order, page) in [("one way", &page), ("the other way", &turned)] {
+        let over = shown(&edges, page, &whole);
+        for y in (0..40).map(|k| 0.52 + 0.1 * f64::from(k)) {
+            let ends = (0..100).map(|k| 9.9 + 0.00501 * f64::from(k)).filter(|x| !covers(&over, (*x, y))).fold(f64::INFINITY, f64::min);
+            assert!((ends - (10.0 + SEAM / 2.0)).abs() < 0.006, "corners {order} around: at y = {y} the art ends at {ends}");
+        }
+    }
+    // The art ends at 10.25 on the face and, at the scale of the triangles, just past their first edge.
+    let short = shown(&edges, &page, &plate(Rect::new(0.0, 0.0, 10.25, 5.0)));
+    let at = [9.99, 10.01, 10.19, 10.24, 10.26].map(|x| covers(&short, (x, 2.5)));
+    assert_eq!(at, [true, false, false, true, false], "the end of the art");
+    // Without the moved edges, and past a face with four corners, a patch ends at the outline.
+    let fours = shown(&beside_the_outline(false), &page, &whole);
+    for (name, shown, end) in [("not moved", part_on(&patch_of(&edges, 0, None), &whole), 10.2), ("four corners", fours, 10.1)] {
+        assert_eq!([-0.01, 0.01].map(|x| covers(&shown, (end + x, 2.5))), [true, false], "{name}");
+    }
+    // The parts past the outline take steps of their own.
+    let (mut ends, mut goes_on) = (PatchWork::default(), PatchWork::default());
+    assert!(edges.patches(0, None, [Some(laps()), None], &mut ends).is_some() && patch(&edges, &page, &mut goes_on).is_some());
+    for (steps, fits) in [(ends.steps, false), (goes_on.steps, true)] {
+        let mut work = PatchWork { steps: MAX_PATCH_STEPS - steps, ..PatchWork::default() };
+        assert_eq!(patch(&edges, &page, &mut work).is_some(), fits, "room for {steps} steps");
+    }
+}
+
+/// What is left of a polygon outside another one falls into parts that do not overlap.
+#[test]
+fn a_polygon_outside_another_one_falls_into_parts() {
+    let area = |parts: &[Vec<Point>]| parts.iter().map(|part| turn(part) / 2.0).sum::<f64>();
+    let whole = corners(LEFT);
+    for (name, other, count, left) in [
+        ("in its middle", Rect::new(2.0, 2.0, 5.0, 5.0), 4, 91.0),
+        ("over a corner", Rect::new(8.0, 8.0, 12.0, 12.0), 2, 96.0),
+        ("over all of it", Rect::new(-1.0, -1.0, 11.0, 11.0), 0, 0.0),
+        ("beside it", Rect::new(10.0, 0.0, 20.0, 10.0), 1, 100.0),
+    ] {
+        let parts = outside(whole.clone(), &corners(other));
+        assert_eq!(parts.len(), count, "{name}: {parts:?}");
+        assert!(near(area(&parts), left), "{name}: {parts:?}");
     }
 }
 
@@ -284,7 +389,7 @@ fn a_patch_follows_a_shared_curve_at_the_lap_between_surfaces() {
 #[test]
 fn a_strip_search_reaches_past_an_outward_curve() {
     let edges = curved_pair(0, true);
-    let laps = Laps { own: 0.01, between: 0.0, diagonal: 0.0 };
+    let laps = Laps { own: 0.01, ..Laps::of(0.0, false)[0] };
     assert!(edges.strips(0, laps).is_none(), "the map on the left drifts less than the tolerance");
     let area = edges.strips(1, laps).unwrap().area;
     let reach = (4.0 * laps.own + 2.0) / 0.5;
@@ -332,38 +437,87 @@ fn a_patch_goes_around_both_ends_of_a_wall() {
     );
 }
 
-fn gradient() -> Paint {
+/// Past the outline, as beside it, no part of a patch lies behind a wall or over a face.
+#[test]
+fn past_the_outline_a_patch_goes_around_walls_and_faces() {
+    let (face, grown) = (corners(LEFT), corners(Rect::new(0.0, 0.0, 11.0, 10.0)));
+    let limits = around(&face, [LAP; 4].into_iter());
+    // The area beside the face, with faces 0.1 × 0.05 in size there.
+    let area = |faces: u32, walls: Vec<Wall>| {
+        let small = (0..faces).map(|k| 0.1 * f64::from(k)).map(|y| Rect::new(10.2, y, 10.3, y + 0.05));
+        let all: Vec<(usize, Rect, Rect)> = std::iter::once(LEFT).chain(small).map(|r| (0, r, r)).collect();
+        let walk = Walk { faces: (0..all.len()).collect(), walls, open: true };
+        let parts = edges_of(&all).past_outline(&grown, &limits, &walk, &mut PatchWork::default())?;
+        Some(parts.iter().map(|part| turn(part) / 2.0).sum::<f64>())
+    };
+    // The wall covers a triangle 2 long and 0.5 deep.
+    let wall = Wall::new(&cut_at(4.0, 6.0, [(10.5, 5.0); 2])).and_then(|wall| wall.beside(&face)).unwrap();
+    for (name, faces, walls, want) in [("nothing", 0, vec![], 8.75), ("a wall", 0, vec![wall], 8.25), ("ten faces", 10, vec![], 8.7)] {
+        let left = area(faces, walls);
+        assert!(left.is_some_and(|left| near(left, want)), "beside {name}: {left:?}");
+    }
+    assert_eq!(area(90, vec![]), None, "more parts than a patch has");
+}
+
+/// A gradient that is fitted to each part that it fills.
+fn fitted_gradient() -> Paint {
     Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))
 }
 
-/// A gradient is placed as on the face it lies on, like the shape it fills.
+/// A gradient that goes from left to right from 2 to 22.
+fn gradient() -> Paint {
+    let mut gradient = GradientPaint::new(Gradient::default());
+    gradient.pin(Rect::new(2.0, 2.0, 22.0, 8.0));
+    Paint::Gradient(Box::new(gradient))
+}
+
+/// What shows of a plate from `from` to 22 filled with `paint` on the left face and past its edge, where
+/// the next face shows `width` of the surface on 2 of the page, in two triangles.
+fn filled_plate((from, width): (f64, f64), paint: Paint, work: &mut PatchWork) -> Shown {
+    let piece = Unrolled { paint, ..plate(Rect::new(from, 2.0, 22.0, 8.0)) };
+    patch_of(&pair(0, width), 0, None).art(&piece, work).unwrap()
+}
+
+/// A gradient is placed as on the face it lies on, like the shape it fills. The one placed as on the
+/// patch's own face ends under that one.
 #[test]
 fn a_gradient_past_an_edge_is_placed_as_on_the_next_face() {
-    let filled = |paint: Paint| Unrolled { paint, ..plate(Rect::new(2.0, 2.0, 22.0, 8.0)) };
-    let tints = |width: f64, paint: Paint| patch_of(&pair(0, width), 0, None).art(&filled(paint), &mut PatchWork::default()).unwrap().tints;
-    // The next face shows 20 of the surface on 2 of the page, in two triangles.
-    let past = tints(20.0, gradient());
-    assert_eq!(past.len(), 2);
-    for Tint { path, map, .. } in &past {
+    let shown = |from: f64, width: f64, paint: Paint| filled_plate((from, width), paint, &mut PatchWork::default());
+    let past = shown(2.0, 20.0, gradient());
+    assert!(near(past.path.bounds().unwrap().x1, 10.0 + LAP / 2.0), "{:?}", past.path.bounds());
+    assert_eq!(past.tints.len(), 2);
+    for Tint { path, map, .. } in &past.tints {
         assert!((*map * Point::new(12.0, 5.0)).distance(Point::new(10.2, 5.0)) < 1e-9, "{map:?}");
         let bounds = path.bounds().unwrap();
         assert!(bounds.x0 > 10.0 - 1e-9 && near(bounds.x1, 10.0 + LAP), "{bounds:?}");
     }
-    for (name, tints) in [("a solid color", tints(20.0, Paint::solid(Color::BLACK))), ("a face at the same scale", tints(2.0, gradient()))] {
-        assert!(tints.is_empty(), "{name}: {}", tints.len());
+    for (name, width, paint) in [
+        ("a solid color", 20.0, Paint::solid(Color::BLACK)),
+        ("a gradient without a place", 20.0, fitted_gradient()),
+        ("a face at the same scale", 2.0, gradient()),
+    ] {
+        let whole = shown(2.0, width, paint);
+        assert!(whole.tints.is_empty(), "{name}");
+        assert!(near(whole.path.bounds().unwrap().x1, 10.0 + LAP), "{name}: {:?}", whole.path.bounds());
     }
+    // 15 on the surface is 10.5 on the page, past the half of the strip that the left face's own takes.
+    let far: Vec<Rect> = shown(15.0, 20.0, gradient()).parts(Affine::IDENTITY).map(|(path, ..)| path.bounds().unwrap()).collect();
+    assert_eq!(far.len(), 2, "the two tints");
+    assert!(far.iter().all(|bounds| near(bounds.x0, 10.5)), "{far:?}");
+    assert!(shown(21.0, 20.0, gradient()).is_empty(), "past the strip");
 }
 
-/// A tint uses its own paint allowance.
+/// The tints of a surface have an allowance of their own. Where one does not fit, the gradient placed
+/// as on the patch's own face goes as far as the strip.
 #[test]
-fn a_copy_of_a_gradient_that_does_not_fit_is_left_out_and_not_counted() {
-    let paint = gradient();
-    let bytes = paint_bytes(&paint);
-    for (paints, fits) in [(0, true), (MAX_PATCH_PAINTS - bytes, true), (MAX_PATCH_PAINTS - bytes + 1, false)] {
-        let mut work = PatchWork { paints, ..PatchWork::default() };
-        assert_eq!(work.copy(&paint), fits, "{paints} for tints");
-        let more = if fits { bytes } else { 0 };
-        assert_eq!(work.paints, paints + more);
+fn a_tint_that_does_not_fit_is_left_out_and_not_counted() {
+    let bytes = paint_bytes(&gradient());
+    for (room, copies, reach) in [(0, 0, LAP), (bytes, 1, LAP), (2 * bytes - 1, 1, LAP), (2 * bytes, 2, LAP / 2.0)] {
+        let mut work = PatchWork { paints: MAX_PATCH_PAINTS - room, ..PatchWork::default() };
+        let shown = filled_plate((2.0, 20.0), gradient(), &mut work);
+        assert_eq!(shown.tints.len(), copies, "room for {room}");
+        assert_eq!(work.paints, MAX_PATCH_PAINTS - room + copies * bytes, "room for {room}");
+        assert!(near(shown.path.bounds().unwrap().x1, 10.0 + reach), "room for {room}: {:?}", shown.path.bounds());
     }
 }
 

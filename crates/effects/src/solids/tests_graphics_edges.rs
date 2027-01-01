@@ -27,7 +27,9 @@ fn symbols() -> Document {
     let ring = filled("M0 0H40V10H0Z M10 2V8H30V2Z", red.clone(), 1.0);
     let square = "M0 0H10V10H0Z";
     let layers = vec![Arc::new(filled(square, red, 1.0)), Arc::new(filled(square, blue, 0.5))];
-    let blend = filled(square, Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), 1.0);
+    let mut across = GradientPaint::new(Gradient::default());
+    across.pin(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let blend = filled(square, Paint::Gradient(Box::new(across)), 1.0);
     let mut d = document();
     for (name, art) in [("Ring", ring), ("Layers", Node::group(NodeId(0), layers)), ("Blend", blend)] {
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
@@ -191,6 +193,33 @@ fn a_graphic_ends_at_its_place_near_the_outline_of_a_round_side() {
         let area = Rect::from_center_size(on_side(&d, &n, (side * end, 0.0)), (3.0, 12.0));
         let wrong = misplaced((&d, &n), (area, (90, 8)), (0.08, 0.08), &|x, _| (x - center).abs() < 20.0);
         assert!(wrong.is_empty(), "art to {}: {} points, first {:?}", side * end, wrong.len(), wrong.first());
+    }
+}
+
+/// A shaded solid of revolution is drawn in triangles, and the seam strokes of those at its outline
+/// reach past it. A graphic covers them there beside its end as it does far from it.
+#[test]
+fn a_graphic_covers_the_seams_past_the_outline_of_a_shaded_solid_beside_its_end() {
+    let d = document();
+    // Ten bands of faces, one over the other.
+    let side: String = (0..=10).map(|k| format!("L50 {}", 20 * k)).collect();
+    let profile = PathData::from_bezpath(&BezPath::from_svg(&format!("M0 0{side}L0 200")).unwrap());
+    let gray = Paint::solid(Color::rgb(0.5, 0.5, 0.5));
+    // All around the solid, and 40 high where it turns away from the viewer on either side.
+    for (scale, x, sides) in [(4000.0, 0.0, [-1.0, 1.0]), (400.0, -78.5, [-1.0; 2]), (400.0, 78.5, [1.0; 2])] {
+        let mut n = Node::path(NodeId(7), profile.clone(), Appearance::basic(gray.clone(), Paint::None, 0.0));
+        let view = json!({
+            "rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "segments": 90, "ambient": 100,
+            "graphics": [{"symbol": "Mark", "x": x, "scale": scale}]
+        });
+        n.appearance.effects.push(crate::new_effect(crate::revolve::REVOLVE, &view).unwrap());
+        let layers = layers(&crate::revolve_art_in(Some(&d), &n).unwrap());
+        for (side, past) in sides.into_iter().flat_map(|side| [-0.2, 0.05, 0.2].map(|past| (side, past))) {
+            let shows = |y: f64| shows_red(&layers, Point::new(side * (50.0 + past), y));
+            let bare: Vec<u32> = (81..120).filter(|y| !shows(f64::from(*y))).collect();
+            assert!(bare.is_empty(), "art {scale} at {x}: bare {past} past the outline at {bare:?}");
+            assert_eq!([79.0, 121.0].map(shows), [scale > 400.0; 2], "art {scale} at {x}: {past} past the outline");
+        }
     }
 }
 
@@ -423,6 +452,10 @@ fn the_parts_on_the_pieces_of_a_cut_face_overlap_past_the_wall() {
     let [near, far, above] = parts_around_a_wall(-5.0, 15.0);
     // The seam stroke covers 0.375 of a strip, and the art 0.5 more.
     for (name, piece, way) in [("nearer", near, -1.0), ("farther", far, 1.0)] {
+        // Each piece is drawn in two parts. The line between them meets the cut at y = 1.
+        for y in (1..50).map(|k| f64::from(k) * 0.1).flat_map(|d| [-d, 10.0 + d]) {
+            assert!(covered(&piece, 8.0 + way * 0.85, y), "the {name} piece 0.85 past the cut at y = {y}");
+        }
         for (past, y, want) in [
             (0.85, -2.5, true),
             (0.9, -2.5, false),
@@ -466,40 +499,38 @@ fn the_parts_on_the_pieces_of_a_cut_face_do_not_go_around_the_end_of_the_wall() 
 }
 
 /// The faces of an inflated stroke pass through those of its fill and are cut there. A graphic over all
-/// of the front covers the cuts where both pieces show, and the strips along them.
+/// of the front covers the strips on both sides of each cut where the two pieces of a face show.
 #[test]
 fn a_graphic_covers_the_cuts_of_faces_that_pass_through_each_other() {
     let d = document();
     let gray = Paint::solid(Color::rgb(0.5, 0.5, 0.5));
     let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(gray.clone(), gray, 30.0));
     let params = json!({
-        "depth": 20, "volume": 60, "rotationX": -20, "rotationY": 25, "rotationZ": 0, "shade": false,
+        "depth": 20, "volume": 60, "rotationX": 25, "rotationY": -20, "rotationZ": 0, "shade": false,
         "graphics": [{"symbol": "Mark", "scale": 1600.0}]
     });
     let faces = drawn_parts(&n, INFLATE, &params);
     n.appearance.effects.push(crate::new_effect(INFLATE, &params).unwrap());
     let layers = layers(&solid_art_in(Some(&d), &n).unwrap());
-    let mut looked = 0;
-    let mut bare = vec![];
-    for (k, (face, ..)) in faces.iter().enumerate() {
-        // The parts of each cut past the two ends of the wall.
-        let past = face.cuts.iter().flat_map(|cut| [[cut.line[0], cut.wall[0]], [cut.wall[1], cut.line[1]]]);
-        for [a, b] in past.filter(|[a, b]| a.distance(*b) > 1e-6) {
-            let across = Vec2::new(a.y - b.y, b.x - a.x) / a.distance(b);
-            for (t, off) in [0.2, 0.5, 0.8].into_iter().flat_map(|t| [0.02, 0.1, 0.2, 0.35].map(|off| (t, off))) {
-                for p in [a.lerp(b, t) + across * off, a.lerp(b, t) - across * off] {
-                    // Only where this piece is the face that shows.
-                    if faces.iter().rposition(|(f, ..)| facet_contains(f, p)) != Some(k) {
-                        continue;
-                    }
-                    looked += 1;
-                    if !shows_red(&layers, p) {
-                        bare.push(p);
-                    }
-                }
+    let top = |p: Point| faces.iter().rposition(|(f, ..)| facet_contains(f, p));
+    let cut = |k: Option<usize>| k.and_then(|k| faces.get(k)).is_some_and(|(f, ..)| !f.cuts.is_empty());
+    // The parts of each cut past the two ends of the wall.
+    let cuts = faces.iter().flat_map(|(f, ..)| &f.cuts);
+    let past = cuts.flat_map(|cut| [[cut.line[0], cut.wall[0]], [cut.wall[1], cut.line[1]]]).filter(|[a, b]| a.distance(*b) > 1e-6);
+    let (mut looked, mut bare) = (0, vec![]);
+    for ([a, b], t) in past.flat_map(|past| [0.1, 0.3, 0.5, 0.7, 0.9].map(|t| (past, t))) {
+        let (at, across) = (a.lerp(b, t), Vec2::new(a.y - b.y, b.x - a.x) / a.distance(b));
+        let sides = [1e-4, -1e-4].map(|off| top(at + across * off));
+        if !sides.into_iter().all(cut) {
+            continue;
+        }
+        for p in [0.01, 0.05, 0.1, 0.2, 0.3].into_iter().flat_map(|off| [at + across * off, at - across * off]) {
+            if sides.contains(&top(p)) {
+                looked += 1;
+                bare.extend(Some(p).filter(|p| !shows_red(&layers, *p)));
             }
         }
     }
-    assert!(looked > 50, "{looked} points beside cuts");
+    assert!(looked > 100, "{looked} points beside cuts");
     assert!(bare.is_empty(), "{} of {looked} points show the surface, first {:?}", bare.len(), bare.first());
 }

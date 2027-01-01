@@ -187,7 +187,7 @@ impl Edges {
         let start = self.boundary.len();
         self.boundary.extend(face.page.iter().zip(face.page.iter().cycle().skip(1)).filter_map(|(&a, &b)| edge_key(a, b)));
         let id = self.faces.len();
-        self.faces.push(Mapped::new(face.surface, start..self.boundary.len()));
+        self.faces.push(Mapped::new(face.surface, start..self.boundary.len(), across));
         for (edge, mut beside) in (0..face.page.len()).filter_map(|k| Self::of(face, k, across, winding)) {
             beside.face = id;
             let faces = self.edges.entry(edge).or_default();

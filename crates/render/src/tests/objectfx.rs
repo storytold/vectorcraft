@@ -2930,9 +2930,11 @@ fn a_gradient_past_a_corner_changes_color_at_its_place() {
     let (red, green) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0));
     let stops = [(0.0, red), (0.5, red), (0.5, green), (1.0, green)].map(|(at, color)| GradientStop::new(at, color));
     for (side, change) in [-1.0, 1.0].into_iter().flat_map(|side| [0.5, 2.0, 5.0].map(|change| (side, change))) {
-        let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()));
-        // The plate covers the walls and their strip search areas at the corner.
-        let pixels = around_a_corner((400.0, 240.0, Paint::Gradient(Box::new(gradient))), side, change);
+        // The plate covers both walls at the corner, and no edge of it is near them.
+        let (width, height) = (400.0, 240.0);
+        let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()));
+        gradient.pin(Rect::new(0.0, 0.0, width, height));
+        let pixels = around_a_corner((width, height, Paint::Gradient(Box::new(gradient))), side, change);
         let seen = change * TURN.to_radians().sin();
         // The gradient runs from left to right, so the left side of the page is red.
         let off = |past: f64, [r, g, b, _]: [u8; 4]| {

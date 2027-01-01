@@ -1399,6 +1399,14 @@ struct Spent {
     patches: lap::PatchWork,
 }
 
+impl Spent {
+    /// Count `points` points drawn. `None` past the limit.
+    fn draw(&mut self, points: usize) -> Option<()> {
+        self.drawn = self.drawn.saturating_add(points);
+        (self.drawn <= MAX_SURFACE_POINTS).then_some(())
+    }
+}
+
 /// What the art on one triangle of a face is cut to.
 struct TriangleCuts<'a> {
     map: Affine,
@@ -1441,16 +1449,13 @@ impl TriangleCuts<'_> {
                 contours.push(cut);
             }
         }
-        spent.drawn = spent.drawn.saturating_add(points);
-        if spent.drawn > MAX_SURFACE_POINTS {
-            return None;
-        }
+        spent.draw(points)?;
         let cuts = vec![lap::Cuts { contours, window, own: self.own }];
         let work = (&mut spent.cut_points, &mut spent.clear_work);
         let (path, rule) = lap::part(cuts, &|_, q| self.map * q, piece.rule, (rim, self.exact_rim.as_ref()), work)?;
         let path = PathData::from_bezpath(&path);
-        spent.drawn = spent.drawn.saturating_add(anchors(&path).saturating_sub(points));
-        (spent.drawn <= MAX_SURFACE_POINTS).then_some((path, rule))
+        spent.draw(anchors(&path).saturating_sub(points))?;
+        Some((path, rule))
     }
 }
 
@@ -1527,9 +1532,10 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             // The pieces are looked up over the whole of the windows they are cut to.
             let Some(reach) = windows.iter().flatten().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { continue };
             let patches = patched.and_then(|at| {
-                let [alone, under] = reaching.each_ref().map(|reach| past(reach.diagonal));
-                let laps = [Some(laps[0].with_diagonal(alone)), clear.then(|| laps[1].with_diagonal(under))];
-                edges.patches(at, Some(number), laps, &mut spent.patches)
+                let [alone, under] = &reaching;
+                let alone = laps[0].with_reach(alone).with_diagonal(past(alone.diagonal));
+                let under = laps[1].with_reach(under).with_diagonal(past(under.diagonal));
+                edges.patches(at, Some(number), [Some(alone), clear.then_some(under)], &mut spent.patches)
             });
             let on_patches = || patches.iter().flatten().flatten();
             let near = listed.near(on_patches().map(lap::Patch::bounds).fold(reach, |a, b| a.union(b)));
@@ -1576,22 +1582,20 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             let mut on_patch = on_patch.unwrap_or_default().into_iter();
             for (piece, level) in near {
                 let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
-                let (lap::Shown { path, rule, tints }, reaches) = match on_patch.next().flatten() {
+                let (shown, reaches) = match on_patch.next().flatten() {
                     Some(shown) => (shown, reaches.max(laps[0].own)),
-                    None => (cuts.part(piece, level, &mut spent)?.into(), reaches),
+                    None => (lap::Shown::from(cuts.part(piece, level, &mut spent)?), reaches),
                 };
-                if path.is_empty() {
+                spent.draw(shown.own)?;
+                if shown.is_empty() {
                     continue;
                 }
                 // Each part copies its paint into its fill.
                 if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
                     return None;
                 }
-                let node =
-                    |path: PathData, rule: FillRule, map: Affine| Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade));
-                parts.push(node(path, rule, map));
-                let tints = tints.into_iter().filter(|_| spent.patches.copy(&piece.paint));
-                parts.extend(tints.map(|tint| node(tint.path, tint.rule, tint.map)));
+                let shown = shown.parts(map);
+                parts.extend(shown.map(|(path, rule, map)| Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade))));
             }
         }
     }

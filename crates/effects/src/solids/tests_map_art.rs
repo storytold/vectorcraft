@@ -1033,26 +1033,32 @@ fn mapped_art_ends_at_its_place_on_a_face_seen_at_another_scale() {
         // The symbol is 10 wide, and the middle of the wall is at 15.
         let map = json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": end - 20.0}]});
         let art = MapArt::of(Some(&d), CLASSIC_EXTRUDE, &map).unwrap();
-        let parts = art.parts(NodeId(0), &facets, &layout, &|_, c| c, &mut MapBudget::default(), &mut 0).unwrap();
+        let mut budget = MapBudget::default();
+        let parts = art.parts(NodeId(0), &facets, &layout, &|_, c| c, &mut budget, &mut 0).unwrap();
         let [wide, narrow] = parts.as_slice() else { panic!("a list for each face") };
         // Over the wide face, the part of the narrow one starts 0.875 before their edge.
         for (on, start) in [(wide, end - 10.0), (narrow, 9.125)] {
             let drawn = bounds_of(&on.iter().filter_map(|n| n.path_data().cloned()).collect::<Vec<_>>());
             assert!(close(drawn, Rect::new(start, 0.0, at, 10.0)), "art to {end}: {drawn:?}");
         }
+        // The four corners of the art on each face, or more where the line between its triangles cuts it.
+        assert!(budget.points >= 8, "art to {end}: {} points counted", budget.points);
     }
 }
 
 /// In the strip past an edge, a gradient is placed as in the art drawn with the face there, which
-/// takes the map at the middle of that face for it. Only the parts on the faces count against their allowance.
+/// takes the map at the middle of that face for it. Only the parts on the faces count against their
+/// allowance.
 #[test]
 fn a_mapped_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     let wall = SolidSurface { kind: SurfaceKind::Wall, width: 30.0, height: 10.0, center: None };
     let layout = SolidLayout { first: 0, surfaces: vec![wall], ends: None };
     let mut d = document();
-    let blend = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
-    let bytes = crate::revolve::paint_bytes(&blend);
     let mark = Arc::make_mut(&mut d.symbols.iter_mut().find(|s| s.name == "Mark").unwrap().art);
+    let mut blend = GradientPaint::new(Gradient::default());
+    blend.pin(mark.path_data().and_then(PathData::bounds).unwrap());
+    let blend = Paint::Gradient(Box::new(blend));
+    let bytes = crate::revolve::paint_bytes(&blend);
     mark.appearance = Appearance::basic(blend, Paint::None, 0.0).into();
     // The art goes from 3 to 13 on the wall, whose two parts meet at 10.
     let art = MapArt::of(Some(&d), CLASSIC_EXTRUDE, &json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": -7.0}]})).unwrap();

@@ -288,6 +288,14 @@ pub(crate) struct MapBudget {
     patches: lap::PatchWork,
 }
 
+impl MapBudget {
+    /// Count `points` points drawn. `None` past the limit.
+    fn draw(&mut self, points: usize) -> Option<()> {
+        self.points = self.points.saturating_add(points);
+        (self.points <= MAX_SURFACE_POINTS).then_some(())
+    }
+}
+
 struct EndArt {
     node: Arc<Node>,
     elements: usize,
@@ -389,7 +397,9 @@ impl<'a> MapArt<'a> {
                 let patched = at.filter(|_| strips.is_some_and(|strips| pieces.iter().any(|p| strips.take(p, &mut budget.patches))));
                 let patches = patched.and_then(|at| {
                     let clear = !pieces.iter().all(takes_lap);
-                    edges.patches(at, None, [Some(laps[0]), clear.then_some(laps[1])], &mut budget.patches)
+                    let [alone, under] = &reaching;
+                    let laps = [Some(laps[0].with_reach(alone)), clear.then(|| laps[1].with_reach(under))];
+                    edges.patches(at, None, laps, &mut budget.patches)
                 });
                 for (reach, patch) in reaching.iter_mut().zip(patches.into_iter().flatten()) {
                     reach.patch = patch;
@@ -980,15 +990,12 @@ impl CellCuts<'_> {
                 if cut.is_empty() {
                     continue;
                 }
-                budget.points = budget.points.saturating_add(cut.len());
                 points = points.saturating_add(cut.len());
                 contours.push(cut);
             }
             cuts.push(lap::Cuts { contours, window, own });
         }
-        if budget.points > MAX_SURFACE_POINTS {
-            return None;
-        }
+        budget.draw(points)?;
         let rim = level.and_then(|l| self.lapped_outlines.get(l)).unwrap_or(&self.outline).as_ref();
         let at = |k: usize, q: Point| self.regions.get(k).map_or(q, |(_, mapper)| mapper.at(q));
         let (path, rule) = lap::part(cuts, &at, piece.rule, (rim, self.outline.as_ref()), (&mut budget.cuts, &mut budget.clear_work))?;
@@ -996,8 +1003,8 @@ impl CellCuts<'_> {
             return Some((PathData::default(), rule));
         }
         let path = PathData::from_bezpath(&path);
-        budget.points = budget.points.saturating_add(anchors(&path).saturating_sub(points));
-        (budget.points <= MAX_SURFACE_POINTS).then_some((path, rule))
+        budget.draw(anchors(&path).saturating_sub(points))?;
+        Some((path, rule))
     }
 }
 
@@ -1055,22 +1062,21 @@ fn cell_art(
     let mut out = vec![];
     let local = paint_map(cell, regions);
     for (piece, level) in near {
-        let lap::Shown { path, rule, tints } = match on_patch.next().flatten() {
+        let shown = match on_patch.next().flatten() {
             Some(shown) => shown,
-            None => cuts.part(piece, level, budget)?.into(),
+            None => lap::Shown::from(cuts.part(piece, level, budget)?),
         };
-        if path.is_empty() {
+        budget.draw(shown.own)?;
+        if shown.is_empty() {
             continue;
         }
         if !crate::revolve::paint_copies_add(copies, 1, &piece.paint) {
             return None;
         }
-        let node = |path: PathData, rule: FillRule, map: Affine| {
+        let node = |(path, rule, map): (PathData, FillRule, Affine)| {
             Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor))
         };
-        out.push(node(path, rule, local));
-        let tints = tints.into_iter().filter(|_| budget.patches.copy(&piece.paint));
-        out.extend(tints.map(|tint| node(tint.path, tint.rule, tint.map)));
+        out.extend(shown.parts(local).map(node));
     }
     Some(out)
 }
