@@ -2,11 +2,12 @@
 //! needs two or more objects, Spacing and Orientation need a blend or two or more objects, and the
 //! other buttons need a blend. Make blends the selection, Create Spine sets whether new blends get a
 //! spine, and Spacing, Orientation, Type, Ramp, Shift, Fill to Stroke as Rings and Blend Stroke Edges
-//! edit the selected blend through `object.blend.options`.
+//! edit the selected blends through `object.blend.options`. An option in which the selected blends
+//! differ is mixed or blank.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
-use vectorcraft_doc::{BlendSpec, NodeId, NodeKind};
+use vectorcraft_doc::{BlendEaseType, BlendSpec, NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
 use super::blend::show;
@@ -318,6 +319,180 @@ fn ramp_and_shift_edit_every_selected_blend_and_keep_their_other_options() {
         }
         assert_eq!((after_a.spacing, after_b.spacing), (BlendSpacing::Steps(3), BlendSpacing::Distance(12.0)));
         assert_eq!((after_a.ease.kind, after_b.ease.kind), (before_a.ease.kind, before_b.ease.kind));
+    }
+}
+
+/// What a test sets on the Blend panel: the name of the option, the clicks or keys that set it, and the same change of
+/// a blend.
+type OptionEdit = (&'static str, fn(&mut Panel), fn(&mut BlendSpec));
+
+/// The controls of two blends that differ in every option are mixed or blank. An option set there goes to both blends in
+/// one undo step, also when one of them has it already, and each blend keeps its other options.
+#[test]
+fn an_option_that_differs_is_mixed_and_one_set_there_goes_to_both_blends() {
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+    let (mut app, a, b) = two_blends(json!({"spacing": "steps", "steps": 3}));
+    let options = json!({"id": b.0, "easingType": "easeOut", "ramp": 40, "colorShift": -40, "rings": true, "strokeEdges": true});
+    app.run("object.blend.options", options).unwrap();
+    let mut p = Panel::new(app, show);
+    let state = |p: &Panel| {
+        let app = p.app();
+        ([a, b].map(|id| spec(&app, id)), undo_depth(&app))
+    };
+    let (own, depth) = state(&p);
+    for name in ["Spacing:", "Type:"] {
+        assert_eq!(p.value_role(name, Role::COMBO_BOX).as_deref(), Some("Mixed"), "{name}");
+    }
+    for name in ["Steps:", "Ramp:", "Shift:"] {
+        assert_eq!(p.value_role(name, Role::SPIN_BUTTON).unwrap_or_default(), "", "{name} is blank");
+    }
+    for name in ["Align to Page", "Align to Path"] {
+        assert_ne!(p.toggled_role(name, Role::RADIO_BUTTON), Some(Mixed::Same(true)), "{name} is not lit");
+    }
+    for name in ["Fill to Stroke as Rings", "Blend Stroke Edges"] {
+        assert_eq!(p.toggled_role(name, Role::CHECK_BOX), Some(Mixed::Mixed), "{name}");
+    }
+    let edits: [OptionEdit; _] = [
+        (
+            "Spacing",
+            |p| {
+                p.click("Spacing:");
+                p.click("Smooth Color");
+            },
+            |blend| blend.spacing = BlendSpacing::SmoothColor,
+        ),
+        ("Orientation", |p| p.click("Align to Path"), |blend| blend.orientation = BlendOrientation::AlignToPath),
+        (
+            "Type",
+            |p| {
+                p.click("Type:");
+                p.click("Ease In");
+            },
+            |blend| blend.ease.kind = BlendEaseType::In,
+        ),
+        ("Ramp", |p| p.type_into("Ramp:", "25"), |blend| blend.ease.ramp = 0.25),
+        ("Shift", |p| p.type_into("Shift:", "0"), |blend| blend.color_shift = 0.0),
+        ("Fill to Stroke as Rings", |p| p.click("Fill to Stroke as Rings"), |blend| blend.rings = true),
+        ("Blend Stroke Edges", |p| p.click("Blend Stroke Edges"), |blend| blend.stroke_edges = true),
+    ];
+    for (name, edit, set) in edits {
+        edit(&mut p);
+        let mut both = own.clone();
+        both.iter_mut().for_each(set);
+        assert_eq!(state(&p), (both, depth + 1), "{name}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.frame();
+        assert_eq!(state(&p), (own.clone(), depth), "{name}: Undo gives each blend its own options back");
+    }
+}
+
+/// Steps is dimmed while the blends have different spacing modes. Specified Steps then keeps the steps of a blend that
+/// has them already and gives the other the 5 steps a blend starts with.
+#[test]
+fn a_spacing_picked_for_different_blends_keeps_the_count_of_one_already_in_it() {
+    use craft::ui::contract::Role;
+    let (app, a, b) = two_blends(json!({"spacing": "steps", "steps": 3}));
+    let mut p = Panel::new(app, show);
+    let spacings = |p: &Panel| {
+        let app = p.app();
+        [a, b].map(|id| spec(&app, id).spacing)
+    };
+    let steps = |p: &Panel| (p.enabled_role("Steps:", Role::SPIN_BUTTON), p.value_role("Steps:", Role::SPIN_BUTTON).unwrap_or_default());
+    assert_eq!(steps(&p), (false, String::new()), "the modes differ");
+    p.click("Spacing:");
+    p.click("Specified Steps");
+    assert_eq!(spacings(&p), [BlendSpacing::Steps(5), BlendSpacing::Steps(3)]);
+    assert_eq!(steps(&p), (true, String::new()), "the steps differ");
+    p.click("Spacing:");
+    p.click("Specified Distance");
+    assert_eq!(spacings(&p), [BlendSpacing::Distance(10.0); 2]);
+}
+
+/// Steps and Distance are blank while they differ between the blends. A number typed there goes to both blends in one
+/// undo step, and a field cleared again changes neither of them.
+#[test]
+fn a_blank_steps_or_distance_sets_both_blends_and_a_cleared_one_sets_nothing() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for (name, mode, typed) in [("Steps:", "steps", BlendSpacing::Steps(7)), ("Distance:", "distance", BlendSpacing::Distance(7.0))] {
+        let (mut app, a, b) = two_blends(json!({"spacing": mode, "value": 9}));
+        app.run("object.blend.options", json!({"id": a.0, "spacing": mode, "value": 3})).unwrap();
+        let mut p = Panel::new(app, show);
+        let state = |p: &Panel| {
+            let app = p.app();
+            ([a, b].map(|id| spec(&app, id).spacing), undo_depth(&app))
+        };
+        let (own, depth) = state(&p);
+        assert_ne!(own[0], own[1], "{name}");
+        let field = |p: &Panel| (p.enabled_role(name, Role::SPIN_BUTTON), p.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(field(&p), (true, String::new()), "{name}");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.type_text("4");
+        p.key(Key::Backspace, Modifiers::NONE);
+        p.key(Key::Tab, Modifiers::NONE);
+        p.frame();
+        assert_eq!((state(&p), field(&p)), ((own, depth), (true, String::new())), "{name} cleared");
+        p.type_into(name, "7");
+        assert_eq!(state(&p), ([typed; 2], depth + 1), "{name}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&p), (own, depth), "{name}: Undo");
+    }
+}
+
+/// A drag on the Ramp slider of blends with different ramps shows on both of them as it moves, and its release records
+/// one undo step.
+#[test]
+fn a_ramp_drag_over_different_blends_shows_on_both_and_is_one_undo_step() {
+    use craft::ui::contract::Role;
+    let (mut app, a, b) = two_blends(json!({"smooth": true, "orientation": "path"}));
+    app.run("object.blend.options", json!({"id": b.0, "ramp": 20})).unwrap();
+    let mut p = Panel::new(app, show);
+    let state = |p: &Panel| {
+        let app = p.app();
+        ([a, b].map(|id| spec(&app, id).ease.ramp), undo_depth(&app))
+    };
+    let (own, depth) = state(&p);
+    p.drag_hold_role("Ramp:", Role::SLIDER, egui::vec2(60.0, 0.0));
+    assert!(p.app().session.in_interaction(), "the drag is in progress");
+    let (held, steps) = state(&p);
+    assert!(held[0] == held[1] && held[0] > 0.5, "both blends follow the drag: {held:?}");
+    assert_eq!(steps, depth);
+    p.release();
+    assert_eq!(state(&p), (held, depth + 1));
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(state(&p), (own, depth));
+}
+
+/// Type and Ramp are enabled while the steps of one of the selected blends follow its spine, whichever blend was
+/// selected first.
+#[test]
+fn type_and_ramp_are_enabled_by_any_selected_blend_that_follows_its_spine() {
+    let (app, a, b) = two_blends(json!({"smooth": true}));
+    let mut p = Panel::new(app, show);
+    for (ids, on) in [(vec![a.0, b.0], true), (vec![b.0, a.0], true), (vec![b.0], false)] {
+        p.app().run("select.set", json!({"ids": ids})).unwrap();
+        p.frame();
+        assert_eq!(["Type:", "Ramp:"].map(|name| p.enabled(name)), [on; 2], "{ids:?}");
+    }
+}
+
+/// A key selected with Direct Selection counts as its blend: two keys of one blend show its spacing, and keys of two
+/// blends that differ are mixed.
+#[test]
+fn selected_keys_show_the_options_of_their_blends() {
+    use craft::ui::contract::Role;
+    let (app, a, b) = two_blends(json!({"spacing": "steps", "steps": 3}));
+    let keys = |id: NodeId| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Blend { children, .. } => [children[0].id.0, children[1].id.0],
+        k => panic!("not a blend: {k:?}"),
+    };
+    let ([a1, _], [b1, b2]) = (keys(a), keys(b));
+    let mut p = Panel::new(app, show);
+    for (ids, spacing) in [([b1, b2], "Specified Steps"), ([a1, b1], "Mixed")] {
+        p.app().run("select.set", json!({"ids": ids})).unwrap();
+        p.frame();
+        assert_eq!(p.value_role("Spacing:", Role::COMBO_BOX).as_deref(), Some(spacing));
     }
 }
 

@@ -33702,7 +33702,9 @@ selected and no `id`, the call sets the spacing, orientation, `rings` and `strok
 those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). OK in Object ›
 Blend › Make… runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Its Fill to Stroke as Rings check box runs it with `rings`
-and its Blend Stroke Edges check box with `strokeEdges`, and `object.blend.info` reports both. Blend Options sends only the spacing or orientation set in the dialog.
+and its Blend Stroke Edges check box with `strokeEdges`, and `object.blend.info` reports both. In the Blend panel, an
+option in which the selected blends differ is mixed, or blank in a number field, and a value set there goes to each of
+them. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
 Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and
