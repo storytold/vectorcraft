@@ -170,6 +170,7 @@ mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub mod find_replace_art;
+pub mod search_replace;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -289,8 +290,21 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 }
 
 impl CommandSpec {
+    /// Whether menus, controls and the command catalog offer the command, else why not: its [`Self::enabled`] check,
+    /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
+    /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
+    pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
+        (self.enabled)(s)?;
+        match self.id {
+            "object.ungroup" => object::can_ungroup_selection(s),
+            "object.clippingMask.release" => object::can_release_clipping_selection(s),
+            _ => Ok(()),
+        }
+    }
+
+    /// The command's metadata, enabled while it is [`Self::offered`].
     pub fn info(&self, s: &Session) -> CommandInfo {
-        let e = (self.enabled)(s);
+        let e = self.offered(s);
         let schema = self.schema.map(vectorcraft_apischema::ParamSchema::to_json);
         CommandInfo {
             id: self.id,
@@ -425,6 +439,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(select::specs());
         v.extend(globaledit::specs());
         v.extend(find_replace_art::specs());
+        v.extend(search_replace::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command

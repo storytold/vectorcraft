@@ -95,6 +95,7 @@ mod step_subjects;
 mod store;
 mod toolsettings;
 mod type_selection;
+mod unchanged_edits;
 mod undo_during_drag;
 mod units;
 mod unused_items;

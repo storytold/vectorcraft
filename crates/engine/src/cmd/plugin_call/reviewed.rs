@@ -208,6 +208,8 @@ pub(super) const ALLOWED: &[&str] = &[
     "edit.findNext",
     "edit.findReplace",
     "edit.replaceMatch",
+    "edit.search",
+    "edit.searchSelect",
     "effect.apply",
     "effect.deferredStatus",
     "effect.duplicate",

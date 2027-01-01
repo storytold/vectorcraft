@@ -4,6 +4,11 @@ use craft_geom::{Affine, FillRule, PathData, SubPath};
 use craft_pathops::{DEFAULT_PRECISION, Join, PathOpsError, try_area, try_normalize, try_offset_path};
 use vectorcraft_doc::Effect;
 
+pub(crate) mod kept;
+
+use kept::Made;
+pub(crate) use kept::Values;
+
 /// [`try_offset_path`] of the area that `rule` fills on the page. That function fills the closed
 /// subpaths by the non-zero rule and insets from every one of their edges. Where that isn't what
 /// shows, the outline of what `rule` fills is offset instead: under the even-odd rule, a hole can
@@ -13,13 +18,31 @@ use vectorcraft_doc::Effect;
 /// If offsetting the fill outline fails, this reports an incomplete effect when the evaluation
 /// requires whole effects.
 pub fn offset_filled(path: &PathData, rule: FillRule, delta: f64, join: Join, miter_limit: f64) -> Result<PathData, PathOpsError> {
+    noting_incomplete(make(path, Values { rule, delta, join, miter_limit }))
+}
+
+/// [`offset_filled`] for the live effect, which gets the latest results again without making them again.
+pub(crate) fn offset_filled_kept(path: &PathData, values: Values) -> Result<PathData, PathOpsError> {
+    noting_incomplete(kept::kept_or(path, values, || make(path, values)))
+}
+
+/// The path of `made`, reported as an incomplete effect when it isn't the offset of all that the path
+/// fills.
+fn noting_incomplete(made: Made) -> Result<PathData, PathOpsError> {
+    let (offset, whole) = made?;
+    if !whole {
+        crate::note_incomplete_effect();
+    }
+    Ok(offset)
+}
+
+/// The offset for [`offset_filled`] and a flag. The flag is false when the outline of what the rule
+/// fills was found but could not be offset, so the path was offset as it is.
+fn make(path: &PathData, Values { rule, delta, join, miter_limit }: Values) -> Made {
     // First, so that a path too complex to offset isn't swept for its outline.
     let offset = try_offset_path(path, delta, join, miter_limit)?;
-    let Some(outline) = fill_outline(path, rule, delta < 0.0) else { return Ok(offset) };
-    Ok(try_offset_path(&outline, delta, join, miter_limit).unwrap_or_else(|_| {
-        crate::note_incomplete_effect();
-        offset
-    }))
+    let Some(outline) = fill_outline(path, rule, delta < 0.0) else { return Ok((offset, true)) };
+    Ok(try_offset_path(&outline, delta, join, miter_limit).map_or((offset, false), |filled| (filled, true)))
 }
 
 /// The outline of what `rule` fills in `path`, with the open subpaths, when the non-zero rule fills

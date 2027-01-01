@@ -1,6 +1,6 @@
 //! VectorCraft desktop app.
 //!
-//! Usage: `vectorcraft [--control <port> [--automation-read-root <dir>]... [--automation-write-root <dir>]...]
+//! Usage: `vectorcraft [--control <port> --automation-read-root <dir>... --automation-write-root <dir>...]
 //! [--in-window-menus] [--new-instance] [--safe-mode] [--present-mode <mode>] [--frame-latency <frames>] [--] [files…]`,
 //! `vectorcraft --version`, `vectorcraft --help` (or `-h`)
 //!
@@ -19,9 +19,11 @@
 //! `--control-token <token>` (or `VECTORCRAFT_CONTROL_TOKEN`) or `--control-token-file <file>`
 //! (or `VECTORCRAFT_CONTROL_TOKEN_FILE`) sets the token each connection sends first.
 //! See `vectorcraft_ui_egui::control` for the methods. `--automation-read-root` and
-//! `--automation-write-root` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` / `_WRITE_ROOT`) confine the
-//! files its requests read and write (`vectorcraft_engine::file_access`); the person at the
-//! keyboard isn't confined.
+//! `--automation-write-root` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` / `_WRITE_ROOT`) name the
+//! folders its requests read and write (`vectorcraft_engine::file_access`). Without both, the app
+//! doesn't start with a control port, except without either while “Let agents use files outside
+//! their folders” is on (`vectorcraft_engine::session_files`). The person at the keyboard isn't
+//! confined.
 //!
 //! `--present-mode` and `--frame-latency` (or `VECTORCRAFT_PRESENT_MODE` / `_FRAME_LATENCY`) change
 //! how the window's frames reach the display (`presentation`).
@@ -111,7 +113,8 @@ use craft::window::policy::decide_for;
 use craft::window::restore::Store;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::file_access::{self, AutomationRoots};
+use vectorcraft_engine::file_access;
+use vectorcraft_engine::session_files::SessionFiles;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::{AppSettings, Services, VectorcraftApp};
@@ -410,14 +413,17 @@ Opens the VectorCraft desktop app with the given files.
 
 Options:
   --control <port>               Start the localhost JSON-lines control server on <port>
-                                 (or VECTORCRAFT_CONTROL_PORT)
+                                 (or VECTORCRAFT_CONTROL_PORT); needs both
+                                 --automation-read-root and --automation-write-root,
+                                 or neither while Preferences › AI Integrations lets
+                                 agents use files outside their folders
   --control-token <token>        The token control connections send first
                                  (or VECTORCRAFT_CONTROL_TOKEN)
   --control-token-file <file>    Read that token from <file>
                                  (or VECTORCRAFT_CONTROL_TOKEN_FILE)
-  --automation-read-root <dir>   Confine the files control requests read to <dir>
+  --automation-read-root <dir>   A folder control requests may open files from
                                  (may be given more than once)
-  --automation-write-root <dir>  Confine the files control requests write to <dir>
+  --automation-write-root <dir>  A folder control requests may save files to
                                  (may be given more than once)
   --in-window-menus              Keep the menus inside the window on macOS
                                  (or VECTORCRAFT_IN_WINDOW_MENUS=1)
@@ -770,17 +776,42 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
 /// The control channel's port, and the token's notice with the token itself.
 type ControlChannel = (Option<u16>, Option<(String, String)>);
 
-/// Port and token of the control channel, or the message to print. A nightly is started by the
-/// Launcher, never by an agent, so the channel and its inherited environment stay off: no token
-/// file is read and nothing listens.
-fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Result<ControlChannel, String> {
+/// Port and token of the control channel, and the files its requests may use when it has a port, or the message to print.
+/// A nightly is started by the Launcher, never by an agent, so the channel and its inherited environment stay off: no
+/// token file is read and nothing listens.
+fn control_channel(
+    control: &automation_args::ControlArg,
+    roots: &automation_args::AutomationArgs,
+    nightly: bool,
+) -> Result<(ControlChannel, Option<SessionFiles>), String> {
     if nightly {
         if control.options().port.is_some() || std::env::var_os("VECTORCRAFT_CONTROL_PORT").is_some() {
             eprintln!("vectorcraft: the control channel is off in a nightly build");
         }
-        return Ok((None, None));
+        return Ok(((None, None), None));
     }
-    token_of(&ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?)
+    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    // Before the token: a start that is refused creates no token file.
+    let files = options.port.map(|port| roots.files(port, agent_settings::any_file_is_on)).transpose()?;
+    Ok((token_of(&options)?, files))
+}
+
+/// The roots of control requests that may use `files` in `app`: for any file, those that end with `app`'s setting.
+fn control_roots(app: &VectorcraftApp, files: &SessionFiles) -> Arc<file_access::AutomationRoots> {
+    match files {
+        SessionFiles::Folders(roots) => Arc::clone(roots),
+        SessionFiles::Any => app.any_file_roots(),
+    }
+}
+
+/// Keeps what the control channel does in `app` to `files`; `None`: nothing listens.
+fn confine_control(app: &mut VectorcraftApp, files: Option<&SessionFiles>) {
+    let Some(roots) = files.map(|files| control_roots(app, files)) else { return };
+    // Everywhere the app doesn't say whose work it is (worker threads), the roots hold: unconfined is
+    // only what the person at the keyboard does.
+    file_access::confine_process(Arc::clone(&roots));
+    log::info!("control channel confined to the automation roots: {}", roots.describe());
+    app.set_automation_roots(Some(roots));
 }
 
 /// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
@@ -907,9 +938,8 @@ fn main() -> std::process::ExitCode {
             Ok(command_line) => command_line,
             Err(code) => return code,
         };
-    let automation_args::AutomationArgs { read_roots, write_roots, .. } = roots_args;
     // After the arguments: the flags and `--version` win over a bad environment value.
-    let (control_port, control_token) = control_channel(&control, nightly).unwrap_or_else(|message| {
+    let ((control_port, control_token), control_files) = control_channel(&control, &roots_args, nightly).unwrap_or_else(|message| {
         eprintln!("vectorcraft: {message}");
         std::process::exit(1)
     });
@@ -972,25 +1002,9 @@ fn main() -> std::process::ExitCode {
     }
     // Crash log entries that no earlier launch reported (`crash_notice`).
     let previous_crashes = crash_notice::at_launch(log_dir().filter(|_| prefs_enabled()).as_deref(), std::time::SystemTime::now());
-    // The roots confine the control channel: a bad one keeps the app from starting rather than
-    // leaving agents unconfined. Without a control port there is nothing to confine.
-    let roots = if control_port.is_none() {
-        if !read_roots.is_empty() || !write_roots.is_empty() {
-            log::warn!("--automation-read-root and --automation-write-root confine the control channel: ignored without --control");
-        }
-        None
-    } else {
-        let read: Vec<&std::path::Path> = read_roots.iter().map(std::path::PathBuf::as_path).collect();
-        let write: Vec<&std::path::Path> = write_roots.iter().map(std::path::PathBuf::as_path).collect();
-        match AutomationRoots::new(&read, &write) {
-            Ok(roots) => roots,
-            Err(e) => {
-                log::error!("{e}");
-                eprintln!("vectorcraft: {e}");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    };
+    if control_port.is_none() && !(roots_args.read_roots.is_empty() && roots_args.write_roots.is_empty()) {
+        log::warn!("--automation-read-root and --automation-write-root confine the control channel: ignored without --control");
+    }
     let (settings, settings_report) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
@@ -1402,13 +1416,6 @@ fn main() -> std::process::ExitCode {
                             log::info!("control channel: {listening:?}");
                             control_server = Some(listening);
                             app.set_control(rx);
-                            app.set_automation_roots(roots.clone());
-                            if let Some(roots) = &roots {
-                                // Everywhere the app doesn't say whose work it is (worker threads), the
-                                // roots hold: unconfined is only what the person at the keyboard does.
-                                file_access::confine_process(roots.clone());
-                                log::info!("control channel confined to the automation roots: {}", roots.describe());
-                            }
                         }
                         Err(e) => {
                             log::error!("no control channel on port {port}: {e}");
@@ -1422,6 +1429,8 @@ fn main() -> std::process::ExitCode {
                 {
                     app.set_agents(agents);
                 }
+                // After the agents: they hold the setting that allows any file.
+                confine_control(&mut app, control_server.as_ref().and(control_files.as_ref()));
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);

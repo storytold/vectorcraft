@@ -58,7 +58,7 @@ use crate::select::{
     MoveSnap, box_size_params, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, past_mark, rotate_zone, screen_offset, shown_box,
 };
 use crate::sidewidget::{self, SideDrag};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, ContinuedEnd, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The largest corner radius the Rounded Rectangle tool draws, points: the range of General ›
 /// Corner Radius, which the tool's radius is (its `prefs.list` spec), so ↑ and a Tool Options
@@ -849,6 +849,14 @@ impl Tool for ShapeTool {
     /// held for the next press is a gesture in progress.
     fn busy(&self) -> bool {
         self.start.is_some() || self.widget.is_some() || self.selection.is_some() || self.join.held().is_some()
+    }
+    /// The path end the line holds or joins.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if !self.can_join(cx) {
+            return None;
+        }
+        let drawn = self.start.filter(|_| self.began).map(|start| line_endpoints(start, self.last, self.mods.alt));
+        self.join.continued(cx, drawn)
     }
     /// A widget or selection drag takes the pointer; otherwise a press draws, unless it lands on a
     /// handle of the selection's box, its centre point or the rotate zone just outside its box's

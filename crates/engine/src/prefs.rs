@@ -38,14 +38,13 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
-/// Takes the spaces off both ends of the names of saved presets: the preset commands look a name up
-/// without them. Such a name gets a number when another preset has it already, in any case.
-pub(crate) fn trim_preset_names(presets: &mut [Value]) {
-    let names = presets.iter().filter_map(|preset| preset.get("name")?.as_str());
-    let mut taken: HashSet<String> = names.filter(|name| name.trim() == *name).map(folded_name).collect();
+/// Takes the spaces off both ends of `names`, the names of saved presets: the preset commands look a
+/// name up without them. Such a name gets a number when another preset has it already, in any case.
+pub(crate) fn trim_preset_names<'a>(names: impl Iterator<Item = &'a mut String>) {
+    let names: Vec<&mut String> = names.collect();
+    let mut taken: HashSet<String> = names.iter().map(|name| name.as_str()).filter(|name| name.trim() == *name).map(folded_name).collect();
     let mut next = HashMap::new();
-    for preset in presets {
-        let Some(Value::String(name)) = preset.get_mut("name") else { continue };
+    for name in names {
         let trimmed = name.trim();
         if trimmed == name.as_str() {
             continue;
@@ -63,7 +62,10 @@ where
     T: serde::de::DeserializeOwned,
 {
     let mut presets = <Vec<Value> as serde::Deserialize>::deserialize(saved)?;
-    trim_preset_names(&mut presets);
+    trim_preset_names(presets.iter_mut().filter_map(|preset| match preset.get_mut("name") {
+        Some(Value::String(name)) => Some(name),
+        _ => None,
+    }));
     presets.into_iter().map(|preset| serde_json::from_value(preset).map_err(serde::de::Error::custom)).collect()
 }
 
@@ -393,6 +395,10 @@ pub struct Prefs {
     /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
     /// outline and bounding box without anchor points.
     pub hide_anchors_with_selection_and_shape_tools: bool,
+    /// Selection & Anchor Display › Mark the First Anchor of Selected Paths (off by default): a ring around the first
+    /// anchor of each selected path, with every tool. While a tool draws on from an end of an open path, the ring marks
+    /// its other end even if the path is unselected.
+    pub mark_path_start: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -806,7 +812,11 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::cmd::pdfcmds::saved_presets")]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::cmd::pdfcmds::untagged_presets::serialize",
+        deserialize_with = "crate::cmd::pdfcmds::saved_presets"
+    )]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -1390,6 +1400,7 @@ impl Default for Prefs {
             highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: false,
             hide_anchors_with_selection_and_shape_tools: true,
+            mark_path_start: false,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,

@@ -607,24 +607,60 @@ fn both_characters_of_a_mirrored_pair_give_the_other() {
 }
 
 /// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
-/// that one draws it. Set left to right, it takes another font.
+/// that one draws it. Set left to right, it takes another font. The characters a font is said to lack follow
+/// the same rule.
 #[test]
 fn a_font_with_the_mirrored_bracket_draws_right_to_left_brackets() {
     let db = FontDb::with_font_dirs(vec![]);
     let font = crate::test_fonts::remapped_source_sans("One Bracket", "OneBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]).unwrap();
     assert_eq!(db.add_font(font), 1);
     let face = db.face("One Bracket", "Regular").unwrap();
-    let bracket = |text: &str, composer| {
+    let set = |text: &str, composer| {
         let style = CharStyle { font_family: "One Bracket".into(), font_style: "Regular".into(), ..CharStyle::default() };
         let mut object = TextObject::point(Point::ZERO, text, style);
         object.para.composer = composer;
-        let laid = layout(&db, &object);
+        object
+    };
+    let bracket = |text: &str, composer| {
+        let laid = layout(&db, &set(text, composer));
         let at = text.find(')').unwrap();
         laid.glyphs.iter().find(|g| g.byte == at).map(|g| (g.font_id, g.gid)).unwrap()
     };
     assert_eq!(bracket("א)", Composer::EveryLine), (face.id(), face.glyph_for('(')));
     assert_ne!(bracket("a)", Composer::EveryLine).0, face.id());
     assert_ne!(bracket("א)", Composer::StandardEveryLine).0, face.id());
+    let lacking = |text: &str, composer| undrawn_in_text(&set(text, composer), |st| db.style_face(st));
+    assert_eq!(lacking("א)", Composer::EveryLine), Vec::<char>::new());
+    assert_eq!(lacking("a)", Composer::EveryLine), [')']);
+    assert_eq!(lacking("א)", Composer::StandardEveryLine), [')']);
+    assert_eq!(lacking("א]", Composer::EveryLine), [']'], "the font has neither bracket of the pair");
+}
+
+/// The brackets drawn as the one that mirrors them are found with the direction of each paragraph and the
+/// Character Direction of each run. Type on a path takes the direction of its first paragraph throughout.
+#[test]
+fn mirrored_bytes_follow_paragraph_and_character_directions() {
+    use vectorcraft_doc::ParaStyle;
+    let mirrored = |t: &TextObject| {
+        let bytes = MirroredBytes::of(t);
+        t.plain_text().char_indices().filter(|&(at, c)| c == ')' && bytes.holds(at)).map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    let point = |text: &str| TextObject::point(Point::ZERO, text, CharStyle::default());
+    assert_eq!(mirrored(&point("a)")), Vec::<usize>::new());
+    // Alef takes two bytes. The bracket of the first line stays left to right.
+    assert_eq!(mirrored(&point("a)\nא)\nb)")), [5]);
+    let mut turned = point("a)\na)");
+    let rtl = ParaStyle { direction: Some(ParaDirection::RightToLeft), ..turned.para.clone() };
+    turned.set_paragraph_styles(vec![turned.para.clone(), rtl]);
+    assert_eq!(mirrored(&turned), [4]);
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((400.0, 0.0));
+    turned.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    assert_eq!(mirrored(&turned), Vec::<usize>::new());
+    let mut set_apart = point("a)");
+    set_apart.runs.push(TextRun::new(")", CharStyle { char_direction: Some(ParaDirection::RightToLeft), ..CharStyle::default() }));
+    assert_eq!(mirrored(&set_apart), [2]);
 }
 
 /// Paragraph Direction is a paragraph attribute: in one text object a right-to-left paragraph

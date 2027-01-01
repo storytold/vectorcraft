@@ -1291,6 +1291,48 @@ fn an_export_keeps_a_typed_extension_of_the_format_it_writes() {
     assert_eq!(last(&w), "/tmp/sel.pdf", "Export Selection takes its format from the typed name");
 }
 
+/// Save As suggests the whole name of a document without a file, less a file extension the app
+/// knows. A recovered document's name has none left to take off, and a folder in a title goes.
+#[test]
+fn save_as_suggests_every_part_of_a_name_with_a_dot() {
+    let rows = [
+        ("project.v2", false, "project.v2"),
+        ("art.png", false, "art"),
+        ("logo.svg", true, "logo.svg"),
+        ("a/project.v2", true, "project.v2"),
+        ("drafts/.svg", false, ".svg"),
+        ("drafts/..svg", false, "."),
+    ];
+    for (title, recovered, name) in rows {
+        let (mut app, picker, _) = saving_app();
+        let st = app.session.doc_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title = title.into();
+        if recovered {
+            st.mark_recovered();
+        }
+        let _ = app.run("file.saveAs", json!({}));
+        assert_eq!(suggested_name(&picker), Some(format!("{name}.vectorcraft")), "{title}, recovered: {recovered}");
+    }
+}
+
+/// Export As, Save for Web and Document Info suggest the same name for a document without a file as
+/// Save As does.
+#[test]
+fn exports_suggest_every_part_of_a_name_with_a_dot() {
+    for (title, stem) in [("project.v2", "project.v2"), ("art.png", "art")] {
+        for (cmd, params, end) in [
+            ("file.exportAs", json!({"format": "jpg"}), ".jpg"),
+            ("file.saveForWeb", json!({"format": "png24"}), ".png"),
+            ("docInfo.save", json!({}), " Info.txt"),
+        ] {
+            let (mut app, picker, _) = saving_app();
+            Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+            let _ = if cmd == "file.exportAs" { export_as(&mut app, params) } else { app.run(cmd, params) };
+            assert_eq!(suggested_name(&picker), Some(format!("{stem}{end}")), "{cmd} of {title}");
+        }
+    }
+}
+
 /// Save As in the document portal with PDF picked and the suggested `Untitled-1.vectorcraft` kept:
 /// the save panel opens again suggesting `Untitled-1.pdf` with PDF as the file type, and the PDF
 /// options and the write follow its answer.

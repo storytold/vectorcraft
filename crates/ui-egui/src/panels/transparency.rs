@@ -231,12 +231,13 @@ fn mask_row(
         row.thumb_target(if editing { ThumbTarget::Extra(0) } else { ThumbTarget::First })
     };
     let keys = [()];
-    List::<()>::new(tl!("Opacity mask thumbnails"))
-        .select(SelectMode::None)
-        .natural_height(true)
-        .enabled(object)
-        .show_items(ui, &keyed(&keys, |_| ()), &mut |_, _| row())
-        .events
+    let out = List::<()>::new(tl!("Opacity mask thumbnails")).select(SelectMode::None).natural_height(true).enabled(object).show_items(
+        ui,
+        &keyed(&keys, |_| ()),
+        &mut |_, _| row(),
+    );
+    crate::graphics::note_drawing(ui.ctx(), out.response.id);
+    out.events
 }
 
 /// Applies the edits of an Opacity field in percent to what [`super::transparency_target`] names: the art shows each

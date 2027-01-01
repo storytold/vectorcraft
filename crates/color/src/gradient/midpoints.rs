@@ -142,7 +142,14 @@ impl GradientStop {
     /// CMYK color in inks, as [`Gradient::with_ink_midpoints`] does), and the swatch the two link to,
     /// or one links to beside paper white, at the tint and process plates between theirs. With
     /// `keep_model`, the tint of an ink mixed from an RGB color is mixed from it ([`Self::source_between`]).
-    fn mixed_with(&self, next: &GradientStop, method: GradientMethod, (keep_model, gray_ink): (bool, bool), offset: f32, v: f32) -> GradientStop {
+    pub(super) fn mixed_with(
+        &self,
+        next: &GradientStop,
+        method: GradientMethod,
+        (keep_model, gray_ink): (bool, bool),
+        offset: f32,
+        v: f32,
+    ) -> GradientStop {
         let color: Color = match method {
             _ if self.color == next.color => self.color,
             GradientMethod::Classic if keep_model => {
