@@ -480,9 +480,9 @@ pub struct VectorcraftApp {
     /// Check Spelling's walk through the documents' type, while its dialog is open.
     pub(crate) spelling: Option<dialogs::check_spelling::SpellingWalk>,
     /// The Character Style Options dialog's live preview.
-    pub(crate) char_style_preview: dialogs::char_style_options::Preview,
+    pub(crate) char_style_preview: dialogs::preview::LivePreview,
     /// The Paragraph Style Options dialog's live preview.
-    pub(crate) para_style_preview: dialogs::char_style_options::Preview,
+    pub(crate) para_style_preview: dialogs::preview::LivePreview,
     /// The Justification dialog, while it is open.
     pub(crate) justification: Option<dialogs::justification::Open>,
     /// The Warichu Settings dialog, while it is open.

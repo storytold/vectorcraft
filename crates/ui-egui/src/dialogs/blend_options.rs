@@ -16,7 +16,7 @@
 use craft::behavior::IconId;
 use craft::ui::choice::Segmented;
 use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::dialog::dialog_id;
@@ -57,7 +57,6 @@ pub(crate) struct Open {
     document: (u64, u64),
     blends: Vec<NodeId>,
     preview: LivePreview,
-    preview_selection: Option<Weak<Selection>>,
 }
 
 impl Open {
@@ -74,21 +73,8 @@ impl Open {
         }
     }
 
-    fn selection_snapshot(app: &VectorcraftApp) -> Option<&Arc<Selection>> {
-        app.session.active().and_then(|st| st.interaction.as_ref().map(|it| &it.selection))
-    }
-
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        self.drawing_problem(app).is_none()
-            && self.preview_selection.as_ref().zip(Self::selection_snapshot(app)).is_some_and(|(source, current)| {
-                // An outside edit can rebase the marked preview onto a new selection snapshot.
-                source.as_ptr() == Arc::as_ptr(current) || app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog)
-            })
-    }
-
-    fn take_preview(&mut self) -> LivePreview {
-        self.preview_selection = None;
-        std::mem::take(&mut self.preview)
+        self.drawing_problem(app).is_none() && self.preview.owns(app)
     }
 
     fn later_selection<'a>(&self, app: &'a VectorcraftApp) -> Option<&'a Selection> {
@@ -100,7 +86,7 @@ impl Open {
     fn cancel_preview(&mut self, app: &mut VectorcraftApp) {
         if self.owns_preview(app) {
             let selection = self.later_selection(app).cloned();
-            self.take_preview().cancel(app);
+            std::mem::take(&mut self.preview).cancel(app);
             if let Some(selection) = selection {
                 let _ = app.session.select(|_, current| *current = selection);
             }
@@ -298,7 +284,6 @@ fn pump_make(app: &mut VectorcraftApp) {
             } else if !previewing {
                 open.shown = None;
             }
-            open.preview.keep_outside_edits(app);
         }
     }
     app.object_dialogs.blend_make = Some(open);
@@ -365,8 +350,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("no window".into());
     }
     if on_blend && let Some(document) = document {
-        app.object_dialogs.blend =
-            Some(Open { opening, document, blends: app.session.selected_blend_ids(), preview: LivePreview::default(), preview_selection: None });
+        app.object_dialogs.blend = Some(Open { opening, document, blends: app.session.selected_blend_ids(), preview: LivePreview::default() });
     }
     Ok(Value::Null)
 }
@@ -447,26 +431,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let state = app
         .dialogs()
         .and_then(|d| d.with(|host| host.get_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| (d.is_previewing(), params(d.fields())))));
-    let owns_preview = open.owns_preview(app);
     if let Some((previewing, p)) = state
         && open.drawing_problem(app).is_none()
-        && (!app.session.in_interaction() || owns_preview)
+        && (!app.session.in_interaction() || open.owns_preview(app))
     {
-        if !owns_preview {
-            open.take_preview();
-        } else if open.later_selection(app).is_some() {
+        if open.later_selection(app).is_some() {
             // The next preview must start from the user's current selection.
             open.cancel_preview(app);
         }
         // Only the blends that supplied the opening values can preview this draft.
         let on = previewing && open.selection_matches(app);
-        let ran = open.preview.run(app, on, PREVIEW_LABEL, CMD, &p).is_some();
-        open.preview.keep_outside_edits(app);
-        if !on {
-            open.preview_selection = None;
-        } else if ran {
-            open.preview_selection = Open::selection_snapshot(app).map(Arc::downgrade);
-        }
+        let _ = open.preview.run(app, on, PREVIEW_LABEL, CMD, &p);
     }
     app.object_dialogs.blend = Some(open);
 }
@@ -499,10 +474,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     if open.later_selection(app).is_some() {
         open.cancel_preview(app);
     }
-    let owned = open.owns_preview(app);
-    let preview = open.take_preview();
-    let preview = if owned { preview } else { LivePreview::default() };
-    preview.commit(app, CMD, p).map(|_| ()).inspect_err(|_| {
+    std::mem::take(&mut open.preview).commit(app, CMD, p).map(|_| ()).inspect_err(|_| {
         // The dialog stays open on the refusal and can start a new preview.
         app.object_dialogs.blend = Some(open);
     })

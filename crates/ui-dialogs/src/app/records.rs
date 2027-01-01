@@ -6,7 +6,7 @@ pub trait HostRecords {
     fn canvas_artboard_thumbs_mut(&mut self) -> &mut Option<crate::caches::ArtboardThumbsCache>;
 
     /// `char_style_preview` of the app, to change.
-    fn char_style_preview_mut(&mut self) -> &mut crate::char_style_options::Preview;
+    fn char_style_preview_mut(&mut self) -> &mut crate::preview::LivePreview;
 
     /// `balance` of the app, to change.
     fn color_dialogs_balance_mut(&mut self) -> &mut Option<crate::color_balance::Open>;
@@ -69,7 +69,7 @@ pub trait HostRecords {
     fn layers_filter_mut(&mut self) -> &mut craft::layers::ui::filter::LayerFilter;
 
     /// `para_style_preview` of the app, to change.
-    fn para_style_preview_mut(&mut self) -> &mut crate::char_style_options::Preview;
+    fn para_style_preview_mut(&mut self) -> &mut crate::preview::LivePreview;
 
     /// `recording` of the app.
     fn recording(&self) -> &Option<(usize, String, usize)>;

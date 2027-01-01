@@ -29,6 +29,23 @@ fn ok_makes_the_picked_color_the_color_guides_base() {
     assert_eq!(base(&app), "#2050a0", "an artboard's color leaves the base");
 }
 
+/// Opening a picker again rolls back the preview of the picker it replaces, and leaves another edit in progress.
+#[test]
+fn opening_a_picker_again_ends_only_its_own_preview() {
+    let (mut app, ctx) = app();
+    let original = fill_hex(&app);
+    app.run("ui.colorPicker", json!({})).unwrap();
+    set_hex(&mut app, &ctx, "#2050a0");
+    assert_eq!(fill_hex(&app), "#2050a0");
+    app.run("ui.colorPicker", json!({})).unwrap();
+    assert_eq!(fill_hex(&app), original, "the replaced picker's preview is rolled back");
+    assert!(!app.session.in_interaction());
+
+    app.begin_interaction("Other edit").unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    assert!(app.session.in_interaction(), "the other edit stays in progress");
+}
+
 /// The pipette's pick reaches the dialog, previews on the art, and Cancel restores the original.
 #[test]
 fn sampler_above_the_field_previews_and_cancel_restores_the_original() {

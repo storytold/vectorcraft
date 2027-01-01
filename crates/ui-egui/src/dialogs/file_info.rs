@@ -2,13 +2,15 @@
 //! copyright, with the created and modified dates.
 //!
 //! Fields: what `file.info` reports (and takes back) plus `__keyword`, the keyword being typed
-//! (OK keeps it too). OK files the fields for the app, which runs `file.info` with them: one undo
-//! step. On an error the dialog stays open and says why.
+//! (OK keeps it too). OK writes the edited fields over the document's current fields in one
+//! `file.info` undo step. Setting a field through automation counts as an edit even if the value
+//! stays the same. On an error the dialog stays open and says why.
 //!
 //! The ≡ menu at the top saves the fields as a metadata template (`file.info.saveTemplate`), imports
 //! one (`file.info.applyTemplate`, after a choice of how to merge it into the fields), lists the
-//! templates of the metadata templates folder and shows that folder. The dialog files what needs the
-//! session (listing, saving, merging, the folder) as requests that [`pump`] runs.
+//! templates of the metadata templates folder and shows that folder. Before merging a template,
+//! the dialog refreshes unedited fields from its document when that document is active.
+//! The dialog files requests for listing, saving, merging and showing the folder for [`pump`] to run.
 
 use std::path::PathBuf;
 
@@ -53,8 +55,7 @@ type Info = Map<String, Value>;
 
 /// Open File Info on the active document's.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let fields = app.session.execute("file.info", &json!({})).map_err(|e| e.to_string())?;
-    let fields = fields.as_object().cloned().ok_or("file.info gave no fields")?;
+    let fields = document_fields(app)?;
     let source = app.session.active().ok_or("no document")?;
     let document = (source.uid, source.reverts);
     let ok = |app: &mut VectorcraftApp, ((uid, generation), fields): &((u64, u64), Info)| {
@@ -62,10 +63,18 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         if source.reverts != *generation {
             return Err(tl!("Reopen File Info after reverting the drawing").into());
         }
-        app.run("file.info", Value::Object(fields.clone())).map(|_| ())
+        let mut filed = document_fields(app)?;
+        filed.extend(fields.clone());
+        app.run("file.info", Value::Object(filed)).map(|_| ())
     };
     crate::dialogs::host::open_held(app, FileInfoDialog::new(document, fields), ok).ok_or("no window")?;
     Ok(Value::Null)
+}
+
+/// The active document's File Info.
+fn document_fields(app: &mut VectorcraftApp) -> Result<Info, String> {
+    let fields = app.session.execute("file.info", &json!({})).map_err(|e| e.to_string())?;
+    fields.as_object().cloned().ok_or_else(|| "file.info gave no fields".into())
 }
 
 /// The keywords in `fields`.
@@ -246,6 +255,8 @@ pub(crate) struct FileInfoDialog {
     /// OK files its answer for the app instead of closing ([`HoldsOk::held_ok`]).
     hold: bool,
     value: Info,
+    /// The document's fields as the dialog last read them.
+    opened: Info,
     /// The keyword being typed that automation set; OK keeps it with the chips.
     keyword: String,
     /// The template waiting for a merge choice: `{path}` or `{name}`.
@@ -263,6 +274,7 @@ impl FileInfoDialog {
             document,
             open: true,
             hold: false,
+            opened: value.clone(),
             value,
             keyword: String::new(),
             import: None,
@@ -275,6 +287,11 @@ impl FileInfoDialog {
     /// The fields OK files: the form's, with the typed keyword kept.
     fn filed_fields(&self) -> Info {
         with_keywords(&self.value, &self.keyword)
+    }
+
+    /// The entries of `fields` that were edited in the dialog: those that differ from [`opened`](Self::opened).
+    fn edited(&self, fields: Info) -> Info {
+        fields.into_iter().filter(|(key, value)| self.opened.get(key) != Some(value)).collect()
     }
 
     /// The requests filed since the last call.
@@ -415,7 +432,8 @@ impl HoldsOk for FileInfoDialog {
     }
 
     fn take_ok(&mut self) -> Option<Self::Answer> {
-        self.held.take().map(|fields| (self.document, fields))
+        let fields = self.held.take()?;
+        Some((self.document, self.edited(fields)))
     }
 
     fn answer_ok(&mut self, answer: Result<(), Label>) {
@@ -512,7 +530,7 @@ impl StackDialog for FileInfoDialog {
         Some(Value::Object(fields))
     }
 
-    super::batch::sets_all_or_none!(value, keyword);
+    super::batch::sets_all_or_none!(value, keyword, opened);
 
     /// Sets a field of the form, or the keyword being typed. The dates are read only; `file.info` judges the values at OK.
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -526,6 +544,7 @@ impl StackDialog for FileInfoDialog {
         if matches!(field, "created" | "modified") {
             return Err(FieldRefusal::ReadOnly.message(field));
         }
+        self.opened.remove(field);
         self.value.insert(field.to_string(), value);
         Ok(())
     }
@@ -628,16 +647,24 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
     Ok(())
 }
 
-/// Merge the template `source` names into the dialog's fields as `mode` says.
+/// Merge the template `source` names into the dialog's fields as `mode` says. While the dialog's document is the active
+/// one, a field that was not edited first takes the value the document has now.
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
+    let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
+    if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
+        opened = document_fields(app)?;
+        fields = opened.clone();
+        fields.extend(d.edited(d.value.clone()));
+    }
     let mut p = Value::Object(source);
     p["mode"] = json!(mode);
     p["apply"] = json!(false);
-    p["base"] = Value::Object(d.filed_fields());
+    p["base"] = Value::Object(with_keywords(&fields, &d.keyword));
     let merged = app.session.execute("file.info.applyTemplate", &p).map_err(|e| e.to_string())?;
     for (k, v) in merged.as_object().into_iter().flatten() {
-        d.value.insert(k.clone(), v.clone());
+        fields.insert(k.clone(), v.clone());
     }
+    (d.opened, d.value) = (opened, fields);
     d.keyword.clear();
     d.import = None;
     Ok(())
@@ -720,15 +747,15 @@ mod tests {
         app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), field, value))
     }
 
-    /// A refused batch leaves out a field that the dialog did not have.
+    /// A refused batch restores the fields and their starting values.
     #[test]
     fn a_refused_batch_adds_no_field() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         app.run("ui.fileInfoDialog", json!({})).unwrap();
-        let before = with_dialog(&app, |d| d.value.clone()).unwrap();
-        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("note", json!("Draft")), ("created", json!("now"))]);
-        assert_eq!(with_dialog(&app, |d| d.value.clone()), Some(before));
+        let before = with_dialog(&app, |d| (d.value.clone(), d.opened.clone())).unwrap();
+        crate::dialogs::batch::refused_in::<FileInfoDialog>(&app, &[("author", json!("")), ("note", json!("Draft")), ("created", json!("now"))]);
+        assert_eq!(with_dialog(&app, |d| (d.value.clone(), d.opened.clone())), Some(before));
     }
 
     #[test]
@@ -876,6 +903,65 @@ mod tests {
         assert!(!press_ok(&mut app));
         assert!(matches!(held_state(&app), Some(HeldOk::Refused(_))), "{:?}", held_state(&app));
         assert!(with_dialog(&app, |_| ()).is_some());
+    }
+
+    /// OK writes the fields edited in the dialog. The others keep what the document got while it was open, and an OK
+    /// with no field edited changes nothing. A field that automation sets to the value it had already counts as edited.
+    #[test]
+    fn ok_keeps_fields_changed_in_the_document_while_the_dialog_was_open() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("file.info", json!({"title": "Card", "author": "Ada", "keywords": ["draft"]})).unwrap();
+        for (title, author) in [(Some("Poster"), "Grace"), (None, "Hedy")] {
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            if let Some(title) = title {
+                set(&app, "title", json!(title)).unwrap();
+            }
+            app.run("file.info", json!({"author": author, "keywords": ["print", author]})).unwrap();
+            let undo = app.session.active().unwrap().history.undo.len();
+            assert!(press_ok(&mut app), "{title:?}");
+            let st = app.session.active().unwrap();
+            assert_eq!((st.doc.info_title(), st.doc.metadata.author.as_str()), ("Poster", author), "{title:?}");
+            assert_eq!(st.doc.metadata.keywords, ["print", author], "{title:?}");
+            assert_eq!(st.history.undo.len(), undo + usize::from(title.is_some()), "{title:?}");
+        }
+
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        app.run("file.info", json!({"author": "Grace"})).unwrap();
+        set(&app, "author", json!("Hedy")).unwrap();
+        assert!(press_ok(&mut app));
+        assert_eq!(app.session.active().unwrap().doc.metadata.author, "Hedy", "setting the opening value replaces the command's value");
+    }
+
+    /// A template merges with the fields the document has when it is imported.
+    #[test]
+    fn a_template_import_uses_the_documents_current_fields() {
+        for (mode, template_fields, author, keywords) in [
+            ("replace", json!({"rating": 3}), "", json!([])),
+            ("keep", json!({"author": "Grace", "keywords": ["print"]}), "Grace", json!(["print"])),
+            ("append", json!({"author": "Grace", "keywords": ["print"]}), "Ada", json!(["poster", "print"])),
+        ] {
+            let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-merge");
+            let mut app = windowed();
+            app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": template_fields})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            app.run("file.info", json!({"author": "Ada", "keywords": ["poster"]})).unwrap();
+
+            with_dialog(&app, |d| {
+                super::wait_for_template(&mut d.import, "Studio".into());
+                assert!(super::choose_mode(&mut d.import_mode, mode), "{mode}: the merge mode is accepted");
+                super::ask_import(&mut d.templates, &d.import, d.import_mode);
+            })
+            .unwrap();
+            let ctx = app.ui_ctx.clone().unwrap_or_default();
+            super::pump(&mut app, &ctx);
+            assert!(press_ok(&mut app), "{mode}: OK writes the merged fields");
+            let metadata = &app.session.active().unwrap().doc.metadata;
+            assert_eq!(metadata.author, author, "{mode}: the merged author");
+            assert_eq!(json!(metadata.keywords), keywords, "{mode}: the merged keywords");
+        }
     }
 
     #[test]

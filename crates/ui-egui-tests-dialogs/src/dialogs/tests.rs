@@ -30,6 +30,54 @@ fn effect_preview_is_kept_as_one_undo_step() {
     assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
+/// A guide that a command from outside adds while a dialog previews is an undo step of its own. The dialog previews again
+/// over it, and Cancel takes only the dialog's preview away.
+#[test]
+fn a_guide_added_during_a_dialogs_preview_survives_its_cancel() {
+    let mut app = app();
+    let ctx = app.ui_ctx().clone().expect("a window app");
+    let square = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [square], "color": "#ff0000"})).unwrap();
+    let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "One\nTwo"})).unwrap()["id"].as_u64().unwrap();
+    app.run("charStyle.new", json!({"name": "Body", "attrs": {"size": 24.0}})).unwrap();
+    app.run("charStyle.apply", json!({"name": "Body", "id": text})).unwrap();
+    let previews = |app: &VectorcraftApp| {
+        app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|interaction| interaction.preview.is_some())
+    };
+    let gallery = json!([{"filter": "artistic.cutout", "visible": true, "params": {"levels": 3}}]);
+    for (art, command, params, field, value) in [
+        (square, "effect.dialog", json!({"effect": "distort.roughen"}), "preview", json!(true)),
+        (square, "effect.dialog", json!({"effect": "threeD.extrude"}), "preview", json!(true)),
+        (square, "ui.effectGalleryDialog", json!({}), "effects", gallery),
+        (square, "object.path.offsetPath", json!({}), "preview", json!(true)),
+        (square, "object.path.splitIntoGrid", json!({}), "preview", json!(true)),
+        (square, "ui.recolorDialog", json!({"colors": ["#00ff00"]}), "preview", json!(true)),
+        (text, "ui.bulletsAndNumbering", json!({}), "list", json!("bullet")),
+        (text, "ui.charStyleOptions", json!({"name": "Body"}), "size", json!(18)),
+    ] {
+        app.run("select.set", json!({"ids": [art]})).unwrap();
+        let state = app.session.doc().unwrap();
+        let (before, steps) = (state.doc.clone(), state.history.undo.len());
+        crate::menus::invoke(&mut app, command, params);
+        set(&mut app, field, value);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(previews(&app), "{command}: {}", app.ui.status);
+
+        app.run("guide.add", json!({"vertical": true, "pos": 33})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(previews(&app), "{command} previews again: {}", app.ui.status);
+
+        let id = top(&app).0;
+        assert!(app.dialogs().expect("a window app").with(|host| host.cancel_by_id(&ctx, id)), "{command}");
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(!is_open(&app) && !app.session.in_interaction(), "{command}");
+        let state = app.session.doc().unwrap();
+        assert_eq!((state.doc.ruler_guides().len(), state.history.undo.len()), (1, steps + 1), "{command}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.doc().unwrap().doc == before, "{command}: the preview left something behind");
+    }
+}
+
 /// Drop Shadow's Color as text the effect can't draw: the row refuses it as it is set, and the value put in the dialog
 /// directly is refused by the engine at OK, which keeps the dialog open, with Preview on or off, and leaves the
 /// document and the last effect as they were.

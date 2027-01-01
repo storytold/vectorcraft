@@ -85,25 +85,29 @@ pub(crate) fn unselected_if_asked(s: &mut Session, p: &Value, cmd: &str, run: im
     if switch_or(p, "select", true, cmd)? {
         return run(s);
     }
-    let (uid, mut before, doc_before) = {
+    let (uid, before, doc_before, selections) = {
         let st = s.doc()?;
-        (st.uid, st.selection.clone(), st.doc.clone())
+        (st.uid, st.selection.clone(), st.doc.clone(), st.selections)
     };
     let appearance_item = s.active_appearance_item.clone();
     let result = run(s)?;
     let menu = s.menu.clone();
     let st = s.document_mut(uid).ok_or(EngineError::NoDocument)?;
-    drop_reshaped_picks(&mut before, &doc_before, &st.doc);
-    let (objects, new_art) = (before.objects.clone(), before.new_art.clone());
-    before.prune(&st.doc);
-    crate::deselect_hidden(&menu, &st.doc, &mut before);
-    let made = std::mem::replace(&mut st.selection, before);
+    let mut kept = before.clone();
+    drop_reshaped_picks(&mut kept, &doc_before, &st.doc);
+    let (objects, new_art) = (kept.objects.clone(), kept.new_art.clone());
+    kept.prune(&st.doc);
+    crate::deselect_hidden(&menu, &st.doc, &mut kept);
+    let made = std::mem::replace(&mut st.selection, kept);
     st.protect_locked_artboards(&objects, &new_art, None);
     st.filter_restored_selection();
     if st.selection != made {
         st.selection_record = None;
         st.revision += 1;
         st.selections = st.selections.wrapping_add(1);
+    }
+    if st.selection == before {
+        st.selections = selections;
     }
     s.active_appearance_item = appearance_item;
     Ok(result)

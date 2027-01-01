@@ -900,7 +900,6 @@ fn change_case_from_the_menu_keeps_the_selection_after_a_dialog_preview_reflows_
     app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": 2}));
     let mut preview = crate::dialogs::preview::LivePreview::default();
     preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
-    preview.keep_outside_edits(&mut app);
     let (frame, start, _) = crate::panels::character::text_editing_shown(&app).unwrap();
     assert_eq!(frame, vectorcraft_doc::NodeId(b));
     assert!(start > 1);

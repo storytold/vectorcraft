@@ -445,8 +445,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if app.session.active().is_some_and(|st| (st.uid, st.reverts) == document) {
             // `run` reports a refused preview in the status bar itself.
             let _ = preview.run(app, on, STEP, CMD, &params);
-            // A command from outside the dialog stays a step of its own under the preview.
-            preview.keep_outside_edits(app);
             app.object_dialogs.rearrange = preview;
         }
         return;

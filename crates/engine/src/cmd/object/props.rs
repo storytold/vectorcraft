@@ -64,7 +64,7 @@ pub(super) fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.iter().all(|id| d.node(*id).is_some_and(has_values)) && !stores() {
         // Hidden or locked objects can't stay selected.
         if hides {
-            s.select(|d, sel| sel.deselect_uneditable(d))?;
+            s.deselect_uneditable()?;
         }
         return ok();
     }

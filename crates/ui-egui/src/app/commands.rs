@@ -731,6 +731,7 @@ impl VectorcraftApp {
         panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
+        crate::prefs_dialog::follow(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
         }

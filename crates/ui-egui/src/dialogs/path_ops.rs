@@ -3,8 +3,6 @@
 //! Every dialog is a held parameter dialog: its OK is the closure given to `open_held`, a refusal keeps it open with
 //! the reason, and [`pump`] only runs the live preview of the kinds that have one.
 
-use std::sync::{Arc, Weak};
-
 // PLAN: the framework import paths below are assumed from the contract rows (craft-ui-patterns re-exports contract and
 // runtime; the form-dialog items live under `patterns::form_dialogs`; `Field` and `NumberField` under craft-ui-widgets).
 use craft::behavior::ColumnWidth;
@@ -22,7 +20,7 @@ use craft::ui::text::{NumberField, NumberOutput, StepArrows};
 use craft::ui::value_drag::SliderScale;
 use craft_geom::PathData;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::form;
 // PLAN: assumed `LivePreview` is exported by `dialogs::form` (wg.A20, widgets-w11).
@@ -120,8 +118,6 @@ pub(crate) struct Open {
     document: u64,
     reverts: u64,
     preview: LivePreview,
-    /// A distinct selection snapshot identifies the interaction that ran this preview.
-    preview_selection: Option<Weak<Selection>>,
     /// The params the preview last answered for.
     last: Value,
     /// Simplify: the paths the preview ran on.
@@ -136,36 +132,16 @@ pub(crate) struct SplitOpen {
     document: u64,
     reverts: u64,
     preview: LivePreview,
-    /// An interaction allocates its own selection snapshot, even when the selected objects did not change.
-    preview_selection: Option<Weak<Selection>>,
 }
 
 impl SplitOpen {
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        let Some(selection) = &self.preview_selection else { return false };
-        app.session.active().is_some_and(|state| {
-            state.uid == self.document
-                && state.reverts == self.reverts
-                && state.interaction.as_ref().is_some_and(|interaction| selection.as_ptr() == Arc::as_ptr(&interaction.selection))
-        })
-    }
-
     fn update_preview(&mut self, app: &mut VectorcraftApp, on: bool, fields: &DialogFields) {
         let Some(state) = app.session.active().filter(|state| state.uid == self.document && state.reverts == self.reverts) else { return };
-        if !self.owns_preview(app) {
-            self.preview = LivePreview::default();
-            self.preview_selection = None;
-            if state.interaction.is_some() {
-                return;
-            }
+        if state.interaction.is_some() && !self.preview.owns(app) {
+            return;
         }
-        let params = split_params(fields);
-        let ran = self.preview.run(app, on, tl!("Split Into Grid"), SPLIT_COMMAND, &params).is_some();
-        if !on {
-            self.preview_selection = None;
-        } else if ran {
-            self.preview_selection = app.session.active().and_then(|state| state.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
-        }
+        // The preview reports a refusal in the status bar itself.
+        let _ = self.preview.run(app, on, tl!("Split Into Grid"), SPLIT_COMMAND, &split_params(fields));
     }
 
     fn confirm(&mut self, app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
@@ -175,17 +151,10 @@ impl SplitOpen {
         if state.reverts != self.reverts {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
-        if app.session.in_interaction() && !self.owns_preview(app) {
+        if app.session.in_interaction() && !self.preview.owns(app) {
             return Err(tl!("Finish the active edit before applying Split Into Grid.").to_owned());
         }
-        self.preview_selection = None;
         std::mem::take(&mut self.preview).commit(app, SPLIT_COMMAND, split_params(fields)).map(drop)
-    }
-
-    fn cancel(self, app: &mut VectorcraftApp) {
-        if self.owns_preview(app) {
-            self.preview.cancel(app);
-        }
     }
 }
 
@@ -414,21 +383,6 @@ fn take_open(app: &mut VectorcraftApp, op: PathOp) -> Option<Open> {
 }
 
 impl Open {
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        let Some(selection) = &self.preview_selection else { return false };
-        app.session.active().is_some_and(|state| {
-            state.uid == self.document
-                && state.reverts == self.reverts
-                && state.interaction.as_ref().is_some_and(|interaction| selection.as_ptr() == Arc::as_ptr(&interaction.selection))
-        })
-    }
-
-    fn cancel(self, app: &mut VectorcraftApp) {
-        if self.owns_preview(app) {
-            self.preview.cancel(app);
-        }
-    }
-
     fn commit(&mut self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<(), String> {
         let Some(state) = app.session.active().filter(|state| state.uid == self.document) else {
             return Err(tl!("Return to the document where this dialog opened.").to_owned());
@@ -436,10 +390,9 @@ impl Open {
         if state.reverts != self.reverts {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
-        if app.session.in_interaction() && !self.owns_preview(app) {
+        if app.session.in_interaction() && !self.preview.owns(app) {
             return Err(tl!("Finish the active edit before confirming.").to_owned());
         }
-        self.preview_selection = None;
         self.last = Value::Null;
         self.original.clear();
         self.shown = false;
@@ -534,7 +487,7 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
         Ok(())
     };
     if let Some(old) = take_open(app, op) {
-        old.cancel(app);
+        old.preview.cancel(app);
     }
     let reverts = app.session.active().map_or(0, |state| state.reverts);
     let id = if op.previews() {
@@ -547,7 +500,7 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
                 return;
             }
             if let Some(record) = take_open(app, op) {
-                record.cancel(app);
+                record.preview.cancel(app);
             }
         });
         open_held_with(app, dialog, ok, HeldOptions { parent: None, cancel: Some(cancel) })
@@ -562,7 +515,6 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
                 document,
                 reverts,
                 preview: LivePreview::default(),
-                preview_selection: None,
                 last: Value::Null,
                 original: vec![],
                 shown: false,
@@ -596,10 +548,10 @@ pub(crate) fn open_split(app: &mut VectorcraftApp) {
         record.confirm(app, &result.fields).inspect_err(|_| app.object_dialogs.split = Some(record))
     };
     if let Some(old) = app.object_dialogs.split.take() {
-        old.cancel(app);
+        old.preview.cancel(app);
     }
     match open_held(app, dialog, ok) {
-        Some(id) => app.object_dialogs.split = Some(SplitOpen { id, document, reverts, preview: LivePreview::default(), preview_selection: None }),
+        Some(id) => app.object_dialogs.split = Some(SplitOpen { id, document, reverts, preview: LivePreview::default() }),
         None => app.status("There is no window to show the dialog in."),
     }
 }
@@ -623,7 +575,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             split.update_preview(app, on, &fields);
             app.object_dialogs.split = Some(split);
         } else {
-            split.cancel(app);
+            split.preview.cancel(app);
         }
     }
 }
@@ -631,9 +583,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 fn step(app: &mut VectorcraftApp, r: &mut Open) {
     let Some((on, fields)) = dialog_state(app, r.id) else { return };
     let Some(state) = app.session.active().filter(|state| state.uid == r.document && state.reverts == r.reverts) else { return };
-    if !r.owns_preview(app) {
+    if !r.preview.owns(app) {
         r.preview = LivePreview::default();
-        r.preview_selection = None;
         r.last = Value::Null;
         r.original.clear();
         r.shown = false;
@@ -648,11 +599,13 @@ fn step(app: &mut VectorcraftApp, r: &mut Open) {
     }
     if !on {
         r.last = Value::Null;
-        r.preview_selection = None;
     }
     let mut counts = stale.then_some(None);
     if let Some(answer) = r.preview.run(app, on, r.op.title(), cmd, &params) {
-        r.preview_selection = app.session.active().and_then(|state| state.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
+        // The same values run again after an edit from outside the dialog, which can leave them nothing to work on.
+        r.last = Value::Null;
+        r.original.clear();
+        counts = Some(None);
         if let Ok(answer) = answer {
             r.last = params;
             if r.op == PathOp::Simplify {
@@ -679,7 +632,7 @@ fn step(app: &mut VectorcraftApp, r: &mut Open) {
 /// on, with its id, as it was before the preview (from the interaction's snapshot). Empty
 /// otherwise.
 pub(crate) fn original_paths(app: &VectorcraftApp) -> Vec<(NodeId, &PathData)> {
-    let Some(r) = app.object_dialogs.path.iter().find(|r| r.op == PathOp::Simplify && r.shown && r.owns_preview(app)) else { return vec![] };
+    let Some(r) = app.object_dialogs.path.iter().find(|r| r.op == PathOp::Simplify && r.shown && r.preview.owns(app)) else { return vec![] };
     let Some(it) = app.session.active().and_then(|st| st.interaction.as_ref()) else { return vec![] };
     r.original
         .iter()
@@ -1096,6 +1049,30 @@ mod preview_document_tests {
         assert!(original_paths(&app).is_empty(), "Show Original leaves the other drawing's canvas alone");
         assert!(cancel(&mut app));
         assert!(app.session.in_interaction(), "Cancel leaves the other drawing's edit in progress");
+    }
+
+    /// A path locked from outside while Simplify previews on it stays locked, and the dialog, with no path left to
+    /// simplify, drops its outline and its anchor counts.
+    #[test]
+    fn simplify_options_drop_the_outline_and_counts_of_a_path_locked_during_the_preview() {
+        let (mut app, id) = drawings();
+        more_options(&mut app);
+        set(&mut app, "showOriginal", json!(true));
+        set(&mut app, "preview", json!(true));
+        frame(&mut app, vec![]);
+        let dialog = app.object_dialogs.path[0].id;
+        let shown = |app: &VectorcraftApp| (original_paths(app).len(), dialog_state(app, dialog).unwrap().1.contains(COUNTS));
+        assert_eq!(shown(&app), (1, true));
+        let undo = app.session.doc().unwrap().history.undo.len();
+
+        app.run("object.setProps", json!({"ids": [id.0], "locked": true})).unwrap();
+        frame(&mut app, vec![]);
+
+        assert_eq!(shown(&app), (0, false));
+        assert!(cancel(&mut app));
+        let state = app.session.doc().unwrap();
+        assert!(state.doc.node(id).unwrap().locked);
+        assert_eq!(state.history.undo.len(), undo + 1);
     }
 }
 

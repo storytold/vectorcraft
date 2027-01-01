@@ -10,7 +10,8 @@
 //! either row, the menu of a font or set renames or deletes it. Show Sample draws a
 //! sample of the font picked with lines that mark its metrics ([`sample`]). Nothing changes in the
 //! document until OK, which runs `type.compositeFonts.set` with every font as one undo step; Cancel
-//! leaves them as they were.
+//! leaves them as they were. OK is refused once the document's composite fonts changed while the
+//! dialog was open.
 //!
 //! Fields: `fonts` (the composite fonts as `type.compositeFonts.set` takes them), `selected` (the
 //! index of the one picked), `name` (its name as typed) and `units` (`percent` or `q`, the display mode); `custom` (whether the custom character
@@ -85,6 +86,9 @@ pub const KIND: &str = "compositeFonts";
 
 /// The command OK runs, and the menu item's.
 pub const COMMAND: &str = "type.compositeFonts.set";
+
+/// Why OK is refused after the document's composite fonts changed while the dialog was open.
+const FONTS_CHANGED: &str = tl_later!("The document's composite fonts changed. Reopen this dialog to continue.");
 
 /// The command that reads the fonts of a file without adding them to the document.
 const IMPORT: &str = "type.compositeFonts.import";
@@ -355,7 +359,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let document = app.session.active().ok_or("no document open")?;
     app.dialogs().ok_or("no window to show the dialog in")?;
-    let dialog = CompositeFontsDialog::new((document.uid, document.reverts), document.doc.composite_fonts.to_vec(), crate::font_menu::hold(app));
+    let opened = document.doc.composite_fonts.clone();
+    let dialog = CompositeFontsDialog::new((document.uid, document.reverts), opened.to_vec(), crate::font_menu::hold(app));
     let (store, cancelled) = (dialog.hold.clone(), dialog.hold.clone());
     context.data_mut(|data| data.insert_temp(preference_key, dialog.hold.clone()));
     super::host::open_held_with(
@@ -364,12 +369,13 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         move |app, (document, fonts)| {
             store.flush(app);
             match app.session.active().filter(|active| active.uid == document.0) {
-                Some(active) if active.reverts == document.1 => {
+                Some(active) if active.reverts != document.1 => Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
+                Some(active) if active.doc.composite_fonts != opened => Err(tl!(FONTS_CHANGED).to_owned()),
+                Some(_) => {
                     app.run(COMMAND, json!({ "fonts": fonts }))?;
                     store.record_recents(app, fonts);
                     Ok(())
                 }
-                Some(_) => Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
                 None => Err(tl!("Composite Fonts can only change the document where it was opened.").to_owned()),
             }
         },

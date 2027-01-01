@@ -703,7 +703,7 @@ impl Session {
                 _ => false,
             });
             if !restored {
-                let keep_paints = self.restoring_selection && run_params[cmd::fileio::KEEP_NEW_ART_PAINTS] == true;
+                let keep_paints = self.replaying && run_params[cmd::fileio::KEEP_NEW_ART_PAINTS] == true;
                 if keep_paints {
                     self.note_defaults_only();
                 }

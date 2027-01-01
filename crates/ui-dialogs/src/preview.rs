@@ -1,5 +1,6 @@
 //! The live preview of a dialog that previews its command on the canvas: the dialog's values run as one interaction
-//! that Cancel rolls back and OK keeps as one undo step.
+//! that Cancel rolls back and OK keeps as one undo step. A command from outside the dialog (an agent, a script, another
+//! panel) runs as an undo step of its own beneath the preview, so the next preview, OK and Cancel keep its edit.
 
 use std::sync::{Arc, Weak};
 
@@ -15,20 +16,19 @@ pub struct LivePreview {
     previewed: Option<(String, Value)>,
     /// The last preview ran without an error, so its result is on show.
     shown: bool,
-    /// The baseline revision the last preview ran on. An edit to it or a change to the owner's selection snapshot
+    /// The baseline revision the last preview ran on. An edit to it or a change to the interaction's selection snapshot
     /// reruns the preview, including one that failed. Save dates leave the baseline revision alone.
     baseline_revision: Option<u64>,
     owner: Option<Owner>,
 }
 
-/// The interaction a preview ran in: its document's `uid` and `reverts`, and the selection snapshot the interaction
-/// began with, which no other interaction shares. A marked interaction ([`LivePreview::keep_outside_edits`]) is
-/// known by its mark instead, since a command from outside the dialog can give it a new selection.
+/// The interaction a preview ran in: its document's `uid` and `reverts`, its id, and the selection snapshot it started
+/// the preview from, which a command from outside the dialog can replace.
 #[derive(Clone)]
 struct Owner {
     document: (u64, u64),
+    interaction: u64,
     selection: Weak<Selection>,
-    marked: bool,
     /// What the interaction previewed after this preview ran: nothing when it failed.
     preview: Option<Box<(String, Value)>>,
 }
@@ -41,8 +41,8 @@ impl LivePreview {
         app.session().active().is_some_and(|state| {
             (state.uid, state.reverts) == owner.document
                 && state.interaction.as_ref().is_some_and(|interaction| {
-                    interaction.dialog_preview
-                        && (owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog))
+                    interaction.id == owner.interaction
+                        && interaction.dialog_preview
                         && (interaction.preview.is_none() || interaction.preview.as_ref() == owner.preview.as_deref())
                 })
         })
@@ -77,6 +77,7 @@ impl LivePreview {
         }
         if let Some(interaction) = app.session_mut().active_mut().and_then(|state| state.interaction.as_mut()) {
             interaction.dialog_preview = true;
+            interaction.dialog = true;
         }
         let answer = match app.preview_on_opening_artboard(cmd, params) {
             Ok(v) => Ok(v),
@@ -95,8 +96,8 @@ impl LivePreview {
             self.baseline_revision = Some(interaction.revision);
             Some(Owner {
                 document: (state.uid, state.reverts),
+                interaction: interaction.id,
                 selection: Arc::downgrade(&interaction.selection),
-                marked: interaction.dialog,
                 preview: interaction.preview.clone().map(Box::new),
             })
         });
@@ -192,18 +193,6 @@ impl LivePreview {
     pub fn commit_selection(self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
         self.cancel(app);
         Self::default().commit(app, cmd, params)
-    }
-
-    /// Has a command from outside the dialog (a panel's Delete) run as an undo step of its own while this preview
-    /// shows, so that the next preview, OK and Cancel keep its edit.
-    pub fn keep_outside_edits(&mut self, app: &mut VectorcraftApp) {
-        if self.owns(app)
-            && let Some(interaction) = app.session_mut().active_mut().and_then(|state| state.interaction.as_mut())
-            && let Some(owner) = &mut self.owner
-        {
-            interaction.dialog = true;
-            owner.marked = true;
-        }
     }
 
     /// Cancel: ends this preview's interaction, rolling back what it shows, after a preview that showed or failed. Any

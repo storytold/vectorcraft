@@ -210,6 +210,33 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
 /// `appTitleBar`.
 pub(crate) const TITLE_BAR_CHOICE: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
 
+/// The values an open window last read from the app.
+struct Seen {
+    prefs: Prefs,
+    /// Units ▸ General and the UI-only rows, as [`other_rows`] gives them.
+    others: [(&'static str, Value); 4],
+}
+
+impl Seen {
+    /// What a window without a pending units reset shows of `app`.
+    fn now(app: &VectorcraftApp) -> Self {
+        Self { prefs: app.session.prefs.clone(), others: other_rows(app, false) }
+    }
+}
+
+/// The rows that don't show their preference, or have none: Units ▸ General as the units of the open document (as the
+/// preference where none is open, or with `units_preference`), and the UI-only rows ([`UI_FIELDS`]).
+fn other_rows(app: &VectorcraftApp, units_preference: bool) -> [(&'static str, Value); 4] {
+    let document = app.session.active().filter(|_| !units_preference);
+    let units = document.map_or_else(|| json!(app.session.prefs.units_general), |st| json!(st.doc.units.key()));
+    [
+        ("unitsGeneral", units),
+        ("__smartGuides", json!(options::shared_switch(&app.ui, "smartGuides"))),
+        ("__snapToGrid", json!(options::shared_switch(&app.ui, "snapToGrid"))),
+        ("__taskBar", json!(app.ui.task_bar)),
+    ]
+}
+
 /// The open Preferences window: the framework's page state, the draft being edited and the dialogs it opened.
 pub struct PrefsWindow {
     state: PreferencesState,
@@ -224,6 +251,8 @@ pub struct PrefsWindow {
     /// Each row's value as the window last read it from the preferences, the document or the UI state. For a group
     /// with staged edits after an options dialog applies, this can hold just the group's applied fields.
     source: SettingsDraft,
+    /// What [`PrefsWindow::follow`] compares the app with.
+    seen: Seen,
     /// The Units ▸ General value Reset Preferences put in the draft, while it is still the row's value: OK then
     /// leaves the open document's units alone.
     reset_units: Option<String>,
@@ -409,6 +438,34 @@ impl PrefsWindow {
         }
     }
 
+    /// Shows what changed outside the window since it last read the app, however it changed: the preferences, the open
+    /// document's units and the UI-only rows. A row edited in the window keeps the edit. After a reset or an import,
+    /// Units ▸ General shows the preference.
+    fn follow(&mut self, app: &VectorcraftApp) {
+        let prefs = &app.session.prefs;
+        let others = other_rows(app, self.reset_units.is_some());
+        if self.seen.prefs == *prefs && self.seen.others == others {
+            return;
+        }
+        let before = std::mem::replace(&mut self.seen, Seen { prefs: prefs.clone(), others: others.clone() });
+        let (saved, now) = (before.prefs.to_json(), prefs.to_json());
+        for (key, value) in now.as_object().into_iter().flatten() {
+            if key != "unitsGeneral" && saved.get(key) != Some(value) && self.draft.get::<Value>(key).is_some() {
+                self.read_external(key, value);
+            }
+        }
+        for ((key, value), (_, seen)) in others.iter().zip(&before.others) {
+            if value != seen {
+                self.read_external(key, value);
+            }
+        }
+        // The unit a reset or an import put in the row, as the row shows it now.
+        if self.reset_units.is_some() && !self.explicitly_edited("unitsGeneral") {
+            self.reset_units = self.draft.get::<String>("unitsGeneral");
+        }
+        self.sync_strings();
+    }
+
     /// Sets the row `key` in the window, as the user or a reset does.
     fn set_row(&mut self, key: &str, value: &Value) {
         self.draft.set(key, value);
@@ -504,7 +561,8 @@ pub(crate) fn switches() -> impl Iterator<Item = (&'static PrefSpec, &'static st
 
 /// Opens the window on `category` (matched ignoring case; General when it names none). OK writes only the rows
 /// changed in the window: a setting changed some other way while it is open (a command, a panel menu, a script)
-/// keeps its new value. A setting that a held key inverts goes back first, so the window shows its own value.
+/// keeps its new value, which the window shows ([`PrefsWindow::follow`]). A setting that a held key inverts goes back
+/// first, so the window shows its own value.
 pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     crate::shortcuts::end_held_switches(app);
     crate::original_editor::open(app);
@@ -519,16 +577,14 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     if saved_delay.is_some() {
         fields.insert("keyHoldDelay".into(), json!(app.session.prefs.key_hold_delay()));
     }
-    // Units ▸ General shows (and OK sets) the open document's units.
-    if let Some(st) = app.session.active() {
-        fields.insert("unitsGeneral".into(), json!(st.doc.units.key()));
-    }
     for (k, v) in &fields {
         draft.set(k, v);
     }
-    draft.set("__smartGuides", &options::shared_switch(&app.ui, "smartGuides"));
-    draft.set("__snapToGrid", &options::shared_switch(&app.ui, "snapToGrid"));
-    draft.set("__taskBar", &app.ui.task_bar);
+    // Units ▸ General shows (and OK sets) the open document's units.
+    let seen = Seen::now(app);
+    for (k, v) in &seen.others {
+        draft.set(k, v);
+    }
     if let Some(agents) = agent_settings(app) {
         draft.set(model::AGENTS_KEY, &agents);
     }
@@ -543,6 +599,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         state: PreferencesState::default(),
         opened: draft.clone(),
         source,
+        seen,
         draft,
         automatic_threads: controls::automatic_threads(),
         render_threads_before_toggle: None,
@@ -627,15 +684,11 @@ fn locate(app: &mut VectorcraftApp, key: &str, pick: fn(&mut PreferencesState, &
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
+    // First, so a folder read from the preferences does not count as one the pass sets.
+    w.follow(app);
     let automated = app.automation_is_acting();
     w.automated |= automated;
     w.folders_before_pass = automated.then(|| w.folder_values());
-    // Length fields parse bare numbers using this row. Keep it current unless it was edited here.
-    let key = "numbersWithoutUnitsArePoints";
-    let points = app.session.prefs.numbers_without_units_are_points;
-    if w.source.get::<bool>(key) != Some(points) {
-        w.read_external(key, &json!(points));
-    }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     w.searching = !w.state.search.trim().is_empty();
@@ -707,26 +760,23 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) {
     }
 }
 
-/// Shows `value`, which a command just saved as the preference `key`, in the row of the open window. A row the user
-/// has edited there keeps the edit.
-pub(crate) fn show_saved(app: &mut VectorcraftApp, key: &str, value: &Value) {
-    if let Some(w) = app.prefs.as_mut() {
-        w.read_external(key, value);
-        w.sync_strings();
+/// Shows in the open window what changed outside it: after each command ([`VectorcraftApp::run`]), so its rows are
+/// current before the next pass. A row edited there keeps the edit.
+pub(crate) fn follow(app: &mut VectorcraftApp) {
+    if let Some(mut w) = app.prefs.take() {
+        w.follow(app);
+        app.prefs = Some(w);
     }
 }
 
-/// Sets the preferences in `values` together, which a tool's settings dialog changed, has the host write the preferences
-/// file now and shows them in the open window. A refused value sets none of them.
+/// Sets the preferences in `values` together, which a tool's settings dialog changed, and has the host write the
+/// preferences file now. A refused value sets none of them.
 pub(crate) fn save(app: &mut VectorcraftApp, values: Map<String, Value>) -> Result<(), String> {
     if values.is_empty() {
         return Ok(());
     }
     app.run("prefs.set", json!({ "values": values }))?;
     snapshot(app);
-    for (key, value) in &values {
-        show_saved(app, key, value);
-    }
     app.prefs_changed = true;
     Ok(())
 }
@@ -1022,9 +1072,6 @@ pub(crate) fn imported(app: &mut VectorcraftApp, touch_workspace: bool) {
 pub(crate) fn set_by_command(app: &mut VectorcraftApp, key: &str, on: bool) -> Result<(), String> {
     app.run("prefs.set", json!({ "key": key, "value": on }))?;
     snapshot(app);
-    if let Some(w) = app.prefs.as_mut() {
-        w.read_external(key, &json!(on));
-    }
     Ok(())
 }
 

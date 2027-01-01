@@ -232,9 +232,8 @@ fn accept(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> 
     match preview.commit(app, cmd, p) {
         Ok(_) => Ok(()),
         Err(e) => {
-            // The attempt ended the preview; the next pass starts a new one over the same values. Nothing to undo
-            // when no interaction was open, so the answer is not needed.
-            let _ = app.session.cancel_interaction();
+            // The attempt ended the preview; the next pass starts a new one over the same values. Another edit in
+            // progress that refused OK stays.
             app.effect_dialogs.envelope = Some(Open { id, kind, document, preview: LivePreview::default(), generation });
             Err(e)
         }
@@ -703,6 +702,54 @@ mod tests {
         app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
         dismiss(&mut app, id);
         assert!(app.session.in_interaction(), "the other drawing's edit stays active");
+    }
+
+    #[test]
+    fn a_refused_ok_keeps_another_edit_in_progress() {
+        let (mut app, _) = app_with_rect();
+        app.session.begin_interaction("Another edit").unwrap();
+        app.session.preview("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
+        let edited = envelope(&app);
+        open(&mut app, MAKE_WARP).unwrap();
+        let id = dialog(&app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        host(&app, |h| h.confirm_by_id(&ctx, id));
+        pump(&mut app);
+        assert!(matches!(host(&app, |h| h.held_state(id)), Some(craft::ui::dialog::HeldOk::Refused(_))));
+        assert!(app.session.in_interaction(), "the other edit stays in progress");
+        assert_eq!(envelope(&app), edited);
+
+        app.session.commit_interaction().unwrap();
+        accept(&mut app, id);
+        assert!(matches!(envelope(&app).1.kind, NodeKind::Envelope { .. }));
+    }
+
+    /// The previewed envelope takes the rectangle's place, and a command from outside the dialog runs on the drawing
+    /// without it. The command keeps its own undo step, and the dialog goes on with the rectangle.
+    #[test]
+    fn a_swatch_made_during_make_with_warp_stays_and_the_dialog_keeps_its_rectangle() {
+        for confirm in [false, true] {
+            let (mut app, rect) = app_with_rect();
+            open(&mut app, MAKE_WARP).unwrap();
+            let id = dialog(&app);
+            pump(&mut app);
+            let undo = app.session.doc().unwrap().history.undo.len();
+            app.run("swatch.new", json!({"name": "Sea", "color": "#0080ff"})).unwrap();
+            pump(&mut app);
+            assert!(matches!(envelope(&app).1.kind, NodeKind::Envelope { .. }), "the rectangle previews again");
+
+            if confirm {
+                accept(&mut app, id);
+            } else {
+                dismiss(&mut app, id);
+            }
+            assert!(open_ids(&app).is_empty());
+            let (selected, node) = envelope(&app);
+            assert_eq!((selected == rect, matches!(node.kind, NodeKind::Envelope { .. })), (!confirm, confirm));
+            let state = app.session.doc().unwrap();
+            assert!(state.doc.swatch("Sea").is_some(), "confirm {confirm}: the swatch stays");
+            assert_eq!(state.history.undo.len(), undo + 1 + usize::from(confirm), "confirm {confirm}");
+        }
     }
 
     #[test]

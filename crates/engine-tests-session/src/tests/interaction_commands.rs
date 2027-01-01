@@ -969,6 +969,206 @@ fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag(
     assert_eq!(replayed.caps_lock, s.caps_lock, "the canceled preview's Caps Lock state is gone in both");
 }
 
+/// A dialog's preview can put an envelope in place of the selected square, so nothing it selects is in the document
+/// under it. After a command from outside the dialog that leaves the selection alone, the dialog previews on its square
+/// again, and new art keeps the paints the command set. Locking a layer that is locked and drawing with `select: false`
+/// leave the selection alone. A command that selects, deselects or locks gives the dialog the objects that are left. The
+/// journal replays the same document, selection and paints.
+#[test]
+fn a_dialog_keeps_its_objects_unless_an_outside_command_selects_or_locks() {
+    const WARP: &str = "object.envelope.makeWithWarp";
+    let (mut drawn, target, other) = two_squares(true);
+    let layer = drawn.doc().unwrap().doc.layers[0].id;
+    let locked = drawn.execute("layer.new", &json!({"top": true, "locked": true})).unwrap()["id"].as_u64().unwrap();
+    drawn.execute("layer.setCurrent", &json!({"id": layer.0})).unwrap();
+    let st = drawn.doc().unwrap();
+    assert_eq!((st.doc.layers[0].id, st.current_layer()), (layer, Some(layer)));
+    for (command, params, kept) in [
+        ("swatch.new", json!({"name": "Ink", "color": "#101010"}), vec![target]),
+        ("paint.setFill", json!({"color": "#ff0000"}), vec![target]),
+        ("layer.setProps", json!({"id": locked, "locked": true}), vec![target]),
+        ("shape.rectangle", json!({"x": 200, "y": 200, "width": 30, "height": 30, "select": false}), vec![target]),
+        ("select.set", json!({"ids": [other.0]}), vec![other]),
+        ("select.none", json!({}), vec![]),
+        ("layer.setProps", json!({"id": layer.0, "locked": true}), vec![]),
+    ] {
+        let (mut s, mut replayed) = (Session::new(), Session::new());
+        replay_from(&drawn, 0, &mut s);
+        replay_from(&drawn, 0, &mut replayed);
+        let start = s.journal.len();
+        s.begin_interaction("Make Envelope").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (true, true);
+        s.preview(WARP, &json!({"style": "arc", "bend": 20})).unwrap();
+        assert!(!s.doc().unwrap().selection.objects.contains(&target), "{command}: the preview selects the envelope");
+
+        s.execute(command, &params).unwrap();
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().selection.objects, kept, "{command}");
+        let again = s.preview(WARP, &json!({"style": "arc", "bend": 40}));
+        assert_eq!(again.is_ok(), !kept.is_empty(), "{command}: {again:?}");
+        s.commit_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        let state = |s: &Session| {
+            let st = s.doc().unwrap();
+            (st.doc.clone(), st.selection.objects.clone(), st.history.undo.len(), s.paint.clone())
+        };
+        assert_eq!(state(&replayed), state(&s), "{command}");
+    }
+}
+
+/// A dialog's preview can put outlines in place of one of its two objects, a text, and keep the other, a square. A
+/// command from outside the dialog that locks or deletes the square leaves the dialog its text.
+#[test]
+fn a_dialog_keeps_its_text_when_an_outside_command_locks_or_deletes_its_square() {
+    let (mut drawn, square, _) = two_squares(true);
+    let text = NodeId(drawn.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    drawn.execute("select.set", &json!({"ids": [text.0, square.0]})).unwrap();
+    for (command, params) in [("object.setProps", json!({"ids": [square.0], "locked": true})), ("edit.clear", json!({"ids": [square.0]}))] {
+        let (mut s, mut replayed) = (Session::new(), Session::new());
+        replay_from(&drawn, 0, &mut s);
+        replay_from(&drawn, 0, &mut replayed);
+        let start = s.journal.len();
+        s.begin_interaction("Create Outlines").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (true, true);
+        let outlined = s.preview("type.createOutlines", &json!({})).unwrap();
+        let group = NodeId(outlined["ids"][0].as_u64().unwrap());
+        let st = s.doc().unwrap();
+        assert!(st.doc.node(text).is_none(), "{command}: the preview replaces the text");
+        assert!(st.doc.node(group).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })), "{command}: the preview makes an outline group");
+        assert_eq!(st.selection.objects, [square, group], "{command}: the square and outline group are selected");
+
+        s.execute(command, &params).unwrap();
+        assert_eq!(s.doc().unwrap().interaction.as_ref().unwrap().selection.objects, [text], "{command}: the dialog keeps the text");
+        s.cancel_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        let (st, replayed) = (s.doc().unwrap(), replayed.doc().unwrap());
+        let square_after = st.doc.node(square).map(|n| n.locked);
+        assert_eq!(square_after, (command == "object.setProps").then_some(true), "{command}: the outside edit survives cancel");
+        assert_eq!(st.selection.objects, [text], "{command}: the text remains selected after cancel");
+        let state = |st: &DocState| (st.doc.clone(), st.selection.objects.clone());
+        assert_eq!(state(replayed), state(st), "{command}: the journal replays the document and selection");
+    }
+}
+
+/// A dialog's preview can change the look of new art. An outside drawing command uses the look from before the preview,
+/// or the look of the object the preview selected when New Art Has Basic Appearance is off. A refused command leaves
+/// the preview on show, and Cancel restores the starting paints when no outside edit ran. The journal replays the same
+/// art and paints.
+#[test]
+fn art_drawn_during_a_dialogs_preview_has_none_of_its_look() {
+    let (mut drawn, target, other) = two_squares(true);
+    drawn.execute("paint.setFill", &json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    for id in [other, target] {
+        drawn.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    }
+    for (basic, command, params, like) in [
+        (false, "effect.apply", json!({"effect": "stylize.dropShadow"}), target),
+        (true, "paint.setFill", json!({"color": "#ff0000"}), target),
+        (false, "select.set", json!({"ids": [other.0]}), other),
+        (true, "select.set", json!({"ids": [other.0]}), target),
+        (true, "command.batch", json!({"commands": [{"command": "select.set", "params": {"ids": [other.0]}, "standalonePaints": true}]}), target),
+    ] {
+        for draw in [true, false] {
+            let case = format!("{command}, basic {basic}, draw {draw}");
+            let (mut s, mut replayed) = (Session::new(), Session::new());
+            replay_from(&drawn, 0, &mut s);
+            replay_from(&drawn, 0, &mut replayed);
+            let start = s.journal.len();
+            s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+            let before = s.paint.clone();
+            s.begin_interaction("Dialog").unwrap();
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (true, true);
+            s.preview(command, &params).unwrap();
+            let shown = s.paint.clone();
+            assert_ne!(shown, before, "{case}: the preview changes the look of new art");
+
+            assert!(s.execute("object.move", &json!({"ids": [u32::MAX], "dx": 1, "dy": 1})).is_err(), "{case}: the move is refused");
+            assert_eq!(s.paint, shown, "{case}: the refused command leaves the preview on show");
+            let square = draw.then(|| {
+                let square = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+                NodeId(square["id"].as_u64().unwrap())
+            });
+            s.cancel_interaction().unwrap();
+            let doc = &s.doc().unwrap().doc;
+            if let Some(square) = square {
+                let look = |id: NodeId| &doc.node(id).unwrap().appearance;
+                assert_eq!(look(square), look(like), "{case}: the outside square's appearance");
+            } else {
+                assert_eq!(s.paint, before, "{case}: Cancel restores the starting paints");
+            }
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(&replayed.doc().unwrap().doc, doc, "{case}: the replayed document");
+            assert_eq!(replayed.paint, s.paint, "{case}: the replayed paints");
+        }
+    }
+}
+
+/// A command that turns on New Art Has Basic Appearance or chooses another drawing mode takes a dialog's preview of new
+/// art off. The dialog previews again with that setting, and OK records the art on show. Choosing the drawing mode that
+/// is set already leaves the preview on show.
+#[test]
+fn new_art_settings_chosen_during_a_preview_show_before_ok() {
+    let square = json!({"x": 200, "y": 200, "width": 30, "height": 30});
+    for (command, params) in [("appearance.setNewArtBasic", json!({"on": true})), ("view.drawMode", json!({"mode": "behind"}))] {
+        let (mut s, target, _) = two_squares(true);
+        s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+        let baseline = s.doc().unwrap().doc.clone();
+        s.begin_interaction("Square").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (true, true);
+        let id = NodeId(s.preview("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+        let first = s.doc().unwrap().doc.clone();
+        assert_eq!(first.node(id).unwrap().appearance, baseline.node(target).unwrap().appearance, "{command}: new art inherits the effect");
+        assert!(first.position(id).unwrap().1 > first.position(target).unwrap().1, "{command}: Draw Normal puts new art above the target");
+
+        s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, first, "{command}: choosing the current mode keeps the preview on show");
+        s.execute(command, &params).unwrap();
+        assert_eq!(s.doc().unwrap().doc, baseline, "{command}: the old preview is removed");
+        let again = NodeId(s.preview("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap());
+        let shown = s.doc().unwrap().doc.clone();
+        if command == "appearance.setNewArtBasic" {
+            assert_ne!(shown.node(again).unwrap().appearance, first.node(id).unwrap().appearance, "{command}: the preview loses the effect");
+        } else {
+            assert!(shown.position(again).unwrap().1 < shown.position(target).unwrap().1, "{command}: the preview draws behind the target");
+        }
+        s.preview("shape.rectangle", &square).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, shown.layers, "{command}: OK records the art on show");
+    }
+}
+
+/// With an envelope on show in place of the selected square, a fill chosen from outside the dialog goes to new art alone.
+/// The dialog's square is selected again after it: new art keeps the fill with New Art Has Basic Appearance on, and has
+/// the square's look with it off. The journal replays the same paints.
+#[test]
+fn a_fill_chosen_while_a_dialog_previews_replays_as_the_cancel_leaves_it() {
+    let (drawn, ..) = two_squares(true);
+    let fill = |s: &Session| s.paint.fill.color().map(|c| c.to_hex());
+    for basic in [true, false] {
+        let (mut s, mut replayed) = (Session::new(), Session::new());
+        replay_from(&drawn, 0, &mut s);
+        replay_from(&drawn, 0, &mut replayed);
+        let start = s.journal.len();
+        s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+        let expected = if basic { Some("#ff0000".into()) } else { fill(&s) };
+        s.begin_interaction("Make Envelope").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (true, true);
+        s.preview("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
+
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        assert_eq!(fill(&s), expected, "basic {basic}: after the command");
+        s.cancel_interaction().unwrap();
+        assert_eq!(fill(&s), expected, "basic {basic}: after the cancel");
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.paint, s.paint, "basic {basic}");
+    }
+}
+
 /// Save As writes the drawing on show during a panel field gesture.
 #[test]
 fn save_as_writes_a_panel_field_preview() {

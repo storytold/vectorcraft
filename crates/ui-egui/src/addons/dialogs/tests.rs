@@ -18,7 +18,6 @@ fn clearing_a_dialog_preview_uses_only_the_shown_base_objects() {
         let mut preview = crate::dialogs::preview::LivePreview::default();
         let params = json!({});
         assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &params).unwrap().is_ok());
-        preview.keep_outside_edits(&mut app);
         assert!(!app.session.active().unwrap().selection.objects.is_empty());
         assert!(app.session.active().unwrap().selection.objects.iter().all(|id| original.node(*id).is_none()));
         if include_base_object {
@@ -52,7 +51,6 @@ fn clearing_anchors_of_a_path_the_preview_recut_keeps_the_base_path() {
     app.run("select.anchors", json!({"id": ids[0].0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
     let mut preview = crate::dialogs::preview::LivePreview::default();
     assert!(preview.run(&mut app, true, "Set Corners", "addon.pathtools.cornerSet", &json!({"radius": 2, "kind": "chamfer"})).unwrap().is_ok());
-    preview.keep_outside_edits(&mut app);
     assert!(!app.session.active().unwrap().selection.anchors.is_empty(), "anchors on the recut path are on show");
     let _refused = app.run("edit.clear", json!({}));
     preview.cancel(&mut app);
@@ -65,7 +63,6 @@ fn a_refused_outside_command_keeps_the_dialog_selection() {
     let selected = app.session.active().unwrap().selection.objects.clone();
     let mut preview = crate::dialogs::preview::LivePreview::default();
     assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &json!({})).unwrap().is_ok());
-    preview.keep_outside_edits(&mut app);
     let shown = app.session.active().unwrap().selection.clone();
     assert!(app.run("edit.clear", json!({})).is_err(), "only preview objects are selected");
     let state = app.session.active().unwrap();
@@ -82,7 +79,6 @@ fn an_outside_command_journals_the_selection_it_acts_on() {
     let selected = app.session.active().unwrap().selection.objects.clone();
     let mut preview = crate::dialogs::preview::LivePreview::default();
     assert!(preview.run(&mut app, true, "Flood Fill Artboards", "addon.document.floodFillArtboards", &json!({})).unwrap().is_ok());
-    preview.keep_outside_edits(&mut app);
     app.session.active_mut().unwrap().selection.add(selected[0]);
     let start = app.session.journal_for_action(0).len();
     app.run("edit.clear", json!({})).unwrap();
@@ -99,7 +95,6 @@ fn a_failed_dialog_preview_retries_after_an_outside_selection_change() {
     let mut preview = crate::dialogs::preview::LivePreview::default();
     let params = json!({"offset": 5});
     assert!(preview.run(&mut app, true, "Contour", "addon.contour.set", &params).unwrap().is_err());
-    preview.keep_outside_edits(&mut app);
     assert!(preview.run(&mut app, true, "Contour", "addon.contour.set", &params).is_none());
     let document = app.session.active().unwrap().doc.clone();
     app.run("select.all", json!({})).unwrap();
@@ -124,7 +119,6 @@ fn an_outside_dialog_selection_keeps_its_paints_after_cancel() {
 
     let mut preview = crate::dialogs::preview::LivePreview::default();
     assert!(preview.run(&mut app, true, "Move", "object.move", &json!({"dx": 10, "dy": 0})).unwrap().is_ok());
-    preview.keep_outside_edits(&mut app);
     app.run("select.set", json!({"ids": [ids[1].0]})).unwrap();
     assert_eq!(app.session.active().unwrap().selection.objects, vec![ids[1]]);
     assert_eq!(app.session.paint, expected);

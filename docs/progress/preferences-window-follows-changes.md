@@ -1,0 +1,3 @@
+While Preferences is open, its rows show a setting that a command, a script, a panel menu or a menu item changes outside the window: any preference, the document's units in Units › General, Smart Guides, Snap to Grid and Enable Contextual Task Bar. A row edited in the window keeps the edit, and OK writes only those rows. In the Align panel's menu, Use Preview Bounds, Align by Optical Center and the two Align to Glyph Bounds rows return the new state to a script and report a preference that cannot be set.
+
+Tests: `an_open_window_shows_preferences_set_outside_it`, `an_open_window_shows_units_and_view_switches_set_outside_it`, `a_toggle_command_changes_its_row_in_the_open_window`, `a_command_that_sets_render_threads_turns_automatic_off_in_the_open_window`.

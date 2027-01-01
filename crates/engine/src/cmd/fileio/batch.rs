@@ -888,7 +888,7 @@ fn run_steps(
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
     let opening_selection = if keep_shape_selection {
         let doc = s.doc()?;
-        Some((doc.uid, doc.selection.clone(), s.active_appearance_item.clone()))
+        Some((doc.uid, doc.selection.clone(), doc.selections, s.active_appearance_item.clone()))
     } else {
         None
     };
@@ -1072,10 +1072,13 @@ fn run_steps(
         results.push(v);
     }
     keep_resolved(resolved, cmds, grouped, live);
-    if let Some((uid, selection, appearance_item)) = opening_selection {
+    if let Some((uid, selection, selections, appearance_item)) = opening_selection {
         // Draw Behind needs each step's normal selection as the next step's insertion point.
         // Restore only after the last shape, while the batch's undo step is still open.
-        s.restore_selection(uid, selection)?;
+        s.restore_selection(uid, selection.clone())?;
+        if let Some(st) = s.document_mut(uid).filter(|st| st.selection == selection) {
+            st.selections = selections;
+        }
         s.active_appearance_item = appearance_item;
     }
     s.end_action_batch(art, paced);

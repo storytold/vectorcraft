@@ -2403,10 +2403,10 @@ fn threaded_tabs_at_caret() -> (VectorcraftApp, u64, u64, usize) {
     (app, a, b, caret)
 }
 
-/// Changes the first-line indent during a dialog's live preview that moved the selected paragraphs: from the ruler when the
-/// dialog keeps outside edits as steps of their own (`marked`), else from the X field. Either one indents the paragraphs
-/// the Type tool's range selects in the text without the preview.
-fn indent_edit_over_dialog_preview(marked: bool) {
+/// Changes the first-line indent during a dialog's live preview that moved the selected paragraphs: from the ruler when
+/// `ruler` is set, else from the X field. Either one indents the paragraphs the Type tool's range selects in the text
+/// without the preview.
+fn indent_edit_over_dialog_preview(ruler: bool) {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({})).unwrap();
     let text = "Aaaa\nBbbb\nCccc\nDddd\nEeee\nFfff\nGggg\nHhhh\nIiii\nJjjj";
@@ -2422,13 +2422,10 @@ fn indent_edit_over_dialog_preview(marked: bool) {
     app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 1, "caret": second + 1}));
     let mut preview = crate::dialogs::preview::LivePreview::default();
     preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap().unwrap();
-    if marked {
-        preview.keep_outside_edits(&mut app);
-    }
     let (_, start, _) = super::super::character::text_editing_shown(&app).unwrap();
     assert!(start > 1);
 
-    if marked {
+    if ruler {
         let (node, para, span) = current_para(&app).unwrap();
         let before = ruler_values(&para, &para.tabs);
         let mut after = before.clone();
@@ -2456,7 +2453,7 @@ fn ruler_indent_edit_uses_the_paragraphs_before_a_dialog_preview() {
 }
 
 #[test]
-fn position_field_uses_the_paragraphs_before_an_unmarked_dialog_preview() {
+fn position_field_uses_the_paragraphs_before_a_dialog_preview() {
     indent_edit_over_dialog_preview(false);
 }
 

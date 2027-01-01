@@ -931,6 +931,13 @@ impl GraphSpec {
         self.kind == GraphKind::Pie && self.legend && self.pie_legend_in_wedges && !self.label_styles.legend_fill_is_own()
     }
 
+    /// Whether `other` has the same series labels, category labels and cells, whichever way each stores its blank cells.
+    pub fn has_same_data(&self, other: &Self) -> bool {
+        self.series == other.series
+            && self.categories == other.categories
+            && ((self.rows == other.rows && self.blanks == other.blanks) || self.cells() == other.cells())
+    }
+
     /// The data with blank cells as `None`, every row as long as the longest (at most [`MAX_GRAPH_CATEGORIES`] rows
     /// of [`MAX_GRAPH_SERIES`] cells).
     pub fn cells(&self) -> Vec<Vec<Option<f64>>> {
@@ -1189,6 +1196,19 @@ impl Default for GraphSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_data_compares_blank_cells_and_labels() {
+        let short = GraphSpec { rows: vec![vec![1.0], vec![2.0, 3.0]], ..GraphSpec::default() };
+        let mut marked = short.clone();
+        marked.set_cells(vec![vec![Some(1.0), None], vec![Some(2.0), Some(3.0)]]);
+        assert!(short.has_same_data(&marked), "a short row and a marked blank have the same cells");
+        marked.categories.push("Q3".into());
+        assert!(!short.has_same_data(&marked), "a category label changes the data");
+        marked.categories.clear();
+        marked.blanks.clear();
+        assert!(!short.has_same_data(&marked), "a zero differs from a blank");
+    }
 
     fn linear(a: Affine) -> [f64; 4] {
         let [xx, xy, yx, yy, _, _] = a.as_coeffs();

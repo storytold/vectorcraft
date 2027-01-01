@@ -494,6 +494,47 @@ fn ok_keeps_sets_added_while_open_and_refuses_malformed_sets() {
     }
 }
 
+/// OK does not write over a set that was changed, renamed, moved or deleted in the document while the dialog was open,
+/// also from another tab. Once the document has its sets back, the same draft is accepted.
+#[test]
+fn ok_refuses_sets_the_document_changed_while_the_dialog_was_open() {
+    let first = json!({"name": "First", "cannotStart": "ゝ"});
+    let second = json!({"name": "Second", "cannotStart": "ー"});
+    for (change, sets) in [
+        ("changed", json!([{"name": "First", "cannotStart": "ゞ"}, second])),
+        ("renamed", json!([{"name": "Third", "from": "First", "cannotStart": "ゝ"}, second])),
+        ("moved", json!([second, first])),
+        ("deleted", json!([second])),
+    ] {
+        let mut app = app();
+        app.run(COMMAND, json!({ "sets": [first, second] })).unwrap();
+        let opened = doc_sets(&app);
+        let uid = app.session.active().unwrap().uid;
+        open(&mut app).unwrap();
+        set(&app, "cannotStart", json!("々"));
+        app.run(COMMAND, json!({ "sets": sets })).unwrap();
+        let (outside, undo) = (doc_sets(&app), steps(&app));
+        assert_ne!(outside, opened, "{change}");
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let front = app.session.active().unwrap().uid;
+        pump(&mut app);
+        assert!(is_open(&app), "{change}");
+        dialog(&app, |d| assert_eq!(d.problem.as_deref(), Some(SETS_CHANGED), "{change}"));
+        assert_eq!(app.session.active().unwrap().uid, front, "{change}: no other tab comes forward");
+        let index = app.session.documents().iter().position(|st| st.uid == uid).unwrap();
+        app.run("document.activate", json!({ "index": index })).unwrap();
+        assert_eq!((doc_sets(&app), steps(&app)), (outside, undo), "{change}");
+
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(doc_sets(&app), opened, "{change}");
+        pump(&mut app);
+        assert!(!is_open(&app), "{change}");
+        let sets = doc_sets(&app);
+        let named = sets.iter().map(|k| (k.name.as_str(), k.cannot_start.clone())).collect::<Vec<_>>();
+        assert_eq!(named, [("First", vec!['々']), ("Second", vec!['ー'])], "{change}");
+    }
+}
+
 /// Add takes a code point as U+XXXX, u+xxxx or bare hexadecimal, and never a control or space
 /// character or a value that is no character.
 #[test]

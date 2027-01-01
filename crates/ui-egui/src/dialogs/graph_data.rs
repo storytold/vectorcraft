@@ -10,7 +10,9 @@
 //! decimals the sheet shows and the width of every column, dragging a column's right edge sets that
 //! column's width (in whole digits, 0 to 20, as Cell Style), and Revert reads the graph's data
 //! again. Apply (`graph.setData` with its series, categories and rows) redraws the graph and leaves
-//! the window open.
+//! the window open. When the graph's data changes in the document, the first Apply reports the change and keeps
+//! the sheet. The next Apply replaces the data if the graph has not changed again. Revert loads the graph's data
+//! into the sheet and clears the refusal.
 //!
 //! Fields (`ui.inspect`, `ui.dialog.set`): `grid` (rows of cell texts), `sel` ([row, column]),
 //! `entry` (the picked cell's text being edited), `decimals` (null: as typed), `width` (digits) and
@@ -43,7 +45,7 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES};
+use vectorcraft_doc::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, Node, NodeId};
 
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -52,6 +54,7 @@ use crate::file_asks::{self, Owner};
 pub const KIND: &str = "graphData";
 const WRONG_DOCUMENT: &str = "Graph Data belongs to the document that opened this sheet.";
 const REVERTED_DOCUMENT: &str = "Reopen Graph Data after reverting the drawing.";
+const CHANGED_DATA: &str = tl_later!("The graph's data changed in the document. Click Revert to read it again, or Apply to replace it.");
 
 /// The sheet's size: a row of labels over a graph's categories, a column of labels before its
 /// series; the least rows it shows.
@@ -78,9 +81,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let v = app.session.execute("graph.setData", &json!({})).map_err(|e| e.to_string())?;
     let st = app.session.active().ok_or("no document open")?;
     let graph = st.selection.objects.iter().find_map(|id| graph_of(&st.doc, *id));
-    let scatter = graph
-        .is_some_and(|id| st.doc.node(id).and_then(|n| n.extras().graph.as_deref()).is_some_and(|g| g.kind == vectorcraft_doc::GraphKind::Scatter));
-    let dialog = GraphDataDialog::new(grid_from_data(&v), st.uid, st.reverts, graph.map(|id| id.0), scatter, can_import(app));
+    let source = graph.and_then(|id| st.doc.node_arc(id)).cloned();
+    let dialog = GraphDataDialog::new(&v, st.uid, st.reverts, graph.map(|id| id.0), source, can_import(app));
     let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
     dialogs.with(|host| host.open(dialog));
     Ok(Value::Null)
@@ -236,7 +238,8 @@ fn select(state: &mut GridState, to: (usize, usize)) -> bool {
 }
 
 /// The sheet's cells from the `graph.setData` query: the series in the first row, each category's
-/// label then values below (the label column is there, blank, when the graph has no labels).
+/// label then values below (the label column is there, blank, when the graph has no labels). A label
+/// past the last row of values has a row too, since Apply sends only the labels in the sheet.
 pub(crate) fn grid_from_data(v: &Value) -> Grid {
     let strings = |k: &str| -> Vec<String> {
         v[k].as_array().map(|a| a.iter().map(|s| s.as_str().unwrap_or_default().to_string()).collect()).unwrap_or_default()
@@ -245,9 +248,10 @@ pub(crate) fn grid_from_data(v: &Value) -> Grid {
     let rows: Vec<Vec<Value>> =
         v["rows"].as_array().map(|a| a.iter().map(|r| r.as_array().cloned().unwrap_or_default()).collect()).unwrap_or_default();
     let mut grid: Grid = vec![std::iter::once(String::new()).chain(series).collect()];
-    for (c, row) in rows.iter().enumerate() {
+    for c in 0..rows.len().max(categories.len().min(MAX_GRAPH_CATEGORIES)) {
         let label = categories.get(c).cloned().unwrap_or_default();
-        grid.push(std::iter::once(label).chain(row.iter().map(|x| x.as_f64().map(|f| f.to_string()).unwrap_or_default())).collect());
+        let values = rows.get(c).into_iter().flatten().map(|x| x.as_f64().map(|f| f.to_string()).unwrap_or_default());
+        grid.push(std::iter::once(label).chain(values).collect());
     }
     grid
 }
@@ -398,10 +402,45 @@ fn apply(app: &mut VectorcraftApp, sheet: &Sheet, graph: Option<u64>) -> Result<
     app.run("graph.setData", p)
 }
 
-/// The graph's data as sheet cells.
-fn graph_grid(app: &mut VectorcraftApp, graph: Option<u64>) -> Result<Grid, String> {
-    let v = app.session.execute("graph.setData", &json!({ "id": graph })).map_err(|e| e.to_string())?;
-    Ok(grid_from_data(&v))
+/// The graph's data, as the `graph.setData` query gives them.
+fn graph_data(app: &mut VectorcraftApp, graph: Option<u64>) -> Result<Value, String> {
+    app.session.execute("graph.setData", &json!({ "id": graph })).map_err(|e| e.to_string())
+}
+
+/// Shares the node of the graph the sheet opened on.
+fn graph_node(app: &VectorcraftApp, graph: Option<u64>) -> Option<Arc<Node>> {
+    app.session.active()?.doc.node_arc(NodeId(graph?)).cloned()
+}
+
+/// Compares the data of the two graph nodes. A missing graph leaves Apply to report the command's error.
+fn data_changed(source: Option<&Arc<Node>>, current: Option<&Arc<Node>>) -> bool {
+    let (Some(source), Some(current)) = (source, current) else { return false };
+    !Arc::ptr_eq(source, current)
+        && source.extras().graph.as_deref().zip(current.extras().graph.as_deref()).is_some_and(|(source, current)| !source.has_same_data(current))
+}
+
+/// Applies the sheet the window filed and answers it. `refusal` is why its drawing cannot take it.
+fn answer_apply(app: &mut VectorcraftApp, sheet: &Sheet, graph: Option<u64>, refusal: Option<&'static str>) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let (answer, source) = if let Some(reason) = refusal {
+        (Err(Label::from(reason)), None)
+    } else {
+        let current = graph_node(app, graph);
+        let changed = dialogs.with(|host| host.get::<GraphDataDialog>().is_some_and(|dialog| data_changed(dialog.source.as_ref(), current.as_ref())));
+        if changed {
+            (Err(Label::from(tl!(CHANGED_DATA))), current)
+        } else {
+            let source = match apply(app, sheet, graph) {
+                Ok(_) => graph_node(app, graph),
+                Err(e) => {
+                    app.status(e);
+                    None
+                }
+            };
+            (Ok(()), source)
+        }
+    };
+    dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.applied(answer, source)));
 }
 
 /// Browser picks carry their contents; native picks need a path reader.
@@ -463,7 +502,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         host.get_mut::<GraphDataDialog>().map(|d| {
             d.can_import = can;
             if active == Some((d.document, d.reverts)) {
-                d.held.clear_refusal();
+                d.clear_drawing_refusal();
             }
             d.take_asks()
         })
@@ -474,15 +513,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         _ => Some(tl!(WRONG_DOCUMENT)),
     };
     if let Some(sheet) = filed {
-        let answer = if let Some(reason) = refusal {
-            Err(Label::from(reason))
-        } else {
-            if let Err(e) = apply(app, &sheet, graph) {
-                app.status(e);
-            }
-            Ok(())
-        };
-        dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.applied(answer)));
+        answer_apply(app, &sheet, graph, refusal);
     }
     for action in actions {
         match action {
@@ -506,9 +537,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 if let Some(reason) = refusal {
                     app.status(reason.to_owned());
                 } else {
-                    match graph_grid(app, graph) {
-                        Ok(grid) => {
-                            dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|d| d.replace(grid)));
+                    match graph_data(app, graph) {
+                        Ok(data) => {
+                            let source = graph_node(app, graph);
+                            dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|d| d.reread(&data, source)));
                         }
                         Err(e) => app.status(e),
                     }
@@ -720,6 +752,8 @@ pub(crate) struct GraphDataDialog {
     reverts: u64,
     /// The graph the sheet opened on.
     graph: Option<u64>,
+    /// The graph node last read, updated by Apply or seen at a data change refusal.
+    source: Option<Arc<Node>>,
     scatter: bool,
     can_import: bool,
     lines: Lines,
@@ -729,9 +763,10 @@ pub(crate) struct GraphDataDialog {
 }
 
 impl GraphDataDialog {
-    /// The window over `grid`, the data of `graph`; Switch x/y is on for a `scatter` graph.
-    fn new(grid: Grid, document: u64, reverts: u64, graph: Option<u64>, scatter: bool, can_import: bool) -> Self {
-        let sheet = Sheet { grid, ..Sheet::default() };
+    /// Opens the sheet with the graph's data and enables Switch x/y for a scatter graph.
+    fn new(data: &Value, document: u64, reverts: u64, graph: Option<u64>, source: Option<Arc<Node>>, can_import: bool) -> Self {
+        let sheet = Sheet { grid: grid_from_data(data), ..Sheet::default() };
+        let scatter = source.as_ref().and_then(|node| node.extras().graph.as_deref()).is_some_and(|g| g.kind == vectorcraft_doc::GraphKind::Scatter);
         let state = GridState::new(CellSelection::cell(CellAt::new(0, 1)), 1.0);
         let mut entry = Entry { text: String::new(), at: (0, 1) };
         load(&sheet, &state, &mut entry);
@@ -744,6 +779,7 @@ impl GraphDataDialog {
             document,
             reverts,
             graph,
+            source,
             scatter,
             can_import,
             lines: Lines::new(),
@@ -764,16 +800,34 @@ impl GraphDataDialog {
         }
     }
 
-    /// The pump sent Apply's sheet to the graph; the window stays open and Apply is ready again.
-    fn applied(&mut self, answer: Result<(), Label>) {
+    /// Answers Apply and keeps the sheet open. A successful Apply or a data change refusal updates the source.
+    fn applied(&mut self, answer: Result<(), Label>, source: Option<Arc<Node>>) {
+        if source.is_some() {
+            self.source = source;
+        }
         self.held.answer(answer);
         self.held.finish();
+    }
+
+    /// Clears a refusal for another drawing when the sheet's drawing is in front. A data change refusal stays
+    /// visible until Revert or the next Apply.
+    fn clear_drawing_refusal(&mut self) {
+        if self.held.refusal().is_some_and(|(reason, _)| reason.as_str() != tl!(CHANGED_DATA)) {
+            self.held.clear_refusal();
+        }
     }
 
     /// The cells replaced by `grid` (Import, Revert); the box loads the picked cell.
     fn replace(&mut self, grid: Grid) {
         replace_grid(&mut self.sheet, grid);
         load(&self.sheet, &self.state, &mut self.entry);
+    }
+
+    /// Replaces the sheet with the graph's data, updates the source and clears the refusal.
+    fn reread(&mut self, data: &Value, source: Option<Arc<Node>>) {
+        self.held.clear_refusal();
+        self.replace(grid_from_data(data));
+        self.source = source;
     }
 
     /// Files Apply: the box's text into its cell, then the sheet for the pump.
@@ -1043,6 +1097,66 @@ mod tests {
         set_field(&app, "grid", json!([["", "Fresh"], ["Q3", "7"]])).unwrap();
         apply_through_host(&mut app);
         assert_eq!(data(&mut app, id)["rows"], json!([[7.0]]));
+    }
+
+    /// Apply reports a change to values or a label without values once and keeps the draft. Revert reads the changed
+    /// data into the sheet. Undoing an Apply counts as a change to the graph.
+    #[test]
+    fn apply_is_refused_once_for_data_changed_in_the_document() {
+        let (mut app, id) = app_with(",a,b\nQ1,1,2", "column");
+        open(&mut app).unwrap();
+        let type_values = |app: &VectorcraftApp, a: &str, b: &str| set_field(app, "grid", json!([["", "a", "b"], ["Q1", a, b]])).unwrap();
+        let undo_steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+        let expect_refusal = |app: &mut VectorcraftApp, change: &str| {
+            let (outside, undo) = (data(app, id), undo_steps(app));
+            let draft = read(app, |dialog| dialog.sheet.grid.clone());
+            apply_through_host(app);
+            pump(app, &crate::testing::ui_context());
+            assert_eq!(read(app, GraphDataDialog::held_state), Some(HeldOk::Refused(Label::from(CHANGED_DATA))), "{change}");
+            assert_eq!((data(app, id), undo_steps(app)), (outside.clone(), undo), "{change}: the document and history stay as they were");
+            assert_eq!(read(app, |dialog| dialog.sheet.grid.clone()), draft, "{change}: the draft stays in the sheet");
+            (outside, undo)
+        };
+        for b in ["5", "6"] {
+            type_values(&app, "1", b);
+            apply_through_host(&mut app);
+            assert_ne!(read(&app, GraphDataDialog::held_state), Some(HeldOk::Refused(Label::from(CHANGED_DATA))), "own Apply with {b}");
+        }
+        assert_eq!(data(&mut app, id)["rows"], json!([[1.0, 6.0]]));
+
+        app.run("graph.setData", json!({"id": id, "rows": [[8.0, 6.0]]})).unwrap();
+        type_values(&app, "1", "7");
+        let (_, undo) = expect_refusal(&mut app, "outside values");
+        apply_through_host(&mut app);
+        assert_eq!((data(&mut app, id)["rows"].clone(), undo_steps(&app)), (json!([[1.0, 7.0]]), undo + 1));
+
+        app.run("graph.setData", json!({"id": id, "categories": ["Q1", "Q2"]})).unwrap();
+        let (outside, undo) = expect_refusal(&mut app, "outside category label without values");
+        edit(&app, |dialog| dialog.actions.push(Action::Revert));
+        pump(&mut app, &crate::testing::ui_context());
+        assert_eq!(read(&app, |dialog| (dialog.held_state(), dialog.sheet.grid.clone())), (None, grid_from_data(&outside)));
+        type_values(&app, "8", "7");
+        apply_through_host(&mut app);
+        let applied = data(&mut app, id);
+        assert_eq!(applied["rows"], json!([[8.0, 7.0]]));
+
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((data(&mut app, id), undo_steps(&app)), (outside, undo));
+        expect_refusal(&mut app, "undo of the window's Apply");
+        apply_through_host(&mut app);
+        assert_eq!((data(&mut app, id), undo_steps(&app)), (applied, undo + 1));
+    }
+
+    /// A category label past the last row of values has a row of its own in the sheet, and Apply keeps it.
+    #[test]
+    fn a_category_label_without_values_has_a_row_in_the_sheet() {
+        let (mut app, id) = app_with(",a\nQ1,1", "column");
+        app.run("graph.setData", json!({"id": id, "categories": ["Q1", "Q2"]})).unwrap();
+        open(&mut app).unwrap();
+        assert_eq!(read(&app, |dialog| dialog.sheet.grid.clone()), g(&[&["", "a"], &["Q1", "1"], &["Q2"]]));
+        apply_through_host(&mut app);
+        let applied = data(&mut app, id);
+        assert_eq!((&applied["categories"], &applied["rows"]), (&json!(["Q1", "Q2"]), &json!([[1.0], [null]])));
     }
 
     #[test]

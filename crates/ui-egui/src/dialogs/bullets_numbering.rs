@@ -29,7 +29,6 @@
 //! <https://web.archive.org/web/20260417034638/https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/create-bulleted-or-numbered-lists.html>.
 
 use std::borrow::Cow;
-use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, keyed};
 use craft::ui::choice::Checkbox;
@@ -50,7 +49,6 @@ use craft::ui::text::NumberField;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, NumberStyle, ParaList};
 use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
@@ -162,46 +160,25 @@ pub(crate) struct BulletsDialog {
     canvas: Option<egui::Id>,
 }
 
-/// The preview from the opening drawing and the interaction that owns its undo snapshot.
+/// The live preview and the opening drawing it runs in.
 pub(crate) struct Preview {
     document: (u64, u64),
     live: LivePreview,
-    selection: Option<Weak<ArtworkSelection>>,
 }
 
 impl Preview {
-    fn owns_interaction(&self, app: &VectorcraftApp) -> bool {
-        let Some(selection) = &self.selection else { return false };
-        app.session.active().is_some_and(|state| {
-            (state.uid, state.reverts) == self.document
-                && state.interaction.as_ref().is_some_and(|interaction| selection.as_ptr() == Arc::as_ptr(&interaction.selection))
-        })
-    }
-
     fn update(&mut self, app: &mut VectorcraftApp, fields: Map<String, Value>) {
         let Some(state) = app.session.active().filter(|state| (state.uid, state.reverts) == self.document) else { return };
-        if !self.owns_interaction(app) {
-            self.live = LivePreview::default();
-            self.selection = None;
-            if state.interaction.is_some() {
-                return;
-            }
+        if state.interaction.is_some() && !self.live.owns(app) {
+            return;
         }
-        let on = changes(&fields);
-        let ran = self.live.run(app, on, tl!("Bullets and Numbering"), CMD, &Value::Object(fields)).is_some();
-        if !on {
-            self.selection = None;
-        } else if ran {
-            self.selection = app.session.active().and_then(|state| state.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
-        }
+        // The preview reports a refusal in the status bar itself.
+        let _ = self.live.run(app, changes(&fields), tl!("Bullets and Numbering"), CMD, &Value::Object(fields));
     }
 
     fn apply(&mut self, app: &mut VectorcraftApp, fields: Map<String, Value>) -> Result<(), String> {
         if !changes(&fields) {
-            if self.owns_interaction(app) {
-                std::mem::take(&mut self.live).cancel(app);
-                self.selection = None;
-            }
+            std::mem::take(&mut self.live).cancel(app);
             return Ok(());
         }
         let Some(state) = app.session.active().filter(|state| state.uid == self.document.0) else {
@@ -210,17 +187,10 @@ impl Preview {
         if state.reverts != self.document.1 {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
-        if app.session.in_interaction() && !self.owns_interaction(app) {
+        if app.session.in_interaction() && !self.live.owns(app) {
             return Err(tl!("Finish the active edit before applying Bullets and Numbering.").to_owned());
         }
-        self.selection = None;
         std::mem::take(&mut self.live).commit(app, CMD, Value::Object(fields)).map(drop)
-    }
-
-    fn cancel(self, app: &mut VectorcraftApp) {
-        if self.owns_interaction(app) {
-            self.live.cancel(app);
-        }
     }
 }
 
@@ -247,7 +217,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let document = (active.uid, active.reverts);
     // A dialog this one replaces leaves its preview on the type: end it, so the values read below are the document's own.
     if let Some(old) = app.bullets_preview.take() {
-        old.cancel(app);
+        old.live.cancel(app);
     }
     // While typing, the dialog acts on the paragraphs of the text being edited.
     let mut targets = json!({});
@@ -307,7 +277,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         canvas: preview_canvas(app),
     };
     host.with(|h| h.open(dialog));
-    app.bullets_preview = Some(Preview { document, live: LivePreview::default(), selection: None });
+    app.bullets_preview = Some(Preview { document, live: LivePreview::default() });
     Ok(Value::Null)
 }
 
@@ -757,7 +727,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
             (fields, d.held.take())
         })
     }) else {
-        preview.cancel(app);
+        preview.live.cancel(app);
         return;
     };
     if let Some(answer) = answer {

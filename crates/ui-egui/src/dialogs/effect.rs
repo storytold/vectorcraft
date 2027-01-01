@@ -11,7 +11,7 @@
 //! dialog opens with the values of its last OK that applied, until the app quits.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use craft::host::{PickRequest, Picked};
 use craft::ui::contract::Bind;
@@ -19,7 +19,6 @@ use craft::ui::dialog::{DialogId, PromptChoice, StandardPrompt};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamResult};
 use craft::ui::runtime::memory::{Lifetime, SaveKey};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Selection;
 use vectorcraft_doc::appearance::ON_ART;
 use vectorcraft_effects::pixel::{LOADED, TEXTURE_IMAGE, texture};
 
@@ -92,7 +91,6 @@ pub(crate) struct Open {
     stored_stack_order: Option<String>,
     /// The live preview OK keeps and Cancel rolls back.
     pub preview: LivePreview,
-    preview_owner: Option<PreviewOwner>,
     /// The offsets that the preview of an Offset Path effect draws, made off the UI thread.
     offsets: OffsetPreview,
     /// What the rows need from the app.
@@ -106,12 +104,6 @@ pub(crate) struct Open {
     recorded: RecordedColors,
     /// Last Effect had `onArt` off and the dialog has no box for it: OK applies the effect with it off.
     off_art: bool,
-}
-
-/// The interaction and preview last written by this opening.
-struct PreviewOwner {
-    selection: Weak<Selection>,
-    command: Option<(String, Value)>,
 }
 
 fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
@@ -166,30 +158,17 @@ impl Open {
         read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| changed().into())
     }
 
-    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
-        self.source == active_drawing(app)
-            && self.preview_owner.as_ref().is_some_and(|owner| {
-                app.session.active().and_then(|doc| doc.interaction.as_ref()).is_some_and(|interaction| {
-                    owner.selection.upgrade().is_some_and(|selection| Arc::ptr_eq(&selection, &interaction.selection))
-                        && owner.command == interaction.preview
-                })
-            })
-    }
-
     fn cancel_preview(mut self, app: &mut VectorcraftApp) {
         self.offsets.stop(app);
-        if self.owns_preview(app) {
-            self.preview.cancel(app);
-        }
+        self.preview.cancel(app);
     }
 
     fn ready_to_edit(&mut self, app: &mut VectorcraftApp) -> Result<bool, String> {
-        if self.owns_preview(app) {
+        if self.preview.owns(app) {
             return Ok(true);
         }
         // A tab switch normally rolls the preview back. A new edit can now hold the interaction.
         self.preview = LivePreview::default();
-        self.preview_owner = None;
         if app.session.in_interaction() {
             app.keep_typing()?;
         }
@@ -259,7 +238,6 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         opened: Map::new(),
         stored_stack_order: None,
         preview: LivePreview::default(),
-        preview_owner: None,
         offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, id, false),
         asking: false,
@@ -340,7 +318,6 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         opened: Map::new(),
         stored_stack_order: None,
         preview: LivePreview::default(),
-        preview_owner: None,
         offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, effect, false),
         asking: false,
@@ -378,7 +355,6 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         opened: Map::new(),
         stored_stack_order: None,
         preview: LivePreview::default(),
-        preview_owner: None,
         offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, effect, true),
         asking: false,
@@ -714,7 +690,6 @@ fn finish(
             Ok(())
         }
         Err(e) => {
-            open.preview_owner = None;
             app.effect_dialogs.effect = Some(open);
             Err(e)
         }
@@ -982,7 +957,6 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, fields: &DialogFields, pre
             open.offsets.stop(app);
         } else {
             open.offsets.clear(app);
-            open.preview_owner = None;
         }
         return;
     }
@@ -990,13 +964,8 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, fields: &DialogFields, pre
         return;
     }
     let english = vectorcraft_effects::effect_info(&open.cx.id).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_default();
-    if open.preview.run(app, previewing, &english, cmd, &params).is_some() {
-        open.preview_owner = app
-            .session
-            .active()
-            .and_then(|doc| doc.interaction.as_ref())
-            .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), command: interaction.preview.clone() });
-    }
+    // The preview reports a refusal in the status bar itself.
+    let _ = open.preview.run(app, previewing, &english, cmd, &params);
 }
 
 /// One frame of the open dialog: the preview of its values, and the requests its rows filed.
@@ -1018,7 +987,7 @@ fn drive(app: &mut VectorcraftApp, mut open: Open) {
     };
     // Nothing previews on an effect that is not the one the dialog read: OK would refuse what the canvas showed.
     let previewing = previewing && ReadEffects::check(open.read.as_ref(), app, &open.edit_target).is_ok();
-    if previewing || open.owns_preview(app) {
+    if previewing || open.preview.owns(app) {
         match open.ready_to_edit(app) {
             Ok(true) => preview(app, &mut open, &fields, previewing),
             Ok(false) => open.offsets.clear(app),
