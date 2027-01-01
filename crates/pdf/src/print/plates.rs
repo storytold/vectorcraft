@@ -17,8 +17,8 @@ use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, any_overprints, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole,
-    image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, only_knocks_out, over_knockout_shape,
-    refuses_colorize,
+    image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, mode_overprints, only_knocks_out,
+    over_knockout_shape, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
@@ -2004,19 +2004,24 @@ pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) 
 
 /// Whether a file that keeps overprints marks any art of `doc` that the layers show, in the brush tiles
 /// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
-/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it.
+/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it. A
+/// tile with any ink in them ([`vectorcraft_brush::has_ink`]) overprints with its stroke, also when that stroke
+/// is white.
 pub(super) fn has_marked_overprint(doc: &Document) -> bool {
     use std::borrow::Cow;
 
+    // Whether an overprinting stroke draws a tile with ink. Nothing more is looked for then.
+    let marked_art = std::cell::Cell::new(false);
+    let white = DiscardWhite::of(doc);
     let brushes = MaskBrushes::new(doc);
-    // The tiles given in the colors of a stroke, by their address and the text of those colors.
-    let recolored = std::cell::RefCell::new(HashSet::new());
+    // The tiles given so far, by their address, the text of the colors of their stroke and whether it overprints.
+    let given = std::cell::RefCell::new(HashSet::new());
     // The brush renderer omits symbols and pattern paints that draw brushed strokes.
     let drawn_tiles: BTreeMap<_, std::cell::OnceCell<Option<Node>>> =
         brushes.art().map(|art| (std::ptr::from_ref(art), std::cell::OnceCell::new())).collect();
-    doc.has_marked_overprint(|file, n, stroke| {
+    let marked = doc.has_marked_overprint(|file, n, stroke| {
         // A stroke without paint keeps the name of its brush.
-        let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none());
+        let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none() && !marked_art.get());
         let Some(brush) = name.and_then(|name| brushes.named(file, name)) else { return vec![] };
         // Pattern brushes place tiles along the whole path regardless of the stored dash.
         let undashed = (stroke.dash.is_some() && matches!(brush.kind, vectorcraft_brush::BrushKind::Pattern(_))).then(|| {
@@ -2027,18 +2032,25 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
         let stroke = undashed.as_ref().unwrap_or(stroke);
         let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
         let colors = colors.map(|colors| (format!("{colors:?}"), colors));
+        let overprints = stroke.overprint && stroke.width > 0.0 && stroke.opacity > 0.0 && mode_overprints(stroke.blend);
         let drawn = |(_, art): (usize, &Node)| {
             let address = std::ptr::from_ref(art);
             let tile = drawn_tiles.get(&address)?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref()?;
-            let Some((key, colors)) = &colors else { return Some(Cow::Borrowed(tile)) };
-            recolored.borrow_mut().insert((address, key.clone())).then(|| {
-                let mut tile = tile.clone();
-                colors.apply(&mut tile);
-                Cow::Owned(tile)
-            })
+            if !given.borrow_mut().insert((address, colors.as_ref().map(|(key, _)| key.clone()), overprints)) {
+                return None;
+            }
+            let mut tile = Cow::Borrowed(tile);
+            if let Some((_, colors)) = &colors {
+                colors.apply(tile.to_mut());
+            }
+            if overprints && vectorcraft_brush::has_ink(doc, [&*tile], &mut |p| white.discards(p)) {
+                marked_art.set(true);
+            }
+            Some(tile)
         };
         brush.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(drawn).collect()
-    })
+    });
+    marked || marked_art.get()
 }
 
 impl MaskBrushes {
@@ -3393,6 +3405,100 @@ mod mask_tests {
             let art = printed.placed_art_of(key).unwrap();
             let fill = art.children().unwrap()[0].appearance.fill().unwrap();
             assert_eq!((fill.overprint, fill.blend), (overprint, blend), "{how}");
+        }
+    }
+
+    /// Simulated overprints go by the marks that a brush has of its own, whatever the paint of its stroke: a color leaves
+    /// the black below it, and a white that Discard White Overprint knocks out covers it, half opaque too.
+    #[test]
+    fn simulated_overprints_go_by_the_marks_of_a_brush() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_testkit::raster::{render_artboard, render_artboard_overprints};
+
+        let filled =
+            |id: NodeId, area: Rect, color: Color| Node::path(id, shapes::rectangle(area), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let [white, yellow, black] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(y, k)| Color::cmyk(0.0, 0.0, y, k));
+        // Stretched along the line of the stroke, the white covers its right half.
+        let marks = [(0.0, yellow), (40.0, white)].map(|(x, color)| Arc::new(filled(NodeId(0), Rect::new(x, 0.0, 80.0, 10.0), color)));
+        let art = ArtBrush { art: Node::group(NodeId(0), marks.to_vec()), colorization: Colorization::None, ..Default::default() };
+        let brush = Brush { name: "Marks".into(), kind: BrushKind::Art(art) };
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
+        }))
+        .unwrap();
+        for (paint, discard_white) in [(white, true), (black, true), (white, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = ColorMode::Cmyk;
+            doc.setup.discard_white_overprint = discard_white;
+            vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+            let below = filled(doc.alloc_id(), Rect::new(0.0, 0.0, 100.0, 100.0), black);
+            doc.insert(doc.default_layer(), 0, below).unwrap();
+            let mut line = brush_line(doc.alloc_id(), Paint::solid(paint), "Marks");
+            line.appearance.stroke_mut().unwrap().overprint = true;
+            let line_id = line.id;
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            let prepared = super::super::printed_document(&doc, &settings);
+            for (name, pixels) in [
+                ("prepared", render_artboard(&prepared)),
+                ("overprint preview", render_artboard_overprints(&prepared)),
+                ("file", render_artboard(&printed_plate(&doc, settings.clone()))),
+            ] {
+                assert!(pixels.over_white(30, 30)[0] < 64, "{name}, {paint:?}: the yellow leaves the black");
+                assert_eq!(pixels.over_white(70, 30)[0] > 192, discard_white, "{name}, {paint:?}: the white");
+            }
+            doc.node_mut(line_id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
+            let pixels = render_artboard(&super::super::printed_document(&doc, &settings));
+            assert!(pixels.over_white(30, 30)[0] < 64, "half opaque, {paint:?}: the yellow leaves the black");
+            assert_eq!(pixels.over_white(70, 30)[0] > 96, discard_white, "half opaque, {paint:?}: the white");
+        }
+    }
+
+    /// In simulated overprints, an inline graphic of type in a brush leaves the ink below it beside a white letter,
+    /// which covers that ink. Without an overprint the graphic covers it too.
+    #[test]
+    fn simulated_overprints_leave_the_ink_below_an_inline_graphic_in_a_brush() {
+        use craft_geom::{Affine, Point, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::{CharStyle, InlineArt, NodeId, TextObject, TextRun};
+        use vectorcraft_testkit::raster::render_artboard;
+
+        let filled = |id: NodeId, side: f64, color: Color| {
+            Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+        };
+        let [white, yellow, black] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(y, k)| Color::cmyk(0.0, 0.0, y, k));
+        let style = CharStyle { font_family: "Source Sans 3".into(), size: 8.0, fill: Paint::solid(white), ..Default::default() };
+        let mut text = TextObject::point(Point::new(0.0, 8.0), "H", style.clone());
+        text.runs.insert(0, TextRun::inline(InlineArt::new("Dot"), style));
+        text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+        let art = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+        // So far apart, one copy shows, in the middle of the page.
+        let brush = Brush { name: "Type".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (400.0, 400.0), ..Default::default() }) };
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({
+            "placement": {"origin": "topLeft"}, "autoRotate": false, "advanced": {"overprints": "simulate"}
+        }))
+        .unwrap();
+        for overprint in [true, false] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.color_mode = ColorMode::Cmyk;
+            doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(filled(NodeId(0), 10.0, yellow)), dynamic: false });
+            vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+            let below = filled(doc.alloc_id(), 100.0, black);
+            doc.insert(doc.default_layer(), 0, below).unwrap();
+            let mut line = brush_line(doc.alloc_id(), Paint::solid(white), "Type");
+            line.transform(Affine::translate((40.0, 20.0)), false);
+            line.appearance.stroke_mut().unwrap().overprint = overprint;
+            doc.insert(doc.default_layer(), 1, line).unwrap();
+            for (name, printed) in [("prepared", super::super::printed_document(&doc, &settings)), ("file", printed_plate(&doc, settings.clone()))] {
+                let pixels = render_artboard(&printed);
+                let inside = || (20..80).flat_map(|y| (20..80).map(move |x| (x, y)));
+                let count = |shows: &dyn Fn([u8; 3]) -> bool| inside().filter(|&(x, y)| shows(pixels.over_white(x, y))).count();
+                let letter = count(&|[r, g, b]| r.min(g).min(b) > 200);
+                let graphic = count(&|[r, g, b]| r.min(g) > 200 && b < 100);
+                assert!((20..1000).contains(&letter), "{name}, overprint: {overprint}: the white letter on {letter} pixels");
+                assert_eq!(graphic > 20, !overprint, "{name}, overprint: {overprint}: the yellow graphic on {graphic} pixels");
+            }
         }
     }
 

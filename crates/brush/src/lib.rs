@@ -14,6 +14,7 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod ink;
 mod reach;
 pub mod stored_art;
 pub mod track;
@@ -40,6 +41,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, L
 
 pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
+pub use ink::has_ink;
 pub use serde_json;
 pub use vectorcraft_doc::live::type_size;
 
@@ -866,6 +868,21 @@ impl Brush {
         !self.art().is_empty()
     }
 
+    /// Whether the marks of this brush decide how an overprinting `stroke` of `n` prints whose paint is a white that
+    /// Discard White Overprint knocks out (`discards_white`): whether the art that the stroke can draw
+    /// ([`Self::drawn_art`], [`drawn_tile`]) has ink in the colors the stroke gives it ([`has_ink`]). Each paint of the
+    /// art then overprints or knocks out by itself. A brush that draws in the paint of the stroke, or only such whites,
+    /// knocks out with the stroke.
+    pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        let colors = TileColors::of(self, stroke);
+        self.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(|(_, tile)| drawn_tile(doc, tile)).any(|mut tile| {
+            if let Some(colors) = &colors {
+                colors.apply(&mut tile);
+            }
+            has_ink(doc, [&tile], discards_white)
+        })
+    }
+
     /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
     /// ([`stroke_pieces_within`]), or without a path the art they are made of. `None` for a brush
     /// without art of its own ([`Self::has_art`]).
@@ -1353,6 +1370,11 @@ impl BrushLookup {
     /// Look up the brush the stroke draws with.
     pub fn stroke(&self, doc: &Document, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
         self.resolved_stroke(doc, stroke).map(|(brush, _)| brush)
+    }
+
+    /// [`Brush::marks_overprint`] for the brush that `stroke` of `n` draws with. False when it has no known brush.
+    pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| brush.marks_overprint(doc, n, &stroke, discards_white))
     }
 
     /// [`Brush::art_along`] for the stroke's brush; `None` without one.

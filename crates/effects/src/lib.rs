@@ -39,6 +39,7 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod brush_box;
+mod brush_overprint;
 mod choices;
 mod clip;
 pub mod contour;
@@ -120,6 +121,7 @@ pub use bake::{
     open_copied_clips, sized_clip_copies_pass_limit,
 };
 pub use brush_box::{BrushBox, brush_art_box};
+pub use brush_overprint::{darken_overprinting_art, drawn_brush_pieces};
 pub use choices::{ChoiceWords, choice_words};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
@@ -195,7 +197,7 @@ pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
     add_instance_row_effects_to_parts, art_stage_maps, canvas_art, carry_marks_without_region, clip_region_path, clipping_text_outline,
-    clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, draw_print_members,
+    clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, darkens_as_picture, draw_print_members,
     drawn_inline_graphics_art, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels,
     framed_group_art_within, framed_group_copies, framed_type_group, geometry_copies, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,

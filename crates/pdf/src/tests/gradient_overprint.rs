@@ -8,7 +8,9 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::cms::SRGB;
 use vectorcraft_color::freeform::{Freeform, FreeformPoint};
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
+use vectorcraft_color::{
+    BlendMode, Color, ContourGradient, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch,
+};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
@@ -2545,6 +2547,83 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
                 assert_eq!(pdf.contains(&format!(" 0 0 0 0 {op} ")), !in_spot && !knocks_out, "{case}");
                 assert_eq!(pdf.contains("/Separation/Opaque#20White"), *in_spot && !knocks_out, "{case}");
             }
+        }
+    }
+}
+
+/// In an RGB document exported without a destination, a white in overprinting brush art knocks out with Discard White
+/// Overprint on where its own color would keep inks below it: a CMYK white keeps all of them, and one in RGB or gray
+/// the spot inks.
+#[test]
+fn a_white_in_overprinting_brush_art_knocks_out_in_an_rgb_document() {
+    let ink = Swatch { name: "Red Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true };
+    for (white, has_spot, keeps_inks) in [
+        (NONE, false, true),
+        (Color::WHITE, false, false),
+        (Color::gray(0.0), false, false),
+        (NONE, true, true),
+        (Color::WHITE, true, true),
+        (Color::gray(0.0), true, true),
+    ] {
+        for discard in [true, false] {
+            let parts = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(white)))];
+            let mut d = brushed(Node::group(NodeId(0), parts), |st| st.overprint = true);
+            d.color_mode = ColorMode::Rgb;
+            if has_spot {
+                d.swatches.push(ink.clone());
+            }
+            d.setup.discard_white_overprint = discard;
+            let pdf = text(&export_with_report(&d, &options()).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+            let case = format!("{white:?}, spot ink: {has_spot}, discard: {discard}: {pdf}");
+            assert!(pdf.contains("/OP true"), "{case}");
+            assert_eq!(pdf.contains("/Separation/All") && pdf.contains(" 0 scn"), keeps_inks && discard, "{case}");
+            assert_eq!(pdf.contains(" 0 0 0 0 k "), white == NONE && !discard, "{case}");
+        }
+    }
+}
+
+/// A contour gradient of overprinting brush art that can't be drawn as an image takes the color of its first stop, and
+/// a white one knocks out with Discard White Overprint on, as a white fill of the art does.
+#[test]
+fn a_white_first_stop_in_place_of_a_contour_gradient_in_brush_art_knocks_out() {
+    for (first, discard) in [(NONE, true), (NONE, false), (MAGENTA, true)] {
+        let stops = vec![GradientStop::new(0.0, first), GradientStop::new(1.0, CYAN)];
+        let mut contour = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+        // No image can be made with this distance.
+        contour.contour = Some(ContourGradient { distance: 0.0, ..ContourGradient::default() });
+        let mut d = brushed(square(0.0, 10.0, Paint::Gradient(Box::new(contour))), |st| st.overprint = true);
+        d.setup.discard_white_overprint = discard;
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", r.warnings);
+        let pdf = text(&r).split_whitespace().collect::<Vec<_>>().join(" ");
+        let case = format!("{first:?}, discard: {discard}: {pdf}");
+        assert!(pdf.contains("/OP true"), "{case}");
+        assert_eq!(pdf.contains("/Separation/All") && pdf.contains(" 0 scn"), first == NONE && discard, "{case}");
+        assert_eq!(pdf.contains(" 0 0 0 0 k "), first == NONE && !discard, "{case}");
+    }
+}
+
+/// Under an overprinting stroke in a white that Discard White Overprint knocks out, the marks that a brush has in colors
+/// of its own still overprint, and a white of them knocks out. A brush that draws in the paint of the stroke, or in tints
+/// of it, knocks out with the stroke. With the setting off, each overprints whole.
+#[test]
+fn brush_art_on_a_white_stroke_overprints_by_its_own_paints() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter, store};
+    let parts = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(NONE)))];
+    let marks = |colorization| BrushKind::Scatter(Scatter { art: Node::group(NodeId(0), parts.clone()), colorization, ..Default::default() });
+    for (name, kind, own) in [
+        ("marks in their own colors", marks(Colorization::None), true),
+        ("marks in tints of the stroke", marks(Colorization::Tints), false),
+        ("a pen", BrushKind::Calligraphic(Default::default()), false),
+    ] {
+        for discard in [true, false] {
+            let mut d = brushed(square(0.0, 10.0, Paint::None), |st| (st.overprint, st.paint) = (true, Paint::solid(NONE)));
+            store(&mut d, &[Brush { name: "Art".into(), kind: kind.clone() }]);
+            d.setup.discard_white_overprint = discard;
+            let pdf = text(&export_with_report(&d, &options()).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+            let case = format!("{name}, discard: {discard}: {pdf}");
+            assert_eq!(pdf.contains("/OP true"), own || !discard, "{case}");
+            assert_eq!(pdf.contains("/Separation/All") && pdf.contains(" 0 scn"), own && discard, "{case}");
         }
     }
 }

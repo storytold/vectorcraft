@@ -353,6 +353,34 @@ fn flattening_gets_the_answer_of_a_job_with_brush_art_in_the_color_of_its_stroke
     }
 }
 
+/// The marks that a brush has in colors of its own overprint with its stroke, also when the stroke is white. A brush that
+/// draws in the paint of a white stroke, or in tints of it, knocks out with the stroke.
+#[test]
+fn flattening_gets_the_answer_of_a_job_with_brush_art_on_an_overprinting_white_stroke() {
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let marks = |colorization| BrushKind::Art(ArtBrush { art: brush_tile(false, BlendMode::Normal), colorization, ..Default::default() });
+    let yellow = || Some(brush_tile(false, BlendMode::Normal));
+    let on_white_sides = |outer_corner, end| {
+        let mut side = brush_tile(false, BlendMode::Normal);
+        side.appearance.fill_mut().unwrap().paint = white.clone();
+        BrushKind::Pattern(PatternBrush { side, outer_corner, end, colorization: Colorization::None, ..Default::default() })
+    };
+    for (what, kind, overprint, want) in [
+        ("its own colors", marks(Colorization::None), true, true),
+        ("no overprint", marks(Colorization::None), false, false),
+        ("tints of the stroke", marks(Colorization::Tints), true, false),
+        ("the paint of the stroke", BrushKind::Calligraphic(Default::default()), true, false),
+        ("an end tile in its own color", on_white_sides(None, yellow()), true, true),
+        ("a corner tile that a straight path leaves out", on_white_sides(yellow(), None), true, false),
+    ] {
+        let line = shapes::line((10.0, 30.0).into(), (90.0, 30.0).into());
+        let mut d = brushed_print_doc(&[Brush { name: "Over".into(), kind }], &white, vec![line]);
+        let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        Arc::make_mut(&mut children[1]).appearance.stroke_mut().unwrap().overprint = overprint;
+        assert_eq!(answers(&d), [want; 2], "{what}");
+    }
+}
+
 /// An instance can give the overprinting art of its symbol another color: Discard White Overprint goes by the color that
 /// prints, in a symbol inside another one too.
 #[test]

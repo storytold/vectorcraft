@@ -13,7 +13,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Knockout, Node, NodeId, Node
 pub use vectorcraft_engine_art::outlines::{node_path, text_outline};
 use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
-use vectorcraft_render::effects::{BrushArtBaker, is_id_seeded as seeded};
+use vectorcraft_render::effects::{BrushArtBaker, drawn_brush_pieces, is_id_seeded as seeded};
 
 use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
@@ -341,8 +341,7 @@ pub fn outlined_stroke(
         if d.brush_plate.is_some() {
             budget.effects = Some(&effects);
         }
-        let (mut pieces, blend) =
-            vectorcraft_brush::drawing_pieces_with_budget(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
+        let (mut pieces, blend) = drawn_brush_pieces(d, &b, &path.to_bezpath(), &st, d.brush_plate.as_ref(), Default::default(), &mut budget);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -926,7 +925,7 @@ pub fn replace_objects(
 #[cfg(test)]
 mod tests {
     use craft_geom::{Affine, Point, Rect, SubPath, shapes};
-    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
     use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint, Swatch};
     use vectorcraft_doc::appearance::StrokeGradientMode;
     use vectorcraft_doc::{BlendSpacing, BlendSpec, BrushPlate, ImageBlob, LinkInfo, PlacedDocument};
@@ -1008,6 +1007,28 @@ mod tests {
 
         let _kept = KeptBrushes::join(true);
         assert_eq!(reads(&[&unmounted, &unmounted]), 1);
+    }
+
+    /// The outlined art of a stroke whose overprint is simulated darkens paint by paint where its brush has art of its
+    /// own, so that a white mark covers what is below it. The group of the art has the opacity of the stroke.
+    #[test]
+    fn the_outlined_marks_of_a_darkened_stroke_darken_one_by_one() {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |k: f32, side: f64| {
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look))
+        };
+        let art = Node::group(NodeId(0), vec![square(1.0, 8.0), square(0.0, 4.0)]);
+        let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+        let brushes = [Brush { name: "Marks".into(), kind }];
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        (stroke.brush, stroke.opacity) = (Some("Marks".into()), 0.5);
+        (stroke.blend, stroke.darkened) = (BlendMode::Darken, true);
+        let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(90.0, 50.0)], false));
+        let art = outlined_stroke(&mut d, &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap();
+        let mut blends = vec![];
+        art.walk(&mut |n| blends.extend(n.appearance.fill().map(|f| f.blend)));
+        assert_eq!((art.opacity, art.blend, blends), (0.5, BlendMode::Normal, vec![BlendMode::Darken, BlendMode::Normal]));
     }
 
     /// On a print plate, the brushed strokes that one run of the flattener outlines share the limit on what

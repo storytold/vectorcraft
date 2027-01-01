@@ -1213,6 +1213,38 @@ fn outline_edges_keep_the_fill_layers_opacity_blend_and_overprint() {
     }
 }
 
+/// The edges of a member that only an overprinting brushed stroke paints darken what is below them as the art of
+/// the brush does, but for those in a white that Discard White Overprint knocks out. A plate without the inks of
+/// the stroke shows it in white, which is no such white.
+#[test]
+fn outline_edges_in_the_white_of_a_brushed_stroke_cover_with_discard_white_overprint() {
+    use vectorcraft_doc::StrokeLayer;
+    let [white, black] = [0.0, 1.0].map(|k| Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k)));
+    let edges = |paint: &Paint, source: Option<&Paint>, discard_white: bool| {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.discard_white_overprint = discard_white;
+        let mut stroke = StrokeLayer::new(paint.clone(), 2.0);
+        stroke.plate_source = source.cloned().map(Box::new);
+        (stroke.brush, stroke.overprint) = (Some("Marks".into()), true);
+        (stroke.blend, stroke.darkened) = (BlendMode::Darken, true);
+        let look = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let member = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look));
+        let mut g = Node::group(NodeId(10), vec![member, sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
+        g.appearance.effects.push(Effect { id: "pathfinder.outline".into(), params: serde_json::json!({}), visible: true });
+        let edges = pathfinder_children(Some(&doc), &g, None).unwrap();
+        let strokes = edges.iter().filter(|n| n.id == NodeId(1)).filter_map(|n| n.appearance.stroke());
+        let mut looks: Vec<_> = strokes.map(|s| (s.blend, s.darkened)).collect();
+        looks.dedup();
+        looks
+    };
+    let (covers, darkens) = ([(BlendMode::Normal, false)], [(BlendMode::Darken, true)]);
+    assert_eq!(edges(&white, None, true), covers);
+    assert_eq!(edges(&white, None, false), darkens);
+    assert_eq!(edges(&black, None, true), darkens);
+    assert_eq!(edges(&white, Some(&black), true), darkens, "a plate without the black");
+    assert_eq!(edges(&white, Some(&white), true), covers, "a plate of a white stroke");
+}
+
 #[test]
 fn shape_modes_follow_the_pathfinder_panel() {
     let add = pathfinder_children(None, &group_with("pathfinder.add"), None).unwrap();

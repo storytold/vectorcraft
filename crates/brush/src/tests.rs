@@ -4906,6 +4906,46 @@ fn tile_colors_follow_the_stroke_and_its_brush_settings() {
     assert_eq!(fill(&brush(Colorization::Tints, 25.0), &white), Some(Paint::solid(Color::gray(0.25))), "the darkest copy");
 }
 
+/// Under a white stroke the marks of a brush decide where they paint anything but whites in the colors that the
+/// stroke gives them. Pattern tiles count only where the path can draw them.
+#[test]
+fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
+    let doc = Document::new(100.0, 100.0);
+    let white = Paint::solid(Color::gray(0.0));
+    let stroke = StrokeLayer::new(white.clone(), 1.0);
+    let marks_overprint = |brush: &Brush, path: &BezPath| {
+        let n = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+        brush.marks_overprint(&doc, &n, &stroke, &mut |p| *p == white)
+    };
+    let straight = line(0.0, 0.0, 100.0, 0.0);
+    let black = |colorization: Colorization, brightness_jitter: f64| {
+        let marks = Scatter { art: rect_art(4.0, 4.0), colorization, brightness_jitter, ..Default::default() };
+        Brush { name: "a".into(), kind: BrushKind::Scatter(marks) }
+    };
+    for (name, brush, want) in [
+        ("marks in their own colors", black(Colorization::None, 0.0), true),
+        ("tints of the white", black(Colorization::Tints, 0.0), false),
+        ("tints that can get darker", black(Colorization::Tints, 25.0), true),
+        ("a pen", calli(0.0, 1.0, 4.0), false),
+    ] {
+        assert_eq!(marks_overprint(&brush, &straight), want, "{name}");
+    }
+    let mut side = rect_art(4.0, 4.0);
+    side.appearance.fill_mut().unwrap().paint = white.clone();
+    let pattern = Brush {
+        name: "Corners".into(),
+        kind: BrushKind::Pattern(PatternBrush {
+            side,
+            outer_corner: Some(rect_art(4.0, 4.0)),
+            colorization: Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let corner = BezPath::from_svg("M0 50 L50 50 L50 0").unwrap();
+    assert!(!marks_overprint(&pattern, &straight));
+    assert!(marks_overprint(&pattern, &corner));
+}
+
 #[test]
 fn clipped_text_frame_paints_participate_in_brush_overprint() {
     use vectorcraft_doc::{BrushPlate, TextKind, TextObject, overprint::DiscardWhite};
