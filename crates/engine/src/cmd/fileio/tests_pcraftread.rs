@@ -386,18 +386,50 @@ fn a_linked_preview_keeps_its_size_when_it_is_updated() {
 }
 
 /// For the question File › Open asks, the full-size image of a document that is RGB and names no
-/// profile is missing one. There is nothing to ask about the untagged image of a document in another
-/// mode or with a profile.
+/// profile is missing one unless the image names sRGB. There is nothing to ask about the untagged
+/// image of a document in another mode or with a profile.
 #[test]
 fn only_an_rgb_document_without_a_profile_is_missing_one() {
     use super::imagepolicy::ImageProfile;
-    for (mode, icc, missing) in [("Rgb", "null", true), ("Rgb", r#""profile.icc""#, false), ("Cmyk", "null", false)] {
+    use vectorcraft_render::encode::png::with_srgb;
+
+    for (mode, icc, srgb, missing) in
+        [("Rgb", "null", false, true), ("Rgb", r#""profile.icc""#, false, false), ("Cmyk", "null", false, false), ("Rgb", "null", true, false)]
+    {
         let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
         (b.mode, b.icc) = (mode, icc);
-        b.full = Some(Some(png(300, 200, [0, 200, 0, 255])));
+        let full = png(300, 200, [0, 200, 0, 255]);
+        b.full = Some(Some(if srgb { with_srgb(full) } else { full }));
         let loaded = super::load::load_with("art.pcraft", &b.bytes(), &super::pdfimport::LoadOptions::default()).unwrap();
         let says = loaded.image_profile.unwrap();
-        assert_eq!(matches!(says, ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)), missing, "{mode}, {icc}");
+        assert_eq!(matches!(says, ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)), missing, "{mode}, {icc}, sRGB: {srgb}");
+    }
+}
+
+/// Place assigns the document's profile to an untagged composite and keeps an sRGB composite as sRGB.
+#[test]
+fn placing_a_pcraft_composite_that_names_srgb_keeps_it_untagged() {
+    use vectorcraft_color::cms;
+    use vectorcraft_render::encode::png::with_srgb;
+
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_pcraftread::placing_a_pcraft_composite_that_names_srgb_keeps_it_untagged") {
+        return;
+    }
+    let full = png(300, 200, [0, 200, 0, 255]);
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    for (full, expected) in [(with_srgb(full.clone()), &[][..]), (full, p3.as_ref())] {
+        let mut b = Bundle::new(vec![plain([255, 0, 0, 255], 1.0)]);
+        b.full = Some(Some(full));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let r = s.execute("file.place", &json!({"name": "art.pcraft", "dataBase64": vectorcraft_format::base64_encode(&b.bytes())})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+        let NodeKind::Image(im) = &node.kind else { panic!("an image, got {:?}", node.kind) };
+        let icc = super::imagepolicy::rgb_icc(&doc.images[&im.key].bytes);
+        assert_eq!(icc.as_deref(), Some(expected));
     }
 }
 

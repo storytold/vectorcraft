@@ -74,8 +74,8 @@ pub struct Reading<'a> {
     /// Set by the reader of a raster image whose file embeds an ICC profile that the image leaves out
     /// ([`super::RasterImage::icc_left_out`]).
     pub icc_left_out: &'a Cell<bool>,
-    /// Set by the reader of a raster image that can tell whether the file stores RGB colors, which
-    /// decides whether File › Open asks about an image without a profile.
+    /// Set by the reader of a raster image that can tell whether the file stores RGB colors and doesn't
+    /// say that they are sRGB. This decides whether File › Open asks about an image without a profile.
     pub stores_rgb: &'a Cell<Option<bool>>,
     /// Set by the reader of a layered raster image whose layers can't be read, so that its merged image
     /// came in.
