@@ -5718,13 +5718,13 @@ pub fn builds_solid(n: &Node) -> bool {
 }
 
 /// The Knockout Group of `art`, the art of live object `n`, whatever is around `n`: that of a blend,
-/// except that On is Off when its steps show no knockout, and Off when a 3D effect of `n` builds a
-/// solid ([`builds_solid`]) and for the other live objects
-/// ([`vectorcraft_doc::live::draws_as_one_element`]). A blend whose 3D effect builds nothing draws its
+/// except that On is Off when its steps show no knockout, and Off when geometry effects reshape the blend
+/// ([`reshapes_blend`]), when a 3D effect of `n` builds a solid ([`builds_solid`]) and for the other live
+/// objects ([`vectorcraft_doc::live::draws_as_one_element`]). A blend whose 3D effect builds nothing draws its
 /// steps flat ([`crate::bake::draws_flat_steps`]), which matters only when their knockout shows.
 fn live_knockout(doc: Option<&Document>, n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
     let flat = || vectorcraft_doc::blend::knockout_shows(art) && crate::bake::draws_flat_steps(doc, n);
-    if vectorcraft_doc::live::draws_as_one_element(n) || builds_solid(n) && !flat() {
+    if vectorcraft_doc::live::draws_as_one_element(n) || reshapes_blend(n) || builds_solid(n) && !flat() {
         return vectorcraft_doc::Knockout::Off;
     }
     if n.knockout == vectorcraft_doc::Knockout::On && !vectorcraft_doc::blend::knockout_shows(art) {
@@ -8124,6 +8124,12 @@ pub(crate) fn reshapes_for_drawing(n: &Node) -> bool {
     has_transform_art(n) || needs_outline(n) && (has_shape_effects(n) || has_type_row_raster(n))
 }
 
+/// Is `n` a blend that is drawn as the art its geometry effects make of it ([`reshape`])? That art is one
+/// element, and its steps never knock each other out ([`dressed`]).
+pub(crate) fn reshapes_blend(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. }) && reshapes_for_drawing(n)
+}
+
 fn has_shape_effects(n: &Node) -> bool {
     crate::has_geometry(&n.appearance.effects)
         || n.projection().is_some()
@@ -8380,7 +8386,14 @@ pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 /// Expand outlined art using the type row raster state before raster effects were removed.
 pub fn expand_outlined_with_type_row_raster(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, type_row_raster: bool) -> Option<Node> {
     let paint = if type_row_raster { OutlinePaint::RowRaster(TypeRowLayout::default()) } else { OutlinePaint::Standard };
-    with_complete_inlines(|| expanded_art(doc, n, symbol_art, paint))
+    with_complete_inlines(|| expanded_art(doc, n, symbol_art, paint, true))
+}
+
+/// [`expand_outlined`] of `n`, a path or compound path, with the copies that its Transform effects make as
+/// contours of one path, as the canvas draws them ([`reshape`]). Copies that each carry raster effects
+/// ([`copies_carry_raster`]) are still objects of their own.
+pub fn expand_outlined_on_one_path(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    with_complete_inlines(|| expanded_art(doc, n, None, OutlinePaint::Standard, false))
 }
 
 /// Reject art when a limit left inline artwork out or its geometry effects were incomplete
@@ -8396,15 +8409,15 @@ fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     art.ok()?.filter(|_| !dropped)
 }
 
-/// [`expand_outlined`] whatever happened to the inline graphics.
-fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, paint: OutlinePaint) -> Option<Node> {
+/// [`expand_outlined`] whatever happened to the inline graphics, or without `apart`
+/// [`expand_outlined_on_one_path`].
+fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, paint: OutlinePaint, apart: bool) -> Option<Node> {
     let _painted = PaintedType::enter(n);
-    // A path whose Transform effect copies it, or scales its strokes or moves its patterns: each
-    // copy an object of its own with the path's fills and strokes, the copies of each Transform
-    // effect in a group of their own (copies of copies nest), as the reference app expands them
-    // (#5612).
+    // With `apart`, a path whose Transform effect copies it, or scales its strokes or moves its
+    // patterns: each copy an object of its own with the path's fills and strokes, the copies of each
+    // Transform effect in a group of their own (copies of copies nest) (#5612).
     let mut art = if has_transform_art(n) || has_transform_copies(n) {
-        as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (true, None, paint))?
+        as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (apart, None, paint))?
     } else {
         let own_paint = match n.kind {
             NodeKind::Text(_) => {
