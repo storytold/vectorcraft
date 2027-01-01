@@ -3509,7 +3509,12 @@ impl Story {
         // Does the file have as many lines, each in the row and column it is in here?
         let one_cell = (t.area.rows, t.area.columns) == (1, 1);
         let in_its_cell = |(at, line): (&Point, &vectorcraft_text::LineInfo)| {
-            laid.frames.get(line.region).is_some_and(|cell| cell.inflate(SAME_LINE, SAME_LINE).contains(*at))
+            laid.frames.get(line.region).is_some_and(|cell| {
+                // A negative indent starts a line before its row or column.
+                let start = if line.para_rtl { line.x1 } else { line.x0 };
+                let start = if vertical { Rect::new(cell.x0, start, cell.x0, start) } else { Rect::new(start, cell.y0, start, cell.y0) };
+                cell.union(start).inflate(SAME_LINE, SAME_LINE).contains(*at)
+            })
         };
         let same_lines = places.len() == laid.lines.len() && (one_cell || places.iter().zip(&laid.lines).all(in_its_cell));
         let (mut of_first, mut of_last) = (0.0, 0.0);
@@ -8308,8 +8313,13 @@ mod tests {
 
     /// [`placed_area`] with the places `lines` of the canvas where the file's lines start.
     fn placed_area_at(text: &str, frames: &[&str], lines: Vec<(f64, f64)>) -> (bool, TextObject) {
+        placed_paragraphs(text, &Para::default(), frames, lines)
+    }
+
+    /// [`placed_area_at`] with paragraphs of the attributes `para`.
+    fn placed_paragraphs(text: &str, para: &Para, frames: &[&str], lines: Vec<(f64, f64)>) -> (bool, TextObject) {
         let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
-        let mut s = story(text, &[], &Para::default());
+        let mut s = story(text, &[], para);
         s.frames = frames.iter().map(|o| area_frame(o)).collect();
         s.lines = lines;
         let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
@@ -8478,6 +8488,33 @@ mod tests {
         for second in [true, false] {
             let file = own.iter().map(|l| (if second { l.x0 } else { own[0].x0 }, l.baseline - 2.0)).collect();
             assert_eq!(placed_area_at(text, &[options], file).0, second, "in the second column: {second}");
+        }
+        // Lines with a negative indent start before their column, in the gutter or the column before.
+        let hanging = Para { first_indent: -4.0, ..Para::default() };
+        for options in ["/4 2 /8 18 /13 1", "/4 2 /8 0 /13 1"] {
+            let (_, t) = placed_paragraphs(text, &hanging, &[options], vec![]);
+            let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            let own = &lay.lines;
+            assert_eq!((own.len(), own[0].region, own[7].region), (8, 0, 1), "{options}");
+            assert!(own.iter().all(|l| (l.x0 - lay.frames[l.region].x0 + 4.0).abs() < 1e-6), "{options}: {own:?}");
+            for second in [true, false] {
+                let file = own.iter().map(|l| (if second { l.x0 } else { own[0].x0 }, l.baseline - 2.0)).collect();
+                assert_eq!(placed_paragraphs(text, &hanging, &[options], file).0, second, "{options}, in the second column: {second}");
+            }
+        }
+        // Lines that run on into the second column start in the first: one that starts in the second is
+        // another column's in the file.
+        let (text, long) = ("One two three four six\r".repeat(8), Para { right_indent: -80.0, ..Para::default() });
+        let options = "/4 2 /8 0 /13 1";
+        let (_, t) = placed_paragraphs(&text, &long, &[options], vec![]);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let (own, second) = (&lay.lines, lay.frames[1].x0);
+        let last = own.iter().filter(|l| l.region == 0).count() - 1;
+        assert!(own.len() == 8 && last < 7, "{own:?}");
+        assert!(own[last].x1 > second + 1.0, "the first column's last line runs on into the second: {:?}", own[last]);
+        for moved in [false, true] {
+            let file = own.iter().enumerate().map(|(k, l)| (if moved && k == last { second } else { l.x0 }, l.baseline - 2.0)).collect();
+            assert_eq!(placed_paragraphs(&text, &long, &[options], file).0, !moved, "that line in the second column: {moved}");
         }
     }
 

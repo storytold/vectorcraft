@@ -10088,14 +10088,7 @@ fn a_later_frame_of_a_thread_sets_its_lines_as_the_first_one_does() {
     ];
     let whole = document_of(&frames, &[story("one two three four five six seven eight\r", &[0, 1, 2, 3, 4], "/0 0", "/1 8.0")]);
     // The first frame's one line, 5 pt below its top at 90.
-    let (x, y) = canvas(30.0, 85.0);
-    let laid = format!(
-        "/2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ {x} {y} ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
-         << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 8 >> >> ] >> ] >> ] >> ] >> ] >> ]"
-    );
-    let named = "/1 << /0 [ << /0 0 >> << /0 1 >> << /0 2 >> << /0 3 >> << /0 4 >> ]";
-    assert_eq!(whole.matches(named).count(), 1, "{whole}");
-    let doc = whole.replace(named, &format!("{named} {laid}"));
+    let doc = first_laid_out_in_a_line(&whole, &[0, 1, 2, 3, 4], canvas(30.0, 85.0), 8);
     let objects: String = (0..5).map(|k| frame_object(0, k)).collect();
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
@@ -10124,6 +10117,30 @@ fn a_later_frame_of_a_thread_sets_its_lines_as_the_first_one_does() {
     for (t, first) in [(first, 0.25), (second, -0.25)] {
         assert_eq!(t.area.line_shift, Some(vectorcraft_doc::LineShift { first, ..Default::default() }));
     }
+}
+
+/// A later frame of a thread with room for a line where its options put it. The file has the first
+/// frame's line lower than that frame's options put it, and as much lower the later frame has no room
+/// for its own: it is made taller.
+#[test]
+fn a_later_frame_is_made_taller_for_a_first_line_that_goes_lower() {
+    let frame = |y0: f64, y1: f64| format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(30.0, y0, 80.0, y1));
+    let whole = document_of(&[frame(70.0, 90.0), frame(48.0, 60.0)], &[story("one two three four five six\r", &[0, 1], "/0 0", "/1 8.0")]);
+    // The first frame's one line, 12 pt below its top at 90.
+    let doc = first_laid_out_in_a_line(&whole, &[0, 1], canvas(30.0, 78.0), 8);
+    let objects = frame_object(0, 0) + &frame_object(0, 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let [first, second] = texts.as_slice() else { panic!("two frames: {:?}", r.warnings) };
+    let line = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), first).lines.remove(0);
+    assert!(line.ascent + line.descent < 12.0, "a frame of 12 pt has room for a line where its options put it: {line:?}");
+    let shift = first.area.line_shift.expect("the line is lower than its ascent puts it");
+    assert!(shift.first > 0.0, "{shift:?}");
+    assert_eq!(second.area.line_shift, Some(shift));
+    let [a, b] = [first, second].map(|t| t.area_frame().unwrap().bounds().unwrap());
+    assert!((b.y0 - a.y0 - 30.0).abs() < 1e-6, "its top stays: {b:?}");
+    assert!(b.height() >= line.baseline - a.y0 + line.descent, "{b:?} has no room for {line:?}");
 }
 
 /// Area type threaded through two frames takes the page's type in both: the story is made whole in
@@ -12223,9 +12240,15 @@ fn area_document(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> String {
 
 /// The text document `doc` with the story of frame `frame` laid out in one line of `n` characters,
 /// which starts at `(x, y)` on the canvas.
-fn laid_out_in_a_line(doc: &str, frame: usize, (x, y): (f64, f64), n: usize) -> String {
-    let story = format!("/1 << /0 [ << /0 {frame} >> ]");
-    assert_eq!(doc.matches(&story).count(), 1, "one story of frame {frame}");
+fn laid_out_in_a_line(doc: &str, frame: usize, at: (f64, f64), n: usize) -> String {
+    first_laid_out_in_a_line(doc, &[frame], at, n)
+}
+
+/// [`laid_out_in_a_line`] for the story threaded through `frames`: its first frame has the line.
+fn first_laid_out_in_a_line(doc: &str, frames: &[usize], (x, y): (f64, f64), n: usize) -> String {
+    let named: Vec<String> = frames.iter().map(|frame| format!("<< /0 {frame} >>")).collect();
+    let story = format!("/1 << /0 [ {} ]", named.join(" "));
+    assert_eq!(doc.matches(&story).count(), 1, "one story of the frames {frames:?}");
     let line = format!(
         "/2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ {x} {y} ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
          << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 {n} >> >> ] >> ] >> ] >> ] >> ] >> ]"

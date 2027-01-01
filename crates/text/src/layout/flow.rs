@@ -904,11 +904,12 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
     // next row/column if it no longer fits).
     loop {
         let before = refit.then(|| pen.clone());
-        let first_in_region = pen.prev.is_none();
         let Some((mut baseline, mut x0, mut x1, same_baseline)) = pen.place(est, ind_l, ind_r, word) else {
             cx.out.overflow = cx.text.len() > if *i < n { sg[*i].byte } else { pr.start };
             return None;
         };
+        // In the row or column it was placed in, which can be the next one.
+        let first_in_region = pen.prev.is_none();
         let hyphenate = (para.hyphenate && (*hyphen_limit == 0 || *hyphen_run < *hyphen_limit)).then_some((&para.hyphenation, *zone));
         let glyphs: &[SGlyph] = sg;
         let custom_pairs = *custom_pairs;

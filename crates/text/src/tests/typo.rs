@@ -1718,6 +1718,33 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
     assert!(other_sizes >= 20, "lines of another size than the first start {other_sizes} columns");
 }
 
+/// `LineInfo::first_baseline` of a line in two sizes, whose first word has the smaller one, that goes
+/// on to the next column because the first has no room for that word below its last line.
+#[test]
+fn a_line_of_two_sizes_starts_the_next_column_at_its_first_baseline() {
+    let (small, large) = ("One\nTwo\nsmall ", "Large");
+    for model in [vectorcraft_doc::LeadingModel::RomanBaseline, vectorcraft_doc::LeadingModel::EmBoxTop] {
+        for first_baseline in
+            [FirstBaseline::Ascent, FirstBaseline::CapHeight, FirstBaseline::XHeight, FirstBaseline::Leading, FirstBaseline::EmBoxHeight]
+        {
+            for lower in [0.0, 0.25] {
+                let what = format!("{model:?} {first_baseline:?} {lower}");
+                // Two lines of 12 pt fit in a column, and a third one doesn't.
+                let mut t = area("", style(12.0), Rect::new(0.0, 0.0, 420.0, 36.5), Justify::Left);
+                t.runs = vec![run(small, 12.0), run(large, 18.0)];
+                t.para.leading_model = model;
+                let opts = LayoutOptions { columns: 2, gutter: 20.0, first_baseline, lines_lower: (lower, 0.0), ..Default::default() };
+                let l = layout_with(db(), &t, &opts);
+                let regions: Vec<usize> = l.lines.iter().map(|li| li.region).collect();
+                assert_eq!(regions, [0, 0, 1], "{what}");
+                let line = &l.lines[2];
+                assert!(line.ascent > 1.4 * l.lines[0].ascent, "{what}: {line:?}");
+                assert!((line.baseline - line.first_baseline).abs() < 1e-9, "{what}: {line:?}");
+            }
+        }
+    }
+}
+
 /// `LayoutOptions::lines_lower`: the lines go lower by a share of the first line's ascent, twice as
 /// far at twice the size, and their glyphs with them. With Justify the first and the last line have a
 /// share each, and the line halfway between them goes half of both.

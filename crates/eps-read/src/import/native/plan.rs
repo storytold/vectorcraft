@@ -297,30 +297,35 @@ pub(super) fn make_slots(
     notes: &mut TypeNotes,
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
+    // Which of them are set in fonts of the file.
+    let mut bound = vec![false; infos.len()];
     let mut made: Vec<Option<Made>> = infos
         .iter()
+        .zip(&mut bound)
         .enumerate()
-        .map(|(k, info)| {
+        .map(|(k, (info, bound))| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
             let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
-            let bound = match &mut node.kind {
-                NodeKind::Text(text) => bind_fonts(text),
-                _ => false,
-            };
-            notes.left_out_of(story);
-            let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind {
-                notes.taller += usize::from(story.fit_first_line(text));
-                notes.deeper += usize::from(story.fit_last_lines(text));
-                if bound {
-                    crate::import::file_fonts::remeasure(text);
-                }
+                *bound = bind_fonts(text);
             }
+            notes.left_out_of(story);
+            let (node, region) = placed(info, story, node, t, to_doc);
             Some((Box::new(node), region))
         })
         .collect();
     share_line_shift(infos, stories, &mut made);
+    // Each frame is fitted with its lines at their final height.
+    for ((story, made), bound) in stories.iter().zip(&mut made).zip(bound) {
+        let (Some(story), Some((node, _))) = (story, made) else { continue };
+        let NodeKind::Text(text) = &mut node.kind else { continue };
+        notes.taller += usize::from(story.fit_first_line(text));
+        notes.deeper += usize::from(story.fit_last_lines(text));
+        if bound {
+            crate::import::file_fonts::remeasure(text);
+        }
+    }
     made
 }
 
