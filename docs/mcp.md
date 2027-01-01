@@ -29208,8 +29208,8 @@ recorded for undo.
   within individual style runs, so none can replace a match spanning runs. The structured search can match text across
   runs. In a group of conditions joined with `and`, the style conditions (fill, stroke, stroke weight, font and font
   size) must all hold on one run, and a text match counts only when every run it touches meets them. In a group without
-  a text condition, `isNot` and `ne` must hold on every run of the text. Conditions on different sides of an `or` match
-  on their own.
+  a text condition, `isNot` and `ne` must hold on every run of the text. Runs with no characters count only when the
+  whole text is empty. Conditions on different sides of an `or` match on their own.
 
 `edit.replaceMatch {find, replace?, matchCase?, wholeWord?, id, start, end}` replaces that one match with `replace`
 as one undo step and returns `{id, start, end, replaced}`, with `start` and `end` the replacement's bytes. Bytes that
