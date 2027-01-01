@@ -234,7 +234,7 @@ fn named_fonts_set_the_letters_of_the_glyph_list() {
 
 /// A program that sets a copy of Helvetica, 20 points, whose encoding has the names `names` (`dup 200 /ccaron
 /// put …`), and runs `body`.
-fn helvetica_with(names: &str, body: &str) -> crate::Imported {
+pub(super) fn helvetica_with(names: &str, body: &str) -> crate::Imported {
     let setup = named_font_setup("Helvetica", names);
     read(&format!("{setup} {body}"))
 }
@@ -249,7 +249,7 @@ fn named_font_setup(font: &str, names: &str) -> String {
 }
 
 /// Install the synthetic font that forms lam with alef through a required ligature.
-fn required_ligature_setup() -> String {
+pub(super) fn required_ligature_setup() -> String {
     static FONT: std::sync::Once = std::sync::Once::new();
     FONT.call_once(|| {
         let font = vectorcraft_text::test_fonts::lam_alef_font(b"rlig").unwrap();
@@ -271,6 +271,78 @@ fn required_ligatures_only_split_across_codes() {
     assert_eq!((*alef, *lam), ('\u{0627}', '\u{0644}'));
     assert!((right - left - 20.0).abs() < 0.05, "{drawn:?}");
     assert_eq!(drawn_at(joined).len(), 1);
+}
+
+/// In one string, letters of separate codes are placed one by one and those of one code stay joined, also where
+/// the string is set in several pieces.
+#[test]
+fn a_ligature_of_one_code_stays_beside_letters_of_separate_codes() {
+    let setup = required_ligature_setup();
+    // Lam and alef joined at the left, then alef and lam.
+    for moves in ["20 20 20", "20 300 20"] {
+        let r = read(&format!("{setup} 10 20 moveto (\\312\\310\\311) [{moves}] xshow"));
+        let mut drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
+        drawn.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let [(joined, first), (alef, left), (lam, right)] = drawn.as_slice() else { panic!("{moves}: {drawn:?}") };
+        assert_eq!((*joined, *alef, *lam), ('\u{0644}', '\u{0627}', '\u{0644}'), "{moves}");
+        assert!((first - 10.0).abs() < 0.05, "{moves}: {drawn:?}");
+        assert!((left - first - 20.0).abs() < 0.05, "{moves}: {drawn:?}");
+        let apart = if moves == "20 20 20" { 20.0 } else { 300.0 };
+        assert!((right - left - apart).abs() < 0.05, "{moves}: {drawn:?}");
+    }
+}
+
+/// Set a standard ligature of one left-to-right code and keep the next code at the file's position.
+#[test]
+fn a_left_to_right_ligature_of_one_code_keeps_the_files_spacing() {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::ligature_caret_font(None).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    let setup = named_font_setup("CarettestSans-Regular", "dup 200 /f_i put");
+    for (codes, first, second) in [("\\310i", 'f', 'i'), ("i\\310", 'i', 'f')] {
+        let program = format!("{setup} 10 20 moveto ({codes}) [20 300] xshow");
+        let r = read(&program);
+        let drawn: Vec<_> = texts(&r).iter().flat_map(drawn_at).collect();
+        let [(a, left), (b, right)] = drawn.as_slice() else { panic!("{codes}: {drawn:?}") };
+        assert_eq!((*a, *b), (first, second), "{codes}");
+        assert!((left - 10.0).abs() < 0.05, "{codes}: {drawn:?}");
+        assert!((right - 30.0).abs() < 0.05, "{codes}: {drawn:?}");
+        check(&format!("{setup} gsave nulldevice 10 20 moveto ({codes}) [20 300] xshow currentpoint pop grestore 330 sub abs 0.01 lt"));
+    }
+}
+
+/// Type at a code whose glyph name says no character has the code's own letter, with a warning that counts as a
+/// loss when the type or its outline is painted. Measuring it, and a name of a code that shows nothing, give none.
+#[test]
+fn glyph_names_that_say_no_character_are_noted_where_type_shows() {
+    use super::text::UNREAD_NAMES;
+    let names = "dup 200 /nosuchglyph put dup 201 /controlHT put dup 202 /.notdef put dup 32 /nosuchblank put";
+    let cases = [
+        // The code is that of a space.
+        ("( ) show", 1),
+        ("(A ) [20 3 20 0] xyshow", 1),
+        ("( ) stringwidth pop pop", 0),
+        ("(\\310) show", 1),
+        ("(A\\310) [20 20] xshow", 1),
+        ("(\\310) false charpath fill", 1),
+        ("(\\310) stringwidth pop pop", 0),
+        ("(\\310) false charpath newpath", 0),
+        // The second code stays on the baseline and has no paint.
+        ("{pop pop nulldevice} (A ) kshow", 0),
+        ("{pop pop nulldevice} (A\\310) kshow", 0),
+        // The second code moves across the baseline and is not painted.
+        ("{pop pop 0 5 rmoveto nulldevice} (A\\310) kshow", 0),
+        ("{pop pop 0 5 rmoveto nulldevice} (\\310A) kshow", 1),
+        ("(A) show", 0),
+        ("(A\\311) show", 0),
+        ("(A\\312) show", 0),
+    ];
+    for (shown, notes) in cases {
+        let r = helvetica_with(names, &format!("10 20 moveto {shown} 0 0 5 5 rectfill"));
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{shown}: {:?}", r.warnings);
+    }
 }
 
 /// Measure exactly the advances used by the outlines of reordered text.
@@ -363,6 +435,24 @@ fn a_mark_beyond_tracking_starts_a_stretch() {
         let origin = craft_geom::Point::ZERO;
         assert!(((mark.xf * origin).x - (t[0].xf * origin).x - 60.0).abs() < 0.05);
     }
+}
+
+/// Position a combining mark and the next letter at the points given by `xshow`.
+#[test]
+fn xshow_positions_a_combining_mark_from_its_own_code() {
+    let setup = named_font_setup("Inter-Regular", "dup 200 /uni0301 put");
+    let r = read(&format!(
+        "{setup} 10 20 moveto (A\\310B) [40 0 15] xshow \
+         50 50 moveto (\\310) show 50 80 moveto (B) show"
+    ));
+    let t = texts(&r);
+    let [positioned, mark_alone, next_alone] = t.as_slice() else { panic!("{t:#?}") };
+    let drawn = drawn_at(positioned);
+    let [('A', _), ('\u{0301}', mark), ('B', next)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    let reference = [drawn_at(mark_alone), drawn_at(next_alone)].concat();
+    let [('\u{0301}', expected_mark), ('B', expected_next)] = reference.as_slice() else { panic!("{reference:?}") };
+    assert!((mark - expected_mark).abs() < 0.05, "{drawn:?} vs {reference:?}");
+    assert!((next - expected_next).abs() < 0.05, "{drawn:?} vs {reference:?}");
 }
 
 /// Compare the memory peak of equal byte strings with different decoded lengths.

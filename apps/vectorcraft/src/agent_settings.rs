@@ -62,6 +62,12 @@ pub fn files_outside_folders(dir: &Path) -> bool {
     read_saved(&dir.join(FILE_ACCESS_FILE)).is_some_and(|saved| saved.get(FILES_OUTSIDE_FOLDERS) == Some(&Value::Bool(true)))
 }
 
+/// Whether “Let agents use files outside their folders” is on now in the settings folder of this computer. A run without
+/// preferences (`VECTORCRAFT_NO_PREFS`) reads none.
+pub fn any_file_is_on() -> bool {
+    std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() && crate::prefs_dir::prefs_dir().is_some_and(|dir| files_outside_folders(&dir))
+}
+
 /// The JSON object saved in `file`; `None` when there is none or it can't be read.
 fn read_saved(file: &Path) -> Option<serde_json::Map<String, Value>> {
     let file = std::fs::File::open(file).ok()?;

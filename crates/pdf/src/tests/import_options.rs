@@ -285,6 +285,16 @@ fn info_gives_the_boxes_of_a_user_unit_page_in_points() {
 }
 
 #[test]
+fn user_units_are_those_of_the_picked_pages() {
+    let page = |entries: &str| PdfPage { entries: entries.into(), ..PdfPage::new(20.0, 20.0, "") };
+    let bytes = pdf(&[page("/UserUnit 10"), page(""), page("/UserUnit 2.5"), page("/UserUnit 10")], None);
+    let opened = open_pdf(&bytes, None).unwrap();
+    assert_eq!(opened.user_units(None), [1.0, 2.5, 10.0]);
+    assert_eq!(opened.user_units(Some(&[3, 0])), [10.0]);
+    assert_eq!(opened.user_units(Some(&[1, 2, 9])), [1.0, 2.5]);
+}
+
+#[test]
 fn a_page_without_area_gets_the_size_viewers_give_it() {
     let bytes = pdf(&[PdfPage { media: [0.0, 0.0, 0.0, 0.0], ..PdfPage::new(0.0, 0.0, "") }], None);
     let i = info(&bytes, None).unwrap();

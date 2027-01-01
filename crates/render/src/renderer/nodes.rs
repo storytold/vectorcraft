@@ -1479,6 +1479,7 @@ impl Renderer {
         // doesn't dim it: it is no object around the isolated one.
         let shared_masks = std::mem::take(&mut self.shared_masks);
         let settled = std::mem::replace(&mut self.isolation_settled, true);
+        let brush = std::mem::take(&mut self.brush_overprints);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -1541,6 +1542,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
         self.isolation_settled = settled;
+        self.brush_overprints = brush;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1556,8 +1558,17 @@ impl Renderer {
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let outer = self.isolation_settled;
         self.isolation_settled = outer || f.opts.isolated == Some(a.id);
-        self.draw_arc_now(ctx, f, a);
+        self.in_blend_of(a, |r| r.draw_arc_now(ctx, f, a));
         self.isolation_settled = outer;
+    }
+
+    /// `draw`s `n`. In the art of a brush that blends as one picture, the inline graphics of type cover what is
+    /// below them in it, so [`Self::brush_overprints`] is off there.
+    fn in_blend_of(&mut self, n: &Node, draw: impl FnOnce(&mut Self)) {
+        let outer = self.brush_overprints;
+        self.brush_overprints &= n.blend == vectorcraft_color::BlendMode::Normal;
+        draw(self);
+        self.brush_overprints = outer;
     }
 
     /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
@@ -1731,6 +1742,11 @@ impl Renderer {
 
     /// [`Self::draw_node`] after culling and Layer Options.
     fn draw_layer_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        self.in_blend_of(n, |r| r.draw_layer_node_in_brush(ctx, f, n));
+    }
+
+    /// [`Self::draw_layer_node`] with [`Self::brush_overprints`] as `n` has it.
+    fn draw_layer_node_in_brush(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
         // Isolation mode: the art around the isolated container draws dimmed (#833).
         if let Some((isolated, path)) = self.isolation_path(f) {
             // A container on the way down to it draws as usual: its members decide.
@@ -2233,11 +2249,14 @@ impl Renderer {
     /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
     pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        // The type in a symbol is part of that symbol's picture, not of a brush's art.
+        let brush = std::mem::take(&mut self.brush_overprints);
         if kept {
             self.draw_kept_node(ctx, f, art);
         } else {
             self.draw_forced_arc(ctx, f, art);
         }
+        self.brush_overprints = brush;
         self.made_again = outer;
     }
 

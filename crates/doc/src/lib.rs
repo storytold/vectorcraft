@@ -99,7 +99,7 @@ pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
-mod pucker_bloat;
+pub mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;

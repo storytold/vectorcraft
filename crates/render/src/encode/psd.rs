@@ -1238,21 +1238,43 @@ fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
 /// that a geometry effect closes afterward does not. When a generation limit refuses the evaluation,
 /// each closed member counts.
 fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
+    // Art whose subpaths are settled no longer has the limit on its fill.
+    let paints = |c: &Node| c.appearance.items.iter().any(|i| !fills_nothing(c, i)) && c.geometric_bounds().is_some();
+    painted_art_has(doc, n, i, &paints)
+        .unwrap_or_else(|| effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed)))
+}
+
+/// Does `holds` hold for an object of the art that fill or stroke `i` of layer or group `n` paints? `None`
+/// when a generation limit refuses that art.
+fn painted_art_has(doc: &Document, n: &Node, i: &AppearanceItem, holds: &dyn Fn(&Node) -> bool) -> Option<bool> {
     let mut own = n.clone();
     own.appearance.items = vec![i.clone()];
     own.appearance.contents_index = None;
-    let Some(art) = effects::evaluate_container(Some(doc), &own) else {
-        return effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed));
-    };
+    let art = effects::evaluate_container(Some(doc), &own)?;
     let mut found = false;
-    effects::each_own_paint_art(&own, &art, &mut |_, painted| {
-        painted.walk(&mut |c| {
-            // Art whose subpaths are settled no longer has the limit on its fill.
-            let paints = c.appearance.items.iter().any(|i| !fills_nothing(c, i));
-            found |= paints && c.geometric_bounds().is_some();
-        });
-    });
-    found
+    effects::each_own_paint_art_in(Some(doc), &own, &art, &mut |_, painted| painted.walk(&mut |c| found = found || holds(c)));
+    Some(found)
+}
+
+/// Does the brush art of a stroke that layer or group `n` paints its members with blend with what is below `n`?
+/// The strokes are looked at in the art that `n` paints with them: a translucent one over several shapes is a
+/// translucent group of opaque strokes there, whose brush art still blends. That art is made only for a brush
+/// that has blending tiles. Every tile counts for a 3D effect, which builds shapes of its own, and when a
+/// generation limit refuses the art.
+fn own_brush_blends(n: &Node, by: Blending) -> bool {
+    let Some(brushes) = by.brushes else { return false };
+    n.appearance.items.iter().any(|i| {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        let draws = s.blend == BlendMode::Normal && s.opacity > 0.0 && effects::paints(i);
+        if !draws || !brushes.stroke_blends(s, by, BrushPath::Changed) {
+            return false;
+        }
+        if effects::has_solid(n) || effects::has_revolve(n) {
+            return true;
+        }
+        let blends = |c: &Node| brush_blends(&c.appearance, by, BrushPath::Temporary(c));
+        painted_art_has(by.doc, n, i, &blends).unwrap_or(true)
+    })
 }
 
 /// Does fill or stroke `i` of `n` paint in a blend mode, given a shape? One with no paint or at no
@@ -1267,7 +1289,8 @@ fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
 /// renderer paints counts:
 /// - The fills and strokes of paths, compound paths and type paint them, and those of a type path
 ///   paint the path.
-/// - Those of a layer or group paint the shapes in it ([`has_shape`]).
+/// - Those of a layer or group paint the shapes in it ([`has_shape`], and [`own_brush_blends`] for the
+///   brushes of its strokes).
 /// - Those of an image paint only with an effect that gives them a shape.
 /// - Those of a symbol instance only stain its art, and other live objects don't draw theirs.
 ///
@@ -1299,9 +1322,10 @@ fn blends_through(n: &Node, by: Blending) -> bool {
             // as one area in its own fills and strokes, unless they are too many to combine.
             let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
             let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
-            let by = by.in_group(n);
+            let (outer, by) = (by, by.in_group(n));
             members.any(|c| inside(c, by)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
                 || items().any(|i| effects::draws(i) && has_shape(by.doc, n, i))
+                || own_brush_blends(n, outer)
         }
         // Their art is made from these: a blend's steps from two of them, whatever each one paints.
         _ => {

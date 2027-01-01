@@ -238,6 +238,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         panel = panel.start_rename(LayerRowKey::Layer(row));
     }
     let output = panel.show(ui);
+    crate::graphics::note_drawing(ui.ctx(), output.list);
     let ctx = ui.ctx();
     // A control with key focus, such as Search All, keeps the keys unless the pointer acted.
     let pointer = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());

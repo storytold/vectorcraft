@@ -56,6 +56,7 @@ pub(super) fn setting(style: &CharStyle) -> CharStyle {
         stroke_opacity: plain.stroke_opacity,
         stroke_plate_source: plain.stroke_plate_source,
         stroke_source_inks: plain.stroke_source_inks,
+        outlines_darken: plain.outlines_darken,
         stroke_width: plain.stroke_width,
         stroke_cap: plain.stroke_cap,
         stroke_join: plain.stroke_join,

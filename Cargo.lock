@@ -8958,6 +8958,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-services",
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
@@ -9059,6 +9060,7 @@ dependencies = [
  "serde_json",
  "vectorcraft-color",
  "vectorcraft-doc",
+ "vectorcraft-text",
 ]
 
 [[package]]
@@ -9251,6 +9253,8 @@ dependencies = [
  "log",
  "md-5 0.10.6",
  "proptest",
+ "regex",
+ "regex-syntax",
  "rustix 1.1.6",
  "ruzstd",
  "same-file",
@@ -9299,6 +9303,7 @@ dependencies = [
  "vectorcraft-trace",
  "vectorcraft-zip",
  "wat",
+ "web-time",
  "winapi-util",
  "windows-native-keyring-store",
  "write-fonts 0.48.1",
@@ -10350,6 +10355,7 @@ dependencies = [
  "js-sys",
  "log",
  "serde_json",
+ "sha2 0.10.9",
  "vectorcraft-engine",
  "vectorcraft-format",
  "vectorcraft-overlay-gpu",

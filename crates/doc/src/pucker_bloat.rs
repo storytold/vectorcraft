@@ -6,14 +6,16 @@
 //! where they were (an amount past 100 is capped in that file and is 100 when it opens here
 //! again). Graphic style library files (`.vcstyles`) before version 3 have their amounts
 //! halved when they are read ([`crate::style_libs::read`]), and one is written as version 2 with
-//! the amounts doubled unless one is past 100 ([`crate::style_libs::write`]).
+//! the amounts doubled unless one is past 100 ([`crate::style_libs::write`]). Saved action steps are
+//! converted with [`halve_params`] and [`double_params`].
 
 use serde_json::{Value, json};
 
 use crate::style_libs::StyleLibrary;
-use crate::{Document, Effect, twist};
+use crate::{Document, twist};
 
-const PUCKER_BLOAT: &str = "distort.puckerBloat";
+/// The effect's id.
+pub const PUCKER_BLOAT: &str = "distort.puckerBloat";
 const AMOUNT: &str = "amount";
 /// The largest amount either way.
 const LIMIT: f64 = 200.0;
@@ -21,12 +23,12 @@ const LIMIT: f64 = 200.0;
 /// The first document version whose anchors move their whole Pucker & Bloat amount.
 pub(crate) const FULL_AMOUNT_SINCE: u32 = 4;
 
-/// `e`'s amount, kept within the effect's range, times `k`, kept within it again: `true` when that
-/// last limit changes the amount. An effect without a readable amount moves nothing and stays as
-/// it is. A whole number stays one when the result is whole.
-fn scale(e: &mut Effect, k: f64) -> bool {
-    let Some(amount) = twist::number(&e.params, AMOUNT) else { return false };
-    let Value::Object(m) = &mut e.params else { return false };
+/// The amount in a Pucker & Bloat's `params`, kept within the effect's range, times `k`, kept within
+/// it again: `true` when that last limit changes the amount. Params without a readable amount move
+/// nothing and stay as they are. A whole number stays one when the result is whole.
+fn scale(params: &mut Value, k: f64) -> bool {
+    let Some(amount) = twist::number(params, AMOUNT) else { return false };
+    let Value::Object(m) = params else { return false };
     let scaled = amount.clamp(-LIMIT, LIMIT) * k;
     let kept = scaled.clamp(-LIMIT, LIMIT);
     let whole = kept.fract() == 0.0 && m.get(AMOUNT).is_some_and(Value::is_i64);
@@ -34,20 +36,36 @@ fn scale(e: &mut Effect, k: f64) -> bool {
     scaled.abs() > LIMIT
 }
 
+/// Halves the amount in a Pucker & Bloat's `params`, given for an app that moves an anchor half its
+/// amount.
+pub fn halve_params(params: &mut Value) {
+    scale(params, 0.5);
+}
+
+/// Doubles the amount in a Pucker & Bloat's `params`, for an app that moves an anchor half its
+/// amount. One that [`is_past_full`] becomes the largest that app takes.
+pub fn double_params(params: &mut Value) {
+    scale(params, 2.0);
+}
+
+/// Whether the amount in a Pucker & Bloat's `params` is past 100% either way: more than an app that
+/// moves an anchor half its amount can move it.
+pub fn is_past_full(params: &Value) -> bool {
+    twist::number(params, AMOUNT).is_some_and(|amount| amount.abs() * 2.0 > LIMIT)
+}
+
 /// Double every Pucker & Bloat amount of a graphic style library, for an app that moves an anchor
 /// half its amount. Returns `true` when an amount is past 100% either way, which that app can't
 /// hold.
 pub(crate) fn double_library(lib: &mut StyleLibrary) -> bool {
     let mut capped = false;
-    lib.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(e, 2.0));
+    lib.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(&mut e.params, 2.0));
     capped
 }
 
 /// Halve every Pucker & Bloat amount of a graphic style library.
 pub(crate) fn halve_library(lib: &mut StyleLibrary) {
-    lib.each_effect(PUCKER_BLOAT, &mut |e| {
-        scale(e, 0.5);
-    });
+    lib.each_effect(PUCKER_BLOAT, &mut |e| halve_params(&mut e.params));
 }
 
 impl Document {
@@ -56,9 +74,7 @@ impl Document {
     /// today's version; this leaves the version as it is.
     pub fn migrate_pucker_bloat(&mut self) {
         if self.version < FULL_AMOUNT_SINCE {
-            self.each_effect(PUCKER_BLOAT, &mut |e| {
-                scale(e, 0.5);
-            });
+            self.each_effect(PUCKER_BLOAT, &mut |e| halve_params(&mut e.params));
         }
     }
 
@@ -71,7 +87,7 @@ impl Document {
         let mut capped = false;
         if self.version >= FULL_AMOUNT_SINCE {
             self.version = FULL_AMOUNT_SINCE - 1;
-            self.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(e, 2.0));
+            self.each_effect(PUCKER_BLOAT, &mut |e| capped |= scale(&mut e.params, 2.0));
         }
         capped
     }
@@ -79,24 +95,22 @@ impl Document {
     /// Would [`Document::store_legacy_pucker_bloat`] cap an amount: is any, a hidden effect's too,
     /// past 100% either way?
     pub fn has_uncapped_pucker_bloat(&self) -> bool {
-        self.version >= FULL_AMOUNT_SINCE
-            && self.any_effect(PUCKER_BLOAT, &|params| twist::number(params, AMOUNT).is_some_and(|amount| amount.abs() * 2.0 > LIMIT))
+        self.version >= FULL_AMOUNT_SINCE && self.any_effect(PUCKER_BLOAT, &is_past_full)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, GraphicStyle, Node};
+    use crate::{Appearance, Effect, GraphicStyle, Node};
 
     fn effect(params: Value) -> Effect {
         Effect { id: PUCKER_BLOAT.into(), params, visible: true }
     }
 
-    fn scaled(params: Value, k: f64) -> Value {
-        let mut e = effect(params);
-        scale(&mut e, k);
-        e.params
+    fn scaled(mut params: Value, k: f64) -> Value {
+        scale(&mut params, k);
+        params
     }
 
     #[test]

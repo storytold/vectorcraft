@@ -31,7 +31,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::select::past_mark;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, ContinuedEnd, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "threePointArc";
 
@@ -63,12 +63,14 @@ enum Press {
 }
 
 /// An end of an open path under an end of the arc: where it is, the direction a path carrying
-/// on from it heads in (none for a path of one anchor), and the path and subpath it is an end of.
+/// on from it heads in (none for a path of one anchor), the path and subpath it is an end of, and
+/// where that subpath's other end is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OpenEnd {
     at: Point,
     out: Option<Vec2>,
     of: (NodeId, usize),
+    other: Point,
 }
 
 /// How near an open path end takes an end of the arc, in document units.
@@ -126,7 +128,8 @@ fn end_of(sp: &SubPath, at_first: bool, of: (NodeId, usize)) -> Option<OpenEnd> 
         back.extend([if at_first { q.h_in } else { q.h_out }, q.p]);
     }
     let out = back.into_iter().map(|q| end.p - q).find(|v| v.hypot() > 0.0).map(|v| v / v.hypot());
-    Some(OpenEnd { at: end.p, out, of })
+    let other = if at_first { sp.anchors.last()? } else { sp.anchors.first()? }.p;
+    Some(OpenEnd { at: end.p, out, of, other })
 }
 
 pub struct ThreePointArcTool {
@@ -474,6 +477,15 @@ impl Tool for ThreePointArcTool {
 
     fn busy(&self) -> bool {
         self.start.is_some()
+    }
+
+    /// The path end the arc joins, preferring its first placed end.
+    fn continued_end(&self, _cx: &ToolContext) -> Option<ContinuedEnd> {
+        if !self.join {
+            return None;
+        }
+        let end = self.first_open().or_else(|| self.open[1].filter(|second| self.end.is_some_and(|end| second.at.distance(end) < 1e-6)))?;
+        Some(ContinuedEnd { path: end.of.0, subpath: end.of.1, other: end.other })
     }
 
     /// A dropped press (a second finger, a canceled touch) drops the ends placed so far.

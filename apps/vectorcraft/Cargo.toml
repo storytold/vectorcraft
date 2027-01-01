@@ -102,8 +102,11 @@ objc2 = "0.6"
 # NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its
 # address (src/clipboard.rs).
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCursor", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSButton", "NSColor", "NSColorSpace", "NSControl", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPopUpButton", "NSResponder", "NSSavePanel", "NSScreen", "NSTextField", "NSView", "NSWindow"] }
+# The Apple Event Manager's call before each event (src/mac_apple_events.rs). Zlib OR Apache-2.0 OR MIT,
+# already in the build through objc2-foundation.
+objc2-core-services = { version = "0.3", default-features = false, features = ["std", "AE", "AEDataModel", "AppleEvents"] }
 # Files opened from Finder and the Dock (src/open_documents.rs) and Apple events (src/mac_apple_events.rs,
-# whose descriptor types come from objc2-core-services, already in the build); it already comes with winit.
+# whose descriptor types come from objc2-core-services); it already comes with winit.
 # NSTimer and NSRunLoop: the main window while Application Frame is off (src/mac_frame.rs).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-services", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSData", "NSDate", "NSGeometry", "NSNotification", "NSObjCRuntime", "NSOperation", "NSProcessInfo", "NSRunLoop", "NSScriptSuiteRegistry", "NSString", "NSTimer", "NSURL", "NSValue"] }
 block2 = "0.6"

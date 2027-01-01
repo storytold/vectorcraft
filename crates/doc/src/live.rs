@@ -97,7 +97,7 @@ pub use expand::{
     generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, is_warp_cell, mesh_piece_nodes, mesh_quad_nodes,
     mesh_warp_cost, mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation,
     subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work,
-    with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
+    with_placement_size, with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
 };
 pub use expand::{
     MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
