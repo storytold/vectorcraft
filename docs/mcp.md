@@ -12110,6 +12110,7 @@ already walks Image Trace. Short agent entry points:
   options dialog is canceled, that is refused, or whose write fails is not recorded, and neither is a download on the
   web. A Save to the document's own file in its own format records `document.save {}`. Playback uses the active
   document's own path, format, and options. Playback stops with an error if the active document has no file of its own to save to.
+  It also stops at a recorded Save As that would give the active document a file that another open document owns.
   A document converted from an older version or restored by Data Recovery keeps the `path` in its Save step.
   A save that keeps its `path` records the resolved format and effective options, including remembered options.
   The step sets `useRememberedOptions: false` so any omitted options use the format's defaults in playback.
