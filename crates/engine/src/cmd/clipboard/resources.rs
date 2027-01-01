@@ -1507,12 +1507,15 @@ impl Relink {
     }
 }
 
-/// The art of the opacity masks that one pass of [`Relink::node`] has changed, by the step that changed it.
+/// The art of the opacity masks that one pass of [`Relink::node`] or [`Imported::apply_with`] has changed, by the
+/// step that changed it.
 #[derive(Default)]
 pub(super) struct RelinkedMasks {
     named: ChangedMasks,
     linked: ChangedMasks,
     shaded: crate::cmd::graph::RestoredMasks,
+    /// Masks whose type is bound to the fonts of the document's files.
+    bound: ChangedMasks,
 }
 
 /// The characters and sequences of Kinsoku set `s`, without its name.
@@ -2319,6 +2322,18 @@ impl Imported {
         self.apply_with(n, d, &mut RelinkedMasks::default());
     }
 
+    /// [`Self::apply`] for `copies`, which `d` made of the objects of `clip` in their order. Their symbol sets pack from
+    /// the densities recorded at Copy. The copies go on sharing the opacity masks they share.
+    pub(crate) fn apply_all(&mut self, clip: &Clipboard, copies: &mut [Node], d: &mut Document) {
+        for (n, c) in clip.nodes.iter().zip(copies.iter()) {
+            d.carry_set_densities(n, c, &clip.set_densities);
+        }
+        let mut masks = RelinkedMasks::default();
+        for c in copies {
+            self.apply_with(c, d, &mut masks);
+        }
+    }
+
     /// [`Self::apply`] for one of several copies, with `masks` for all of them: the copies go on sharing the opacity
     /// masks they share.
     pub(super) fn apply_with(&mut self, n: &mut Node, d: &Document, masks: &mut RelinkedMasks) {
@@ -2335,7 +2350,7 @@ impl Imported {
         if let Some(plain) = plain {
             crate::cmd::graph::plain_type_colors(n, d.color_mode, &|t| plain.paint(t));
         }
-        for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
+        for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key), &mut masks.bound) {
             if !self.warnings.contains(&note) {
                 self.warnings.push(note);
             }

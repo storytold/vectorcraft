@@ -5,7 +5,7 @@ use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use vectorcraft_doc::{Composer, JustificationOptions, Mojikumi, NodeKind, Scaling, SingleWordJustify, TextRun};
+use vectorcraft_doc::{Composer, JustificationOptions, Mojikumi, NodeKind, Scaling, SingleWordJustify, TextRun, TransformedMasks};
 
 use super::typecmd::{BASELINE_SHIFTS, CHAR_SCALES, CHAR_SPACINGS};
 use super::{
@@ -488,13 +488,14 @@ pub(crate) fn copy_artboards(
         index.push(at);
         all.extend(art.iter().copied());
     }
+    let mut masks = TransformedMasks::default();
     let copies = super::edit::copy_above(d, &all, |_, n, c| {
         // A copy of the artboard's screen print marks belongs to the copy.
         if let Some((from, to)) = owners.get(&n.id) {
             let _ = super::addons::retag_screen_marks(c, *from, *to);
         }
-        c.transform(Affine::translate(dv), sc);
-        super::object::keep_pixel_aligned(c, sc);
+        c.transform_with(Affine::translate(dv), sc, &mut masks);
+        super::object::keep_pixel_aligned_with(c, sc, &mut masks);
     })?;
     Ok((index, copies))
 }

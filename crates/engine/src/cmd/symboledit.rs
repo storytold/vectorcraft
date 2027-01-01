@@ -199,21 +199,20 @@ fn spreads(art: &Node) -> bool {
 }
 
 /// Enter symbol editing for `name` inside an edit: copy its art, placed by `xf`, onto a new
-/// editing layer and select it. Returns the layer. An error when the copy would hold too many copies of
-/// the opacity masks the art shares.
+/// editing layer and select it. Returns the layer. The copies of objects that share an opacity mask share
+/// one copy of it.
 fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance: Option<NodeId>) -> Result<NodeId> {
     let art =
         d.symbols.iter().find(|x| x.name == name).map(|x| x.art.clone()).ok_or_else(|| EngineError::Other(format!("no symbol named `{name}`")))?;
-    super::object::check_shared_masks([&*art])?;
     let group = spreads(&art);
     let parts = match art.children() {
         Some(ch) if group => ch.clone(),
         _ => vec![art],
     };
     let layer = d.add_layer(Some(name));
-    let mut ids = Vec::with_capacity(parts.len());
+    let (mut ids, mut masks) = (Vec::with_capacity(parts.len()), TransformedMasks::default());
     for mut copy in d.reid_stored_parts(&parts) {
-        copy.transform(xf, false);
+        copy.transform_with(xf, false, &mut masks);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
     // Type that the symbol holds without its layout gets it.

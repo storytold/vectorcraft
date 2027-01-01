@@ -311,10 +311,10 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
-    /// How many more objects one paste of a copy makes because its objects share opacity masks, as
-    /// paths copied out of a compound path do ([`super::object::shared_mask_objects`]). Counted at
-    /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
-    /// its own.
+    /// How many more objects a copy holds once each object has an opacity mask of its own, because its
+    /// objects share masks, as paths copied out of a compound path do
+    /// ([`super::object::shared_mask_objects`]). A file holds the masks that way. Counted at Copy:
+    /// converting the colors gives each object in [`Self::nodes`] a mask of its own.
     pub shared_mask_objects: usize,
     /// How many more objects than [`Self::shared_mask_objects`] a copy that holds [`Self::symbols`],
     /// [`Self::patterns`] and [`Self::graph_designs`] too has, because objects in their art share opacity
@@ -812,8 +812,8 @@ impl Clipboard {
         }
     }
 
-    /// An error when pasting the objects `times` times would copy the opacity masks they share into too
-    /// many objects ([`Self::shared_mask_objects`]).
+    /// An error when `times` copies of the objects would hold too many more objects in a file, which has an
+    /// opacity mask for each object ([`Self::shared_mask_objects`]).
     pub(crate) fn check_mask_copies(&self, times: usize) -> Result<()> {
         super::object::check_mask_objects(self.shared_mask_objects.saturating_mul(times))
     }
@@ -825,11 +825,11 @@ impl Clipboard {
         super::object::check_mask_objects(self.shared_mask_objects.saturating_add(self.shared_definition_masks))
     }
 
-    /// How many more objects `d` holds with the symbols, patterns and graph designs added because objects
-    /// in their art share opacity masks. `same_doc`: `d` is the document the objects came from, which gets
-    /// only the definitions it no longer has. Once the clipboard gives each object a mask of its own, the
-    /// share of each definition is not known: all of [`Self::shared_definition_masks`] counts when one is
-    /// added.
+    /// How many more objects the symbols, patterns and graph designs added to `d` hold once each object in
+    /// their art has an opacity mask of its own, as in a file. `same_doc`: `d` is the document the objects
+    /// came from, which gets only the definitions it no longer has. Once the clipboard gives each object a
+    /// mask of its own, the share of each definition is not known: all of [`Self::shared_definition_masks`]
+    /// counts when one is added.
     fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {
         if !same_doc || self.shared_definition_masks == 0 {
             return self.shared_definition_masks;
@@ -847,19 +847,20 @@ impl Clipboard {
         if resources::shared_definition_masks(&self.nodes, &self.symbols, &self.patterns, &self.graph_designs) < self.shared_definition_masks {
             return self.shared_definition_masks;
         }
-        // A mask that the objects have too is copied again for the first definition that shares it.
+        // A mask that the objects have too counts for the first definition that shares it.
         super::object::shared_mask_objects(self.nodes.iter().chain(art)).saturating_sub(super::object::shared_mask_objects(&self.nodes))
     }
 
-    /// An error when adding the symbols, patterns and graph designs to `d` would copy the opacity masks
-    /// shared in their art into too many objects ([`Self::added_definition_masks`]).
+    /// An error when the symbols, patterns and graph designs added to `d` would hold too many more objects
+    /// for the opacity masks shared in their art ([`Self::added_definition_masks`]).
     pub(super) fn check_added_masks(&self, d: &Document, same_doc: bool) -> Result<()> {
         super::object::check_mask_objects(self.added_definition_masks(d, same_doc))
     }
 
-    /// An error when pasting the objects `times` times into the document of `st` would copy shared opacity
-    /// masks into too many objects: those of the objects, and those in the art of the symbols, patterns
-    /// and graph designs that the paste adds. A paste that converts the colors copies the art of them all.
+    /// An error when pasting the objects `times` times into the document of `st` would take too many more
+    /// objects in a file for the opacity masks shared by the objects, and for those shared in the art of the
+    /// symbols, patterns and graph designs that the paste adds. A paste that converts the colors gives each
+    /// object a mask of its own at once, and copies the art of all these symbols, patterns and designs.
     pub(crate) fn check_paste_masks(&self, st: &DocState, times: usize) -> Result<()> {
         let same_doc = self.source_doc == Some(st.uid)
             && self.source_profiles.as_ref().is_none_or(|from| *from == super::colormgmt::effective_profiles(&st.doc));

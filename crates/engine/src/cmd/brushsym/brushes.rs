@@ -4,6 +4,7 @@ use super::{
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 use crate::cmd::newart::NewArt;
+use crate::cmd::object::check_shared_masks;
 use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
@@ -60,10 +61,19 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]), with
+/// The art `cmd` makes a brush from ([`selection_art`]). A brush is stored as JSON, which has the opacity mask
+/// of each object in full, so an error when objects share masks that would be too many objects there
+/// ([`check_shared_masks`]).
+fn brush_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
+    let art = selection_art(s, p, cmd)?;
+    check_shared_masks(art.as_ref())?;
+    Ok(art)
+}
+
+/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`brush_art`]), with
 /// each clipping path first, as a brush keeps its art ([`brush::store`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let art = selection_art(s, p, "brush.selectionArt")?;
+    let art = brush_art(s, p, "brush.selectionArt")?;
     Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
@@ -418,7 +428,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = art_key
         && v.get(k).is_none()
     {
-        let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
+        let art = brush_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
@@ -1185,7 +1195,7 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     if lib[i].art().is_empty() {
         return Err(bad(C, no_art(&name)));
     }
-    let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
+    let art = brush_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
     let d = &s.doc()?.doc;
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };

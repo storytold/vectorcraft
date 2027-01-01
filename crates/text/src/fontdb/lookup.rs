@@ -1271,16 +1271,19 @@ impl FontDb {
         complete
     }
 
-    /// Bind text throughout a resource tree, including opacity masks, reporting rejected fonts.
+    /// Bind text throughout a resource tree, including opacity masks, reporting rejected fonts. `masks` holds
+    /// the masks bound so far: trees bound with one value go on sharing the masks they share.
     pub fn bind_node_file_fonts<'a>(
         &self,
         n: &mut vectorcraft_doc::Node,
         image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+        masks: &mut vectorcraft_doc::ChangedMasks,
     ) -> Vec<String> {
         fn visit<'a>(
             db: &FontDb,
             n: &mut vectorcraft_doc::Node,
             image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+            masks: &mut vectorcraft_doc::ChangedMasks,
             warnings: &mut Vec<String>,
         ) {
             if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind
@@ -1302,16 +1305,22 @@ impl FontDb {
                 }
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-                && has_file_fonts(&mask.art)
+                && let Some(art) = masks.changed(&mask.art, |art, masks| {
+                    has_file_fonts(art).then(|| {
+                        let mut art = Arc::clone(art);
+                        visit(db, Arc::make_mut(&mut art), image, masks, warnings);
+                        art
+                    })
+                })
             {
-                visit(db, Arc::make_mut(&mut mask.art), image, warnings);
+                mask.art = art;
             }
             for child in n.children_mut().into_iter().flatten().filter(|n| has_file_fonts(n)) {
-                visit(db, Arc::make_mut(child), image, warnings);
+                visit(db, Arc::make_mut(child), image, masks, warnings);
             }
         }
         let mut warnings = vec![];
-        visit(self, n, image, &mut warnings);
+        visit(self, n, image, masks, &mut warnings);
         warnings
     }
 
@@ -1320,9 +1329,9 @@ impl FontDb {
         let vectorcraft_doc::Document { layers, symbols, graph_designs, patterns, pattern_edit, images, .. } = doc;
         let trees = layers.iter_mut().chain(symbols.iter_mut().map(|s| &mut s.art)).chain(graph_designs.iter_mut().map(|g| &mut g.art));
         let patterns = patterns.iter_mut().chain(pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-        let mut warnings = vec![];
+        let (mut warnings, mut masks) = (vec![], vectorcraft_doc::ChangedMasks::default());
         for root in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|n| has_file_fonts(n)) {
-            for note in self.bind_node_file_fonts(Arc::make_mut(root), &|key| images.get(key)) {
+            for note in self.bind_node_file_fonts(Arc::make_mut(root), &|key| images.get(key), &mut masks) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }

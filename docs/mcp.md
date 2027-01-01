@@ -23276,30 +23276,30 @@ a light one), unless the legend labels have a fill of their own. The same applie
 pattern, brush or graph design that the paste brings in. Pasting back into the document the objects came from
 uses its resources as they are now and raises no conflict.
 
-Paths copied out of a compound path share its opacity mask, and each pasted path gets a copy of the mask. When the copies
-after the first would hold more than 250,000 objects in all, on every artboard the command pastes on, the paste is an
-error: the document and the clipboard stay as they were. `clipboard.conflicts` and `clipboard.profileMismatch` give the same error when
-one copy of the objects is over the limit. Cut also fails when one paste would exceed the limit. `edit.dropSelection`,
-`edit.duplicate`, `layer.duplicate`, and `artboard.duplicate` have the same limit for objects that share a mask, such as
-the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
-`copy: true`, and to the copies that `addon.contour.set` and `addon.pathtools.shape.duplicateReverseSlice` make.
-Artboard copies count the artwork from all artboards in the command together. A mask that only one of
-the objects has does not count.
+Objects can share an opacity mask, as paths copied out of a compound path and the pieces of a cut path do. Their copies
+share one copy of the mask: those of a paste on one artboard, and those that `edit.duplicate`, `layer.duplicate`,
+`artboard.duplicate`, `addon.contour.set`, `addon.pathtools.shape.duplicateReverseSlice`, and `object.transform`,
+`layer.move` and `artboard.move` with `copy: true` make in one command. Random effects in the mask then look the same for
+all of them. A paste that converts the colors gives each object a mask of its own.
+
+A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
+the masks of the pasted objects after the first would hold more than 250,000 objects in all in a file, on every artboard
+the command pastes on, the paste is an error: the document and the clipboard stay as they were. `clipboard.conflicts` and
+`clipboard.profileMismatch` give the same error when one copy of the objects is over the limit. Cut also fails when one
+paste would exceed the limit, and `edit.dropSelection` has the same limit. A mask that only one of the objects has does
+not count.
 Copy keeps objects over the limit on VectorCraft's own clipboard, but offers other apps only the text of type, and the
 status bar says so: `clipboard.flavours` lists no other format, and `clipboard.exportSvg`, `clipboard.exportPng` and
-`clipboard.exportPdf` are errors. A library graphic has a mask for each object, so `library.add` and the `document.save`
-of a graphic that `library.editGraphic` opened have the same limit.
+`clipboard.exportPdf` are errors. `library.add` and the `document.save` of a graphic that `library.editGraphic` opened
+have the same limit, and so do `brush.new` and `brush.replaceArt` for the objects of the brush.
 
 The objects in the art of a pattern or symbol can share a mask too, as when a path is cut while the pattern is edited.
-Copies of that art have the same limit: `object.pattern.edit`, `object.pattern.saveCopy`, `pattern.placeArt`,
-`symbol.edit`, `symbol.duplicate`, a replacement in a dynamic symbol (`symbol.replace` with `path`), `symbol.saveLibrary`,
-`brush.saveLibrary`, `library.add`, `graphicStyle.addFromLibrary`, `swatch.library.load`, a recolor that makes a new
-pattern of the tile (`edit.colors.*` and `recolor.apply`), and a paste or an import that brings the pattern or symbol into
-another document. An object that uses such a pattern or symbol still pastes into its own document, unless the color
-profiles of that document changed after the copy, but other apps get no art of it. The commands that make a definition of
-objects count the masks these share: `object.pattern.make`, `object.pattern.replaceArt`, `symbol.new`, `symbol.update`,
-`symbol.duplicateLinked`, `brush.new`, `brush.replaceArt` and the commands that make a graph design. A change of the fonts
-measures the type in a shared mask once, and the objects still share the mask.
+The commands that copy this art in its document make one copy of the mask, and so do those that make a pattern, a symbol
+or a graph design of objects. The limit applies when the pattern or symbol goes into a library (`symbol.saveLibrary`,
+`brush.saveLibrary`, `library.add`, `swatch.library.load`) and when a paste or an import brings it into another document.
+An object that uses such a pattern or symbol still pastes into its own document, unless the color profiles of that
+document changed after the copy, but other apps get no art of it. A change of the fonts measures the type in a shared
+mask once, and the objects still share the mask.
 
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). Copied artboards and their art ignore `center`, `dx` and `dy`: they go right

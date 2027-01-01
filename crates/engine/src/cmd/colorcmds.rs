@@ -532,16 +532,13 @@ impl<'a> Recolor<'a> {
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
     /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
-    /// document left as it is, when there isn't enough memory for the inks of one of the images, and when
-    /// the new patterns would copy the opacity masks that objects of a tile share into too many objects
-    /// ([`super::object::check_shared_masks`]).
+    /// document left as it is, when there isn't enough memory for the inks of one of the images.
     pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
         if let Some(e) = self.too_large {
             return Err(EngineError::Other(e.to_string()));
         }
-        super::object::check_shared_masks(self.new_patterns.iter().flat_map(|p| &p.art).map(|n| &**n))?;
         for (i, l) in layers {
             d.layers[i] = Arc::new(l);
         }
