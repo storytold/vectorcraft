@@ -38,7 +38,7 @@ const SETTINGS: [&str; 6] = ["background", "colors", "contiguous", "match", "tol
 
 /// The warning of an edit, and of reading a document's linked files, after which an image shows
 /// pixels that its color mask hid.
-pub(crate) const MASK_NOT_MADE: &str =
+pub const MASK_NOT_MADE: &str =
     "A color mask can't be made for the new pixels of its image, so the pixels that it hid show. Run Color Mask on the image to see why";
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -408,11 +408,17 @@ pub(crate) fn set_hidden_colors(n: &mut Node, colors: Vec<[u8; 3]>) {
 }
 
 /// In an edit that gives image `id` of `d` the pixels stored as `key`: its color mask keeps its
-/// settings, with the colors it lists in the numbers of the new pixels, and shows what `shown` says
+/// settings, with the colors it lists in the numbers of the pixels it shows, and shows what `shown` says
 /// of them. With `None`, a mask is left for [`refresh`] to make. Called before the image takes `key`.
 pub(crate) fn keep_mask(d: &mut Document, id: NodeId, key: &str, shown: Option<MaskPixels>) {
     let (Some(shown), Some(old)) = (shown, d.node(id).and_then(Document::color_mask_of)) else { return };
-    let mut mask = d.images.get(key).map_or(Cow::Borrowed(old), |own| in_numbers_of(d, own, old)).into_owned();
+    // The colors are read through the profile of the masked pixels ([`in_numbers_of`]), which can differ from that
+    // of the image's own.
+    let read_through = match &shown {
+        MaskPixels::Own => d.images.get(key),
+        MaskPixels::Masked(blob) => Some(blob),
+    };
+    let mut mask = read_through.map_or(Cow::Borrowed(old), |pixels| in_numbers_of(d, pixels, old)).into_owned();
     mask.from = key.to_owned();
     mask.key = match shown {
         MaskPixels::Own => key.to_owned(),

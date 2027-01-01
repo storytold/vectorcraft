@@ -352,6 +352,34 @@ fn a_mask_returns_when_its_image_is_no_longer_too_large() {
     }
 }
 
+/// Masked pixels without the profile of the image's own, as earlier versions saved them for some files, have the
+/// mask's colors in their numbers. Remove Background leaves the color that the mask reports as it is.
+#[test]
+fn remove_background_keeps_the_color_of_a_mask_in_another_profile() {
+    let p3 = icc_bytes(DISPLAY_P3).unwrap();
+    let column = |x: u32| [[90, 187, 86], [255; 3], [200, 0, 0]][(x as usize / 4).min(2)];
+    let (mut s, id) = open(&tagged(DynamicImage::ImageRgb8(RgbImage::from_fn(12, 10, |x, _| Rgb(column(x)))), Some(&p3)));
+    s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#5abb56", "tolerance": 1, "softness": 0})).unwrap();
+    let masked = mask_of(doc(&s), id).unwrap().key;
+    s.edit("Masked pixels in sRGB", |d, _| {
+        let (_, _, shown) = d.images[&masked].rgba().unwrap();
+        let plain = RgbaImage::from_raw(12, 10, shown.to_vec()).unwrap();
+        *d.images.get_mut(&masked).unwrap() = ImageBlob::png(png(DynamicImage::ImageRgba8(plain)));
+        // Display P3 (90, 187, 86) shows as this sRGB color.
+        d.node_mut(id).unwrap().extras_mut().color_mask.as_deref_mut().unwrap().colors = vec![[30, 190, 70]];
+        Ok(())
+    })
+    .unwrap();
+    let report = |s: &mut Session| s.execute(COLOR_MASK, &json!({"ids": [id.0]})).unwrap()["colors"].clone();
+    let before = report(&mut s);
+    assert_eq!(before, "#5abb56");
+    assert_eq!(s.execute(REMOVE_BACKGROUND, &hide_white()).unwrap()["changed"], 1);
+    assert_eq!(report(&mut s), before);
+    let d = doc(&s);
+    let (_, _, shown) = d.images[&mask_of(d, id).unwrap().key].rgba().unwrap();
+    assert_eq!([2, 6, 10].map(|x| shown[(5 * 12 + x) * 4 + 3]), [0, 0, 255]);
+}
+
 /// Remove Background makes the mask again for the cleared image when the saved masked pixels can't be
 /// used, as they can't be read or are of another size than the image. The pixels that the mask was
 /// made from tell its numbers when the masked ones can't be read.
@@ -572,7 +600,8 @@ fn a_mask_knows_its_color_without_the_profile_of_the_file() {
 
 /// An export reads a linked file that is back in place of the preview that the document shows. Two
 /// links with different color rules share the preview, so one of them gets an image of its own, and
-/// its mask is made again. The reply says once when that can't be done.
+/// its mask is made again. The reply says once when that can't be done. A print job and its preview read the file in
+/// the same way and say it too.
 #[test]
 fn an_export_warns_of_a_mask_that_it_cannot_make_again() {
     let dir = crate::tests_links::Folder::new("color-mask-export");
@@ -593,11 +622,20 @@ fn an_export_warns_of_a_mask_that_it_cannot_make_again() {
     crate::tests_links::write(&photo, &halves());
 
     for (allowance, warnings) in [(None, 0), (Some(300 * 10 * 22 - 1), 1)] {
-        ALLOWANCE.set(allowance);
-        let exported = s.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false}));
-        ALLOWANCE.set(None);
-        let r = &exported.unwrap()["warnings"];
-        let said = r.as_array().map_or(0, |all| all.iter().filter(|w| **w == MASK_NOT_MADE).count());
-        assert_eq!(said, warnings, "{allowance:?}: {r}");
+        for (command, params) in [
+            ("document.serialize", json!({"format": "pdf", "preserveEditing": false})),
+            ("document.serialize", json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1, "includeLinked": true})),
+            ("document.serialize", json!({"format": "vectorcraft", "version": vectorcraft_format::PLACED_SINCE - 1, "includeLinked": false})),
+            ("file.print", json!({"format": "pdf"})),
+            ("file.print", json!({"format": "postscript"})),
+            ("print.preview", json!({})),
+        ] {
+            ALLOWANCE.set(allowance);
+            let exported = s.execute(command, &params);
+            ALLOWANCE.set(None);
+            let r = &exported.unwrap()["warnings"];
+            let said = r.as_array().map_or(0, |all| all.iter().filter(|w| **w == MASK_NOT_MADE).count());
+            assert_eq!(said, warnings, "{command} {params}, {allowance:?}: {r}");
+        }
     }
 }

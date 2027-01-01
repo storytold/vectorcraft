@@ -25226,7 +25226,9 @@ with its clip group. A clipping mask released, edited or made in the document st
 image is written in. An image that has an EXIF or TIFF orientation is written with its pixels as stored, as the canvas
 draws it, and without that orientation. For a TIFF with several pages, this is the orientation of the page the canvas shows.
 The color mask of an image (see Color Mask below) stays as it is when the file holds the image as it is stored. For any
-other file the mask is made again, and `warnings` says when pixels that it hid show. Both forms give this warning.
+other file the mask is made again. When it can't be made and it hid pixels before, `warnings` says that they show. Both
+forms give this warning. A file format that changes pixel values, such as JPEG, can also leave pixels that the new mask
+doesn't hide, and no warning tells of them.
 `ids` of one image works as `id` does. `links.unembed {ids?, folder}` writes each embedded image of `ids` (or of
 `id`; default: the selected embedded images) to a new
 file in `folder`, in the format it is stored in (as PNG when that format is not one of VectorCraft's raster file formats), and links each image to its file, keeping its bounds, in one undo
@@ -36231,8 +36233,8 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   be masked (CMYK pixels, missing pixels, an image too large to change, every pixel would be hidden, or the image is
   grayscale and colorized with a process color and the mask would hide some of its pixels), the mask keeps its
   settings and hides nothing. When it hid pixels before, a warning in the reply says that they show: in the `warnings` of
-  `document.open`, `links.update`, `links.relink`, `links.embed`, `links.unembed` and an export that reads the linked
-  file, and in the `warning` of other commands.
+  `document.open`, `links.update`, `links.relink`, `links.embed`, `links.unembed`, and `file.print`, `print.preview` and an
+  export that read the linked file, and in the `warning` of other commands.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
   and no others are hidden. When the recolor changes the image's pixels, each of the mask's `colors` is recolored on
   its own as well. They are used only when the

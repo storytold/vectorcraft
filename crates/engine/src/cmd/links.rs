@@ -1828,8 +1828,10 @@ pub(super) fn output_linked_images_with_cache<'a>(
     let mut warnings = vec![];
     if search == OutputSearch::Primary {
         (decoded.primary_notes, decoded.mask_lost) = (notes, mask_lost);
-    } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
-        warnings = notes.warnings();
+    } else {
+        if !matches!(art, OutputArt::Editable { image_warnings: false }) {
+            warnings = notes.warnings();
+        }
         warnings.extend(lost_mask_note(mask_lost));
     }
     if search != OutputSearch::Primary && !keys.is_empty() {

@@ -121,8 +121,20 @@ fn append_unique_warnings<'a>(warnings: &mut Vec<&'a str>, notes: impl IntoItera
     }
 }
 
+/// The warnings that the engine joined in `note`, without the one that pixels hidden by a color mask show. A note
+/// without that one is given whole.
+fn without_lost_mask(note: &str) -> Vec<&str> {
+    if note.contains(vectorcraft_engine::MASK_NOT_MADE) {
+        note.split("; ").filter(|part| *part != vectorcraft_engine::MASK_NOT_MADE).collect()
+    } else {
+        vec![note]
+    }
+}
+
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
 /// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
+/// Also keep the warning of a later step that an image shows pixels that its color mask hid. A batch that
+/// discards its steps gives this warning only for the files that they wrote.
 /// A batch that discards its steps gives no other warning about pasted or placed art.
 /// Batch and Action Studio playback results are paired with their command IDs in execution order.
 fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> Option<(Vec<&'a str>, &'a str)> {
@@ -145,17 +157,31 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
             });
             for (result, step) in results.iter().zip(steps) {
                 let source_id = step.as_str().or_else(|| step["command"].as_str()).unwrap_or_default();
+                // The masks of an undone step hide their pixels again. A file that the step wrote stays as it is.
+                let writes_file = source_id != "file.place" && ["document.", "file."].iter().any(|files| source_id.starts_with(files));
+                let undone = discard && !writes_file;
                 match &mut first {
                     // An undone paste or placement leaves no art. Report a lost text selection anyway.
                     None if discard && (source_id == "file.place" || source_id.starts_with("edit.paste")) => {
                         let lost = reply_warnings(source_id, result).into_iter().flatten().any(|note| note.contains(FONT_RESELECTION));
                         first = lost.then(|| (vec![FONT_RESELECTION], id));
                     }
+                    None if undone => {
+                        let notes = reply_warnings(source_id, result).into_iter().flatten();
+                        let kept: Vec<_> = notes.flat_map(without_lost_mask).collect();
+                        first = (!kept.is_empty()).then_some((kept, source_id));
+                    }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
                         append_unique_warnings(warnings, reply_warnings(source_id, result).into_iter().flatten());
                     }
-                    _ => {}
+                    Some((warnings, _)) => {
+                        let loses_mask = |note: &str| note.contains(vectorcraft_engine::MASK_NOT_MADE);
+                        let lost = !undone && reply_warnings(source_id, result).into_iter().flatten().any(loses_mask);
+                        if lost && !warnings.iter().copied().any(loses_mask) {
+                            warnings.push(vectorcraft_engine::MASK_NOT_MADE);
+                        }
+                    }
                 }
             }
             if let Some((pending, source_id)) = pending_type_warnings {
@@ -390,6 +416,49 @@ fn a_batch_status_keeps_a_later_font_reselection_warning() {
     reply["warning"] = json!("Batch warning");
     let expected = vec!["Batch warning", warning, "A font selection was lost", "First font note", "Second font note"];
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected, "command.batch")));
+}
+
+/// The status of a batch or a playback also shows a later step's warning that pixels hidden by a color mask show:
+/// once, and of discarded steps only for those that wrote a file.
+#[cfg(test)]
+#[test]
+fn a_batch_status_keeps_a_later_lost_mask_warning() {
+    use serde_json::json;
+    use vectorcraft_engine::MASK_NOT_MADE;
+
+    let ids = ["links.embed", "links.unembed", "object.expand"];
+    let steps = ids.map(|id| json!({"command": id}));
+    let joined = format!("{MASK_NOT_MADE}; Another warning");
+    let listed = json!({"warnings": ["Other note", MASK_NOT_MADE]});
+    for (first, second, third, expected) in [
+        (json!({"warnings": ["Profile warning"]}), listed.clone(), json!({}), vec!["Profile warning", MASK_NOT_MADE]),
+        (json!({"warnings": ["Profile warning"]}), json!({}), json!({"warning": joined}), vec!["Profile warning", MASK_NOT_MADE]),
+        (json!({"warnings": ["Profile warning"]}), listed.clone(), json!({"warning": joined}), vec!["Profile warning", MASK_NOT_MADE]),
+        (listed.clone(), listed, json!({}), vec!["Other note", MASK_NOT_MADE]),
+        (json!({"warnings": ["Profile warning"]}), json!({"warnings": ["Other note"]}), json!({}), vec!["Profile warning"]),
+    ] {
+        let reply = json!({"results": [first, second, third], "stepCommands": ids});
+        let status = Some((expected.clone(), "links.embed"));
+        assert_eq!(command_status_warning("command.batch", &json!({"commands": steps}), &reply), status);
+        assert_eq!(command_status_warning("actionStudio.play", &Value::Null, &reply), status);
+        let discarded = json!({"commands": steps, "discard": true});
+        let without = (vec![expected[0]], "links.embed");
+        assert_eq!(command_status_warning("command.batch", &discarded, &reply), Some(without));
+    }
+    let reply = json!({"results": [{"warnings": [MASK_NOT_MADE]}, {}, {"warning": joined}]});
+    let discarded = json!({"commands": steps, "discard": true});
+    assert_eq!(command_status_warning("command.batch", &discarded, &reply), Some((vec!["Another warning"], "object.expand")));
+    let saves = json!({"discard": true, "commands": [{"command": "links.unembed"}, {"command": "document.save"}]});
+    for (first, expected) in [
+        (json!({}), (vec![MASK_NOT_MADE], "document.save")),
+        (json!({"warnings": ["Other note"]}), (vec!["Other note", MASK_NOT_MADE], "links.unembed")),
+    ] {
+        let reply = json!({"results": [first, {"warnings": [MASK_NOT_MADE]}]});
+        assert_eq!(command_status_warning("command.batch", &saves, &reply), Some(expected));
+    }
+    let places = json!({"discard": true, "commands": [{"command": "links.embed"}, {"command": "file.place"}]});
+    let reply = json!({"results": [{"warnings": ["Other note"]}, {"warnings": [MASK_NOT_MADE]}]});
+    assert_eq!(command_status_warning("command.batch", &places, &reply), Some((vec!["Other note"], "links.embed")));
 }
 
 #[cfg(test)]
