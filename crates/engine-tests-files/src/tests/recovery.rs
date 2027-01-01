@@ -529,6 +529,96 @@ fn a_restored_copy_keeps_the_format_of_an_opened_template() {
     }
 }
 
+/// The name of the one copy `file.recovery.save` writes now, `None` when the copies are current.
+fn copied(s: &mut Session) -> Option<String> {
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    let saved = r["saved"].as_array().unwrap();
+    assert!(saved.len() < 2, "{r}");
+    saved.first().map(|copy| copy["file"].as_str().unwrap().to_string())
+}
+
+/// Save a Copy can give the file of an opened template another format. The copy is then written again, so
+/// the restored document still refuses to replace that file through a link. The web build has no links.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_restored_copy_protects_the_format_a_save_a_copy_gave_the_opened_template() {
+    use super::lossy_exports::REPLACES_DRAWING;
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-template-format");
+    let (drawing, link) = (dir.join("Card.vctemplate"), dir.join("alias.vctemplate"));
+    session().0.execute("file.saveAsTemplate", &json!({"path": drawing})).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    s.execute("document.open", &json!({"path": drawing})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 5, "height": 5})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    s.execute("file.saveCopy", &json!({"path": drawing, "format": "svg"})).unwrap();
+    assert_eq!(copied(&mut s), copy, "the copy records the file's new format");
+    assert_eq!(copied(&mut s), None, "and is written for it once");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(copied(&mut s), None, "the restored document has its copy");
+    std::fs::hard_link(&drawing, &link).unwrap();
+    let svg = std::fs::read(&drawing).unwrap();
+    let e = s.execute("file.saveAsTemplate", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), svg);
+}
+
+/// Save a Copy over the file an import left things out of ends the protection of that file, also for the
+/// restored document.
+#[test]
+fn a_restored_copy_does_not_protect_an_imported_file_that_was_written_over() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-import-replaced");
+    let file = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, b"the original").unwrap();
+    let (mut s, store) = session();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(file.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    let copy = copied(&mut s);
+    s.execute("file.saveCopy", &json!({"path": file, "acknowledgeLoss": true})).unwrap();
+    assert_eq!(s.doc().unwrap().imported_from, None);
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let st = s.doc().unwrap();
+    assert_eq!((st.imported_from.as_deref(), st.import_losses.len()), (None, 0));
+}
+
+/// A Save As that ends after newer edits were copied leaves those edits unsaved and gives the document
+/// another file: the restored document has that file.
+#[test]
+fn a_restored_copy_has_the_file_a_save_as_gave_the_document_after_it_was_copied() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-save-as");
+    let [first, second] = ["first", "second"].map(|name| dir.join(format!("{name}.vectorcraft")).to_string_lossy().into_owned());
+    let (mut s, store) = session();
+    s.execute("document.save", &json!({"path": first})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": second})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, _| Ok(())).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 130, "y": 10, "width": 20, "height": 20})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    job.complete(&mut s, uid);
+    assert!(s.doc().unwrap().is_dirty(), "the newer edit is not in the saved file");
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(s.doc().unwrap().path, Some(second));
+}
+
 /// A file replaced between its read and its conversion has other contents than the document, so
 /// opening it again reads it.
 #[test]
@@ -2144,6 +2234,33 @@ fn a_dialog_preview_on_a_saved_document_writes_no_copy() {
     let r = s.execute("file.recovery.save", &json!({})).unwrap();
     assert!(r["saved"].as_array().unwrap().is_empty() && r["skipped"].as_array().unwrap().is_empty(), "{r}");
     assert!(copies(store.as_ref()).is_empty());
+}
+
+/// A title that a dialog previews is not the document's yet: no copy is written for it, and one that other
+/// changes need has the title from before.
+#[test]
+fn a_recovery_copy_has_no_title_that_a_dialog_previews() {
+    fn preview_a_title(s: &mut Session) {
+        s.begin_interaction("File Info").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("file.info", &json!({"title": "Previewed"})).unwrap();
+        assert_eq!(s.doc().unwrap().title(), "Previewed", "the preview is on show");
+    }
+
+    let (mut s, store) = session();
+    let title = s.doc().unwrap().title();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    preview_a_title(&mut s);
+    let unchanged = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(unchanged["saved"].as_array().unwrap().is_empty(), "{unchanged}");
+    s.cancel_interaction().unwrap();
+
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    preview_a_title(&mut s);
+    let moved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(moved["saved"].as_array().unwrap().len(), 1, "{moved}");
+    drop(s);
+    assert_eq!(offered(&mut relaunch(&store)), [title]);
 }
 
 /// A save written in the background, or a recovery copy, that finishes while a dialog previews its

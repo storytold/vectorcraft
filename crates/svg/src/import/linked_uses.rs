@@ -111,7 +111,8 @@ const INHERITED: [(&str, &str); 38] = [
     ("writing-mode", "lr-tb"),
 ];
 
-fn is_inherited(name: &str) -> bool {
+/// Do the elements in an element inherit the property or attribute `name` from it?
+pub(super) fn is_inherited(name: &str) -> bool {
     matches!(name, "font-family" | "font-size" | "lang" | "xml:lang" | "xml:space") || INHERITED.iter().any(|(inherited, _)| *inherited == name)
 }
 
