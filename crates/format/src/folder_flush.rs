@@ -491,6 +491,20 @@ mod tests {
         assert_eq!((failed.is_err(), flushed(&writes)), (true, vec![false]), "the flush failed in time");
     }
 
+    /// Without the folder there is no flush to wait for, and the write into it counts as not flushed.
+    #[test]
+    fn a_folder_that_is_not_found_is_noted() {
+        let dir = TempDir::new("flush-not-found");
+        let (gone, link) = (dir.join("gone/doc.txt"), dir.join("link.txt"));
+        std::os::unix::fs::symlink(&gone, &link).unwrap();
+        for path in [gone, link] {
+            for flush in [parent_flushed, start_parent_flush] {
+                let (answer, writes) = noting_unflushed(|| flush(&path));
+                assert_eq!((answer.is_err(), flushed(&writes)), (true, vec![false]), "{path:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_write_whose_flush_fails_late_is_flushed_with_a_later_one() {
         let dir = TempDir::new("flush-noted-error");

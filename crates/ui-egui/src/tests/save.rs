@@ -1079,30 +1079,63 @@ fn asks_and_leaves(app: &VectorcraftApp, path: &str) -> (bool, bool, bool) {
     (io::save::asks(app, front.uid), front.is_dirty(), std::fs::read(path).unwrap() == OTHER)
 }
 
+/// [`saved_then_changed`] whose save by `command` has started and waits for the worker, which writes another document's file
+/// until the gate opens.
+fn save_behind_another(tag: &str, command: &str) -> (std::path::PathBuf, String, VectorcraftApp, super::background::Gate) {
+    let gate = super::background::Gate::default();
+    let held = gate.clone();
+    let (d, path, mut app) = saved_then_changed(tag, "own.vectorcraft", move |path| {
+        if path.ends_with("first.vectorcraft") {
+            held.wait();
+        }
+    });
+    let picker = scripted(&mut app);
+    let own = app.session.active().unwrap().uid;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": d.join("first.vectorcraft").to_string_lossy()})).unwrap();
+    crate::background::bring_to_front(&mut app, own);
+    app.run(command, json!({})).unwrap();
+    if command == "file.saveAs" {
+        picker.answer_saved(&path, None);
+        poll(&mut app);
+        io::save::wait_for_checks(&mut app);
+        answer_top(&mut app, true);
+    }
+    (d, path, app, gate)
+}
+
+/// Another app edits the document's file in place while its save waits for the worker, and keeps the length and the time of
+/// the file. The save asks about that version as about any other.
+#[cfg(unix)]
+#[test]
+fn an_edit_that_keeps_the_time_of_a_file_whose_save_waits_is_asked_about() {
+    let (d, path, mut app, gate) = save_behind_another("edited-while-waiting", "file.save");
+    let uid = app.session.active().unwrap().uid;
+    let waits = app.background.writes_for(uid);
+    let compared = std::fs::metadata(&path).unwrap();
+    let edited = vec![b'x'; usize::try_from(compared.len()).unwrap()];
+    let moved = vectorcraft_testkit::edit_until_change_time_moves(std::path::Path::new(&path), || {
+        std::fs::write(&path, &edited).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(compared.modified().unwrap()).unwrap();
+    });
+    gate.open();
+    assert!(moved, "the file system gives a changed file another change time");
+    finish_saving(&mut app);
+    let asked = io::save::asks(&app, uid);
+    let kept = std::fs::read(&path).unwrap() == edited;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(waits, "the save waits for the worker");
+    assert!(asked && kept, "asked {asked}, the edited file kept {kept}: {}", app.ui.status);
+}
+
 /// Another app writes the document's file while its save waits for the worker, which still writes another document's file.
 /// The save leaves that version there and asks about it, also when the save panel named the file, and Replace writes the
 /// document.
 #[test]
 fn a_file_written_while_its_save_waits_for_the_worker_is_asked_about() {
     for command in ["file.save", "file.saveAs"] {
-        let gate = super::background::Gate::default();
-        let held = gate.clone();
-        let (d, path, mut app) = saved_then_changed("written-while-waiting", "own.vectorcraft", move |path| {
-            if path.ends_with("first.vectorcraft") {
-                held.wait();
-            }
-        });
-        let picker = scripted(&mut app);
-        let own = app.session.active().unwrap().uid;
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("file.saveAs", json!({"path": d.join("first.vectorcraft").to_string_lossy()})).unwrap();
-        crate::background::bring_to_front(&mut app, own);
-        app.run(command, json!({})).unwrap();
-        if command == "file.saveAs" {
-            picker.answer_saved(&path, None);
-            poll(&mut app);
-        }
-        let waits = app.background.writes_for(own);
+        let (d, path, mut app, gate) = save_behind_another("written-while-waiting", command);
+        let waits = app.background.writes_for(app.session.active().unwrap().uid);
         std::fs::write(&path, OTHER).unwrap();
         gate.open();
         finish_saving(&mut app);
@@ -1149,7 +1182,7 @@ fn a_file_written_while_its_save_writes_is_asked_about() {
 }
 
 /// Another app writes the document's file while the options of a Save As over that file are open. The OK asks about that
-/// version and leaves it there.
+/// version and leaves it there, also when automation wrote a copy to another file meanwhile.
 #[test]
 fn a_file_written_while_the_options_of_its_save_as_are_open_is_asked_about() {
     let (d, path, mut app) = saved_then_changed("written-during-options", "own.svg", |_| {});
@@ -1159,6 +1192,10 @@ fn a_file_written_while_the_options_of_its_save_as_are_open_is_asked_about() {
     poll(&mut app);
     finish_saving(&mut app);
     let options = (open_dialogs(&app).len(), io::save::asks(&app, app.session.active().unwrap().uid));
+    let copy = d.join("copy.vectorcraft").to_string_lossy().into_owned();
+    crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveCopy", json!({"path": copy}))).unwrap();
+    finish_saving(&mut app);
+    let copied = objects_in(&copy) == Some(objects(&app));
     std::fs::write(&path, OTHER).unwrap();
     answer_top(&mut app, true);
     finish_saving(&mut app);
@@ -1166,6 +1203,7 @@ fn a_file_written_while_the_options_of_its_save_as_are_open_is_asked_about() {
     replace_changed(&mut app);
     let (_, unsaved, kept) = asks_and_leaves(&app, &path);
     let _ = std::fs::remove_dir_all(d);
+    assert!(copied, "the copy has the document");
     assert_eq!(options, (1, false), "SVG Options is open and nothing is asked yet");
     assert_eq!(asked, (true, true, true), "(asked, unsaved, the other file kept): {}", app.ui.status);
     assert!(!unsaved && !kept, "Replace writes the document: {}", app.ui.status);

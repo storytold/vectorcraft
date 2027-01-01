@@ -124,7 +124,7 @@ struct OwnVersion {
 impl OwnVersion {
     /// The version at `path` now.
     fn at(path: &Path) -> Self {
-        Self { stamp: FileStamp::at(path), file: OwnFile::now(&path.to_string_lossy()) }
+        Self { stamp: FileStamp::at(path), file: OwnFile::now(&path.to_string_lossy()).map(OwnFile::by_change_time) }
     }
 }
 
@@ -3927,12 +3927,14 @@ fn write_plan(
 }
 
 /// `compared`, or the version that the active document's save panel compared or asked about before the dialogs whose OK
-/// starts this write to `path` ([`Saves::picked_own`]). What automation writes is compared with the version the app
-/// read or wrote last ([`OwnTarget::of`]).
+/// starts this write to `path` ([`Saves::picked_own`]). A write to another file leaves that version for the OK, and so
+/// does one that automation asked for. What automation writes is compared with the version the app read or wrote last
+/// ([`OwnTarget::of`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn compared_or_picked(app: &mut VectorcraftApp, path: Option<&str>, compared: Option<ComparedFile>) -> Option<ComparedFile> {
-    let picked = app.session.active().map(|d| d.uid).and_then(|uid| app.saves.picked_own.remove(&uid));
-    let picked = picked.filter(|file| !app.automation_asked() && path.map(Path::new) == Some(file.path.as_path()));
+    let is_picked = |file: &ComparedFile| !app.automation_asked() && path.map(Path::new) == Some(file.path.as_path());
+    let uid = app.session.active().map(|d| d.uid).filter(|uid| app.saves.picked_own.get(uid).is_some_and(is_picked));
+    let picked = uid.and_then(|uid| app.saves.picked_own.remove(&uid));
     compared.or(picked)
 }
 

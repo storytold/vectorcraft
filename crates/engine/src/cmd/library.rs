@@ -2150,13 +2150,15 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         s.libraries.saved_at.insert(at.clone(), s.libraries.saves);
     }
     // The library has the art by now: a file that can't be written leaves only the links behind, until the
-    // next save, which tries again also when nothing changed since.
-    warnings.extend(s.libraries.write_links_of(at, changed));
+    // next save, which tries again also when nothing changed since. So no recovery copy waits for the flush
+    // of these files' folder.
+    let (links, _) = vectorcraft_format::noting_unflushed(|| s.libraries.write_links_of(at, changed));
+    warnings.extend(links);
     Ok(json!({ "library": at.library, "kind": at.item.kind, "item": at.item.item, "name": name, "warnings": warnings }))
 }
 
-/// Document `uid` was saved into item `at`. `unflushed` are the writes of that save whose folder was not
-/// known to be flushed when they returned ([`super::recovery::saved`]).
+/// Document `uid` was saved into item `at`. `unflushed` are the writes of the library's file by that save whose
+/// folder was not known to be flushed when they returned ([`super::recovery::saved`]).
 pub(crate) fn saved_item(s: &mut Session, uid: u64, at: &EditedItem, unflushed: Vec<vectorcraft_format::Unflushed>) {
     // Without a folder the library has no file.
     let Some(path) = s.libraries.path(&at.library) else { return };

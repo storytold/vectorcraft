@@ -2,8 +2,9 @@
 //! the folder it writes into for a bounded time only, and until that folder has been flushed a power
 //! failure can bring back the file that the save replaced. The copy of a document that such a save leaves
 //! without unsaved work stays until then, also when the document is closed or the app quits. Its details
-//! name the saved files ([`Meta::saved_files`]). While these are on disk as they were saved, the copy has
-//! nothing to recover, so it is not offered as one that a crash left.
+//! name the files that the save wrote into such folders ([`Meta::saved_files`]). A power failure does not
+//! undo its other files. While the files named are on disk as they were saved, the copy has nothing to
+//! recover, so it is not offered as one that a crash left.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vectorcraft_format::Unflushed;
 
-use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, being_written, holding, remove_copy_files, turn_within};
+use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, being_written, holding, remove_copy_files, tidy_after_removal, turn_within};
 use crate::Session;
 use crate::cmd::fileio;
 use crate::cmd::library::EditedItem;
@@ -26,7 +27,8 @@ pub(super) const LOOK_WAIT: Duration = Duration::MAX;
 /// How long the details of a kept copy wait for another copy that is being written as the app quits.
 pub(super) const QUIT_WAIT: Duration = Duration::from_secs(1);
 
-/// A version of a file that a save wrote.
+/// A version of a file that a save wrote. One that is read back without its path, length or SHA-256 matches no
+/// file, so a copy whose details have such a version is offered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct FileVersion {
@@ -59,9 +61,9 @@ impl FileVersion {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_flush(&self) -> Vec<Unflushed> {
         let path = std::path::Path::new(&self.path);
-        let (flushed, writes) = vectorcraft_format::noting_unflushed(|| vectorcraft_format::start_parent_flush(path));
-        // A folder that cannot be opened now is not known to be flushed. The next launch tries again.
-        if flushed.is_err() { vec![Unflushed::default()] } else { writes }
+        // A flush that fails is one of those noted. The next launch tries again.
+        let (_, writes) = vectorcraft_format::noting_unflushed(|| vectorcraft_format::start_parent_flush(path));
+        writes
     }
 }
 
@@ -226,7 +228,8 @@ pub(super) fn kept_in(s: &Session, store: &dyn RecoveryStore, area: &str) -> Vec
 }
 
 /// The copies kept for saves whose folder has been flushed since go. The details of the others name the
-/// saved files.
+/// saved files. Saves, the heartbeat and the commands for the copies run this, the latter also in an app
+/// without a heartbeat.
 pub(super) fn settle(s: &mut Session) {
     settle_within(s, Duration::ZERO);
 }
@@ -240,8 +243,13 @@ pub(super) fn settle_within(s: &mut Session, wait: Duration) {
             return true;
         }
         if save.flushed() {
+            let Some(copy) = &save.copy else { return false };
             // One that cannot be removed now is tried again.
-            return save.copy.as_ref().is_some_and(|copy| copy.remove(s).is_err() && copy.is_there());
+            if copy.remove(s).is_err() {
+                return copy.is_there();
+            }
+            tidy_after_removal(s, copy.store.as_ref(), &copy.file);
+            return false;
         }
         if let (Some(copy), Some(files)) = (&mut save.copy, &save.files) {
             copy.note(s, files, wait);
@@ -269,8 +277,9 @@ fn on_disk(_: &[FileVersion], _: &mut Duration) -> Option<Vec<Unflushed>> {
 
 /// Whether the copy `file` in `store`, which has the details `meta` and is in an area of `who`, has nothing
 /// to recover: this session keeps it for a save, or an app that is gone did and the saved files are on disk
-/// as they were saved. This session then goes on keeping it until their folders have been flushed. The
-/// files are looked at for `wait` at most, which goes down by the time that this took.
+/// as they were saved. This session then goes on keeping it until their folders have been flushed, and does
+/// not look at the files again: a later change of them is another program's, as a power failure ends the
+/// session. The files are looked at for `wait` at most, which goes down by the time that this took.
 pub(super) fn is_kept(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, meta: &Meta, who: Owner, wait: &mut Duration) -> bool {
     if s.recovery.unflushed.iter().filter_map(|save| save.copy.as_ref()).any(|copy| copy.is(store.as_ref(), file)) {
         return true;
@@ -399,6 +408,76 @@ mod tests {
         }
     }
 
+    /// An app without a heartbeat removes the copies of a folder that has been flushed when it runs a command for
+    /// the copies. The images of the last copy go too, and so does the area of the app that is gone.
+    #[test]
+    fn a_command_for_the_copies_removes_those_of_a_flushed_folder() {
+        for command in ["file.recovery.list", "file.recovery.restore", "file.recovery.discard"] {
+            let (recovery, files) = (TempDir::new("kept-command"), TempDir::new("kept-command-files"));
+            let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            run(&mut s, "object.rasterize", json!({"ppi": 72}));
+            let saved = run(&mut s, "file.recovery.save", json!({}));
+            assert!(saved["saved"][0]["imageBytes"].as_u64().unwrap() > 0, "{command}: the copy has an image");
+            let folder = HeldFolder::new(&files).unwrap();
+            run(&mut s, "document.save", json!({}));
+            let copy = copies(&recovery);
+            drop(s);
+            let mut next = app(&recovery);
+            run(&mut next, command, json!({}));
+            assert_eq!((copies(&recovery), copy.len()), (copy, 1), "{command}: the folder has not answered");
+            folder.answer(true);
+            run(&mut next, command, json!({}));
+            assert!(std::fs::read_dir(&*recovery).unwrap().next().is_none(), "{command}: the folder has answered");
+        }
+    }
+
+    /// A look at saved files that does not answer in time is not waited for any longer, and no further one starts.
+    #[test]
+    fn a_look_that_does_not_answer_ends_the_looks() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let mut wait = Duration::from_millis(1);
+        assert_eq!(within(&mut wait, move || held.recv().ok()), None);
+        assert_eq!((wait, within(&mut wait, || Some(()))), (Duration::ZERO, None));
+        drop(release);
+    }
+
+    /// A kept copy is offered when nobody could look at its saved file in time.
+    #[test]
+    fn a_kept_copy_is_offered_when_no_time_is_left_to_look_at_its_file() {
+        let (recovery, files) = (TempDir::new("kept-in-time"), TempDir::new("kept-in-time-files"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let _folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        drop(s);
+        let (mut next, file) = (app(&recovery), copies(&recovery).remove(0));
+        let store = recovery::store(&next).unwrap();
+        let meta = recovery::read_meta(store.as_ref(), &file);
+        let mut kept = |mut wait: Duration| is_kept(&mut next, &store, &file, &meta, Owner::Gone, &mut wait);
+        assert_eq!((kept(Duration::ZERO), kept(Duration::MAX)), (false, true));
+    }
+
+    /// Details that lack a part of the saved file's version do not tell whether that file is there: the copy is
+    /// offered, with its title.
+    #[test]
+    fn a_kept_copy_is_offered_when_its_details_are_incomplete() {
+        let (recovery, files) = (TempDir::new("kept-incomplete"), TempDir::new("kept-incomplete-files"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let _folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        drop(s);
+        let (store, file) = (FolderStore::new(&*recovery), copies(&recovery).remove(0));
+        let name = format!("{file}{META_EXT}");
+        let details: Value = serde_json::from_slice(&store.read(&name).unwrap()).unwrap();
+        for part in ["path", "size", "sha256"] {
+            let mut incomplete = details.clone();
+            incomplete["saved_files"][0].as_object_mut().unwrap().remove(part).expect(part);
+            store.write(&name, &serde_json::to_vec(&incomplete).unwrap()).unwrap();
+            let reply = run(&mut app(&recovery), "file.recovery.list", json!({}));
+            let listed = &reply["copies"][0];
+            assert_eq!((&listed["file"], &listed["title"]), (&json!(file), &details["title"]), "without its {part}");
+        }
+    }
+
     /// A client that may not read the saved file is not told whether the file is as it was saved: its list
     /// names the copy.
     #[test]
@@ -471,6 +550,31 @@ mod tests {
         assert_eq!(listed(&mut app(&recovery)), [file]);
     }
 
+    /// The newer work in such a copy also stays when the recovery folder changes before the app takes the job's
+    /// result.
+    #[test]
+    fn newer_work_written_over_a_kept_copy_stays_when_the_recovery_folder_changes() {
+        let (recovery, files, next) = (TempDir::new("kept-moved"), TempDir::new("kept-moved-files"), TempDir::new("kept-moved-next"));
+        let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        draw(&mut s);
+        let store = recovery::store(&s).unwrap();
+        let (unfinished, _) = recovery::jobs(&mut s, &store).unwrap();
+        let folder = HeldFolder::new(&files).unwrap();
+        run(&mut s, "document.save", json!({}));
+        draw(&mut s);
+        let (mut newer, _) = recovery::jobs(&mut s, &store).unwrap();
+        let job = newer.remove(0);
+        let copy = copies(&recovery);
+        assert_eq!(copy, [job.file.clone()], "the newer job writes over the kept copy");
+        job.write().unwrap();
+        s.prefs.recovery_folder = next.to_str().unwrap().to_string();
+        job.finish(&mut s);
+        drop(unfinished);
+        folder.answer(true);
+        heartbeat(&mut s);
+        assert_eq!(copies(&recovery), copy);
+    }
+
     /// A copy that is written only after its document was saved is kept as well, and the next launch does not
     /// offer it while the saved file is on disk.
     #[test]
@@ -495,8 +599,8 @@ mod tests {
         assert_eq!(copies(&recovery), Vec::<String>::new());
     }
 
-    /// An app with a graphic of the one library in the folder `libraries` open to edit, which has a change that
-    /// only its recovery copy holds.
+    /// An app with a graphic of the one library in the folder `libraries` open to edit, which was placed linked
+    /// and has a change that only its recovery copy holds.
     fn app_with_changed_graphic(recovery: &Path, libraries: &Path) -> Session {
         let mut s = app(recovery);
         s.libraries.set_dir(Some(libraries.to_str().unwrap().to_string()));
@@ -504,6 +608,7 @@ mod tests {
         run(&mut s, "file.new", json!({"width": 50, "height": 50}));
         let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
         let graphic = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [shape]}))["id"].clone();
+        run(&mut s, "library.use", json!({"kind": "graphic", "item": graphic, "place": "linked"}));
         run(&mut s, "file.close", json!({}));
         run(&mut s, "library.editGraphic", json!({"item": graphic}));
         draw(&mut s);
@@ -552,5 +657,20 @@ mod tests {
             heartbeat(&mut s);
             assert_eq!(copies(&recovery), if fails { copy } else { vec![] }, "fails: {fails}");
         }
+    }
+
+    /// The file of a graphic that is placed linked repeats the art that the library's file has, and the next save
+    /// writes it again when it has other art. No copy waits for the folder of such files.
+    #[test]
+    fn no_copy_waits_for_the_folder_of_a_linked_graphic() {
+        let (recovery, libraries) = (TempDir::new("kept-linked"), TempDir::new("kept-linked-files"));
+        let mut s = app_with_changed_graphic(&recovery, &libraries);
+        let links = libraries.join("Linked Graphics");
+        let linked = std::fs::read_dir(&links).unwrap().next().unwrap().unwrap().path();
+        let before = std::fs::read(&linked).unwrap();
+        let _folder = HeldFolder::new(&links).unwrap();
+        run(&mut s, "document.save", json!({}));
+        assert_ne!(std::fs::read(&linked).unwrap(), before, "the save writes the linked file");
+        assert_eq!(copies(&recovery), Vec::<String>::new());
     }
 }

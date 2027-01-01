@@ -1340,8 +1340,8 @@ struct Meta {
     svg_open_physical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     svg_save_options: Option<serde_json::Map<String, Value>>,
-    /// The files of the save that the copy is kept for ([`kept`]). While they are on disk as they were
-    /// saved, the copy has nothing to recover.
+    /// The files that the save for which the copy is kept wrote into folders that were not flushed ([`kept`]).
+    /// While they are on disk as they were saved, the copy has nothing to recover.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     saved_files: Vec<FileVersion>,
 }
@@ -1630,6 +1630,8 @@ impl RecoveryJob {
         if self.superseded() {
             return;
         }
+        // The job can have written over a copy that was kept since it was made.
+        kept::take_back(s, self.store.as_ref(), &self.file);
         // If a valid write finished just before the folder changed, don't delete that old-root
         // copy when the completion arrives. The live document will be copied to the new root.
         if self.store.in_folder() && store(s).is_none_or(|now| now.location() != self.store.location()) {
@@ -1639,9 +1641,8 @@ impl RecoveryJob {
         let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
-        // The job can have written over a copy that was kept since it was made. It is done with it now.
+        // The job is done with the copy.
         drop(self.slot);
-        kept::take_back(s, self.store.as_ref(), &self.file);
         match s.document_mut(self.uid).filter(|st| st.has_unsaved_work()) {
             Some(st) if current => {
                 st.recovery = Some(copy);
@@ -2126,11 +2127,21 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
 /// finds it held or gone and takes the next name.
 fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
+    tidy_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)), store, area, hold)
+}
+
+/// [`tidy`] once `turn` gives the turn to write; its error removes nothing.
+fn tidy_in(
+    turn: impl FnOnce() -> std::result::Result<MutexGuard<'static, ()>, String>,
+    store: &dyn RecoveryStore,
+    area: &str,
+    hold: Vec<Hold>,
+) -> std::result::Result<(), String> {
     let held = hold.first().map(|h| h.as_ref());
     if require_mutable(store, area, held).is_err() {
         return Ok(());
     }
-    let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = turn()?;
     let mine = store.list_area(area)?;
     // A folder the store can't prove it made (one the user keeps in the recovery folder) keeps
     // whatever is in it.
@@ -2148,6 +2159,18 @@ fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::
     }
     store.remove_empty_area(area);
     Ok(())
+}
+
+/// [`tidy`] for the area of copy `file`, which was removed from `store`, when its app is gone. Nobody waits for
+/// another copy that is being written: the next [`list`] tidies an area that stays here.
+fn tidy_after_removal(s: &mut Session, store: &dyn RecoveryStore, file: &str) {
+    let Some((area, _)) = file.split_once('/') else { return };
+    let mut hold = vec![];
+    if owner(s, store, area, &mut hold, false, &[]) == Owner::Gone
+        && let Err(e) = tidy_in(|| turn_within(Duration::ZERO), store, area, hold)
+    {
+        log::warn!("Could not clean up recovery data: {e}");
+    }
 }
 
 /// The copies of documents open now in this session.
@@ -2223,6 +2246,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
             cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
         }
     }
+    kept::settle(s);
     Ok(json!({ "copies": rows, "location": shown_location(store.as_ref()), "warnings": warnings }))
 }
 
@@ -2514,6 +2538,7 @@ pub(crate) fn restore(s: &mut Session, p: &Value) -> Result<Value> {
         }
         cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
     }
+    kept::settle(s);
     Ok(json!({ "restored": restored, "failed": failed, "warnings": warnings }))
 }
 
@@ -2530,6 +2555,7 @@ fn discard(s: &mut Session, p: &Value) -> Result<Value> {
         }
         cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
     }
+    kept::settle(s);
     Ok(json!({ "discarded": discarded, "warnings": warnings }))
 }
 

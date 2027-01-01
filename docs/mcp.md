@@ -25817,10 +25817,14 @@ Modified documents get recovery copies (`file.recovery.save`; the app runs it ev
 `autosaveRecovery` is on, skipping documents of more than 20,000 objects while `recoveryOffForComplex` is on). While a
 dialog previews its values, the copy holds the document without the preview, and the preview does not count as a
 change. A copy goes when its document is saved, reverted or closed, so copies still there after the app quits were left
-by a crash. On macOS and Linux, when the folder of a saved file does not answer within two seconds, the save succeeds and
-the copy stays until that folder has been flushed to the disk, also after the document is closed or the app quits.
-`file.recovery.list` leaves such a copy out while the saved file can be read and is as it was saved, and restoring or
-discarding every copy does not include it. When a power failure brought the older file back, the copy is listed.
+by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
+the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
+document is closed or the app quits. The save does not make a copy: a document saved before its first copy, or with Data
+Recovery off, has none to keep. `file.recovery.list` leaves a kept copy out, and restoring or discarding every copy does
+not include it. After a restart, each of these commands first looks at the saved files, for two seconds at most for all
+the copies together. A copy whose saved file could not be read in that time, or is not as it was saved, is listed like
+one that a crash left, for example when a power failure brought the older file back. A command that finds the file as it
+was saved starts the flush of its folder again, and a later command removes the copy once the flush has worked.
 The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a

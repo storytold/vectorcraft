@@ -131,6 +131,8 @@ impl OwnTarget {
     fn known(&self, file: OwnFile) -> OwnFile {
         // What a save compared is the document's file, however its path is spelled.
         let approved = self.approved.as_ref().filter(|approved| self.compared || approved.path() == file.path());
+        // A file that may hold other contents is left for the next comparison, which reads it.
+        let file = if self.compared { file.by_change_time() } else { file };
         // The approved one first: it can often be told without reading the file.
         approved.filter(|approved| !approved.changed() || file.changed()).cloned().unwrap_or(file)
     }
@@ -159,17 +161,22 @@ impl OwnTarget {
         if self.compares() { self.known_at(path).or_else(reached) } else { None }
     }
 
-    /// `fill`, which encodes into the file at `path`, with [`Self::check`] once it is encoded: that takes a
-    /// while, and another program may have written the file meanwhile, or put another one at `path`.
+    /// `fill`, which encodes into the file at `path`. What automation asked for gets [`Self::check`] once it is
+    /// encoded: that takes a while, and another program may have written the file meanwhile, or put another one at
+    /// `path`. The file of a save that compared it is checked by [`Self::replacing`], just before the writer
+    /// replaces it.
     pub(super) fn checking_fill<'a>(
         &self,
         path: &'a str,
         fill: &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
     ) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
-        let target = self.reaching(path);
+        let target = self.unasked.then(|| self.reaching(path));
         move |w| {
             fill(w)?;
-            target.check(path).map_err(std::io::Error::other)
+            if let Some(target) = &target {
+                target.check(path).map_err(std::io::Error::other)?;
+            }
+            Ok(())
         }
     }
 
@@ -648,5 +655,30 @@ mod tests {
             std::fs::write(&own, &written).unwrap();
             assert_eq!(refused(), !knows, "the contents that the app wrote last");
         }
+    }
+
+    /// The app does not know the contents of a large file that it opened. A save that compared such a file does not
+    /// replace it once it was edited, also when the edit kept its size and time.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_compared_a_file_of_unknown_contents_goes_by_its_change_time() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-change-time");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        app.session.note_own_file(uid, &path, OwnFile::now(&path).unwrap());
+        let target = OwnTarget::for_compared(&app, uid, &path, OwnFile::now(&path).map(OwnFile::by_change_time));
+        target.check(&path).expect("the version it compared");
+        let compared = std::fs::metadata(&own).unwrap();
+        let edited = vec![b'x'; usize::try_from(compared.len()).unwrap()];
+        let moved = vectorcraft_testkit::edit_until_change_time_moves(&own, || {
+            std::fs::write(&own, &edited).unwrap();
+            std::fs::File::options().write(true).open(&own).unwrap().set_modified(compared.modified().unwrap()).unwrap();
+        });
+        assert!(moved, "the file system gives a changed file another change time");
+        assert!(matches!(target.check(&path), Err(vectorcraft_engine::EngineError::ChangedOnDisk)));
     }
 }
