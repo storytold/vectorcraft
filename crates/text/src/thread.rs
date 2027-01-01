@@ -6,14 +6,17 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 
-use craft_geom::Affine;
-use vectorcraft_doc::text::ListCounts;
-use vectorcraft_doc::{CharStyle, ParaStyle, PolytonicEnds, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use craft_geom::{Affine, Vec2};
+use vectorcraft_doc::text::{ListCounts, ParaList, text_hash};
+use vectorcraft_doc::{
+    CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, RubySpan, ShownText, TextKind, TextObject, TextRun, TypeFragment,
+};
 
-use crate::edit::{floor_char, normalize, runs_len};
+use crate::edit::{floor_char, normalize, replace_text, runs_len, style_range};
 use crate::hyphen::{Language, has_polytonic_letter};
-use crate::{FontDb, layout};
+use crate::{FontDb, PositionedGlyph, TextLayout, layout, repeat_base};
 
 /// The story: every frame's runs joined in thread order.
 pub fn story(frames: &[&TextObject]) -> Vec<TextRun> {
@@ -257,6 +260,50 @@ fn slice_paras(paras: &[ParaStyle], first: usize, runs: &[TextRun]) -> Vec<ParaS
 /// across the boundary: characters already rendered must not be recovered as overflow.
 pub fn shown_bytes(db: &FontDb, frame: &TextObject) -> usize {
     fit(db, frame).0
+}
+
+/// Does `t` leave out text that the file it was read from shows in its frame (`shown`)? Text that the
+/// file itself leaves out doesn't count, nor does white space.
+fn leaves_out_shown(db: &FontDb, t: &TextObject, shown: ShownText) -> bool {
+    let text = t.plain_text();
+    let end = match shown {
+        ShownText::Characters(chars) => text.char_indices().nth(chars).map_or(text.len(), |(at, _)| at),
+        ShownText::Lines(lines) if layout(db, t).lines.len() < lines => text.len(),
+        ShownText::Lines(_) => return false,
+    };
+    text.get(shown_bytes(db, t)..end).is_some_and(|left_out| left_out.chars().any(|c| !c.is_whitespace()))
+}
+
+/// The text objects in `nodes`, art of `d`, that hide text which the file `d` was read from shows
+/// ([`vectorcraft_doc::Document::text_shown`]), such as type in a fallback font with wider letters
+/// (#6332). Hidden objects are left out.
+pub fn hiding_shown_text<'a>(db: &FontDb, d: &Document, nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
+    fn find(db: &FontDb, d: &Document, n: &Node, ids: &mut Vec<NodeId>) {
+        if !n.visible {
+            return;
+        }
+        if let (NodeKind::Text(t), Some(shown)) = (&n.kind, d.text_shown.get(&n.id))
+            && leaves_out_shown(db, t, *shown)
+        {
+            ids.push(n.id);
+        }
+        n.children().into_iter().flatten().for_each(|c| find(db, d, c, ids));
+    }
+    let mut ids = vec![];
+    if !d.text_shown.is_empty() {
+        nodes.into_iter().for_each(|n| find(db, d, n, &mut ids));
+    }
+    ids
+}
+
+/// The warning that `count` text objects hide text that their file shows ([`hiding_shown_text`]),
+/// without their ids; `None` for none.
+pub fn hidden_text_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 text object no longer fits its frame: text that the file shows at the end of the frame is hidden".into()),
+        n => Some(format!("{n} text objects no longer fit their frames: text that the file shows at the end of each frame is hidden")),
+    }
 }
 
 /// How many bytes of `probe`'s runs fit in it (whole lines; a following break space or paragraph
@@ -654,6 +701,194 @@ pub fn polytonic_ends_of_head(frame: &TextObject, head: &[TextRun]) -> Polytonic
 /// after it that keep their text: the first character they hold is not a paragraph break.
 pub fn joins_later<'a>(later: impl IntoIterator<Item = &'a TextObject>) -> bool {
     later.into_iter().flat_map(|t| &t.runs).find_map(|r| r.text.bytes().next()).is_some_and(|b| b != b'\n')
+}
+
+/// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
+/// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
+/// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
+/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). Type that starts a story can
+/// carry the polytonic Greek marks alone.
+pub fn holds_frame_state(t: &TextObject) -> bool {
+    t.first_para_continues
+        || t.first_para_lead.is_some()
+        || t.list_count != 0
+        || !t.list_level_counts.is_empty()
+        || t.polytonic_ends != PolytonicEnds::default()
+}
+
+/// `frames`, neighboring frames of a story in order, as a story of their own in which each shows what it
+/// shows now: for each frame, the type that takes its place, or `None` when it stays as it is.
+///
+/// A paragraph that goes on from a frame before `frames` ([`TextObject::first_para_continues`]) has its
+/// first line and its list marker there, so here it gets the indents of its later lines and leaves its
+/// list. Each frame sets its part of a list paragraph without a direction of its own by the text in the
+/// frame, so the indents of two frames differ where one part runs right to left and the other doesn't. A
+/// repeat mark drawn as a character of the frames before becomes that character, as wide as the mark and
+/// drawn in its place ([`TextObject::first_para_lead`]). A numbered list paragraph counted on from a frame
+/// before `frames` is given the number it shows ([`ParaList::start`]). [`TextObject::polytonic_ends`] stays
+/// as it is.
+pub fn apart(db: &FontDb, frames: &[&TextObject]) -> Vec<Option<TextObject>> {
+    if !frames.iter().any(|t| holds_frame_state(t)) {
+        return vec![None; frames.len()];
+    }
+    // Whether the paragraph that the frames so far end in started before the first of them, whether the
+    // character that a repeat mark after them repeats is there too, and the numbered list paragraphs
+    // counted before that paragraph.
+    let mut outside = frames.first().is_some_and(|t| t.first_para_continues);
+    let mut repeats_outside = outside;
+    let mut counts = ListCounts::default();
+    let one = |(t, continues): (&&TextObject, bool)| {
+        let text = t.plain_text();
+        let before = counts;
+        let paras = paragraphs_apart(t, &text, &mut outside, &mut counts);
+        let repeat = if repeats_outside { drawn_repeat(db, t, &text) } else { None };
+        repeats_outside &= repeat.is_none() && repeat_base(&text).is_none();
+        if repeat.is_none() && t.first_para_continues == continues && t.list_counts() == before && t.paragraph_styles() == paras {
+            return None;
+        }
+        let mut own = (*t).clone();
+        own.set_paragraph_styles(paras);
+        own.set_list_counts(before);
+        own.set_first_para_continues(continues);
+        Some(if let Some(repeat) = repeat { with_repeat(db, t, own, repeat) } else { own })
+    };
+    frames.iter().zip(continued(frames)).map(one).collect()
+}
+
+/// Frame `t` of a story as a story of its own that shows what the frame shows now ([`apart`]), or `None` when it
+/// stays as it is.
+pub fn alone(db: &FontDb, t: &TextObject) -> Option<TextObject> {
+    apart(db, &[t]).pop().flatten()
+}
+
+/// The attributes that [`apart`] gives the paragraphs of frame `t`, whose text is `text`. `outside` is whether
+/// the paragraph that the frames before it end in started before all of them, and `counts` the numbered list
+/// paragraphs they count before that paragraph. Both are returned for the next frame.
+fn paragraphs_apart(t: &TextObject, text: &str, outside: &mut bool, counts: &mut ListCounts) -> Vec<ParaStyle> {
+    let mut paras = t.paragraph_styles();
+    let (mut shown, mut own) = (t.list_counts(), *counts);
+    for (i, (piece, para)) in text.split('\n').zip(&mut paras).enumerate() {
+        let list = para.list;
+        if i == 0 && *outside {
+            (para.left_indent, para.right_indent) = layout::later_line_indents(t, piece);
+            para.first_line_indent = 0.0;
+            para.list = None;
+        }
+        // The next frame counts the last paragraph of this one again.
+        *counts = own;
+        ParaList::next_marker(list, piece.is_empty(), &mut shown);
+        ParaList::next_marker(para.list, piece.is_empty(), &mut own);
+        let Some(list) = para.list.as_mut().filter(|list| list.number.is_some() && !piece.is_empty()) else { continue };
+        let level = list.depth() - 1;
+        if own.0[level] != shown.0[level] {
+            list.start = Some(shown.0[level]);
+            own.0[level] = shown.0[level];
+        }
+    }
+    *outside &= !text.contains('\n');
+    paras
+}
+
+/// The repeat mark of frame `t`, whose text is `text`, that Kurikaeshi Moji Shori draws as a character of the
+/// frames before it ([`TextObject::first_para_lead`]): its bytes, with the combining voicing mark drawn with it,
+/// and the character drawn. It is the first such mark with nothing that a mark can repeat before it in `t`. With
+/// the character in its place, the marks after it repeat that one.
+fn drawn_repeat(db: &FontDb, t: &TextObject, text: &str) -> Option<(Range<usize>, char)> {
+    t.first_para_lead.filter(|_| t.para_at(0).kurikaeshi_moji_shori)?;
+    let marks = text.find(|c: char| repeat_base(c.encode_utf8(&mut [0; 4])).is_some()).unwrap_or(text.len());
+    if marks == 0 {
+        return None;
+    }
+    let lay = layout(db, t);
+    let (at, drawn) = *lay.repeat_marks.iter().find(|(at, _)| *at < marks)?;
+    Some((at..at + glyph_at(&lay, at)?.len, drawn))
+}
+
+/// The glyph of the character at byte `at` of type laid out as `lay`. The glyphs of a list marker have no length.
+fn glyph_at(lay: &TextLayout, at: usize) -> Option<&PositionedGlyph> {
+    lay.glyphs.iter().find(|g| g.byte == at && g.len > 0)
+}
+
+/// `own`, which holds the text of `t`, with the character `drawn` in place of the repeat mark at `mark`
+/// ([`drawn_repeat`]). It is set in the font that draws the mark, also in one that the type's file carried
+/// ([`TextObject::file_fonts_in_use`]). In `t` it takes the width and the place of the mark's own glyph, so it gets
+/// that width here ([`as_wide`]), which leaves the text after it where it is in `t`, and that place ([`in_place`]).
+fn with_repeat(db: &FontDb, t: &TextObject, mut own: TextObject, (mark, drawn): (Range<usize>, char)) -> TextObject {
+    replace_text(&mut own, mark.start, mark.end, drawn.encode_utf8(&mut [0; 4]), None);
+    if !t.file_fonts_in_use().is_empty()
+        && let Some(fonts) = &mut own.file_fonts
+    {
+        fonts.text = text_hash(own.runs.iter().map(|r| r.text.as_str()));
+    }
+    let (Some(width), Some(place)) = (width_at(db, t, mark.start), place_at(db, t, mark.start)) else { return own };
+    let at = mark.start..mark.start + drawn.len_utf8();
+    in_place(db, as_wide(db, own, &at, width), &at, width, place)
+}
+
+/// The width that the character at byte `at` of `t` takes on its line. Point type breaks no line and justifies none.
+fn width_at(db: &FontDb, t: &TextObject, at: usize) -> Option<f64> {
+    let line = TextObject { kind: TextKind::Point, ..t.clone() };
+    glyph_at(&layout(db, &line), at).map(|g| g.advance)
+}
+
+/// Where the character at byte `at` of `t` is drawn, from its pen.
+fn place_at(db: &FontDb, t: &TextObject, at: usize) -> Option<Vec2> {
+    glyph_at(&layout(db, t), at).map(|g| g.xf.translation() - g.origin.to_vec2())
+}
+
+/// `t` with the style of its text at bytes `at` changed by `edit`.
+fn restyled(t: &TextObject, at: &Range<usize>, edit: impl Fn(&mut CharStyle)) -> TextObject {
+    let mut next = t.clone();
+    style_range(&mut next.runs, at.start, at.end, edit);
+    next
+}
+
+/// `v` without the rounding errors of the measures it comes from.
+fn rounded(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// `t` with the manual kerning that makes its character at bytes `at` `width` wide. An aligned line counts the
+/// kerning after its last character in its length, and leaves the tracking there out, so a line of this character
+/// alone stays where it is too.
+fn as_wide(db: &FontDb, t: TextObject, at: &Range<usize>, width: f64) -> TextObject {
+    if width_at(db, &t, at.start).is_none_or(|own| (own - width).abs() < 1e-6) {
+        return t;
+    }
+    let kerned = |by: f64| restyled(&t, at, |s| s.kerning = Some(s.kerning.unwrap_or(0.0) + by));
+    let (Some(plain), Some(wider)) = (width_at(db, &kerned(0.0), at.start), width_at(db, &kerned(1000.0), at.start)) else { return t };
+    let by = rounded((width - plain) / (wider - plain) * 1000.0);
+    // Type with no size has no em to kern by.
+    if by.is_finite() { kerned(by) } else { t }
+}
+
+/// `t` with its character at bytes `at`, `width` wide, drawn at `place` from its pen: a baseline shift moves it across
+/// its line, and space before it along the line ([`CharStyle::kerning_before`]). Layout sets that space only before a
+/// character that starts a line by itself. Where the line wraps before it, the character is drawn without the space
+/// and keeps it in its style, so that a file with no place for the space is written with the warning about it.
+fn in_place(db: &FontDb, t: TextObject, at: &Range<usize>, width: f64, place: Vec2) -> TextObject {
+    let moved = |up: f64, along: f64| {
+        let next = restyled(&t, at, |s| {
+            s.baseline_shift += up;
+            s.kerning_before += along;
+        });
+        as_wide(db, next, at, width)
+    };
+    let Some(own) = place_at(db, &t, at.start) else { return t };
+    let gap = place - own;
+    if gap.hypot() < 1e-6 {
+        return t;
+    }
+    // How far a baseline shift of one point moves it, and a space of one em.
+    let (Some(up), Some(em)) = (place_at(db, &moved(1.0, 0.0), at.start), place_at(db, &moved(0.0, 1000.0), at.start)) else { return t };
+    let (up, em) = (up - own, em - own);
+    // The space does nothing after a wrap: the em of the character that ends at `at.end`, along the line.
+    let em = if em.hypot() > 1e-6 { em } else { Vec2::new(-up.y, up.x) * crate::edit::style_at(&t.runs, at.end).size };
+    // The shares of the two that add up to the gap.
+    let area = up.cross(em);
+    let (raise, space) = (rounded(gap.cross(em) / area), rounded(up.cross(gap) / area * 1000.0));
+    // Type with no size has no em to move it by.
+    if raise.is_finite() && space.is_finite() { moved(raise, space) } else { t }
 }
 
 /// The story `runs` (with paragraph styles `paras`, one per story paragraph; empty = each

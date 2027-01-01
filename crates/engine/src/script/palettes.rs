@@ -49,9 +49,11 @@ impl Session {
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
     /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
     /// in a document other than the active one. A drag in the active document is not counted,
-    /// since starting the run settles it.
+    /// since starting the run settles it. While the installed fonts are still being read, an event
+    /// waits for them when an open document has type ([`Session::awaits_fonts`]), which its handler
+    /// may measure.
     pub fn script_palette_can_start(&self) -> bool {
-        !self.script_palettes.waiting.is_empty() && !self.script_running() && !self.palette_run_blocked()
+        !self.script_palettes.waiting.is_empty() && !self.script_running() && !self.palette_run_blocked() && !self.awaits_fonts()
     }
 
     /// Whether an open edit keeps a palette event's run from starting: an undo group, the
@@ -77,6 +79,8 @@ impl Session {
     /// Starts the run of the oldest waiting palette event, when no run is going. → `None` when a
     /// run is going or no event waits; otherwise the run's name, or the error that ended it before
     /// it began. An open edit that cannot be settled gives its error, and the events keep waiting.
+    /// The handler reads type laid out in the fonts now ([`Session::finish_fonts`]), also in the first
+    /// frame after the installed fonts were read.
     pub fn script_palette_start(&mut self) -> Option<Result<String>> {
         if self.script_running() {
             return None;
@@ -87,7 +91,7 @@ impl Session {
             return None;
         }
         // An event waits while a drag or an undo group is open, which a run cannot start in.
-        if let Err(e) = self.settle_for_script() {
+        if let Err(e) = self.settle_for_script().and_then(|()| self.finish_fonts()) {
             return Some(Err(e));
         }
         let (palette, mut queued) = self.script_palettes.take_next()?;
