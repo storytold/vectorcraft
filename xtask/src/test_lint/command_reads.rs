@@ -38,13 +38,14 @@ use std::rc::Rc;
 
 use super::command_params::Known;
 use super::command_specs::{self, Code, Spec, text_of};
-use super::flow::{Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
+use super::flow::{Callable, Span, arguments, callables, path_start, plain_let, type_name, unborrowed};
+use super::name_scopes::binders;
 use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
     File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
     command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel,
-    read_all, skip_ws, split_args, statement_start, test_regions, tests_in, unread_params, words,
+    read_all, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in, unread_params, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -932,11 +933,15 @@ impl Engine {
         for (code, m) in self.shipped.iter().enumerate() {
             let Code { used_at, m: all, .. } = &self.codes[code];
             let imports = imports(all);
+            let mut functions = None;
             for (at, name) in names_in(m) {
                 if !is_known(name) || self.followed.contains(&(code, at)) {
                     continue;
                 }
                 let path = String::from_utf8_lossy(&m[path_start(m, at)..at + name.len()]).into_owned();
+                if path == name && is_local(m, functions.get_or_insert_with(|| callables(m)), name, at) {
+                    continue;
+                }
                 let given = used_at.is_some() || can_be_of_another_file(all, &imports, &path);
                 open.extend(self.reached(&names, &path, (code, at), given));
                 open.extend(self.reached_renamed(&names, &path, Some((code, at)), given));
@@ -952,8 +957,12 @@ impl Engine {
             // An import that gives a function of the engine another name stays, so that the function counts as named there.
             let plain = imports.iter().copied().filter(|&(from, to)| words(&code.m, b"as", from, to).is_empty()).collect();
             let m = shipped(&code, &test_code(&code), plain);
+            let mut functions = None;
             let uses = names_in(&m).into_iter().filter(|(_, name)| is_known(name));
-            let paths = uses.map(|(at, name)| String::from_utf8_lossy(&m[path_start(&m, at)..at + name.len()]).into_owned());
+            let paths = uses.filter_map(|(at, name)| {
+                let path = String::from_utf8_lossy(&m[path_start(&m, at)..at + name.len()]).into_owned();
+                (path != name || !is_local(&m, functions.get_or_insert_with(|| callables(&m)), name, at)).then_some(path)
+            });
             paths.filter(|path| can_be_of_another_file(&code.m, &imports, path)).collect::<HashSet<_>>()
         });
         for path in used.into_iter().flatten() {
@@ -1309,6 +1318,16 @@ fn functions(code: usize, m: &[u8]) -> Vec<Function> {
     callables(m).into_iter().filter(|c| c.scope.is_none()).filter_map(read).collect()
 }
 
+/// Whether `name` at `at`, a name alone, is a parameter or a local of the innermost function around it, or is where a
+/// `let` declares that local. Such a name is not the function or the import that has it outside.
+fn is_local(m: &[u8], functions: &[Callable], name: &str, at: usize) -> bool {
+    let around = functions.iter().filter(|c| c.scope.is_none() && c.body.0 < at && at < c.body.1).max_by_key(|c| c.body.0);
+    around.is_some_and(|c| {
+        let (open, close) = c.body;
+        shadows_helper(m, c.span.0, open, close, name.as_bytes(), at) || binders(&m[open + 1..close]).let_declares(name.as_bytes(), at - (open + 1))
+    })
+}
+
 /// The names in `m` that can be a function: not a field, a method, a label, or a name being declared.
 fn names_in(m: &[u8]) -> Vec<(usize, &str)> {
     let mut found = vec![];
@@ -1628,6 +1647,20 @@ mod tests {
         ] {
             assert_eq!(keys_of_run(private, &[(path, user)]), ["height"], "the file does not get the name: {user}");
         }
+        // A parameter or a local has the name where it is used.
+        for user in [
+            "fn draw(put: usize) { log(put); }",
+            "fn draw() { let put = 1; log(put); }",
+            "struct Size;\nimpl Size { fn draw(&self, put: usize) { log(put); } }",
+            "fn draw(all: &[usize]) { all.iter().for_each(|put| log(put)); }",
+        ] {
+            assert_eq!(keys_of_run(&format!("{private}{user}"), &[]), ["height"], "{user}");
+            let elsewhere = format!("use vectorcraft_engine::cmd::a::put;\n{user}");
+            assert_eq!(keys_of_run(&format!("pub {private}"), &[("crates/ui-egui/src/b.rs", &elsewhere)]), ["height"], "{elsewhere}");
+        }
+        // The parameter of the function around another one does not reach into it.
+        let inner = format!("{private}fn draw(put: usize) {{ fn all() {{ {given}; }} }}");
+        assert_eq!(keys_of_run(&inner, &[]), [""; 0]);
         // The `put` of a module is its own function, what it imports itself, or what it exports of another one.
         let user = ("crates/engine/src/cmd/b.rs", "fn draw() { super::c::put(&json!({\"height\": 1})); }");
         let keys = |module: &str| keys_of_run(&format!("pub {private}"), &[user, ("crates/engine/src/cmd/c.rs", module)]);
