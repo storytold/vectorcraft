@@ -232,8 +232,11 @@ fn active(state: &GridState) -> (usize, usize) {
 /// Picks cell `to`; `false` when the sheet has no such cell or it is the blank one.
 fn select(state: &mut GridState, to: (usize, usize)) -> bool {
     let (Ok(row), Ok(column)) = (u32::try_from(to.0), u32::try_from(to.1)) else { return false };
-    // The selection answers whether it changed, so the cell that is picked already gives `false` there.
-    with_space(|space| state.selection.select(CellAt::new(row, column), space)) || active(state) == to
+    with_space(|space| {
+        // The selection takes a column past the last one. It answers whether it changed, so the cell that is picked
+        // already gives `false` there.
+        column < space.column_count() && (state.selection.select(CellAt::new(row, column), space) || active(state) == to)
+    })
 }
 
 /// The sheet's cells from the `graph.setData` query: the series in the first row, each category's
