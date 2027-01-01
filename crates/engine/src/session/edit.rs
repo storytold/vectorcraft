@@ -1943,6 +1943,10 @@ impl Session {
         let gradient_marks = self.gradient_marks();
         let baseline_item = self.active_appearance_item.clone();
         let same_new_art_settings = self.new_art_settings() == new_art_settings;
+        // Paints that the command chose for new art alone (`defaultsOnly`) stay when the dialog selects its objects again.
+        // The dialog's later previews and a cancel keep them as well.
+        let chosen = active && it.dialog && !refused && self.defaults_only_ran.is_some();
+        it.used_defaults_only |= chosen;
         let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
@@ -1969,7 +1973,7 @@ impl Session {
         let new_art_alike = !it.dialog_preview || (same_new_art_settings && self.paint == paint && state.places_alike(st));
         if Arc::ptr_eq(&st.doc, &it.doc) && selection_as_given && new_art_alike && state.show_new_type(st, new_type_shown) {
             // The journal goes back to the dialog's base selection, as the preview on show again holds it.
-            let keep_paints = self.prefs.new_art_basic;
+            let keep_paints = self.prefs.new_art_basic || it.used_defaults_only;
             let back = (journaled && active).then(|| {
                 let steps = selection_steps(&it.selection, &given, &st.doc, st.active_layer, &st.highlighted_rows());
                 restoring_steps(steps, keep_paints)
@@ -2077,13 +2081,15 @@ impl Session {
         }
         // The journal holds the selection the command left. The selection the drag or the dialog goes on with is
         // journaled after it, so its preview and the commands after it replay on the objects they act on.
-        let keep_paints = self.prefs.new_art_basic;
+        let keep_paints = self.prefs.new_art_basic || chosen;
         let reselect = (active && st.selection != *it.selection).then(|| {
             let steps = selection_steps(&it.selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());
             if it.dialog { restoring_steps(steps, keep_paints) } else { steps }
         });
-        // Without basic paints for new art, a replay of these steps gives it the look of the dialog's objects.
-        let inherits = it.dialog_preview && !keep_paints;
+        // Without basic or chosen paints for new art, a replay of these steps gives it the look of the dialog's objects. So
+        // does a cancel.
+        let inherits = it.dialog_preview && !keep_paints && reselect.is_some();
+        it.used_defaults_only &= !inherits;
         if it.follows_tool() {
             it.tool_start_doc.get_or_insert_with(|| began.clone());
         }
@@ -2116,6 +2122,8 @@ impl Session {
             self.journal_in_undo_groups(Some(uid), &grouped, from);
             if inherits {
                 self.load_restored_selection_paints(loads);
+            } else if chosen {
+                self.note_defaults_only();
             }
         }
         self.clear_deferred_overlay_cache();
@@ -3757,8 +3765,9 @@ fn shown_base_selection(selection: &mut Selection, shown: &Document, base: &Docu
 }
 
 /// The journal entries `steps`, which select the objects of an interaction again after a change made from outside it. With
-/// `keep_paints`, New Art Has Basic Appearance is on, and a replay keeps the new-art paints that the change left. With it
-/// off, new art takes the look of those objects, in the session and in a replay.
+/// `keep_paints`, a replay keeps the new-art paints that the change left: New Art Has Basic Appearance is on, or the
+/// change chose paints for new art alone. Without it, new art takes the look of those objects, in the session and in a
+/// replay.
 fn restoring_steps(mut steps: Vec<(String, Value)>, keep_paints: bool) -> Vec<(String, Value)> {
     for (_, params) in &mut steps {
         params[cmd::fileio::RESTORED_SELECTION] = Value::Bool(true);

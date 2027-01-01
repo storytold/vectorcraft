@@ -130,8 +130,9 @@ pub struct Interaction {
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
-    /// A preview or direct command gave `defaultsOnly: true`: every later preview and a cancel put
-    /// `paint` back, whichever preview is the latest.
+    /// A preview or direct command gave `defaultsOnly: true`, or a command from outside a dialog chose
+    /// paints for new art alone: every later preview and a cancel put `paint` back, whichever preview
+    /// is the latest.
     pub(crate) used_defaults_only: bool,
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
     /// selection's appearance as the new-art paints.

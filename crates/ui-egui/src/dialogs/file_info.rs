@@ -652,14 +652,15 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
 }
 
 /// Merges the template into the draft using the requested mode. Unedited fields follow the active source document.
-/// Fields set through automation stay marked as edits.
+/// Edited fields stay marked as edits, also when the document has the same value by now.
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
     let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
     if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
+        let edited = d.edited(d.value.clone());
         opened = document_fields(app)?;
         fields = opened.clone();
-        fields.extend(d.edited(d.value.clone()));
-        opened.retain(|key, _| !d.value.contains_key(key) || d.opened.contains_key(key));
+        opened.retain(|key, _| !edited.contains_key(key));
+        fields.extend(edited);
     }
     let mut p = Value::Object(source);
     p["mode"] = json!(mode);
@@ -969,30 +970,39 @@ mod tests {
         }
     }
 
-    /// A template import preserves an author set through automation, even when it matches the opening value.
+    /// A template import keeps an edited author as an edit when the document has the same author at the import: one set
+    /// through automation to the opening value, and one typed in the form that the document took later. OK writes it
+    /// although the document's author changed again.
     #[test]
-    fn a_template_import_preserves_an_author_set_to_its_opening_value() {
-        let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-author");
-        let mut app = windowed();
-        app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("file.info", json!({"author": "Ada"})).unwrap();
-        app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": {"rating": 3}})).unwrap();
-        app.run("ui.fileInfoDialog", json!({})).unwrap();
-        set(&app, "author", json!("Ada")).unwrap();
-        with_dialog(&app, |d| {
-            super::wait_for_template(&mut d.import, "Studio".into());
-            super::ask_import(&mut d.templates, &d.import, "keep");
-        })
-        .unwrap();
-        let ctx = app.ui_ctx.clone().unwrap_or_default();
-        super::pump(&mut app, &ctx);
-        assert_eq!(with_dialog(&app, |d| d.value["rating"].clone()), Some(json!(3)));
+    fn a_template_import_keeps_an_edited_author_that_matches_the_document() {
+        for typed in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-author");
+            let mut app = windowed();
+            app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("file.info", json!({"author": if typed { "Hedy" } else { "Ada" }})).unwrap();
+            app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": {"rating": 3}})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            if typed {
+                with_dialog(&app, |d| d.value.insert("author".into(), json!("Ada"))).unwrap();
+                app.run("file.info", json!({"author": "Ada"})).unwrap();
+            } else {
+                set(&app, "author", json!("Ada")).unwrap();
+            }
+            with_dialog(&app, |d| {
+                super::wait_for_template(&mut d.import, "Studio".into());
+                super::ask_import(&mut d.templates, &d.import, "keep");
+            })
+            .unwrap();
+            let ctx = app.ui_ctx.clone().unwrap_or_default();
+            super::pump(&mut app, &ctx);
+            assert_eq!(with_dialog(&app, |d| d.value["rating"].clone()), Some(json!(3)), "typed {typed}");
 
-        app.run("file.info", json!({"author": "Grace"})).unwrap();
-        assert!(press_ok(&mut app));
-        let metadata = &app.session.active().unwrap().doc.metadata;
-        assert_eq!(metadata.author, "Ada");
+            app.run("file.info", json!({"author": "Grace"})).unwrap();
+            assert!(press_ok(&mut app), "typed {typed}");
+            let metadata = &app.session.active().unwrap().doc.metadata;
+            assert_eq!(metadata.author, "Ada", "typed {typed}");
+        }
     }
 
     /// Malformed keyword lists leave the draft, its opening fields and the document's keywords intact.

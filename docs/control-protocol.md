@@ -390,7 +390,8 @@ they differ, or an object is gone, it fails with "The effects of the artwork cha
 this dialog to continue.": the dialog stays open, changes nothing and records no undo step, and it previews nothing
 while they differ. Only the state at OK counts: a change that was taken back before OK refuses nothing, and neither
 does a change to what the edit does not read. A command that runs while the dialog previews changes the confirmed
-drawing in an undo step of its own; `undo` and `redo` cancel the preview and change the confirmed drawing. Choosing an
+drawing in an undo step of its own, except `document.patch`, which changes it without an undo step; `undo` and `redo`
+cancel the preview and change the confirmed drawing. Choosing an
 effect that the list already has returns `{"pending": "effectExists"}` and
 opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
 New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then

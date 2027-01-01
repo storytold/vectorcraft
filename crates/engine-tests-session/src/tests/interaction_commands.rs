@@ -1306,30 +1306,51 @@ fn a_grid_set_during_a_selection_drag_survives_preview_escape_release_and_undo()
 }
 
 /// With an envelope on show in place of the selected square, a fill chosen from outside the dialog goes to new art alone.
-/// The dialog's square is selected again after it: new art keeps the fill with New Art Has Basic Appearance on, and has
-/// the square's look with it off. The journal replays the same paints.
+/// The dialog's square is selected again after it: new art keeps the fill with New Art Has Basic Appearance on or with
+/// `defaultsOnly`, and has the square's look otherwise. A cancel leaves it so, also after another preview. A rectangle
+/// that another command draws has that fill. With the setting off, new art has the look of the envelope while it is on
+/// show, which is the square's, and that of the square once the rectangle is drawn. The journal replays the same paints.
 #[test]
 fn a_fill_chosen_while_a_dialog_previews_replays_as_the_cancel_leaves_it() {
+    const WARP: &str = "object.envelope.makeWithWarp";
     let (drawn, ..) = two_squares(true);
     let fill = |s: &Session| s.paint.fill.color().map(|c| c.to_hex());
-    for basic in [true, false] {
-        let (mut s, mut replayed) = (Session::new(), Session::new());
-        replay_from(&drawn, 0, &mut s);
-        replay_from(&drawn, 0, &mut replayed);
-        let start = s.journal.len();
-        s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
-        let expected = if basic { Some("#ff0000".into()) } else { fill(&s) };
-        s.begin_interaction("Make Envelope").unwrap();
-        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
-        (it.dialog, it.dialog_preview) = (true, true);
-        s.preview("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
+    let bend = json!({"style": "arc", "bend": 20});
+    for (basic, only) in [(true, false), (false, false), (true, true), (false, true)] {
+        for (again, draw) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("basic {basic}, defaults only {only}, previewed again {again}, drawn {draw}");
+            let (mut s, mut replayed) = (Session::new(), Session::new());
+            replay_from(&drawn, 0, &mut s);
+            replay_from(&drawn, 0, &mut replayed);
+            let start = s.journal.len();
+            s.execute("appearance.setNewArtBasic", &json!({"on": basic})).unwrap();
+            let (chosen, square) = (Some("#ff0000".to_string()), fill(&s));
+            s.begin_interaction("Make Envelope").unwrap();
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (true, true);
+            s.preview(WARP, &bend).unwrap();
 
-        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
-        assert_eq!(fill(&s), expected, "basic {basic}: after the command");
-        s.cancel_interaction().unwrap();
-        assert_eq!(fill(&s), expected, "basic {basic}: after the cancel");
-        replay_from(&s, start, &mut replayed);
-        assert_eq!(replayed.paint, s.paint, "basic {basic}");
+            s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": only})).unwrap();
+            let on_show = if basic { &chosen } else { &square };
+            let kept = if basic || only { &chosen } else { &square };
+            assert_eq!(fill(&s), *on_show, "{case}: after the command");
+            if again {
+                s.preview(WARP, &bend).unwrap();
+            }
+            if draw {
+                let params = json!({"x": 200, "y": 200, "width": 30, "height": 30, "select": false});
+                let id = NodeId(s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap());
+                assert_eq!(fill(&s), *on_show, "{case}: after the rectangle");
+                let doc = &s.doc().unwrap().doc;
+                let drawn = doc.node(id).unwrap().appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_hex());
+                assert_eq!(drawn, *kept, "{case}: the rectangle's fill");
+            }
+            s.cancel_interaction().unwrap();
+            assert_eq!(fill(&s), *if draw { on_show } else { kept }, "{case}: after the cancel");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.paint, s.paint, "{case}: the replayed paints");
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{case}: the replayed document");
+        }
     }
 }
 
