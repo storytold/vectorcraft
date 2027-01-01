@@ -1165,9 +1165,9 @@ impl Prepared {
         symbols.len() == doc.symbols.len()
             && patterns.len() == doc.patterns.len()
             && symbols.zip(&doc.symbols).all(|((name, art), s)| *name == s.name && Arc::ptr_eq(art, &s.art))
-            && patterns.zip(&doc.patterns).all(|((name, (art, _)), p)| {
-                *name == p.name && art.len() == p.art.len() && art.iter().zip(&p.art).all(|(was, now)| Arc::ptr_eq(was, now))
-            })
+            && patterns
+                .zip(&doc.patterns)
+                .all(|((name, (art, _)), p)| *name == p.name && art.iter().map(Arc::as_ptr).eq(p.color_roots().map(Arc::as_ptr)))
     }
 }
 
@@ -2048,7 +2048,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
             s.art = a.clone();
         }
         for (def, (_, drawn)) in d.patterns.iter_mut().zip(&patterns) {
-            def.art.clone_from(drawn);
+            def.color_roots_mut().zip(drawn).for_each(|(root, drawn)| root.clone_from(drawn));
         }
         if !same_placed {
             for (key, art) in placed_keys.iter().zip(&made_placed) {
@@ -2093,7 +2093,8 @@ pub(crate) fn source_colors<'a>(doc: &'a Document, opts: &RenderOptions, kept: &
     }
 }
 
-/// The source and plate-prepared art of each pattern, reusing the previous tile's art by position.
+/// The source and plate-prepared art of each pattern, with that its stand-in paint is from
+/// ([`vectorcraft_doc::PatternDef::color_roots`]), reusing the previous tile's art by position.
 fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Vec<ArtPair> {
     let empty = (Vec::new(), Vec::new());
     doc.patterns
@@ -2101,7 +2102,9 @@ fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Ve
         .enumerate()
         .map(|(i, def)| {
             let (was, made) = earlier.and_then(|k| k.patterns.get(i)).unwrap_or(&empty);
-            (def.art.clone(), prepare_list(&def.art, was, made, how))
+            let roots: Vec<Arc<Node>> = def.color_roots().cloned().collect();
+            let drawn = prepare_list(&roots, was, made, how);
+            (roots, drawn)
         })
         .collect()
 }

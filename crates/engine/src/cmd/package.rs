@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::EngineError;
 
-use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file};
+use super::fileio::{
+    ReplaceCheck, check_replaceable, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+};
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -950,6 +952,7 @@ fn collect_and_write(
             let unlisted = lossy_sources.into_iter().filter(|source| !source.lists_every_file()).collect();
             let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources, unlisted };
             guard.check_remaining(0)?;
+            check_replaceable(paths.iter().map(String::as_str))?;
             let check = guard.checking();
             *destinations = Some(guard);
             let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
