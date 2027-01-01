@@ -397,8 +397,8 @@ own.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
   panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
   hides it, else shows it, floating the first time, then where it was, with its group when they were hidden together.
-  It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel and leaves it be when it shows.
-  Both refuse a plug-in that isn't an installed panel, and both refuse to show a panel in Presentation Mode.
+  It docks, tabs and closes as any panel. `window.pluginPanel {id}` shows a panel, and one that shows already stays
+  open and comes to the front. Both refuse a plug-in that isn't an installed panel, and both refuse to show a panel in Presentation Mode.
 - **Events.** Closed or hidden, a panel forgets what it showed, and so does an open panel whose plug-in is installed
   again. Drawn for the first time since it opened or since then, it sends its plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
   file picked with a file field are events too, sent with the values of all its fields. A field the answer gives no

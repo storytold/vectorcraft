@@ -8,7 +8,7 @@ use craft::theme::{MotionChoice, variant::Tone};
 use craft::ui::buttons::PushButtonLook;
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
-use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
+use craft::ui::contract::{Bind, BodyCx, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
@@ -54,6 +54,15 @@ pub(crate) mod view;
 
 pub(crate) use control::{DialogWork, OutsideFolders, TypedText};
 pub use fonts::MAX_RECENT_FONTS;
+
+/// A bar of the main window's shell that `draw` draws. The commands its controls run know what the shell shows in this pass
+/// ([`panel_docking::note_shell`]).
+fn bar(mut draw: impl FnMut(&mut egui::Ui, &mut BodyCx<'_>, &mut VectorcraftApp)) -> impl FnMut(&mut egui::Ui, &mut BodyCx<'_>, &mut VectorcraftApp) {
+    move |ui: &mut egui::Ui, cx: &mut BodyCx<'_>, app: &mut VectorcraftApp| {
+        panel_docking::note_shell(app, cx.shell().as_ref());
+        draw(ui, cx, app);
+    }
+}
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
 /// A nightly build gives its own name and feed version; the id stays the stable one, since the
@@ -1194,39 +1203,39 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
-            .title_bar_if(application_frame::app_bar_shows(self), |app| chrome::title_version(app, &ctx), chrome::app_bar)
+            .title_bar_if(application_frame::app_bar_shows(self), |app| chrome::title_version(app, &ctx), bar(chrome::app_bar))
             .options_bar(
                 self.ui.control_bar,
                 |app| chrome::control_version(app, &ctx),
-                |ui, _cx, app: &mut VectorcraftApp| {
+                bar(|ui, _cx, app| {
                     chrome::control_bar(app, ui);
-                },
+                }),
             )
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
                 self.ui.status_bar || self.files_outside_folders(),
                 |app| chrome::status_version(app, &ctx),
-                |ui, _cx, app: &mut VectorcraftApp| {
+                bar(|ui, _cx, app| {
                     if app.ui.status_bar {
                         chrome::status_bar(app, ui);
                     } else {
                         chrome::agent_files_bar(app, ui);
                     }
-                },
+                }),
             )
             .bottom(
                 Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
                 |app| chrome::hint_version(app, &ctx),
-                |ui, _cx, app: &mut VectorcraftApp| {
+                bar(|ui, _cx, app| {
                     chrome::hint_bar(app, ui);
-                },
+                }),
             )
             .bottom(
                 Slot::new(chrome::DOCUMENT_BAR_SLOT).size(SlotSize::Content).visible(chrome::document_bar_visible(self)),
                 |app| chrome::document_bar_version(app, &ctx),
-                |ui, _cx, app: &mut VectorcraftApp| {
+                bar(|ui, _cx, app| {
                     chrome::document_bar(app, ui);
-                },
+                }),
             )
             .window_title(window_title)
             .screen_mode(Bind::given(given))
@@ -1242,7 +1251,9 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         dialogs::color_picker::follow_owners(self);
+        panel_docking::begin_shell_pass(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        panel_docking::end_shell_pass(self);
         // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
         // had there.
         chrome::status_readouts(self, ui);

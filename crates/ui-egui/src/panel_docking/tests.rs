@@ -15,6 +15,7 @@ mod font_menu;
 mod layers_keys;
 mod layers_locate;
 mod properties_popovers;
+mod reveal;
 mod slim_strip;
 mod stop_popover;
 mod tool_options;

@@ -76,7 +76,7 @@ fn can_open(app: &VectorcraftApp, moved: &Moved) -> bool {
 pub(crate) fn open(app: &mut VectorcraftApp, moved: &Moved) -> Result<(), String> {
     let opened = match moved.target.strip_prefix("panel:") {
         Some(panel) => {
-            let revealed = crate::panel_docking::reveal_tool_panel(app, panel);
+            let revealed = crate::panel_docking::reveal_panel(app, panel);
             if panel == "threeD" && revealed.is_ok() {
                 app.three_d.page = "object".into();
             }

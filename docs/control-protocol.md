@@ -451,7 +451,7 @@ Plug-ins › Install Plug-in… to install the plug-in; see [plugins.md](plugins
 Panel plug-ins: each has a panel `plugin:<id>` that `window.panel` and `window.panel.*` show, hide, move, dock and
 close as any panel. Unlike other panels, it is named only by that exact id: `plugin:` in lower case and the plug-in's
 id as it is, not in another case and not by the panel's label; the Window › Plug-ins items are `window.panel {panel: "plugin:<id>", toggle: true}`, and
-`window.pluginPanel {id}` shows one and leaves it be when it shows. `ui.docking` tells where it is. The panel sends its
+`window.pluginPanel {id}` shows one, and one that shows already stays open and comes to the front. `ui.docking` tells where it is. The panel sends its
 plug-in `plugin.panelEvent` when it is first drawn after opening and when its fields are used, and draws the answers
 to those: one sent with `engine.execute` changes what the plug-in keeps, not what its panel shows, until the panel's
 next event.
@@ -1730,8 +1730,8 @@ destinations, and stale split paths return an error and leave the layout unchang
   with a remembered place, without ids the app does not know, deleted toolbars and torn-off tool groups that their
   toolbar no longer has.
 - `flyout`: the panel open as a flyout from an icon column; `focused`: the panel the user last clicked or pressed
-  in; `autoCollapse`: flyouts close on a press outside them; `panelsShown`: false while Tab or a full screen mode
-  hides the panels.
+  in; `autoCollapse`: flyouts close on a press outside them; `panelsShown`: false while Tab or Shift+Tab hides the
+  panels and in Presentation Mode. It stays true while only Full Screen Mode itself hides them.
 - `hitRects`: `[{hit, rect}]`, every docking control the main window drew last frame (tabs, drag bars, borders,
   column bars, » buttons, icons, icon grips, floating title bars and close buttons, resize edges, dividers) as a
   craft-ui `Hit`, e.g. `{"Tab":"layers"}`, with `[x, y, width, height]` in window points. Groups, columns and

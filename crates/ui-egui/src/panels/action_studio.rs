@@ -1694,15 +1694,6 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     );
 }
 
-/// Shows this panel, and expands its group when the group is minimized to its title bar.
-fn open_panel(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let shown = crate::panel_docking::reveal_panel(app, ID)?;
-    if crate::panel_docking::group_minimized(crate::panel_docking::layout_of(&app.ui), ID) {
-        app.run("window.panel.minimize", json!({ "panel": ID, "minimized": false }))?;
-    }
-    Ok(shown)
-}
-
 /// Runs the panel menu's own rows and the rows of the Edit menu; `None` for an id that is not one of them.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     let keys: Option<&[&str]> = match id {
@@ -1724,7 +1715,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             Some(entry) => play_from_menu(app, entry),
             None => Err(format!("{PLAY_ENTRY}: `id` must be the id of an entry or a group")),
         }),
-        OPEN_PANEL => Some(open_panel(app)),
+        OPEN_PANEL => Some(crate::panel_docking::reveal_panel(app, ID)),
         "ui.actionStudio.playbackOptions" => {
             crate::dialogs::action_playback::open(app);
             Some(Ok(Value::Null))
