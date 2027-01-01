@@ -9,7 +9,7 @@ use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
+use vectorcraft_engine::cmd::colormgmt::{CMYK_BPC_WARNING, PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
 use vectorcraft_engine::cmd::fileio::{KEPT_LINKS, OLD_INK_COLORS};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
@@ -6949,8 +6949,7 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
             // The black that a conversion starts from is measured with the inks that black converts to, and no color
             // converts to the inks of `one-way.tif`.
             let unmeasured = usize::from(name == "one-way.tif" && new["cmykPolicy"] == "convert");
-            let (black, others): (Vec<_>, Vec<_>) =
-                warnings.iter().partition(|warning| warning.as_str().unwrap().contains("without black-point compensation"));
+            let (black, others): (Vec<_>, Vec<_>) = warnings.iter().partition(|warning| warning.as_str() == Some(CMYK_BPC_WARNING));
             assert_eq!(black.len(), unmeasured, "{name}, {new}: {warnings:?}");
             assert_eq!(others.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
             for warning in others {
