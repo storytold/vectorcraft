@@ -25,12 +25,21 @@ pub(crate) const XMP_RIGHTS: &str = "http://ns.adobe.com/xap/1.0/rights/"; // br
 const PDF: &str = "http://ns.adobe.com/pdf/1.3/"; // brand-ok: the XMP namespace the files use
 const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/"; // brand-ok: the XMP namespace the files use
 const X: &str = "adobe:ns:meta/"; // brand-ok: the XMP namespace the files use
+/// The namespace in which a PDF/A file names its part of the standard (ISO 19005).
+const PDF_A_ID: &str = "http://www.aiim.org/pdfa/ns/id/";
 
 /// The longest metadata template [`read_template`] reads, in bytes.
 pub const MAX_TEMPLATE_BYTES: usize = MAX_XMP;
 
-const XMP_NAMESPACES: Canonical<'static> =
-    Canonical::new(&[("rdf", RDF), ("dc", DC), ("xmp", XMP), ("xmpRights", XMP_RIGHTS), ("pdf", PDF), ("photoshop", PHOTOSHOP)]); // brand-ok: the XMP namespace prefix the files use
+const XMP_NAMESPACES: Canonical<'static> = Canonical::new(&[
+    ("rdf", RDF),
+    ("dc", DC),
+    ("xmp", XMP),
+    ("xmpRights", XMP_RIGHTS),
+    ("pdf", PDF),
+    ("pdfaid", PDF_A_ID),
+    ("photoshop", PHOTOSHOP), // brand-ok: the XMP namespace prefix the files use
+]);
 
 /// The File Info fields a PDF gives, each `None` when the file gives none (or only blank text).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +100,14 @@ pub(crate) fn written_here(pdf: &Pdf) -> bool {
         Some(name) => PRODUCERS.contains(&text_string(name).as_str()),
         None => packet(pdf).as_deref().and_then(parse).and_then(|root| producer(&root)).is_some_and(|name| PRODUCERS.contains(&name.as_str())),
     }
+}
+
+/// Whether `pdf` says that it is a PDF/A file: its XMP packet names a part of the standard, a whole number from
+/// 1 on, in a description of the file itself.
+pub(crate) fn is_pdf_a(pdf: &Pdf) -> bool {
+    let is_part = |part: &String| part.parse::<u32>().is_ok_and(|part| part > 0);
+    let root = packet(pdf).as_deref().and_then(parse);
+    root.as_ref().and_then(top_rdf).is_some_and(|rdf| property(&descriptions(rdf), "pdfaid:part").iter().any(is_part))
 }
 
 /// The `pdf:Producer` of the file itself in the packet `root`, in its [`top_rdf`]: the first that is not

@@ -2368,6 +2368,8 @@ In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active d
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
 also use that space. Both hex fields show and take display sRGB. RGB edits preserve the other native channels;
 HSB in the Color panel uses those same RGB components. Colors outside display sRGB retain their native numeric values.
+The Color Picker's CMYK and Lab values show a picked CMYK or Lab swatch in the swatch's own numbers, and an edit of one
+value keeps the others.
 Swatch Options and New Swatch show and edit RGB and Web Safe RGB values as components of their opening document's
 RGB space (0 to 255), retaining that color-management context while open. If that context changes, reopen the dialog
 before previewing or saving its draft.
@@ -2588,6 +2590,24 @@ For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted
 its range is not moved to the nearer end. The error names the value, and in many dialogs also the range, for example
 "`rows` can't take 501: it takes a whole number from 1 to 500" in Split Into Grid. A color in Swatch Options, New Swatch,
 the gradient stop options, Layer Options and the tones of Duotone cannot be a hex color with an alpha part.
+
+A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
+The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
+or an effect are those of the document's RGB space. The dialogs of Remove Background and Color Mask
+(`addon.image.removeBackground` and `addon.image.colorMask`) give display sRGB instead. The two commands compare it with
+the numbers of the image's own pixels, so in an image whose color profile is not sRGB, a picked color can have other
+numbers than the pixels that show it. Where a parameter holds `#rrggbb` text, it gets the nearest color that
+256 steps a channel of that space give, which can differ from the picked color by a step or two. These color fields hold
+another form:
+
+- `background` and `matte` in the raster export options: the export command's own value, such as `"#336699"` in the
+  document's RGB space.
+- `shadingCustom` of the 3D (Classic) effects: `#rrggbb` in the document's RGB space. `ui.dialog.set` also takes
+  `[r, g, b]` from 0 to 1 in display sRGB, and `null` for the default.
+- `lightColor` of the 3D effects: `#rrggbb` in display sRGB.
+- `matte` in Save for Web (Legacy): `[red, green, blue]` from 0 to 255 in display sRGB.
+- `backgroundColor` in the Output Settings of Save for Web (Legacy): `none`, `matte`, `white`, `black`, or `#rrggbb` in
+  the document's RGB space.
 
 In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
 the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.
@@ -4287,8 +4307,8 @@ CMYK document, a page with such a mask is in a group that blends in CMYK, as a p
 path, except on a page where the flattener leaves transparency (images with see-through pixels, overprints on plates).
 Without masks, other fills and strokes are painted once for each part too, except those with one of the gradients just
 named, which stay whole. Opaque images and paths with plain fills and strokes are then drawn again for each part of a
-clipping path, up to 16,384 objects in all, those drawn again for long clipping paths inside it included, and a clipping
-path that has a fill or holds other art stays whole.
+clipping path, above its fill, up to 16,384 objects in all, those drawn again for long clipping paths inside it
+included, and a clipping path that holds other art stays whole.
 A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a stroked contour
 has no segment to cut, when it is millions of points from the document's origin (a stroke is still drawn in several
 there when each holds whole contours), when it would need a mask inside a knockout group, and when a part is more than
@@ -4593,7 +4613,11 @@ Placing the original TIFF file again uses the plate names from that file. When t
 image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
 A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
 The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
-mask in the resources captured when the mask was set, once paint uses that mask.
+mask in the resources captured when the mask was set, once paint uses that mask. It follows a tiling cell that paints a
+path, type or an image mask. For an image that names its color space and that the scan did not reach within its limits,
+the importer reports an unresolved color space. It does not for an inline image of at most 4,194,304 pixels that it can
+decode: there it reports a mixed DeviceN image when the color space mixes a spot ink with other inks, and gives neither
+warning when it does not.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -4608,6 +4632,15 @@ Outside Alpha soft-mask groups,
 decoded DeviceGray images open as grayscale images of their gray levels, with an alpha channel when masked, at any bit depth.
 Transfer functions that tint decoded grays leave the image in RGB. Inside Alpha soft-mask groups,
 import stores white RGBA pixels instead. PDF export writes stored grayscale images in DeviceGray.
+An image opens marked pixelated, with hard pixels, when its samples are 2 pt or more across in both directions on the page
+and its dictionary does not set `Interpolate` to true. Its mask follows the same rule by its own samples and its own
+entry. A mask that has more samples than its image across or down, or fewer but with hard pixels, opens as the image's
+opacity mask at its own resolution, and so does one of which the pixels are hard where the image is smooth or smooth
+where the image's are hard. An image in a pattern's cell counts at the size the pattern draws it, and a pattern drawn
+at two sizes gets a swatch for each when one of its images is pixelated at only one of them. The importer reads the cell
+of a colored pattern at most 32 times, or 33 times when its art has a blend mode. A use of the pattern at yet another
+size then takes the swatch of the nearest size, with a warning. The images of a PDF/A file that VectorCraft wrote stay
+smooth.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -4663,8 +4696,10 @@ art, with a warning where that isn't exact. The inks of a mask's art weigh as th
 stop opacity: through the file's CMYK profile when an imported page paints with it, whatever the color management policies
 are, else through the working CMYK space for a file that is opened, or the color settings of the document that takes in
 a file that is placed), transparency groups keep isolation and knockout, tiling patterns become pattern swatches, patch
-and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path stops where the
-shading doesn't extend (over the background color of a shading pattern) and at its box.
+and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path or in an image
+mask stops where the shading doesn't extend (over the background color of a shading pattern) and at its box. The
+background of an overprinting gradient fills only the part of the shape that the gradient leaves. Web links become the
+URLs of objects (see [Attributes, URLs and image maps](#attributes-urls-and-image-maps)).
 Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
@@ -4814,14 +4849,20 @@ of `range` (default all; `{name}-{artboard}.ai` when several, listed in the resu
 or a colorize color (except a colorized image of black and white pixels, which is written as a 1-bit image mask in
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
-`outlineText: true` to write type as outlines instead of text objects. A layer's or group's own fills, strokes and
-effects are written without the art of the template sublayers inside it, and that art is written on its own. The
-effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. A layer
-stays a layer when its own effects are expanded: Crop Marks become a group above its art, outside its clipping. The
-format has no layer transparency, so a layer with opacity, a blending mode or an opacity mask is written opaque, with a
-warning. A layer at 0% opacity is written without its art, and neither it nor a transparent layer without art to write
-gives that warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in
-nested symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
+`outlineText: true` to write type as outlines instead of text objects. The hidden objects in a group or layer whose
+effect draws other art in place of its members (Pathfinder, 3D, Vector Halftone, or a raster effect that makes it an
+image, such as a blur) are written the same way, without that effect, also in a symbol's art. The file leaves out
+those that such an effect removes in a blend, repeat or other live object, in a symbol instance that an effect on it
+or around it expands or replaces, in a clipping group whose clipping path has no outline to copy (painted type without
+characters that has an effect, for example), and beside a template sublayer in such a group or layer, with a warning.
+A layer's or group's own fills, strokes and effects are written without the art of the template sublayers inside it,
+and that art is written on its own. The effects of a symbol instance are written without the template sublayers of
+its symbol, which are left out there. A layer stays a layer when its own effects are expanded: Crop Marks become a
+group above its art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending
+mode or an opacity mask is written opaque, with a warning. A layer at 0% opacity is written without its art, and
+neither it nor a transparent layer without art to write gives that warning. The fills, strokes and effects in a
+symbol's art are expanded for each of its instances, those in nested symbols too.
+VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
 another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
 up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
 discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
@@ -4834,7 +4875,8 @@ instance's other objects are still expanded. The raster effects (shadows, glows,
 tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
 after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
 warning, and later instances that fit are still written. With
-`transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
+`transparentImages: "flatten"`, a visible see-through image on a template layer is flattened with the art of the
+template layers under it, without their dimming, and other images are flattened without that art; hidden images are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
 template layers, so template objects outside those bounds are left out of the file unless they are in a group that
@@ -11490,7 +11532,8 @@ already walks Image Trace. Short agent entry points:
   brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
   symbol's name take the new name too. When another repeated object has the old name, or another repeated object or area has the
   new one, those areas keep their name and the instance takes the old name as its object name. The areas keep their art either
-  way; `nineSlice` bool turns
+  way. What the document stores for the symbol's size and its Symbol Options follows the new name as it is, also a value that
+  this version can't read; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
@@ -11901,8 +11944,13 @@ already walks Image Trace. Short agent entry points:
   is one undo step: Undo removes the path and its brush together. The Paintbrush skips a tool brush or current
   brush that has been deleted and paints with the other, or draws the plain path when neither is in the document. A document or brush
   library file whose brushes repeat a name is read with the first brush of that name as stored and each later one
-  numbered with the first "`<name>` 2", "`<name>` 3"… the file does not have; strokes of the name keep the first
-  brush. `brush.new`,
+  numbered with the first "`<name>` 2", "`<name>` 3"… that no brush read from the file has; strokes of the name keep
+  the first brush. An entry of a document's brush library that this version can't read, such as a brush of a type that
+  a later version adds, is not listed. It stays in the document at its place among the brushes when a command changes
+  them, and its name is taken: a brush of that name that is made, pasted, added from a library or placed with a file
+  gets the next free number, and `brush.options` refuses the name as `newName`. A listed brush keeps the fields that
+  this version can't read. Art that `brush.replaceArt` puts in does not get those of the art it replaces, and the
+  matched points of a blend can lose theirs when the objects of the art get new ids. `brush.new`,
   `brush.duplicate` and `brush.options` trim the white space around the name they are given. A blank `name` gives
   the type's default name ("New Calligraphic Brush" for a calligraphic brush), and a blank `newName` gives
   "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. The Brushes panel's Duplicate Brush and a
@@ -13392,9 +13440,14 @@ for Multiply and Color Burn on paths, type and groups of them without effects or
 see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
 characters leave the ink below the group as solid as it is, unless the group isolates its blending. On an
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
-too, and a paper white in it knocks out while `discardWhiteOverprint` is on. With it on, all the art of a stroke that is
-itself paper white knocks out. The art of a see-through stroke with such a white covers the ink below it as a whole
-where many blending groups are nested around it. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
+too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The art decides so on a stroke that is
+itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
+paints only solid paper white there, such as tints of the stroke's paint, knocks out with such a stroke, and so does a
+calligraphic or bristle brush, which draws in the paint of the stroke. The steps of a blend in the art count as they are
+drawn. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
+Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
+has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
@@ -17717,6 +17770,33 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
 PDF/X files have no such links.
+PDF import reads each link annotation that shows and opens an `http:`, `https:` or `mailto:` address. A link whose area
+closely fits one object becomes the URL of that object. Each edge of the area must be within a quarter of the object's
+shorter side of the same edge of the object's box, where 1 pt is always near enough and more than 4 pt never is. The two
+must also share at least three quarters of the box around both. For type, 0.3 times the shorter side (at least 1 pt) and
+half of that box are enough. Any other link, such as one on a part of a line of type or one that reaches far past the
+object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
+`<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
+it does not move with the object below it. Where two links with different addresses overlap, the upper one becomes a
+rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
+can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
+the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
+that area. A link inside a lower link with the same address is left out when that address still opens on at least three
+quarters of it without the link. When both fit the same object, only what the objects of other links cover of it counts
+against that. It is kept, also when both fit the same object, when a link with another address lies between the two and
+overlaps it. The area of a link that is left out this way still counts where the object of a later link would cover it.
+An import compares the areas of links with the boxes of objects and with each other at most 50 million times. A link that
+still has to be compared after that becomes such a rectangle, also where it fits an object or repeats another link, so it
+does not move with that object.
+A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
+pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
+It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
+that takes more than 32,767 bytes after percent encoding. That encoding writes each byte of a space, a control character
+or a character past ASCII as three, so an address that is shorter in the file can be too long.
+The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
+file, and the rectangles past the number of objects that an import can make. A file that opens from its editing data
+does not give this warning, and neither does a PDF that is placed in that data, as the links of their pages are not
+used.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
@@ -19403,9 +19483,10 @@ CMYK output intent are written as DeviceCMYK, and the profile is embedded once, 
 (unless colors are converted to a CMYK `destination` of another profile, which then tags them), and RGB
 colors stay tagged. Where CMYK colors are DeviceCMYK, a gray is written as black ink alone (DeviceCMYK `0 0 0 k`), not
 tagged, and a gray image without a profile of its own is DeviceGray, so both print on the black plate only.
-A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, in every
-PDF but PDF/A: where the file blends in CMYK it is written as 0% of the `/All` colorant, which clears every plate,
-spot inks included, and a file opened without its editing data gives it as 0% of Registration.
+A white in the art of a brush on an overprinting stroke is an exception with `discardWhiteOverprint` on, also in
+PDF/A: it is written as 0% of the `/All` colorant, which clears every plate, spot inks included, where the file
+blends in CMYK, where its own color is written in CMYK, or where the document has a spot color. A file opened without
+its editing data gives it as 0% of Registration.
 Images of RGB colors stay RGB, also where every pixel is gray, unless a CMYK `destination` converts them to CMYK.
 Grays and gray images in an opacity mask are written as before, and so are images there with only gray pixels. A gradient
 between a gray and a CMYK color that is written as an RGB image, as a Contour one or one with Dither is, has no black ink
@@ -35906,10 +35987,13 @@ role the table leaves out, or names with something other than a string, uses the
 role whose swatch did not exist yet and had that name moves to a new name ("Crease 2"). When `swatch.edit` turns Global
 off for a role's swatch, which unlinks its strokes, the role moves to a new name, and the next `addon.packaging.setRole`
 makes that swatch. When `swatch.merge` merges a role's swatch into a global swatch that carries no role, the kept swatch
-takes the role. Native files keep the table and the strokes. PDF prints a role line on the separation of its swatch when
-the swatch is a spot color, as the default role swatches are; a role carried by a global process color is written as an
-ordinary color with no separation of its own. SVG, DXF and HP-GL keep the stroke's color, so the default role swatches
-come out as four colors, and as four pens in HP-GL without a pen table.
+takes the role. A role in the table that this version doesn't have, such as one that a later version adds, stays there.
+It follows its swatch to a new name and to a kept swatch in the same way, and `addon.packaging.setRoleSwatch` refuses
+its swatch for another role. When Global is turned off for its swatch, it stays as it is stored. Native files keep the
+table and the strokes. PDF prints a role line on the separation of its swatch when the swatch is a spot color, as the
+default role swatches are; a role carried by a global process color is written as an ordinary color with no separation
+of its own. SVG, DXF and HP-GL keep the stroke's color, so the default role swatches come out as four colors, and as
+four pens in HP-GL without a pen table.
 
 `addon.packaging.setRole` (`{role: cut|crease|partialCut|perforation|none, ids?, overprint?: true}`) gives the role to
 each path, compound path and live shape among the objects (the selection by default), through groups and clip groups.
@@ -36121,7 +36205,8 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
   is left out of the average, and when all four are clear, nothing is cleared.
 - With `background: "colors"`, the background is the colors in `colors`. `colors` lists 1 to 16 colors, as an array or
   as one string split by commas, spaces, tabs or line breaks; blank lines are ignored. Each is written as other color
-  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue.
+  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue. The
+  numbers are those of the image's own pixels, in the space of its color profile.
 - With `contiguous: true` (the default), the background is cleared only where it reaches in from an edge, so the same
   color inside the subject stays. With `contiguous: false`, it is cleared wherever it is.
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a

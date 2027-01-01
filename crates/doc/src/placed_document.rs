@@ -44,6 +44,7 @@ use crate::{
 mod baked;
 mod design_art;
 mod graph_designs;
+pub mod nested_reads;
 use baked::BakedArt;
 use graph_designs::PlacedDesigns;
 
@@ -1181,7 +1182,8 @@ fn file_try(p: &PlacedDocument) -> FileTry {
 }
 
 /// The output being made on this thread ([`OutputReads`]).
-struct OutputTries {
+#[derive(Clone)]
+pub(crate) struct OutputTries {
     /// [`output_reads`].
     number: u64,
     /// The files that could not be read again for it, up to [`MAX_UNREADABLE`].
@@ -1234,6 +1236,16 @@ impl Drop for OutputReads {
 /// [`OutputReads`].
 pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
+}
+
+/// The output tries of this thread ([`OutputReads`]), for [`crate::depth::with_deep_stack`].
+pub(crate) fn output_tries() -> Option<OutputTries> {
+    OUTPUT.with_borrow(|output| output.clone())
+}
+
+/// Sets the output tries of this thread ([`output_tries`]).
+pub(crate) fn set_output_tries(tries: Option<OutputTries>) {
+    OUTPUT.set(tries);
 }
 
 thread_local! {
@@ -1610,14 +1622,14 @@ pub fn with_previews<T>(check: impl FnOnce() -> T) -> T {
 }
 
 /// What the [`KeptReads`] of a thread holds.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Keeping {
     /// The reads used meanwhile stay in the cache while this is alive ([`Entry::kept_for`]).
     token: Arc<()>,
     /// The bytes read again that were used meanwhile, by key and by the path they were read from.
     files: BTreeMap<(String, String), Arc<Vec<u8>>>,
-    /// The counted buffers. Weak references keep their allocation addresses reserved.
-    buffers: HashMap<*const Vec<u8>, Weak<Vec<u8>>>,
+    /// The counted buffers, by their allocation address. Weak references keep those addresses reserved.
+    buffers: HashMap<usize, Weak<Vec<u8>>>,
     /// The total size of the buffers and the art of each kept read.
     bytes: usize,
 }
@@ -1625,7 +1637,7 @@ struct Keeping {
 impl Keeping {
     /// Charges the art and any buffer that does not already count, if they fit.
     fn take(&mut self, buffer: &Arc<Vec<u8>>, art_bytes: usize) -> bool {
-        let entry = self.buffers.entry(Arc::as_ptr(buffer));
+        let entry = self.buffers.entry(Arc::as_ptr(buffer) as usize);
         let mut bytes = self.bytes.saturating_add(art_bytes);
         if matches!(&entry, std::collections::hash_map::Entry::Vacant(_)) {
             bytes = bytes.saturating_add(buffer.len());
@@ -2016,6 +2028,7 @@ impl ReadDocument {
 
 type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
 
+#[derive(Clone)]
 struct PreparedScopeReads {
     verified: PreparedReads,
     /// The reads whose resources were mounted for the current vector output.
@@ -2024,6 +2037,51 @@ struct PreparedScopeReads {
 
 thread_local! {
     static PREPARED: RefCell<Option<PreparedScopeReads>> = const { RefCell::new(None) };
+}
+
+/// The scopes of the reads of a thread, which [`crate::depth::with_deep_stack`] carries to the thread that
+/// does the work: read with [`read_scopes`] before it starts, set with [`set_read_scopes`] there and back here.
+#[derive(Clone)]
+pub(crate) struct ReadScopes {
+    known_files: bool,
+    previews_only: bool,
+    keeping: Option<Keeping>,
+    prepared: Option<PreparedScopeReads>,
+    most_baked: Option<usize>,
+    largest_baked_use: Option<Option<usize>>,
+    placed_composite_fonts: Option<bool>,
+    nested: nested_reads::NestedReads,
+}
+
+/// The read scopes of this thread ([`ReadScopes`]).
+pub(crate) fn read_scopes() -> ReadScopes {
+    ReadScopes {
+        known_files: KNOWN_FILES.get(),
+        previews_only: PREVIEWS_ONLY.with(std::cell::Cell::get),
+        keeping: KEEPING.with_borrow(|keeping| keeping.clone()),
+        prepared: PREPARED.with_borrow(|reads| reads.clone()),
+        most_baked: MOST_BAKED.get(),
+        largest_baked_use: LARGEST_BAKED_USE.get(),
+        placed_composite_fonts: PLACED_COMPOSITE_FONTS.get(),
+        nested: nested_reads::nested_reads(),
+    }
+}
+
+/// Puts the read scopes `scopes` on this thread ([`read_scopes`]).
+pub(crate) fn set_read_scopes(scopes: &ReadScopes) {
+    KNOWN_FILES.set(scopes.known_files);
+    PREVIEWS_ONLY.with(|p| p.set(scopes.previews_only));
+    KEEPING.with_borrow_mut(|keeping| *keeping = scopes.keeping.clone());
+    PREPARED.with_borrow_mut(|reads| *reads = scopes.prepared.clone());
+    MOST_BAKED.set(scopes.most_baked);
+    LARGEST_BAKED_USE.set(scopes.largest_baked_use);
+    PLACED_COMPOSITE_FONTS.set(scopes.placed_composite_fonts);
+    nested_reads::set_nested_reads(&scopes.nested);
+}
+
+/// Whether this thread has output reads prepared by [`Document::use_prepared_placed_reads`] in scope.
+pub fn prepared_placed_reads_in_scope() -> bool {
+    PREPARED.with_borrow(Option::is_some)
 }
 
 /// Makes one output document's verified reads available to drawing code that only has the
@@ -5850,13 +5908,14 @@ impl Document {
     /// The art of the file this prepared document read under `key`, with the names of this document's
     /// resources in it and its brushed strokes drawing with the file's brushes. With `darkened`, its
     /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`])
-    /// when Discard White Overprint is as `darkened` says.
+    /// when Discard White Overprint is as `darkened` says. The marks of its brush then decide for every
+    /// white stroke that has one.
     pub(crate) fn mounted_file_art(&self, key: &str, darkened: Option<bool>) -> Option<Arc<Node>> {
         let file = self.placed_brush_owner(key)?;
         let (art, prefix) = self.mounted_art(key)?;
         let mut art = art.clone();
         if let Some(discards) = darkened {
-            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images);
+            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images, &|_, _| true);
         }
         // Without a prefix, the art has those names already.
         if !prefix.is_empty() {
