@@ -220,8 +220,8 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, SourceSpacing,
-    TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, PolytonicEnds, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, ShownText, SingleWordJustify, SourceLines,
+    SourceSpacing, TabAlign, TabStop, TextFlow, TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
 pub use text::{
     CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
@@ -670,6 +670,12 @@ pub struct Document {
     /// Units › General (#5820). Native files do not keep it: they always keep their units.
     #[serde(skip)]
     pub units_from_file: bool,
+    /// How much of its text each area type object showed in the file this document was read from (a
+    /// `.ai` or EPS file's text document), by its id here: whoever takes the document in compares it
+    /// with what shows in the fonts available then, and says which objects hide text (#6332). Empty
+    /// once a file is open. Never saved.
+    #[serde(skip)]
+    pub text_shown: BTreeMap<NodeId, ShownText>,
     /// Some object is a dimension (the Dimension tool): edits refresh dimensions only while this
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

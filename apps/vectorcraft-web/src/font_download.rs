@@ -4,7 +4,9 @@
 //! value once it is there, and a file with other bytes is dropped.
 //!
 //! [`Connection`] makes the requests and keeps the time: the browser's in `fonts`, a scripted one
-//! in the tests.
+//! in the tests. [`Waiting`] holds who gets each file that is being fetched.
+
+use std::collections::BTreeMap;
 
 use sha2::{Digest as _, Sha256};
 
@@ -219,9 +221,44 @@ async fn read_answer(file: &mut Download, connection: &mut impl Connection, limi
     Ok(())
 }
 
+/// Takes a file, or the reason why its fetch failed.
+pub type Arrived = Box<dyn FnOnce(Result<Vec<u8>, String>)>;
+
+/// Who gets the files that are being fetched, by URL. The interface and the documents can need one
+/// file at the same time, and one fetch brings it to both.
+#[derive(Default)]
+pub struct Waiting(BTreeMap<&'static str, Vec<Arrived>>);
+
+impl Waiting {
+    /// Have `arrived` take the file at `url` when its fetch ends. Returns whether none is running, so
+    /// that the caller has to start one.
+    pub fn add(&mut self, url: &'static str, arrived: Arrived) -> bool {
+        let waiting = self.0.entry(url).or_default();
+        waiting.push(arrived);
+        waiting.len() == 1
+    }
+
+    /// The fetch of the file at `url` has ended: everyone who waits for the file, in the order they
+    /// asked.
+    pub fn end(&mut self, url: &str) -> Vec<Arrived> {
+        self.0.remove(url).unwrap_or_default()
+    }
+}
+
+/// Give what a fetch ended with to everyone who waited for it.
+pub fn hand_out(result: Result<Vec<u8>, String>, mut waiting: Vec<Arrived>) {
+    let Some(last) = waiting.pop() else { return };
+    for arrived in waiting {
+        arrived(result.clone());
+    }
+    last(result);
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
     use std::task::{Context, Poll, Waker};
 
     use super::*;
@@ -497,6 +534,29 @@ mod tests {
             assert_eq!(run(&mut file, &mut script, LIMITS), Err(error.into()));
             assert_eq!((file.kept(), script.asked.len()), (0, 2), "{error}");
         }
+    }
+
+    #[test]
+    fn a_file_that_two_ask_for_is_fetched_once_for_both() {
+        let taken = Rc::new(RefCell::new(Vec::new()));
+        let taker = |who: &'static str| -> Arrived {
+            let taken = taken.clone();
+            Box::new(move |result| taken.borrow_mut().push((who, result)))
+        };
+        let mut waiting = Waiting::default();
+        assert!(waiting.add("chinese", taker("interface")));
+        assert!(!waiting.add("chinese", taker("documents")), "its fetch is running");
+        assert!(waiting.add("tamil", taker("interface")));
+
+        hand_out(Ok(vec![7]), waiting.end("chinese"));
+        assert_eq!(taken.take(), [("interface", Ok(vec![7])), ("documents", Ok(vec![7]))]);
+        hand_out(Ok(vec![7]), waiting.end("chinese"));
+        assert!(taken.borrow().is_empty(), "nobody waits for it");
+
+        assert!(!waiting.add("tamil", taker("documents")), "its own fetch is still running");
+        hand_out(Err("HTTP 404".into()), waiting.end("tamil"));
+        assert_eq!(taken.take(), [("interface", Err("HTTP 404".into())), ("documents", Err("HTTP 404".into()))]);
+        assert!(waiting.add("tamil", taker("documents")), "the next fetch is a new one");
     }
 
     /// The last byte can arrive without the end of the answer: there is nothing left to ask for.

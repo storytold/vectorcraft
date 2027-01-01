@@ -323,7 +323,7 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     let spots = overprint_black_spots(doc);
     let op = OverprintBlack::default();
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
-    for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+    for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.color_roots_mut())) {
         op.apply_deep(n, &spots);
     }
     // Stored also when only its symbols and patterns changed, so that it draws with them.
@@ -841,7 +841,7 @@ fn composite_overprints(doc: &mut Document, set: &PrintSettings) {
     let discard_white = DiscardWhite::of(doc);
     let brushes = BrushLookup::default();
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
-    let nodes = doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
+    let nodes = doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.color_roots_mut()));
     let apply = |n: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>| match &source {
         Some(source) => {
             darken_overprints(n, &discard_white, images, &|n, st| brushes.marks_overprint(source, n, st, &mut |p| discard_white.discards(p)));

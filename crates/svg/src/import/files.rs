@@ -38,7 +38,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::cmyk::{TooLarge, image_format};
@@ -127,8 +127,9 @@ pub(in crate::import) struct Files {
     /// The SVG images usvg is reading, innermost last: a linked SVG file, whose own links an href
     /// inside it is looked up in, or `None` for a data URL.
     within: Mutex<Vec<Option<Arc<SvgFile>>>>,
-    /// The link of each linked raster or placeholder, by the address of the bytes usvg got.
-    links: HashMap<usize, Linked>,
+    /// The link of each linked raster or placeholder, by the address of the bytes usvg got. No other bytes get
+    /// the address while the weak reference is here, also once these are dropped with the file they are in.
+    links: HashMap<usize, (Weak<Vec<u8>>, Linked)>,
     /// The warning of each placeholder and the path its link keeps, in the order warned of.
     pub(in crate::import) placeholders: Vec<(String, String)>,
     /// An SVG image had text (which isn't imported).
@@ -1023,7 +1024,7 @@ impl Files {
                     reading.warnings.push(warning.clone());
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
                     self.placeholders.push((warning, path.clone()));
-                    self.links.insert(key(&bytes), Linked { link: LinkInfo::new(path), missing: true });
+                    self.note_link(&bytes, LinkInfo::new(path), true);
                     Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes, false))
                 });
                 let Ok(source) = source else { continue };
@@ -1228,7 +1229,7 @@ impl Files {
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
         let extra_channels = shown.extra_channels;
         let (kind, bytes) = self.keep(shown);
-        self.links.insert(key(&bytes), Linked { link, missing: false });
+        self.note_link(&bytes, link, false);
         Ok(Some(Source::Raster(kind, bytes, extra_channels)))
     }
 
@@ -1292,9 +1293,19 @@ impl Files {
         self.converted.lock().ok()?.get(&key(b)).and_then(|(_, tiff)| tiff.clone())
     }
 
+    /// Note `link`, the link of the image whose data usvg gets as `bytes`, and whether they are a placeholder.
+    fn note_link(&mut self, bytes: &Arc<Vec<u8>>, link: LinkInfo, missing: bool) {
+        self.links.insert(key(bytes), (Arc::downgrade(bytes), Linked { link, missing }));
+    }
+
+    /// The link noted for `bytes` ([`Self::note_link`]).
+    fn link_of(&self, bytes: &Arc<Vec<u8>>) -> Option<&Linked> {
+        self.links.get(&key(bytes)).map(|(_, linked)| linked)
+    }
+
     /// Is `source` a placeholder?
     fn missing(&self, source: &Source) -> bool {
-        matches!(source, Source::Raster(_, b, _) if self.links.get(&key(b)).is_some_and(|l| l.missing))
+        matches!(source, Source::Raster(_, b, _) if self.link_of(b).is_some_and(|l| l.missing))
     }
 
     /// What usvg gets for href `h` where it is read: inside a linked SVG file, from that file's
@@ -1329,7 +1340,7 @@ impl Files {
     /// The link of the image whose data usvg got as `kind`.
     pub(in crate::import) fn linked(&self, kind: &ImageKind) -> Option<&Linked> {
         match kind {
-            ImageKind::PNG(b) | ImageKind::JPEG(b) | ImageKind::GIF(b) | ImageKind::WEBP(b) => self.links.get(&key(b)),
+            ImageKind::PNG(b) | ImageKind::JPEG(b) | ImageKind::GIF(b) | ImageKind::WEBP(b) => self.link_of(b),
             ImageKind::SVG(_) => None,
         }
     }
@@ -2827,6 +2838,28 @@ mod tests {
         assert_eq!(["a.svg", "b.svg"].map(|name| matches!(files.sources.get(name), Some(Source::Svg(_)))), [true, false]);
     }
 
+    /// The bytes of another image take no link from a placeholder that was let go with the SVG file that showed it,
+    /// wherever they are in memory.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn other_bytes_take_no_link_from_a_file_that_is_let_go() {
+        use vectorcraft_doc::source::with_free;
+
+        let a = linking(&["gone.png"]);
+        let before = MAX_NESTED_SVG_TEXT - a.len() as u64;
+        let served = [("a.svg", a)];
+        let read = || read_links(&["a.svg"], &served, 0, before);
+        let (_, files) = with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+        assert!(!matches!(files.sources.get("a.svg"), Some(Source::Svg(_))), "the file is let go");
+        // The links of the placeholder in the file and of the one for the file, each with its place still taken.
+        assert_eq!(files.links.len(), 2);
+        assert!(files.links.iter().all(|(place, (bytes, _))| bytes.as_ptr() as usize == *place));
+        // Enough that one of them gets the place of the placeholder when that is free.
+        let others: Vec<Arc<Vec<u8>>> = (0..4096u32).map(|i| Arc::new(i.to_le_bytes().to_vec())).collect();
+        let linked = others.iter().filter(|b| files.linked(&ImageKind::PNG(Arc::clone(b))).is_some()).count();
+        assert_eq!(linked, 0);
+    }
+
     /// A file that takes the files linked from linked SVG files past the limit of all the chunks is read before it is
     /// left out, so it needs its memory too.
     #[test]
@@ -3436,7 +3469,7 @@ mod tests {
         // link names no file there, so it shows nothing.
         assert_eq!(shown.len(), 3);
         assert_eq!(*shown[0], png);
-        assert!(shown[1..].iter().all(|b| **b != png && files.links.get(&key(b)).is_some_and(|l| l.missing)));
+        assert!(shown[1..].iter().all(|b| **b != png && files.link_of(b).is_some_and(|l| l.missing)));
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}00")), None);
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}+0")), None);
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}9")), None);

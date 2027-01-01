@@ -76,7 +76,8 @@ reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
   hand its `Taml` face to the interface font stack (`ui_fonts()`).
 - Web: Noto Sans Tamil is a `demand` face in `crates/text/web-fonts.txt`, like the Devanagari and
   Gujarati faces: the interface font stack fetches it when the interface language or the
-  interface's own text needs Tamil.
+  interface's own text needs Tamil, and the app fetches it when type in a document needs it
+  ([what needs it](development.md#arabic-fonts-and-the-web-build)).
 
 ## Verification
 

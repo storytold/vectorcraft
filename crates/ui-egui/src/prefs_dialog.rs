@@ -971,7 +971,7 @@ fn export_preferences(app: &mut VectorcraftApp) {
 /// Import Preferences…: the preferences in a file picked in an open dialog are applied (`prefs.import`), and the
 /// window shows them ([`imported`]). On an error nothing changes and the status bar says why.
 fn import_preferences(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("preferences").filter("Preferences", &["json"]);
+    let request = PickRequest::open("preferences").filter(file_asks::filter_name(crate::i18n::current(), "Preferences"), &["json"]);
     file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Paths(paths) => {
