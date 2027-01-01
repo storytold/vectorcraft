@@ -128,6 +128,15 @@ enum Held {
     Each(usize, Vec<Value>),
 }
 
+impl Held {
+    fn values(&self) -> &[Value] {
+        match self {
+            Held::One(value) => std::slice::from_ref(value),
+            Held::Each(_, values) => values,
+        }
+    }
+}
+
 /// What the expression `span` of the test stands for: a value that is written there, the one of a local, or those
 /// that a loop takes from a list.
 fn held(source: &Source, t: &TestFn, span: Span) -> Held {
@@ -182,12 +191,11 @@ fn pairs(krate: &Held, text: &Held) -> Vec<(String, String)> {
         _ => None,
     };
     match (krate, text) {
-        (Held::One(krate), Held::One(text)) => both(krate, text).into_iter().collect(),
-        (Held::One(krate), Held::Each(_, texts)) => texts.iter().filter_map(|text| both(krate, text)).collect(),
         (Held::Each(of, crates), Held::Each(at, texts)) if of == at => {
             crates.iter().zip(texts).filter_map(|(krate, text)| both(krate, text)).collect()
         }
-        (Held::Each(..), _) => vec![],
+        // The values of two loops, one in the other, and one that stays the same in a loop.
+        _ => krate.values().iter().flat_map(|krate| text.values().iter().filter_map(move |text| both(krate, text))).collect(),
     }
 }
 
@@ -337,6 +345,15 @@ fn named_messages() {
         assert!(engine.iter().any(|m| m.contains(part)), "{part}");
     }
 }
+#[test]
+fn messages_of_two_crates() {
+    for krate in ["svg", "pdf"] {
+        assert!(warning_literals_in(&[krate]).contains("the image is cut short"), "{krate}");
+        for m in ["a clip is left out", "a font is missing"] {
+            assert!(warning_literals_in(&[krate]).contains(m), "{krate}: {m}");
+        }
+    }
+}
 "##;
 
     fn expect(krate: &str, text: &str, whole: bool) -> Expected {
@@ -366,6 +383,12 @@ fn named_messages() {
                 ("named_messages", "engine", "page {page} has {n} page", true),
                 ("named_messages", "engine", "page {page} has {n} pages", true),
                 ("named_messages", "engine", "writes {n} other files", false),
+                ("messages_of_two_crates", "svg", "the image is cut short", true),
+                ("messages_of_two_crates", "pdf", "the image is cut short", true),
+                ("messages_of_two_crates", "svg", "a clip is left out", true),
+                ("messages_of_two_crates", "svg", "a font is missing", true),
+                ("messages_of_two_crates", "pdf", "a clip is left out", true),
+                ("messages_of_two_crates", "pdf", "a font is missing", true),
             ]
         );
         let real = |path: &str| std::fs::read_to_string(crate::root().join(path)).unwrap();
