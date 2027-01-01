@@ -2257,7 +2257,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
             texts.extend(own.iter().filter(|b| !taken.contains(&b.trigger.effective(p))).map(Binding::to_string));
         }
         let own: HashSet<Binding> = texts.iter().filter_map(|text| Binding::parse(text).ok()).collect();
-        texts.extend(bindings.iter().filter(|b| !own.contains(b)).map(Binding::to_string));
+        texts.extend(bindings.iter().filter(|b| !own.contains(*b)).map(Binding::to_string));
         texts.truncate(craft::keymap::MAX_BINDINGS);
         let _ = overrides.insert(id, texts);
     }
