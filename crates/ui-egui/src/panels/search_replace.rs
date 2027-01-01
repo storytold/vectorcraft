@@ -20,7 +20,7 @@ use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::{Radio, RadioGroup, Segmented, Swatch, SwatchFill};
-use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Badge, Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::{CellAlign, RowAlign};
@@ -69,7 +69,7 @@ const GUTTER_W: f32 = 58.0;
 /// The least width of the panel's body at which a condition's field, operator, value and Remove button share one line.
 const ONE_LINE_WIDTH: f32 = 400.0;
 const GROUP_COLS: [ColumnWidth; 2] = [ColumnWidth::Fixed(GUTTER_W), ColumnWidth::fill(1.0).giving_way()];
-const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content];
+const HEADER_COLS: [ColumnWidth; 4] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
 
 /// Search scope shown in the panel header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1796,8 +1796,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         })
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Advanced Search & Replace")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
-                // Header row: title text and close button removed; "From Selection" and right-aligned "Search in:" scope picker.
-                Grid::new(&HEADER_COLS).fill_width().cells(CellAlign::Center).id_salt("sr-header").show(ui, |ui, _| {
+                // Header row: title text and close button removed; "From Selection", the "Search in:"
+                // caption as a grid cell of its own, and the right-aligned scope picker.
+                Grid::new(&HEADER_COLS).fill_width().cells(CellAlign::Center).gap(Gap::Item).id_salt("sr-header").show(ui, |ui, _| {
                     Stack::new().id_salt("sr-header-spacer").show(ui, |_, _| {});
                     Row::new().align(RowAlign::End).wrap(false).id_salt("sr-header-sel").show(ui, |ui, _| {
                         if Button::new(tl!("From Selection"))
@@ -1811,14 +1812,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         {
                             body_clicks.from_selection = true;
                         }
-                        ui.add_space(4.0);
                     });
+                    Text::new(tl!("Search in:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
                     Stack::new().id_salt("sr-header-scope").show(ui, |ui, _| {
-                        Field::new(tl!("Search in:")).id_salt("sr-scope-field").show(ui, |ui, _| {
-                            Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
-                                .id_salt("sr-scope")
-                                .show(ui);
-                        });
+                        Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
+                            .id_salt("sr-scope")
+                            .show(ui);
                     });
                 });
 
