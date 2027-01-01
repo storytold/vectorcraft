@@ -5469,29 +5469,45 @@ fn dashes_a_file_cannot_list_count_toward_the_tiles_limit() {
 }
 
 /// Type in a pattern's tile counts by its text where a text object holds it, and with the outlines it
-/// is written as where a turned character keeps it from being one.
+/// is written as where a turned character keeps it from being one. A frame of threaded type that starts with
+/// a repeat mark is written with the character the mark is drawn as, and so as outlines where the Japanese
+/// encoding lacks that character (髙).
 #[test]
 fn type_written_as_outlines_counts_toward_the_tiles_limit() {
-    for (rotation, as_outlines) in [(0.0, false), (30.0, true)] {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let family = "Tiletest Mincho";
+    let font = vectorcraft_text::test_fonts::one_glyph_font(family, "TiletestMincho-Regular", "々髙橋ア").unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    let typed = |text: &str, style: CharStyle| TextObject::point(Point::new(1.0, 9.0), text, CharStyle { fill: red(), ..style });
+    let turned = |rotation: f64| typed("gab", CharStyle { rotation, ..Default::default() });
+    let repeated = |lead: char| {
+        let mut frame = typed("々ア", CharStyle { font_family: family.into(), ..Default::default() });
+        frame.para.kurikaeshi_moji_shori = true;
+        (frame.first_para_continues, frame.first_para_lead) = (true, Some(lead));
+        frame
+    };
+    let rows = [("level", turned(0.0), false), ("turned", turned(30.0), true), ("as 橋", repeated('橋'), false), ("as 髙", repeated('髙'), true)];
+    for (what, text, as_outlines) in rows {
         let mut doc = Document::new(200.0, 100.0);
-        let style = vectorcraft_doc::CharStyle { rotation, fill: red(), ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(Point::new(1.0, 9.0), "gab", style);
+        // The tile, the type and the bytes of its text.
+        let size = 2 + text.plain_text().len();
         let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
         let def =
             vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 30.0), ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(text)]) };
         let page = Rect::new(20.0, 20.0, 80.0, 80.0);
-        // The tile, the type and its three bytes.
-        let room = def.offsets_placed(Affine::IDENTITY, page).len() * 5;
+        let room = def.offsets_placed(Affine::IDENTITY, page).len() * size;
         doc.patterns.push(def);
         let n = shape(&mut doc, shapes::rectangle(page), Paint::Pattern { pattern: "Type".into(), xf: Affine::IDENTITY }, Paint::None);
         doc.insert(doc.default_layer(), 0, n).unwrap();
-        let flat = |limit: usize| {
+        // Whether the tiles hold more than `limit`, and whether the type in them is written as outlines.
+        let written = |limit: usize| {
             let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
             w.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
             assert!(doc.layers.iter().any(|l| w.layer(l)));
-            w.warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+            let warned = |what: &str| w.warnings.iter().any(|w| w == what);
+            (warned(vectorcraft_effects::TILES_TOO_DETAILED), warned(TYPE) || warned(ROTATED_TYPE))
         };
-        assert_eq!([flat(room), flat(100 * room)], [as_outlines, false], "turned by {rotation}");
+        assert_eq!((written(room).0, written(100 * room)), (as_outlines, (false, as_outlines)), "{what}");
     }
 }
 

@@ -2341,22 +2341,23 @@ fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
     }
 }
 
-/// #951: a `.ai` of two artboards whose layers can't be read opens from its PDF part on the artboards of
-/// its editing data, as type and as outlines. A bar of the first page that covers more of the second page in
-/// the PDF part's row than of its own stays with the first artboard.
-#[test]
-fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
+/// A `.ai` of two artboards, One and Two, whose layers can't be read: editing data with the first artboard
+/// `side` wide and high and the second one `second` (left, top, right and bottom), after the lines `setup`, and a
+/// PDF part with a page of 100 × 100 and one of 300 × 100 points. The first page has a line of type and a bar
+/// that covers more of the second page in the PDF part's row than of its own, and the second a red square.
+fn two_boards_ai(setup: &str, side: i32, second: [i32; 4]) -> Vec<u8> {
     let board = |name: &str, [x0, y0, x1, y1]: [i32; 4]| {
         format!(
             "%_/Dictionary :\n%_{x0} {y0} /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_{x1} {y1} /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_({name}) /UnicodeString (Name) ,\n%_; ,\n"
         )
     };
     let boards = format!(
-        "%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /NotRecorded ,\n%_;\n",
-        board("One", [0, 100, 100, 0]),
-        board("Two", [0, -50, 300, -150])
+        "{setup}%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /NotRecorded ,\n%_;\n",
+        board("One", [0, side, side, 0]),
+        board("Two", second)
     );
-    let data = ai::editing_data(100.0, 100.0, &(boards + &ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n")));
+    let size = f64::from(side);
+    let data = ai::editing_data(size, size, &(boards + &ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n")));
     let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
     let page = |width: f64, content: &str| PdfPage {
         resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
@@ -2364,7 +2365,35 @@ fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
         ..PdfPage::new(width, 100.0, content)
     };
     let pages = [page(100.0, "0 g 60 10 140 20 re f BT /F1 12 Tf 10 50 Td (Hi) Tj ET"), page(300.0, "1 0 0 rg 150 10 20 20 re f")];
-    let file = pdf_with(&pages, &[&stream], None);
+    pdf_with(&pages, &[&stream], None)
+}
+
+/// A `.ai` whose layers can't be read and whose artboards, at the scale of its large canvas, would lie past
+/// the largest coordinate opens with the pages of its PDF part in a row, where it can be edited. One warning
+/// says so, also when the file is read a second time to open its type as outlines.
+#[test]
+fn a_large_canvas_ai_with_an_artboard_past_the_canvas_opens_where_it_can_be_edited() {
+    let file = two_boards_ai("%AI24_LargeCanvasScale: 10\n", 10, [500_000, 10, 500_030, 0]);
+    for params in [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})] {
+        let mut s = Session::new();
+        let r = open(&mut s, "far.ai", &file, params.clone()).unwrap();
+        let warnings = r["warnings"].to_string();
+        assert!(warnings.contains("they come from its PDF part"), "{params}: {r}");
+        assert_eq!(warnings.matches("the artboards come in side by side").count(), 1, "{params}: {r}");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.artboards.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"], "{params}: {r}");
+        let (one, two) = (d.artboards[0].rect, d.artboards[1].rect);
+        assert!(two.x0 > one.x1 && two.x0 < 2.0 * one.x1 && two.y0 == one.y0, "{params}: side by side: {one:?}, {two:?}");
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap_or_else(|e| panic!("{params}: {e}"));
+    }
+}
+
+/// #951: a `.ai` of two artboards whose layers can't be read opens from its PDF part on the artboards of
+/// its editing data, as type and as outlines. A bar of the first page that covers more of the second page in
+/// the PDF part's row than of its own stays with the first artboard.
+#[test]
+fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
+    let file = two_boards_ai("", 100, [0, -50, 300, -150]);
     let near = |a: craft_geom::Rect, b: craft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01);
     for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
         let mut s = Session::new();
