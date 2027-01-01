@@ -201,7 +201,11 @@ fn show_export_folder(dialogs: &mut Value) {
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
 /// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
 fn set_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
-    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
+    craft::automation::dialogs::dialog_id(host, params).map_or(Value::Null, |id| shown_dialog(app, host, id))
+}
+
+/// The hosted dialog `id` as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when it is not open.
+pub(crate) fn shown_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, id: craft::ui::dialog::DialogId) -> Value {
     let id = id.value().to_string();
     let open = shown_dialogs(app, host);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)

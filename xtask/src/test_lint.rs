@@ -191,8 +191,8 @@
 //! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
 //!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
-//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
-//!   workspace.
+//!   refusal is dropped, and such an id with its parameters in the app's code that ships
+//!   ([`unknown_command`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
