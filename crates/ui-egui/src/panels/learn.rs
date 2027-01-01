@@ -359,8 +359,8 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
     })
 }
 
-/// Whether the panel can be seen ([`crate::panel_docking::visible`]): it is the front panel, the dock is not hidden and no
-/// full screen mode hides the panels.
+/// Whether the panel can be seen ([`crate::panel_docking::visible`]): it is the front panel, the dock is not hidden and
+/// Presentation Mode is off.
 pub(crate) fn visible(app: &VectorcraftApp) -> bool {
     crate::panel_docking::visible(app, ID)
 }
