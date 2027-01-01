@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use craft_geom::{Point, SubPath};
@@ -11,7 +12,7 @@ use vectorcraft_doc::overprint::DiscardWhite;
 
 use crate::spots::stops_need_color_mix;
 
-use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
+use super::analysis::{container_carry, draws_image, finite, has_effects, has_outward_contour, masked, reach};
 use super::reach::{CLOSE, ClipReach, meet};
 use super::replaced::{ClipArea, ReplacedArt};
 use super::{
@@ -664,6 +665,8 @@ pub(super) struct Builder<'a> {
     pub(super) staying: Option<&'a HashSet<*const Node>>,
     /// How many shapes there are up to the last one of [`Self::staying`].
     pub(super) staying_shapes: usize,
+    /// The nodes being planned, by pointer, with the range of shapes each one contributes.
+    pub(super) node_shapes: Option<Vec<(*const Node, std::ops::Range<usize>)>>,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
@@ -753,6 +756,47 @@ impl Builder<'_> {
             return Ok(path);
         }
         po::try_normalize(&path, rule)
+    }
+
+    /// Per shape, the box that it shows in: its bounds inside those of the clipping paths around it.
+    /// `None` when that has no area. Invalid bounds are kept so the group cannot be divided.
+    pub(super) fn shown_boxes(&self) -> Vec<Option<Rect>> {
+        let mut boxes: Vec<Option<Rect>> = Vec::with_capacity(self.shapes.len());
+        for (shape, clip) in self.shapes.iter().zip(&self.clip_of) {
+            let own = shape.path.bounds();
+            // A clipping path comes before the art inside it.
+            let shown = match (own, clip) {
+                (Some(a), Some(c)) if finite(&a) => boxes.get(*c).copied().flatten().map(|b| if finite(&b) { a.intersect(b) } else { b }),
+                _ => own,
+            };
+            boxes.push(shown.filter(|b| !finite(b) || b.area() > 0.0));
+        }
+        boxes
+    }
+
+    /// Shape `shape` as an object of its own: its outline inside the clipping paths around it, for the
+    /// non-zero rule and with every contour closed. `None` when nothing of it shows, when a path
+    /// operation is refused and when `known` has too little work left for it.
+    pub(super) fn whole_outline(&self, shape: usize, known: &mut WholeOutlines) -> Option<PathData> {
+        let own = &self.shapes[shape];
+        let bounds = own.path.bounds()?;
+        let (mut path, mut rule) = (Cow::Borrowed(&own.path), own.rule);
+        let mut clip = self.clip_of[shape];
+        while let Some(c) = clip {
+            let mask = &self.shapes[c];
+            if !known.shows_all(c, mask, bounds) {
+                known.spend(path.anchor_count() + mask.path.anchor_count())?;
+                path = Cow::Owned(po::try_boolean(&path, rule, &mask.path, mask.rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).ok()?);
+                rule = FillRule::NonZero;
+            }
+            clip = self.clip_of[c];
+        }
+        if rule == FillRule::EvenOdd && !is_box(&path) {
+            known.spend(path.anchor_count())?;
+            path = Cow::Owned(po::try_normalize(&path, rule).ok()?);
+        }
+        let path = PathData::new(path.subpaths.iter().map(SubPath::closed_for_fill).collect());
+        (!path.is_empty()).then_some(path)
     }
 
     /// Where the painted shapes lie inside their clipping paths, sharing each clip outline.
@@ -916,6 +960,16 @@ impl Builder<'_> {
         let mut paints = self.paints.clone();
         unpainted(elems, &mut paints);
         paints
+    }
+
+    /// Per shape of `elems` (what [`Self::elem`] made of the art), whether it is all that an object
+    /// paints, hides the art below it and looks the same over any art. Neither the object nor a group
+    /// around it is see-through, blended or masked. A knockout group has such shapes only when all of its
+    /// members are like that.
+    pub(super) fn solids(&self, elems: &[Elem]) -> Vec<bool> {
+        let mut solids = vec![false; self.shapes.len()];
+        mark_solids(elems, false, &mut solids);
+        solids
     }
 
     /// Per shape of `elems` (what [`Self::elem`] made of the art), whether it can erase art in a
@@ -1095,11 +1149,18 @@ impl Builder<'_> {
         Outline { path, exact }
     }
 
+    /// Builds the compositor element for `n`, or returns `None` if there is no element for it.
+    /// With [`Self::node_shapes`] set, records the node pointer and the range of shapes that the
+    /// node and its members add. That range can be empty.
     pub(super) fn elem(&mut self, n: &Node) -> Option<Elem> {
+        let first = self.shapes.len();
         let (outer, in_clip_fill) = (self.in_wrap, self.in_clip_fill);
         self.in_wrap = outer.or((self.counts_wraps && is_wrap_object(n)).then_some(self.shapes.len()));
         self.in_clip_fill |= self.clip_fills.is_some_and(|fills| fills.contains(&std::ptr::from_ref(n)));
         let elem = self.elem_of(n);
+        if let Some(nodes) = &mut self.node_shapes {
+            nodes.push((std::ptr::from_ref(n), first..self.shapes.len()));
+        }
         if self.staying.is_some_and(|staying| staying.contains(&std::ptr::from_ref(n))) {
             self.staying_shapes = self.shapes.len();
         }
@@ -1256,8 +1317,79 @@ impl Builder<'_> {
     }
 }
 
+/// Marks the shapes of [`Builder::solids`] among those of `elems`, the members of a group that is a
+/// knockout group or not. Returns whether every member paints with such shapes alone.
+fn mark_solids(elems: &[Elem], knockout: bool, solids: &mut [bool]) -> bool {
+    let mut all = true;
+    for e in elems {
+        let plain = e.opacity >= 1.0 && e.blend == BlendMode::Normal && !e.masked && e.warp_piece.is_none();
+        all &= plain
+            && match &e.body {
+                // The fills of an object that are shapes of their own are not among these.
+                Body::Fills { shape, fills } => {
+                    solids[*shape] = e.shapes.len() == 1 && fills.iter().any(|f| f.covers() && !f.leaves_inks);
+                    solids[*shape]
+                }
+                Body::Group { children, .. } => mark_solids(children, e.knockout.resolve(knockout), solids),
+                Body::Complex => false,
+            };
+    }
+    // A member that shows the art below it there erases the other members under it.
+    if knockout && !all {
+        for e in elems {
+            solids[e.shapes.clone()].fill(false);
+        }
+    }
+    all
+}
+
+/// The most anchors that the path operations of [`Builder::whole_outline`] take for one group.
+const WHOLE_WORK: usize = 1 << 21;
+
+/// What [`Builder::whole_outline`] knows of the clipping paths of a group, and the work it has left.
+pub(super) struct WholeOutlines {
+    /// The outlines of the clipping paths it has looked at.
+    clips: HashMap<usize, Option<ClipReach>>,
+    /// How many lines the outlines of the others can have.
+    lines: usize,
+    /// How many lines the queries of [`Self::shows_all`] can still look at.
+    work: usize,
+    /// How many anchors its path operations can still take.
+    anchors: usize,
+}
+
+impl Default for WholeOutlines {
+    fn default() -> Self {
+        Self::with_anchors(WHOLE_WORK)
+    }
+}
+
+impl WholeOutlines {
+    /// Sets the shared allowance for anchors in path operations.
+    pub(super) fn with_anchors(anchors: usize) -> Self {
+        Self { clips: HashMap::new(), lines: CLIP_LINES, work: HIDING_WORK, anchors }
+    }
+
+    /// Whether clipping path `mask`, shape `shape`, hides nothing of `r`. `false` too when it is no
+    /// rectangle and there is too little work left to tell.
+    pub(super) fn shows_all(&mut self, shape: usize, mask: &po::Shape, r: Rect) -> bool {
+        if is_box(&mask.path) {
+            return mask.path.bounds().is_some_and(|b| b.union(r) == b);
+        }
+        let outline = self.clips.entry(shape).or_insert_with(|| ClipReach::new(&mask.path, &mut self.lines));
+        outline.as_ref().is_some_and(|outline| outline.surrounds_within(r, mask.rule, &mut self.work))
+    }
+
+    /// Takes the work of a path operation on `anchors` anchors, `None` when there is less left.
+    pub(super) fn spend(&mut self, anchors: usize) -> Option<()> {
+        self.anchors = self.anchors.checked_sub(anchors)?;
+        Some(())
+    }
+}
+
 /// The most work [`Builder::leave_out_hidden`] does for one group, in comparisons of bounds, and
-/// [`Builder::leave_out_clipped`], in comparisons with a line. The shapes left when it runs out keep their outlines.
+/// [`Builder::leave_out_clipped`] and [`WholeOutlines::shows_all`], in comparisons with a line. The shapes
+/// left when it runs out keep their outlines, and count as cut by the clipping paths around them.
 const HIDING_WORK: usize = 1 << 27;
 
 /// The most lines that the outlines [`Builder::leave_out_clipped`] keeps of the clipping paths of one
@@ -1390,6 +1522,9 @@ fn lies_in(shape: &po::Shape, over: &po::Shape, work: &mut usize) -> bool {
 /// its bounds.
 pub(super) fn is_box(path: &PathData) -> bool {
     let [sp] = path.subpaths.as_slice() else { return false };
+    if sp.anchors.len() != 4 {
+        return false;
+    }
     let area = path.bounds().map_or(0.0, |b| b.area());
     // The handles of a straight side lie on it.
     let upright = |from: usize, to: usize| {
@@ -1398,7 +1533,7 @@ pub(super) fn is_box(path: &PathData) -> bool {
         let on_side = |p: Point| side.x0 <= p.x && p.x <= side.x1 && side.y0 <= p.y && p.y <= side.y1;
         side.width().min(side.height()) <= 1e-9 * side.width().max(side.height()) && on_side(a.h_out) && on_side(b.h_in)
     };
-    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area && (0..4).all(|i| upright(i, (i + 1) % 4))
+    area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area && (0..4).all(|i| upright(i, (i + 1) % 4))
 }
 
 /// How many rectangles [`Builder::silhouette`] compares each shape with.
@@ -2260,6 +2395,48 @@ mod tests {
     use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageObject, NodeId, OpacityMask};
 
     include!("../../engine/src/tests/support/cmd/flatten/compose/tests.rs");
+
+    /// The looks at the outline of a clipping path take from one budget for all the art inside it. Once
+    /// that is used up, the path counts as one that hides part of the art.
+    #[test]
+    fn a_detailed_clip_shares_its_work_across_children() {
+        let points: Vec<_> = (0..256)
+            .map(|i| {
+                let theta = f64::from(i) * std::f64::consts::TAU / 256.0;
+                Point::new(100.0 * theta.cos(), 100.0 * theta.sin())
+            })
+            .collect();
+        let mask = po::Shape::new(PathData::single(SubPath::polyline(&points, true)), FillRule::NonZero, 0);
+        let bounds = Rect::new(-45.0, -45.0, 45.0, 45.0);
+        let mut known = WholeOutlines::default();
+        let before = known.work;
+        assert!(known.shows_all(0, &mask, bounds));
+        let per_child = before - known.work;
+        assert!(per_child > 0);
+
+        let mut limited = WholeOutlines { work: per_child * 4 + 1, ..WholeOutlines::default() };
+        for child in 0..32 {
+            assert!(known.shows_all(0, &mask, bounds));
+            assert_eq!(limited.shows_all(0, &mask, bounds), child < 4);
+        }
+        assert_eq!(limited.work, 0);
+    }
+
+    /// Art at an infinite place has a box that is not finite, and art without an area has no box.
+    #[test]
+    fn shown_boxes_keep_invalid_bounds_for_the_division_guard() {
+        let mut b = Builder::default();
+        for x in [f64::INFINITY, 5.0] {
+            let point = PathData::single(SubPath::polyline(&[Point::new(x, 5.0)], false));
+            b.shape(point, FillRule::NonZero, Kind::Vector).unwrap();
+        }
+
+        let boxes = b.shown_boxes();
+
+        let invalid = boxes[0].unwrap();
+        assert!(invalid.area().is_nan() && !finite(&invalid));
+        assert!(boxes[1].is_none());
+    }
 
     /// A blue square inside `levels` groups, each over a red square and set up by `tweak`,
     /// composited where they all overlap: the color and how many times a group's contents were

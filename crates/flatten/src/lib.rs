@@ -17,13 +17,15 @@
 //! stops, each with the tint and the process plates. Each constant region becomes a path
 //! filled with that flat color. A region with one eligible linear or radial gradient keeps its
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
-//! images, opacity masks and raster effects are rendered into one image per group,
-//! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
-//! regions it overlaps). A region and the image go a little way under the opaque regions painted
-//! after them, so that no light line shows along the edge they share (`underlap`).
-//! The raster/vector balance rasterizes whole groups that split into more regions than it allows
-//! (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3) a CMYK document's images
-//! are opaque CMYK: its colours keep their inks there too.
+//! images, opacity masks and raster effects are rendered into an image of each separate area that
+//! they reach, clipped to the regions there with Clip Complex Regions (else the image is a rectangle
+//! that takes in the regions it overlaps). A region and an image go a little way under the opaque
+//! regions painted after them, so that no light line shows along the edge they share (`underlap`).
+//! Opaque objects that no transparency over them touches can stay whole among the regions
+//! (`apply::group`). The raster/vector balance rasterizes each area of connected transparency that
+//! splits the art into more regions than it allows (all of the art at 0). For files without
+//! transparency (PDF/X-1a, PDF/X-3) a CMYK document's images are opaque CMYK: its colours keep their
+//! inks there too.
 //!
 //! Window → Flattener Preview: the same plan, worked out without rendering, reports what flattening
 //! the document would touch ([`FlattenReport`]).

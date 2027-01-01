@@ -886,6 +886,44 @@ fn output_warns_of_deep_art_of_a_linked_file_on_its_pages() {
     }
 }
 
+/// A linked PDF page with overlapping rectangles and two small faded squares on them becomes paths and an
+/// image of each square. The rectangles alone split into more regions than the balance allows.
+#[test]
+fn flattening_a_linked_pdf_rasterizes_only_its_faded_areas() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-pdf-areas");
+    let src = dir.file("page.pdf");
+    let mut d = Document::new(200.0, 100.0);
+    d.title = "flatten-pdf-areas".into();
+    let layer = d.layers[0].id;
+    let mut art = vec![];
+    for (row, column) in (0..9_u8).flat_map(|row| (0..19_u8).map(move |column| (row, column))) {
+        let (x, y) = (10.0 * f64::from(column), 10.0 * f64::from(row));
+        let shade = (column + 2 * row) % 5;
+        art.push(filled(&mut d, Rect::new(x, y, x + 15.0, y + 15.0), solid([40 * shade, 90, 200 - 30 * shade])));
+    }
+    for r in [Rect::new(23.0, 23.0, 33.0, 33.0), Rect::new(153.0, 43.0, 163.0, 53.0)] {
+        let mut square = filled(&mut d, r, solid([250, 240, 230]));
+        let mask = filled(&mut d, r, solid([128, 128, 128]));
+        square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        art.push(square);
+    }
+    for n in art {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    write(&src, &cmd::fileio::encode_all(&d, "pdf", &json!({"preserveEditing": false})).unwrap().files[0].1);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "balance": 40, "lineArtPpi": 144})).unwrap();
+    assert_eq!(r["rasterized"], 2, "{r}");
+    // Each square touches 3 by 3 of the 171 rectangles, which split into 629 regions.
+    assert!((171 - 2 * 9..300).contains(&r["vector"].as_u64().unwrap()), "{r}");
+    assert_eq!(tally(doc(&s)), Tally { images: 2, ..Default::default() });
+    assert_looks_like(&s, &before, "flattened page");
+}
+
 /// A file that can't be read stays linked, with a warning and no undo step.
 #[test]
 fn flattening_keeps_a_missing_file_linked_and_warns() {

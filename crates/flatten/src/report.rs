@@ -420,7 +420,8 @@ pub struct FlattenReport {
     pub strokes: Vec<NodeId>,
     /// Type that becomes outlines, and placed documents whose files hold some.
     pub text: Vec<NodeId>,
-    /// Areas the raster/vector balance rasterizes whole.
+    /// The images of art that connected transparency splits into more regions than the raster/vector
+    /// balance allows (at 0, of all the art), and of art whose regions can't be made.
     pub complex: Vec<PathData>,
     /// Every area that becomes an image.
     pub rasterized: Vec<PathData>,
@@ -814,11 +815,12 @@ fn report_plan(doc: &Document, plan: &Plan, keeps_wraps: bool) -> FlattenReport 
                 }
             });
         }
-        if let Some(a) = &f.area {
-            if a.whole {
-                r.complex.push(a.outline());
+        for image in &f.images {
+            let outline = image.area.outline();
+            if image.area.whole {
+                r.complex.push(outline.clone());
             }
-            r.rasterized.push(a.outline());
+            r.rasterized.push(outline);
         }
     }
     let mut overprints = OverprintReport::new(doc);

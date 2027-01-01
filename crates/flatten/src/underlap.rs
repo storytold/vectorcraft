@@ -4,6 +4,7 @@
 //! one lets the paper show through there, as a light line. Each region and the image therefore go a
 //! little way under the opaque regions painted after them, so those pixels are covered.
 
+use std::borrow::Borrow;
 use std::cmp::Reverse;
 
 use super::apply::{RegionFill, Regions, spread_fits};
@@ -25,10 +26,14 @@ const SHARE: usize = 8;
 
 impl RegionFill {
     /// Whether it hides everything under it.
-    fn covers(&self) -> bool {
+    pub(super) fn covers(&self) -> bool {
+        !self.overprint && self.opaque()
+    }
+
+    /// Whether its paint has no transparency. One that overprints can still show inks under it.
+    pub(super) fn opaque(&self) -> bool {
         const OPAQUE: f32 = 1.0 - 1e-4;
-        !self.overprint
-            && self.alpha >= OPAQUE
+        self.alpha >= OPAQUE
             && match &self.paint {
                 Paint::Solid { .. } => true,
                 Paint::Gradient(g) => g.gradient.stops.iter().all(|s| s.opacity >= OPAQUE),
@@ -42,8 +47,21 @@ impl RegionFill {
 /// the most anchors. The regions share no area, so the order alone changes nothing they show.
 /// Regions of wrap objects ([`RegionFill::wraps`]) go only under each other, and the others go under
 /// them too: type runs around the area the former cover together, which stays as it is.
+/// Objects that stay whole ([`RegionFill::whole`]) keep their outlines. They can lie over and under
+/// other regions, so the order stays as it is when there are some, except that they come first when
+/// there are regions of wrap objects, which they do not touch.
 /// Stops where it is when the operation is cancelled.
 pub(super) fn underlap(regions: &mut Regions) {
+    if regions.iter().any(|(_, fill)| fill.whole) {
+        if !regions.iter().any(|(_, fill)| fill.wraps) {
+            return underlap_in_order(regions, MAX_WORK);
+        }
+        let (mut whole, mut others): (Regions, Regions) = std::mem::take(regions).into_iter().partition(|(_, fill)| fill.whole);
+        underlap(&mut others);
+        whole.append(&mut others);
+        *regions = whole;
+        return;
+    }
     let (mut wrapped, others): (Regions, Regions) = std::mem::take(regions).into_iter().partition(|(_, fill)| fill.wraps);
     let both = !wrapped.is_empty() && !others.is_empty();
     let work = if both { MAX_WORK / 2 } else { MAX_WORK };
@@ -69,27 +87,47 @@ fn underlap_within(regions: &mut Regions, mut work: usize) {
     let mut areas = Areas::new(regions.iter().map(|(path, fill)| (path, fill.line)), first_opaque, INSIDE);
     // Each one is extended under the outlines the regions have now, so the ones that take the least
     // work can go first.
-    for (k, (path, fill)) in regions.iter_mut().enumerate().rev() {
+    for (k, region) in regions.iter_mut().enumerate().rev() {
         if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
             return;
         }
-        if others && fill.wraps {
-            continue;
+        if !(others && region.1.wraps) {
+            extend(&mut areas, k, region, &mut work);
         }
-        // One that takes a lot leaves most of the work to the others, if there are any left.
-        let share = work.div_ceil(SHARE.min(k + 1));
-        let mut rest = share;
-        let wide = areas.extended(k, path, &mut rest);
-        work -= share - rest;
-        let Some(wide) = wide else { continue };
-        // A spread gradient can need more runs over the larger area than a file holds.
-        if let Paint::Gradient(g) = &fill.paint
-            && !wide.bounds().is_some_and(|b| spread_fits(g, b))
-        {
-            continue;
-        }
-        *path = wide;
     }
+}
+
+/// [`underlap`] with at most `work`, in comparisons, for `regions` that keep their order because some
+/// of them are whole objects.
+fn underlap_in_order(regions: &mut Regions, mut work: usize) {
+    let parts: Vec<usize> = (0..regions.len()).filter(|&i| !regions[i].1.whole).collect();
+    let first_opaque = parts.iter().take_while(|&&i| !regions[i].1.covers()).count();
+    // Nothing goes under a later one that shows what is below it: it has a line to itself.
+    let line = |k: usize| if k < first_opaque || regions[parts[k]].1.covers() { 0 } else { k };
+    let mut areas = Areas::new((0..parts.len()).map(|k| (&regions[parts[k]].0, line(k))), first_opaque, INSIDE);
+    for (k, &i) in parts.iter().enumerate().rev() {
+        if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
+            return;
+        }
+        extend(&mut areas, k, &mut regions[i], &mut work);
+    }
+}
+
+/// Extends the outline of `region`, which is area `k` of `areas`, with the share of `work` that it gets.
+fn extend(areas: &mut Areas, k: usize, (path, fill): &mut (PathData, RegionFill), work: &mut usize) {
+    // One that takes a lot leaves most of the work to the others, if there are any left.
+    let share = work.div_ceil(SHARE.min(k + 1));
+    let mut rest = share;
+    let wide = areas.extended(k, path, &mut rest);
+    *work -= share - rest;
+    let Some(wide) = wide else { return };
+    // A spread gradient can need more runs over the larger area than a file holds.
+    if let Paint::Gradient(g) = &fill.paint
+        && !wide.bounds().is_some_and(|b| spread_fits(g, b))
+    {
+        return;
+    }
+    *path = wide;
 }
 
 /// The area `rect` of an image under `regions`, and the outline it is clipped to if `clip` clips it,
@@ -98,16 +136,28 @@ fn underlap_within(regions: &mut Regions, mut work: usize) {
 /// more than [`INSIDE`]: the image and its clip are drawn that much larger. The image starts a whole
 /// number of its pixels before `rect`, so growing it moves none of them: art whose edges lie between
 /// two pixels keeps its sharp edges.
-pub(super) fn image_underlap(rect: Rect, clip: Option<PathData>, regions: &Regions, px: f64) -> (Rect, Option<PathData>) {
-    if clip.is_none() && !regions.iter().all(|(_, fill)| fill.covers()) {
+pub(super) fn image_underlap<R: Borrow<(PathData, RegionFill)>>(
+    rect: Rect,
+    clip: Option<PathData>,
+    regions: &[R],
+    px: f64,
+) -> (Rect, Option<PathData>) {
+    let over = covering(regions);
+    if clip.is_none() && over.len() < regions.len() {
         return (rect, None);
     }
-    extended_image(rect, clip.as_ref(), regions, px).unwrap_or((rect, clip))
+    extended_image(rect, clip.as_ref(), &over, px).unwrap_or((rect, clip))
 }
 
-/// [`image_underlap`], `None` when nothing is added or the clip is too complex to resolve.
-fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f64) -> Option<(Rect, Option<PathData>)> {
-    if !regions.iter().any(|(_, fill)| fill.covers()) {
+/// The outlines of those of `regions` that hide everything under them.
+fn covering<R: Borrow<(PathData, RegionFill)>>(regions: &[R]) -> Vec<&PathData> {
+    regions.iter().map(Borrow::<(PathData, RegionFill)>::borrow).filter(|(_, fill)| fill.covers()).map(|(path, _)| path).collect()
+}
+
+/// [`image_underlap`] under the opaque regions `over`, `None` when nothing is added or the clip is too
+/// complex to resolve.
+fn extended_image(rect: Rect, clip: Option<&PathData>, over: &[&PathData], px: f64) -> Option<(Rect, Option<PathData>)> {
+    if over.is_empty() {
         return None;
     }
     // A clip can be made of several areas that share edges, or cross itself. What it is made into
@@ -117,8 +167,7 @@ fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f6
         Some(clip) => resolved(clip)?,
         None => shapes::rectangle(rect),
     };
-    let over = regions.iter().filter(|(_, fill)| fill.covers()).map(|(path, _)| path);
-    let mut areas = Areas::new([&own].into_iter().chain(over).map(|path| (path, 0)), 1, INSIDE.max(px));
+    let mut areas = Areas::new([&own].into_iter().chain(over.iter().copied()).map(|path| (path, 0)), 1, INSIDE.max(px));
     let wide = areas.extended(0, &own, &mut { MAX_WORK })?;
     // Rounded down to whole pixels: the image is drawn a pixel larger, which covers the rest.
     let start = |own: f64, wide: f64| own - ((own - wide) / px + 1e-6).floor() * px;
@@ -136,17 +185,17 @@ fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f6
 pub(super) struct SharedEdges {
     /// The outline of the image's own area.
     own: PathData,
-    /// The opaque regions near it, which share no area.
+    /// The opaque regions near it, which share no area with each other.
     over: PathData,
 }
 
 impl SharedEdges {
     /// The edges between `own`, the area of an image, and the opaque ones of `regions`. `None` when
     /// none of them is near it.
-    pub(super) fn new(own: PathData, regions: &Regions) -> Option<Self> {
+    pub(super) fn new<R: Borrow<(PathData, RegionFill)>>(own: PathData, regions: &[R]) -> Option<Self> {
         let reach = own.bounds()?.inflate(REACH, REACH);
-        let near = regions.iter().filter(|(path, fill)| fill.covers() && path.bounds().is_some_and(|b| meet(reach, b)));
-        let over = PathData::new(near.flat_map(|(path, _)| path.subpaths.iter().cloned()).collect());
+        let near = covering(regions).into_iter().filter(|path| path.bounds().is_some_and(|b| meet(reach, b)));
+        let over = PathData::new(near.flat_map(|path| path.subpaths.iter().cloned()).collect());
         (!over.is_empty()).then_some(Self { own, over })
     }
 
@@ -289,7 +338,16 @@ mod tests {
     use super::*;
 
     fn fill() -> RegionFill {
-        RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false, mesh_inks: None }
+        RegionFill {
+            paint: Paint::solid(Color::BLACK),
+            alpha: 1.0,
+            overprint: false,
+            line: 0,
+            wraps: false,
+            changes: false,
+            whole: false,
+            mesh_inks: None,
+        }
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> PathData {
@@ -346,6 +404,25 @@ mod tests {
         let mut regions = vec![(rect(0.0, 0.0, 50.0, 40.0), fill()), (right.clone(), RegionFill { line: 1, ..fill() })];
         underlap(&mut regions);
         assert_eq!((&regions[0].0, &regions[1].0), (&rect(0.0, 0.0, 50.0, 40.0), &right));
+    }
+
+    /// An object that stays whole keeps its outline and its place. The regions around it reach under each
+    /// other, and not under one that overprints.
+    #[test]
+    fn whole_objects_keep_their_outlines_and_places() {
+        let (left, right) = (rect(0.0, 0.0, 50.0, 40.0), rect(50.0, 0.0, 100.0, 40.0));
+        let (object, below) = (rect(20.0, 10.0, 80.0, 30.0), rect(0.0, 40.0, 50.0, 80.0));
+        let whole = || RegionFill { whole: true, ..fill() };
+        let overprints = RegionFill { overprint: true, ..fill() };
+        let mut regions = vec![(left, fill()), (object.clone(), whole()), (below.clone(), overprints), (right.clone(), fill())];
+        underlap(&mut regions);
+        assert!(is(&regions[0].0, [0.0, 0.0, 51.0, 40.0], 2000.0 + 39.5), "{:?}", regions[0].0);
+        assert_eq!([&regions[1].0, &regions[2].0, &regions[3].0], [&object, &below, &right]);
+        // Beside the region of a wrap object, which other regions reach under, it comes first.
+        let wrapped = RegionFill { wraps: true, ..fill() };
+        let mut regions = vec![(below.clone(), wrapped), (object.clone(), whole()), (right.clone(), fill())];
+        underlap(&mut regions);
+        assert_eq!([&regions[0].0, &regions[1].0, &regions[2].0], [&object, &right, &below]);
     }
 
     /// The regions of a wrap object keep the area type runs around: other regions reach under them,
