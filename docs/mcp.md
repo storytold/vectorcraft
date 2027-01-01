@@ -21495,6 +21495,7 @@ panels and dialogs, placed files, and the preview saved in a file) show pure CMY
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
 black tints and images show the same either way. Exported art does not follow this choice, but the preview that
 `document.export` embeds in a native file does. The thumbnail kept with a library item always has the dark grey.
+A placed file that can't be read is exported as its stored preview, with the black of that preview and a warning.
 `blackOutput` (Appearance of Black ›
 Printing / Exporting, `rich` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
