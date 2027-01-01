@@ -662,6 +662,12 @@ fn a_script_is_refused_a_font_that_a_composite_font_hides() {
     assert_eq!(run(&mut s, &assign("app.documents[1].textFrames[0].textRange")), refused, "the document behind has the composite font");
     assert_eq!(run(&mut s, &assign("app.documents[0].textFrames[0].textRange")), json!(["set"]));
     assert_eq!(text(&s, id).runs[0].style.font_family, NAME);
+    // The type is in the installed font of the name now, which is another font than the composite one. Setting the
+    // installed font again changes nothing.
+    let before = steps(&s);
+    assert_eq!(run(&mut s, FONT_FROM_BEHIND), json!([[NAME, "SourceSans3-Regular"], not_in_document(NAME)]));
+    assert_eq!(run(&mut s, &assign("app.documents[0].textFrames[0].textRange")), json!(["set"]));
+    assert_eq!(steps(&s), before);
 
     // The composite font is that of the document only as long as the document has it.
     let gone = format!(

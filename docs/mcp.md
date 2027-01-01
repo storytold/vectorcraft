@@ -8193,7 +8193,9 @@ through `$`:
   `spaceBefore` and `spaceAfter` (-1296 to 1296 pt, set with `text.setFormat`). `app.textFonts`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists the composite fonts of the active document, each
   with the style `Regular`, and every style of every other family in the font menu, with
-  `length`, `[i]`, `index(key)` and `getByName(name)`. The list is made once in a run, when the script first uses it.
+  `length`, `[i]`, `index(key)` and `getByName(name)`. The list is made once in a run, for the document that
+  is active when the script first reads an entry, the length or a name of it, or the `textFont` of type. Reading
+  `app.textFonts` alone does not make it.
   Fonts that the script reads from type are added to the list.
   `getByName` looks up `name` as a PostScript name, comparing letters and digits alone. It searches bundled and
   installed fonts and fonts used from an open document's own files. If no PostScript name matches, it searches the

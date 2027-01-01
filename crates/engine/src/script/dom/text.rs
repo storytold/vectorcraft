@@ -1360,8 +1360,16 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
         };
         // An empty range changes nothing, also one inside a character that `ba..bb` widens to it.
         let unchanged = s == e || ba == bb || styles.iter().all(|(style, p)| has(style, *p));
-        if !unchanged && let Attr::TextFont = attr {
-            refuse_other_font(&st.doc, &font_of(h, arg(a, 1))?, name)?;
+        if let Attr::TextFont = attr
+            && s != e
+            && ba != bb
+        {
+            let font = font_of(h, arg(a, 1))?;
+            // The composite font of another document has the name that the type may have already, and is another font.
+            let of_another = font.composite.is_some_and(|uid| uid != st.uid);
+            if !unchanged || of_another {
+                refuse_other_font(&st.doc, &font, name)?;
+            }
         }
         let fixed = match (attr, &wants) {
             (Attr::AutoLeading, Data::Bool(false)) if !unchanged => Some(auto_leading_spans(t, ba, bb)?),
