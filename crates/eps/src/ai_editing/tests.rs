@@ -26684,7 +26684,6 @@ fn paths_with_zig_zag_share_one_budget_for_their_effects() {
     let mut doc = Document::new(200.0, 100.0);
     let zigzag = fx("distort.zigZag", serde_json::json!({"size": 3.0, "relative": false, "ridges": 6, "points": "corner"}));
     let jagged = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(solid(SKY)))], effects: vec![zigzag], contents_index: None };
-    // An object's own style holds no Zig Zag; a style of the Graphic Styles panel does.
     let mut style = vectorcraft_doc::GraphicStyle::new("Jagged", jagged.clone());
     style.id = 7;
     doc.graphic_styles.push(style);
@@ -27004,15 +27003,17 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
     put(&mut doc, g);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
-    // A document of a knockout shape alone, on artboards that need a large canvas.
-    for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+    // A document of a knockout shape alone, on artboards that need a large canvas, with a Warp on its
+    // fill, with Zig Zag on the object and with neither.
+    let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}));
+    for (on_fill, on_object, warned) in [(vec![arc()], vec![], true), (vec![], vec![zig_zag], true), (vec![], vec![], false)] {
         let mut doc = Document::new(20_000.0, 100.0);
-        let mut n = rect(&mut doc, filled(effects));
+        let mut n = rect(&mut doc, Appearance { effects: on_object, ..filled(on_fill) });
         n.knockout_shape = true;
         put(&mut doc, n);
         assert!(super::canvas_scale(&doc) != 1.0);
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS || w == writer::DISTORTED_PATHS), "{:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), warned, "{:?}", out.warnings);
     }
 }
@@ -27021,8 +27022,9 @@ fn a_warped_path_where_no_object_has_a_style_gives_the_warning() {
 /// where the save writes a copy of that art, which has no art styles: one repeat of a pattern of
 /// bricks, a pattern written as its tiles, an instance written as its symbol's art, instances and type
 /// with an effect (also in a pattern's tile, in a blend, and of a symbol that places the masked one),
-/// an inline graphic, and an instance and a pattern fill in an envelope written as its art. The same
-/// art without the Warp doesn't give it, nor does an instance in an envelope written live.
+/// an inline graphic, and an instance and a pattern fill in an envelope written as its art. A path with
+/// Zig Zag on the object there gives the warning about geometry effects other than a Warp. The same
+/// art without these effects gives neither, nor does an instance in an envelope written live.
 #[test]
 fn a_warped_path_in_a_copied_mask_gives_the_warning() {
     // GUARDS: the copies were written without the Warp and without a warning.
@@ -27168,18 +27170,21 @@ fn a_warped_path_in_a_copied_mask_gives_the_warning() {
         ("a bent instance in a disabled mask", bent_disabled, false, Some(writer::ENVELOPES)),
     ];
     for (what, make, tiles, other) in copied {
-        for (effects, warned) in [(vec![arc()], true), (vec![], false)] {
+        // A Warp on the fill, Zig Zag on the object and neither, with how often each warning is given.
+        let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}));
+        for (on_fill, on_object, want) in [(vec![arc()], vec![], (1, 0)), (vec![], vec![zig_zag], (0, 1)), (vec![], vec![], (0, 0))] {
             let mut doc = Document::new(200.0, 100.0);
             let mut fill = FillLayer::new(solid(LEAF));
-            fill.effects = effects;
-            let bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+            fill.effects = on_fill;
+            let mut bent = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)), vec![AppearanceItem::Fill(fill)]);
+            bent.appearance.effects = on_object;
             let art = masked_square(&mut doc, bent);
             make(&mut doc, art);
             let export = || export_ai_editing(&doc, &opts()).unwrap();
             let out = if tiles { as_tiles(export) } else { export() };
-            let count = out.warnings.iter().filter(|w| *w == writer::WARPED_PATHS).count();
-            assert_eq!(count, usize::from(warned), "{what}, warned {warned}: {:?}", out.warnings);
-            assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, warned {warned}: {:?}", out.warnings);
+            let count = |warning: &str| out.warnings.iter().filter(|w| *w == warning).count();
+            assert_eq!((count(writer::WARPED_PATHS), count(writer::DISTORTED_PATHS)), want, "{what}: {:?}", out.warnings);
+            assert!(other.is_none_or(|other| out.warnings.iter().any(|w| w == other)), "{what}, {want:?}: {:?}", out.warnings);
         }
     }
     // An envelope written live has the instance itself in its contents.
@@ -34663,13 +34668,15 @@ fn a_member_hidden_for_itself_covers_no_copy_of_a_hidden_group() {
 
 /// Objects whose Transform makes copies are written with their style up to as many as the reader
 /// checks in one file ([`crate::import::MAX_COPY_CHECKS`]); the next is written as its drawn
-/// look, with the warning about links left out.
+/// look, with the warnings about links and geometry effects left out.
 #[test]
 fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() {
     let most = crate::import::MAX_COPY_CHECKS;
     for (count, left_out) in [(most, false), (most + 1, true)] {
         let out = export_ai_editing(&repeated_squares(count), &opts()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), left_out, "{count}: {:?}", out.warnings);
+        for lost in [writer::STYLE_LINKS, writer::DISTORTED_PATHS] {
+            assert_eq!(out.warnings.iter().any(|w| w == lost), left_out, "{count}, {lost}: {:?}", out.warnings);
+        }
         assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "{count}");
     }
 }
@@ -34731,7 +34738,8 @@ fn objects_with_copies_in_two_groups_written_without_their_effects_keep_their_li
 }
 
 /// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as
-/// that look, with the warning about links left out, and takes none of the reader's checks.
+/// that look, with the warnings about links and geometry effects left out, and takes none of the
+/// reader's checks.
 #[test]
 fn an_object_whose_last_copy_does_not_show_is_written_without_its_link() {
     let most = crate::import::MAX_COPY_CHECKS;
@@ -34747,7 +34755,9 @@ fn an_object_whose_last_copy_does_not_show_is_written_without_its_link() {
     n.extras_mut().graphic_style = Some(10);
     doc.insert(Some(layer), 0, n).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    for lost in [writer::STYLE_LINKS, writer::DISTORTED_PATHS] {
+        assert!(out.warnings.iter().any(|w| w == lost), "{lost}: {:?}", out.warnings);
+    }
     let program = shown(&out.program);
     assert_eq!((program.matches("(Turned) XW").count(), program.matches("(Repeated) XW").count()), (0, most));
 }
@@ -35520,21 +35530,258 @@ fn a_free_distort_on_a_fill_that_paints_nothing_warns_of_nothing() {
     }
 }
 
-/// Twist and Transform on an object that isn't linked to a graphic style are not written as a style
-/// of its own: the object reads back without live effects.
+/// Are `a` and `b` the same effect setting, their numbers within a thousandth of each other?
+fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (a, b) {
+        (serde_json::Value::Array(a), serde_json::Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b)),
+        _ => match (a.as_f64(), b.as_f64()) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-3,
+            _ => a == b,
+        },
+    }
+}
+
+/// A Zig Zag stays live within the reader's outline comparison limits. An outline with too many
+/// lines or too much length is written as its drawn look with a warning.
 #[test]
-fn distort_effects_on_an_unlinked_object_write_no_style() {
-    let cases = [fx("distort.twist", serde_json::json!({"angle": 30.0})), fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0}))];
-    for e in cases {
-        let what = e.id.clone();
-        let mut doc = Document::new(200.0, 100.0);
-        let n = plain_rect(&mut doc, "D", vec![e]);
-        put(&mut doc, n);
-        let p = shown(&export_ai_editing(&doc, &opts()).unwrap().program);
-        assert!(!p.contains("%AI9_BeginArtStyles") && !p.contains("(Anon 1) XW"), "{what}:\n{p}");
-        let back = read_back(&doc);
-        let n = &back.layers[0].children().unwrap()[0];
-        assert!(n.appearance.effects.is_empty(), "{what}: {n:?}");
+fn a_zig_zag_with_too_many_lines_is_its_drawn_look() {
+    // The five rectangles give 1,920 or 2,020 lines. The 100 large rectangles give 1,600 lines
+    // and about 300,000 points of outline length.
+    for (ridges, count, width, height, live) in [(95, 5, 30.0, 80.0, 1), (100, 5, 30.0, 80.0, 0), (3, 100, 700.0, 800.0, 0)] {
+        let (n, warnings, _) = read_one(|doc| {
+            let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": ridges, "points": "corner"}));
+            let subpaths: Vec<_> = (0..count)
+                .flat_map(|i| {
+                    let x = 10.0 + (width + 6.0) * f64::from(i % 10);
+                    let y = 10.0 + (height + 6.0) * f64::from(i / 10);
+                    shapes::rectangle(Rect::new(x, y, x + width, y + height)).subpaths.into_iter()
+                })
+                .collect();
+            let ap = Appearance { effects: vec![zig_zag], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+            Node::path(doc.alloc_id(), PathData::new(subpaths), ap)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::OUTLINE_WORK), live == 0, "{ridges}: {warnings:?}");
+        assert_eq!(live_effects(&n), live, "{ridges}: {n:?}");
+    }
+}
+
+/// The segments that Zig Zag makes count although a Convert to Shape after it leaves a small outline:
+/// 900 segments with 100 ridges stay within what the reader takes for one object, and 1,000 are more.
+#[test]
+fn a_zig_zag_that_a_shape_replaces_counts_what_it_made() {
+    for (segments, live) in [(900, 2), (1_000, 0)] {
+        let (n, warnings, _) = read_one(|doc| {
+            let points: Vec<_> = (0..=segments).map(|i| (10.0 + 0.05 * f64::from(i), 10.0 + f64::from(i % 2)).into()).collect();
+            let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": 100, "points": "corner"}));
+            let rectangle = fx("convertToShape.rectangle", serde_json::json!({"relative": false, "width": 30.0, "height": 20.0}));
+            let ap = Appearance { effects: vec![zig_zag, rectangle], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+            Node::path(doc.alloc_id(), path, ap)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::OUTLINE_WORK), live == 0, "{segments}: {warnings:?}");
+        assert_eq!(live_effects(&n), live, "{segments}: {n:?}");
+    }
+}
+
+/// The outline comparison takes from both file limits once per object. A later path that
+/// exceeds either remaining limit keeps its drawn look and triggers the warning.
+#[test]
+fn zig_zag_paths_share_the_files_outline_comparison_budget() {
+    let mut doc = Document::new(200.0, 100.0);
+    let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": 3, "points": "corner"}));
+    let ap = Appearance { effects: vec![zig_zag], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+    let orig = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 26.0)), ap);
+    let mut next = orig.clone();
+    next.id = doc.alloc_id();
+    put(&mut doc, orig.clone());
+    put(&mut doc, next.clone());
+    let art = baked(&doc).unwrap();
+    let look = art.node(orig.id).unwrap();
+    let next_look = art.node(next.id).unwrap();
+    let writer = || Writer::new(&art, Affine::IDENTITY, (0.0, 0.0));
+    let mut measure = writer();
+    let (lines, pairs) = measure.outline_comparison_budget();
+    (*lines, *pairs) = (512, 8_192);
+    assert!(measure.object_style(look, &orig).is_some());
+    let (lines, pairs) = measure.outline_comparison_budget();
+    let (lines, pairs) = (512 - *lines, 8_192 - *pairs);
+    assert!(lines > 0 && pairs > 0);
+
+    for (line_room, pair_room) in [(lines, 2 * pairs), (2 * lines, pairs)] {
+        let mut w = writer();
+        let (left_lines, left_pairs) = w.outline_comparison_budget();
+        (*left_lines, *left_pairs) = (line_room, pair_room);
+        assert!(w.object_style(look, &orig).is_some());
+        assert!(w.object_style(look, &orig).is_some());
+        let (left_lines, left_pairs) = w.outline_comparison_budget();
+        assert_eq!((*left_lines, *left_pairs), (line_room - lines, pair_room - pairs));
+        assert!(w.object_style(next_look, &next).is_none());
+        assert!(w.warnings.iter().any(|w| w == writer::OUTLINE_WORK));
+    }
+
+    // The drawn look has room, but the live object beside it does not.
+    let mut w = writer();
+    w.max_objects = 1;
+    let (left_lines, left_pairs) = w.outline_comparison_budget();
+    (*left_lines, *left_pairs) = (lines, pairs);
+    w.with_style(look, &orig);
+    let (left_lines, left_pairs) = w.outline_comparison_budget();
+    assert_eq!((*left_lines, *left_pairs), (lines, pairs));
+}
+
+/// A zero-amount Pucker & Bloat stays live on a path with more than 2,000 lines.
+#[test]
+fn a_zero_amount_pucker_and_bloat_stays_live_on_a_path_with_many_lines() {
+    let (n, warnings, _) = read_one(|doc| {
+        let points: Vec<_> = (0..=2_001).map(|i| (10.0 + 0.05 * f64::from(i), 10.0 + f64::from(i % 2)).into()).collect();
+        let path = PathData::single(craft_geom::SubPath::polyline(&points, false));
+        let pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 0.0}));
+        let ap = Appearance { effects: vec![pucker], ..Appearance::basic(Paint::None, black_fill(), 1.0) };
+        Node::path(doc.alloc_id(), path, ap)
+    });
+    assert!(!warnings.iter().any(|w| w == writer::OUTLINE_WORK), "{warnings:?}");
+    let [effect] = n.appearance.effects.as_slice() else { panic!("{:?}", n.appearance) };
+    assert_eq!((effect.id.as_str(), effect.visible, effect.params["amount"].as_f64()), ("distort.puckerBloat", true, Some(0.0)));
+}
+
+/// A Distort & Transform effect on a path or compound path that isn't linked to a graphic style is
+/// written as an art style of its own, and the object reads back at its size with the effect live.
+#[test]
+fn distort_effects_on_an_unlinked_path_stay_live() {
+    let cases = [
+        ("distort.twist", serde_json::json!({"angle": 30.0})),
+        ("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0})),
+        ("distort.transform", serde_json::json!({"copies": 2, "moveH": 42.0})),
+        ("distort.freeDistort", serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]]})),
+        ("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false, "ridges": 3, "points": "corner"})),
+        ("distort.puckerBloat", serde_json::json!({"amount": 40.0})),
+    ];
+    for (id, params) in cases {
+        for compound in [false, true] {
+            let what = format!("{id} {params}, compound: {compound}");
+            let (n, warnings, p) = read_one(|doc| {
+                if !compound {
+                    return plain_rect(doc, "D", vec![fx(id, params.clone())]);
+                }
+                ring(doc, Appearance { effects: vec![fx(id, params.clone())], ..Appearance::basic(black_fill(), Paint::None, 0.0) })
+            });
+            assert!(!warnings.iter().any(|w| w == writer::DISTORTED_PATHS), "{what}: {warnings:?}");
+            assert!(p.contains("(Anon 1) XW"), "{what}:\n{p}");
+            assert_eq!(matches!(n.kind, NodeKind::Compound { .. }), compound, "{what}: {n:?}");
+            let [e] = n.appearance.effects.as_slice() else { panic!("{what}: {:?}", n.appearance) };
+            assert_eq!((e.id.as_str(), e.visible), (id, true), "{what}");
+            for (key, want) in params.as_object().unwrap() {
+                let got = &e.params[key];
+                assert!(same_value(got, want), "{what}, {key}: {got}");
+            }
+            let want = if compound { Rect::new(70.0, 10.0, 110.0, 50.0) } else { Rect::new(10.0, 10.0, 50.0, 40.0) };
+            let b = n.geometric_bounds().unwrap();
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-2;
+            assert!(near(b.x0, want.x0) && near(b.y0, want.y0) && near(b.x1, want.x1) && near(b.y1, want.y1), "{what}: {b:?}");
+        }
+    }
+}
+
+/// A path whose geometry effect no art style holds is written as its drawn look, without the effect
+/// and with a warning.
+#[test]
+fn a_path_whose_distort_effect_no_style_holds_is_its_drawn_look() {
+    use serde_json::json;
+    let ramp = || Paint::Gradient(Box::new(GradientPaint::new(sunset())));
+    let turned = || fx("distort.transform", json!({"copies": 0, "rotate": 30.0}));
+    let cases = [
+        ("Roughen", black_fill(), Paint::None, vec![fx("distort.roughen", json!({"size": 10.0}))]),
+        ("Tweak", black_fill(), Paint::None, vec![fx("distort.tweak", json!({"h": 20.0, "v": 20.0}))]),
+        ("a random Transform", black_fill(), Paint::None, vec![fx("distort.transform", json!({"moveH": 9.0, "random": true}))]),
+        ("a turned gradient", ramp(), Paint::None, vec![turned()]),
+        ("a turned stroke", black_fill(), solid(SKY), vec![turned()]),
+        ("a Transform beside a Round Corners", black_fill(), Paint::None, vec![turned(), fx("stylize.roundCorners", json!({"radius": 5.0}))]),
+    ];
+    for (what, fill, stroke, effects) in cases {
+        let (n, warnings, _) = read_one(|doc| styled_rect(doc, "D", Rect::new(10.0, 10.0, 50.0, 40.0), fill, stroke, effects));
+        assert_eq!(warnings.iter().filter(|w| *w == writer::DISTORTED_PATHS).count(), 1, "{what}: {warnings:?}");
+        assert_eq!(live_effects(&n), 0, "{what}: {n:?}");
+    }
+}
+
+/// A path with an opacity mask under Pucker & Bloat, which the reader keeps as its drawn look, and a
+/// symbol whose opacity mask holds a path with Zig Zag, written as its art because its instance has an
+/// effect, lose these effects with the warning.
+#[test]
+fn distorted_paths_with_a_mask_and_in_a_copied_mask_give_the_warning() {
+    let bloat = || vec![fx("distort.puckerBloat", serde_json::json!({"amount": 40.0}))];
+    let zig_zag = || vec![fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}))];
+    let (n, warnings, _) = read_one(|doc| {
+        let art = square(doc, Rect::new(10.0, 10.0, 30.0, 40.0), SKY);
+        with_mask(plain_rect(doc, "D", bloat()), art)
+    });
+    assert!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), "{warnings:?}");
+    assert_eq!(live_effects(&n), 0, "{n:?}");
+    for (turned, warns) in [(false, false), (true, true)] {
+        let (_, warnings, _) = read_one(|doc| {
+            let art = plain_rect(doc, "D", zig_zag());
+            let masked = masked_square(doc, art);
+            doc.symbols.push(Symbol { dynamic: false, name: "Edge".into(), art: Arc::new(masked) });
+            let mut placed = instance(doc, "Edge", Affine::IDENTITY);
+            if turned {
+                placed.appearance.effects.push(fx("distort.twist", serde_json::json!({"angle": 30.0})));
+            }
+            placed
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), warns, "turned: {turned}, {warnings:?}");
+    }
+}
+
+/// How many effects `n` and the objects in it have.
+fn live_effects(n: &Node) -> usize {
+    let mut count = 0;
+    n.walk(&mut |m| count += m.appearance.effects.len());
+    count
+}
+
+/// A path that no art style is looked for has the warning too: one in a symbol's own art or a
+/// pattern's tile, one cut to type and a clipping path. A guide, which draws nothing, and a path that
+/// keeps its effect have none.
+#[test]
+fn a_distorted_path_outside_the_styled_objects_gives_the_warning() {
+    type Make = fn(&mut Document, Node) -> Node;
+    let jagged = |doc: &mut Document| plain_rect(doc, "D", vec![fx("distort.zigZag", serde_json::json!({"size": 4.0, "relative": false}))]);
+    let cases: [(&str, bool, Make); _] = [
+        ("symbol", true, |doc, n| {
+            doc.symbols.push(Symbol { dynamic: false, name: "Edge".into(), art: Arc::new(n) });
+            instance(doc, "Edge", Affine::IDENTITY)
+        }),
+        ("pattern", true, |doc, n| {
+            let mut def = vectorcraft_doc::PatternDef::new("Edge", vec![Arc::new(n)]);
+            def.tile = Rect::new(0.0, 0.0, 80.0, 60.0);
+            doc.patterns.push(def);
+            painted(doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), vec![tiled_fill("Edge", Affine::IDENTITY)])
+        }),
+        ("cut to type", true, |doc, n| {
+            let cutter = label(doc, 20.0, 40.0, "Type");
+            group(doc, vec![cutter, n], true)
+        }),
+        ("clipping path", true, |doc, mut n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+            let art = square(doc, Rect::new(10.0, 10.0, 90.0, 60.0), SKY);
+            group(doc, vec![n, art], true)
+        }),
+        ("guide", false, |_, mut n| {
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+            n
+        }),
+        ("path", false, |_, n| n),
+    ];
+    for (what, warns, make) in cases {
+        let (_, warnings, _) = read_one(|doc| {
+            let n = jagged(doc);
+            make(doc, n)
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::DISTORTED_PATHS), warns, "{what}: {warnings:?}");
     }
 }
 
@@ -42985,7 +43232,7 @@ fn area_type(doc: &Document) -> Option<(String, Option<Rect>, usize)> {
 /// the reader works out again from the objects above it ([`crate::import`]'s
 /// `resolve_text_wrap`): a filled path with a negative offset and Invert Wrap, a locked path with
 /// only a stroke, a compound path, a group of two squares with a hidden member, an offset of
-/// -1000 pt, and an empty group and an open line with options, which wrap nothing.
+/// -1000 pt, a live blend, which wraps by its bounds, and an empty group and an open line with options, which wrap nothing.
 #[test]
 fn area_type_wrapped_by_plain_objects_stays_type() {
     type Make = fn(&mut Document) -> Vec<Node>;
@@ -43041,6 +43288,12 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
             vec![wrapped(group(doc, vec![a, hidden, b], false), -2.0, false)]
         }),
         ("an offset of -1000 pt", |doc| vec![wrapped(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)), -1000.0, false)]),
+        ("a blend", |doc| {
+            let keys = [(60.0, 80.0), (220.0, 110.0)];
+            let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+        }),
         ("an empty group and an open line", |doc| {
             let line = Node::path(
                 doc.alloc_id(),
@@ -43076,9 +43329,32 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
     }
 }
 
+/// Area type wrapped by a blend with easing, which is written as its steps with a rectangle of its
+/// bounds, is written as type and reopens with the same characters and wrap shape.
+#[test]
+fn area_type_wrapped_by_a_blend_written_as_its_steps_stays_type() {
+    let doc = wrapped_body(300.0, 200.0, Rect::new(10.0, 10.0, 290.0, 190.0), |doc| {
+        let keys = [(60.0, 80.0), (220.0, 110.0)];
+        let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+        let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), ease, ..BlendSpec::default() };
+        vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+    });
+    let before = area_type(&doc).unwrap();
+    assert_eq!(before.2, 1, "the blend wraps the type");
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert!(matches!(back.layers[0].children().unwrap()[1].kind, NodeKind::Group { clip: false, .. }));
+    let after = area_type(&back).expect("the type stays type");
+    assert_eq!((after.0, after.2), (before.0, before.2));
+    assert!(same_region(&area_wrap_region(&doc), &area_wrap_region(&back)));
+}
+
 /// Area type stays outlines when a wrap object above it is not written as itself, or its shapes
-/// are not the ones the objects above it give it: an object with an effect, a blend, a symbol
-/// instance, a path with a gradient, a compound path with a hidden member, a group holding type,
+/// are not the ones the objects above it give it: an object with an effect, a blend with a spine of
+/// its own, a compound shape, a blend with a compound shape or a half opaque gradient as a key object, a symbol instance, a path with a gradient, a compound path with a hidden member, a group holding type,
 /// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group,
 /// objects whose half opaque fill and stroke are written as a group of two (one that defines a
 /// knockout shape, one whose fill overprints and a group of such an object and another), a half opaque gradient fill or a stroke with dashes fitted to
@@ -43092,6 +43368,15 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
     }
     fn overprinted(mut n: Node) -> Node {
         n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    }
+    /// A compound shape of the area where two squares overlap.
+    fn overlap(doc: &mut Document) -> Node {
+        let a = square(doc, Rect::new(40.0, 40.0, 100.0, 100.0), Color::gray(0.5));
+        let mut b = square(doc, Rect::new(80.0, 80.0, 140.0, 140.0), Color::gray(0.5));
+        b.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Intersect;
+        let mut n = group(doc, vec![a, b], false);
+        n.extras_mut().compound_shape = true;
         n
     }
     let cases: [(&str, Make); _] = [
@@ -43126,13 +43411,27 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
             let n = styled_rect(doc, "Shadowed", Rect::new(100.0, 40.0, 160.0, 120.0), solid(Color::gray(0.5)), Paint::None, vec![drop_shadow()]);
             vec![wrapped(n, 4.0, false)]
         }),
-        ("a blend", |doc| {
-            let keys = vec![
-                Arc::new(square(doc, Rect::new(60.0, 80.0, 70.0, 90.0), Color::gray(0.5))),
-                Arc::new(square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5))),
-            ];
-            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(60.0), ..Default::default() };
-            vec![wrapped(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }), 4.5, false)]
+        ("a blend with a spine of its own", |doc| {
+            let keys = [(60.0, 80.0), (220.0, 110.0)];
+            let keys = keys.map(|(x, y)| Arc::new(square(doc, Rect::new(x, y, x + 10.0, y + 10.0), Color::gray(0.5))));
+            let points = [(65.0, 85.0), (140.0, 30.0), (225.0, 115.0)].map(craft_geom::Point::from);
+            let spine = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(60.0), spine: Some(spine), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, keys.into(), spec), 4.5, false)]
+        }),
+        ("a compound shape", |doc| vec![wrapped(overlap(doc), 4.0, false)]),
+        ("a blend with a compound shape as a key object", |doc| {
+            let first = overlap(doc);
+            let last = square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, vec![Arc::new(first), Arc::new(last)], spec), 4.5, false)]
+        }),
+        ("a blend with a half opaque gradient key object", |doc| {
+            let items = vec![clear_fill(gradient_paint(sunset(), None, None), 0.5, BlendMode::Normal)];
+            let first = painted(doc, shapes::rectangle(Rect::new(60.0, 80.0, 70.0, 90.0)), items);
+            let last = square(doc, Rect::new(220.0, 110.0, 230.0, 120.0), Color::gray(0.5));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+            vec![wrapped(blend_of(doc, vec![Arc::new(first), Arc::new(last)], spec), 4.5, false)]
         }),
         ("a symbol instance", |doc| {
             two_leaves(doc);
@@ -43348,8 +43647,8 @@ fn the_art_style_of_a_wrap_object_is_made_once_for_all_the_type_it_wraps() {
 
 /// Each frame of threaded area type is checked on its own: a thread whose first frame is wrapped
 /// by a path and a group and whose second by the group alone is written as type and reopens as the
-/// same thread with the same shapes in each frame; with a blend over the second frame, the whole
-/// thread is written as outlines.
+/// same thread with the same shapes in each frame; with a blend that has a spine of its own over the
+/// second frame, the whole thread is written as outlines.
 #[test]
 fn threaded_area_type_wrapped_by_plain_objects_stays_type() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
@@ -43372,7 +43671,8 @@ fn threaded_area_type_wrapped_by_plain_objects_stays_type() {
                 Arc::new(square(&mut doc, Rect::new(250.0, 20.0, 260.0, 30.0), Color::gray(0.5))),
                 Arc::new(square(&mut doc, Rect::new(340.0, 60.0, 350.0, 70.0), Color::gray(0.5))),
             ];
-            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(30.0), ..Default::default() };
+            let spine = PathData::single(craft_geom::SubPath::polyline(&[(255.0, 25.0).into(), (345.0, 65.0).into()], false));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(30.0), spine: Some(spine), ..BlendSpec::default() };
             wrapped(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }), 2.0, false)
         } else {
             let a = square(&mut doc, Rect::new(250.0, 20.0, 290.0, 60.0), Color::gray(0.5));
@@ -46463,8 +46763,8 @@ fn blends_write_the_same_bytes_again() {
 /// Blends whose key objects have linear or radial gradient fills are written live without the warning
 /// for blends, and their steps have the same bounds and the same colors once they are read back: two
 /// gradients, a gradient and a color, gradients along a bent spine that turns the steps and the
-/// gradients on them, those of a compound path, and a linear and a radial gradient fitted to keys of other
-/// proportions, which the steps switch between halfway.
+/// gradients on them, those of a compound path, and a linear and a radial gradient, which the steps
+/// switch between halfway, fitted to keys of the same size and to keys of other proportions.
 #[test]
 fn blends_of_gradient_fills_come_back_live() {
     // GUARDS: a blend with a gradient fill in a key object opened as its steps.
@@ -46486,13 +46786,23 @@ fn blends_of_gradient_fills_come_back_live() {
         filled(&mut doc, 20.0, 140.0, two(GradientKind::Linear, red, blue)),
         filled(&mut doc, 220.0, 340.0, two(GradientKind::Linear, green, blue)),
     ];
+    // The members have fills of their own, which aren't drawn: one a color and one a gradient.
     let rings = [20.0, 220.0].map(|x| {
-        let mut n = ring(&mut doc, Appearance::basic(two(GradientKind::Linear, green, blue), Paint::None, 0.0));
+        let fill = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+        let graded = || fill(two(GradientKind::Linear, green, blue));
+        let mut n = ring(&mut doc, graded());
+        for (member, look) in n.children_mut().unwrap().iter_mut().zip([fill(solid(red)), graded()]) {
+            Arc::make_mut(member).appearance = look.into();
+        }
         n.transform(Affine::translate((x, 100.0)), false);
         Arc::new(n)
     });
-    let tall = Appearance::basic(two(GradientKind::Radial, green, blue), Paint::None, 0.0);
     let kinds = vec![
+        filled(&mut doc, 20.0, 370.0, two(GradientKind::Linear, red, blue)),
+        filled(&mut doc, 220.0, 370.0, two(GradientKind::Radial, green, red)),
+    ];
+    let tall = Appearance::basic(two(GradientKind::Radial, green, blue), Paint::None, 0.0);
+    let proportions = vec![
         filled(&mut doc, 20.0, 250.0, two(GradientKind::Linear, red, blue)),
         Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(220.0, 250.0, 240.0, 290.0)), tall)),
     ];
@@ -46511,6 +46821,7 @@ fn blends_of_gradient_fills_come_back_live() {
         ("turned", turned, along),
         ("rings", rings.to_vec(), three()),
         ("kinds", kinds, three()),
+        ("proportions", proportions, three()),
     ] {
         let n = named(blend_of(&mut doc, keys, spec), what);
         put(&mut doc, n);
@@ -46519,7 +46830,7 @@ fn blends_of_gradient_fills_come_back_live() {
     assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
     let back = read_back(&doc);
     let (ours, theirs) = (blends_in(&doc), blends_in(&back));
-    assert_eq!(theirs.len(), 5, "{:#?}", lines(&back));
+    assert_eq!(theirs.len(), 6, "{:#?}", lines(&back));
     // The colors at a few uneven places of each step's bounds.
     let colors = |n: &Node| {
         let b = n.geometric_bounds().unwrap();
@@ -46546,15 +46857,15 @@ fn blends_of_gradient_fills_come_back_live() {
         let turn = angle(&laid[2]) - angle(&laid[0]);
         assert!((turn + down).abs() < 0.1, "{whose}: {turn} degrees");
     }
-    // The steps of the last blend are linear before the middle one and radial from it on.
+    // The steps of the last two blends are linear before the middle one and radial from it on.
     let kind = |n: &Node| match n.appearance.fill_paint() {
         Paint::Gradient(g) => g.gradient.kind,
         other => panic!("{other:?}"),
     };
-    for (whose, n) in [("drawn", &ours[4]), ("read", &theirs[4])] {
+    for (whose, n) in [("drawn", &ours[4]), ("read", &theirs[4]), ("drawn", &ours[5]), ("read", &theirs[5])] {
         let laid: Vec<GradientKind> = steps(n).iter().map(kind).collect();
         let (linear, radial) = (GradientKind::Linear, GradientKind::Radial);
-        assert_eq!(laid, [linear, linear, radial, radial, radial], "{whose}");
+        assert_eq!(laid, [linear, linear, radial, radial, radial], "{whose}, {:?}", n.name);
     }
     for (a, b) in ours.iter().zip(&theirs) {
         let what = format!("{:?}", a.name);

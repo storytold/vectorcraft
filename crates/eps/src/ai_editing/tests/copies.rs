@@ -1442,13 +1442,30 @@ fn a_hidden_mesh_without_room_is_not_left_out() {
     }
 }
 
+/// `doc` written with room for `limit` anchors of copies and read back, and whether art was left out.
+fn back_within(doc: &Document, limit: usize) -> (Document, bool) {
+    let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+    (crate::ai_alone(&out.program).unwrap().0, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+}
+
+/// The anchors on the layers of `doc`, opacity masks included.
+fn layer_anchors(doc: &Document) -> usize {
+    let none = HashSet::new();
+    doc.layers.iter().map(|l| vectorcraft_doc::live::drawn_anchors(l, &none)).sum()
+}
+
 /// The anchors on the layers of `doc` written with room for `limit` anchors of copies and read back,
 /// opacity masks included, and whether art was left out.
 fn drawn_within(doc: &Document, limit: usize) -> (usize, bool) {
-    let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
-    let (none, back) = (HashSet::new(), crate::ai_alone(&out.program).unwrap().0);
-    let drawn = back.layers.iter().map(|l| vectorcraft_doc::live::drawn_anchors(l, &none)).sum();
-    (drawn, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    let (back, left_out) = back_within(doc, limit);
+    (layer_anchors(&back), left_out)
+}
+
+/// [`drawn_within`] with the live effects of the document read back applied: the copies that a path
+/// makes with a Transform effect of its own count as copies written as paths do.
+fn applied_within(doc: &Document, limit: usize) -> (usize, bool) {
+    let (back, left_out) = back_within(doc, limit);
+    (layer_anchors(baked(&back).as_ref().unwrap_or(&back)), left_out)
 }
 
 /// `n` with a Transform effect that makes three copies of it.
@@ -1538,14 +1555,14 @@ fn copies_made_by_effects_repeats_and_blends_stay_within_the_anchor_limit() {
                 }
                 put(&mut doc, notes);
             }
-            let (whole, left_out) = drawn_within(&doc, writer::MAX_COPIED_ANCHORS);
+            let (whole, left_out) = applied_within(&doc, writer::MAX_COPIED_ANCHORS);
             assert!(!left_out, "{case}");
-            let (plain, left_out) = drawn_within(&doc, 0);
+            let (plain, left_out) = applied_within(&doc, 0);
             assert!(left_out && plain >= 1100, "{case}: {plain} anchors without copies");
             assert!(whole >= plain + 300, "{case}: {whole} anchors, {plain} without copies");
             let copies = whole - plain;
-            assert_eq!(drawn_within(&doc, copies), (whole, false), "{case}: room for {copies}");
-            let (less, left_out) = drawn_within(&doc, copies - 1);
+            assert_eq!(applied_within(&doc, copies), (whole, false), "{case}: room for {copies}");
+            let (less, left_out) = applied_within(&doc, copies - 1);
             assert!(left_out && less < whole, "{case}: {less} of {whole} anchors");
         }
     }
@@ -1798,12 +1815,12 @@ fn copies_of_one_object_that_can_not_fit_leave_the_room_to_others() {
             doc
         };
         let (large, small) = (doc_of(&[500]), doc_of(&[100]));
-        let whole = drawn_within(&small, writer::MAX_COPIED_ANCHORS).0;
-        let room = whole - drawn_within(&small, 0).0;
-        let plain = drawn_within(&large, 0).0;
-        assert_eq!(drawn_within(&doc_of(&[500, 100]), room), (plain + whole, true), "{kind}");
-        assert_eq!(drawn_within(&doc_of(&[100, 100]), 2 * room), (2 * whole, false), "{kind}");
-        assert!(drawn_within(&doc_of(&[100, 100]), 2 * room - 1).1, "{kind}");
+        let whole = applied_within(&small, writer::MAX_COPIED_ANCHORS).0;
+        let room = whole - applied_within(&small, 0).0;
+        let plain = applied_within(&large, 0).0;
+        assert_eq!(applied_within(&doc_of(&[500, 100]), room), (plain + whole, true), "{kind}");
+        assert_eq!(applied_within(&doc_of(&[100, 100]), 2 * room), (2 * whole, false), "{kind}");
+        assert!(applied_within(&doc_of(&[100, 100]), 2 * room - 1).1, "{kind}");
     }
 }
 
@@ -1829,7 +1846,7 @@ fn copies_that_fit_stay_when_the_document_is_baked_again() {
             put(&mut doc, notes);
         }
         // Room for the copies of the first, and not for those of another.
-        drawn_within(&doc, 1000)
+        applied_within(&doc, 1000)
     };
     let (once, left_out) = drawn(false);
     assert!(once >= 1900 && left_out, "{once} anchors");
