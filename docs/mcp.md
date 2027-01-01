@@ -15384,6 +15384,9 @@ Objects that touch each other where one clipping path cuts them are divided into
 looks as before. When regions can't be worked out with them, those objects keep their outlines too. Objects keep their
 outlines in a group that holds such an object apart from all transparency, that needs an image, or that has more shapes
 or regions than the balance allows. With a `balance` of 100 or `clipComplexRegions`, the threshold is 4,096 shapes.
+An object that a clipping path cuts, or that has an even-odd fill and is no rectangle, needs path operations for its own
+outline. The objects of a group share a limit of 2,097,152 path anchors for these operations. An object that would go past
+what is left of the limit, or whose operation fails, is divided into regions, also when no transparency touches it.
 The solid fills of a path count as one shape, together with its linear or radial gradient fill when it has only one.
 Each other fill and each stroke that paints is a shape of its own, as is a shape that leaves text wrap geometry or
 erases art.
