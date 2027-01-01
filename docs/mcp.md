@@ -5336,7 +5336,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
-  stored without a profile, and for one read without the profile its file has (`.pcraft`, BMP). A CMYK PSD or PSB file
+  stored without a profile, for one read without the profile its file has (`.pcraft`, BMP), and for one whose file
+  names sRGB without a profile (below). A PNG file whose `cICP` chunk names another space and a BMP file with
+  `LCS_CALIBRATED_RGB` show their numbers as sRGB, so they can be given a profile. A CMYK PSD or PSB file
   read with its layers can hold both kinds: when an opaque layer keeps its inks, the choice is about the file's CMYK
   profile, and a CMYK profile that it assigns also converts the inks of the layers with transparency. `warnings` say whether the image's RGB
   or CMYK profile was left out, or which profile its colors were converted into, and the document opens with unsaved
@@ -5453,10 +5455,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
   or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
-  of any other file counts as RGB), a bitmap from the clipboard, and a PNG file whose `sRGB` or
-  `cICP` chunk names its color space keep their colors. So do BMP files with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the
-  V4 or V5 header's color-space field, and files of the formats above that are converted to sRGB
-  when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
+  of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
+  that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
+  names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
+  with `gAMA` and `cHRM` chunks that hold the values of sRGB, each within 0.001, and no `iCCP` chunk. A PNG chunk with a
+  wrong checksum counts as missing. A BMP file names it with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the V4 or V5
+  header's color-space field. A JPEG, TIFF or WebP file names it with 1 (sRGB) in the ColorSpace tag of its EXIF data.
+  Another value, such as 0xFFFF (uncalibrated), and damaged EXIF data name nothing. The image of a `.pcraft` document
+  without a profile keeps its colors when the PNG it is read from names sRGB. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
   place, with a warning. Linked images that share a saved preview each recover the colors their link specifies.
@@ -5482,8 +5488,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   app's File › Open asks before a document opens when the profile of its color mode is not the working space (use
   the embedded profile, convert the colors to the working space, or discard the profile); with `askMissingOpen` on,
   it asks when the document has no profile of its color mode (leave it, assign the working space, or assign a
-  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model, and
-  a gray image asks nothing. A name longer than 120 characters is cut, and control characters are left out of it.
+  profile). For a raster image file the questions are about the profile its image embeds, in the image's own model. A
+  gray image and a file that names sRGB without a profile (above) ask nothing. A name longer than 120 characters is cut, and control characters are left out of it.
   Each question starts on what the model's policy does, except that a missing profile starts on assigning the working
   space when the policy is Convert to Working Space, and Cancel leaves the file closed. Files opened
   together ask one at a time, each opening only after its own answer. When Color Settings change the question
@@ -11491,10 +11497,12 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; with nothing changed since the mode was entered it adds no undo step; it keeps ruler guides changed or
-  reordered since then, also in the undo group or batch that entered the mode, and is then an undo step of its own; in an
-  open undo group or a batch it is part of that group's or batch's step instead, and undoing that step takes back
-  everything in it, the changes to the guides included), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
+  entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
+  then, also by the undo group, batch, script or plug-in that entered the mode, and is then an undo step of its own;
+  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it;
+  in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into
+  the mode and keeps the change), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -14816,6 +14824,33 @@ size and a PNG `thumbnail` in base64; colours with `name`, `hex` and `color`; st
 `library.setCurrent {library}` manage them; `library` is an id or a name, and without it the current library (the one
 the panel shows) is meant.
 
+Another window of the app, or another program, can change a library's file too. A command that changes a library first
+reads the file again when it is not the one this window read or wrote last. Changes of different items, groups and
+names all stay, and the panel then shows those of the other window. What was changed in both places keeps what the file
+has:
+
+- An item changed or deleted in the library's file is an error for `library.renameItem`, `library.moveItem`,
+  `library.moveItems`, `library.createGroup` and `library.removeItem`. An item's group and place are not part of it.
+- `library.rename` is an error when the library has another name there, unless that is the new name too.
+- `library.delete` is an error when the file has any change that this window does not show yet.
+  A new linked file for a graphic does not count as a change.
+- A command is an error when an item that is open for editing has other art there or was deleted, except for a
+  `document.save` of another item, which has a warning. The item's document counts as one that was never saved.
+  A graphic that only has another name there keeps its document.
+
+After such an error the library shows what its file has, and the next try works on that. A `document.save` whose own
+item was changed or deleted there is different: the document no longer saves to the library, so save it to a file of
+its own to keep the edit. A library file that is there
+but can't be read is not written over: a command that changes the library is an error that names the file, and only
+`library.delete` deletes it. When a save was cut short while it overwrote the file, the next change writes the file
+again. A file that another window or program replaces while this one prepares its save also stays, with an error that
+asks to try again. Windows take turns to replace and delete library files, and to write the linked files of their
+graphics. Each locks `libraries.lock` in the folder that contains the library file. If a symbolic link points to
+another folder, the lock is in that folder. If the lock file can't be opened or the volume does not support locks, a
+window saves without a turn. After a second of waiting, the window gives an error that asks to try again. When only
+the linked files of a saved graphic are left to write, `document.save` has a warning instead, and the next save writes
+them. Another program does not wait, so what it writes between the last comparison and the replacement is lost.
+
 `library.add {library?, kind, ids?, name?, color?, swatch?, group?, before? | after?}` adds from the selection:
 `graphic` (a copy of the objects, stacked as in the document whatever the order of `ids`, with the images, symbols,
 patterns, swatches, styles and brushes they use, as Copy takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
@@ -14840,8 +14875,7 @@ file of its own, puts the document's art back into the library: the graphic gets
 place (→ `{library, kind: "graphic", item, name, warnings}`). A document without unsaved changes writes nothing, and one
 without art is an error that leaves the graphic as it was. So is a graphic that another program changed, renamed or deleted
 in the library's file since: the document stays open with its changes as one that was never saved, and the library shows
-what the file has. A save writes the whole library file, so it overwrites another program's change to only the graphic's group,
-place, size or thumbnail, or to another item; the size and the thumbnail are made again from the art. A library file that is
+what the file has. What else was changed there stays, and the size and the thumbnail are made again from the art. A library file that is
 there but can't be read (larger than the free memory has room for, damaged, no permission) is an error too: the file, the library and the document
 stay as they are. A library whose file was deleted is written again. The graphic keeps the document's color mode. Layers come back
 as their contents, on one layer or, as `library.add` stores them, on several; a hidden or clipping layer, or one with
@@ -14901,8 +14935,8 @@ When another window of the app saved the graphic since the library was read, its
 window changed or deleted an item open for editing here, placing the graphic linked is an error, that item's document
 counts as not saved and has no item any more, and the next try places the graphic if the library still has it. When it deleted the graphic and another one has the id now,
 placing it linked is an error too that asks to pick the graphic again. The first linked placement of a graphic
-saves its library with everything another window changed in it. A placement that fails deletes the file it made, and the error says so when it can't. Any change of a library that would drop
-the link of a graphic another window added or changed, or put a linked graphic's old art or name back, is an error instead: the library is read again, and the next try works on what it has now. Without a library folder (the web
+saves its library with everything another window changed in it. A placement that fails deletes the file it made, and the error says so when it can't. Any other change of a library keeps the links
+that another window gave its graphics, with their art and names. Without a library folder (the web
 app, sessions without a window), when the library's file is gone (another window deleted the library), and where the automation roots do not let the file be read, it is an error that places nothing.
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
@@ -21503,9 +21537,13 @@ stroke as a stroke, and opening a file reads the outlines it defines
 it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
 Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
 stroke paints up to half its width along the curve's normals. `blackOnScreen`
-(Appearance of Black › On Screen, `rich` by default) sets how the canvas shows pure CMYK black, black ink alone
+(Appearance of Black › On Screen, `rich` by default) sets how the canvas and the previews of art (the thumbnails in
+panels and dialogs, placed files, and the preview saved in a file) show pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
-black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
+black tints and images show the same either way. Exported art does not follow this choice, but the preview that
+`document.export` embeds in a native file does. The thumbnail kept with a library item always has the dark grey.
+A placed file that can't be read is exported as its stored preview, with the black of that preview and a warning.
+`blackOutput` (Appearance of Black ›
 Printing / Exporting, `rich` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
 `document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which

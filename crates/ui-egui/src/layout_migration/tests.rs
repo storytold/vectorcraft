@@ -11,6 +11,9 @@ include!("../tests/support/layout_migration/tests.rs");
 /// (0.16 then showed it in the icon column again);
 /// Swatches collapsed to its tab; the dock widened to 380; saved as workspace "Migration Test".
 const SAVED_BY_0_16: &str = include_str!("../../tests/fixtures/ui-before-canvas-layout.json");
+/// The panels as VectorCraft 0.27.0 (afcec8a0331) saved them with Libraries, Brushes, Symbols and Variables closed: the
+/// `ui.dock` table of its config.toml as JSON. TOML has no null, so a height that is not set is left out.
+const SAVED_BY_0_27: &str = include_str!("../../tests/fixtures/ui-0.27-layout.json");
 /// Preferences as the production app saves them, with Tools on the right, toolbars and strips.
 const PRODUCTION_TOOLBARS: &str = include_str!("../../tests/fixtures/ui-production-toolbars.json");
 
@@ -104,6 +107,35 @@ fn floating_windows_keep_their_places(layout: &Layout<String>) {
     assert_eq!(window_groups(align), [vec!["align"]]);
     assert!(align.column.iconic, "collapsed floating group");
     assert_eq!(align.rect.min, pos2(300.0, 560.0));
+}
+
+/// Attributes and Action Studio, which the default layout of 0.27.0 left out, join their groups, and the selected panels stay
+/// in front: also Info, which moves one place on when Action Studio goes before it.
+#[test]
+fn a_layout_saved_by_0_27_shows_the_same_panels() {
+    let fronts = |ui: &UiState| -> Vec<(String, Vec<String>)> {
+        let groups = dock(&ui.dock_workspace, DockEdge::End).iter().flat_map(|column| &column.groups);
+        groups.map(|group| (group.panels[group.active].clone(), group.panels.clone())).collect()
+    };
+    for (selected, at) in [("history", 0), ("info", 2)] {
+        let mut file: Value = serde_json::from_str(SAVED_BY_0_27).unwrap();
+        *file.pointer_mut("/dock/layout/root/Split/second/Split/second/Dock/columns/1/groups/7/active").unwrap() = json!(at);
+        let read = read(&file);
+        assert!(read.intact && !read.converted);
+        let mut ui = read.ui;
+        let saved = fronts(&ui);
+        assert_eq!(saved.len(), 10, "{saved:?}");
+        crate::panel_docking::reconcile(&mut ui);
+        let loaded = fronts(&ui);
+        for (front, _) in &saved {
+            let (shown, panels) = loaded.iter().find(|(_, panels)| panels.contains(front)).unwrap();
+            assert_eq!(shown, front, "{panels:?}");
+        }
+        for (new, front) in [("attributes", "appearance"), ("actionStudio", selected)] {
+            let (_, panels) = loaded.iter().find(|(shown, _)| shown == front).unwrap();
+            assert!(panels.iter().any(|panel| panel == new), "{new} beside {front}: {panels:?}");
+        }
+    }
 }
 
 #[test]

@@ -56,6 +56,10 @@ fn the_panel_menu_sets_the_row_its_category_and_its_background() {
 
 #[test]
 fn the_row_follows_the_appearance_of_black() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::testing::in_own_process("panels::tests_color_wheel_contrast::the_row_follows_the_appearance_of_black") {
+        return;
+    }
     let mut app = app("#000000");
     app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
     app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();

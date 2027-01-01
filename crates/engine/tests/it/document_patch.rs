@@ -1506,6 +1506,63 @@ fn leaving_symbol_editing_keeps_the_guide_order_of_the_group_that_entered_it() {
     }
 }
 
+/// A patch beneath a drag of the edited symbol's art stays in the document without a step of its own when
+/// the drag is canceled, and so does one in an undo group that is canceled after the drag, also when the
+/// group had left symbol editing. Leaving keeps it.
+#[test]
+fn leaving_symbol_editing_keeps_a_patch_beneath_a_canceled_drag() {
+    for group in ["no undo group", "a canceled undo group", "a canceled undo group that left"] {
+        let (mut s, _, [a, b, _]) = three_rectangles();
+        s.execute("symbol.new", &json!({"name": "Box", "ids": [a]})).unwrap();
+        s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        let grouped = group != "no undo group";
+        if grouped {
+            s.begin_undo_group();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        patch(&mut s, &json!({"remove": [b]})).unwrap();
+        s.cancel_interaction().unwrap();
+        if group == "a canceled undo group that left" {
+            s.execute("symbol.exitEditing", &json!({})).unwrap();
+        }
+        if grouped {
+            s.end_undo_group(true);
+        }
+        let removed = |s: &Session| s.active().unwrap().doc.node(NodeId(b)).is_none();
+        assert!(s.active().unwrap().doc.symbol_edit.is_some(), "{group}: the symbol is still edited");
+        assert!(removed(&s), "{group}: the patch outlives the drag");
+
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        assert!(s.active().unwrap().doc.symbol_edit.is_none(), "{group}");
+        assert!(removed(&s), "{group}: leaving keeps the patch");
+    }
+}
+
+/// A patch in the undo group that entered symbol editing gives an image outside the symbol its missing
+/// pixels, which changes no object. Leaving keeps the pixels.
+#[test]
+fn leaving_symbol_editing_keeps_the_pixels_from_a_patch_of_the_group_that_entered_it() {
+    let (mut s, _, [a, ..]) = three_rectangles();
+    s.execute("symbol.new", &json!({"name": "Box", "ids": [a]})).unwrap();
+    let red = vectorcraft_format::base64_encode(&png([255, 0, 0, 255]));
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": red})).unwrap();
+    let st = s.active_mut().unwrap();
+    let pixels = std::mem::take(&mut std::sync::Arc::make_mut(&mut st.doc).images);
+    assert_eq!(pixels.len(), 1, "the placed image");
+    let steps = st.history.undo.len();
+
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+    patch(&mut s, &json!({"images": [{"mime": "image/png", "dataBase64": red}]})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(st.doc.images == pixels, "the image has its pixels");
+    assert_eq!(st.history.undo.len(), steps + 2);
+}
+
 /// `keep` names the patterns and symbols that changed since the caller's copy, and the patch
 /// leaves them out.
 #[test]

@@ -45,7 +45,8 @@ mod prepass;
 pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{MaskFlags, aff, clip_path_ids, made_up, mask_flags, midpoint_stops};
+use convert::{MaskFlags, aff, made_up, mask_flags};
+use gradients::Gradients;
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -70,6 +71,7 @@ mod files;
 mod filter_budget;
 mod foreign_object;
 mod fx;
+mod gradients;
 mod linear_rgb;
 mod linked_uses;
 mod links;
@@ -443,8 +445,7 @@ fn import_after(
         links: found.links,
         slots,
         patterns: HashMap::new(),
-        midpoints: midpoint_stops(&xml, &tree),
-        linear_rgb: linear_rgb::linear_rgb_ids(&xml, &tree),
+        gradients: files.gradients(&xml, &tree),
         labels: labels(&xml),
         hidden: found.hidden,
         uses: found.uses,
@@ -476,7 +477,6 @@ fn import_after(
         knockouts: found.knockouts,
         ellipses: found.ellipses,
         mixing: found.mixing,
-        clip_paths: clip_path_ids(&xml),
         unpainted: found.unpainted,
         blending: HashMap::new(),
         screen: k,
@@ -676,10 +676,8 @@ struct Importer {
     /// Pattern swatch made for each usvg pattern: `None` for one without any art, which isn't read
     /// again either.
     patterns: HashMap<usize, Option<String>>,
-    /// Midpoint stops by gradient id (see [`midpoint_stops`]).
-    midpoints: HashMap<String, Vec<convert::MarkedStop>>,
-    /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
-    linear_rgb: HashSet<String>,
+    /// What the file says about its gradients that usvg leaves out.
+    gradients: Arc<Gradients>,
     /// Object names by element id (see [`labels`]).
     labels: HashMap<String, Label>,
     /// Ids of the undisplayed objects shown for usvg ([`prepass`]).
@@ -746,8 +744,6 @@ struct Importer {
     ellipses: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).
     mixing: HashSet<String>,
-    /// The ids of the file's own clip paths ([`Importer::isolates`]).
-    clip_paths: HashSet<String>,
     /// Ids of the open paths our export marked as unpainted ([`prepass`]).
     unpainted: HashSet<String>,
     /// Whether something in a group blends with the art below the group, unless it is isolated, by
