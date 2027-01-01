@@ -887,12 +887,14 @@ impl Brush {
     }
 
     /// Whether the copies of its art that this brush draws for `stroke` along the path of `n` have ink ([`has_ink`]), for
-    /// art where the size and the angle of a copy can change that: a blend with Specified Distance can have more or fewer
-    /// steps in a copy than in its tile. Copies of more than 10,000 objects, anchors and bytes of type count as ink.
-    /// `None` when the tiles have to tell: for other art, and where these copies have no ink but effects or a mounted path
-    /// can give the stroke others.
+    /// art where the size and the angle of a copy can change that: a blend with Specified Distance, also in a symbol, can
+    /// have more or fewer steps in a copy than in its tile. Copies of more than 10,000 objects, anchors and bytes of type
+    /// count as ink. `None` when the tiles have to tell: where no tile that the stroke can draw ([`Self::drawn_art`]) has
+    /// such a blend, and where these copies have no ink but effects or a mounted path can give the stroke others.
     pub fn copies_have_ink(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> Option<bool> {
-        if !self.art().into_iter().any(ink::has_spaced_blend) {
+        let mut spaced = ink::SpacedBlends::of(doc);
+        let any_tile = self.art().into_iter().any(|tile| spaced.are_in(tile));
+        if !any_tile || !self.drawn_art(n, stroke, || n.stroke_path()).into_iter().any(|(_, tile)| spaced.are_in(tile)) {
             return None;
         }
         let path = n.stroke_path()?;

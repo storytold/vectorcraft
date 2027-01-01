@@ -4949,29 +4949,36 @@ fn the_marks_of_a_brush_decide_where_they_paint_more_than_whites() {
     assert!(marks_overprint(&pattern, &corner, &stroke));
 }
 
-/// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, so the copies along the path
-/// decide and not its tile. Like other art, they count as ink past a limit. Where effects can change the path, the tile
-/// counts too.
+/// A blend with Specified Distance has more steps in a larger copy and fewer in a smaller one, also in a symbol, so the
+/// copies along the path decide and not its tile. Like other art, they count as ink past a limit. Where effects can change
+/// the path, the tile counts too.
 #[test]
 fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, Symbol};
 
-    let doc = Document::new(100.0, 100.0);
+    let mut doc = Document::new(100.0, 100.0);
     let white = Paint::solid(Color::gray(0.0));
     let mut hidden = rect_art(4.0, 4.0);
     hidden.visible = false;
     let mut shown = rect_art(4.0, 4.0);
     shown.appearance.fill_mut().unwrap().paint = white.clone();
-    // A blend from `first` to a white mark 10 pt beside it, drawn at a `size` in percent.
-    let brush = |first: &Node, distance: f64, size: f64| {
+    // From `first` to a white mark 10 pt beside it.
+    let blend = |first: &Node, distance: f64| {
         let mut second = shown.clone();
         second.transform(Affine::translate((10.0, 0.0)), false);
         let children = vec![Arc::new(first.clone()), Arc::new(second)];
         let spec = BlendSpec { spacing: BlendSpacing::Distance(distance), ..Default::default() };
-        let art = Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(spec) });
-        Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) }
+        Node::new(NodeId(0), NodeKind::Blend { children, spec: Box::new(spec) })
     };
-    let path = |length: f64| Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, length, 0.0)), Appearance::default());
+    for distance in [5.0, 10.0] {
+        doc.symbols.push(Symbol { name: format!("{distance} pt"), art: Arc::new(blend(&hidden, distance)), dynamic: false });
+    }
+    // Scattered at a `size` in percent.
+    let scattered =
+        |art: Node, size: f64| Brush { name: "a".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) };
+    let brush = |first: &Node, distance: f64, size: f64| scattered(blend(first, distance), size);
+    let along = |path: &BezPath| Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), Appearance::default());
+    let path = |length: f64| along(&line(0.0, 0.0, length, 0.0));
     let marks_overprint =
         |brush: &Brush, n: &Node, width: f64| brush.marks_overprint(&doc, n, &StrokeLayer::new(white.clone(), width), &mut |p| *p == white);
     for (distance, size, width, want) in [
@@ -4982,8 +4989,11 @@ fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites()
         (5.0, 50.0, 1.0, false),
         (5.0, 50.0, 2.0, true),
     ] {
-        let brush = brush(&hidden, distance, size);
-        assert_eq!(marks_overprint(&brush, &path(100.0), width), want, "steps of {distance} pt, {size}% at {width} pt");
+        let symbol = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("{distance} pt"), xf: Affine::IDENTITY });
+        for (name, art) in [("a blend", blend(&hidden, distance)), ("a symbol", symbol)] {
+            let brush = scattered(art, size);
+            assert_eq!(marks_overprint(&brush, &path(100.0), width), want, "{name}, steps of {distance} pt, {size}% at {width} pt");
+        }
     }
     for (length, want) in [(100.0, false), (20_000.0, true)] {
         assert_eq!(marks_overprint(&brush(&shown, 10.0, 100.0), &path(length), 1.0), want, "white marks along {length} pt");
@@ -4992,6 +5002,16 @@ fn the_steps_of_a_blend_in_the_copies_decide_where_they_paint_more_than_whites()
     offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 40}), visible: true });
     for (distance, size, want) in [(5.0, 50.0, true), (10.0, 50.0, false), (10.0, 200.0, true)] {
         assert_eq!(marks_overprint(&brush(&hidden, distance, size), &offset, 1.0), want, "an effect, steps of {distance} pt, {size}%");
+    }
+    // White sides, with the blend at the corners. The path without a corner has more sides than are looked at.
+    let (outer_corner, colorization) = (Some(blend(&hidden, 10.0)), Colorization::None);
+    let sides = PatternBrush { side: shown.clone(), outer_corner, colorization, ..Default::default() };
+    let pattern = Brush { name: "b".into(), kind: BrushKind::Pattern(sides) };
+    let corner = along(&BezPath::from_svg("M0 50 L50 50 L50 0").unwrap());
+    for (name, n, width, want) in
+        [("no corner", &path(20_000.0), 1.0, false), ("a corner", &corner, 1.0, false), ("a larger corner", &corner, 2.0, true)]
+    {
+        assert_eq!(marks_overprint(&pattern, n, width), want, "{name}");
     }
 }
 

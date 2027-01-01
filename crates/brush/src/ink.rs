@@ -1,13 +1,16 @@
 //! Whether the art of a brush paints anything besides white.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::blend::any_blend_step_from_undrawn;
 use vectorcraft_doc::cancel::{CancelToken, scope};
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, Document, Effect, Node, NodeKind, TextObject};
+use vectorcraft_doc::{
+    AppearanceItem, BlendSpacing, Document, Effect, InlinePlacement, Node, NodeKind, RepeatSpec, Symbol, TextObject, search_shown,
+};
 use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use crate::{frame_paint_items, instance_art, stain};
@@ -20,23 +23,68 @@ pub(crate) const MAX_OBJECTS: usize = 10_000;
 /// it is laid out. Gradients, color glyphs, images, placed files, copies in sampled colors and visible effects count as
 /// ink, and a mesh does with a point in another color. A root of `art` is drawn when it is hidden.
 ///
-/// The steps of a blend count as they are drawn at the size of `art`: between a hidden or clear key and a white one, they
-/// can show ink that neither key does.
+/// The steps of a blend count as they are drawn at the size of `art`, and those in a symbol, an inline graphic or a repeat
+/// at the size and angle that it has there: between a hidden or clear key and a white one, they can show ink that neither
+/// key does.
 ///
-/// Art counts as ink too when more than 10,000 objects would have to be looked at or copied. A symbol that an instance
-/// changes is copied whole, with its hidden objects, and the objects of the copy that show are looked at after that. So
-/// is each step that is looked at, and its blend counts once more, hidden objects included, since all of it goes into
-/// making steps.
+/// Art counts as ink too when more than 10,000 objects would have to be looked at or copied. What is copied counts whole,
+/// with its hidden objects, and the objects of the copy that show are looked at after that:
+/// - A symbol, where an instance changes it or where it holds a blend with Specified Distance.
+/// - The source of a repeat that holds such a blend, once for all of its copies of one size and angle. Each of its copies
+///   counts as an object too.
+/// - Each step that is looked at. Its blend counts once more, since all of it goes into making steps.
 pub fn has_ink<'a>(doc: &Document, art: impl IntoIterator<Item = &'a Node>, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
-    let mut search = Search { doc, discards_white, seen: HashSet::new(), left: MAX_OBJECTS, blends: Vec::new() };
-    art.into_iter().any(|root| search.finds_ink(Arc::new(root.clone()))) || search.finds_ink_in_steps()
+    let spaced = SpacedBlends::of(doc);
+    let mut search = Search { doc, discards_white, seen: HashSet::new(), left: MAX_OBJECTS, blends: Vec::new(), spaced };
+    // Canceled work makes no steps, but the answer can be kept for later work, so it is found in a scope of its own.
+    scope(&CancelToken::new(), None, || art.into_iter().any(|root| search.finds_ink(Arc::new(root.clone()))) || search.finds_ink_in_steps())
 }
 
-/// Whether `art` holds a blend with Specified Distance, which has more steps the larger it is drawn, and another number
-/// of them at another angle.
-pub(crate) fn has_spaced_blend(art: &Node) -> bool {
-    let spaced = |n: &Node| matches!(&n.kind, NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::Distance(_)));
-    art.try_walk(&mut |n| if spaced(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+/// Finds blends with Specified Distance in art. Such a blend has more steps the larger it is drawn, and another number of
+/// them at another angle.
+pub(crate) struct SpacedBlends<'a> {
+    doc: &'a Document,
+    /// Whether each symbol asked about holds one, in its own art or in the symbols that this draws.
+    symbols: HashMap<&'a str, bool>,
+}
+
+impl<'a> SpacedBlends<'a> {
+    /// No symbol of `doc` is searched yet.
+    pub(crate) fn of(doc: &'a Document) -> Self {
+        Self { doc, symbols: HashMap::new() }
+    }
+
+    /// Whether `art` or a symbol that it draws holds one.
+    pub(crate) fn are_in(&mut self, art: &Node) -> bool {
+        let doc = self.doc;
+        let mut drawn = Vec::new();
+        holds_spaced_blend(art, &mut drawn) || drawn.into_iter().filter_map(|name| doc.symbol(name)).any(|symbol| self.are_in_symbol(symbol))
+    }
+
+    /// Whether `symbol` or a symbol that it draws holds one. The art of each symbol is searched once.
+    fn are_in_symbol(&mut self, symbol: &'a Symbol) -> bool {
+        let doc = self.doc;
+        let known = |name: &'a str| self.symbols.get(name).copied();
+        let own = |name: &'a str, drawn: &mut Vec<&'a str>| doc.symbol(name).is_some_and(|symbol| holds_spaced_blend(&symbol.art, drawn));
+        let found = search_shown(symbol.name.as_str(), known, own);
+        self.symbols.extend(found);
+        self.symbols.get(symbol.name.as_str()) == Some(&true)
+    }
+}
+
+/// Whether `art` itself holds a blend with Specified Distance. When it does not, the names of the symbols that it draws
+/// are added to `drawn`.
+fn holds_spaced_blend<'n>(art: &'n Node, drawn: &mut Vec<&'n str>) -> bool {
+    let searched = art.try_walk(&mut |n| {
+        match &n.kind {
+            NodeKind::Blend { spec, .. } if matches!(spec.spacing, BlendSpacing::Distance(_)) => return ControlFlow::Break(()),
+            NodeKind::SymbolInstance { symbol, .. } => drawn.push(symbol.as_str()),
+            NodeKind::Text(text) => drawn.extend(text.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.as_str()))),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    searched.is_break()
 }
 
 /// What [`has_ink`] goes by, and how far it is.
@@ -50,6 +98,8 @@ struct Search<'a> {
     left: usize,
     /// The blends that draw, whose steps are looked at after everything else.
     blends: Vec<Arc<Node>>,
+    /// Tells which symbols and repeats have to be looked at where they are placed.
+    spaced: SpacedBlends<'a>,
 }
 
 impl Search<'_> {
@@ -74,17 +124,15 @@ impl Search<'_> {
         false
     }
 
-    /// Whether a step of the blends found so far paints ink, or one of the blends in these steps. Canceled work makes no
-    /// steps, but the answer can be kept for later work, so the steps are made in a scope of their own.
+    /// Whether a step of the blends found so far paints ink, or one of the blends in these steps.
     fn finds_ink_in_steps(&mut self) -> bool {
         while let Some(blend) = self.blends.pop() {
             let NodeKind::Blend { children: keys, spec } = &blend.kind else { continue };
-            let found = self.take(&blend).is_break()
-                || scope(&CancelToken::new(), None, || {
-                    let shows = |step: Node| self.take(&step).is_break() || self.finds_ink(Arc::new(step));
-                    any_blend_step_from_undrawn(keys, spec, |_| true, |_| false, shows)
-                });
-            if found {
+            if self.take(&blend).is_break() {
+                return true;
+            }
+            let shows = |step: Node| self.take(&step).is_break() || self.finds_ink(Arc::new(step));
+            if any_blend_step_from_undrawn(keys, spec, |_| true, |_| false, shows) {
                 return true;
             }
         }
@@ -92,50 +140,104 @@ impl Search<'_> {
     }
 
     /// Adds the members of `n`, which draws `drawn`, and the art it draws by name to `stack`. A symbol or pattern looked
-    /// at before is left out, since one look at it is enough, but for a symbol that `n` changes, which is copied. Breaks
-    /// when that copy has more objects than are left.
+    /// at before is left out, since one look at it is enough. But a symbol is copied where `n` changes it, or where it
+    /// holds a blend whose steps go by its size there, and so is what a repeat with such a blend draws. Breaks when such
+    /// a copy has more objects than are left.
     fn push_art(&mut self, n: &Arc<Node>, drawn: &Drawn<'_>, stack: &mut Vec<(Arc<Node>, bool)>) -> ControlFlow<()> {
-        // A compound path paints its members with its own fills and strokes.
-        if !matches!(n.kind, NodeKind::Compound { .. }) {
-            stack.extend(n.children().into_iter().flatten().map(|c| (c.clone(), false)));
+        let doc = self.doc;
+        match &n.kind {
+            // A compound path paints its members with its own fills and strokes.
+            NodeKind::Compound { .. } => {}
+            NodeKind::Repeat(repeat) if self.spaced.are_in(n) => self.push_copies(repeat, stack)?,
+            _ => stack.extend(n.children().into_iter().flatten().map(|c| (c.clone(), false))),
         }
         if matches!(n.kind, NodeKind::Blend { .. }) {
             self.blends.push(n.clone());
         }
-        let doc = self.doc;
+        let patterns = drawn.paints.iter().filter_map(|&(paint, _)| match paint {
+            Paint::Pattern { pattern, .. } => doc.pattern(pattern),
+            _ => None,
+        });
+        for pattern in patterns {
+            if self.seen.insert((true, pattern.name.clone())) {
+                stack.extend(pattern.art.iter().map(|c| (c.clone(), false)));
+            }
+        }
         let instance = match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
+            NodeKind::SymbolInstance { symbol, xf } => Some((symbol.as_str(), Placing::Instance(*xf))),
             _ => None,
         };
         let changes = instance.is_some() && (!n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some());
-        let graphics = drawn.graphics.iter().map(|&name| (false, name));
-        let patterns = drawn.paints.iter().filter_map(|&(paint, _)| match paint {
-            Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
-            _ => None,
-        });
-        for (pattern, name) in instance.into_iter().chain(patterns).chain(graphics) {
-            let symbol = if pattern { None } else { doc.symbol(name) };
-            if let Some(symbol) = symbol.filter(|_| changes) {
+        for (name, placing) in instance.into_iter().chain(drawn.graphics.iter().copied()) {
+            let Some(symbol) = doc.symbol(name) else { continue };
+            let spaced = self.spaced.are_in_symbol(symbol);
+            if changes || spaced {
                 // The copy has the hidden objects too, which are not looked at.
                 self.take(&symbol.art)?;
-                stack.push((Arc::new(instance_art(&symbol.art, n)), true));
-            } else if self.seen.insert((pattern, name.to_owned())) {
-                let tile = if pattern { doc.pattern(name) } else { None };
-                stack.extend(tile.into_iter().flat_map(|p| &p.art).map(|c| (c.clone(), false)));
-                stack.extend(symbol.map(|symbol| (symbol.art.clone(), true)));
+                let art = if changes { instance_art(&symbol.art, n) } else { (*symbol.art).clone() };
+                let art = if spaced { self.placed(name, art, placing) } else { Some(art) };
+                let Some(art) = art else { return ControlFlow::Break(()) };
+                stack.push((Arc::new(art), true));
+            } else if self.seen.insert((false, name.to_owned())) {
+                stack.push((symbol.art.clone(), true));
             }
         }
         ControlFlow::Continue(())
     }
 
+    /// Adds what `repeat` draws to `stack` where its copies place it, once for all of them that have one size and angle.
+    /// Breaks when it has more copies than objects are left, or these have more objects.
+    fn push_copies(&mut self, repeat: &RepeatSpec, stack: &mut Vec<(Arc<Node>, bool)>) -> ControlFlow<()> {
+        let sources = repeat.repeated();
+        let mut looked_at = HashSet::new();
+        for (xf, source) in repeat.transforms_by_source(Some(self.doc)) {
+            self.take_one()?;
+            let [a, b, c, d, ..] = xf.as_coeffs();
+            if !looked_at.insert(([a, b, c, d].map(f64::to_bits), source)) {
+                continue;
+            }
+            for art in source.map_or(sources, |i| sources.get(i..=i).unwrap_or_default()) {
+                self.take(art)?;
+                let mut copy = (**art).clone();
+                copy.transform(xf, false);
+                stack.push((Arc::new(copy), false));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// `art`, made of the symbol named `name`, where `placing` draws it. `None` when 9-slice guides can cut it into more
+    /// objects than are left.
+    fn placed(&self, name: &str, mut art: Node, placing: Placing) -> Option<Node> {
+        match placing {
+            Placing::Instance(xf) => self.doc.place_symbol_art_reserving(name, &art, xf, |most| most <= self.left as u64),
+            Placing::Graphic(placement) => {
+                placement.place(&mut art);
+                Some(art)
+            }
+        }
+    }
+
     /// Takes the objects of `art`, the hidden ones too, off those that are left. Breaks when it has more.
     fn take(&mut self, art: &Node) -> ControlFlow<()> {
-        art.try_walk(&mut |_| {
-            let Some(left) = self.left.checked_sub(1) else { return ControlFlow::Break(()) };
-            self.left = left;
-            ControlFlow::Continue(())
-        })
+        art.try_walk(&mut |_| self.take_one())
     }
+
+    /// Takes one object off those that are left. Breaks when none is.
+    fn take_one(&mut self) -> ControlFlow<()> {
+        let Some(left) = self.left.checked_sub(1) else { return ControlFlow::Break(()) };
+        self.left = left;
+        ControlFlow::Continue(())
+    }
+}
+
+/// Where the art of a symbol is drawn.
+#[derive(Clone, Copy)]
+enum Placing {
+    /// Where an instance with this transform shows it, through the symbol's 9-slice guides when it has them.
+    Instance(Affine),
+    /// Where type shows it as an inline graphic.
+    Graphic(InlinePlacement),
 }
 
 /// What a node draws itself, apart from its members, and the symbols that its type shows.
@@ -143,8 +245,8 @@ struct Drawn<'a> {
     /// The paints that show of its fills and strokes, of the frame of its type and of its characters, each with the
     /// effects of its fill or stroke.
     paints: Vec<(&'a Paint, &'a [Effect])>,
-    /// The symbols of its inline graphics.
-    graphics: Vec<&'a str>,
+    /// The symbols of its inline graphics, and where it shows them.
+    graphics: Vec<(&'a str, Placing)>,
     /// Whether its type has color glyphs, which have colors of their own.
     color_glyphs: bool,
 }
@@ -184,7 +286,11 @@ impl<'a> Drawn<'a> {
                 self.paints.push((&c.stroke, &[]));
             }
         }
-        self.graphics = layout.inlines.iter().filter_map(|g| t.runs.get(g.run)?.inline.as_ref().map(|graphic| graphic.symbol.as_str())).collect();
+        let graphics = layout.inlines.iter().filter_map(|g| {
+            let name = t.runs.get(g.run)?.inline.as_ref()?.symbol.as_str();
+            Some((name, Placing::Graphic(doc.inline_placement(name, t.xf * g.xf))))
+        });
+        self.graphics = graphics.collect();
     }
 }
 
@@ -215,14 +321,14 @@ fn is_ink(p: &Paint, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::{Affine, Point, Rect, Vec2, shapes};
+    use craft_geom::{Point, Rect, Vec2, shapes};
     use serde_json::json;
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
     use vectorcraft_doc::repeater::BackdropMode;
     use vectorcraft_doc::text::{Bullet, ParaList};
     use vectorcraft_doc::{
-        Appearance, BlendSpec, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
-        TextRun,
+        Appearance, BlendSpec, CharStyle, GradientMesh, InlineArt, MeshPoint, NodeId, PatternDef, RepeatKind, StrokeLayer, SymbolNineSlice, TextRun,
+        TileType,
     };
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_alpha_font};
 
@@ -422,8 +528,53 @@ mod tests {
         assert!(!has_ink(&doc, [&without_steps], &mut |p| *p == white()), "the keys are closer than the distance");
     }
 
+    /// Symbols, inline graphics and the copies of a repeat are placed before the blends in them make steps, so the steps of
+    /// Specified Distance count at that size and angle.
+    #[test]
+    fn the_steps_of_a_blend_count_where_symbols_and_repeats_place_it() {
+        let mut doc = document();
+        // From a hidden black mark to a white one, `height` high and 10 pt beside it.
+        let spaced = |height: f64, distance: f64| {
+            let mut first = mark(black());
+            first.visible = false;
+            let look = Appearance::basic(white(), Paint::None, 0.0);
+            let second = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 0.0, 14.0, height)), look);
+            blend(vec![first, second], BlendSpacing::Distance(distance))
+        };
+        let sized = |name: &str, size: f64, stain: Paint| {
+            let mut n = instance(name, stain);
+            n.transform(Affine::scale(size), false);
+            n
+        };
+        for (name, art) in [("Blend", spaced(4.0, 10.0)), ("Guides", spaced(4.0, 10.0)), ("Half", sized("Blend", 0.5, Paint::None))] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+        }
+        doc.set_symbol_nine_slice("Guides", Some(SymbolNineSlice::default()));
+        let graphic = |size: f64| type_of(TextRun::inline(InlineArt::new("Blend"), CharStyle { size, ..Default::default() }));
+        // The edges of these keys are 18.9 pt apart, and 19.7 pt when they are turned by 45 degrees.
+        let uneven = || vec![Arc::new(spaced(20.0, 13.0))];
+        let repeat = |spec: RepeatSpec| Node::new(NodeId(0), NodeKind::Repeat(spec));
+        for (name, art, ink) in [
+            ("an instance", sized("Blend", 1.0, Paint::None), false),
+            ("a larger instance", sized("Blend", 2.0, Paint::None), true),
+            ("a larger instance made white", sized("Blend", 2.0, white()), false),
+            ("an instance at 140%", sized("Blend", 1.4, Paint::None), false),
+            ("an instance at 140%, 180% between 9-slice guides", sized("Guides", 1.4, Paint::None), true),
+            ("an instance at 200% of one at 50%", sized("Half", 2.0, Paint::None), false),
+            ("an instance at 400% of one at 50%", sized("Half", 4.0, Paint::None), true),
+            ("an inline graphic", graphic(4.0), false),
+            ("a larger inline graphic", graphic(8.0), true),
+            ("a grid", repeat(RepeatSpec::grid(uneven(), 5.0, 5.0)), false),
+            ("four copies around a point", repeat(RepeatSpec::radial(uneven(), 4, None)), false),
+            ("eight copies around a point", repeat(RepeatSpec::radial(uneven(), 8, None)), true),
+        ] {
+            assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{name}");
+        }
+    }
+
     /// White blends count as ink once their steps are more objects than are looked at. A step is copied whole and then
-    /// looked at, and the keys count with their hidden objects.
+    /// looked at, and the keys count with their hidden objects. So do the copies of a repeat with Specified Distance, but
+    /// those of one size and angle are looked at once.
     #[test]
     fn the_steps_of_a_white_blend_are_looked_at_up_to_a_limit() {
         let doc = document();
@@ -441,6 +592,14 @@ mod tests {
         for (count, ink) in [(10, false), (10_000, true)] {
             let art = blend(vec![hidden(count), mark(white())], BlendSpacing::Steps(1));
             assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{count} hidden objects");
+        }
+        // 9,801 and 10,201 copies.
+        for (side, ink) in [(99, false), (101, true)] {
+            let (h_spacing, v_spacing, flip_rows, flip_cols) = (5.0, 5.0, false, false);
+            let kind = RepeatKind::Grid { h_spacing, v_spacing, rows: side, cols: side, grid_type: TileType::Grid, flip_rows, flip_cols };
+            let source = vec![Arc::new(blend(vec![mark(white()), mark(white())], BlendSpacing::Distance(10.0)))];
+            let art = Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec { kind, source }));
+            assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "a grid of {side} by {side}");
         }
     }
 
