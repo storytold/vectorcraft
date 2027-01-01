@@ -293,7 +293,7 @@ fn turning_agent_control_off_stops_the_scripts_that_an_agent_started() {
     let startup_scripts: Start = |app, client, base| {
         let scripts = base.join("in/Startup Scripts");
         std::fs::create_dir(&scripts).unwrap();
-        for name in ["a.js", "b.js"] {
+        for name in ["a.jsx", "b.jsx"] {
             std::fs::write(scripts.join(name), ENDLESS).unwrap();
         }
         app.session.attach_startup_scripts_dir(scripts);
@@ -342,8 +342,8 @@ fn turning_agent_control_off_between_startup_scripts_stops_the_next_run() {
     let (mut app, mut client) = serving(&base);
     let scripts = base.join("in/Startup Scripts");
     std::fs::create_dir(&scripts).unwrap();
-    std::fs::write(scripts.join("a.js"), "1;").unwrap();
-    std::fs::write(scripts.join("b.js"), "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5});").unwrap();
+    std::fs::write(scripts.join("a.jsx"), "1;").unwrap();
+    std::fs::write(scripts.join("b.jsx"), "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5});").unwrap();
     app.session.attach_startup_scripts_dir(scripts);
     app.session.prefs.run_startup_scripts = true;
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();

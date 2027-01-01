@@ -597,6 +597,7 @@ impl VectorcraftApp {
     }
 
     /// Whether automation acts now and only the dialogs about the app's own update are open, which do not stop it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn automation_passes_update_notice(&self) -> bool {
         self.automation_is_acting() && self.only_update_notice_open()
     }
