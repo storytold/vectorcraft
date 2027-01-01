@@ -23897,6 +23897,11 @@ Glass (`distort.glass`), Ocean Ripple (`distort.oceanRipple`), Diffuse Glow (`di
 because it fills its bounds and has no edge inside. A rotated one gets lines along its sides, because the rest of its
 bounds counts as white paper.
 
+Filters that spread an object's tones, count the empty part of its bounds as white paper, or draw along its sides use
+its painted bounds: the box of what it paints, with the corners that its strokes draw. The box leaves out the room for
+longer miters that a miter limit allows, and the group members that are hidden, at 0% opacity or without paint. Blur
+Center of Radial Blur (`blur.radial`) is a place in the bounds with both.
+
 ## Glass textures
 
 Glass (`distort.glass`) takes an image file as its surface in `params.textureImage`, as `{path}` or
@@ -23931,7 +23936,7 @@ turn about the object's center; when they end up parallel to the rows or columns
 nearest ones. At an edge of the art's bounds, a line that De-Interlace takes out becomes a copy of the line inside.
 The bounds of type include its layout box or frame, and those of art with a shadow or blur include the room for it. The
 empty lines there count as lines of the art, so the first line of the letters or shape can be taken out.
-The lead that Stained Glass draws along the object's bounds keeps the page's axes. A `lightDirection` turns to the
+The lead that Stained Glass draws along the object's painted bounds keeps the page's axes. A `lightDirection` turns to the
 nearest of its eight directions on the page. An uneven scale can change the direction of the
 strokes of these five Brush Strokes filters, and it stretches the Texturizer surface. It does not turn or stretch the
 patterns of the other filters.

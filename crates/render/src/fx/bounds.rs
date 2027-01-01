@@ -823,12 +823,13 @@ fn without_undrawn(n: &Node) -> std::borrow::Cow<'_, Node> {
     std::borrow::Cow::Owned(drawn)
 }
 
-/// The box of what `n` paints: [`export_cull_bounds`] with every stroke measured by the spikes and
-/// corners it draws, as [`unspiked_bounds`] does.
-pub(super) fn tight_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// What `f` returns, given the measure of the box that an object paints: [`export_cull_bounds`] with every
+/// stroke measured by the spikes and corners it draws, as [`unspiked_bounds`] does. Objects measured one by
+/// one share its limits, as the members of one group do.
+pub(super) fn tight_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     let work = OutputWork::measuring(true);
     work.letters.set(true);
-    sharing_live_brushes(|| output_bounds(symbols, n, &work))
+    sharing_live_brushes(|| f(&|n| output_bounds(symbols, n, &work)))
 }
 
 /// [`three_d_art_bounds`] of `art` without the view `items` in it.
@@ -4007,7 +4008,7 @@ fn draws_clips_whole(symbols: &SymbolBoxes, n: &Node) -> bool {
 }
 
 /// Is `n`, or does it or the symbol art in it hold, a layer whose Preview is off, other than a template?
-fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
+pub(super) fn holds_outlined_layer(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "outlined layer", n, |n| matches!(n.kind, NodeKind::Layer { preview: false, template: false, .. }))
 }
 
@@ -4705,7 +4706,7 @@ fn walk_shown_art(n: &Node, culls: bool, baking: Baking, kept: bool, held: Optio
 
 /// Is art on this thread being drawn or measured in outline, in Outline view or in a layer whose
 /// Preview is off?
-fn draws_in_outline() -> bool {
+pub(super) fn draws_in_outline() -> bool {
     crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
 }
 

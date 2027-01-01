@@ -6,11 +6,12 @@ use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::CharStyle;
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeId, NodeKind, TextObject};
 
-use super::part_with_art;
+use super::{painted_box, part_with_art, without_idle};
 use crate::effects::{PixelSpace, RasterFx, effect_catalog, raster_effects};
 use crate::fx::pixels::PIXEL_CONTENT_BUDGET;
+use crate::placed_document::LayerMode;
 use crate::renderer::PixelRect;
 use crate::tests_fontchange::fonts_steady;
 use crate::{RenderOptions, Rendered, Renderer};
@@ -118,38 +119,45 @@ fn apart(whole: &Rendered, at: (u32, u32), part: &Rendered) -> Option<String> {
     over.iter().max().map(|most| format!("up to {most} in {} pixels", over.len()))
 }
 
-/// Every filter draws each of `others` as it draws `usual`.
-fn assert_same_pictures(shown: Shown, usual: Art, others: &[(&str, Art)]) {
+/// Each of `filters` draws each of `others` as it draws `usual`.
+fn assert_drawn_the_same(filters: &[Effect], shown: Shown, usual: Art, others: &[(&str, Art)]) {
     let mut found = vec![];
-    for filter in filters() {
-        let usual = drawn(usual(&filter), shown);
+    for filter in filters {
+        let usual = drawn(usual(filter), shown);
         assert!(usual.pixels.iter().any(|v| *v < 200), "{} shows the art", filter.id);
         for (name, other) in others {
-            let apart = apart(&usual, (0, 0), &drawn(other(&filter), shown));
+            let apart = apart(&usual, (0, 0), &drawn(other(filter), shown));
             found.extend(apart.map(|apart| format!("{}, {name}: {apart}", filter.id)));
         }
     }
     assert!(found.is_empty(), "{shown:?}: {found:#?}");
 }
 
+/// Every filter draws each of `others` as it draws `usual`.
+fn assert_same_pictures(shown: Shown, usual: Art, others: &[(&str, Art)]) {
+    assert_drawn_the_same(&filters(), shown, usual, others);
+}
+
 #[test]
 fn a_filter_draws_a_path_the_same_with_any_miter_limit() {
-    for (width, shown) in
-        [(6.0, WHOLE), (1.0, WHOLE), (6.0, Shown { from: 15.0, side: 60, zoom: 2.0 }), (6.0, Shown { from: 0.0, side: 50, zoom: 0.5 })]
-    {
+    let (part, small) = (Shown { from: 15.0, side: 60, zoom: 2.0 }, Shown { from: 0.0, side: 50, zoom: 0.5 });
+    for (width, shown) in [(6.0, WHOLE), (1.0, WHOLE), (6.0, part), (6.0, small)] {
         let with = |limit: f64| move |filter: &Effect| with_effects(square(width, limit), &[filter]);
         assert_same_pictures(shown, &with(10.0), &[("limit 1.5", &with(1.5)), ("limit 4", &with(4.0)), ("limit 40", &with(40.0))]);
     }
 }
 
 #[test]
+fn a_filter_on_a_group_draws_it_the_same_with_any_miter_limit() {
+    let with = |limit: f64| move |filter: &Effect| with_effects(group(20, false, vec![square(6.0, limit)]), &[filter]);
+    assert_same_pictures(WHOLE, &with(10.0), &[("limit 1.5", &with(1.5)), ("limit 4", &with(4.0)), ("limit 40", &with(40.0))]);
+}
+
+#[test]
 fn a_filter_beside_a_shadow_draws_a_path_the_same_with_any_miter_limit() {
-    let shadow = effect("stylize.dropShadow", json!({}));
-    let after = |limit: f64| move |filter: &Effect| with_effects(square(6.0, limit), &[&effect("stylize.dropShadow", json!({})), filter]);
-    let before = |limit: f64| {
-        let shadow = shadow.clone();
-        move |filter: &Effect| with_effects(square(6.0, limit), &[filter, &shadow])
-    };
+    let shadow = &effect("stylize.dropShadow", json!({}));
+    let after = |limit: f64| move |filter: &Effect| with_effects(square(6.0, limit), &[shadow, filter]);
+    let before = |limit: f64| move |filter: &Effect| with_effects(square(6.0, limit), &[filter, shadow]);
     assert_same_pictures(WHOLE, &after(10.0), &[("after it, limit 1.5", &after(1.5)), ("after it, limit 40", &after(40.0))]);
     assert_same_pictures(WHOLE, &before(10.0), &[("before it, limit 1.5", &before(1.5)), ("before it, limit 40", &before(40.0))]);
 }
@@ -199,6 +207,7 @@ fn a_filter_draws_the_original_of_a_transform_copy_as_the_path_alone() {
     }
 }
 
+/// Radial Blur is not among the filters: its Blur Center lies in the box of all members.
 #[test]
 fn a_filter_draws_a_group_the_same_with_members_that_paint_nothing() {
     let far = |change: fn(&mut Node)| {
@@ -219,7 +228,9 @@ fn a_filter_draws_a_group_the_same_with_members_that_paint_nothing() {
     };
     let art = || square(6.0, 10.0);
     let filtered = |members: Vec<Node>, filter: &Effect| with_effects(group(20, false, members), &[filter]);
-    assert_same_pictures(
+    let filters: Vec<_> = filters().into_iter().filter(|f| f.id != "blur.radial").collect();
+    assert_drawn_the_same(
+        &filters,
         WHOLE,
         &|f| filtered(vec![art()], f),
         &[
@@ -238,6 +249,43 @@ fn a_filter_draws_clipped_art_the_same_with_a_larger_clip() {
     let clipped =
         |room: f64| move |filter: &Effect| with_effects(group(20, true, vec![frame(SQUARE.inflate(room, room)), square(6.0, 10.0)]), &[filter]);
     assert_same_pictures(WHOLE, &clipped(10.0), &[("room 300", &clipped(300.0))]);
+}
+
+/// Each member counts as far as the clip shows it, and not at all beside the clip.
+#[test]
+fn the_box_of_clipped_art_leaves_out_what_the_clip_hides() {
+    let bar = |x0: f64, x1: f64| stroked(shapes::rectangle(Rect::new(x0 + 1.0, 21.0, x1 - 1.0, 29.0)), 2.0, 10.0);
+    let clip = || frame(Rect::new(10.0, 10.0, 80.0, 80.0));
+    let is = |members: Vec<Node>, x1: f64| {
+        let found = painted_box(&page(frame(SQUARE)).symbol_boxes(), &group(20, true, members)).unwrap();
+        let wanted = Rect::new(20.0, 20.0, x1, 30.0);
+        let apart = [found.x0 - wanted.x0, found.y0 - wanted.y0, found.x1 - wanted.x1, found.y1 - wanted.y1];
+        assert!(apart.iter().all(|d| d.abs() < 1e-6), "{found:?}, not {wanted:?}");
+    };
+    is(vec![clip(), bar(20.0, 32.0)], 32.0);
+    is(vec![clip(), bar(20.0, 32.0), bar(84.0, 96.0)], 32.0);
+    is(vec![clip(), bar(20.0, 32.0), bar(70.0, 96.0)], 80.0);
+}
+
+/// A layer whose Preview is off draws the outlines of paths without paint too, where Layer Options apply.
+#[test]
+fn a_layer_that_draws_outlines_stays_without_paint() {
+    let layer = |id: u64, members: Vec<Node>, shown: bool| {
+        let mut layer = Node::layer(NodeId(id), "", LayerColor::Preset(0));
+        if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
+            *children = members.into_iter().map(Arc::new).collect();
+            *preview = shown;
+        }
+        layer
+    };
+    let outlined = layer(21, vec![frame(SQUARE)], false);
+    let art = layer(20, vec![square(6.0, 10.0), layer(22, vec![outlined], true)], true);
+    let kept = |options: bool| {
+        let _mode = LayerMode { options, outline: false, images: false }.enter();
+        without_idle(&page(frame(SQUARE)).symbol_boxes(), &art, &|_| false)
+    };
+    assert!(kept(true).is_none(), "all of it stays on screen");
+    assert_eq!(kept(false).unwrap().children().unwrap().len(), 1);
 }
 
 /// The box of the paint lies above the middle of its room. The raster of a filter that looks as far as the

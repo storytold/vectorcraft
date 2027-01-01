@@ -1,7 +1,7 @@
 //! What the raster effects around the art of an object go by besides its pixels: the room that the art
 //! takes, and the box of what it paints.
 
-use super::bounds::{cull_bounds, dotted, drawn_box, node_bezpath, tight_bounds};
+use super::bounds::{cull_bounds, dotted, drawn_box, draws_in_outline, holds_outlined_layer, node_bezpath, tight_bounds_each};
 use super::brush_reach::brush_art_bounds_before_raster;
 use super::entries::Content;
 use super::predicates::{has_object_fx, is_container, keeps_undrawn};
@@ -9,26 +9,30 @@ use super::{Affine, Arc, Node, NodeKind, PixelFx, RasterFx, Rect, SymbolBoxes, e
 use crate::node_checks::may_draw;
 use crate::placed_document::{LayerMode, enter_layer};
 use craft_geom::union_opt;
+use vectorcraft_effects::preview::clip_region_box;
 
 /// How many device pixels the raster of a chain of effects goes past what they can paint.
 pub(super) const AROUND_REACH: f64 = 2.0;
 
 /// `n`, a group or layer, without the members that paint nothing in it and in the groups and layers in
 /// it: those that are hidden, `left_out` of the frame, at 0% opacity or without paint ([`may_draw`]). In a
-/// group with effects or paint of its own, only the first two go. `None` when `n` keeps all of them, as
-/// one whose own effects read them does ([`keeps_undrawn`]).
-pub(super) fn without_idle(n: &Node, left_out: &impl Fn(&Node) -> bool) -> Option<Node> {
+/// group with effects or paint of its own, and where a layer with its Preview off draws outlines, which
+/// need no paint, only the first two go. `None` when `n` keeps all of them, as one whose own effects read
+/// them does ([`keeps_undrawn`]).
+pub(super) fn without_idle(symbols: &SymbolBoxes, n: &Node, left_out: &impl Fn(&Node) -> bool) -> Option<Node> {
     if !is_container(n) || n.is_compound_shape() || n.extras().trace.is_some() || keeps_undrawn(n) {
         return None;
     }
-    let (clip, own) = (n.clipping_path_index(), has_object_fx(n));
-    let idle = |c: &Node| if own { !c.visible || left_out(c) } else { !may_draw(c, false, left_out) };
+    let _mode = enter_layer(n);
+    let (clip, all) = (n.clipping_path_index(), has_object_fx(n) || draws_in_outline());
+    let outlined = |c: &Node| LayerMode::now().is_some_and(|m| m.options) && holds_outlined_layer(symbols, c);
+    let idle = |c: &Node| if all || outlined(c) { !c.visible || left_out(c) } else { !may_draw(c, false, left_out) };
     let members = n.children()?;
     // The members kept so far, from the first one that goes or changes on.
     let mut kept: Option<Vec<Arc<Node>>> = None;
     for (i, c) in members.iter().enumerate() {
         let goes = Some(i) != clip && idle(c);
-        let part = if goes || Some(i) == clip { None } else { without_idle(c, left_out) };
+        let part = if goes || Some(i) == clip { None } else { without_idle(symbols, c, left_out) };
         if goes || part.is_some() {
             kept.get_or_insert_with(|| members[..i].to_vec());
         }
@@ -42,10 +46,17 @@ pub(super) fn without_idle(n: &Node, left_out: &impl Fn(&Node) -> bool) -> Optio
     Some(out)
 }
 
-/// The room that `shown`, the `art` of `a` without what paints nothing in it ([`without_idle`]), takes
-/// with the raster effects of `a`. The patterns of those lie about its center. All of `art` counts when
-/// nothing in it paints. The room of a path that a Transform effect copies with its raster effects holds
-/// that of the path alone ([`lone_path_room`]), so the patterns lie on the copies as on the path.
+/// Does an effect in `chain` lie in the box of all the members of a group? The Blur Center of Radial Blur
+/// is a place in it, also beside members that paint nothing.
+pub(super) fn centers_on_all(chain: &[RasterFx]) -> bool {
+    chain.iter().any(|fx| matches!(fx, RasterFx::Pixel(PixelFx::RadialBlur { .. })))
+}
+
+/// The room that `shown`, the `art` of `a` or that art without what paints nothing in it
+/// ([`without_idle`]), takes with the raster effects of `a`. The patterns of those lie about its center.
+/// All of `art` counts when nothing in it paints. The room of a path that a Transform effect copies with
+/// its raster effects holds that of the path alone ([`lone_path_room`]), so the patterns lie on the copies
+/// as on the path.
 pub(super) fn art_room(symbols: &SymbolBoxes, a: &Node, art: &Node, shown: &Node) -> Option<Rect> {
     let room = cull_bounds(symbols, shown).or_else(|| cull_bounds(symbols, art))?;
     Some(lone_path_room(a, art).map_or(room, |alone| room.union(alone)))
@@ -67,12 +78,13 @@ fn lone_path_room(a: &Node, art: &Node) -> Option<Rect> {
 /// The box of what `art` paints, as far as its clips show it, with type measured by its letters, strokes
 /// by the spikes and corners they draw, and brush art as it is made.
 pub(super) fn painted_box(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
-    let plain = crate::brush_fx::without_brush_art(|| box_in_clips(&symbols.unmeasured(), art));
+    let plain = crate::brush_fx::without_brush_art(|| tight_bounds_each(&symbols.unmeasured(), |measure| box_in_clips(measure, art)));
     union_opt(plain, brush_art_bounds_before_raster(symbols, art))
 }
 
-/// [`tight_bounds`] of `n`, with the members of the clips in it as far as those show them.
-fn box_in_clips(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// The box that `measure` ([`tight_bounds_each`]) gives for `n`, with each member of the clips in it as far
+/// as those show it.
+fn box_in_clips(measure: &dyn Fn(&Node) -> Option<Rect>, n: &Node) -> Option<Rect> {
     let _mode = enter_layer(n);
     let plain = is_container(n)
         && !has_object_fx(n)
@@ -81,18 +93,18 @@ fn box_in_clips(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         && n.extras().shaper.is_none()
         && n.extras().trace.is_none()
         // Outline view draws the members of a clip whole.
-        && !LayerMode::now().is_some_and(|m| m.outline);
+        && !draws_in_outline();
     if !plain {
-        return tight_bounds(symbols, n);
+        return measure(n);
     }
     let clip = n.clipping_path_index();
     let members = n.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip);
-    let painted = members.fold(None, |acc, (_, c)| union_opt(acc, box_in_clips(symbols, c)));
-    let Some(path) = n.clipping_path() else { return painted };
+    let boxes = members.filter_map(|(_, c)| box_in_clips(measure, c));
+    let Some(path) = n.clipping_path() else { return boxes.reduce(|a, b| a.union(b)) };
+    let shown = effects::measuring_effects(|| clip_region_box(path))
+        .and_then(|region| boxes.map(|b| b.intersect(region)).filter(|b| b.area() > 0.0).reduce(|a, b| a.union(b)));
     let paint = if path.visible { path.clip_paint() } else { Default::default() };
-    let own = [paint.background, paint.fill, paint.stroke];
-    let painted = own.iter().flatten().fold(painted, |acc, part| union_opt(acc, tight_bounds(symbols, part)));
-    Some(tight_bounds(symbols, n)?.intersect(painted?))
+    [paint.background, paint.fill, paint.stroke].iter().flatten().fold(shown, |acc, part| union_opt(acc, measure(part)))
 }
 
 /// Where the effects `chain` can paint over content that reaches `reach`: each one spreads what the ones
