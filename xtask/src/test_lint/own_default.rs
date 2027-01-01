@@ -511,7 +511,7 @@ fn of_structs(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let mut hits = vec![];
     for (of, fields) in code.structs() {
         for Field { name, read, given, at, .. } in fields.into_iter().filter(|field| !field.has_comment) {
-            let note = format!("JSON without `{name}` gives {read}, and the `Default` of `{of}` gives {given}");
+            let note = format!("JSON without `{name}` gives {read}, and the field gets {given} from the `Default` of `{of}`");
             hits.push(file.hit(at, Rule::OwnDefault, "", note));
         }
     }
@@ -792,6 +792,15 @@ mod tests {
         assert_eq!(counted(&STRUCT.replace("version: NEWEST", "version: 0")), [(TESTS.to_owned(), 3)], "the two were equal");
         assert_eq!(counted(STRUCT), [], "they differed before");
         assert_eq!(counted(&STRUCT.replace("NEWEST: u32 = 3", "NEWEST: u32 = 4")), [], "both values differed from the JSON default");
+    }
+
+    #[test]
+    fn an_unchanged_field_does_not_count_when_the_text_of_its_default_changes() {
+        let before = with("#[serde(default)]", "String", "\"`a`\".into()", "").replace(COMMENT, "");
+        let after = with("#[serde(default)]", "String", "\"`b`\".into()", "").replace(COMMENT, "");
+        assert_eq!(hits_in(&[(PREFS, &after)]).len(), 1);
+        let counted = since(&[(PREFS, &before)], &[(PREFS, &after)]);
+        assert_eq!(counted.into_iter().filter(|(.., rule)| *rule == "own-default").count(), 0);
     }
 
     #[test]

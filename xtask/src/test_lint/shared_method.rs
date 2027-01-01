@@ -701,7 +701,7 @@ const ROWS: &[Row] = &[
         older: &[],
     },
     Row {
-        calls: &[".any_dialog_open()"],
+        calls: &[".any_dialog_open()", "vectorcraft_ui_egui::VectorcraftApp::any_dialog_open"],
         within: &["crates/ui-egui/src/"],
         tests: false,
         instead: "`VectorcraftApp::dialog_has_keys()`",
@@ -2010,6 +2010,9 @@ mod tests {
         };
         let waits = "impl VectorcraftApp {\n    fn offers(&self) -> bool {\n        !self.any_dialog_open()\n    }\n}\nfn steps(app: &VectorcraftApp) -> bool {\n    app.dialog_has_keys()\n        || app\n            .any_dialog_open()\n}\n";
         assert_eq!(told("crates/ui-egui/src/recovery.rs", waits), [(3, ".any_dialog_open()"), (9, ".any_dialog_open()")]);
+        let callback = "use crate::VectorcraftApp;\n\n\
+                        fn waits(app: Option<&VectorcraftApp>) -> bool {\n    app.is_some_and(VectorcraftApp::any_dialog_open)\n}\n";
+        assert_eq!(told("crates/ui-egui/src/recovery.rs", callback), [(4, "vectorcraft_ui_egui::VectorcraftApp::any_dialog_open")]);
         let kept = "impl CanvasTool for SessionTool<'_> {\n    fn release(&mut self) {\n        let _ = self.app().any_dialog_open();\n    }\n    fn press(&mut self) {\n        let _ = self.app().any_dialog_open();\n    }\n}\n";
         assert_eq!(told("crates/ui-egui/src/canvas/tool_adapter.rs", kept), [(6, ".any_dialog_open()")]);
         let other = "impl VectorcraftApp {\n    pub(crate) fn any_dialog_open(&self) -> bool {\n        self.dialog_open(OpenFilter::Modal, true, false) || self.asking_dialog_open()\n    }\n}\n";

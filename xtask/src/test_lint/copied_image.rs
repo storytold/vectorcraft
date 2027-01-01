@@ -305,6 +305,7 @@ impl Body<'_> {
             _ if MAKES.contains(&name) => Some(Kind::Image),
             "resize" | "thumbnail" => matches!(self.kind(of)?, Kind::Image | Kind::Shown).then_some(Kind::Image),
             _ if KEEPS.contains(&name) => self.kind(of).filter(|kind| matches!(kind, Kind::Maybe(_))),
+            "as_ref" | "as_deref" | "as_mut" => self.kind(of).map(Kind::shown),
             _ if OPENS.contains(&name) => self.kind(of)?.inside(),
             "and_then" => self.given(arguments),
             "map" => self.given(arguments).map(Kind::maybe),
@@ -579,6 +580,7 @@ mod tests {
             ("    let view = &mine;\n    keep(view.resize(w, h, filter).to_rgba8(), view)", vec![2]),
             ("    match shown {\n        _ if small => None,\n        other => keep(other.thumbnail(w, h).to_rgba8()),\n    }", vec![3]),
             ("    match &image::open(path) {\n        Ok(img) => keep(img.thumbnail(w, h).to_rgba8()),\n        _ => None,\n    }", vec![2]),
+            ("    let img = image::open(path);\n    keep(img.as_ref().ok()?.thumbnail(w, h).to_rgba8(), &img)", vec![2]),
             (
                 "    let pair: &'a mut (DynamicImage, Name) = page.pair();\n    let (img, _) = pair;\n    keep(img.thumbnail(w, h).to_rgba8())",
                 vec![3],
@@ -683,6 +685,7 @@ mod tests {
             "    match &image::open(path) {\n        Ok(img) => keep(img.to_rgba8()),\n        _ => None,\n    }",
             "    let pair: &(DynamicImage, Name) = page.pair();\n    let (img, _) = pair;\n    keep(img.to_rgba8())",
             "    let img = image::open(path);\n    img.as_ref().ok().map(|img| img.to_rgba8())",
+            "    let img = image::open(path);\n    keep(img.as_ref().ok()?.to_rgba8(), &img)",
             "    image::open(path).ok().inspect(|img| keep(img.to_rgba8()))",
             // A field, and a value of another type.
             "    keep(page.image.to_rgba8())",

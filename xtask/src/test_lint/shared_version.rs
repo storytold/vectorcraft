@@ -12,10 +12,10 @@
 //! `VERSION` of that crate, not counting the functions inside it. Another function or constant with one of these
 //! names does not exempt it.
 //!
-//! The rule does not follow a file that one function reads and gives to another one that compares the version. It
-//! does not tell which of several files a comparison is about, or what the code does with the result. It does not
-//! find a shared item that comes through a `*` import, and it takes `check_version` and `VERSION` from any such
-//! import for the items of `crates/format`.
+//! The rule does not follow a file that one function reads and gives to another one that compares the version.
+//! It does not tell which of several files a comparison is about, in which builds the comparison runs, or what
+//! the code does with the result. It does not find a shared item that comes through a `*` import, and it takes
+//! `check_version` and `VERSION` from any such import for the items of `crates/format`.
 
 use std::collections::BTreeSet;
 
@@ -23,8 +23,8 @@ use super::flow::{Callable, Span, binder, callables, path_start};
 use super::loops::shipped;
 use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
-    File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish, skip_ws, statement_end,
-    use_leaves, words,
+    File, Hit, Rule, block_close, contains, declaration_block, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish,
+    skip_ws, statement_end, use_leaves, words,
 };
 
 /// The crate that reads the native file for several apps.
@@ -84,42 +84,46 @@ pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
     import.map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
 }
 
-/// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method
-/// and the imports themselves are left out.
+/// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method,
+/// a declaration and the imports themselves are left out.
 fn uses(file: &str, m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
     let is_item = |path: &str| path.rsplit("::").next() == Some(item);
     let names: BTreeSet<&str> = named.iter().filter(|import| is_item(&import.path)).map(|import| import.name.as_str()).chain([item]).collect();
     let mut found = vec![];
     for name in names {
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            if follows_dot(m, at) || in_use(m, at) {
+            if follows_dot(m, at) || in_use(m, at) || is_declaration(m, at) {
                 continue;
             }
             let end = at + name.len();
             let path = full_path(m, named, (at, end));
             if is_item(&path) {
                 let shared = path.strip_prefix(SHARED).and_then(|rest| rest.strip_prefix("::")) == Some(item);
-                found.push(Use { at, end, shared, app: is_app(file, m, &path) });
+                found.push(Use { at, end, shared, app: is_app(file, m, &path, at) });
             }
         }
     }
     found
 }
 
-/// Whether the path, as [`full_path`] gives it, can lead to an item of [`APP_FILE`] in the masked code of `file`. A name
-/// without a path comes from the file itself when that declares it, and otherwise from a `*` import.
-fn is_app(file: &str, m: &[u8], path: &str) -> bool {
-    let Some((module, _)) = path.rsplit_once("::") else { return file == APP_FILE || !declares(m, path) };
-    let from_root = module.split("::").all(|name| matches!(name, "crate" | "self" | "super"));
+/// Whether the path from [`full_path`] can refer to an item of [`APP_FILE`] at `at` in `file`. A name alone or after
+/// `self::` can come from a `*` import when no declaration of it is in scope there.
+fn is_app(file: &str, m: &[u8], path: &str, at: usize) -> bool {
+    let path = path.strip_prefix("self::").unwrap_or(path);
+    let Some((module, _)) = path.rsplit_once("::") else { return file == APP_FILE || !declares(m, path, at) };
+    let from_root = module.split("::").all(|name| matches!(name, "crate" | "super"));
     module == APP || from_root && file.starts_with("crates/format/")
 }
 
-/// Whether the masked code declares a function or a constant of this name.
-fn declares(m: &[u8], name: &str) -> bool {
-    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|at| {
-        let head = m[..at].trim_ascii_end();
-        ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word))
-    })
+/// Whether the masked code declares a function, a constant or a static of this name whose scope holds `at`.
+fn declares(m: &[u8], name: &str, at: usize) -> bool {
+    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|own| is_declaration(m, own) && declaration_block(m, own, at).is_some())
+}
+
+/// Whether the name at `at` is that of a function, a constant or a static that the code declares there.
+fn is_declaration(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word))
 }
 
 /// Whether the name at `at` is a field or a method: `f.version`, and not the end of a range (`1..VERSION`).
@@ -129,11 +133,17 @@ pub(super) fn follows_dot(m: &[u8], at: usize) -> bool {
 }
 
 /// Whether the code compares a value with the item: `version > VERSION`, `(1..=VERSION).contains(&version)`, or a pattern.
+/// A shift compares nothing: `VERSION << 8`, `tag <<= VERSION`.
 fn is_compared(m: &[u8], of: &Use) -> bool {
     let head = m[..path_start(m, of.at)].trim_ascii_end();
+    let tail = &m[skip_ws(m, of.end)..];
+    let operator = head.strip_suffix(b"=").unwrap_or(head);
+    if operator.ends_with(b"<<") || operator.ends_with(b">>") || tail.starts_with(b"<<") || tail.starts_with(b">>") {
+        return false;
+    }
     let arrow = head.ends_with(b"=>");
     let before = head.ends_with(b"<") || head.ends_with(b">") && !arrow || matches!(head, [.., b'=' | b'!' | b'<' | b'>' | b'.', b'=']);
-    before || matches!(&m[skip_ws(m, of.end)..], [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
+    before || matches!(tail, [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
 }
 
 /// Whether the type whose name ends at `end` reads a file there: `Contents::<Document>::read(json)`.
@@ -320,6 +330,9 @@ mod tests {
             (root, own_check, check, false),
             // An item that can come through a `*` import.
             (pages, "use super::*;", check, false),
+            (pages, "use super::*; impl Head { fn check_version(&self) -> bool { self.strict } }", check, false),
+            (pages, "use super::*; fn first() -> u32 { const VERSION: u32 = 3; VERSION }", newer, false),
+            (pages, "use super::*;", "if f.version > self::VERSION { return Err(Error::Version); }", false),
             (plugin, "use vectorcraft_format::*;", newer, false),
             // Another item with the name.
             (plugin, "use crate::settings::check_version;", check, true),
@@ -328,6 +341,7 @@ mod tests {
             (plugin, "", "other_format::check_version(f.version)?;", true),
             (plugin, own_check, check, true),
             (plugin, own_version, newer, true),
+            (pages, own_version, "if f.version > self::VERSION { return Err(Error::Version); }", true),
             (pages, "", "let check_version = |version: u32| version > 0;\n    check_version(f.version);", true),
         ] {
             let src = format!(
@@ -361,7 +375,11 @@ mod tests {
         for (imports, line) in [
             // The version that the app writes.
             ("use crate::VERSION;", "    let written = Head { version: VERSION };\n"),
+            ("use crate::VERSION;", "    let tag = VERSION << 8 | 1;\n"),
+            ("use crate::VERSION;", "    let tag = 1 << VERSION;\n"),
+            ("use crate::VERSION;", "    tag <<= VERSION;\n"),
             ("use crate::base64_decode;", "    use crate::check_version;\n"),
+            ("use crate::base64_decode;", "    impl Head { fn check_version(&self) -> bool { self.strict } }\n"),
             ("use crate::check_version;", "    let checked = check_version;\n"),
             ("use crate::base64_decode;", "    let other = Head::of(json).check_version();\n"),
             ("use crate::VERSION;", "    fn newer(version: u32) -> bool { check_version(version).is_err() || version > VERSION }\n"),

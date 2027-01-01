@@ -1509,8 +1509,8 @@ impl Rule {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
             Rule::SharedVersion => {
-                "also call `check_version` of crates/format, or compare with the `VERSION` of that crate: the shared crate can accept a later version \
-                 than VectorCraft opens. If nothing opens the file, say so in an allow comment"
+                "also call `check_version` in crates/format, or compare with `vectorcraft_format::VERSION` in another crate: the shared crate \
+                 can accept a later version than VectorCraft opens. If nothing opens the file, say so in an allow comment"
             }
             Rule::OwnDefault => {
                 "a field with its own `#[serde(default)]` does not take the `Default` of its struct when the JSON lacks it. In a test, name the field \
