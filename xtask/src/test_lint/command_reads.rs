@@ -1440,6 +1440,7 @@ mod tests {
             ),
             // Which of the two it is depends on the build.
             "#[cfg(unix)]\nuse super::size::set as put;\n#[cfg(windows)]\nuse super::color::set as put;\nfn run(p: &Value) { put(p); }".to_owned(),
+            "#[cfg(unix)]\nuse super::size::set as put;\n#[cfg(windows)]\nuse super::color::*;\nfn run(p: &Value) { put(p); }".to_owned(),
             // A local and a parameter with the name.
             "use super::size::set as put;\nfn run(p: &Value) { let put: fn(&Value) = log; put(p); }".to_owned(),
             "use super::size::set as put;\nfn run(p: &Value) { each(p, log); }\nfn each(p: &Value, put: impl Fn(&Value)) { put(p); }".to_owned(),
