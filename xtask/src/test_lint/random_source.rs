@@ -496,28 +496,27 @@ impl<'a> Timed<'a> {
     fn error_is_timed(&self, span: Span) -> bool {
         count_followed();
         let m = self.m;
-        // What the code gives, or a closure when it is called.
-        let value = |span: Span| {
-            let (from, to) = unborrowed(m, (closure_body(m, span).unwrap_or(span.0), span.1));
-            block_tail(m, from, to)
-        };
-        let span = value(span);
+        let (from, to) = unborrowed(m, span);
+        let span = block_tail(m, from, to);
         let Some(at) = last_method(m, span) else {
             return self.local(&m[span.0..span.1], span.0).map_or_else(|| self.reads(span), |local| local.error);
         };
         let (from, to) = name_at(m, at);
         let argument = arguments(m, at).first().copied().unwrap_or((to, to));
+        let gives = |reads: &dyn Fn(Span) -> bool| given(m, argument).into_iter().any(reads);
+        let gives_clock = || gives(&|span| self.reads(span));
+        let gives_error = || gives(&|span| self.error_reads(span));
         let keeps = || self.error_reads(receiver(m, at));
         // `map_err(mix)` gives the error to a function.
         let to_function = closure_body(m, argument).is_none();
         match &m[from..to] {
             // An `Option` has no error.
             b"ok" => false,
-            b"ok_or" | b"ok_or_else" => self.reads(value(argument)),
-            b"map_err" => self.reads(value(argument)) || to_function && keeps(),
-            b"or" => self.error_reads(argument),
-            b"or_else" => self.error_reads(argument) || to_function && keeps(),
-            b"and" | b"and_then" => keeps() || self.error_reads(argument),
+            b"ok_or" | b"ok_or_else" => gives_clock(),
+            b"map_err" => gives_clock() || to_function && keeps(),
+            b"or" => gives_error(),
+            b"or_else" => gives_error() || to_function && keeps(),
+            b"and" | b"and_then" => keeps() || gives_error(),
             // The value can be a `Result` of its own, whose error this gives too.
             b"flatten" | b"transpose" => keeps() || self.reads(span),
             name if PASSES.iter().any(|own| own.as_bytes() == name) => keeps(),
@@ -539,6 +538,15 @@ fn passed_to(m: &[u8], pipe: usize, index: usize) -> Option<Source> {
     let is_first = arguments(m, at).first().is_some_and(|&(_, end)| pipe < end);
     let part = if one_of(ERRORS) || is_first && one_of(&["map_or_else"]) { Part::Error } else { Part::Value };
     Some((part, receiver(m, at)))
+}
+
+/// The values that the argument in `span` can give: the one that it ends with and, for a closure, those of each `return`.
+fn given(m: &[u8], span: Span) -> Vec<Span> {
+    let body = closure_body(m, span);
+    let (from, to) = unborrowed(m, (body.unwrap_or(span.0), span.1));
+    let returns = if body.is_some() { words(m, b"return", from, to) } else { vec![] };
+    let returned = returns.into_iter().map(|at| at + "return".len()).map(|from| (from, value_end(m, from, b"")));
+    std::iter::once(block_tail(m, from, to)).chain(returned).collect()
 }
 
 /// The method whose arguments start at the bracket at `open`.
@@ -1249,6 +1257,8 @@ mod tests {
             ("SystemTime::now().elapsed().map(|_| Ok(0)).flatten()", true),
             ("SystemTime::now().elapsed().map_err(mix)", true),
             ("SystemTime::now().elapsed().or_else(mix)", true),
+            ("SystemTime::now().elapsed().map_err(|e| { if late { return e.duration(); } Duration::ZERO })", true),
+            ("SystemTime::now().elapsed().or_else(|e| { if late { return Err(e); } Ok(0) })", true),
             ("row.time.and(SystemTime::now().elapsed())", true),
             ("row.time.or(SystemTime::now().elapsed())", true),
             ("row.time.ok_or(std::process::id())", true),

@@ -575,18 +575,28 @@ impl Engine {
         if (0..self.codes.len()).any(is_named) { is_named(its_code) } else { self.is_near(path, Some(code), its_code) }
     }
 
-    /// Whether an import that `path` at `at` in `code` gets its first name from leads to the file of `its_code`: to `size.rs`
-    /// for `fit` after `use super::size::*;`, and for `dims::fit` after `use super::size as dims;`.
+    /// Whether the import that `path` at `at` in `code` gets its first name from leads to the file of `its_code`: to
+    /// `size.rs` for `fit` after `use super::size::*;`, and for `dims::fit` after `use super::size as dims;`. An import in
+    /// a block comes before those around it, and one that gives the name before one of all items.
     fn is_imported_from(&self, path: &str, (code, at): (usize, usize), its_code: usize) -> bool {
         let Some((m, imports)) = self.imports_of(code) else { return false };
         let place = self.place(code, at);
         let root = path.split("::").next().unwrap_or_default();
-        let full = |(given, name, _): (String, String, usize)| match given.strip_suffix('*') {
-            Some(module) => Some(format!("{module}{path}")),
-            None => (name == root).then(|| format!("{given}{}", &path[root.len()..])),
-        };
-        let reaching = imports.own.iter().filter(|import| import.reaches(place));
-        reaching.flat_map(|import| leaves(m, import.path, "")).filter_map(full).any(|full| self.is_module_of(&full, code, its_code))
+        let mut found: Vec<((usize, bool), String)> = vec![];
+        for import in imports.own.iter().filter(|import| import.reaches(place)) {
+            let block = place.map_or(0, |_| import.scope.0);
+            for (given, name, _) in leaves(m, import.path, "") {
+                if let Some(module) = given.strip_suffix('*') {
+                    found.push(((block, false), format!("{module}{path}")));
+                } else if name == root {
+                    found.push(((block, true), format!("{given}{}", &path[root.len()..])));
+                }
+            }
+        }
+        let nearest = found.iter().map(|(rank, _)| *rank).max();
+        let mut leads = found.iter().filter(|(rank, _)| Some(*rank) == nearest).map(|(_, full)| self.is_module_of(full, code, its_code));
+        // Two imports can give a name in different builds. Of several imports of all items, one has the function.
+        if nearest.is_some_and(|(_, gives_name)| gives_name) { leads.all(|leads| leads) } else { leads.any(|leads| leads) }
     }
 
     /// The functions with the last name of `path`.
@@ -1545,8 +1555,15 @@ mod tests {
         }
         // The module that the import names has the function, whatever another module calls `fit`.
         let elsewhere = ("crates/engine/src/cmd/b.rs", "pub(super) use super::color::set as fit;");
-        for code in ["use super::size::*;\nfn run(p: &Value) { fit(p); }", "use super::size as dims;\nfn run(p: &Value) { dims::fit(p); }"] {
-            assert_eq!(keys_of_run(code, &[elsewhere]), ["height"], "{code}");
+        for (code, read) in [
+            ("use super::size::*;\nfn run(p: &Value) { fit(p); }", &["height"][..]),
+            ("use super::color::*;\nuse super::size::*;\nfn run(p: &Value) { fit(p); }", &["height"]),
+            ("use super::size as dims;\nfn run(p: &Value) { dims::fit(p); }", &["height"]),
+            ("use super::b as dims;\nfn run(p: &Value) { use super::size as dims; dims::fit(p); }", &["height"]),
+            ("use super::size as dims;\nfn run(p: &Value) { use super::b as dims; dims::fit(p); }", &[]),
+            ("#[cfg(unix)]\nuse super::size as dims;\n#[cfg(windows)]\nuse super::b as dims;\nfn run(p: &Value) { dims::fit(p); }", &[]),
+        ] {
+            assert_eq!(keys_of_run(code, &[elsewhere]), read, "{code}");
         }
     }
 
