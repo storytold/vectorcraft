@@ -3276,7 +3276,7 @@ impl Nested<'_> {
                     match (around, clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
-                        (Some(placement), Some((k, path))) if i != k => match self.clip_held(new, path, placement, ours) {
+                        (Some(placement), Some((k, _))) if i != k => match self.clip_held(new, placement, ours) {
                             (object, Some(placement)) => {
                                 clip_geometry = Some((k, placement, None));
                                 slots.push((i, object));
@@ -3301,8 +3301,8 @@ impl Nested<'_> {
                     (ClipTo::Keep, _) => slots.push((i, new)),
                     // Clip to Bounding Box's own clip group takes the rectangle; a clip group the
                     // user made is never reshaped ([`Nested::clip_held`], as [`reclip`] in the layers).
-                    (ClipTo::Path(clip), Some((k, path))) if i != k => {
-                        let (object, geometry) = self.clip_held(new, path, clip, ours);
+                    (ClipTo::Path(clip), Some((k, _))) if i != k => {
+                        let (object, geometry) = self.clip_held(new, clip, ours);
                         clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
                         slots.push((i, object));
                     }
@@ -3335,9 +3335,9 @@ impl Nested<'_> {
                         declipped = Some(new);
                         (around, mark) = (Some(placement), Some(false));
                     }
-                    (ClipTo::BothInside { file, placement }, Some((k, path))) if i != k => {
+                    (ClipTo::BothInside { file, placement }, Some((k, _))) if i != k => {
                         let group = Arc::new(self.clip_group(new, file, false));
-                        let (object, geometry) = self.clip_held(group, path, placement, ours);
+                        let (object, geometry) = self.clip_held(group, placement, ours);
                         clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
                         slots.push((i, object));
                     }
@@ -3405,17 +3405,12 @@ impl Nested<'_> {
         Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true))
     }
 
-    /// The object a clip group holding just `object`, with clipping path `path`, holds when Placement
-    /// Options clip `object` to `placement`, and the geometry its clipping path takes, if it changes:
-    /// Clip to Bounding Box's own clip group (`ours`) takes `placement`; a clip group the user made is
-    /// never reshaped: one already clipping to that rectangle is kept, inside any other `object` gets
-    /// a clip group of its own.
-    fn clip_held(&mut self, object: Arc<Node>, path: &Node, placement: PathData, ours: bool) -> (Arc<Node>, Option<PathData>) {
-        if ours {
-            return (object, Some(placement));
-        }
-        let same = matches!(&path.kind, NodeKind::Path { path: p, .. } if same_rectangle(p, &placement));
-        (if same { object } else { Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true)) }, None)
+    /// The object a clip group holding just `object` holds when Placement Options clip `object` to
+    /// `placement`, and the geometry its clipping path takes, if it changes: Clip to Bounding Box's own
+    /// clip group (`ours`) takes `placement`; a clip group the user made is never reshaped, and `object`
+    /// gets a clip group of its own inside it, as [`clip_image_to`] does in the layers.
+    fn clip_held(&mut self, object: Arc<Node>, placement: PathData, ours: bool) -> (Arc<Node>, Option<PathData>) {
+        if ours { (object, Some(placement)) } else { (Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true)), None) }
     }
 
     /// A clip group of `object` clipped to `clip` under its fill rule, as [`new_clip_group`] makes
@@ -3859,9 +3854,9 @@ fn own_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId)> {
 /// changed.
 ///
 /// - With a rectangle: the clip group Clip to Bounding Box made around it takes that rectangle;
-///   a clip group the user made is never reshaped: one already clipping it to that rectangle is
-///   kept, and inside any other (a mask the user drew, a crop) the art gets a clip group of its
-///   own, so both clip it.
+///   a clip group the user made (a mask, a crop) is never reshaped: the art gets a clip group of
+///   its own inside it, so both clip it. That holds for one with the same rectangle too, so that
+///   later options find the rectangle they place the art in ([`clip_frame`]).
 /// - Without Clip, each clip group Clip to Bounding Box made around it lets the art go, also once the two were
 ///   sheared, when a later rectangle went into a clip group inside the slanted one; the user's stay.
 fn reclip(d: &mut Document, id: NodeId, to: Option<Clip>, clip: bool) -> Result<bool> {
@@ -3881,8 +3876,7 @@ fn reclip(d: &mut Document, id: NodeId, to: Option<Clip>, clip: bool) -> Result<
 /// Clip art `id` of `d` (an object, or the clip group a DCS file's clipping path draws one
 /// through) to `rect`, Placement Options' clip → whether its clip changed: the clip group Clip to
 /// Bounding Box made around it ([`own_placement_clip`]) takes `rect`; a clip group the user made is
-/// never reshaped: one already clipping it to `rect` is kept, and inside any other the art gets a
-/// clip group of its own ([`wrap_in_clip`]).
+/// never reshaped: the art gets a clip group of its own inside it ([`wrap_in_clip`]).
 fn clip_image_to(d: &mut Document, id: NodeId, rect: PathData) -> Result<bool> {
     let path_of = |d: &Document, c: NodeId| match d.node(c).map(|n| &n.kind) {
         Some(NodeKind::Path { path, .. }) => Some(path.clone()),
@@ -3896,9 +3890,6 @@ fn clip_image_to(d: &mut Document, id: NodeId, rect: PathData) -> Result<bool> {
             *path = rect;
         }
         return Ok(true);
-    }
-    if own_clip(d, id).and_then(|(_, c)| path_of(d, c)).is_some_and(|p| same_rectangle(&p, &rect)) {
-        return Ok(false);
     }
     wrap_in_clip(d, id, rect)?;
     Ok(true)
@@ -8659,6 +8650,7 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join(" "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }
@@ -8708,7 +8700,7 @@ fn apply_placement(d: &mut Document, ids: &[NodeId], within: &[Option<Clip>]) ->
         let keep = waits || empty || matches!(o.preserve, Preserve::Bounds | Preserve::Transforms);
         let within_i = within.get(i).copied().flatten();
         let (placed, to) = if keep { (xf, None) } else { placed_xf(xf, size, pt, size, pt, o, within_i) };
-        let moved = xf.as_coeffs().iter().zip(placed.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-9 * (1.0 + a.abs()));
+        let moved = corners_move(xf, placed, size);
         // With the clipping path its file draws it through, the art is their clip group.
         let file_group = file_clip_group(d, *id);
         let file_path = match d.node(*id).map(|n| &n.kind) {
@@ -8734,6 +8726,17 @@ fn apply_placement(d: &mut Document, ids: &[NodeId], within: &[Option<Clip>]) ->
         }
     }
     Ok((applied, previewing))
+}
+
+/// Whether a corner of art of `size` placed with `xf` moves when it is placed with `placed` instead: by more
+/// than a billionth of its size (and the precision of where it is), however far from the origin.
+fn corners_move(xf: Affine, placed: Affine, size: (f64, f64)) -> bool {
+    let corners = |xf: Affine| [(0.0, 0.0), (size.0, 0.0), (0.0, size.1), size].map(|c| xf * Point::from(c));
+    let (old, new) = (corners(xf), corners(placed));
+    let extent = old.iter().fold(0.0_f64, |m, c| m.max(c.distance(old[0])));
+    let far = old.iter().chain(&new).fold(0.0_f64, |m, c| m.max(c.x.abs()).max(c.y.abs()));
+    let tol = 1e-9 * extent + 64.0 * f64::EPSILON * far;
+    old.iter().zip(new).any(|(a, b)| (a.x - b.x).abs() > tol || (a.y - b.y).abs() > tol)
 }
 
 /// Whether path `p` is the rectangle `rect` (four corners with no handles), from any corner and in

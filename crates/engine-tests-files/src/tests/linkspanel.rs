@@ -1405,9 +1405,8 @@ fn a_distorted_image_keeps_its_corners() {
     assert!(s.doc().unwrap().doc.node(id).unwrap().is_distorted_image());
 }
 
-/// An image already inside a clip group isn't reshaped: a mask the user drew stays as drawn and
-/// the image gets a clip group of its own inside it; one already clipped to the rectangle is kept;
-/// without Clip, the mask is left alone.
+/// A clip group the image is already in isn't reshaped: a mask the user drew stays as drawn and
+/// the image gets a clip group of its own inside it; without Clip, the mask is left alone.
 #[test]
 fn an_existing_clip_group_is_not_reshaped() {
     let (mut s, id, _d) = squeezed("apply-mask");
@@ -1460,8 +1459,9 @@ fn placement_options_apply_to_a_placed_document() {
     assert_eq!((b, r["applied"].clone()), ([150.0, 125.0, 250.0, 175.0], json!([id.0])));
 }
 
-/// A clip group whose clipping path is already the rectangle of the image's bounds clips it as
-/// Clip to Bounding Box would: it is kept, with no second clip group inside it.
+/// A clip group of the user's whose clipping path is already the rectangle of the image's bounds is kept, and the
+/// image gets one of its own inside it, as in any other: a new alignment then moves the image in that rectangle.
+/// Clip off takes the image's own away again. So does a relink in a symbol.
 #[test]
 fn a_clip_to_the_images_own_bounds_is_kept() {
     let (mut s, id, _d) = squeezed("apply-own-clip");
@@ -1469,7 +1469,79 @@ fn a_clip_to_the_images_own_bounds_is_kept() {
     let outer = NodeId(run(&mut s, "object.clippingMask.make", json!({"ids": [r["id"], id.0]}))["id"].as_u64().unwrap());
     let (r, b) = apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
     assert_eq!((b, r["applied"].clone()), ([-100.0, 0.0, 500.0, 300.0], json!([id.0])), "moved");
-    assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(outer), "already clipped to its bounds");
+    let inner = clip_group_of(&s, id);
+    assert_ne!(inner, outer, "a clip group of its own");
+    assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(outer), "inside the user's");
+    let (r, b) = apply(&mut s, id, json!({"align": "topLeft"}));
+    assert_eq!((b, r["applied"].clone()), ([50.0, 0.0, 650.0, 300.0], json!([id.0])), "aligned in the rectangle");
+    assert_eq!(clip_group_of(&s, id), inner);
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(outer), "the user's clip group stays");
+
+    // Filled by a relink in a symbol, then relinked with another alignment. A symbol holds its art scaled into a box
+    // of 20 pt.
+    let (mut s, id, d) = squeezed("nested-own-clip");
+    let r = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 0, "width": 300, "height": 300}));
+    let outer = run(&mut s, "object.clippingMask.make", json!({"ids": [r["id"], id.0]}))["id"].clone();
+    run(&mut s, "symbol.new", json!({"ids": [outer], "name": "Masked"}));
+    let inner = linked_in_symbol(&s);
+    let placed = |s: &Session| {
+        let (mut groups, mut at) = (0, None);
+        s.doc().unwrap().doc.symbols[0].art.walk(&mut |n: &vectorcraft_doc::Node| {
+            groups += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+            if let NodeKind::Image(im) = &n.kind {
+                at = Some(im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height))));
+            }
+        });
+        (groups, corners(at.expect("an image")))
+    };
+    let (_, [x, y, ..]) = placed(&s);
+    for (name, align, left) in [("wide.png", "center", -10.0), ("wider.png", "topLeft", 0.0)] {
+        write(&d.file(name), &png(600, 300, BLUE));
+        run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "preserve": "fill", "align": align, "clip": true}));
+        run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file(name)}));
+        assert_eq!(placed(&s), (2, [x + left, y, x + left + 40.0, y + 20.0]), "{align}");
+    }
+}
+
+/// A small move counts far from the origin too: an image that overflows its clip by half a point moves by it there.
+#[test]
+fn a_new_alignment_moves_an_image_far_from_the_origin() {
+    const FAR: f64 = 900_000_000.0;
+    let (mut s, id, _d) = squeezed("apply-far-align");
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
+    s.edit("t", |d, _| {
+        if let Some(NodeKind::Image(im)) = d.node_mut(id).map(|n| &mut n.kind) {
+            im.xf = craft_geom::Affine::new([599.5 / 600.0, 0.0, 0.0, 1.0, FAR, 0.0]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (_, b) = apply(&mut s, id, json!({"preserve": "fill", "align": "left", "clip": true}));
+    assert_eq!(b, [FAR, 0.0, FAR + 600.0, 300.0]);
+    let (r, b) = apply(&mut s, id, json!({"align": "right"}));
+    assert_eq!((b, &r["applied"]), ([FAR - 0.5, 0.0, FAR + 599.5, 300.0], &json!([id.0])));
+    // Nothing moves once it is there.
+    let (r, _) = apply(&mut s, id, json!({"align": "right"}));
+    assert_eq!(r["applied"], json!([]));
+}
+
+/// Several warnings are joined in `warning` and listed one by one in `warningDetails`, which the status bar translates.
+#[test]
+fn placement_options_list_each_warning() {
+    let (mut s, id, d) = squeezed("apply-warnings");
+    write(&d.file("kept.png"), &png(40, 20, BLUE));
+    let embedded = place_embedded(&mut s, &d.file("kept.png"));
+    let doc_path = d.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    std::fs::remove_file(d.file("photo.png")).unwrap();
+    open(&mut s, &doc_path);
+    let r = run(&mut s, "links.placementOptions", json!({"ids": [id.0, embedded.0], "preserve": "fileDimensions"}));
+    let details = [
+        "Embedded images only keep their Placement Options for when they are relinked.",
+        "File Dimensions needs the linked file. Relink or update it first.",
+    ];
+    assert_eq!((&r["warningDetails"], &r["warning"]), (&json!(details), &json!(details.join(" "))), "{r}");
 }
 
 /// A single-file DCS file whose composite is drawn through a clipping path, the left half of its
