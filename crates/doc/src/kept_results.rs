@@ -115,8 +115,8 @@ pub struct KeptResults<F, R>(Mutex<Kept<F, R>>);
 
 /// Room for more results in a [`KeptResults`], four times as many bytes as usual, until it is dropped.
 /// The results over the usual size go when the next one is made after the last of these was dropped.
-/// [`KeptResults::only_in_room`] makes one that keeps results only while there is a room. All of them go when
-/// the last room is dropped.
+/// [`KeptResults::only_in_room`] makes one that keeps results only while there is a room, up to its own number
+/// of bytes. All of them go when the last room is dropped.
 #[derive(Debug)]
 pub struct Room<'a, F, R>(&'a KeptResults<F, R>);
 
