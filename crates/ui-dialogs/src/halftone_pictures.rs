@@ -94,7 +94,8 @@ impl Pattern {
         *layer.children_mut()? = dots;
         doc.layers = vec![layer.into()];
         let scale = f64::from(width.max(1)) / area.width();
-        let img = vectorcraft_render::Renderer::for_pictures().render_region(&doc, area, scale, false);
+        let opts = vectorcraft_render::RenderOptions::for_region_preview(false);
+        let img = vectorcraft_render::Renderer::for_pictures().render_region_with(&doc, area, scale, &opts);
         let rgba: Vec<u8> = (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).flat_map(|(x, y)| img.pixel(x, y)).collect();
         Some(egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &rgba))
     }
