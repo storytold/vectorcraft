@@ -1968,13 +1968,39 @@ fn put_replacement(
     d: &mut Document,
     id: NodeId,
     template: &Node,
-    mut replacement: Node,
+    replacement: Node,
     densities: &BTreeMap<NodeId, Value>,
     shared_masks: &HashSet<*const Node>,
 ) -> bool {
     // The copy has its densities under its new ids, and not all of them stay in use.
     d.carry_set_densities(template, &replacement, &BTreeMap::new());
     let Some(target) = d.node(id) else { return false };
+    let apart = (!shared_masks.is_empty()).then(|| in_place_of(target, template, replacement.clone(), shared_masks));
+    let mut replacement = in_place_of(target, template, replacement, &HashSet::new());
+    let new_art = *target != replacement;
+    let before = d.set_densities_of(std::slice::from_ref(&replacement));
+    d.carry_set_densities(template, &replacement, densities);
+    // An identical replacement changes nothing: leave the object and the undo history alone instead of counting an update.
+    if !new_art && before == d.set_densities_of(std::slice::from_ref(&replacement)) {
+        return false;
+    }
+    // Any other one leaves the ids and the densities of shared mask art to the other objects that hold it.
+    if let Some(apart) = apart {
+        d.carry_set_densities(&replacement, &replacement, &before);
+        d.carry_set_densities(template, &apart, densities);
+        replacement = apart;
+    }
+    if d.node(id) != Some(&replacement)
+        && let Some(target) = d.node_mut(id)
+    {
+        *target = replacement;
+    }
+    true
+}
+
+/// `replacement`, a copy of `template` with new ids, as it takes the place of `target`: under the ids of its art
+/// ([`reuse_replacement_ids`]), visible and locked as it is.
+fn in_place_of(target: &Node, template: &Node, mut replacement: Node, shared_masks: &HashSet<*const Node>) -> Node {
     let mut copied_ids = HashMap::new();
     let mut source_ids = HashMap::new();
     reuse_replacement_ids(template, &mut replacement, target, shared_masks, &mut copied_ids, &mut source_ids);
@@ -1985,15 +2011,7 @@ fn put_replacement(
     if matches!(template.kind, NodeKind::Text(_)) {
         restore_fitted_links(template, &mut replacement, &source_ids);
     }
-    // An identical replacement changes nothing: leave the object and the undo history alone instead of counting an update.
-    let new_art = *target != replacement;
-    let before = d.set_densities_of(std::slice::from_ref(&replacement));
-    d.carry_set_densities(template, &replacement, densities);
-    let new_densities = before != d.set_densities_of(std::slice::from_ref(&replacement));
-    if new_art && let Some(target) = d.node_mut(id) {
-        *target = replacement;
-    }
-    new_art || new_densities
+    replacement
 }
 
 fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], template_id: u64, cmd: &str) -> Result<SearchReplaceResult> {
@@ -3658,10 +3676,11 @@ mod tests {
     }
 
     /// An object whose opacity mask has the same art as that of a replaced one keeps the ids and the density of
-    /// that art, also when the art of the replaced one has moved since.
+    /// that art, also when the art of the replaced one has moved since. An object that is the same as the template
+    /// keeps its ids too.
     #[test]
     fn shape_replacement_leaves_a_mask_that_another_object_shares() {
-        for moved in [false, true] {
+        for (moved, same) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
             let [template, target, other] = [10, 100, 200]
@@ -3675,7 +3694,7 @@ mod tests {
                         d.node_mut(*id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
                     }
                 }
-                let record = json!({ own.0.to_string(): 2.0, shared.0.to_string(): 9.0 });
+                let record = json!({ own.0.to_string(): 2.0, shared.0.to_string(): if same { 2.0 } else { 9.0 } });
                 d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record);
                 Ok(())
             })
@@ -3690,9 +3709,15 @@ mod tests {
             let value = ConditionValue::ObjectType { value: ObjectKind::Path };
             let path = SearchCondition { field: ConditionField::Type, op: ConditionOp::Is, value };
             let query = SearchQuery { scope: SearchScope::Selection, roots: Some(vec![target.0]), ..joined(vec![path], LogicOp::And) };
+            let steps = s.doc().unwrap().history.undo.len();
             let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
-            assert_eq!(result, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+            assert_eq!(result, SearchReplaceResult { matched: 1, updated: usize::from(!same), skipped: 0 }, "moved: {moved}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + usize::from(!same), "moved: {moved}");
             let copied = mask_art(&s, target).id;
+            if same {
+                assert_eq!(copied, shared, "moved: {moved}: nothing changed");
+                continue;
+            }
             assert!(copied != own && copied != shared, "moved: {moved}: the copy has mask art of its own");
             assert_eq!(mask_art(&s, other).id, shared, "moved: {moved}");
             let densities = &s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY];
