@@ -32447,15 +32447,14 @@ fn a_version_8_brushs_drawn_look_takes_the_tags_it_has_room_for() {
     let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
     let path = version_8_brushed(CALLIGRAPHIC, &look, &[]).replace("%_U\n", "%_U\n%_/Role (group) XT\n%_/Source (original) XT\n");
     let (group, source, after) = (tag("Role", "group"), tag("Source", "original"), tag("Role", "after"));
-    let cases: [(usize, &str, &[(String, String)], bool); _] = [
-        (62, "", &[group.clone(), source], false),
-        (63, "", std::slice::from_ref(&group), true),
-        (64, "", &[], true),
-        (62, "/Role (after) XT\n", &[after.clone(), group.clone()], true),
-        (63, "/Role (after) XT\n", &[after], true),
-        (64, "/Role (after) XT\n", &[], true),
-    ];
-    for (drawn, later, rest, told) in cases {
+    for (drawn, later, rest, told) in [
+        (62, "", vec![group.clone(), source], false),
+        (63, "", vec![group.clone()], true),
+        (64, "", vec![], true),
+        (62, "/Role (after) XT\n", vec![after.clone(), group], true),
+        (63, "/Role (after) XT\n", vec![after], true),
+        (64, "/Role (after) XT\n", vec![], true),
+    ] {
         let what = format!("{drawn} tags, then {later:?}");
         let body = path.replace("U\n(", &format!("U\n{}(", "/Role (drawn) XT\n".repeat(drawn))) + later;
         let r = read_ok(&format!("{def}{}", layer(&body)));
@@ -32463,7 +32462,7 @@ fn a_version_8_brushs_drawn_look_takes_the_tags_it_has_room_for() {
         let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
         assert!(matches!(object.kind, NodeKind::Group { .. }), "{what}: {a:#?}");
         let mut expected = vec![tag("Role", "drawn"); drawn];
-        expected.extend_from_slice(rest);
+        expected.extend(rest);
         assert_eq!(tags(object).1, expected, "{what}");
         assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), told, "{what}: {:?}", r.warnings);
     }
