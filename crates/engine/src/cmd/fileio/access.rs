@@ -930,8 +930,10 @@ fn write_bytes(
         if let Some(there) = there {
             std::fs::write(path, there).map_err(|e| write_error(path, e))?;
         }
-        if matches!(left, Left::Written) {
-            crate::file_access::note_written(std::path::Path::new(path));
+        match left {
+            Left::Unchanged => {}
+            Left::Written => crate::file_access::note_written(std::path::Path::new(path)),
+            Left::Damaged => CUT_SHORT.set(true),
         }
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
@@ -1148,10 +1150,29 @@ fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
     if own { super::own_file::unchanged_at(path, now) } else { Ok(()) }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Whether a write on this thread failed after it had begun to overwrite its file
+    /// ([`vectorcraft_format::overwrite_cut_short`]), for [`noting_cut_short`].
+    static CUT_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `write` and tells whether a write in it failed after it had begun to overwrite its file, which may then
+/// hold neither its old content nor the new one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn noting_cut_short<T>(write: impl FnOnce() -> T) -> (T, bool) {
+    let outer = CUT_SHORT.replace(false);
+    let written = write();
+    (written, CUT_SHORT.replace(outer))
+}
+
 /// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
 /// reason.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_error(path: &str, error: std::io::Error) -> EngineError {
+    if vectorcraft_format::overwrite_cut_short(&error) {
+        CUT_SHORT.set(true);
+    }
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }

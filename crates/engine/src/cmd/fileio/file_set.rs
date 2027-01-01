@@ -21,8 +21,8 @@ use crate::{EngineError, Result, SourceStamp};
 struct Written {
     /// The folders that it made, each one after the folder that holds it.
     folders: Vec<PathBuf>,
-    /// The files that it wrote where there was none, in the version that it wrote.
-    files: Vec<OwnFile>,
+    /// The files that it wrote where there was none, each in the version that it wrote and with its [`identity`].
+    files: Vec<(OwnFile, Option<[u64; 2]>)>,
     /// The paths where it replaced a file.
     replaced: Vec<String>,
 }
@@ -87,15 +87,13 @@ impl FileSet {
     /// Runs `write`, which writes `bytes` to `path` with the writers of this module and says whether it did. Notes what
     /// it left there, also when it failed.
     pub(crate) fn write(&self, path: &str, bytes: &[u8], write: impl FnOnce() -> Result<bool>) -> Result<bool> {
-        let before = version(path);
-        let (written, put) = noting_writes(write);
-        if before.is_none() {
-            if put {
-                self.note_new(path, bytes);
-            }
-        } else if put || written.is_err() && version(path) != before {
+        let new = stamp(path).is_none();
+        let (written, put, cut_short) = noting_writes(write);
+        if !new && (put || cut_short) {
             // A file that the failed write had begun to overwrite does not hold what it held either.
             self.0.borrow_mut().replaced.push(path.to_string());
+        } else if new && put {
+            self.note_new(path, bytes);
         }
         written
     }
@@ -108,7 +106,8 @@ impl FileSet {
             Some(path.to_string())
         };
         let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
-        self.0.borrow_mut().files.extend(file.and_then(|file| OwnFile::just_written(&file, digest)));
+        let noted = file.and_then(|file| Some((OwnFile::just_written(&file, digest)?, identity(&file))));
+        self.0.borrow_mut().files.extend(noted);
     }
 
     /// Whether the command replaced a file.
@@ -127,9 +126,9 @@ impl FileSet {
     /// wrote stays.
     pub(crate) fn undo(&self) {
         let written = self.0.take();
-        for file in written.files.iter().rev() {
+        for (file, id) in written.files.iter().rev() {
             let path = file.path();
-            if crate::file_access::check_write_unrecorded(path).is_ok() && !file.changed() {
+            if crate::file_access::check_write_unrecorded(path).is_ok() && identity(path) == *id && !file.changed() {
                 #[cfg(not(target_arch = "wasm32"))]
                 crate::file_access::forget_name(Path::new(path));
                 let _ = std::fs::remove_file(path);
@@ -164,25 +163,33 @@ impl FileSet {
     }
 }
 
-/// Runs `write` and tells whether a writer of this module put a file in place, also when it failed after that.
+/// Runs `write` and tells whether a writer of this module put a file in place, also when it failed after that, and
+/// whether one failed after it had begun to overwrite a file.
 #[cfg(not(target_arch = "wasm32"))]
-fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool) {
+fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool, bool) {
     let put = Rc::new(Cell::new(false));
     let noted = put.clone();
-    let written = crate::file_access::with_write_record(Rc::new(move |_: &Path| noted.set(true)), write);
-    (written, put.get())
+    let record = Rc::new(move |_: &Path| noted.set(true));
+    let (written, cut_short) = super::access::noting_cut_short(|| crate::file_access::with_write_record(record, write));
+    (written, put.get(), cut_short)
 }
 
 /// The web writes no files.
 #[cfg(target_arch = "wasm32")]
-fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool) {
-    (write(), false)
+fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool, bool) {
+    (write(), false, false)
 }
 
-/// What tells two versions of the file at `path` apart. `None` when no file is there.
-fn version(path: &str) -> Option<(SourceStamp, Option<[u64; 4]>)> {
-    let stamp = crate::file_access::unconfined(|| source_stamp(path))?;
-    Some((stamp, stamp.id))
+/// The stamp of the file at `path`, also where automation may not read. `None` when no file is there.
+fn stamp(path: &str) -> Option<SourceStamp> {
+    crate::file_access::unconfined(|| source_stamp(path))
+}
+
+/// The device and the inode of the file at `path`, which another file with the same contents does not have. `None`
+/// where they aren't known.
+fn identity(path: &str) -> Option<[u64; 2]> {
+    let [device, inode, ..] = stamp(path)?.id?;
+    Some([device, inode])
 }
 
 /// An error when the command may not write `path`, or when something else than a file is there.
@@ -314,6 +321,38 @@ mod tests {
         let error = set.give_up(failed.unwrap_err());
         assert!(matches!(error, EngineError::Cancelled), "{error}");
         assert_eq!(names(&folder), ["changed", "same", "theirs"]);
+    }
+
+    /// Another program puts a file with the same contents in the place of the command's file.
+    #[cfg(unix)]
+    #[test]
+    fn giving_up_keeps_an_equal_file_of_another_program() {
+        let dir = TempDir::new("file-set-equal");
+        let [ours, equal, theirs] = paths(&dir, ["ours", "equal", "theirs"], &[]);
+        let set = FileSet::default();
+        for path in [&ours, &equal] {
+            assert!(set.write(path, b"after", || put(path)).unwrap(), "{path}");
+        }
+        std::fs::write(&theirs, "after").unwrap();
+        std::fs::rename(&theirs, &equal).unwrap();
+        set.undo();
+        assert_eq!(names(&dir), ["equal"]);
+    }
+
+    /// Another program writes a newer version while the command gets its own ready, and the writer leaves it.
+    #[test]
+    fn a_file_that_the_writer_left_is_not_named_as_replaced() {
+        let dir = TempDir::new("file-set-refused");
+        let [new, changed] = paths(&dir, ["new", "changed"], &["changed"]);
+        let set = FileSet::default();
+        assert!(set.write(&new, b"after", || put(&new)).unwrap());
+        let refused = set.write(&changed, b"after", || {
+            std::fs::write(&changed, "another program's").unwrap();
+            Err(EngineError::ChangedOnDisk)
+        });
+        let error = set.give_up(refused.unwrap_err());
+        assert!(matches!(error, EngineError::ChangedOnDisk), "{error}");
+        assert_eq!(names(&dir), ["changed"]);
     }
 
     /// The new file is written first, and a cancel then leaves every file as it was. One that comes when a file is
