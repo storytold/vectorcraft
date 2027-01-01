@@ -82,6 +82,18 @@ pub fn counting<T>(read: impl FnOnce() -> T) -> (T, Lost) {
     (out, LOST.get().unwrap_or_default())
 }
 
+/// What [`counting`] has counted on this thread, `None` outside it ([`crate::depth::with_deep_stack`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn counted() -> Option<Lost> {
+    LOST.get()
+}
+
+/// Sets what [`counted`] gives on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_counted(lost: Option<Lost>) {
+    LOST.set(lost);
+}
+
 /// Count a setting that an object being read loses: `add` adds it. Nothing outside [`counting`].
 pub(crate) fn count(add: impl FnOnce(&mut Lost)) {
     if let Some(mut lost) = LOST.get() {

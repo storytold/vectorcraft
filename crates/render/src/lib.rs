@@ -9,6 +9,7 @@
 
 pub mod addons;
 mod brush_fx;
+pub mod carry;
 mod changed;
 mod contour;
 #[doc(hidden)]

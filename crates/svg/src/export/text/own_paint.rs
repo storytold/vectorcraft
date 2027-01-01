@@ -2,13 +2,14 @@
 //! characters have that paint, where SVG text draws the same picture. So is filled type over or
 //! under a stroke of the object's own.
 
-use super::{Affine, AppearanceItem, BlendMode, CharStyle, FontDb, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale};
+use super::{
+    Affine, AppearanceItem, BlendMode, CharStyle, FontDb, FontsWithLayout, Justify, Node, PLACE_TOLERANCE, Paint, TextKind, TextObject, uneven_scale,
+};
 use crate::css::{FaceNames, settings_suit};
 use crate::export::nodes::is_similarity;
 use vectorcraft_doc::{ParaStyle, StrokeLayer, TextRun};
 use vectorcraft_effects::{glyphs_overlap, stroke};
-use vectorcraft_text::embed::Embedding;
-use vectorcraft_text::{FontMatch, TextLayout};
+use vectorcraft_text::{FontMatch, PositionedGlyph, TextLayout};
 
 /// Type painted by its object's own fill and stroke, ready to be written as text.
 pub(super) struct OwnPaint {
@@ -182,15 +183,15 @@ pub(super) fn named_fonts_draw(t: &TextObject, lay: &TextLayout) -> bool {
 }
 
 /// Whether the settings written for `t`, which are those of each run's own font, are also the ones that
-/// every other font drawing characters of the run in `lay` needs, where the file holds that font whole.
-/// A subset has no features and no axes.
-pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> bool {
+/// every other font drawing some of `glyphs`, which show its characters, needs, where the file can hold that
+/// font with its layout features (`fonts`). A subset has no features and no axes.
+pub(super) fn settings_suit_other_fonts<'g>(t: &TextObject, glyphs: impl IntoIterator<Item = &'g PositionedGlyph>, fonts: &FontsWithLayout) -> bool {
     let db = FontDb::global();
     let carried = super::carried_faces(db, t);
     let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
     // The run and font of the glyph before.
     let mut last = None;
-    lay.glyphs.iter().all(|g| {
+    glyphs.into_iter().all(|g| {
         let at = Some((g.run, g.font_id));
         if std::mem::replace(&mut last, at) == at {
             return true;
@@ -202,8 +203,7 @@ pub(super) fn settings_suit_other_fonts(t: &TextObject, lay: &TextLayout) -> boo
             return true;
         }
         let Some(drawn) = db.face_by_id(g.font_id) else { return true };
-        let whole = drawn.embedding() == Embedding::Whole && drawn.variations().is_empty();
-        !whole || settings_suit(st, own.as_ref(), &drawn, separate)
+        settings_suit(st, own.as_ref(), &drawn, separate) || !fonts.may_hold(&drawn, g)
     })
 }
 

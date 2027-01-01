@@ -372,6 +372,7 @@ impl Reader<'_> {
     /// symbol's, a pattern's, an opacity mask's) it is unread; elsewhere the other art stays.
     fn legacy_text_left_out(&mut self, hidden: bool) {
         self.skip();
+        self.miss_object(hidden);
         if self.definition_art_left_out(LEGACY_TEXT_KIND, hidden) {
             return;
         }
@@ -389,11 +390,31 @@ impl Reader<'_> {
         self.shown() && !self.frames.iter().any(|f| group(f) && f.gs.hidden)
     }
 
+    /// Does the page draw what the layers and groups being read hold? They show ([`Self::containers_show`]), and it draws no
+    /// template layer, and no layer that doesn't print but one in a group.
+    pub(super) fn containers_on_page(&self) -> bool {
+        let mut non_printing = false;
+        self.containers_show()
+            && self.frames.iter().all(|f| match &f.kind {
+                Kind::Layer(a) => !a.template && (a.printable || non_printing),
+                Kind::Group | Kind::Wrap | Kind::Clip => {
+                    non_printing = true;
+                    true
+                }
+                _ => true,
+            })
+    }
+
     /// The index of the frame of the object being read that is directly in the innermost layer; art
     /// that stands for such text is where the text is.
     pub(super) fn top_object(&self) -> Option<usize> {
         let layer = self.frames.iter().rposition(|f| matches!(f.kind, Kind::Layer(_)))?;
         self.frames.iter().enumerate().skip(layer + 1).find(|(_, f)| !is_legacy_text(f)).map(|(i, _)| i)
+    }
+
+    /// Where what the object of [`Self::top_object`] holds starts in the data.
+    pub(super) fn top_start(&self) -> Option<usize> {
+        self.top_object().and_then(|top| self.frames.get(top)).map(|f| f.start)
     }
 }
 

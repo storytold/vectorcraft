@@ -27,8 +27,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
-use crate::folder_flush::flush_folder;
+use crate::folder_flush::{FLUSH_WAIT, flush_folder};
 use crate::unfinished::host_hash;
+#[cfg(unix)]
+use crate::unflushed::note_without_flush;
 #[cfg(windows)]
 pub use crate::windows_replace::keep_permissions;
 #[cfg(windows)]
@@ -329,8 +331,9 @@ fn write_checked_in(
     };
     let synced = || {
         // A second handle to the same open folder: a flush that does not answer in time keeps it.
-        let flushed = dir.try_clone().map(File::from).and_then(|dir| {
-            flush_folder((&dir.metadata()?).into(), move || {
+        let opened = dir.try_clone().map(File::from).and_then(|dir| Ok((dir.metadata()?, dir))).inspect_err(note_without_flush);
+        let flushed = opened.and_then(|(found, dir)| {
+            flush_folder((&found).into(), FLUSH_WAIT, move || {
                 // Opened for reading here: the folder handle above may allow name lookups only.
                 Ok(File::from(rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?))
             })
@@ -1182,10 +1185,12 @@ fn sync_written_parent(path: &Path) -> io::Result<()> {
 /// A directory that has not answered by then is `Ok`, as is every further call for it until a flush
 /// of it answers: the files in it are whole, but a power failure or system crash can still undo a
 /// rename or creation that the directory has not stored, and an error that comes later is not reported.
+/// [`crate::noting_unflushed`] tells which writes returned before their directory was known to be
+/// flushed, and when it has been flushed since.
 /// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
-    flush_parent(path).map(drop)
+    flush_parent(path, FLUSH_WAIT).map(drop)
 }
 
 /// This function flushes the directory of the file at `path`, or of the file a symbolic link there
@@ -1193,7 +1198,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
 /// `false` when it has not answered in time.
 #[cfg(unix)]
 pub fn parent_flushed(path: &Path) -> io::Result<bool> {
-    flush_parent(&resolve_link(path)?.target)
+    flush_target_parent(path, FLUSH_WAIT)
 }
 
 /// Writes flush no directory here, so there is none to wait for.
@@ -1202,9 +1207,29 @@ pub fn parent_flushed(_: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// [`sync_parent`]: `true` when the directory is known to be flushed.
+/// This function starts the flush of [`parent_flushed`] and does not wait for its answer: it returns
+/// `false` unless the directory has answered already. [`crate::noting_unflushed`] tells when it has.
+/// Where the system starts no thread for the flush, this waits for as long as the flush takes.
 #[cfg(unix)]
-fn flush_parent(path: &Path) -> io::Result<bool> {
+pub fn start_parent_flush(path: &Path) -> io::Result<bool> {
+    flush_target_parent(path, std::time::Duration::ZERO)
+}
+
+/// Writes flush no directory here, so there is none to flush.
+#[cfg(not(unix))]
+pub fn start_parent_flush(_: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// [`flush_parent`] for the file at `path`, or for the one that a symbolic link there names.
+#[cfg(unix)]
+fn flush_target_parent(path: &Path, wait: std::time::Duration) -> io::Result<bool> {
+    flush_parent(&resolve_link(path).inspect_err(note_without_flush)?.target, wait)
+}
+
+/// [`sync_parent`], which waits `wait` at most: `true` when the directory is known to be flushed.
+#[cfg(unix)]
+fn flush_parent(path: &Path, wait: std::time::Duration) -> io::Result<bool> {
     #[cfg(test)]
     if DIRECTORY_SYNC_FAILS.with(std::cell::Cell::get) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "directory flush failed"));
@@ -1212,8 +1237,8 @@ fn flush_parent(path: &Path) -> io::Result<bool> {
     let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
     // Looked up by its path only, as the write into it just did: opening it is what may not answer.
     // A relative path is not made absolute here: on macOS, `getcwd` opens the working directory.
-    let id = (&std::fs::metadata(&folder)?).into();
-    flush_folder(id, move || File::open(&folder))
+    let id = (&std::fs::metadata(&folder).inspect_err(note_without_flush)?).into();
+    flush_folder(id, wait, move || File::open(&folder))
 }
 
 /// `Err` wrapping [`vectorcraft_doc::cancel::Cancelled`] when the work running on this thread has
@@ -2342,6 +2367,23 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
         assert_eq!(files, [path]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The folder of a write is gone from its path once the file is in place. The error tells that the file was
+    /// written, and the write counts as one whose folder was not flushed.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_whose_folder_goes_before_the_flush_is_noted() {
+        let d = dir("folder-goes-before-flush");
+        let (folder, moved) = (d.join("folder"), d.join("moved"));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("doc.txt");
+        let rename = |tmp: &Path, path: &Path| std::fs::rename(tmp, path).and_then(|()| std::fs::rename(&folder, &moved));
+        let (written, writes) = crate::noting_unflushed(|| write_atomic_stepping(&path, |f| f.write_all(b"new"), create_new, rename));
+        assert!(put_in_place(&written.unwrap_err()));
+        assert_eq!(std::fs::read(moved.join("doc.txt")).unwrap(), b"new");
+        assert_eq!(writes.iter().map(crate::Unflushed::flushed).collect::<Vec<_>>(), [false]);
         let _ = std::fs::remove_dir_all(d);
     }
 

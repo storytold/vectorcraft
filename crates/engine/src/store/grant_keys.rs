@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine_base::to_hex;
+
 /// The length of a key, in bytes, and of the MAC.
 pub const KEY_LEN: usize = 32;
 
@@ -202,7 +205,7 @@ const DOMAIN: &[u8] = b"VectorCraft plug-in grants v1\0";
 /// go in with their lengths first.
 #[cfg(not(target_arch = "wasm32"))]
 fn mac_of(key: &GrantKey, folder: &Path, generation: u64, grants: &[u8]) -> Option<hmac::Hmac<sha2::Sha256>> {
-    use hmac::Mac;
+    use hmac::{KeyInit, Mac};
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&key.0).ok()?;
     let folder = folder.as_os_str().as_encoded_bytes();
     let generation = generation.to_be_bytes();
@@ -361,12 +364,6 @@ fn connect() -> Result<Arc<keyring_core::CredentialStore>, keyring_core::Error> 
     }
     #[cfg(not(any(target_os = "macos", windows, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))))]
     Err(keyring_core::Error::NoDefaultStore)
-}
-
-/// `bytes` as lower-case hexadecimal digits.
-#[cfg(not(target_arch = "wasm32"))]
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
