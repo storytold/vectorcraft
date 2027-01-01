@@ -670,3 +670,109 @@ fn expansion_separates_only_the_copies_that_later_effects_leave_apart() {
         }
     }
 }
+
+/// A red object that is the same mirrored left to right, at (40, 40) and 40 pt wide and high.
+fn symmetric_object(s: &mut Session, what: &str) -> NodeId {
+    match what {
+        "compound path" | "even-odd compound path" => {
+            let outer = red_object(s, "path");
+            let inner = square(s, 50, 20, Color::rgb(1.0, 0.0, 0.0));
+            select(s, &[outer, inner]);
+            let id = made(s, "object.compoundPath.make", json!({}));
+            if what == "even-odd compound path" {
+                s.edit("Fill Rule", |d, _| {
+                    let NodeKind::Compound { rule, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("a compound path") };
+                    *rule = FillRule::EvenOdd;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            id
+        }
+        "inside stroke" | "outside stroke" => {
+            let id = painted_square(s, true);
+            run(s, "stroke.set", json!({"ids": [id.0], "align": what.trim_end_matches(" stroke")}));
+            id
+        }
+        _ => red_object(s, "path"),
+    }
+}
+
+/// Each copy overlaps the one before it. Mirrored or not, the copies look as objects of their own do in the same
+/// places, and so does the art that both commands make of them.
+#[test]
+fn overlapping_copies_look_like_objects_in_their_places() {
+    for what in ["fill", "fill with a later Offset Path", "compound path", "even-odd compound path", "inside stroke", "outside stroke"] {
+        let object = |s: &mut Session, place: Value| {
+            let id = symmetric_object(s, what);
+            apply_effect(s, id, None, "distort.transform", place);
+            if what == "fill with a later Offset Path" {
+                apply_effect(s, id, None, "path.offsetPath", json!({"offset": 4}));
+            }
+            id
+        };
+        let mut s = session();
+        for down in [0, 30, 60] {
+            object(&mut s, json!({"moveV": down}));
+        }
+        let objects = render(&s);
+        assert!(red_pixels(&objects) > 1000, "{what}: the objects show");
+        for mirror in [false, true] {
+            let case = format!("{what}, mirrored {mirror}");
+            let mut s = session();
+            let id = object(&mut s, json!({"moveV": 30, "reflectX": mirror, "copies": 2}));
+            let before = render(&s);
+            let off = differing(&objects, &before);
+            assert!(off < 20, "{case}: {off} pixels off the objects");
+            assert_expands_like_canvas(&mut s, id, &before, &case);
+        }
+    }
+}
+
+/// A fill, a group, a clipping path and a compound shape take the copies on a path as one area. Mirrored copies
+/// fill that area without a hole.
+#[test]
+fn mirrored_copies_leave_no_hole_in_what_takes_them_as_one_area() {
+    for (what, commands) in [("fill", &EXPAND[..1]), ("group", &EXPAND[..]), ("clipping path", &[]), ("clip group", &[]), ("compound shape", &[])] {
+        let mut s = session();
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let art = match what {
+            // It lies under every copy of its clipping path.
+            "clipping path" => Some(square(&mut s, 0, 180, red)),
+            // Its middle is that of its clipping path, so that its copies lie around the copies of the path.
+            "clip group" => Some(square(&mut s, 0, 120, red)),
+            _ => None,
+        };
+        let id = red_object(&mut s, "path");
+        let target = match what {
+            "group" => made(&mut s, "object.group", json!({})),
+            "clipping path" | "clip group" => {
+                select(&mut s, &[art.unwrap(), id]);
+                let group = made(&mut s, "object.clippingMask.make", json!({}));
+                if what == "clip group" { group } else { id }
+            }
+            "compound shape" => {
+                let inner = square(&mut s, 50, 20, red);
+                select(&mut s, &[id, inner]);
+                made(&mut s, "object.compoundShape.make", json!({}));
+                id
+            }
+            _ => id,
+        };
+        let item = (what == "fill").then(|| painted_item(&s, id, false));
+        apply_effect(&mut s, target, item, "distort.transform", json!({"moveV": 30, "reflectX": true, "copies": 2}));
+        // The pixels that are not red in the three squares, and the red ones around them.
+        let off = |s: &Session| {
+            let shown = render(s);
+            let inside = |x: u32, y: u32| (40..80).contains(&x) && (40..140).contains(&y);
+            (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| is_red(&shown.pixel(x, y)) != inside(x, y)).count()
+        };
+        assert_eq!(off(&s), 0, "{what}: pixels off the three squares");
+        for command in commands {
+            select(&mut s, &[target]);
+            run(&mut s, command, json!({}));
+            assert_eq!(off(&s), 0, "{what}: pixels off the three squares after {command}");
+            undo(&mut s);
+        }
+    }
+}

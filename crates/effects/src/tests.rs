@@ -10,6 +10,7 @@ mod envelopeimages;
 mod imageoutline;
 mod loneanchor;
 mod maskart;
+mod mirrored;
 mod offsetfx;
 mod onart;
 mod painted;
@@ -958,12 +959,12 @@ fn stacked_transform_copies_stay_within_the_anchor_budget() {
     let mut path = square();
     let mut counts = vec![];
     for _ in 0..3 {
-        path = crate::distort::transform_within(&path, b, &p, 0, 100);
+        path = crate::distort::transform_within(&path, b, &p, 0, 100, false);
         counts.push(path.anchor_count());
     }
     assert_eq!(counts, [100, 100, 100], "25 squares, then no room for a copy of them");
     // Within the budget every copy is made, and the effect's own budget takes a thousand copies.
-    assert_eq!(crate::distort::transform_within(&square(), b, &json!({"copies": 24}), 0, 100).subpaths.len(), 25);
+    assert_eq!(crate::distort::transform_within(&square(), b, &json!({"copies": 24}), 0, 100, false).subpaths.len(), 25);
     assert_eq!(run("distort.transform", p, &square()).subpaths.len(), 1001);
 }
 

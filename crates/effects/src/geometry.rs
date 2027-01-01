@@ -52,6 +52,8 @@ pub struct GeomContext<'a> {
     /// For the effects of a fill or stroke, what the object's own Transform effects that ran do to
     /// its raster effects, once the pass left one of them out ([`Self::after`]). `None`: they all ran.
     pub ran: Option<craft_geom::Affine>,
+    /// Whether an Offset Path that runs later takes the copies that a Transform effect makes as one area.
+    pub joined: bool,
 }
 
 impl<'a> GeomContext<'a> {
@@ -248,6 +250,53 @@ pub(crate) fn offsets_first(ctx: &GeomContext) -> bool {
         None => ctx.stroke.is_some_and(drawn),
     };
     ctx.rule == FillRule::NonZero && !has_stroke
+}
+
+/// Does stroke `s` show which way its path runs? Its dashes, arrowheads, width profile, brush art and a
+/// gradient along it start where the path starts.
+fn shows_direction(s: &StrokeLayer) -> bool {
+    s.dash.is_some()
+        || s.start_arrow.is_some()
+        || s.end_arrow.is_some()
+        || s.profile.is_some()
+        || s.brush.is_some()
+        || matches!(s.paint, vectorcraft_doc::color::Paint::Gradient(_))
+}
+
+/// Does something take the copies that a Transform effect with context `ctx` puts on one path as one area,
+/// by the non-zero rule? A fill does, and so do a stroke inside or outside the path, an Offset Path, a
+/// clipping path and a Pathfinder operation. A path without paint can have the fill of a group around it.
+/// The copies must then wind alike. `false` when a stroke shows which way they run ([`shows_direction`]),
+/// and when `ctx` has no appearance to go by.
+fn fills_copies_together(ctx: &GeomContext) -> bool {
+    if ctx.rule != FillRule::NonZero {
+        return false;
+    }
+    let region = crate::reshape::PathShapes::on();
+    let clips = ctx.source.is_some_and(Node::is_clipping_path);
+    if ctx.joined || (region && clips) {
+        return true;
+    }
+    let Some(appearance) = ctx.appearance else { return false };
+    let one_sided = |s: &StrokeLayer| s.align != vectorcraft_doc::StrokeAlign::Center;
+    if let Some(item) = ctx.item {
+        return match appearance.items.get(item) {
+            Some(AppearanceItem::Fill(f)) => !(crate::reshape::outlines_stroke(&f.effects) && ctx.stroke.is_some_and(shows_direction)),
+            Some(AppearanceItem::Stroke(s)) => one_sided(s) && !shows_direction(s),
+            None => false,
+        };
+    }
+    let mut takes_area = region || clips || !appearance.items.iter().any(crate::draws);
+    for item in appearance.items.iter().filter(|i| crate::draws(i)) {
+        takes_area |= match item {
+            // Its outline is made anew.
+            _ if crate::offset::offsets(item.effects()) => true,
+            AppearanceItem::Stroke(s) if shows_direction(s) => return false,
+            AppearanceItem::Stroke(s) => one_sided(s),
+            AppearanceItem::Fill(_) => true,
+        };
+    }
+    takes_area
 }
 
 /// [`apply_geometry_with`] whose effects keep to `budget`, raised to what `path` costs where that
@@ -1260,11 +1309,16 @@ fn run(
             return None;
         }
         // Whether this effect makes copies that an Offset Path takes.
-        let copied = ((offset_later || last_offset.is_some_and(|offset| at < offset)) && e.id == "distort.transform")
+        let offset_here = last_offset.is_some_and(|offset| at < offset);
+        let copied = ((offset_later || offset_here) && e.id == "distort.transform")
             .then(|| distort::transform_map(b, &p, ctx.seed))
             .filter(|(_, copies)| *copies > 0)
             .map(|(m, _)| m);
-        let ctx = GeomContext { rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule }, ..*ctx };
+        let ctx = GeomContext {
+            rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule },
+            joined: ctx.joined || offset_here || crate::raster::LaterGroups::offsets(),
+            ..*ctx
+        };
         let place = StepAt { list: ctx.item, again, part: false, effect: at };
         let copied = Copied { map: copied, rule: ctx.rule };
         let link = Link { e, p: &p, bounds: b, limit, ctx: &ctx.at(effects, e), at: place, copied };
@@ -1797,7 +1851,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
         "distort.freeDistort" => distort::free_distort(path, b, p, max),
         "distort.puckerBloat" => distort::pucker_bloat(path, b, num(p, "amount", 0.0)),
         "distort.roughen" => distort::roughen(path, b, p, max),
-        "distort.transform" => distort::transform_within(path, b, p, ctx.seed, max),
+        "distort.transform" => distort::transform_within(path, b, p, ctx.seed, max, fills_copies_together(ctx)),
         "distort.tweak" => distort::tweak(path, b, p),
         "distort.twist" => distort::twist(path, b, num(p, "angle", 10.0), max),
         "distort.zigZag" => distort::zig_zag(path, b, p, max),

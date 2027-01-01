@@ -33,7 +33,7 @@ use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::symbol_overrides::{add_instance_image_marks, count_image_passes, count_images_around};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind,
-    ObjectAttributes, PerspectiveAttachment, RepeatKind, RepeatSpec, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    ObjectAttributes, PerspectiveAttachment, RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
 };
 use vectorcraft_three_d::spend_geometry_work;
 
@@ -91,11 +91,16 @@ fn splits_brushes(effects: &[Effect]) -> bool {
 
 /// Do the fills and strokes `a` of `path` with fill rule `rule` paint a Transform effect's copies
 /// differently when the copies are one path than when each is an object of its own? They do
-/// unless they paint once, in full and in Normal mode, with a stroke without arrowheads or a
+/// unless they paint once, in full and in Normal mode, with a centered stroke without arrowheads or a
 /// nonzero fill: then the one path paints what the copies paint together. A fill and a stroke
 /// paint each copy's stroke under the fills of the copies above it, a second fill or stroke
 /// likewise, the even-odd rule leaves holes where copies overlap, and a partly transparent or
-/// blended fill or stroke paints overlapping copies twice (#5920). Arrowheads
+/// blended fill or stroke paints overlapping copies twice (#5920). The non-zero rule leaves a hole
+/// where a part of one copy overlaps a part of another that winds the other way
+/// ([`crate::winding::winds_both_ways`]). A stroke inside or outside a closed path keeps to one side
+/// of all that the path fills, so one path of every copy has it at twice its weight, or not at all,
+/// where copies overlap. These two do not split a fill or stroke that reshapes all copies together
+/// ([`reshapes_copies`]). Arrowheads
 /// go on the start and the end of a whole path, so one path of every copy has them on its first and
 /// last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
 /// on a copying Transform), so existing documents without `stackOrder` keep painting as one path.
@@ -108,9 +113,17 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_br
     one.opacity() < 1.0
         || one.blend() != Default::default()
         || match one {
-            AppearanceItem::Fill(_) => rule != FillRule::NonZero,
-            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || takes_heads(path, s),
+            AppearanceItem::Fill(_) => rule != FillRule::NonZero || (!reshapes_copies(one) && crate::winding::winds_both_ways(path)),
+            AppearanceItem::Stroke(s) => {
+                (split_brushes && s.brush.is_some()) || takes_heads(path, s) || (!reshapes_copies(one) && paints_one_side(path, s))
+            }
         }
+}
+
+/// Is `s` a stroke inside or outside `path`, a closed path? An open path has its stroke centered, and brush
+/// art is drawn along the path whatever the alignment of its stroke.
+fn paints_one_side(path: &PathData, s: &StrokeLayer) -> bool {
+    s.align != StrokeAlign::Center && s.brush.is_none() && crate::stroke::ends_closed(std::iter::once(path))
 }
 
 /// Is `s` a stroke with arrowheads? Brush art is drawn without them.
@@ -153,14 +166,16 @@ pub fn has_transform_copies(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && geometry_makes_copies(&n.appearance.effects)
 }
 
-/// Does a fill or stroke of `n` that draws have a visible geometry effect of its own, which reshapes all
-/// copies on a path in their common box? The effect by which a fill leaves out open subpaths
-/// ([`open_fills::is_part_effect`]) does not count.
+/// Does a fill or stroke of `n` that draws reshape all copies on a path together ([`reshapes_copies`])?
 pub(crate) fn row_geometry_takes_copies(n: &Node) -> bool {
-    n.appearance
-        .items
-        .iter()
-        .any(|i| crate::draws(i) && i.effects().iter().any(|e| e.visible && is_geometry(&e.id) && !open_fills::is_part_effect(&e.id)))
+    n.appearance.items.iter().any(|i| crate::draws(i) && reshapes_copies(i))
+}
+
+/// Does fill or stroke `item` have a visible geometry effect of its own, which reshapes all copies on a path
+/// in their common box? The effect by which a fill leaves out open subpaths
+/// ([`open_fills::is_part_effect`]) does not count.
+fn reshapes_copies(item: &AppearanceItem) -> bool {
+    item.effects().iter().any(|e| e.visible && is_geometry(&e.id) && !open_fills::is_part_effect(&e.id))
 }
 
 /// Does a fill or stroke of `n`, or something around `n`, take all the copies that the Transform effects of
@@ -12659,7 +12674,7 @@ impl Step<'_> {
             let whole = path;
             let path = copied.source(&whole);
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
-            let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
+            let ctx = GeomContext { seed, stage, joined: map.is_some(), ..GeomContext::of(leaf) };
             let out = charging_members(|| apply_counted(&e.id, params, &path, bounds, &ctx, room, self.strict)).and_then(|out| {
                 // The subpaths that a fill of the path keeps ([`one_piece`]) take the effect with it.
                 let effect = (e.id.as_str(), params, bounds);
@@ -15275,6 +15290,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         item: Some(index),
         doc: at.doc,
         stage: Some(at.stage),
+        joined: copied,
         ..Default::default()
     };
     let mut carry = crate::Carry::default();

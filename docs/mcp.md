@@ -24187,6 +24187,13 @@ it stores the effect, with the Transform effects between the two, on the Transfo
 effects paint in place of what the raster effects still listed paint, so removing or hiding a listed one does not change
 the box. Keep this key when reapplying parameters returned by `effect.list`.
 
+The [Transform effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html)
+makes copies of the object, and where copies overlap, VectorCraft paints them by these rules of its own. A fill covers
+the whole area of its copies, also where a copy that `reflectX` or `reflectY` mirrors overlaps another. A clipping path,
+a compound shape and the fill of a group take in the same area. Dashes, arrowheads, a width profile, a brush and a
+gradient along a stroke run the other way on a mirrored copy. Each copy of an object with a stroke aligned to the inside
+or the outside has a stroke of its own. On the canvas and in expanded art, the copies look alike.
+
 ## Linked images
 
 A placed image linked to its file (`file.place {path}`, Link on) records the file's absolute path, its size,

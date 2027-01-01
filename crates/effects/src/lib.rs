@@ -83,6 +83,7 @@ mod util;
 pub mod vector_bevel;
 mod warp;
 mod warp_pieces;
+mod winding;
 mod work;
 
 #[cfg(test)]
