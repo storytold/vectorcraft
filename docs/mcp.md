@@ -36353,12 +36353,14 @@ be a hard link to that file: when another program puts its own file there before
 file is replaced, the error is the same. What another program writes between that comparison and the replacement is written
 over. Where the contents can be compared, a file with the same bytes does not count as changed. This also holds for the files
 written beside the path: a file per artboard, linked images and a web page's images. VectorCraft looks for such links before
-it encodes the files, so a file that replaces a link meanwhile is kept too. With the error, the file is left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+it encodes the files, so a file that replaces a link meanwhile is kept too. In a folder that it cannot list, VectorCraft
+finds no links, and such a file is written over. With the error, the file is left as it is, and the document keeps its path
+and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
-changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens and font
-exports do not make this check.
+changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
+exports, `css.export` and `cut.export` do not make this check.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before
