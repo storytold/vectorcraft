@@ -245,7 +245,8 @@ fn pdf_and_postscript_thumbnails_follow_the_black_on_screen() {
             if screen == "rich" {
                 assert_eq!(pixel, [0, 0, 0], "{command}, rich black");
             } else {
-                assert!(pixel.iter().zip(ink).all(|(actual, expected)| actual.abs_diff(expected) <= 1), "{command}, ink color: {pixel:?}");
+                let off = pixel.iter().zip(ink).map(|(shown, ink)| shown.abs_diff(ink)).max();
+                assert!(off.is_some_and(|off| off <= 1), "{command}, ink color: {pixel:?}");
             }
         }
     }

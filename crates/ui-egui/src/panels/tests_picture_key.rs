@@ -114,5 +114,6 @@ fn an_artboards_picture_follows_the_black_on_screen() {
     delta.clear();
     assert_eq!(rich_pixel, egui::Color32::BLACK, "RGB black");
     let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
-    assert!(accurate_pixel.to_array().into_iter().zip(ink).all(|(actual, expected)| actual.abs_diff(expected) <= 1), "ink: {accurate_pixel:?}");
+    let off = accurate_pixel.to_array().into_iter().zip(ink).map(|(shown, ink)| shown.abs_diff(ink)).max();
+    assert!(off.is_some_and(|off| off <= 1), "ink: {accurate_pixel:?}");
 }
