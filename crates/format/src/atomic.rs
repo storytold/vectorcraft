@@ -918,20 +918,20 @@ pub(crate) fn marks_unfinished(mark: io::Result<File>, tmp: &Path) -> bool {
     mark.is_ok_and(|mark| mark.take(most).read_to_end(&mut said).is_ok()) && said == text
 }
 
-/// Opens what has the name of a mark, to read it. A link is no mark, and neither is a FIFO, whose opening
-/// would wait for a writer.
+/// Opens what has the name of a mark, to read it, and follows no link there.
+#[cfg(unix)]
 pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let (file, is_file) = {
-        // `O_NONBLOCK` and `O_NOFOLLOW`, since another program can put a FIFO or a link there at any time.
-        let read = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC;
-        let file = File::from(rustix::fs::open(mark, read, rustix::fs::Mode::empty())?);
-        let is_file = file.metadata()?.is_file();
-        (file, is_file)
-    };
-    #[cfg(not(unix))]
-    let (file, is_file) = (File::open(mark)?, std::fs::symlink_metadata(mark)?.is_file());
-    if is_file { Ok(file) } else { Err(io::ErrorKind::InvalidData.into()) }
+    use rustix::fs::{Mode, OFlags};
+
+    // `O_NONBLOCK`: a FIFO there doesn't wait for its writer.
+    let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::open(mark, read, Mode::empty())?))
+}
+
+/// Opens what has the name of a mark, to read it, and follows no link there.
+#[cfg(not(unix))]
+pub(crate) fn open_mark(mark: &Path) -> io::Result<File> {
+    if std::fs::symlink_metadata(mark)?.is_file() { File::open(mark) } else { Err(io::ErrorKind::InvalidData.into()) }
 }
 
 /// `filled`, which says whether `tmp` has its whole content, once what [`mark_unfinished`] made is taken
