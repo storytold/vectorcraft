@@ -1305,10 +1305,11 @@ fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
     if xf.is_finite() { Ok(xf) } else { Err(bad("object.setBounds", "the size and reference point produce a nonfinite transform")) }
 }
 
-/// How far apart two lengths may be and still count as one in a box whose longest side is `longest`. Each fit stops
-/// within half of this, and measuring its result adds a rounding error.
+/// How far apart two lengths may be and still count as one in a box whose longest side is `longest`. In a box of up to
+/// 50,000 pt each fit stops within half of this, and measuring its result adds a rounding error. In a longer box a
+/// change of more than 0.0001 pt always counts, so the long side hides no change of the short one.
 fn size_tolerance(longest: f64) -> f64 {
-    2e-9 * longest.max(1.0)
+    (2e-9 * longest.max(1.0)).min(1e-4)
 }
 
 /// `xf`, or the identity when `xf` moves no corner of the box `v` in `frame` farther than [`size_tolerance`]. A size
@@ -1986,6 +1987,8 @@ mod tests {
         ] {
             assert_eq!(wanted_size(&p, b), want, "{p}");
         }
+        // A long side hides no change of the short one.
+        assert_eq!(wanted_size(&json!({"height": 0.011}), Rect::new(0.0, 0.0, 1e6, 0.01)), [1e6, 0.011]);
         let at = Point::new(40.1, 30.3);
         for (p, want) in [
             (json!({}), at),
@@ -2015,6 +2018,9 @@ mod tests {
                 assert_eq!(settled(xf, frame, v), want, "{xf:?} at {angle}°");
             }
         }
+        // A long side hides no change of the short one.
+        let (thin, taller) = (Rect::new(0.0, 0.0, 1e6, 0.01), Affine::scale_non_uniform(1.0, 1.1));
+        assert_eq!(settled(taller, OrientedBox::aligned(thin), thin), taller);
     }
 
     #[test]
