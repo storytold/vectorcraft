@@ -4713,6 +4713,10 @@ fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
         fn same_here(&self) -> bool {
             self.0 == CALLER.get()
         }
+
+        fn could_read(&self) -> bool {
+            true
+        }
     }
     if !super::in_own_process("tests::placed_document::on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own") {
         return;

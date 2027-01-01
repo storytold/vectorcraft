@@ -604,6 +604,11 @@ impl ScopeHandle {
         }
     }
 
+    /// Whether each setting that the roots of this scope depend on is on now ([`AutomationRoots::any_file`]).
+    fn is_on(&self) -> bool {
+        self.roots().is_none_or(|roots| roots.is_on())
+    }
+
     /// The captured scope narrowed to what the calling thread may reach as well: the roots of both
     /// are in force ([`AutomationRoots::intersect`]), and without roots in either, none are. The
     /// script gates of both are in force too, and reads are exempt from them only where both are.
@@ -636,9 +641,34 @@ fn same_gate_reads(a: Option<&Arc<ScriptGate>>, b: Option<&Arc<ScriptGate>>) -> 
     }
 }
 
-impl vectorcraft_doc::placed_document::ReadScope for ScopeHandle {
+/// What a caller may read. The document model notes it with each file that it read for that caller
+/// ([`vectorcraft_doc::placed_document::set_read_scope`]).
+#[derive(Debug)]
+pub struct CallerScope {
+    scope: ScopeHandle,
+    /// Whether each setting that the roots of the scope depend on was on when it was captured
+    /// ([`AutomationRoots::any_file`]).
+    on: bool,
+}
+
+impl CallerScope {
+    /// The caller on the calling thread, in its scope as it is now ([`ScopeHandle::capture_now`]).
+    pub fn capture() -> Self {
+        let scope = ScopeHandle::capture_now();
+        let on = scope.is_on();
+        Self { scope, on }
+    }
+}
+
+impl vectorcraft_doc::placed_document::ReadScope for CallerScope {
     fn same_here(&self) -> bool {
-        self.same_reads(&Self::capture_now())
+        let here = ScopeHandle::capture_now();
+        // The scopes are compared by what their roots grant now, so the settings of both have to be as they were.
+        self.scope.same_reads(&here) && [&self.scope, &here].into_iter().all(|scope| scope.is_on() == self.on)
+    }
+
+    fn could_read(&self) -> bool {
+        self.on
     }
 }
 
@@ -1912,6 +1942,34 @@ mod tests {
         assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none)), (true, false, false));
         on.store(false, Ordering::SeqCst);
         assert_eq!(any.locate_saved(Path::new(&secret), Access::Read), None);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// For the document model, a caller that may read any file while a setting is on is another caller while it is off,
+    /// also where folders limit it as well. Once the setting is on again, it is the same caller as before. A caller that
+    /// may read no file is never one of these, also not while the setting is off.
+    #[test]
+    fn a_caller_is_another_one_while_its_setting_is_off() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_doc::placed_document::ReadScope;
+        let (base, folders) = folders("caller-setting");
+        let on = Arc::new(AtomicBool::new(true));
+        let setting = Arc::clone(&on);
+        let any = AutomationRoots::any_file(move || setting.load(Ordering::SeqCst));
+        // The roots of the caller, and whether the setting decides what it may read.
+        for (roots, depends) in [(Arc::clone(&any), true), (any.intersect(&folders), true), (folders, false)] {
+            confine(Some(&roots), || {
+                let first = CallerScope::capture();
+                assert_eq!((first.could_read(), first.same_here()), (true, true));
+                on.store(false, Ordering::SeqCst);
+                let second = CallerScope::capture();
+                assert_eq!((second.could_read(), second.same_here(), first.same_here()), (!depends, true, !depends));
+                let none = AutomationRoots::none();
+                assert_eq!(confine(Some(&none), || (first.same_here(), second.same_here())), (false, false));
+                on.store(true, Ordering::SeqCst);
+                assert_eq!((first.same_here(), second.same_here()), (true, !depends));
+            });
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

@@ -977,8 +977,12 @@ fn may_read(path: &str) -> bool {
 
 /// Which files a caller may read ([`set_read_scope`]).
 pub trait ReadScope: Send + Sync {
-    /// Whether the calling thread may read the same files.
+    /// Whether the calling thread may read the same files as the caller could when it was captured.
     fn same_here(&self) -> bool;
+
+    /// Whether every setting that lets the caller read files was on when it was captured. While one of them is
+    /// off, the caller can read no file.
+    fn could_read(&self) -> bool;
 }
 
 static READ_SCOPE: OnceLock<fn() -> Arc<dyn ReadScope>> = OnceLock::new();
@@ -1126,7 +1130,8 @@ fn full_bytes_cached_key(key: &str, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
 
 /// The bytes read again already of the file of `key`, of which only the preview is stored: those from a path
 /// that this caller may read, and those that it was given for the output being made on this thread
-/// ([`OutputReads`]), also when their path is refused by now.
+/// ([`OutputReads`]), also when their path is refused by now. It is given none while a setting that lets it
+/// read files is off ([`ReadScope::could_read`]).
 pub fn bytes_read_again(key: &str) -> Option<Arc<Vec<u8>>> {
     // Copy the candidates, newest first, so the filesystem checks run without the lock.
     let mut candidates: Vec<(String, Arc<Vec<u8>>)> =
@@ -1152,7 +1157,7 @@ fn keep_bytes(key: &str, path: &str, bytes: &Arc<Vec<u8>>) {
             keeping.files.insert(file, bytes.clone());
         }
     });
-    add_to_output(
+    add_read_to_output(
         |caller| caller.given.len(),
         |caller| {
             caller.given.entry(Arc::as_ptr(bytes) as usize).or_insert_with(|| Arc::downgrade(bytes));
@@ -1271,6 +1276,11 @@ impl CallerReads {
     fn is_here(&self) -> bool {
         self.scope.as_ref().is_none_or(|scope| scope.same_here())
     }
+
+    /// Whether the caller could read files when it was captured ([`ReadScope::could_read`]).
+    fn could_read(&self) -> bool {
+        self.scope.as_ref().is_none_or(|scope| scope.could_read())
+    }
 }
 
 impl ReadForOutput {
@@ -1308,7 +1318,8 @@ impl ReadForOutput {
             && self.here().is_none_or(|caller| !caller.files.contains_key(path))
     }
 
-    /// Keeps `file`, which this caller read at `path`, when the files then take at most `most` bytes.
+    /// Keeps `file`, which this caller read at `path`, when the files then take at most `most` bytes. It is not
+    /// kept when a setting that let the caller read it was turned off before the read ended.
     fn keep(&mut self, most: usize, path: &str, file: LinkedFile) {
         if !self.has_place_for(path) {
             return;
@@ -1318,6 +1329,7 @@ impl ReadForOutput {
         let bytes = self.bytes.saturating_add(added);
         if bytes <= most
             && let Some(caller) = self.here_with_room(|caller| caller.files.len())
+            && caller.could_read()
         {
             caller.files.insert(path.to_owned(), file);
             self.buffers.insert(buffer);
@@ -1387,6 +1399,16 @@ fn of_output<T: Default>(find: impl FnOnce(&CallerReads) -> T) -> T {
 fn add_to_output(entries: fn(&CallerReads) -> usize, add: impl FnOnce(&mut CallerReads)) {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(caller) = output.as_mut().and_then(|output| output.read.here_with_room(entries)) {
+            add(caller);
+        }
+    });
+}
+
+/// [`add_to_output`] for what tells of a file that this caller read. Nothing is added when a setting that let the
+/// caller read it was turned off before the read ended.
+fn add_read_to_output(entries: fn(&CallerReads) -> usize, add: impl FnOnce(&mut CallerReads)) {
+    add_to_output(entries, |caller| {
+        if caller.could_read() {
             add(caller);
         }
     });
@@ -1474,7 +1496,7 @@ pub fn path_hash_for_output(path: &str) -> Option<(u64, String)> {
 /// Note that the file that this caller read at `path` for the output being made on this thread has `size`
 /// bytes and the fingerprint that `hash` makes. `hash` runs only while an output is being made.
 pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> String) {
-    add_to_output(
+    add_read_to_output(
         |caller| caller.hashes.len(),
         |caller| {
             caller.hashes.insert(path.to_owned(), (size, hash()));
@@ -1483,8 +1505,9 @@ pub fn note_path_hash_for_output(path: &str, size: u64, hash: impl FnOnce() -> S
 }
 
 /// The linked file at `path` as this caller gave it to [`keep_file_for_output`] for the output being made on
-/// this thread ([`OutputReads`]), also when the path is refused by now, such as a link that leads nowhere. A
-/// caller that may read other files has to read the file that the path leads to now.
+/// this thread ([`OutputReads`]), also when the path is refused by now, such as a link that leads nowhere. It is
+/// not given while a setting that let the caller read it is off. A caller that may read other files has to read
+/// the file that the path leads to now.
 pub fn file_read_for_output(path: &str) -> Option<LinkedFile> {
     of_output(|caller| caller.files.get(path).cloned())
 }
@@ -6853,6 +6876,27 @@ pub(crate) mod tests {
         stand_for(0);
     }
 
+    /// An output keeps nothing that a caller read before its access was turned off: no file, no fingerprint and no
+    /// bytes at hand. It still notes the path that the caller could not read.
+    #[test]
+    fn an_output_keeps_no_file_for_a_caller_whose_access_is_off() {
+        const PATH: &str = "/kept/access-off";
+        let _output = OutputReads::begin();
+        let noted = |caller: u8| {
+            stand_for(caller);
+            let bytes = Arc::new(b"read".to_vec());
+            note_path_failed_for_output(PATH, 4);
+            note_path_hash_for_output(PATH, 4, || "read".to_owned());
+            keep_bytes(PATH, PATH, &bytes);
+            keep_file_for_output(PATH, || LinkedFile { bytes: bytes.clone(), hash: "read".to_owned(), modified: None });
+            let kept = file_read_for_output(PATH).map(|file| file.hash);
+            (path_failed_for_output(PATH), path_hash_for_output(PATH), given_for_output(&bytes), kept)
+        };
+        assert_eq!(noted(1), (Some(4), Some((4, "read".to_owned())), true, Some("read".to_owned())));
+        assert_eq!(noted(ACCESS_OFF), (Some(4), None, false, None));
+        stand_for(0);
+    }
+
     /// A linked file stays as it was first read for its output, also on another thread, until the output
     /// ends. The caller that read it gets it even when its path is refused by now. Another caller does not get
     /// it, even when it may read the path.
@@ -10253,9 +10297,16 @@ pub(crate) mod tests {
     /// A caller that may read files of its own.
     struct Caller(u8);
 
+    /// The [`Caller`] whose access is off.
+    const ACCESS_OFF: u8 = u8::MAX;
+
     impl ReadScope for Caller {
         fn same_here(&self) -> bool {
             self.0 == CALLER.get()
+        }
+
+        fn could_read(&self) -> bool {
+            self.0 != ACCESS_OFF
         }
     }
 

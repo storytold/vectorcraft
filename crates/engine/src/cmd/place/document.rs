@@ -3097,6 +3097,63 @@ mod tests {
         }
     }
 
+    /// A caller that may read any file while a setting is on is given nothing for an output while the setting is off,
+    /// also not what it read for that output before. A caller that may read no file is not given it either. Once the
+    /// setting is on again, the output gives the first caller its first read again. A file is not kept for the output
+    /// when the setting is turned off before the read ends. The document model still has the bytes of such a file at
+    /// hand for a caller that may read its path.
+    #[test]
+    fn what_an_output_read_is_given_only_while_its_setting_is_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_doc::placed_document::full_bytes;
+
+        use crate::file_access::{AutomationRoots, confine};
+
+        type Read = fn(&PlacedDocument, &ImageBlob) -> Option<Arc<Vec<u8>>>;
+
+        // A session registers how the document model reads files and asks what may be read.
+        let _session = crate::Session::new();
+        let dir = Folder::new("read-by-a-setting");
+        let on = Arc::new(AtomicBool::new(true));
+        let setting = on.clone();
+        let (any, none) = (AutomationRoots::any_file(move || setting.load(Ordering::SeqCst)), AutomationRoots::none());
+        let turn = |to: bool| on.store(to, Ordering::SeqCst);
+        let mut preview = ImageBlob::new("image/png", vec![1]);
+        preview.proxy = Some(preview.bytes.clone());
+        // How the file is read, whether the setting is turned off before the first read ends, and what the first caller
+        // is given once the setting is on again and the file is another one.
+        let rows: [(&str, Read, bool, &str); _] = [
+            ("the file", |placed, _| super::read_file_again(placed), false, "first"),
+            ("the file", |placed, _| super::read_file_again(placed), true, "other"),
+            ("the bytes", full_bytes, false, "first"),
+            ("the bytes", full_bytes, true, "first"),
+        ];
+        for (i, (what, read, during, again)) in rows.into_iter().enumerate() {
+            let path = dir.file(&format!("card-{i}.pdf"));
+            let placed = linked_to(&path);
+            let given = |roots: &Arc<AutomationRoots>| {
+                let bytes = confine(Some(roots), || read(&placed, &preview))?;
+                Some(String::from_utf8(bytes.to_vec()).unwrap())
+            };
+            turn(true);
+            std::fs::write(&path, "first").unwrap();
+            let _output = OutputReads::begin();
+            if during {
+                let setting = on.clone();
+                super::DURING_LINKED_READ.set(Some(Box::new(move || setting.store(false, Ordering::SeqCst))));
+            }
+            let first = given(&any);
+            assert!(super::DURING_LINKED_READ.take().is_none(), "{what}: the file was read");
+            turn(false);
+            let off = [given(&any), given(&none)];
+            assert_eq!(off, [None, None], "{what}, turned off before the read ends: {during}");
+            std::fs::write(&path, "other").unwrap();
+            turn(true);
+            let got = [first, given(&any)];
+            assert_eq!(got.each_ref().map(Option::as_deref), [Some("first"), Some(again)], "{what}, turned off before the read ends: {during}");
+        }
+    }
+
     /// Objects that show different pages of one linked file show one read of it in an output, also when the
     /// file is removed in between and when the links store no fingerprint. The next output looks for the file.
     #[test]

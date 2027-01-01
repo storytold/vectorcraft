@@ -39,7 +39,7 @@ impl Session {
         vectorcraft_doc::placed_document::set_file_reader(cmd::place::document::read_file_again);
         vectorcraft_doc::placed_document::set_read_check(|path| file_access::check_read(path).is_ok());
         // Callers that may read different files get reads of their own of a placed document.
-        vectorcraft_doc::placed_document::set_read_scope(|| std::sync::Arc::new(file_access::ScopeHandle::capture_now()));
+        vectorcraft_doc::placed_document::set_read_scope(|| std::sync::Arc::new(file_access::CallerScope::capture()));
         // The background workers of placed documents and the threads with a deep stack read files in
         // the scope that asked.
         vectorcraft_doc::placed_document::set_scope_capture(|| {
