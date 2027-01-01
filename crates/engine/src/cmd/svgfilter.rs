@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply SVG Filter",
             [],
             None,
-            "{name, ids?|id?, item?, index?} apply the document's SVG filter `name`, or the default filter of that name when the document holds none (svgFilter.list), to ids or the selection as a live svg.filter effect, as one undo step, like effect.apply → {ids, index, item}; with index, the filter takes the place of the applied svg.filter effect at index of item, like effect.setParams → {ids}; a default is copied into the document in the same undo step, which is refused when the document already holds 64 filters",
+            "{name, ids?|id?, item?, index?, aligned?: bool} apply the document's SVG filter `name`, or the default filter of that name when the document holds none (svgFilter.list), to ids or the selection as a live svg.filter effect, as one undo step, like effect.apply → {ids, index, item}; with index, the filter takes the place of the applied svg.filter effect at index of item, like effect.setParams → {ids}; aligned: index and item are rows of one object's stack, and the filter replaces the effects that effect.setParams with aligned would edit: docs/mcp.md (without index, as in effect.apply); without it, each object's effect at index is replaced; a default is copied into the document in the same undo step, which is refused when the document already holds 64 filters",
             has_doc,
             apply
         ),
@@ -249,6 +249,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "svgFilter.apply";
     let name = name_param(p, C)?;
+    super::appearance::aligned(p, C)?;
     let filters = &s.doc()?.doc.svg_filters;
     // The document's filter of that name, or the default of that name, which the document then takes.
     let (f, copied) = match (filters.iter().find(|f| f.name == name), default_filter(&name)) {
@@ -265,7 +266,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         true => json!({ "index": p["index"], "params": { "name": f.name, "xml": f.xml } }),
         false => json!({ "effect": effects::SVG_FILTER, "params": { "name": f.name, "xml": f.xml } }),
     };
-    for key in ["ids", "id", "item"] {
+    for key in ["ids", "id", "item", "aligned"] {
         if let Some(v) = p.get(key) {
             q[key] = v.clone();
         }
