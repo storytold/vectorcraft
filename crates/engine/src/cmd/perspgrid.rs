@@ -19,7 +19,7 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, folded_name, is_builtin, place_of_name};
 use vectorcraft_tools::distort::perspective::infer::{HIT_PX, InferSource};
-use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetHit, WidgetPlace};
+use vectorcraft_tools::distort::perspective::widget::{PlaneTargets, WidgetCorner, WidgetHit, WidgetPlace};
 use vectorcraft_tools::distort::perspective::{GridDefinition, MAX_DEPTH, PerspectiveGrid};
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
@@ -108,7 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Automatic Plane Positioning",
             [],
             None,
-            "{at?: [x, y], tolerance?: pt around `at` (default 6), clear?: bool} with `at` on an anchor point of shown art in perspective, or on a gridline intersection of a plane that shows, the active plane moves through that point for now and the other planes hide (the Perspective Selection tool: Shift held over one with no button down). An anchor point within reach wins over an intersection, and perspective.widget.options turns either off. Making another plane active (perspective.plane.set) brings that plane through the same point. The plane goes back to its place when an object is drawn on it or attached to it (perspective.draw, perspective.attach, an object brought into perspective by perspective.move or perspective.transform; a drag keeps it held until the drag is committed, and a point found while a panel's preview is open stays held once the preview is kept), when a plane is moved (perspective.plane.move, perspective.plane.matchObject), when the grid hides or no plane is active, when the file is opened again, and with `clear` (Escape with the Perspective Selection tool). View state: not an undo step; no params reads it → {active, plane, offset: where the active plane is, point?: [x, y, z] in the grid's frame, source?: anchor|gridline (what `at` found; absent when nothing was within reach)}",
+            "{at?: [x, y], tolerance?: pt around `at` (default 6), anchorPoint?: bool, gridlineIntersection?: bool (what `at` can find; default: as perspective.widget.options sets them), clear?: bool} with `at` on an anchor point of shown art in perspective, or on a gridline intersection of a plane that shows, the active plane moves through that point for now and the other planes hide (the Perspective Selection tool: Shift held over one with no button down). An anchor point within reach wins over an intersection, and perspective.widget.options turns either off. Making another plane active (perspective.plane.set) brings that plane through the same point. The plane goes back to its place when an object is drawn on it or attached to it (perspective.draw, perspective.attach, an object brought into perspective by perspective.move or perspective.transform; a drag keeps it held until the drag is committed, and a point found while a panel's preview is open stays held once the preview is kept), when a plane is moved (perspective.plane.move, perspective.plane.matchObject), when the grid hides or no plane is active, when the file is opened again, and with `clear` (Escape with the Perspective Selection tool). View state: not an undo step; no params reads it → {active, plane, offset: where the active plane is, point?: [x, y, z] in the grid's frame, source?: anchor|gridline (what `at` found; absent when nothing was within reach)}",
             has_doc,
             plane_infer
         ),
@@ -280,7 +280,7 @@ fn grid_define(s: &mut Session, p: &Value) -> Result<Value> {
 /// the attached objects stay attached).
 pub(crate) fn grid_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.grid.preset";
-    let name = match (str_param(p, "name"), p.get("kind").and_then(Value::as_u64)) {
+    let name = match (super::recorded_text(p, "name", C)?, super::recorded_index(p, "kind", C)?) {
         (Some(n), _) => n.to_string(),
         (None, Some(k @ 1..=3)) => PerspectiveGrid::normal(k as u8, LETTER).name,
         _ => return Err(bad(C, "kind must be 1, 2 or 3, or give a preset `name` (see perspective.presets.list)")),
@@ -349,7 +349,7 @@ fn document_definition(s: &Session, p: &Value) -> Result<GridDefinition> {
 
 fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "perspective.presets.save";
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_perspective_preset_name(),
@@ -360,7 +360,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.persp_saved_index(&name);
     let saved = at.and_then(|i| s.prefs.perspective_presets.get(i)).cloned();
     // A saved preset changes from its own fields unless `preset` says where to start.
-    let base = match (str_param(p, "preset"), &saved) {
+    let base = match (super::recorded_text(p, "preset", C)?, &saved) {
         (Some(b), _) => {
             s.perspective_preset(b).ok_or_else(|| bad(C, format!("no perspective grid preset named `{b}` (see perspective.presets.list)")))?
         }
@@ -368,7 +368,7 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => document_definition(s, p)?,
     };
     let mut def = base.merged(p).map_err(|e| bad(C, e))?;
-    def.name = match str_param(p, "newName").map(str::trim) {
+    def.name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.persp_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
@@ -419,9 +419,9 @@ fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_FILE_BYTES {
         return Err(too_large(C));
     }
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
-            fileio::write_file(path, text.as_bytes())?;
+            fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
@@ -688,6 +688,16 @@ fn plane_infer(s: &mut Session, p: &Value) -> Result<Value> {
     if clear && at.is_some() {
         return Err(bad(C, "give `at` or `clear`, not both"));
     }
+    let preferred = s.prefs.perspective_widget.targets();
+    let targets = PlaneTargets {
+        anchors: switch_or(p, "anchorPoint", preferred.anchors, C)?,
+        gridlines: switch_or(p, "gridlineIntersection", preferred.gridlines, C)?,
+    };
+    // The options are preferences, which a replay can find changed.
+    if at.is_some() && s.notes_preferences() {
+        s.note_journal("anchorPoint", targets.anchors.into());
+        s.note_journal("gridlineIntersection", targets.gridlines.into());
+    }
     let doc = &s.doc()?.doc;
     if let Some(cause) = PerspectiveGrid::unreadable(doc) {
         return Err(EngineError::Other(cause));
@@ -704,7 +714,6 @@ fn plane_infer(s: &mut Session, p: &Value) -> Result<Value> {
             if g.plane == Plane::None {
                 return Err(EngineError::Other("no active perspective plane".into()));
             }
-            let targets = s.prefs.perspective_widget.targets();
             if !targets.any() {
                 return Err(EngineError::Other(
                     "Automatic Plane Positioning is off: turn on anchorPoint or gridlineIntersection (perspective.widget.options)".into(),

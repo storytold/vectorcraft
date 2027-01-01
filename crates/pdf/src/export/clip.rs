@@ -222,7 +222,8 @@ impl Exporter<'_> {
     fn splits_type(&self, t: &TextObject) -> bool {
         t.runs.iter().all(|r| {
             let c = &r.style;
-            opaque_paint(&c.fill) && !self.area_paint(&c.fill, true) && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
+            let opaque = c.fill_opacity >= 1.0 && opaque_paint(&c.fill) && !self.area_paint(&c.fill, true);
+            opaque && !c.overprint_fill && !c.has_stroke() && r.inline.is_none()
         })
     }
 
@@ -257,6 +258,31 @@ impl Exporter<'_> {
                 s.push_mask(mask);
             }
             None => s.push_clip_path(path, &rule),
+        }
+    }
+
+    /// Draws opaque art with `draw` in the clipping path `bp` (`path`, filled by `rule`): once, or once for
+    /// each part of a path that is longer than some renderers draw on `page` ([`Self::written_parts`]).
+    pub(super) fn draw_opaque_clipped(
+        &self,
+        s: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        rule: krilla::paint::FillRule,
+        page: Rect,
+        draw: impl Fn(&mut Surface),
+    ) {
+        let clipped = |s: &mut Surface, path: &Path| {
+            s.push_clip_path(path, &rule);
+            draw(s);
+            s.pop();
+        };
+        let Some(parts) = self.written_parts(s, &[bp], page, page) else { return clipped(s, path) };
+        for part in &parts {
+            s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
+            for path in &part.paths {
+                clipped(s, path);
+            }
+            s.pop();
         }
     }
 
@@ -720,7 +746,47 @@ fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, Document, Effect, FillLayer, StrokeLayer, TextRun};
+
     use super::*;
+
+    /// A fill or stroke that shows more than itself where parts overlap is not painted part by part in a PDF
+    /// knockout group.
+    #[test]
+    fn only_a_plain_fill_or_stroke_is_painted_part_by_part_in_a_knockout_group() {
+        let (doc, settings) = (Document::new(100.0, 100.0), crate::PdfSettings::default());
+        let ex = Exporter::new(&doc, &settings);
+        let effects = || vec![Effect { id: "path.offsetPath".into(), params: serde_json::json!({}), visible: true }];
+        let changes: [fn(&mut FillLayer); _] = [|_| {}, |f| f.overprint = true, |f| f.opacity = 0.5, |f| f.blend = BlendMode::Multiply];
+        let fills = changes.map(|change| {
+            let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+            change(&mut fill);
+            ex.splits(&AppearanceItem::Fill(fill))
+        });
+        assert_eq!(fills, [true, false, false, false], "plain, overprint, opacity, blend mode");
+        let changed = AppearanceItem::Fill(FillLayer { effects: effects(), ..FillLayer::new(Paint::solid(Color::BLACK)) });
+        assert!(!ex.splits(&changed), "a fill with an effect");
+        let stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let strokes = [stroke.clone(), StrokeLayer { align: StrokeAlign::Inside, ..stroke.clone() }, StrokeLayer { effects: effects(), ..stroke }];
+        assert_eq!(strokes.map(|st| ex.splits(&AppearanceItem::Stroke(st))), [true, false, false], "plain, inside its path, an effect");
+    }
+
+    /// So are characters only when all of them have an opaque fill alone.
+    #[test]
+    fn only_type_with_plain_fills_is_painted_part_by_part_in_a_knockout_group() {
+        let (doc, settings) = (Document::new(100.0, 100.0), crate::PdfSettings::default());
+        let ex = Exporter::new(&doc, &settings);
+        let plain = CharStyle { fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let overprints = CharStyle { overprint_fill: true, ..plain.clone() };
+        let stroked = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..plain.clone() };
+        let splits = [plain.clone(), overprints, stroked].map(|style| {
+            let mut text = TextObject::point(Point::ZERO, "Plain", plain.clone());
+            text.runs.push(TextRun { text: "Last".into(), style, inline: None });
+            ex.splits_type(&text)
+        });
+        assert_eq!(splits, [true, false, false], "the last run is plain, overprints or has a stroke");
+    }
 
     /// The parts of one path.
     fn parts(path: &BezPath, shown: Rect, limits: Limits) -> Option<Vec<Part>> {

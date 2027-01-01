@@ -14,12 +14,15 @@
 //! the image's size is capped before its pixels are allocated.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::sync::Arc;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::{
     Color,
     cms::{self, CmsError, IccProfile, Intent, Lab, PROCESS_PLATES, ProfileKind, lab::lab_to_srgb},
 };
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::{MAX_ICC, TooLarge, copied, icc_color_space, reserved, valid_icc, zeroed};
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 
@@ -143,6 +146,8 @@ pub(super) struct Header<'a> {
     merged: Part<'a>,
     /// What the layer and mask information gives about the layers.
     blocks: LayerBlocks<'a>,
+    /// The embedded CMYK profile as read, once it is asked for ([`cmyk_profile`]).
+    ink_profile: OnceCell<Result<InkRead, String>>,
 }
 
 /// The header of `file`, which starts with `head`.
@@ -194,7 +199,8 @@ pub(super) fn header<'a>(head: &[u8], file: &Part<'a>) -> Result<Header<'a>, Str
     let palette = palette.sub(0, palette.len().min(PALETTE))?;
     let (palette, resources) = (palette.bytes()?, held_resources(&resources)?);
     let blocks = LayerBlocks::read(&layers, psb);
-    let h = Header { psb, channels, width, height, depth, mode, palette, resources, merged: r.rest(), blocks };
+    let ink_profile = OnceCell::new();
+    let h = Header { psb, channels, width, height, depth, mode, palette, resources, merged: r.rest(), blocks, ink_profile };
     if channels > MAX_CHANNELS && !merged_alpha(&h) {
         return Err(DAMAGED.into());
     }
@@ -440,7 +446,7 @@ pub(super) fn tiff_layer_transparency(
     }
     let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
     let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
-    let layer = file.layer(0)?.rgba8().ok()?;
+    let layer = file.layer(0)?.rgba8_within(allowance.saturating_sub(used)).ok()?;
     let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
     let mut rgba = image::RgbaImage::new(width, height);
     image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
@@ -810,6 +816,44 @@ pub(super) fn check_merged_packbits(file: &PsdSource<'_>, max_alloc: u64) -> Res
     Ok(())
 }
 
+/// The note of a file whose merged image, the last part of the file, isn't all there.
+pub const MERGED_CUT_SHORT: &str = "this PSD file ends early: part of its merged image is missing";
+
+/// Checks whether `file` ends inside its merged image. A file that ends before the image has none.
+pub fn merged_cut_short<'a>(file: impl Into<PsdSource<'a>>) -> Result<bool, cancel::Cancelled> {
+    let file = file.into();
+    let ends_early = |h| merged_ends_early(h, file.raster_allowance()).unwrap_or(true);
+    let cut_short = file.header().is_ok_and(|h| h.merged.len() > 0 && ends_early(h));
+    cancel::check()?;
+    Ok(cut_short && file.is_readable())
+}
+
+/// Is the merged image of the file with header `h` shorter than its header and row lengths say? An error
+/// when it ends inside the row lengths, or its zipped data is damaged. Of zipped data, the first `allowance`
+/// bytes it unpacks to are checked.
+fn merged_ends_early(h: &Header<'_>, allowance: u64) -> Result<bool, String> {
+    let (method, data) = h.merged.split_u16()?;
+    let (channels, rows) = (h.channels as u64, u64::from(h.height));
+    let samples = (channels * rows).saturating_mul(row_bytes(h.width as usize, h.depth) as u64);
+    match method {
+        0 => Ok(data.len() < samples),
+        // Zipped data is unpacked to find its end, up to what decoding the file may take.
+        2 | 3 => data.inflates_short_of(samples.min(allowance)),
+        1 => {
+            let size = if h.psb { 4 } else { 2 };
+            let mut r = data.scan_samples();
+            let mut packed = 0u64;
+            for _ in 0..channels {
+                let counts = r.part(rows * size as u64)?.bytes()?;
+                let count = |n: &[u8]| n.iter().fold(0u64, |n, &b| n << 8 | u64::from(b));
+                packed = counts.chunks_exact(size).map(count).fold(packed, u64::saturating_add);
+            }
+            Ok(r.rest().len() < packed)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// `wanted` bytes of zipped image data, rows of `row` bytes; with `predicted`, each row stores the
 /// difference from the sample before it. In 32-bit data a row stores the first bytes of its samples,
 /// then their second bytes, and so on, and the differences run byte by byte along the whole row (as
@@ -1072,18 +1116,39 @@ fn read_profile(icc: &[u8], space: [u8; 4], not: &str) -> Result<IccProfile, Str
 /// A CMYK profile that is well-formed or readable, with any warning about using it to convert inks.
 pub(super) struct InkProfile<'a> {
     pub(super) bytes: &'a [u8],
-    conversion_note: Option<String>,
-    unreadable: bool,
+    pub(super) read: InkRead,
 }
 
-/// The embedded CMYK profile, if any. A well-formed profile stays with the inks when the color
-/// engine refuses it for its size or its kind. One with damaged contents, such as a tag table that
-/// lists a tag twice, is dropped ([`IccProfile::check_contents`]).
+/// What reading an [`InkProfile`] gives.
+#[derive(Clone)]
+pub(super) struct InkRead {
+    /// The profile, unless the color engine can't read it.
+    pub(super) profile: Option<Arc<IccProfile>>,
+    /// Why the profile can't convert the inks that become RGB. `None` for one that converts them.
+    conversion_note: Option<String>,
+}
+
+impl InkRead {
+    /// The profile, when it converts the inks that become RGB.
+    fn converting(self) -> Option<Arc<IccProfile>> {
+        self.profile.filter(|_| self.conversion_note.is_none())
+    }
+}
+
+/// The embedded CMYK profile, if any, read once for the file. A well-formed profile stays with the
+/// inks when the color engine refuses it for its size or its kind. One with damaged contents, such as
+/// a tag table that lists a tag twice, is dropped ([`IccProfile::check_contents`]).
 pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a>>, String> {
     if h.mode != Mode::Cmyk {
         return Ok(None);
     }
     let Some(bytes) = embedded_icc(h) else { return Ok(None) };
+    let read = h.ink_profile.get_or_init(|| read_ink_profile(bytes)).clone()?;
+    Ok(Some(InkProfile { bytes, read }))
+}
+
+/// `bytes` read as a CMYK profile for [`cmyk_profile`].
+fn read_ink_profile(bytes: &[u8]) -> Result<InkRead, String> {
     if bytes.len() > MAX_ICC {
         return Err(LARGE_PROFILE.into());
     }
@@ -1091,19 +1156,25 @@ pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a
         return Err(NOT_CMYK.into());
     }
     let well_formed = valid_icc(bytes, *b"CMYK");
-    let (conversion_note, unreadable) = match IccProfile::from_bytes(None, bytes) {
-        Ok(_) if !well_formed => (Some(DAMAGED_INK_PROFILE.into()), false),
-        Ok(profile) if !profile.usable() => (Some(UNUSABLE_INK_PROFILE.into()), false),
-        Ok(_) => (None, false),
+    match IccProfile::from_bytes(None, bytes) {
+        Ok(profile) => {
+            let conversion_note = if !well_formed {
+                Some(DAMAGED_INK_PROFILE.into())
+            } else if !profile.usable() {
+                Some(UNUSABLE_INK_PROFILE.into())
+            } else {
+                None
+            };
+            Ok(InkRead { profile: Some(Arc::new(profile)), conversion_note })
+        }
         Err(e) if well_formed => {
             if e != CmsError::LargeTables {
                 IccProfile::check_contents(bytes).map_err(|damage| damage.to_string())?;
             }
-            (Some(left_out_note("CMYK", &e.to_string())), true)
+            Ok(InkRead { profile: None, conversion_note: Some(left_out_note("CMYK", &e.to_string())) })
         }
-        Err(_) => return Err(NOT_CMYK.into()),
-    };
-    Ok(Some(InkProfile { bytes, conversion_note, unreadable }))
+        Err(_) => Err(NOT_CMYK.into()),
+    }
 }
 
 /// The warning for a CMYK document whose profile is dropped or unreadable, or whose profile can't
@@ -1111,7 +1182,7 @@ pub(super) fn cmyk_profile<'a>(h: &'a Header<'_>) -> Result<Option<InkProfile<'a
 pub(super) fn ink_profile_note(profile: Result<Option<InkProfile<'_>>, String>, converted: bool) -> Option<String> {
     match profile {
         Err(why) => Some(left_out_note("CMYK", &why)),
-        Ok(Some(profile)) if converted || profile.unreadable => profile.conversion_note,
+        Ok(Some(InkProfile { read, .. })) if converted || read.profile.is_none() => read.conversion_note,
         Ok(_) => None,
     }
 }
@@ -1122,12 +1193,11 @@ pub const CMYK_PROFILE_NOTE_PREFIX: &str = "the profile the file embeds can't be
 /// The warning for a document whose images carry no profile because the one it embeds can't be used
 /// for its `colors`, and `why`.
 fn left_out_note(colors: &str, why: &str) -> String {
-    let prefix = if colors == "CMYK" {
-        Cow::Borrowed(CMYK_PROFILE_NOTE_PREFIX)
+    if colors == "CMYK" {
+        format!("{CMYK_PROFILE_NOTE_PREFIX}{why}), so they show as those of a file without one")
     } else {
-        Cow::Owned(format!("the profile the file embeds can't be used for its {colors} colors ("))
-    };
-    format!("{prefix}{why}), so they show as those of a file without one")
+        format!("the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one")
+    }
 }
 
 /// A profile as a file, and as read.
@@ -1185,11 +1255,14 @@ pub(super) fn gray_image(img: image::RgbaImage) -> Result<image::DynamicImage, S
 
 /// The conversion of ink amounts (0..1) to sRGB for a document's colors that don't keep their inks:
 /// through a CMYK document's own profile when it has a usable one, else through the active color
-/// settings ([`vectorcraft_doc::source_icc::cmyk_source`]). The embedded profile is used if it passes
-/// [`valid_icc`] and has a usable transform. It is read when the first color converts.
+/// settings ([`vectorcraft_doc::source_icc::cmyk_source_of`]). The embedded profile is used if it passes
+/// [`valid_icc`] and has a usable transform. It is asked for when the first color converts, and shared
+/// with what else reads it ([`cmyk_profile`]).
 pub(super) fn ink_converter(h: &Header<'_>) -> impl Fn([f32; 4]) -> [f32; 3] {
-    let icc = (h.mode == Mode::Cmyk).then(|| embedded_icc(h)).flatten();
-    let cms = std::cell::LazyCell::new(move || vectorcraft_doc::source_icc::cmyk_source(icc));
+    let cms = std::cell::LazyCell::new(move || {
+        let own = cmyk_profile(h).ok().flatten().and_then(|profile| profile.read.converting());
+        vectorcraft_doc::source_icc::cmyk_source_of(own)
+    });
     move |inks| cms.cmyk_to_srgb(inks, false)
 }
 
@@ -1452,7 +1525,8 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     let pixels = u64::from(h.width) * u64::from(h.height);
     let process: &[&str] = if h.mode == Mode::Multichannel { &[] } else { &PROCESS_PLATES };
     let plates = spots.len() + process.len();
-    let icc = cmyk_profile(h).ok().flatten().map(|profile| profile.bytes);
+    let own = cmyk_profile(h).ok().flatten();
+    let icc = own.as_ref().map(|profile| profile.bytes);
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
         return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
     }
@@ -1460,7 +1534,7 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
-    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_cmyk_icc(profile).ok());
+    let embedded = own.filter(|_| !same_profile).and_then(|own| cms.with_cmyk_profile(own.read.profile?).ok());
     let usable = same_profile || embedded.is_some();
     // With an unusable source profile, interpret both the unchanged base ink numbers and the
     // spot equivalents in the document's CMYK space, as for an untagged file.

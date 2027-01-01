@@ -78,6 +78,7 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
     if let Some(f) = fill {
         for r in &mut text.runs {
             r.style.fill = f.paint.clone();
+            r.style.fill_opacity = 1.0;
             r.style.fill_source_inks = f.source_inks.clone();
         }
     }
@@ -86,7 +87,8 @@ pub(super) fn own_paint(n: &Node, t: &TextObject, lay: &TextLayout, to_user: Aff
         if (painted || fill.is_some()) && glyphs_overlap(lay, s, width) {
             return None;
         }
-        let drawn = StrokeLayer { width, ..s.clone() };
+        // The element has the opacity of a stroke alone.
+        let drawn = StrokeLayer { width, opacity: 1.0, ..s.clone() };
         for r in &mut text.runs {
             r.style.set_stroke_layer(&drawn);
         }
@@ -134,12 +136,12 @@ fn reads_alike(t: &TextObject, lay: &TextLayout, fewer: bool) -> bool {
 /// `lay`. Complex scripts in a Standard composer, which sets them unshaped, are the layout's own, and
 /// so is the glyph of a character that no font has. The file says which ligatures, contextual
 /// alternates, capital forms and optical size the font draws ([`crate::css::type_props`],
-/// [`crate::css::font_props`]). The layout adds tracking once after a character that All Caps shows
-/// as several (`ß`), and a reader adds it after each of them.
+/// [`crate::css::font_props`]). The capitals of a tracked character that All Caps shows as several
+/// (`ß`) are in more than one `<tspan>` ([`super::capital_pieces`]), and a reader may leave out the
+/// font's kerning between two of them.
 fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
-    let tracked_caps = |st: &CharStyle| st.all_caps && st.tracking + st.kerning.unwrap_or(0.0) != 0.0;
     let grows = |r: &TextRun| r.text.chars().any(|c| c.to_uppercase().nth(1).is_some());
-    if t.runs.iter().any(|r| tracked_caps(&r.style) && grows(r)) {
+    if t.runs.iter().any(|r| super::tracked_capitals(&r.style) && grows(r)) {
         return false;
     }
     let text = t.plain_text();
@@ -153,7 +155,7 @@ fn shaped_alike(t: &TextObject, lay: &TextLayout) -> bool {
 /// Whether `c` is of a script written from left to right that a Standard composer sets unshaped
 /// (the Indic scripts, Mongolian and Phags-pa). Type with right-to-left characters is written by
 /// its own rules.
-fn is_complex(c: char) -> bool {
+pub(super) fn is_complex(c: char) -> bool {
     matches!(c, '\u{900}'..='\u{dff}' | '\u{1800}'..='\u{18af}' | '\u{1cd0}'..='\u{1cff}' | '\u{a840}'..='\u{a87f}' | '\u{a8e0}'..='\u{a8ff}')
 }
 

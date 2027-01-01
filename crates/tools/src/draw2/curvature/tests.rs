@@ -13,6 +13,22 @@ fn curvature_tool_shows_its_cursor() {
     assert_eq!(CurvatureTool::default().cursor(&cx, Point::new(10.0, 10.0), Mods::default()), Cursor::Curvature);
 }
 
+/// Points turned by a quarter with an uneven scale are told from points mirrored across a diagonal.
+#[test]
+fn a_mirror_that_swaps_the_axes_is_not_a_quarter_turn() {
+    let corner = [(100.0, 100.0), (200.0, 100.0), (200.0, 300.0)].map(|(x, y)| (Point::new(x, y), true));
+    let mapped = |to: fn(Point) -> Point| SubPath::polyline(&corner.map(|(p, _)| to(p)), false);
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.y, p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(0.5 * p.y, -p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(0.5 * p.y, p.x)), &corner, true));
+    assert!(!stretched(&mapped(|p| Point::new(-0.5 * p.y, -p.x)), &corner, true));
+    assert!(stretched(&mapped(|p| Point::new(-0.5 * p.x, p.y)), &corner, false));
+    // The corner drawn from its other end, turned by 180 degrees and halved: its order is the reverse.
+    let halved = [(200.0, 300.0), (200.0, 100.0), (100.0, 100.0)].map(|(x, y)| Point::new(500.0 - 0.5 * x, 500.0 - 0.5 * y));
+    let (_, current) = carried(&SubPath::polyline(&halved, false), &corner, Some(2)).expect("the same corners");
+    assert_eq!(current, Some(0));
+}
+
 #[test]
 fn first_click_creates_then_notify_tracks_path() {
     let (d, id) = doc_with_rect();
@@ -57,6 +73,26 @@ fn points_snap_to_smart_guides() {
 
 fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
+}
+
+/// A press on an end of the selected path goes on from it only with Alt, so only then is the path
+/// outlined, also where the pointer snaps to nothing.
+#[test]
+fn only_alt_outlines_the_path_whose_end_is_continued() {
+    let (mut d, id) = doc_with_rect();
+    *d.node_mut(id).unwrap().path_data_mut().unwrap() = PathData::single(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 100.0)], false));
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([id]);
+    let c = cx(&d, &s, &p);
+    let narrow = ToolContext { snapping_tolerance: 1.0, ..c };
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (c, at) in [(&c, pt(200.0, 100.0)), (&narrow, pt(203.0, 103.0))] {
+        for (m, want) in [(Mods::default(), None), (alt, Some(id))] {
+            let mut t = CurvatureTool::default();
+            t.pointer(c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(m));
+            assert_eq!(t.hover_object(c, at, m).map(|h| h.id), want, "at {at:?} with {m:?}");
+        }
+    }
 }
 
 /// An open pen-style path: a corner start, two smooth anchors with uneven handles, a cusp and

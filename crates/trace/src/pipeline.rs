@@ -40,6 +40,8 @@ pub struct TraceResult {
     /// Auto Grouping: for each of `paths`, the path it lies inside, if any (empty without the
     /// option). Each path drawn together with those inside it, in the order they have here, paints
     /// what `paths` paints in its order.
+    /// With more than 20,000 paths, none has a parent. When the order checks of a deeply nested
+    /// trace reach their shared limit, the paths not yet checked have no parent.
     pub parents: Vec<Option<usize>>,
     /// Keep Colors: the colors listed in [`TraceParams::keep_colors`] (as written) that no color
     /// the trace found matches, so that nothing of them is traced. (Flat Logo mode: empty.)
@@ -219,10 +221,9 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: St
     }
     let traced = {
         let job = p.job(0);
-        // A layer takes about ten bytes a pixel of its box while it is traced (its mask, the labels
-        // of its components, the stack that fills them, its edges): as many layers at a time as fit
-        // in half a gigabyte, so that a large image is not traced at the cost of gigabytes.
-        let at_a_time = ((512 << 20) / (p.largest() * 10)).max(1);
+        // As many layers at a time as fit in half a gigabyte, so that a large image is not traced at
+        // the cost of gigabytes.
+        let at_a_time = ((512 << 20) / p.layer_bytes()).max(1);
         let total = p.layers.len() as u64;
         if !steps(0, total) {
             return Err(TraceError::Cancelled);
@@ -321,8 +322,33 @@ impl Prepared<'_> {
     }
 
     /// The pixel count of the largest layer's box (at least 1).
+    ///
+    /// Overlapping traces each layer together with every color above it (`Layers::contours`), so the
+    /// bottom layer's box is the one around all the colors that are not left out, however small and
+    /// far apart they are.
     fn largest(&self) -> usize {
-        self.boxes.iter().flatten().map(|b| (b.2 - b.0) * (b.3 - b.1)).max().unwrap_or(1).max(1)
+        let area = |b: PixelBox| b.2.saturating_sub(b.0).saturating_mul(b.3.saturating_sub(b.1));
+        let boxes = self.boxes.iter().zip(&self.left_out).filter(|&(_, &out)| !out).filter_map(|(b, _)| *b);
+        let largest = if self.params.method == Method::Overlapping {
+            boxes.reduce(|u, b| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))).map(area)
+        } else {
+            boxes.map(area).max()
+        };
+        largest.unwrap_or(1).max(1)
+    }
+
+    /// Estimated bytes to trace one layer (`Layers::layer`). Contours use ten bytes per box pixel
+    /// for the mask, component labels, flood stack, and edges. Create Strokes adds two bytes per
+    /// image pixel for the line and visited masks. Its component buffers are freed before contouring,
+    /// so only the larger per-box estimate counts.
+    fn layer_bytes(&self) -> usize {
+        const CONTOUR_BYTES: usize = 10;
+        // Pixel list (8), crop mask (1), first distance result (4), seed mask (1),
+        // second distance grid (8), and second distance result (4).
+        const STROKE_BYTES: usize = 26;
+        let (box_bytes, image_bytes) =
+            if self.params.strokes { (CONTOUR_BYTES.max(STROKE_BYTES), self.q.labels.len().saturating_mul(2)) } else { (CONTOUR_BYTES, 0) };
+        self.largest().saturating_mul(box_bytes).saturating_add(image_bytes)
     }
 
     /// The result of `paths`, the layers traced together ([`Prepared::stacks`]).
@@ -622,4 +648,67 @@ pub(crate) fn bw_tones(img: &Raster, q: &Quantized) -> [f64; 2] {
         none
     };
     [percentile(&hist[0], 0.98, 255.0), percentile(&hist[1], 0.02, 0.0)]
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use crate::Palette;
+
+    /// A 200 × 200 image with black and red patches in opposite corners, and its trace settings.
+    fn patches(params: TraceParams) -> (Raster, TraceParams) {
+        let img = Raster::from_fn(200, 200, |x, y| {
+            if x < 10 && y < 10 {
+                [0, 0, 0, 255]
+            } else if x >= 190 && y >= 190 {
+                [220, 30, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let params = TraceParams { mode: Mode::Color, palette: Palette::Limited, colors: 2, ..params };
+        (img, params)
+    }
+
+    /// [`Prepared::largest`] and [`Prepared::layer_bytes`] for the two patches.
+    fn sizes(params: TraceParams) -> (usize, usize) {
+        let (img, params) = patches(params);
+        match prepare(Source::Borrowed(&img), &params, usize::MAX, &|_, _| true).unwrap() {
+            Begun::Layers(p) => (p.largest(), p.layer_bytes()),
+            Begun::Done(_) => panic!("layers expected"),
+        }
+    }
+
+    /// Create Strokes looks for lines in the whole image, however small the layers are.
+    #[test]
+    fn a_layer_with_strokes_counts_the_whole_image() {
+        let with_strokes = |strokes| sizes(TraceParams { strokes, ..TraceParams::default() });
+        let (pixels, bytes) = with_strokes(false);
+        assert_eq!(bytes, 10 * pixels);
+        assert_eq!(with_strokes(true), (pixels, 26 * pixels + 2 * 200 * 200));
+    }
+
+    /// Overlapping traces a layer over all the colors above it, so the memory a layer takes follows
+    /// the box round every color, not the box of its own.
+    #[test]
+    fn overlapping_sizes_a_layer_by_the_box_round_all_colors() {
+        let largest = |method, keep: &[&str]| {
+            let keep_colors = keep.iter().map(|k| k.to_string()).collect();
+            sizes(TraceParams { method, keep_colors, ..TraceParams::default() }).0
+        };
+        assert!(largest(Method::Overlapping, &[]) >= 190 * 190, "the union of the colors' boxes counts");
+        assert!(largest(Method::Abutting, &[]) < 190 * 190, "abutting layers are each their own color's");
+        // No layer reaches under a color that is left out.
+        assert!(largest(Method::Overlapping, &["#000000"]) < 190 * 190, "a color left out does not count");
+    }
+
+    #[test]
+    fn keep_colors_that_match_no_patch_trace_no_paths() {
+        let params = TraceParams { keep_colors: vec!["#00ff00".into()], ..TraceParams::default() };
+        assert_eq!(sizes(params.clone()), (1, 10));
+        let (img, params) = patches(params);
+        let result = trace_within(&img, &params, usize::MAX).unwrap();
+        assert!(result.paths.is_empty());
+        assert_eq!(result.keep_unmatched, params.keep_colors);
+    }
 }

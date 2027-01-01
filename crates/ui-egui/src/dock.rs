@@ -110,7 +110,6 @@ fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "character"
                 | "color"
                 | "docInfo"
-                | crate::panels::find_replace_art::ID
                 | "magicWand"
                 | crate::panels::mockup::ID
                 | "openType"
@@ -1608,7 +1607,8 @@ pub(crate) mod tests {
     /// Accent Glow paints a glow.
     #[test]
     fn panel_dividers_change_the_lines_of_a_replayed_panel() {
-        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
         let mut app = properties_app();
         app.run("select.none", json!({})).unwrap();
         let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));

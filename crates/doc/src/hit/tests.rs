@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Appearance, Node};
+use crate::{Appearance, Node, Selection};
 use craft_geom::shapes;
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
@@ -52,6 +52,32 @@ fn stroked(d: &mut Document, points: &[(f64, f64)], closed: bool) -> NodeId {
 }
 
 const FRAME: [(f64, f64); 4] = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+
+/// Transform Each needs two whole objects with no selected anchors or ruler guides.
+#[test]
+fn transform_each_key_needs_two_whole_objects() {
+    let mut d = Document::new(200.0, 200.0);
+    let other = stroked(&mut d, &FRAME, true);
+    let key = d.alloc_id();
+    let child = d.alloc_id();
+    let layer = d.layers[0].id;
+    let path = Node::path(child, shapes::rectangle(Rect::new(120.0, 120.0, 160.0, 160.0)), Appearance::default_art());
+    d.insert(Some(layer), 0, Node::group(key, vec![Arc::new(path)])).unwrap();
+    let guide = d.add_ruler_guide(&crate::Guide::new(false, 110.0));
+
+    let mut selection = Selection { objects: vec![key, other], key: Some(key), ..Selection::default() };
+    assert_eq!(transform_each_key(&d, &selection), Some(key));
+    selection.anchors.insert(other, [(0, 0)].into());
+    assert_eq!(transform_each_key(&d, &selection), None, "direct-selected anchor");
+    selection.anchors.clear();
+    selection.toggle_guide(guide);
+    assert_eq!(transform_each_key(&d, &selection), None, "selected ruler guide");
+    selection.toggle_guide(guide);
+    selection.objects = vec![key];
+    assert_eq!(transform_each_key(&d, &selection), None, "one object");
+    selection.objects.push(child);
+    assert_eq!(transform_each_key(&d, &selection), None, "one object and its child");
+}
 
 #[test]
 fn an_unfilled_closed_path_is_hit_inside_unless_by_path_only_or_in_outline() {
@@ -454,6 +480,109 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
     assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
 }
 
+/// Masks prepared with a [`TypeRegion`] use it for a mask of type and for a group that holds type, and
+/// keep it for the next query. A mask without type, and art tested by plain shapes, do not use it.
+#[test]
+fn masks_by_type_outlines_use_the_given_region_only_for_type() {
+    fn right_half(_: &Node) -> Option<(BezPath, FillRule)> {
+        Some((shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 100.0)).to_bezpath(), FillRule::NonZero))
+    }
+    let (left, right) = (Point::new(50.0, 50.0), Point::new(150.0, 50.0));
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    for (type_mask, in_group) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let (mut mask, art) = half_clipped(&mut d);
+        if type_mask {
+            let type_object = crate::TextObject::point(Point::new(0.0, 80.0), "O", Default::default());
+            mask = Node::new(mask.id, NodeKind::Text(Box::new(type_object)));
+        }
+        if in_group {
+            mask = Node::group(d.alloc_id(), vec![Arc::new(mask)]);
+        }
+        let id = art.id;
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        clip.set_clips(true);
+        d.insert(Some(layer), 0, clip).unwrap();
+        let shows = |opt| {
+            let masks = AncestorClips::by_type_outlines(&d, id, opt, right_half);
+            [left, right].map(|p| masks.contains(p))
+        };
+        let before = evaluated();
+        assert_eq!(shows(HitOptions::default()), [!type_mask, type_mask], "in a group: {in_group}");
+        assert_eq!(shows(HitOptions::default()), [!type_mask, type_mask], "in a group: {in_group}");
+        assert_eq!(evaluated() - before, usize::from(type_mask), "in a group: {in_group}");
+        assert_eq!(shows(HitOptions { outline: true, ..Default::default() }), [true, true], "Outline view has no masks");
+        // A template layer keeps its masks in Outline view and draws them as in Preview.
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *template = true;
+        }
+        let masks = AncestorClips::by_type_outlines(&d, id, HitOptions { outline: true, ..Default::default() }, right_half);
+        assert_eq!([left, right].map(|p| masks.contains(p)), [!type_mask, type_mask], "in a group: {in_group}");
+    }
+}
+
+/// The start anchors in a clip group follow the region given for the type that clips it, in Preview and
+/// where the group is placed.
+#[test]
+fn placed_start_points_use_the_region_given_for_type() {
+    /// From 100 to 200 pt right of where the type starts.
+    fn beside(clip: &Node) -> Option<(BezPath, FillRule)> {
+        let b = clip.geometric_bounds()?;
+        Some((shapes::rectangle(Rect::new(b.x0 + 100.0, b.y0 - 100.0, b.x0 + 200.0, b.y1)).to_bezpath(), FillRule::NonZero))
+    }
+    let d = Document::new(300.0, 200.0);
+    let mask = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(0.0, 80.0), "O", Default::default()))));
+    let (left, right) = (Point::new(50.0, 20.0), Point::new(150.0, 20.0));
+    let art = Node::path(NodeId(2), shapes::line(left, right), Appearance::default_art());
+    let mut key = Node::group(NodeId(3), vec![Arc::new(mask), Arc::new(art)]);
+    key.set_clips(true);
+    for placement in [craft_geom::Affine::IDENTITY, craft_geom::Affine::translate((500.0, 0.0))] {
+        let picks = |outline, types: Option<TypeSource>| {
+            crate::blend::placed_start_points(&key, HitOptions { outline, ..Default::default() }, types, placement, |_| true)
+        };
+        assert_eq!(picks(false, Some((&d, beside))), [(1, right)], "{placement:?}");
+        assert_eq!(picks(false, None), [], "the frame holds neither point");
+        assert_eq!(picks(true, Some((&d, beside))), [], "Outline view keeps the frame");
+    }
+}
+
+/// The kept region of a type mask follows the document bounds of its inline graphic, given for the query
+/// and registered for clicks.
+#[test]
+fn a_type_mask_region_follows_its_inline_graphic_bounds() {
+    /// The bounds of the inline graphic that type starts with, or the frame of other type.
+    fn inline_region(mask: &Node) -> Option<(BezPath, FillRule)> {
+        let inline = match &mask.kind {
+            NodeKind::Text(t) => t.runs.first().and_then(|r| r.inline.as_ref()),
+            _ => None,
+        };
+        let bounds = inline.map_or_else(|| mask.geometric_bounds(), |i| i.bounds)?;
+        Some((shapes::rectangle(bounds).to_bezpath(), FillRule::NonZero))
+    }
+
+    set_type_region(inline_region);
+    let mut d = Document::new(300.0, 200.0);
+    let (symbol, art) = half_clipped(&mut d);
+    group_symbol(&mut d, "Square", vec![Arc::new(symbol)]);
+    let mut t = crate::TextObject::point(Point::ZERO, "", Default::default());
+    t.runs = vec![crate::TextRun::inline(crate::InlineArt::new("Square"), Default::default())];
+    let mask = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = art.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+    clip.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, clip).unwrap();
+
+    let p = d.inline_art_bounds("Square").unwrap().center();
+    let shows = |d: &Document| {
+        let opt = HitOptions::default();
+        [AncestorClips::by_type_outlines(d, id, opt, inline_region).contains(p), ancestor_clips_contain(d, id, p, opt)]
+    };
+    assert_eq!(shows(&d), [true, true]);
+    d.symbols.clear();
+    assert_eq!(shows(&d), [false, false]);
+}
+
 /// A clipping path that is a blend, itself or in a group, takes its region from the registered
 /// [`ClipRegion`] when a key of the blend has an effect.
 #[test]
@@ -492,7 +621,7 @@ fn blend_live_masks_evaluate_after_key_placement() {
     let art = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[displayed, plain], false)), Appearance::default_art());
     let placement = Affine::rotate(std::f64::consts::FRAC_PI_2);
     let mut key = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
-    let picks = |key: &Node, outline| crate::blend::placed_start_points(key, HitOptions { outline, ..Default::default() }, placement, |_| true);
+    let picks = |key: &Node, outline| crate::blend::placed_start_points(key, HitOptions { outline, ..Default::default() }, None, placement, |_| true);
     assert!(picks(&key, false).contains(&(4, displayed)), "the displayed live region contains the anchor");
     assert!(!picks(&key, false).contains(&(5, plain)), "moving before rotation would admit this anchor");
     assert!(picks(&key, true).contains(&(5, plain)), "outline uses the placed plain mask");
@@ -529,7 +658,7 @@ fn grouped_mask_anchor_visibility_requires_every_member() {
     for outline in [false, true] {
         let opt = HitOptions { outline, ..Default::default() };
         let clips = AncestorClips::new(&d, art_id, opt);
-        let picks = crate::blend::placed_start_points(d.node(group_id).unwrap(), opt, craft_geom::Affine::IDENTITY, |_| true);
+        let picks = crate::blend::placed_start_points(d.node(group_id).unwrap(), opt, None, craft_geom::Affine::IDENTITY, |_| true);
         let mask = &d.node(group_id).unwrap().children().unwrap()[0];
         let geometric = PreparedClip::new(mask, outline);
         let art_offset = 8;
@@ -714,6 +843,109 @@ fn a_clipping_layer_with_preview_off_counts_its_plain_clipping_path() {
     assert_eq!(hit_test(&d, p, HitOptions::default()).map(|h| h.leaf), Some(art_id));
     assert_eq!(objects_at(&d, p, HitOptions::default(), None).first(), Some(&art_id));
     assert!(marquee(&d, Rect::new(45.0, -5.0, 55.0, 5.0), None, true).contains(&art_id));
+}
+
+#[test]
+fn nested_clip_groups_keep_their_overlap_in_plain_clip_boxes_and_areas() {
+    let path = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
+    let clip_group = |x| {
+        let mut overlap = Node::group(NodeId(3), vec![path(1, 0.0), path(2, x)]);
+        overlap.extras_mut().clip_intersect = true;
+        // This effect keeps the box on the plain geometry fallback even when another test registers a region.
+        overlap.appearance.effects.push(crate::Effect { id: "test.plain".into(), params: serde_json::json!({}), visible: true });
+        Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(overlap), path(4, 0.0)], clip: true }))
+    };
+    let apart = clip_group(30.0);
+    let separated = Node::group(NodeId(6), vec![apart.clone()]);
+    let overlapping = Node::group(NodeId(7), vec![clip_group(10.0)]);
+    assert_eq!(separated.clip_box(None), None);
+    assert_eq!(overlapping.clip_box(None), Some(Rect::new(10.0, 0.0, 20.0, 20.0)));
+
+    let covers = |n: &Node, x| n.clip_area(None).holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains(Point::new(x, 10.0))));
+    assert_eq!([10.0, 40.0].map(|x| covers(&separated, x)), [false, false]);
+    assert_eq!([5.0, 15.0, 25.0].map(|x| covers(&overlapping, x)), [false, true, false]);
+
+    let mut layer = Node::layer(NodeId(8), "Mask", crate::LayerColor::Preset(1));
+    let NodeKind::Layer { children, clip, .. } = &mut layer.kind else { panic!("expected a layer") };
+    *children = vec![apart, path(9, 60.0)];
+    *clip = true;
+    assert_eq!([10.0, 70.0].map(|x| covers(&layer, x)), [false, true]);
+}
+
+/// A group of `count` groups that each clip to where two squares overlap, one every 40 units: the
+/// squares lie from 0 to 20 and from 10 to 30, so the overlap lies from 10 to 20.
+fn row_of_overlaps(count: u64) -> Node {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let overlap = |i: u64| {
+        let x = 40.0 * i as f64;
+        let mut group = Node::group(NodeId(100 + 3 * i), vec![square(101 + 3 * i, x), square(102 + 3 * i, x + 10.0)]);
+        group.extras_mut().clip_intersect = true;
+        Arc::new(group)
+    };
+    Node::group(NodeId(99), (0..count).map(overlap).collect())
+}
+
+/// The plain area of a clipping path keeps each of its overlaps, however many groups with an overlap lie
+/// beside each other: for points, for the pieces of a line and for a marquee.
+#[test]
+fn every_overlap_in_a_clipping_path_counts_by_itself_in_outline() {
+    let d = Document::new(100.0, 100.0);
+    let mask = row_of_overlaps(12);
+    let prepared = PreparedClip::new(&mask, true);
+    for i in 0..12 {
+        let x = 40.0 * f64::from(i);
+        let at = [5.0, 15.0, 25.0, 35.0].map(|dx| Point::new(x + dx, 10.0));
+        assert_eq!(at.map(|p| prepared.contains(p)), [false, true, false, false], "overlap {i}");
+        assert_eq!(at.map(|p| prepared.contains_inclusive(p)), [false, true, false, false], "overlap {i}");
+        let touches = |from: f64, to: f64| {
+            let probe = Probe::Rect(Rect::new(x + from, 5.0, x + to, 15.0));
+            // A path across the whole mask, as the art it clips.
+            let art = shapes::rectangle(Rect::new(-10.0, 8.0, 500.0, 12.0));
+            probe_in_clip(&d.symbol_boxes(), &mask, &probe, true).is_some_and(|p| p.touches_outline_path(&art))
+        };
+        assert_eq!([touches(2.0, 8.0), touches(8.0, 12.0), touches(22.0, 28.0)], [false, true, false], "marquee over overlap {i}");
+    }
+    let across = PathSeg::Line(Line::new(Point::new(0.0, 10.0), Point::new(480.0, 10.0)));
+    let clips = AncestorClips(vec![prepared]);
+    let pieces: Vec<_> = clips.clip_segment(across).iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
+    let expected: Vec<_> = (0..12).map(|i| 40.0 * f64::from(i)).map(|x| (x + 10.0, x + 20.0)).collect();
+    assert_eq!(pieces, expected);
+    let filled: Vec<_> = clips.filled_ranges(&across).into_iter().map(|(from, to)| ((from * 480.0).round(), (to * 480.0).round())).collect();
+    assert_eq!(filled, expected);
+    assert_eq!([Rect::new(2.0, 5.0, 28.0, 15.0), Rect::new(32.0, 5.0, 38.0, 15.0)].map(|r| clips.may_show(r)), [true, false]);
+}
+
+/// A drag path keeps the pieces inside a union of overlaps in the order of the path, and a place where
+/// two members only touch is a point.
+#[test]
+fn a_drag_path_keeps_the_pieces_in_nested_overlaps() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let mut touching = Node::group(NodeId(5), vec![square(1, 200.0), square(2, 220.0)]);
+    touching.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(6), vec![Arc::new(row_of_overlaps(2)), square(3, 100.0), Arc::new(touching)]);
+    let probe = Probe::from_path(&[Point::new(0.0, 10.0), Point::new(300.0, 10.0)]).unwrap();
+    let d = Document::new(100.0, 100.0);
+    let Some(Probe::Path { segs, .. }) = probe_in_clip(&d.symbol_boxes(), &mask, &probe, true) else { panic!("the path meets the mask") };
+    let pieces: Vec<_> = segs.iter().map(|(a, b)| (a.x.round(), b.x.round())).collect();
+    assert_eq!(pieces, [(10.0, 20.0), (50.0, 60.0), (100.0, 120.0), (220.0, 220.0)]);
+}
+
+/// Members of an overlap with a gap between them share nothing, also on a drag path so long that the gap
+/// is a tiny part of it. Members that touch share the point there.
+#[test]
+fn a_long_drag_path_shows_nothing_in_a_gap_between_members() {
+    let d = Document::new(100.0, 100.0);
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default()));
+    let shows = |reach: f64, gap: f64| {
+        let mut members = Node::group(NodeId(3), vec![square(1, 0.0), square(2, 20.0 + gap)]);
+        members.extras_mut().clip_intersect = true;
+        let probe = Probe::from_path(&[Point::new(-reach, 10.0), Point::new(reach, 10.0)]).unwrap();
+        probe_in_clip(&d.symbol_boxes(), &members, &probe, true).is_some()
+    };
+    for (reach, gap) in [(1_000_000.0, 0.0005), (512.0, 5e-7), (100_000_000.0, 0.00005)] {
+        assert!(!shows(reach, gap), "a gap of {gap} on a path that reaches {reach}");
+        assert!(shows(reach, 0.0), "no gap on a path that reaches {reach}");
+    }
 }
 
 /// The kept region and box of a clipping path whose art is past the generation budget count as a
@@ -1308,6 +1540,100 @@ fn more_objects_than_boxes_kept_are_hit_where_they_are_drawn() {
     assert_eq!(DRAWN.with_borrow(|kept| kept.boxes.len()), DRAWN_KEPT);
 }
 
+/// The objects in a symbol's art have the same ids in every instance, and those in the source of a repeat
+/// in every copy. The art that a geometry effect draws of them is kept for each place, so that moving the
+/// pointer from one to the other and back evaluates nothing again.
+#[test]
+fn drawn_art_is_kept_for_each_instance_and_each_copy() {
+    set_drawn_art(shifted_art);
+    let opt = HitOptions::default();
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mut member = square(&mut d, 0.0, 0.0);
+    member.appearance.effects.push(effect("test.shift"));
+    group_symbol(&mut d, "Shifted", vec![Arc::new(member)]);
+    let places = [0.0, 60.0].map(|y| {
+        let id = d.alloc_id();
+        let xf = craft_geom::Affine::translate((0.0, y));
+        d.insert(Some(l), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Shifted".into(), xf })).unwrap();
+        (id, Point::new(125.0, y + 25.0))
+    });
+    let over_both = || {
+        for (id, p) in places {
+            assert_eq!(symbol_part_at(&d, d.node(id).unwrap(), p, opt), Some(vec![0]), "{p:?}");
+        }
+    };
+    assert!(evaluated_by(over_both) >= 2, "each instance's art");
+    assert_eq!(evaluated_by(over_both), 0, "both instances again");
+
+    // Two repeats, drawn from x 100 and x 300, each with two copies of a column of two squares.
+    let mut d = Document::new(400.0, 300.0);
+    let l = d.layers[0].id;
+    let repeats = [0.0, 200.0].map(|x| {
+        let source = [0.0, 60.0].map(|y| {
+            let mut n = square(&mut d, x, y);
+            n.appearance.effects.push(effect("test.shift"));
+            Arc::new(n)
+        });
+        let kind = crate::pattern::RepeatKind::Grid {
+            h_spacing: 0.0,
+            v_spacing: 10.0,
+            rows: 2,
+            cols: 1,
+            grid_type: crate::pattern::TileType::Grid,
+            flip_rows: false,
+            flip_cols: false,
+        };
+        let id = d.alloc_id();
+        let spec = crate::pattern::RepeatSpec { kind, source: source.into() };
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+        (id, x)
+    });
+    let over_all = || {
+        for (repeat, x) in repeats {
+            for y in [25.0, 85.0, 145.0, 205.0] {
+                assert_eq!(hit_at(&d, x + 125.0, y, opt).map(|h| h.0), Some(repeat), "the square at {x}, {y}");
+                let edge = Rect::new(x + 145.0, y - 5.0, x + 155.0, y + 5.0);
+                assert_eq!(marquee(&d, edge, None, false), [repeat], "a marquee over the square at {x}, {y}");
+            }
+        }
+    };
+    assert!(evaluated_by(over_all) >= 8, "the art of each square in each copy");
+    assert_eq!(evaluated_by(over_all), 0, "all copies again");
+}
+
+/// The objects in a copy that a live object draws have no ids. Each has a key of its own for its drawn art,
+/// by the live object, the copy and its position in the copy, and so has the art of a symbol instance there.
+#[test]
+fn objects_in_copies_have_keys_of_their_own() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(300.0, 300.0);
+    let mut member = square(&mut d, 0.0, 0.0);
+    member.appearance.effects.push(effect("test.shift"));
+    group_symbol(&mut d, "Shifted", vec![Arc::new(member.clone())]);
+    let sources = [0, 1].map(|_| Node::group(d.alloc_id(), vec![]));
+    member.id = NodeId(0);
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Shifted".into(), xf: Affine::IDENTITY });
+    let copy = Node::group(NodeId(0), vec![Arc::new(member.clone()), Arc::new(member), Arc::new(instance()), Arc::new(instance())]);
+    let keys = || {
+        let mut keys = Vec::new();
+        for source in &sources {
+            for i in 0..3 {
+                let _placed = Placement::copy(source, i, &copy);
+                let children = copy.children().unwrap();
+                keys.extend(children.iter().map(|c| drawn_key(c)));
+                keys.extend(children.iter().filter_map(|c| InstanceArt::of(&d, c)).map(|art| (art.placement, NodeId(0))));
+            }
+        }
+        keys
+    };
+    let first = keys();
+    // Four objects and the art of two instances, in three copies of two live objects.
+    assert_eq!(first.iter().collect::<HashSet<_>>().len(), 36);
+    assert_eq!(keys(), first, "the same keys on the next pass");
+    assert_eq!(drawn_key(&copy), (0, NodeId(0)), "outside the copies");
+}
+
 /// A group whose drawn art follows the pixels of an image in it is hit where it is drawn once the file
 /// under the image's key is another one, by clicks and by marquees.
 #[test]
@@ -1466,6 +1792,28 @@ fn live_object(d: &mut Document, kind: &str) -> Node {
     let mut n = Node::new(d.alloc_id(), made);
     n.appearance.effects.push(effect("test.shift"));
     n
+}
+
+/// The gap between a blend and the copy that its Transform effect makes of it is empty, whether the
+/// effect holds the number of copies as a number or as text. Without copies the blend is hit anywhere in
+/// its box.
+#[test]
+fn the_gap_between_a_blend_and_its_copy_misses_with_the_copies_given_as_text() {
+    for (copies, gap) in [(serde_json::json!(1), false), (serde_json::json!("1"), false), (serde_json::json!(0), true)] {
+        let mut d = Document::new(300.0, 300.0);
+        let l = d.layers[0].id;
+        let mut live = live_object(&mut d, "blend");
+        let id = live.id;
+        live.appearance.effects =
+            vec![effect("test.copy"), crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": copies}), visible: true }];
+        d.insert(Some(l), 0, live).unwrap();
+        // The blend is drawn from 0 to 50 and again from 100 to 150.
+        let at = |x: f64| hit_test(&d, Point::new(x, 25.0), HitOptions::default()).map(|h| h.top_object(None));
+        assert_eq!([at(25.0), at(125.0)], [Some(id); 2], "{copies}: on the art");
+        assert_eq!(at(75.0), gap.then_some(id), "{copies}: a click in the gap");
+        let across = marquee(&d, Rect::new(70.0, 20.0, 80.0, 30.0), None, false);
+        assert_eq!(!across.is_empty(), gap, "{copies}: a marquee in the gap");
+    }
 }
 
 /// A blend, an envelope, a repeat, a mesh and a placed document that a geometry effect of their own
@@ -2687,6 +3035,42 @@ fn objects_of_a_blend_are_given_where_they_are_drawn() {
     assert!(drawn_object(&d, NodeId(9999)).is_none());
     assert!(HeldKeys::of(&d, [plain, lead_id, blend]).is_empty(), "only turned keys are held");
     assert!(!HeldKeys::of(&d, [inside]).is_empty());
+}
+
+/// Whether a blend draws objects away from their stored places is worked out once for each container that
+/// holds them. The objects of a turned key are found with their placement, in any company.
+#[test]
+fn objects_are_placed_by_reading_each_container_once() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let mut plain: Vec<NodeId> = (0..20).map(|_| d.alloc_id()).collect();
+    for id in &plain[..10] {
+        d.insert(Some(l), usize::MAX, (*bar(*id, 100.0)).clone()).unwrap();
+    }
+    let group = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::group(group, plain[10..].iter().map(|id| bar(*id, 150.0)).collect())).unwrap();
+    plain.extend([group, l, NodeId(9999)]);
+    let containers_read = |ids: &[NodeId]| {
+        drawn::PLACING_READS.set(0);
+        (held_by_placing_blends(&d, ids.iter().copied()), drawn::PLACING_READS.get())
+    };
+    assert_eq!(containers_read(&plain), (vec![], 2), "the layer and the group");
+    assert!(HeldKeys::of(&d, plain.iter().copied()).is_empty());
+    assert_eq!(drawn_transforms(&d, plain.iter().copied()), vec![]);
+
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, key, inside) = (d.alloc_id(), d.alloc_id(), [d.alloc_id(), d.alloc_id()]);
+    let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside[0], 30.0), bar(inside[1], 40.0)])), bar(d.alloc_id(), 230.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    let mixed = plain.iter().copied().chain([blend, key]).chain(inside);
+    assert_eq!(held_by_placing_blends(&d, mixed), [key, inside[0], inside[1]], "the layer holds the blend itself");
+    let mut moved = drawn_transforms(&d, plain.iter().copied().chain([blend, key]).chain(inside));
+    moved.sort_by_key(|(id, _)| *id);
+    assert_eq!(moved, [key, inside[0], inside[1]].map(|id| (id, drawn_transform(&d, id))));
+    for id in [key, inside[0], inside[1]] {
+        assert!(!HeldKeys::of(&d, plain.iter().copied().chain([id])).is_empty(), "{id:?}");
+    }
 }
 
 /// [`walk_drawn`] visits every object where [`drawn_object`] and [`drawn_transform`] put it, also in
@@ -4069,6 +4453,28 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     }
 }
 
+/// The art of an opacity mask that is being edited is drawn apart from a knockout page, so a translucent
+/// object of it does not erase the page's art below it. On the page it does.
+#[test]
+fn the_art_of_an_edited_mask_erases_nothing_on_a_knockout_page() {
+    let mut d = Document::new(200.0, 200.0);
+    let page = d.layers[0].id;
+    let [under, over, mask] = std::array::from_fn(|_| d.alloc_id());
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    d.insert(Some(page), 0, square(under)).unwrap();
+    d.insert(None, 1, Node::layer(mask, "Mask", crate::LayerColor::Preset(1))).unwrap();
+    d.insert(Some(mask), 0, Node { opacity: 0.5, ..square(over) }).unwrap();
+    d.page_knockout = true;
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document| {
+        let found = hit_test_hiding_art(d, under, p, SELECTING, &|id| id == under).map(|h| h.leaf);
+        (found, still_hides(d, over, under, p, SELECTING))
+    };
+    assert_eq!(hides(&d), (Some(over), true), "a layer of the page");
+    d.mask_edit = Some(crate::MaskEdit { object: under, layer: mask });
+    assert_eq!(hides(&d), (None, false), "the layer of the mask");
+}
+
 /// In a knockout group each element erases what the elements below it drew, so it hides them whatever
 /// its own opacity and blend mode. Its fill's opacity counts, and so does its own where its opacity and
 /// mask define its knockout shape. An object below the group still shows through a translucent element.
@@ -4111,6 +4517,8 @@ fn an_element_of_a_knockout_group_hides_the_elements_below_it() {
     d.page_knockout = true;
     assert!(hides(&d, inner) && hides(&d, under), "a knockout page");
     d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer, original: None });
+    assert!(hides(&d, inner), "without its definition, the layer of a pattern is one of the page");
+    d.patterns.push(crate::PatternDef::new("Dots", vec![]));
     assert!(!hides(&d, inner), "a pattern being edited is drawn without the page");
     d.pattern_edit = None;
     d.mask_edit = Some(crate::MaskEdit { object: under, layer });
@@ -7839,6 +8247,126 @@ fn clipped_marquee_boundary_reuses_only_its_own_constraints() {
 
 thread_local! {
     pub(super) static MARQUEE_BOUNDARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MARQUEE_REGION_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Compare the index with a full scan at each point and along each line.
+fn compare_probe_region(path: &BezPath, rule: FillRule, points: &[Point], lines: &[Line]) {
+    let reach =
+        points.iter().copied().chain(lines.iter().flat_map(|l| [l.p0, l.p1])).map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)).unwrap();
+    let region = ProbeRegion::new(path, rule, reach);
+    let closed = close_open_subpaths(path);
+    let segments: Vec<_> = closed.segments().collect();
+    let fills = |p| match rule {
+        FillRule::NonZero => closed.winding(p) != 0,
+        FillRule::EvenOdd => closed.winding(p) % 2 != 0,
+    };
+    let boundary = |p| point_on_effective_boundary(rule, &segments, p);
+    for &p in points {
+        assert_eq!(region.fills(p, false), fills(p), "winding at {p:?}");
+        assert_eq!(region.fills(p, true), exact_fill_contains(&segments, rule, p), "exact winding at {p:?}");
+        assert_eq!(region.on_boundary(p), boundary(p), "boundary at {p:?}");
+    }
+    for &line in lines {
+        let mut touches = Vec::new();
+        for &seg in &segments {
+            if cut_segment(line.p0, line.p1, seg.bounding_box().inflate(1e-6, 1e-6)).is_some() {
+                probe_edge_contacts(line, seg, &mut touches);
+            }
+        }
+        let mut expected = Vec::new();
+        probe_line_intervals(line, touches, fills, boundary, &mut expected);
+        let mut actual = Vec::new();
+        region.clip_line(line, &mut actual);
+        assert_eq!(actual, expected, "intervals along {line:?}");
+    }
+}
+
+/// Indexed winding, boundaries, and clip intervals agree with a scan of curves and lines.
+#[test]
+fn indexed_probe_region_matches_a_full_scan() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, -10.0));
+    for x in 1..=40 {
+        path.line_to((f64::from(x), -10.0));
+    }
+    let side = Line::new((40.0, -10.0), (40.0, 0.1));
+    let rounded = side.eval(1.0).y;
+    assert_ne!(rounded, side.p1.y);
+    path.line_to(side.p1);
+    path.quad_to((40.0, 8.0), (36.0, 10.0));
+    path.curve_to((30.0, 14.0), (8.0, 14.0), (0.0, 10.0));
+    path.close_path();
+    path.move_to((10.0, 0.0));
+    path.line_to((20.0, 0.0));
+    path.line_to((20.0, 5.0));
+    path.line_to((10.0, 5.0));
+
+    let xs = [-4.0, 0.0, 10.0, 15.0, 20.0, 36.0, 40.0, 48.0];
+    let ys = [-12.0, -10.0, 0.0, rounded, side.p1.y, 5.0, 10.0, 14.0];
+    let points: Vec<_> = ys.into_iter().flat_map(|y| xs.map(|x| Point::new(x, y))).collect();
+    let horizontal = ys.map(|y| Line::new((-4.0, y), (48.0, y)));
+    let vertical = xs.map(|x| Line::new((x, -12.0), (x, 14.0)));
+    let lines: Vec<_> = horizontal.into_iter().chain(vertical).chain([Line::new((-4.0, -12.0), (48.0, 14.0))]).collect();
+    for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+        compare_probe_region(&path, rule, &points, &lines);
+    }
+}
+
+/// A rounded cut at a large coordinate still finds the contact at the end of the probe.
+#[test]
+fn indexed_probe_keeps_a_contact_past_the_end_box() {
+    let x = 0.00000100001;
+    let y = 3_000_000.0;
+    let mut path = BezPath::new();
+    path.move_to((x, y - 10.0));
+    path.line_to((x, y));
+    path.line_to((x, y + 10.0));
+    path.line_to((10.0, y + 10.0));
+    path.line_to((10.0, y - 10.0));
+    path.close_path();
+    let line = Line::new((-3_000_000.0, y), (0.0, y));
+    compare_probe_region(&path, FillRule::EvenOdd, &[line.p0, line.p1, Point::new(x, y)], &[line]);
+
+    let region = ProbeRegion::new(&path, FillRule::EvenOdd, Rect::from_points(line.p0, line.p1));
+    let mut intervals = Vec::new();
+    region.clip_line(line, &mut intervals);
+    assert_eq!(intervals, [(1.0, 1.0)]);
+}
+
+/// A marquee examines nearby edges of a long mask, including implicit closures and hole edges.
+#[test]
+fn a_marquee_searches_nearby_edges_of_a_long_mask() {
+    let mut row = BezPath::new();
+    for i in 0..512 {
+        let x = f64::from(i) * 20.0;
+        for (left, top, right, bottom) in [(0.0, 0.0, 10.0, 10.0), (3.0, 3.0, 7.0, 7.0)] {
+            row.move_to((x + left, top));
+            row.line_to((x + right, top));
+            row.line_to((x + right, bottom));
+            row.line_to((x + left, bottom));
+        }
+    }
+    let mut d = Document::new(10240.0, 20.0);
+    let mut mask = Node::path(d.alloc_id(), PathData::from_bezpath(&row), Appearance::default());
+    if let NodeKind::Path { rule, .. } = &mut mask.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    mask.locked = true;
+    let x = 256.0 * 20.0;
+    let mut square =
+        |left, right| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x + left, 4.0, x + right, 6.0)), Appearance::default_art()));
+    let hidden = square(4.0, 6.0);
+    let touching = square(3.0, 4.0);
+    let id = touching.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(mask), hidden, touching]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    MARQUEE_REGION_WORK.set(0);
+    assert_eq!(marquee(&d, Rect::new(x + 1.0, 1.0, x + 25.0, 9.0), None, true), [id]);
+    let work = MARQUEE_REGION_WORK.get();
+    assert!(work > 0 && work < 3000, "{work} box and winding checks");
 }
 
 /// Offscreen and empty paths skip mask work; candidates in one query share a boundary build.
@@ -7910,6 +8438,42 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
 /// The masks of a clip group whose clipping path is `path`.
 fn masked_by(path: PathData) -> AncestorClips {
     AncestorClips(vec![PreparedClip::new(&Node::path(NodeId(0), path, Default::default()), true)])
+}
+
+#[test]
+fn filled_ranges_follow_the_rectangles_fill_rule_at_its_sides() {
+    let clips = masked_by(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let line = |a, b| PathSeg::Line(Line::new(a, b));
+    let left = line((0.0, 25.0), (0.0, 75.0));
+    let right = line((100.0, 25.0), (100.0, 75.0));
+    assert_eq!(clips.filled_ranges(&left), [WHOLE_SEGMENT]);
+    assert!(clips.filled_ranges(&right).is_empty());
+    let across = line((-50.0, 50.0), (150.0, 50.0));
+    let ranges = clips.filled_ranges(&across);
+    let [(from, to)] = ranges[..] else { panic!("one range: {ranges:?}") };
+    assert!((from - 0.25).abs() < 1e-6 && (to - 0.75).abs() < 1e-6, "{ranges:?}");
+}
+
+/// A line along the left side of a nested overlap is filled. One along its right side shows but is not
+/// filled, although it lies inside the other member of the overlap.
+#[test]
+fn filled_ranges_follow_the_fill_rule_at_the_sides_of_a_nested_overlap() {
+    let square = |id, x0, x1| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0)), Default::default()));
+    let mut overlap = Node::group(NodeId(3), vec![square(1, 0.0, 100.0), square(2, 50.0, 150.0)]);
+    overlap.extras_mut().clip_intersect = true;
+    let mask = Node::group(NodeId(5), vec![Arc::new(overlap), square(4, 200.0, 250.0)]);
+    let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
+    let line = |a, b| PathSeg::Line(Line::new(a, b));
+    let left = line((50.0, 25.0), (50.0, 75.0));
+    let right = line((100.0, 25.0), (100.0, 75.0));
+    assert_eq!(clips.filled_ranges(&left), [WHOLE_SEGMENT]);
+    assert_eq!(clips.shown_ranges(&right), [WHOLE_SEGMENT]);
+    assert!(clips.filled_ranges(&right).is_empty());
+    let ranges = clips.filled_ranges(&line((0.0, 50.0), (400.0, 50.0)));
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    for ((from, to), (start, end)) in ranges.into_iter().zip([(0.125, 0.25), (0.5, 0.625)]) {
+        assert!((from - start).abs() < 1e-6 && (to - end).abs() < 1e-6, "{from}..{to}");
+    }
 }
 
 /// A curve is cut where it crosses the mask, a straight or a curved edge of it, and what is left lies
@@ -8044,7 +8608,7 @@ fn a_segment_that_meets_a_masks_edge_at_even_steps_is_cut_there() {
     }
 }
 
-/// The hole of a clipping path with an inner contour hides what lies in it, but not its edge.
+/// An even-odd mask leaves a hole even when both contours wind in the same direction.
 #[test]
 fn a_hole_in_a_mask_cuts_a_segment_in_two() {
     let mut ring = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -8054,7 +8618,13 @@ fn a_hole_in_a_mask_cuts_a_segment_in_two() {
         *rule = FillRule::EvenOdd;
     }
     let clips = AncestorClips(vec![PreparedClip::new(&mask, true)]);
-    let pieces = clips.clip_segment(PathSeg::Line(Line::new((10.0, 50.0), (90.0, 50.0))));
+    let across = PathSeg::Line(Line::new((10.0, 50.0), (90.0, 50.0)));
+    let ranges = clips.filled_ranges(&across);
+    assert_eq!(ranges.len(), 2);
+    for ((from, to), (start, end)) in ranges.into_iter().zip([(0.0, 0.375), (0.625, 1.0)]) {
+        assert!((from - start).abs() < 1e-6 && (to - end).abs() < 1e-6, "{from}..{to}");
+    }
+    let pieces = clips.clip_segment(across);
     let ends: Vec<_> = pieces.iter().map(|s| (s.start().x.round(), s.end().x.round())).collect();
     assert_eq!(ends, [(10.0, 40.0), (60.0, 90.0)]);
     assert!(!clips.contains_inclusive(Point::new(50.0, 50.0)));
@@ -8094,7 +8664,8 @@ fn a_clipping_frame_that_only_crop_marks_draw_is_not_hit() {
         assert!(clip.clip_paint().background.is_some(), "the frame is drawn");
         let d = Document::new(400.0, 400.0);
         // One point outside the frame, within the tolerance.
-        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true);
+        let got = clip_background_hit(&clip, Point::new(201.0, 150.0), HitOptions::default(), &d.symbol_boxes(), true, &|_| true, &mut |_, _| true)
+            .map(|(kind, _)| kind);
         assert_eq!(got, hit);
     }
 }
@@ -8124,6 +8695,36 @@ fn painted_frames_of_a_clipping_story_are_hit() {
         let hit = painted.then_some(clip);
         assert_eq!([at(205.0), at(405.0), at(250.0)], [hit, hit, None], "painted: {painted}");
     }
+}
+
+/// A symbol part is picked by its clipping stroke where that stroke overlaps a type frame edge.
+#[test]
+fn a_symbol_picks_clipping_paint_before_the_type_frame_edge() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    let mut d = Document::new(400.0, 400.0);
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+    let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    let path = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(140.0, 180.0, 160.0, 198.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0),
+    ));
+    let mut pieces = Node::group(d.alloc_id(), vec![text, path]);
+    pieces.extras_mut().clip_pieces = true;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(pieces), Arc::new(art)]);
+    group.set_clips(true);
+    d.symbols.push(crate::Symbol { name: "Clip".into(), dynamic: true, art: Arc::new(group) });
+    let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: craft_geom::Affine::IDENTITY });
+    let pick = |x, clip_outlines| {
+        let opt = HitOptions { tol: 0.5, clip_outlines, ..Default::default() };
+        symbol_part_at(&d, &inst, Point::new(x, 200.25), opt)
+    };
+    assert_eq!(pick(150.0, true), Some(vec![0, 1]));
+    assert_eq!(pick(120.0, true), Some(vec![0, 0]));
+    assert_eq!(pick(120.0, false), None);
 }
 
 /// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.

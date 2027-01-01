@@ -18,7 +18,7 @@ const WHITE: [u8; 3] = [255; 3];
 
 /// A page that draws `below` and then a knockout group, or a plain one without `knockout`: `other`, then
 /// `ops`. /X1 is the group `inner`: its flags, the width of its box and what it draws. The graphics states
-/// /H and /Q are 50% and 25% opaque, /M multiplies, and /HM and /QM do both. The soft mask of /S is 50%
+/// /H and /Q are 50% and 25% opaque, /M multiplies, /HM and /QM do both, and /A takes alpha as shape. The soft mask of /S is 50%
 /// left of x = 30, that of /B hides what is right of x = 60, and that of /G goes from 25% at x = 0 to 75%
 /// at x = 100. The pattern /L is a blue gradient along the same line, and /C one that paints only from x = 10
 /// to 80.
@@ -40,7 +40,7 @@ fn page_with(below: &str, knockout: bool, ops: &str, forms: &[(&str, u32, &str)]
     let cut = blue.replace("[0 0 100 0] /Extend [true true]", "[10 0 80 0] /Extend [false false]");
     let mask = |i: usize| format!("/SMask << /S /Luminosity /G {} 0 R >>", x + forms.len() + i);
     let resources = format!(
-        "/XObject << {named} >> /Pattern << /L << /PatternType 2 /Shading {blue} >> /C << /PatternType 2 /Shading {cut} >> >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
+        "/XObject << {named} >> /Pattern << /L << /PatternType 2 /Shading {blue} >> /C << /PatternType 2 /Shading {cut} >> >> /ExtGState << /A << /AIS true >> /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
         mask(1),
         mask(2),
         mask(3)
@@ -202,10 +202,10 @@ fn separate_soft_masks_over_other_art_of_a_knockout_group_are_noted() {
     }
 }
 
-/// The import warns of a masked group of see-through objects that stays in a form that blends too, whether
-/// the objects have one opacity or two. A form with no mask stays round an opaque group and round one that
-/// blends, also inside one more form. Round a see-through group in Normal mode it does not, and that group
-/// hides the art below. There is no warning for art that is only between the objects of the group.
+/// The import warns of a masked group that stays in a form that blends. A form with no mask stays round an
+/// opaque group and round one that blends, also inside one more form. Round a see-through group in Normal
+/// mode it does not, with or without a mask of its own, whether the objects have one opacity or two, and that
+/// group hides the art below. There is no warning for art that is only between the objects of the group.
 #[test]
 fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_group_is_noted() {
     let even = "/H gs 0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
@@ -213,22 +213,25 @@ fn a_masked_group_that_stays_in_a_blended_form_over_other_art_of_a_knockout_grou
     let opaque = "0 0 1 rg 10 40 20 20 re f 1 0 0 rg 50 40 30 20 re f";
     let (even_run, uneven_run, opaque_run) = (format!("/B gs {even}"), format!("/B gs {uneven}"), format!("/B gs {opaque}"));
     let blended = "/B gs /M gs /X2 Do";
+    // The color of the blue square where the group does not stay in the form.
+    let (quarter, half) = ([191, 191, 255], [128, 128, 255]);
     let cases = [
-        ("/S gs /M gs", even_run.as_str(), "", true),
-        ("/S gs /M gs", uneven_run.as_str(), "", true),
-        ("/M gs", opaque_run.as_str(), "", true),
-        ("/M gs", blended, even, true),
-        ("/M gs", even_run.as_str(), "", false),
-        ("/M gs", uneven_run.as_str(), "", false),
+        // The masks of the form and of the objects are one on each object.
+        ("/S gs /M gs", even_run.as_str(), "", Some(quarter)),
+        ("/S gs /M gs", uneven_run.as_str(), "", Some(quarter)),
+        ("/M gs", opaque_run.as_str(), "", None),
+        ("/M gs", blended, even, None),
+        ("/M gs", even_run.as_str(), "", Some(half)),
+        ("/M gs", uneven_run.as_str(), "", Some(half)),
     ];
-    for (state, outer, inner, stays) in cases {
+    for (state, outer, inner, blue) in cases {
         for (other, over) in [(UNDER, true), (BESIDE, false)] {
             let r = page_with("", true, &format!("{other} {state} /X1 Do"), &[("", 100, outer), ("", 100, inner)]);
-            assert_eq!(masks_apart(&r), stays && over, "{other} {state} {outer}: {:?}", r.warnings);
-            if !stays {
+            assert_eq!(masks_apart(&r), blue.is_none() && over, "{other} {state} {outer}: {:?}", r.warnings);
+            if let Some(blue) = blue {
                 // Right of x = 60 the mask hides the group.
                 let beside = if over { GREEN } else { WHITE };
-                assert_colors(&r.document, &[(5, beside), (20, [128, 128, 255]), (40, beside), (70, WHITE), (85, beside)]);
+                assert_colors(&r.document, &[(5, beside), (20, blue), (40, beside), (70, WHITE), (85, beside)]);
             }
         }
     }
@@ -416,15 +419,31 @@ fn a_masked_object_beside_another_in_a_see_through_form_hides_the_art_of_a_knock
     let cut = "q /B gs 0 0 1 rg 50 40 20 20 re f Q 1 0 0 rg 10 40 10 20 re f";
     let r = page("", true, "0 g 62 45 5 10 re f", "/S gs /X1 Do", ("/K true", 60, cut));
     assert!(!masks_apart(&r), "{:?}", r.warnings);
+    // An object that blends in a form that does too keeps its mask in the form.
+    let blended = art.replace("/B gs", "/B gs /M gs");
     for flags in ["", "/K true"] {
-        for (other, ops, warns) in [(UNDER, "/S gs /X1 Do", true), (above, "/S gs /X1 Do", false), (UNDER, "/H gs /X1 Do", false)] {
+        for (other, ops, art, warns) in [
+            (UNDER, "/S gs /X1 Do", art, false),
+            (UNDER, "/S gs /M gs /X1 Do", blended.as_str(), true),
+            (above, "/S gs /M gs /X1 Do", blended.as_str(), false),
+            (UNDER, "/H gs /X1 Do", art, false),
+        ] {
             let r = page("", true, other, ops, (flags, 100, art));
             assert_eq!(masks_apart(&r), warns, "{flags} {other} {ops}: {:?}", r.warnings);
         }
+        // The masks of the form and of the object are one on the object, and the red square has a copy.
+        let d = drawn_after(UNDER, "/S gs /X1 Do", (flags, 100, art));
+        assert_colors(&d, &[(40, GREEN), (55, [0, 0, 255]), (65, WHITE), (85, [255, 0, 0]), (95, GREEN)]);
+        assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 2), "{flags}");
     }
     let d = drawn_after(UNDER, "/H gs /X1 Do", ("", 100, art));
     assert_colors(&d, &[(30, GREEN), (55, [128, 128, 255]), (65, WHITE), (85, [255, 128, 128]), (95, GREEN)]);
     assert_eq!((groups(&d, Knockout::On), masks(&d)), ((vec![3], 0), 1));
+    // A masked object over another one of the form keeps its mask in the form, which stays one object.
+    let overlapping = "1 0 0 rg 40 40 20 20 re f /B gs 0 0 1 rg 50 40 20 20 re f";
+    let r = page("", true, UNDER, "/S gs /X1 Do", ("/K true", 100, overlapping));
+    assert!(masks_apart(&r), "{:?}", r.warnings);
+    assert_eq!(groups(&r.document, Knockout::On), (vec![2, 2], 0));
 }
 
 /// A fill and a stroke drawn one after the other in a form show through each other when the form and the
@@ -482,5 +501,41 @@ fn a_see_through_form_whose_objects_overlap_over_other_art_of_a_knockout_group_i
         let r = page("", true, other, "/H gs /X1 Do", ("", 100, art));
         assert_eq!(shows_below(&r), noted, "{other} {art}: {:?}", r.warnings);
         assert_eq!(groups(&r.document, Knockout::Off), (vec![2], 0), "{other} {art}");
+    }
+}
+
+/// With alpha as shape, the art below shows in the file too, so the import does not say that it shows: below a
+/// path whose fill shows through its stroke in the box of a form, and below objects of a form that
+/// overlap. It says so when one of these has its alpha as opacity.
+#[test]
+fn a_form_whose_see_through_art_is_a_shape_is_not_noted_over_other_art_of_a_knockout_group() {
+    let path = "/A gs /H gs 0 0 1 rg 0 0 1 RG 20 w 20 30 40 40 re f 20 30 40 40 re S";
+    let r = page("", true, UNDER, "/A gs /H gs /X1 Do", ("", 65, path));
+    assert!(!shows_below(&r), "{:?}", r.warnings);
+    // Blue at 25%, and at 37.5% where the stroke is over the fill, on the green.
+    assert_colors(&r.document, &[(5, GREEN), (45, [0, 96, 64]), (55, [0, 80, 96]), (62, [0, 96, 64]), (85, GREEN)]);
+
+    let (blue, red) = ("/H gs 0 0 1 rg 10 40 40 20 re f", "/H gs 1 0 0 rg 30 40 40 20 re f");
+    for (art, noted) in [(format!("/A gs {blue} {red}"), false), (format!("q /A gs {blue} Q {red}"), true)] {
+        let r = page("", true, UNDER, "/H gs /X1 Do", ("", 100, &art));
+        assert_eq!(shows_below(&r), noted, "{art}: {:?}", r.warnings);
+        // The blue at 50% leaves half of the green, and the form at 50% shows the white page in the other half.
+        assert_colors(&r.document, &[(5, GREEN), (20, [64, 128, 128]), (85, GREEN)]);
+    }
+}
+
+/// A form with alpha as shape, and so has each see-through object in it, leaves as much of the art below as its
+/// opacity and theirs let through together: blue and red at 25% on the green, also where the objects overlap or
+/// are in another form.
+#[test]
+fn a_form_and_its_objects_with_alpha_as_shape_leave_the_art_of_a_knockout_group_below() {
+    let blue = "/A gs /H gs 0 0 1 rg 10 40 40 20 re f";
+    let (overlapping, apart) = (format!("{blue} 1 0 0 rg 30 40 40 20 re f"), format!("{blue} 1 0 0 rg 55 40 15 20 re f"));
+    for art in [&overlapping, &apart] {
+        for (first, second) in [(art.as_str(), ""), ("/X2 Do", art.as_str())] {
+            let r = page_with("", true, &format!("{UNDER} /A gs /H gs /X1 Do"), &[("", 100, first), ("", 100, second)]);
+            assert!(!shows_below(&r), "{art} | {first}: {:?}", r.warnings);
+            assert_colors(&r.document, &[(5, GREEN), (20, [0, 96, 64]), (62, [64, 96, 0]), (85, GREEN)]);
+        }
     }
 }

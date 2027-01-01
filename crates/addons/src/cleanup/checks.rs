@@ -8,7 +8,8 @@ use craft_geom::{PathData, Point, Rect, Shape, SubPath};
 use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::{generation_refusals, is_live};
-use vectorcraft_doc::{Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::random_transform::{settle_own, takes_own_shares};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
 use vectorcraft_engine_base::Result;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -211,7 +212,28 @@ pub fn duplicates_the_one_below(d: &Document, n: &Node) -> bool {
             && b.opacity == n.opacity
             && b.blend == n.blend
             && b.extras() == n.extras()
+            && same_shares(&b, n)
     })
+}
+
+/// Do `a` and `b`, paths or type with equal appearances, still look alike with the random values that
+/// each object's Transform effects take by its id, those on the path of type included?
+fn same_shares(a: &Node, b: &Node) -> bool {
+    fn path_paint(n: &Node) -> Option<&Appearance> {
+        match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        }
+    }
+    if !takes_own_shares(a) {
+        return true;
+    }
+    let [a, b] = [a, b].map(|n| {
+        let mut settled = n.clone();
+        settle_own(&mut settled);
+        settled
+    });
+    a.appearance == b.appearance && path_paint(&a) == path_paint(&b)
 }
 
 /// Distance (pt) within which doubled type counts as stacked: text set twice from a PDF or an old
@@ -269,8 +291,7 @@ pub fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
     if n.clips() || has_look(n) {
         let own = vectorcraft_render::drawn_bounds_with(&cx.symbols, n);
         let clip = n.clipping_path().filter(|clip| moves_clip(clip));
-        let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
-        let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
+        let region = clip.and_then(|clip| vectorcraft_render::effects::preview::clip_region_box(clip));
         // The box of an unpainted live object covers all that its effects can reach.
         let painted = clip.filter(|clip| vectorcraft_render::effects::clip_paints(clip));
         let paint = painted.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
@@ -388,9 +409,12 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     let clip_box = match &evaluated {
-        Some(Some((bp, _))) => bp.bounding_box(),
+        Some(Some((bp, _))) => match craft_geom::path::drawn_curve_bounds(bp, false) {
+            Some(b) => b,
+            None => return Some(vec![]),
+        },
         Some(None) => return Some(vec![]),
-        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None if !clip.has_clip_shapes() || has_no_segments(clip) => return Some(vec![]),
         None => clip.clip_box(Some(&cx.symbols))?,
     };
     // Each object's own box, and that of what its live effects draw.
@@ -402,6 +426,18 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     Some(if whole { art.map(|a| (**a).clone()).collect() } else { vec![] })
+}
+
+/// Is `n` a path without segments, as a lone anchor is, or a compound path, group or layer of such
+/// paths? It clips to nothing, though its box holds the points of its anchors.
+fn has_no_segments(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().all(|sp| sp.segment_count() == 0),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().all(|c| has_no_segments(c))
+        }
+        _ => false,
+    }
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?

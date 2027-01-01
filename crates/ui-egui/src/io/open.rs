@@ -98,7 +98,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, pa
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p) {
+    if dialogs::import_opens::offer(app, name, file, path.as_deref(), p)? {
         return Ok(Value::Null);
     }
     open_document(app, name, file, path, p)
@@ -341,6 +341,7 @@ pub(crate) fn open_unasked(app: &mut VectorcraftApp, path: &str) -> Result<Value
     app.session.finish_plugin_loads();
     // Checked again after the wait, as in [`open_file_with`].
     vectorcraft_engine::file_access::check_read(path)?;
+    wait_for_save_of(app, path)?;
     let canonical = std::fs::canonicalize(path).ok();
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), &Value::Null)? {
         return Ok(r);
@@ -752,7 +753,8 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
-/// Type › Add Font Files: choose font bytes using the browser's normal file picker.
+/// Type › Add Font Files: choose font bytes using the browser's normal file picker. The browser
+/// keeps them for the next visit ([`crate::kept_fonts`]).
 pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, String> {
     if !crate::io::is_web(app) {
         return Err("Session font files are available in the web app.".into());
@@ -760,7 +762,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
-    let limit = crate::session_fonts::picker_read_limit();
+    let limit = crate::session_fonts::picker_read_limit(app.services.kept_fonts.is_some());
     if limit == 0 {
         return Err("The session font byte limit has been reached.".into());
     }
@@ -772,26 +774,7 @@ pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, Strin
             Picked::Failed(error) => return Err(error),
             _ => return Err("The browser picker must supply font bytes.".into()),
         };
-        let mut added = 0usize;
-        let mut skipped = Vec::new();
-        for (name, bytes) in files {
-            match crate::session_fonts::add(&name, bytes) {
-                Ok(count) => added += count,
-                Err(error) => skipped.push((name, error)),
-            }
-        }
-        let status = match skipped.first() {
-            None => crate::i18n::msg_n(added as u64, "{n} font face added for this session", "{n} font faces added for this session", &[]),
-            Some((name, reason)) => crate::i18n::msg_n(
-                added as u64,
-                "{n} font face added for this session. Files skipped: {count}. {name}: {e}",
-                "{n} font faces added for this session. Files skipped: {count}. {name}: {e}",
-                &[("count", &skipped.len().to_string()), ("name", name), ("e", reason)],
-            ),
-        };
-        app.status(status);
-        let skipped: Vec<_> = skipped.into_iter().map(|(name, reason)| format!("{name}: {reason}")).collect();
-        Ok(json!({"added": added, "skipped": skipped}))
+        Ok(crate::kept_fonts::add_picked(app, files))
     }))
 }
 
@@ -937,7 +920,7 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
         if let Ok(f) = std::fs::File::open(path) {
             let _ = f.take(64 << 10).read_to_end(&mut head);
         }
-        if fileio::detect(path, &head).is_some() {
+        if fileio::detects_readable(path, &head) {
             return Ok(());
         }
     }
@@ -1054,6 +1037,24 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
     let Some(index) = document_index_for_path(app, path, canonical, p) else {
         return Ok(None);
     };
+    activate_document(app, index, path)
+}
+
+/// Wait for a desktop save to `path`, then bring the tab that owns the file to the front if there is one.
+pub(crate) fn activate_saved_meanwhile(app: &mut VectorcraftApp, path: &str) -> Result<Option<Value>, String> {
+    if cfg!(target_arch = "wasm32") || super::is_web(app) || app.services.host_bridge {
+        return Ok(None);
+    }
+    wait_for_save_of(app, path)?;
+    vectorcraft_engine::file_access::check_read(path)?;
+    let canonical = std::fs::canonicalize(path).ok();
+    let is_file = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
+    let Some(index) = app.session.index_of_file(is_file, false) else { return Ok(None) };
+    activate_document(app, index, path)
+}
+
+/// Bring the document `index`, asked for as the file `path`, to the front ([`try_activate_open_document`]).
+fn activate_document(app: &mut VectorcraftApp, index: usize, path: &str) -> Result<Option<Value>, String> {
     let Some(r) = app.session.activated_reply(index) else {
         return Ok(None);
     };
@@ -1072,6 +1073,23 @@ pub(crate) fn document_index_for_path(app: &VectorcraftApp, path: &str, canonica
     app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical), !fileio::gives_import_options(p))
 }
 
+/// Waits for the running save that gives a document the file `path`, if there is one, before an open looks for the
+/// document that has the file: the save can still fail. Other jobs may still run afterwards. An error when `path` may not
+/// be read, also after the wait, in which a link can change. The web and a host page have only names, which it leaves alone.
+pub(crate) fn wait_for_save_of(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
+    if cfg!(target_arch = "wasm32") || super::is_web(app) || app.services.host_bridge || app.background.own_files().next().is_none() {
+        return Ok(());
+    }
+    vectorcraft_engine::file_access::check_read(path)?;
+    let canonical = std::fs::canonicalize(path).ok();
+    let is_file = |file: &str| same_file(Path::new(file), Path::new(path), canonical.as_deref());
+    if !app.background.own_files().any(|(_, file)| is_file(file)) {
+        return Ok(());
+    }
+    crate::background::wait_until(app, |app| !app.background.own_files().any(|(_, file)| is_file(file)));
+    vectorcraft_engine::file_access::check_read(path)
+}
+
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
     app.services.read.as_ref().ok_or("no file reader")?(path)
 }
@@ -1087,6 +1105,7 @@ pub(crate) fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> R
 /// an error, whether or not a tab is open from it.
 pub(crate) fn show_open(app: &mut VectorcraftApp, path: &str, p: &Value) -> Result<bool, String> {
     vectorcraft_engine::file_access::check_read(path)?;
+    wait_for_save_of(app, path)?;
     let canonical = std::fs::canonicalize(path).ok();
     if document_index_for_path(app, path, canonical.as_deref(), p).is_none() {
         return Ok(false);
@@ -1231,6 +1250,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // The path is checked again after the wait, so a link replaced while the plug-ins loaded
     // doesn't lead the read outside the folders.
     vectorcraft_engine::file_access::check_read(path)?;
+    wait_for_save_of(app, path)?;
     // File › Open, Open Recent, the Home screen, a drop and the Finder all focus a document that
     // is already open, or still being read, instead of opening a second copy. While a dialog or
     // a drag acts on the active document, its tab comes to the front once that ends
@@ -1252,6 +1272,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         }
         // A link can change targets while replay waits on file I/O.
         vectorcraft_engine::file_access::check_read(path)?;
+        wait_for_save_of(app, path)?;
         canonical = std::fs::canonicalize(path).ok();
     }
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
@@ -1317,7 +1338,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
-    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit()).map_err(|e| fileio::naming_copies_left(path, e))?;
     // The background read gives back the buffer's spare room on its job.
     let bytes = if background { Arc::new(bytes) } else { fileio::share_file(bytes) };
     if background && opens_as_content(path, &bytes).is_none() {
@@ -1334,7 +1355,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p)? {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);

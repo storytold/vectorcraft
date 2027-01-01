@@ -51,9 +51,12 @@ pub(super) fn setting(style: &CharStyle) -> CharStyle {
         fill: plain.fill,
         fill_plate_source: plain.fill_plate_source,
         fill_source_inks: plain.fill_source_inks,
+        fill_opacity: plain.fill_opacity,
         stroke: plain.stroke,
+        stroke_opacity: plain.stroke_opacity,
         stroke_plate_source: plain.stroke_plate_source,
         stroke_source_inks: plain.stroke_source_inks,
+        outlines_darken: plain.outlines_darken,
         stroke_width: plain.stroke_width,
         stroke_cap: plain.stroke_cap,
         stroke_join: plain.stroke_join,
@@ -172,10 +175,18 @@ impl TextObject {
         let in_use = self.source_lines_in_use().is_some();
         let TextKind::Area { frame: old } = &mut self.kind else { return None };
         let old = std::mem::replace(old, frame);
-        if in_use && let Some(inputs) = self.line_break_inputs() {
-            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        if in_use {
+            self.renew_source_lines();
         }
         Some(old)
+    }
+
+    /// Take the type as it is now for the type of its file, whose lines it had in use before a change
+    /// that keeps the lines (its frame, or its size with the frame's).
+    pub(super) fn renew_source_lines(&mut self) {
+        if let Some(inputs) = self.line_break_inputs() {
+            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
     }
 
     /// The lines the file this type came from laid it out in, while what decides them is still as

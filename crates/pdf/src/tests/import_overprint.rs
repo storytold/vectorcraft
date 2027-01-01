@@ -160,8 +160,8 @@ fn a_stroke_that_draws_nothing_leaves_the_overprint_of_the_paths_after_it() {
         assert!(fills.ends_with(&[true, false]), "{stroke}: {fills:?} {:?}", r.warnings);
         assert!(about_overprint(&r).is_empty(), "{stroke}: {:?}", r.warnings);
     }
-    // A form starts without the path begun before it, and leaves its own to the page.
-    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0), ("", "200 200 m 220 200 l", 1)] {
+    // A form starts without the path begun before it, and its own ends with it.
+    for (before, form) in [("200 200 m 220 200 l", "q Q"), ("", "200 200 m 220 200 l")] {
         let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", form);
         let r = open(
             &format!("0 0 1 rg /On gs {before} /X0 Do S 10 10 50 50 re f /Off gs 100 10 50 50 re f"),
@@ -169,7 +169,7 @@ fn a_stroke_that_draws_nothing_leaves_the_overprint_of_the_paths_after_it() {
             &[&form],
         );
         assert_eq!(overprints(&r.document).iter().filter_map(|o| o.0).collect::<Vec<_>>(), [true, false], "{before}: {:?}", r.warnings);
-        assert_eq!(overprints(&r.document).iter().filter(|o| o.1.is_some()).count(), strokes, "{before}");
+        assert_eq!(overprints(&r.document).iter().filter(|o| o.1.is_some()).count(), 0, "{before}");
         assert!(about_overprint(&r).is_empty(), "{before}: {:?}", r.warnings);
     }
 }
@@ -181,6 +181,24 @@ fn a_page_whose_paths_cant_be_counted_knocks_out_with_a_warning() {
     let r = open("0 0 1 rg /Sh0 sh /On gs 10 10 50 50 re f /Off gs 100 10 50 50 re f", "/Shading << /Sh0 << /ShadingType 99 >> >>", &[]);
     assert_eq!(overprints(&r.document), [(Some(false), None), (Some(false), None)]);
     assert_eq!(about_overprint(&r).len(), 1, "{:?}", r.warnings);
+}
+
+/// A path left out for its points once the import's objects are spent still takes its turn in the page's
+/// paint count: the art kept before it keeps its overprint, with no overprint warning.
+#[test]
+fn a_path_left_out_for_its_points_keeps_the_rest_overprinting() {
+    // A square, then long paths of 321 elements, which take 21 objects each. The limit is this thread's.
+    let long: String = (0..320).map(|i| format!("{} {} l ", 100 + i % 20, 100 + i / 20)).collect();
+    let content = format!("0 0 1 rg /On gs 10 10 50 50 re f {}", format!("100 100 m {long}f ").repeat(10));
+    let page = PdfPage { resources: ON.into(), ..PdfPage::new(400.0, 400.0, &content) };
+    let bytes = pdf_with(&[page], &[], None);
+    let old = crate::import::TEST_MAX_OBJECTS.replace(50);
+    let r = crate::import::read(&bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    let r = r.unwrap();
+    assert_eq!(overprints(&r.document), [(Some(true), None); 3]);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS), "{:?}", r.warnings);
 }
 
 #[test]

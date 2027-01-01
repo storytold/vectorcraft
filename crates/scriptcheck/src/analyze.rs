@@ -24,12 +24,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::catalog::{self, FeatureId};
-use crate::directives;
+use crate::directives::{self, IncludePaths};
+use crate::includes::followable;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
     COMPOUND, LineBreaks, NEWER, Read, Sig, ends_bare_declaration, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark,
-    newer_number, unquote, word,
+    newer_number, unquote, var_statement, word,
 };
 
 mod declared;
@@ -39,13 +40,13 @@ mod sig;
 pub(crate) use declared::{Declared, declarations};
 use features::platform_name;
 
-/// An `#include` line: what it names, its line, and the folders `#includepath` named at that point
-/// (one list, shared by every line it applies to).
+/// An `#include` line: what it names, its line, and the folders `#includepath` named at that point,
+/// with whether some were left out (one list, shared by every line it applies to).
 #[derive(Clone, Debug)]
 pub(crate) struct IncludeRef {
     pub value: String,
     pub line: usize,
-    pub paths: Rc<[String]>,
+    pub paths: Rc<IncludePaths>,
 }
 
 /// What variables hold, as a check learns it: the member chains assigned to them, and the ones
@@ -104,7 +105,12 @@ impl Known {
 
 /// What [`scan`] found besides the tallies it added to.
 pub(crate) struct Scan {
+    /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
+    /// How many `#include` lines past the file's first 1,000 ([`crate::Limits::entries`]) have a
+    /// nonempty name that is not absolute, names no environment variable and is at most 4,096 bytes.
+    /// The folder the name leads to isn't checked, so `../outside.jsxinc` counts.
+    pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,
     pub lines: usize,
@@ -122,7 +128,7 @@ pub(crate) fn scan<'s>(
     declared: &Declared<'s>,
     braced: &[Braced],
     file: Option<&str>,
-    paths: Rc<[String]>,
+    paths: Rc<IncludePaths>,
     known: &Known,
     acc: &mut Acc,
 ) -> Scan {
@@ -149,13 +155,14 @@ pub(crate) fn scan<'s>(
     if let Some(line) = lexer.unclosed_xml {
         a.problem(report::UNTERMINATED_XML, line);
     }
+    let includes_cut = a.includes_cut;
     let (includes, module, known) = a.finish();
     acc.steps = acc.steps.saturating_add(lexer.steps);
     let b = lexer.breaks;
     if usize::from(b.lf) + usize::from(b.crlf) + usize::from(b.cr) > 1 {
         acc.problem(report::MIXED_LINE_ENDINGS, None, file, None);
     }
-    Scan { includes, module, lines: lexer.lines(), known }
+    Scan { includes, includes_cut, module, lines: lexer.lines(), known }
 }
 
 /// A `\u{…}` escape in a name, which ECMAScript 3 does not have: its line and its text.
@@ -165,8 +172,9 @@ pub(crate) type Braced = (usize, String);
 /// characters they stand for (ECMA-262, Names and Keywords), and `src` itself when no name has one,
 /// with the `\u{…}` escapes read, each listed once per line in a row. An escape for a character a
 /// name may not hold where the escape stands stays as written, and so does a private name that
-/// starts a line where the name it spells would start a preprocessor line. Line breaks don't
-/// change, so every line keeps its number.
+/// starts a line where the name it spells would start a preprocessor line. A name after `export`
+/// that spells a word of a module's declaration stays too: with an escape it is a name and not that
+/// word. Line breaks don't change, so every line keeps its number.
 pub(crate) fn unescaped<'a>(src: Cow<'a, str>, acc: &mut Acc) -> (Cow<'a, str>, Vec<Braced>) {
     let mut braced = vec![];
     match unescape_names(&src, acc, &mut braced) {
@@ -186,6 +194,8 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
     let room = acc.limits.entries.saturating_add(1);
     // Only blanks since the last line break (or the start).
     let mut line_start = true;
+    // The last token that is no blank, line break or comment is `export`.
+    let mut exporting = false;
     let mut found = vec![];
     while let Some(t) = lexer.next() {
         // A private name is `#` and a name.
@@ -196,6 +206,10 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
         };
         let starts_line = line_start;
         line_start = t.kind == T::Newline || (line_start && t.kind == T::Space);
+        let exported = exporting;
+        if !matches!(t.kind, T::Space | T::Newline | T::Comment) {
+            exporting = t.kind == T::Ident && t.text == "export";
+        }
         if name.contains("\\u") {
             found.clear();
             let written = unescape_name(name, t.line, &mut found, room);
@@ -206,7 +220,8 @@ fn unescape_names(src: &str, acc: &mut Acc, braced: &mut Vec<Braced>) -> Option<
             }
             // A private name that starts a line stays as written where the name it spells would
             // start a preprocessor line.
-            if mark == "#" && starts_line && !lexer.private_line(&written) {
+            let private = mark == "#" && starts_line && !lexer.private_line(&written);
+            if private || (mark.is_empty() && exported && features::declares(&written)) {
                 out.push_str(t.text);
                 continue;
             }
@@ -556,9 +571,7 @@ impl Chain {
                 .and_then(|m| m.strip_prefix(name))
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         };
-        let collection = base.rsplit('.').next().unwrap_or(base);
-        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
-            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
+        let member = collection_member(base, name);
         let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
@@ -583,6 +596,22 @@ impl Chain {
             self.append(s, cap);
         }
     }
+}
+
+/// Whether `name` is a member that every object has, or one the collection at the end of the chain
+/// `base` lists, and so no lookup of an item by its name.
+fn collection_member(base: &str, name: &str) -> bool {
+    let collection = base.rsplit('.').next().unwrap_or(base);
+    catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+        || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name))
+}
+
+/// Whether the chain `path` names an open document as a member of the documents collection
+/// (`app.documents.Draft`).
+fn names_document(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(base, name)| {
+        matches!(base, "documents" | "app.documents") && !name.is_empty() && !name.contains(['[', '(', '…']) && !collection_member(base, name)
+    })
 }
 
 /// A function body being read: the bracket depth inside it, and what each name declared in it
@@ -808,17 +837,23 @@ struct Analyzer<'s, 'a, 'l> {
     /// The bracket depth of the `var` statement being read.
     var_depth: Option<usize>,
     pending: Pending<'s>,
-    module_candidate: bool,
+    module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
+    /// [`Scan::includes_cut`].
+    includes_cut: usize,
     /// The folders the last `#includepath` named.
-    paths: Rc<[String]>,
+    paths: Rc<IncludePaths>,
+    /// Code or an `#include` line was read.
+    code_seen: bool,
+    /// A `#targetengine` or `#engine` line was read.
+    engine_named: bool,
     /// The last construct of later syntax reported, and its line: reported once per line.
     last_newer: Option<(usize, &'s str)>,
 }
 
 impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
-    fn new(acc: &'a mut Acc<'l>, file: Option<&'a str>, paths: Rc<[String]>, known: &Known, declared: &'a Declared<'s>) -> Self {
+    fn new(acc: &'a mut Acc<'l>, file: Option<&'a str>, paths: Rc<IncludePaths>, known: &Known, declared: &'a Declared<'s>) -> Self {
         let global: Vec<&'s str> = declared.global.iter().copied().collect();
         let mut a = Analyzer {
             acc,
@@ -876,10 +911,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             assign: None,
             var_depth: None,
             pending: Pending::None,
-            module_candidate: false,
+            module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
+            includes_cut: 0,
             paths,
+            code_seen: false,
+            engine_named: false,
             last_newer: None,
         };
         // The names the global code's function declarations declare are the script's own from the
@@ -916,7 +954,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// This token names a variable being declared: it follows `var` or `function`, a `,` in a `var`
     /// statement, the `(` or a `,` of a function's parameters, or the `(` after `catch`.
     fn declaring(&self) -> bool {
-        word(self.h[0], "var")
+        var_statement(self.h[0], self.h[1])
             || word(self.h[0], "function")
             || (is(self.h[0], ",") && self.var_depth == Some(self.depth()))
             || self.parameter()
@@ -937,6 +975,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.code_seen = true;
+        // An engine statement's name list appears in token history as a semicolon.
+        if self.module_check(&t) {
+            if is(self.h[0], ";") {
+                return;
+            }
+            self.h = [None; 4];
+            self.h4 = None;
+            t = Sig { kind: T::Punct, text: ";", ..t };
+        }
         self.closed_body = None;
         // The name of a grouped value whose last `)` was read, or of a value without parentheses that
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
@@ -970,7 +1018,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.object_key(&t, before);
         self.features(&t);
         self.newer(&t);
-        self.module_check(&t);
         self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }
@@ -1319,6 +1366,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     // ---------- brackets ----------
 
+    /// The member that a string literal alone in the brackets just closed names: `app['activeDocument']`,
+    /// or `app[('activeDocument')]` with the literal in parentheses.
+    fn literal_key(&self) -> Option<String> {
+        let [h0, h1, h2, h3] = self.h;
+        let key = if is(h1, "[") {
+            h0
+        } else if is(h0, ")") && is(h2, "(") && is(h3, "[") {
+            h1
+        } else {
+            None
+        };
+        key.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+    }
+
     /// An open or close bracket: `Some` for the `)` that ends a call of `File` or `Folder`, or grouping
     /// parentheses that hold a File or Folder object ([`Analyzer::close_parens`]), `Some(true)` when
     /// the object is a Folder object.
@@ -1387,10 +1448,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
-                        // `app['activeDocument']`: a string literal in the brackets names a member.
                         if t.text == "]"
-                            && is(self.h[1], "[")
-                            && let Some(name) = self.h[0].filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+                            && let Some(name) = self.literal_key()
                         {
                             let cap = self.chain_cap();
                             if let Some(c) = self.active.as_mut() {
@@ -1465,8 +1524,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// the body already has, the parameter of a `catch` block it is in, and any name outside a
     /// function keep what they hold.
     fn declaration_without_value(&mut self, t: &Sig<'s>) {
-        let Some(name) = self.h[0].filter(|s| s.kind == T::Ident) else { return };
-        let declared = word(self.h[1], "var") || (is(self.h[1], ",") && self.var_depth == Some(self.depth()));
+        let [h0, h1, h2, _] = self.h;
+        let Some(name) = h0.filter(|s| s.kind == T::Ident) else { return };
+        let declared = var_statement(h1, h2) || (is(h1, ",") && self.var_depth == Some(self.depth()));
         if !declared || t.is("=") {
             return;
         }
@@ -1566,7 +1626,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && let Some(name) = self.h[0].filter(|s| s.kind == T::Ident)
         {
             let h1 = self.h[1];
-            let declared = word(h1, "var") || (is(h1, ",") && self.var_depth.is_some());
+            let declared = var_statement(h1, self.h[2]) || (is(h1, ",") && self.var_depth.is_some());
             if !declared && !member_mark(h1) && !is(h1, "@") {
                 self.share_early(name.text);
             }
@@ -1932,14 +1992,37 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         };
         let line = self.agg(t.line);
         self.acc.feature(feature, line);
-        self.acc.directive(name, d.value, t.line, d.form, self.file);
+        let value = d.value.text;
+        self.acc.directive(name, value, t.line, d.form, self.file);
+        // In the order a run looks: the text of the line, an engine line's place, then the value.
+        let place = if matches!(name, "targetengine" | "engine") { self.engine_line_problem() } else { None };
+        let refused = Some(report::REFUSED_DIRECTIVE);
+        let code = if d.value.unreadable() { refused } else { place.or_else(|| refused.filter(|_| d.value.refused(name))) };
+        if let Some(code) = code {
+            self.acc.problem(code, Some(t.line), self.file, Some(t.text.trim()));
+        }
+        self.code_seen |= name == "include";
         match name {
-            "target" => self.acc.target(d.value, t.line, self.file),
+            "target" => self.acc.target(value, t.line, self.file),
             "include" if self.includes.len() < self.acc.limits.entries => {
-                self.includes.push(IncludeRef { value: d.value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
+                self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
-            "includepath" => self.paths = directives::include_paths(d.value).into(),
+            "include" => self.includes_cut += usize::from(followable(value)),
+            "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
+        }
+    }
+
+    /// What is wrong with the place of the `#targetengine` or `#engine` line being read: only the
+    /// script itself has one, once, before its code and `#include` lines.
+    fn engine_line_problem(&mut self) -> Option<&'static str> {
+        let repeated = std::mem::replace(&mut self.engine_named, true);
+        if self.file.is_some() {
+            Some(report::MISPLACED_ENGINE)
+        } else if repeated {
+            Some(report::REPEATED_ENGINE)
+        } else {
+            self.code_seen.then_some(report::MISPLACED_ENGINE)
         }
     }
 
@@ -1954,7 +2037,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         self.end_groups();
         self.settle_pending();
-        let module = self.module || self.module_candidate;
+        let module = self.module || (self.depth() == 0 && self.module_candidate.module_at_end());
         for (bracket, line) in std::mem::take(&mut self.brackets.open) {
             self.acc.steps = self.acc.steps.saturating_add(1);
             let mut buf = [0; 4];

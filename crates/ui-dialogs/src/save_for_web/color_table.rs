@@ -6,6 +6,7 @@
 //! engine reads them; the edits write lowercase `#rrggbb`.
 
 use serde_json::{Map, Value, json};
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_engine::cmd::webexport;
 use vectorcraft_render::encode::web::ColorSort;
 
@@ -19,12 +20,10 @@ fn hex(c: [u8; 3]) -> String {
 /// The colour `s` names, read as the engine reads the table's colours: `None` for text that is not
 /// a colour and for a spelling with alpha (four or eight hex digits).
 fn parse(s: &str) -> Option<[u8; 3]> {
-    let t = s.trim();
-    let digits = t.strip_prefix('#').unwrap_or(t);
-    if matches!(digits.len(), 4 | 8) && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if hex_with_alpha(s) {
         return None;
     }
-    let [r, g, b, _] = vectorcraft_color::Color::from_hex(t)?.to_rgba8(1.0);
+    let [r, g, b, _] = vectorcraft_color::Color::from_hex(s)?.to_rgba8(1.0);
     Some([r, g, b])
 }
 

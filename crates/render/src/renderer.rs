@@ -29,13 +29,14 @@ pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_
 
 mod clipped_art;
 mod images;
-pub(crate) use images::{KeptTiles, image_tint};
+pub(crate) use images::{FoundStack, KeptTiles, WarpTiles, image_tint};
 mod nodes;
 pub(crate) use nodes::geom_key;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
 pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline, view_cut_tolerance};
+mod painted;
 mod text;
 pub(crate) use text::type_with_source_paints;
 
@@ -132,7 +133,28 @@ pub struct RegionCoverage {
     pub coverage_bands: bool,
 }
 
+/// The most pixels of a frame that a renderer of [`Renderer::for_pictures`] rasterizes on the calling
+/// thread. Starting worker threads takes longer than drawing the art of one object at this size.
+const CALLING_THREAD_PIXELS: u32 = 1 << 20;
+
 impl Renderer {
+    /// A new renderer for pictures of single objects, images or thumbnails, which are many and mostly
+    /// small. A renderer starts its worker threads again for each new frame size. This one starts them
+    /// only for a frame of more than 2²⁰ pixels, supersampling included, and rasterizes a smaller one,
+    /// and composes its ink planes, on the calling thread. The colors of a large CMYK image can still be
+    /// converted on more threads. The pixels are those of a renderer of [`Self::new`].
+    pub fn for_pictures() -> Self {
+        Self { for_pictures: true, ..Self::new() }
+    }
+
+    /// The worker threads that rasterize a frame of `w` × `h` pixels and compose its ink planes.
+    pub(crate) fn frame_threads(&self, w: u16, h: u16) -> u16 {
+        let small = u32::from(w) * u32::from(h) <= CALLING_THREAD_PIXELS;
+        if self.for_pictures && small { 0 } else { self.threads }
+    }
+
+    /// A new renderer for the canvas and for whole pages: it draws a frame of any size on
+    /// [`default_threads`] worker threads. [`Self::for_pictures`] makes one for many small pictures.
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
         vectorcraft_text::register_envelope_ink();
@@ -142,8 +164,10 @@ impl Renderer {
             text_fonts: 0,
             clips: FrameCache::new(lru::CLIP_BUDGET, 256),
             snapped_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
+            painted_clips: FrameCache::new(lru::CLIP_BUDGET, 64),
             letters_grids: FrameCache::new(lru::LETTERS_GRID_BUDGET, 1024),
             threads: default_threads(),
+            for_pictures: false,
             geom: PtrMap::default(),
             outline_plain: PtrMap::default(),
             outline_sources: PtrMap::default(),
@@ -167,22 +191,23 @@ impl Renderer {
             strokes: PtrMap::default(),
             moved_strokes: PtrMap::default(),
             char_strokes: FrameCache::new(lru::CHAR_STROKE_BUDGET, 0),
-            effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
+            effect_strokes: FrameCache::new(lru::made_budget(lru::EFFECT_STROKE_BUDGET), 0),
             cur: None,
             made_again: false,
+            brush_overprints: false,
             made_strokes: 0,
             in_made_art: false,
             made_drawn: 0,
             left_out_before: 0,
             made_art_omitted: false,
-            queued: 0,
-            queue_limit: super::made_art::QUEUE_LIMIT,
+            queued: Default::default(),
+            queue_limit: super::made_art::queue_limit(),
             held: Default::default(),
             apart_pixels: 0,
             apart_limit: super::made_art::APART_PIXELS,
             fx_owner: None,
             live_root: None,
-            fx_geom: FrameCache::new(lru::FX_GEOM_BUDGET, 256),
+            fx_geom: FrameCache::new(lru::made_budget(lru::FX_GEOM_BUDGET), 256),
             fx_stages: PtrMap::default(),
             fx_placement: None,
             fx_placed: None,
@@ -199,6 +224,8 @@ impl Renderer {
             stats: FrameStats::default(),
             brushes: Default::default(),
             shadows: PtrMap::default(),
+            shadows_kept: 0,
+            shadows_swept: 0,
             pixel_fx: PtrMap::default(),
             prepaid_effect: None,
             filter_effect_owner: None,
@@ -211,12 +238,12 @@ impl Renderer {
             knockout: false,
             shape_of: 0,
             apart_of: 0,
-            fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
+            fx_arts: FrameCache::new(lru::made_budget(lru::FX_ART_BUDGET), 256),
             three_d_draft: false,
             measured: PtrMap::default(),
             measured_fx_geom: PtrMap::default(),
             measured_bytes: 0,
-            measured_budget: lru::MEASURED_BUDGET,
+            measured_budget: lru::made_budget(lru::MEASURED_BUDGET),
             measuring: false,
             pass_bounds: PtrMap::default(),
             pass_pieces: PtrMap::default(),
@@ -234,7 +261,7 @@ impl Renderer {
             shown_sweeps: 0,
             #[cfg(test)]
             shown_measured: 0,
-            placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),
+            placed_arts: FrameCache::new(lru::made_budget(lru::PLACED_ART_BUDGET), 256),
             placed_frame: None,
             nested: 0,
             backdrop: None,
@@ -286,14 +313,18 @@ impl Renderer {
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             placed_composite_proof: FrameCache::new(lru::PLACED_COMPOSITE_PROOF_BUDGET, 0),
-            frame_placed_composite_proof: None,
+            frame_placed_composite_proofs: Default::default(),
             mounted_proof_art: None,
             mounted_proof_source_art: None,
             hairline: 1.0,
+            beside_strip: None,
             stacks: None,
             stacked: None,
             piece_clip: None,
             kept_tiles: Vec::new(),
+            warp_tiles: Vec::new(),
+            stack_tiles: Vec::new(),
+            stack_files: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -585,7 +616,7 @@ impl Renderer {
                     drop(k);
                     P::from_bytes(cmy)
                 } else {
-                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, self.frame_threads(w, h));
                     self.stats.ink_threads = composed;
                     pixels
                 }
@@ -632,7 +663,7 @@ impl Renderer {
     fn editor_visibility(&self, frame: &Frame, w: u16, h: u16) -> [Vec<u8>; 2] {
         [0, 255].map(|value| {
             let probe = Frame { editor_probe: Some(value), editor_marks: None, blended_editor_marks: None, ..*frame };
-            let mut renderer = Renderer::new();
+            let mut renderer = Renderer { threads: self.threads, for_pictures: self.for_pictures, ..Renderer::new() };
             renderer.hairline = self.hairline;
             renderer.draft_three_d(frame.opts.three_d_draft);
             let _crossed = renderer.cross_placed(&probe);
@@ -728,7 +759,7 @@ impl Renderer {
             self.clear_drawn_pixels();
         }
         self.stamp += 1;
-        self.frame_placed_composite_proof = None;
+        self.frame_placed_composite_proofs.clear();
         self.measuring = false;
         self.inline_depth = 0;
         self.open_symbols.clear();
@@ -767,6 +798,9 @@ impl Renderer {
         self.masks_retried = 0;
         self.placed_frame = None;
         self.kept_tiles.clear();
+        self.warp_tiles.clear();
+        self.stack_tiles.clear();
+        self.stack_files = None;
         self.stack_work = self.stack_spent;
         // Swept here because a frame can be started and never ended.
         self.sweep_blends();
@@ -831,7 +865,9 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
-        self.frame_placed_composite_proof = None;
+        self.stack_tiles.clear();
+        self.stack_files = None;
+        self.frame_placed_composite_proofs.clear();
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
@@ -844,9 +880,7 @@ impl Renderer {
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
-        if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| recent(e.stamp));
-        }
+        self.sweep_shadows(recent);
         self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
@@ -866,9 +900,10 @@ impl Renderer {
         self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.snapped_clips.sweep(g);
+        self.painted_clips.sweep(g);
         self.letters_grids.sweep_late(g);
         self.clip_paints.sweep(g);
-        self.fx_arts.sweep(g);
+        self.fx_arts.sweep_late(g);
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
@@ -883,7 +918,9 @@ impl Renderer {
     fn draw_frame<P: FramePixels>(&mut self, f: &Frame, w: u16, h: u16) -> P {
         #[cfg(test)]
         FRAME_DRAWS.set(FRAME_DRAWS.get().saturating_add(1));
-        let (threads, opts) = (self.threads, f.opts);
+        let (threads, opts) = (self.frame_threads(w, h), f.opts);
+        // The rasterizer of a web build has no worker threads, whatever is asked for.
+        self.stats.threads = if cfg!(target_arch = "wasm32") { 0 } else { threads };
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
         let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
             Some((_, mut c)) => {
@@ -1285,6 +1322,7 @@ impl Renderer {
         display: bool,
     ) -> P {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
+        self.stats.threads = 0;
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);

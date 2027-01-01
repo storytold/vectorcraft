@@ -72,13 +72,22 @@ pub const KIND: &str = "plugin";
 /// Object › Plug-ins' disabled row while no filter plug-in is installed.
 pub const NO_FILTERS: &str = "No filter plug-ins installed";
 
-/// Menu path `path` (English, `›`-separated) with each segment put through `tr`, except the
-/// segments after Object › Plug-ins or Effect › Plug-ins: those are a plug-in's name and its items,
-/// already in the UI language from the plug-in's translations.
-pub(crate) fn translate_path<'a>(path: &'a str, tr: impl Fn(&'a str) -> &'a str) -> String {
+/// Counts the app's menu titles in the path of a plug-in or script entry, whether or not it is
+/// still installed. Names after Object › Plug-ins, Effect › Plug-ins, or File › Scripts are the
+/// plug-in's or script's own names.
+pub(crate) fn app_titles(parts: &[&str]) -> usize {
+    match parts {
+        ["Object" | "Effect", "Plug-ins", ..] | ["File", "Scripts", ..] => 2,
+        _ => parts.len(),
+    }
+}
+
+/// Translates the app's titles in a menu path. `own_names` marks the path of a plug-in or script
+/// entry, whether or not it is still installed. See [`app_titles`].
+pub(crate) fn translate_path<'a>(path: &'a str, own_names: bool, tr: impl Fn(&'a str) -> &'a str) -> String {
     let parts: Vec<&str> = path.split(" › ").collect();
-    let plugin = matches!(parts.as_slice(), ["Object" | "Effect", "Plug-ins", _, ..]);
-    parts.iter().enumerate().map(|(i, s)| if plugin && i >= 2 { s } else { tr(s) }).collect::<Vec<_>>().join(" › ")
+    let titles = if own_names { app_titles(&parts) } else { parts.len() };
+    parts.iter().enumerate().map(|(i, s)| if i < titles { tr(s) } else { s }).collect::<Vec<_>>().join(" › ")
 }
 
 /// Effect › Plug-ins' label for live effect `e`: its plug-in's name in the UI language, with an
@@ -103,13 +112,12 @@ pub(crate) fn item_label_in(key: &str, code: &str) -> Option<&'static str> {
 /// segment after Object › Plug-ins or Effect › Plug-ins, named in language `code`; `group` as it
 /// is for an item without a submenu.
 pub(crate) fn item_group_in(key: &str, group: &str, code: &str) -> String {
-    let mut parts: Vec<String> = group.split(" › ").map(str::to_string).collect();
-    if parts.get(1).is_some_and(|p| p == "Plug-ins")
-        && let (Some(plugin), Some(submenu)) = (item_plugin(key), parts.get_mut(2))
-    {
-        *submenu = plugin.manifest().shown_name(code);
+    // The submenu's name can have ` › ` in it: it is all the text after the app's titles.
+    let parts: Vec<&str> = group.splitn(3, " › ").collect();
+    match (parts.as_slice(), item_plugin(key)) {
+        ([top, "Plug-ins", _], Some(plugin)) => format!("{top} › Plug-ins › {}", plugin.manifest().shown_name(code)),
+        _ => group.to_string(),
     }
-    parts.join(" › ")
 }
 
 /// The plug-in of item `key` (`plugin:<filter id>` or `effect:<effect id>`), if it is installed.
@@ -643,11 +651,13 @@ pub(super) fn heading(plugin: &str, command: Option<&str>, gone: &str) -> String
 
 /// The builder of a hosted plug-in dialog over its shared rows and tabs, after the description.
 /// The rows are made again in the UI
-/// language when it changes while the dialog is open; the field values stay as they are.
+/// language when it changes while the dialog is open; the field values stay as they are. With `defaults`, the dialog has a
+/// Reset button that sets them.
 fn build(
     key: &'static str,
     m: Manifest,
     look: Look,
+    defaults: Option<DialogFields>,
     canvas: Option<egui::Id>,
 ) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static {
     let rows_in = std::sync::Mutex::new((lang(), form::plugin_layout(&m)));
@@ -672,6 +682,9 @@ fn build(
             .collection_body(false)
             .previews(look.previews)
             .values(Bind::bound(fields));
+        if let Some(defaults) = &defaults {
+            dialog = dialog.reset_to(defaults.clone()).reset_button(true);
+        }
         if let Some(canvas) = canvas.filter(|_| look.previews) {
             dialog = dialog.canvas(canvas);
         }
@@ -708,7 +721,8 @@ fn open_hosted(
     let held = look.command.is_some() || with_files;
     let scope = if look.command.is_some() { "command" } else { key };
     let presets = PresetTarget { key: format!("{scope}/{instance}"), manifest: m.clone() };
-    let mut dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, canvas)).instance(instance.to_string());
+    let defaults = (key == TOOL_KIND).then(|| form::fields_of(&all, &m.defaults()));
+    let mut dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, defaults, canvas)).instance(instance.to_string());
     presets.show(&app.ui.plugin_presets, &all, &mut dialog);
     let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
@@ -1107,7 +1121,7 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
 pub const TOOL_KIND: &str = "pluginTool";
 
 /// Opens the dialog of `tool`, a plug-in's tool, with the parameters it has now. OK keeps them for
-/// its next gesture and for when it is chosen again.
+/// its next gesture and for when it is chosen again. Reset puts the plug-in's defaults in the fields.
 pub(crate) fn open_tool(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     use vectorcraft_tools::plugin_tool::{PARAMS, plugin_id};
     let plugin = vectorcraft_plugins::tool::named(plugin_id(tool).unwrap_or_default()).map_err(|e| e.to_string())?;

@@ -52,11 +52,12 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() {
         crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
-    let pumped = app.session.script_pump();
+    // A name that an open dialog holds stays noted as free when the script writes that file.
+    let pumped = vectorcraft_engine::cmd::fileio::NewNames::apart(|| app.session.script_pump());
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
     app.session.script_workspaces = None;
@@ -407,6 +408,16 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
     match app.run("script.startup.run", json!({"reason": "launch"})) {
         Ok(reply) => reply_notes(app, &reply),
         Err(e) => app.status(e),
+    }
+}
+
+/// Shows why the print jobs of a script were not sent. While other runs wait, which are those of the
+/// startup scripts' round, the message also stays in the round's notes ([`end_round`]).
+pub(crate) fn prints_not_sent(app: &mut VectorcraftApp, error: String) {
+    app.status(error);
+    if app.session.script_running() {
+        app.ui.startup_notes.push(app.ui.status.clone());
+        app.ui.startup_note_text.push(None);
     }
 }
 

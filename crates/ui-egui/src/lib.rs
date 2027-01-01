@@ -47,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+mod closed_memory;
 pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
@@ -65,6 +66,7 @@ mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
     mod pastes;
+    pub(crate) use pastes::is_held;
 }
 mod file_asks;
 pub mod find_font;
@@ -83,6 +85,7 @@ pub mod icon_data;
 pub mod icons;
 mod ink_retry;
 pub mod io;
+pub mod kept_fonts;
 pub mod keymap;
 pub mod language_packs;
 pub mod layout_migration;
@@ -146,6 +149,7 @@ mod type_editing;
 mod ui_fonts;
 pub mod unsaved;
 pub mod updates_ui;
+mod whats_new;
 pub mod workspaces;
 
 #[cfg(test)]
@@ -289,6 +293,8 @@ pub struct VectorcraftApp {
     home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// The What's New list.
+    whats_new: whats_new::Runtime,
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
@@ -304,14 +310,13 @@ pub struct VectorcraftApp {
     clipboard_publishing: sysclip::Publishing,
     /// A URL to open through egui in the next frame's tick.
     pending_url: Option<String>,
-    /// `VECTORCRAFT_TITLEBAR` chose this window's frame (Linux and the BSDs), so Preferences › User
-    /// Interface › System Title Bar and VectorCraft Title Bar on Every Desktop do not apply while
-    /// it is set. `false` unless the host sets it.
-    pub titlebar_from_env: bool,
-    /// Linux and the BSDs: `VECTORCRAFT_TITLEBAR` is unset and the desktop would draw the window's
-    /// frame on this session with Preferences › User Interface › System Title Bar on or off while
-    /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
-    /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
+    /// The environment variable that chose this window's frame, `VECTORCRAFT_TITLEBAR` or
+    /// `CRAFT_TITLEBAR`: Preferences › User Interface › Title Bar (System Title Bar on Windows) does
+    /// not apply while it is set. `None` unless the host sets it.
+    pub titlebar_from_env: Option<&'static str>,
+    /// Linux and the BSDs: the desktop draws the window's frame on this session with Preferences ›
+    /// User Interface › Title Bar on Automatic, and the note under that choice says so. Set by the
+    /// desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
     /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
     /// ([`Self::set_frame_phase`]).
@@ -339,9 +344,15 @@ pub struct VectorcraftApp {
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
     /// The font catalog's watch for fonts installed or removed while the app runs.
     pub(crate) font_watch: Option<craft::font_catalog::Watch>,
-    /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
-    /// again for them.
+    /// Set by [`Self::font_watch`] when it found fonts installed or removed, and by [`Self::note_document_fonts_changed`],
+    /// until the documents' fonts are scanned again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
+    pub(crate) session_fonts_seen: u64,
+    /// Web: the fonts the browser keeps between visits.
+    pub(crate) kept_fonts: kept_fonts::KeptFonts,
+    /// Web: the line about missing fonts in the status bar, while it is up to date.
+    pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,
@@ -391,6 +402,8 @@ pub struct VectorcraftApp {
     pub(crate) close_waits: unsaved::Waiting,
     /// What File › Reopen Closed Document needs beside the documents the session keeps.
     pub(crate) closed_docs: closed_docs::ClosedDocs,
+    /// What the next frame drops of documents that closed.
+    pub(crate) closed_memory: closed_memory::ClosedMemory,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.
@@ -448,8 +461,8 @@ pub struct VectorcraftApp {
     pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
-    /// The Print dialogs' records.
-    pub(crate) print_dialog: dialogs::print::PrintDialogs,
+    /// The Print dialogs' records. Boxed: they are large.
+    pub(crate) print_dialog: Box<dialogs::print::PrintDialogs>,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
@@ -494,6 +507,8 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// Whether [`Self::automation_roots`] grants any file now, for an agent started without folders.
+    outside: app::OutsideFolders,
     /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).

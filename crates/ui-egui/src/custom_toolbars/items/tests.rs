@@ -86,13 +86,15 @@ fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
 }
 
 /// With User Interface › Add Tool… Menu in Submenus off, Add Tool…'s menu lists the tools under their headings and has
-/// no Add Tool submenu. On, Remove Tool and Remove Command come first, the tools move into an Add Tool submenu above Add
-/// Command and Add Menu Item, and a click on a tool there adds it after the toolbar's tools.
+/// no Add Tool submenu. On, as it is by default, Remove Tool and Remove Command come first, the tools move into an Add
+/// Tool submenu above Add Command and Add Menu Item, which has a submenu for each heading, and a click on a tool there
+/// adds it after the toolbar's tools.
 #[test]
 fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     let with_wand = |app: &mut VectorcraftApp| app.run("toolbar.addTool", json!({"tool": "magicWand", "toolbar": "Mine"})).map(|_| ());
     let mut off = shown(&["object.group"], draw);
     with_wand(&mut off.app()).unwrap();
+    off.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": false})).unwrap();
     off.frame();
     off.click("Add Tool…");
     assert!(off.shows("Select:"), "off, the menu lists the tools under their headings");
@@ -100,7 +102,6 @@ fn add_tool_submenus_moves_the_tools_into_a_submenu() {
 
     let mut on = shown(&["object.group"], draw);
     with_wand(&mut on.app()).unwrap();
-    on.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": true})).unwrap();
     on.frame();
     on.click("Add Tool…");
     assert!(!on.shows("Select:"), "on, the menu itself lists no tool headings");
@@ -110,7 +111,19 @@ fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     assert!(tools < commands && commands < tool, "Remove Tool, then Remove Command, then the submenus: {tools} {commands} {tool}");
     on.click_menu_item("Add Tool");
     on.frame();
-    assert!(on.shows("Select:"), "the submenu lists the tools under their headings");
+    for (heading, _) in crate::edit_toolbar::sections() {
+        assert!(on.menu_item_enabled(heading), "Add Tool has a submenu for {heading}");
+    }
+    assert!(!on.shows("Lasso Tool"), "the tools are in the submenus of their headings");
+    on.click_menu_item("Select");
+    on.frame();
+    assert!(on.menu_item_enabled("Lasso Tool"));
+    // The tool is under Remove Tool too: its row in the submenu is level with Lasso Tool's column.
+    let column = on.menu_item_center("Lasso Tool").x;
+    let dimmed = on.rects("Magic Wand Tool").into_iter().find(|row| row.x_range().contains(column)).expect("the tool is under Select");
+    on.click_at(dimmed.center());
+    on.frame();
+    assert_eq!(on.app().ui.custom_toolbars[0].slots, [["magicWand"]], "a click on its dimmed row under Select adds nothing");
     on.click_menu_item("Lasso Tool");
     on.frame();
     let slots = on.app().ui.custom_toolbars[0].slots.clone();
@@ -290,6 +303,26 @@ fn a_panel_button_hides_the_panel_it_shows() {
     assert!(visible(&panel, "links"), "the neighboring tab stays open");
     panel.click("Layers");
     assert!(visible(&panel, "layers"), "the second click shows Layers");
+}
+
+/// The hover text of a panel's button lists every shortcut of the panel, once.
+#[test]
+fn a_panel_buttons_hover_text_lists_every_shortcut() {
+    let keys = ["Cmd+Alt+Shift+F1", "Cmd+Alt+Shift+F2"];
+    let mut overrides = craft::keymap::Overrides::new();
+    assert!(overrides.insert(crate::keymap::stored_key("panel:layers"), keys.map(str::to_owned).to_vec()));
+    let mut panel = shown(&["panel:layers"], draw);
+    panel.app().ui.shortcut_sets.save_as("Mine", overrides, &crate::shortcut_editor::BUILTINS).unwrap();
+    crate::shortcut_editor::use_active_set(&mut panel.app());
+    panel.frame();
+    panel.frame();
+    panel.hover("Layers");
+    panel.advance(craft::ui::contract::tooltip::DELAY);
+    panel.frame();
+    panel.frame();
+    let written = keys.map(|key| Chord::parse(key).unwrap().display(crate::keymap::platform()));
+    let tip = format!("Window › Layers ({})", written.join(", "));
+    assert_eq!(panel.painted(&tip).len(), 1, "{tip} in {:?}", panel.texts());
 }
 
 /// The button of a "…" item with params of its own opens the dialog its menu item opens, and is
@@ -561,6 +594,170 @@ fn the_rows_are_the_platforms() {
     }
 }
 
+/// The groups of rows between the dividers of each menu and submenu, by its path. A heading's text starts with `#`.
+type Groups = Vec<(String, Vec<Vec<String>>)>;
+
+/// Adds the groups of the menu bar's rows `nodes` at `path` to `out`, without the items that are not in `held` and the
+/// groups that hold none. Returns whether the menu holds one.
+fn bar_groups(nodes: &[Node], held: &HashMap<String, usize>, path: &str, out: &mut Groups) -> bool {
+    let mut groups = Vec::new();
+    for group in nodes.split(|node| matches!(node, Node::Separator)) {
+        let mut names = Vec::new();
+        let mut heading = None;
+        for node in group {
+            let name = match node {
+                Node::Item(item) if held.contains_key(&item.command.key()) => item.label.clone(),
+                Node::Submenu { label, children, .. } if bar_groups(children, held, &format!("{path} › {label}"), out) => label.clone(),
+                Node::Heading(label) => {
+                    heading = Some(format!("#{label}"));
+                    continue;
+                }
+                _ => continue,
+            };
+            names.extend(heading.take());
+            names.push(name);
+        }
+        if !names.is_empty() {
+            groups.push(names);
+        }
+    }
+    let holds = !groups.is_empty();
+    if holds {
+        out.push((path.to_string(), groups));
+    }
+    holds
+}
+
+/// Adds the groups of Add Menu Item's rows `rows` at `path` to `out`: a group with no row stands for a divider that is
+/// first, last or next to another.
+fn shown_groups(rows: &[Row], path: &str, out: &mut Groups) {
+    let mut groups = vec![Vec::new()];
+    for row in rows {
+        let name = match row {
+            Row::Item(_, label) => label.clone(),
+            Row::Menu(title, inner) => {
+                shown_groups(inner, &format!("{path} › {title}"), out);
+                title.clone()
+            }
+            Row::Heading(label) => format!("#{label}"),
+            Row::Divider => {
+                groups.push(Vec::new());
+                continue;
+            }
+        };
+        groups.last_mut().expect("a group").push(name);
+    }
+    out.push((path.to_string(), groups));
+}
+
+/// Every menu and submenu of Add Menu Item has the groups of the platform's menu bar, in its order and under its
+/// headings, with a divider between two groups and none before the first or after the last.
+#[test]
+fn the_rows_keep_the_groups_of_the_menu_bar() {
+    for target in [Target::Mac, Target::Windows, Target::Linux, Target::Web] {
+        let items = MenuBarItems::of(menus::menu_tree(), target);
+        let menus = menus::menu_tree().into_iter().map(|(title, nodes)| Menu::new(title, nodes).role(menus::model::role(title))).collect();
+        let mut expected = Groups::new();
+        for menu in layout(&MenuBar::new(menus), target, &LayoutOptions::new(menus::model::APP_NAME)).bar.menus {
+            bar_groups(&menu.children, &items.by_command, &menu.title, &mut expected);
+        }
+        let mut shown = Groups::new();
+        for row in &items.rows {
+            let Row::Menu(title, inner) = row else { panic!("{target:?}: {row:?} is not a menu") };
+            shown_groups(inner, title, &mut shown);
+        }
+        assert_eq!(shown, expected, "{target:?}");
+        let groups_of = |path: &str| shown.iter().find(|(at, _)| at == path).map(|(_, groups)| groups.as_slice()).unwrap_or_default();
+        let arrange = groups_of("Object › Arrange");
+        assert_eq!(arrange.last(), Some(&vec!["Send to Current Layer".to_string()]), "{target:?}: {arrange:?}");
+        assert_eq!(arrange.len(), 2, "{target:?}: {arrange:?}");
+        let effects = groups_of("Effect");
+        assert!(effects.iter().any(|group| group[0] == "#Vector Effects"), "{target:?}: {effects:?}");
+    }
+}
+
+/// A divider or heading that has lost its entries goes: at either end, beside another divider, and above an empty group.
+#[test]
+fn dividers_and_headings_stay_only_with_entries() {
+    let part = |row: &&str| match *row {
+        "-" => Part::Divider,
+        heading if heading.starts_with('#') => Part::Heading,
+        _ => Part::Entry,
+    };
+    let cases: [(&[&str], &[&str]); _] = [
+        (&[], &[]),
+        (&["-", "#x", "-"], &[]),
+        (&["-", "a", "-", "-", "b", "-"], &["a", "-", "b"]),
+        (&["#x", "-", "a"], &["a"]),
+        (&["a", "-", "#x", "b", "#y"], &["a", "-", "#x", "b"]),
+        (&["a", "-", "#x", "-", "b"], &["a", "-", "b"]),
+        (&["a", "#x", "b"], &["a", "#x", "b"]),
+        (&["#x", "#y", "b"], &["#y", "b"]),
+    ];
+    for (rows, kept) in cases {
+        assert_eq!(grouped(rows.to_vec(), part), kept, "{rows:?}");
+    }
+}
+
+/// A submenu with no toolbar items is left out with its divider. A Scripts subfolder keeps its name, divider, and heading.
+#[test]
+fn a_submenu_with_only_dividers_is_left_out_and_a_script_folder_keeps_its_name() {
+    let script = |name: &'static str| menus::cp(name, crate::scripts_menu::COMMAND, json!({"script": format!("Layers/{name}.jsx")}));
+    let object = vec![
+        menus::c("Group", "object.group"),
+        Node::Separator,
+        menus::sub("Lists", vec![menus::placeholder("None"), Node::Separator, menus::placeholder("Nothing")]),
+        Node::Separator,
+        menus::sub("Layers", vec![script("one"), Node::Separator, menus::heading("Layer Scripts"), script("two")]),
+    ];
+    let items = MenuBarItems::of(vec![("Object", object)], Target::Linux);
+    let rows = items.rows.iter().find_map(|row| match row {
+        Row::Menu(title, rows) if title == "Object" => Some(rows.as_slice()),
+        _ => None,
+    });
+    let Some([Row::Item(_, group), Row::Divider, Row::Menu(folder, scripts)]) = rows else { panic!("{rows:?}") };
+    assert_eq!((group.as_str(), folder.as_str()), ("Group", "Layers"));
+    assert!(
+        matches!(scripts.as_slice(), [Row::Item(..), Row::Divider, Row::Heading(label), Row::Item(..)] if label == "Layer Scripts"),
+        "{scripts:?}"
+    );
+    let german = Lang::all().find(|lang| lang.code() == "de").expect("German");
+    assert_ne!(crate::i18n::tr(german, "Layers"), "Layers");
+    assert_eq!(items.shown_title(folder, scripts, german), "Layers");
+}
+
+/// The open Add Menu Item menu draws its dividers: the rows on both sides of one are farther apart than two rows of a
+/// group.
+#[test]
+fn add_menu_item_draws_the_dividers() {
+    let mut panel = shown(&[], draw);
+    panel.click("Add Tool…");
+    for row in ["Add Menu Item", "Object", "Align"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    let rows = ["Vertical Align Center", "Vertical Align Bottom", "Align to Selection", "Align to Key Object"];
+    let [center, bottom, selection, key] = rows.map(|row| panel.menu_item_center(row).y);
+    assert!(selection - bottom > bottom - center + 1.0, "a divider is between the groups: {center} {bottom} {selection}");
+    assert!((key - selection - (bottom - center)).abs() < 1.0, "none is inside a group: {center} {bottom} {selection} {key}");
+}
+
+/// The Effect menu in Add Menu Item has the menu bar's Vector Effects heading over the effects, as a heading and not a
+/// row to click.
+#[test]
+fn add_menu_item_draws_the_headings() {
+    let mut panel = shown(&[], draw);
+    panel.click("Add Tool…");
+    for row in ["Add Menu Item", "Effect"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    let heading = panel.rect_role("Vector Effects", craft::ui::contract::Role::HEADING);
+    let above = panel.menu_item_center("Document Raster Effects Settings…").y;
+    let below = panel.menu_item_center("Color Adjustments").y;
+    assert!(above < heading.center().y && heading.center().y < below, "{above} {heading:?} {below}");
+}
+
 /// The button of Settings' first page shows the shortcut its menu item shows.
 #[test]
 fn a_settings_page_shows_the_preferences_shortcut() {
@@ -621,7 +818,7 @@ fn a_saved_button_that_did_nothing_goes_or_opens_its_settings() {
     let mut saved = serde_json::to_value(&app.ui).unwrap();
     let dropped = ["learn.list", "print.printerOptions", CUSTOM];
     let moved = [
-        ("window.workspace.setUnits", "window.workspace.options"),
+        ("window.workspace.setOptions", "window.workspace.options"),
         ("toolbar.show", "window.editToolbar"),
         ("ui.layersFilter", "panel:layers"),
         ("ui.colorPanel", "panel:color"),
@@ -748,7 +945,7 @@ fn the_icons_are_the_apps() {
         assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{prefix}: {name} does not draw");
         assert!(seen.insert(*name), "{name} is used twice");
     }
-    assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
+    assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("dc-bar-align-left"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
     // Type › Size › 12 pt.

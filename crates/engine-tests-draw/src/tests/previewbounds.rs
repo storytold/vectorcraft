@@ -516,6 +516,61 @@ fn rasterize_adds_its_image_unless_it_clips_it_to_the_art() {
     }
 }
 
+/// Create Clipping Mask cuts the image to all that the object paints: the art of a symbol instance, alone
+/// or beside a path, at any depth, and the painted frame of type. A shadow after it falls from that art.
+#[test]
+fn rasterize_with_a_mask_clips_to_symbol_instances_and_type_frames() {
+    use vectorcraft_doc::{CharStyle, EnvelopeKind, TextKind, TextObject};
+
+    let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 100.0, y + 100.0));
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let path = |id: u64, x: f64, y: f64| Node::path(NodeId(id), square(x, y), look.clone());
+    let instance =
+        |id: u64, name: &str, x: f64, y: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, y)) });
+    let mut text = TextObject::point(Point::ZERO, "Ag", CharStyle::default());
+    text.kind = TextKind::Area { frame: square(100.0, 100.0) };
+    text.type_path_paint = Some(Box::new(look.clone()));
+    let beside = vec![Arc::new(path(101, 100.0, 100.0)), Arc::new(instance(102, "Square", 300.0, 100.0))];
+    // The art is around the symbol's origin, so that it covers the surface of the envelope: the 20 pt square
+    // that stands for a symbol there, which is part of the bounds of the envelope.
+    let bent = NodeKind::Envelope {
+        content: vec![Arc::new(instance(5, "Centered", 250.0, 50.0))],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let beside_bent = Node::group(NodeId(3), vec![Arc::new(path(4, 0.0, 0.0)), Arc::new(Node::new(NodeId(6), bent))]);
+    for (what, object, right) in [
+        ("a path", path(100, 100.0, 100.0), 200.0),
+        ("an instance", instance(100, "Square", 100.0, 100.0), 200.0),
+        ("an instance of an instance", instance(100, "Nested", 50.0, 50.0), 200.0),
+        ("a path and an instance", Node::group(NodeId(100), beside), 400.0),
+        ("a path and an envelope of an instance", instance(100, "Bent", 100.0, 100.0), 400.0),
+        ("type with a painted frame", Node::new(NodeId(100), NodeKind::Text(Box::new(text))), 200.0),
+    ] {
+        let mut d = Document::new(600.0, 400.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(path(1, 0.0, 0.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(instance(2, "Square", 50.0, 50.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Centered".into(), art: Arc::new(path(7, -50.0, -50.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(beside_bent.clone()) });
+        let layer = d.layers[0].id;
+        let id = object.id;
+        d.insert(Some(layer), 0, object).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        rasterize(&mut s, id, json!({"clippingMask": true, "addAround": 20, "useDocumentResolution": false, "resolution": 72}));
+        let clipped = Rect::new(100.0, 100.0, right, 200.0);
+        let measured = s.transform_bounds(&[id]).unwrap();
+        assert!(near(measured, clipped, 0.5), "{what}: {measured:?}");
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(40.0, 0.0, 0.0), "ids": [id.0]}));
+        let measured = s.transform_bounds(&[id]).unwrap();
+        assert!(near(measured, Rect::new(100.0, 100.0, right + 40.0, 200.0), 0.5), "{what} with a shadow: {measured:?}");
+    }
+}
+
 #[test]
 fn a_groups_transform_effect_moves_its_members_shadows() {
     let mut s = session();
@@ -1019,8 +1074,8 @@ fn a_groups_own_contour_fill_is_measured_where_it_paints() {
 
 #[test]
 fn a_clip_group_is_measured_where_its_clipping_paths_stroke_paints() {
-    // A 200 pt square clipped by a 100 pt square at (100, 100) with Offset Path 20. The clipped art
-    // is clipped by the square without the offset, so the group is measured by that square.
+    // A 200 pt square clipped by a 100 pt square at (100, 100) with Offset Path 20. The offset shape
+    // clips the art, so the group is measured by it.
     let mut s = session();
     let content = NodeId(run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 200, "height": 200}))["id"].as_u64().unwrap());
     let path = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
@@ -1029,7 +1084,8 @@ fn a_clip_group_is_measured_where_its_clipping_paths_stroke_paints() {
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 20}, "ids": [path.0], "item": null}));
     preview(&mut s, true);
     let square = Rect::new(100.0, 100.0, 200.0, 200.0);
-    assert!(near(s.transform_bounds(&[clip]).unwrap(), square, 1e-6), "{:?}", s.transform_bounds(&[clip]));
+    let offset = Rect::new(80.0, 80.0, 220.0, 220.0);
+    assert!(near(s.transform_bounds(&[clip]).unwrap(), offset, 1e-6), "{:?}", s.transform_bounds(&[clip]));
     // A 4 pt stroke on the clipping path paints along the offset shape, over the clipped art, from
     // 78 to 222.
     run(&mut s, "paint.setStroke", json!({"ids": [path.0], "color": "#000000"}));
@@ -1364,6 +1420,34 @@ fn the_w_field_fits_a_group_whose_members_are_all_hidden_member_by_member() {
     run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0, "strokes": false}));
     let v = s.transform_bounds(&[g]).unwrap();
     assert!((v.width() - 200.0).abs() < 1e-6 && (v.x0 - 80.0).abs() < 1e-6, "{v:?}");
+}
+
+/// The dots of a scatter brush keep their size and their distance, so a larger line has more of them. A size at
+/// which they are too many to measure is refused and changes nothing, instead of being fitted to the line's
+/// stroke. A smaller one is taken.
+#[test]
+fn a_size_with_too_much_brush_art_to_measure_is_refused() {
+    let mut s = session();
+    let dot = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 500, "width": 1, "height": 1}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "select.set", json!({"ids": [dot.0]}));
+    let brush = run(&mut s, "brush.new", json!({"type": "scatter", "name": "Fine squares", "params": {"spacing": [100, 100]}}));
+    // 40 lines up and down, together about 4000 points long.
+    let mut zigzag = String::from("M100 100");
+    for i in 1..=40 {
+        zigzag += &format!(" L{} {}", 100.0 + 2.5 * f64::from(i), if i % 2 == 0 { 100 } else { 200 });
+    }
+    let line = NodeId(run(&mut s, "path.create", json!({"d": zigzag}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [line.0]}));
+    run(&mut s, "brush.apply", json!({"name": brush["name"]}));
+    preview(&mut s, true);
+    let before = s.doc().unwrap().doc.clone();
+    let refused = s.execute("object.setBounds", &json!({"width": 3000, "height": 3000, "reference": 0, "strokes": false}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "nothing changed");
+    run(&mut s, "object.setBounds", json!({"width": 150, "height": 150, "reference": 0, "strokes": false}));
+    let v = s.transform_bounds(&[line]).unwrap();
+    assert!((v.width() - 150.0).abs() < 1.0 && (v.height() - 150.0).abs() < 1.0, "{v:?}");
 }
 
 #[test]

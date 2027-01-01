@@ -716,6 +716,16 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     assert!(image(&s, id).link.is_none());
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 
+    // A blank path names no file, and the image stays embedded.
+    for blank in ["", " "] {
+        assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, blank).is_none());
+        let e = s.execute("links.unembed", &json!({"id": id.0, "path": blank})).unwrap_err();
+        assert!(e.to_string().contains("dataBase64"), "{e}");
+        assert!(image(&s, id).link.is_none(), "{e}");
+        assert_eq!(undo_len(&s), undo + 2, "{e}");
+    }
+
+    assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, &written).is_some());
     let r = s.execute("links.unembed", &json!({"id": id.0, "path": written})).unwrap();
     assert_eq!(r["id"], json!(id.0), "{r}");
     assert_eq!(undo_len(&s), undo + 3);
@@ -736,6 +746,24 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     }
     assert_eq!((image(&s, id).width, image(&s, id).height), (20, 10));
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
+}
+
+#[test]
+fn relink_reports_one_preserve_warning_for_two_distorted_images() {
+    let dir = Folder::new("distorted-relink-pair");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &photo), place(&mut s, &photo));
+    for id in [a, b] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    }
+    let r = s.execute("links.relink", &json!({"ids": [a.0, b.0], "path": other, "preserve": "fileDimensions"})).unwrap();
+    let warning =
+        format!("preserve was not applied to images {}, {}: an image changed by Perspective Distort or Free Distort keeps its corners", a.0, b.0);
+    assert_eq!(r, json!({"relinked": [a.0, b.0], "notFound": [], "warnings": [warning]}));
 }
 
 /// Place with Replace of a distorted image by an image file keeps its corners, in one undo step:
@@ -2239,6 +2267,331 @@ fn the_notes_on_missing_links_follow_what_each_still_shows() {
     }
 }
 
+/// An EPS file of a red 600 × 300 pt box.
+const RED_EPS: &str = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 600 300\n%%EndComments\n1 0 0 setrgbcolor 0 0 600 300 rectfill\n%%EOF\n";
+
+/// The document data of a `.ai` whose image variable `Logo` binds the object named `logo`.
+fn logo_variable() -> String {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
+    let kind = [("trait", XmlValue::Str("fileref")), ("varName", XmlValue::Unicode("Logo")), ("docRef", XmlValue::Raw("/XMLUIDREF : (logo) ;"))];
+    let declared = xml_element("variables", &[], &[xml_node(1, "variable", XmlValue::Str(""), &kind, &[])]);
+    variable_library_data(&xml_element("variableSets", &[], &[xml_element("variableSet", &[("locked", "none")], &[declared])]))
+}
+
+/// A `.ai` file of a 200 × 100 pt page with a linked file of 600 × 300 pt and its preview in the box
+/// `20 50 80 80` (y up), which `bound` ties to the image variable `Logo`. `body` is the file it
+/// includes, or the comment that names it.
+fn ai_with_a_linked_eps(linked: &str, body: &str, bound: bool) -> Vec<u8> {
+    use vectorcraft_testkit::ai;
+    let art = format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n({linked})`\n{body}\n%AI26_BeginPlacedObjectPreview\n\
+         2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n{}",
+        ai::named("logo")
+    );
+    let layer = ai::layer("Art", &art);
+    let data = ai::editing_data(200.0, 100.0, &if bound { logo_variable() + &layer } else { layer });
+    // The PDF part draws the look of the preview.
+    ai::ai(data.as_bytes(), "0.56 0.56 0.87 rg 20 50 60 30 re f")
+}
+
+/// An EPS file that a `.ai` links to without including it takes the place of the preview, in the same
+/// box, when the file is there, whether an image variable binds it or not, and the variable stays bound.
+/// While the file is missing, the preview shows until Update Links finds it.
+#[test]
+fn a_linked_eps_of_an_ai_shows_its_file_and_keeps_its_image_variable() {
+    use vectorcraft_eps::LINKED_PREVIEWS;
+    for (bound, there) in [(true, true), (false, true), (true, false)] {
+        let dir = Folder::new("linked-eps-of-a-variable");
+        let linked = dir.file("logo.eps");
+        if there {
+            write(&linked, RED_EPS.as_bytes());
+        }
+        let named = linked.replace('\\', "/");
+        let path = dir.file("poster.ai");
+        write(&path, &ai_with_a_linked_eps(&named, &format!("%%IncludeFile:{named}"), bound));
+        let mut s = session();
+        let r = open(&mut s, &path);
+        let noted = r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == LINKED_PREVIEWS));
+        assert_eq!((noted, r["missingLinks"].as_array().unwrap().len()), (!there, usize::from(!there)), "{r}");
+        let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        if !there {
+            assert!(s.doc().unwrap().doc.images[&image(&s, id).key].is_proxy());
+            write(&linked, RED_EPS.as_bytes());
+            let r = s.execute("links.update", &json!({})).unwrap();
+            assert_eq!(r["updated"], json!([id.0]), "{r}");
+        }
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(id).unwrap();
+        let NodeKind::PlacedDocument(p) = &node.kind else { panic!("{:?} {r}", node.kind) };
+        assert_eq!(doc.images[&p.key].bytes.as_slice(), RED_EPS.as_bytes(), "the file's art");
+        let (got, want) = (node.geometric_bounds().unwrap(), Rect::new(20.0, 20.0, 80.0, 50.0));
+        assert!((got.origin() - want.origin()).hypot() < 1e-6 && (got.size() - want.size()).to_vec2().hypot() < 1e-6, "{got:?}");
+        assert_eq!(doc.variables.objects_of("Logo"), if bound { vec![id] } else { vec![] });
+        let r = s.execute("links.check", &json!({})).unwrap();
+        assert_eq!((&r["links"][0]["status"], &r["links"][0]["preview"]), (&json!("ok"), &Value::Null), "{r}");
+    }
+}
+
+/// Of two linked images whose file is now an EPS file, the one changed by Perspective Distort stays the
+/// image it is, as a placed document can't be distorted that way, and is listed as missing. The other
+/// shows the EPS file at the scale it had: a 300 ppi image at its natural size gives the file at 100%.
+#[test]
+fn an_eps_in_place_of_an_image_file_keeps_the_scale_and_leaves_distorted_images() {
+    let dir = Folder::new("distorted-eps");
+    let photo = dir.file("photo.png");
+    let file = cmd::fileio::ppi::with_png_resolution(&png(600, 300, RED), (300.0, 300.0));
+    write(&photo, &file);
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("links.placementOptions", &json!({"ids": [plain.0], "preserve": "transforms"})).unwrap();
+    s.execute("select.set", &json!({"ids": [distorted.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 144.0).abs() < 0.1 && (size.height - 72.0).abs() < 0.1, "{size:?}");
+    let before = image(&s, distorted);
+    write(&photo, RED_EPS.as_bytes());
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["missing"]), (&json!([plain.0]), &json!([distorted.0])), "{r}");
+    assert_eq!(image(&s, distorted), before);
+    assert!(matches!(s.doc().unwrap().doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 600.0).abs() < 0.5 && (size.height - 300.0).abs() < 0.5, "{size:?}");
+    // The image file is back: Update Links reads it as an image again.
+    write(&photo, &file);
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((&r["updated"], &r["missing"]), (&json!([plain.0]), &json!([])), "{r}");
+    assert_eq!((image(&s, plain).width, image(&s, plain).height), (600, 300));
+    let size = bounds(&s, plain).size();
+    assert!((size.width - 144.0).abs() < 0.1 && (size.height - 72.0).abs() < 0.1, "{size:?}");
+}
+
+/// A linked image that becomes a placed document of an EPS file warns of what of the file isn't read.
+#[test]
+fn an_eps_read_in_part_for_a_linked_image_warns() {
+    let dir = Folder::new("eps-in-part");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    write(&photo, RED_EPS.replace("rectfill", "rectfill\nfrobnicate").as_bytes());
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("frobnicate"))), "{r}");
+}
+
+#[test]
+fn relink_converts_between_an_image_and_an_eps_placed_document() {
+    let dir = Folder::new("relink-eps");
+    let (photo, art) = (dir.file("photo.png"), dir.file("links/art.eps"));
+    write(&photo, &png(60, 30, RED));
+    write(&art, RED_EPS.replace("rectfill", "rectfill\nfrobnicate").as_bytes());
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    save(&mut s, &dir.file("poster.vectorcraft"));
+
+    for (id, copy) in [(distorted, false), (plain, true)] {
+        let before = image(&s, id);
+        let e = s.execute("links.relink", &json!({"ids": [id.0], "path": art, "copy": copy})).unwrap_err().to_string();
+        assert!(e.contains("not an image VectorCraft reads"), "{e}");
+        assert_eq!(image(&s, id), before);
+    }
+    assert!(!Path::new(&dir.file("art.eps")).exists());
+
+    let r = s.execute("links.relink", &json!({"ids": [plain.0], "path": art})).unwrap();
+    assert_eq!(r["relinked"], json!([plain.0]), "{r}");
+    assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("frobnicate"))), "{r}");
+    let NodeKind::PlacedDocument(p) = &s.doc().unwrap().doc.node(plain).unwrap().kind else { panic!("a placed document") };
+    assert_eq!((&p.link.path, p.link.page, p.page_box), (&art, Some(1), vectorcraft_doc::PageBox::Crop));
+
+    let r = s.execute("links.relink", &json!({"ids": [plain.0], "path": photo})).unwrap();
+    assert_eq!(r["relinked"], json!([plain.0]), "{r}");
+    let link = image(&s, plain).link.unwrap();
+    assert_eq!((link.path, link.page), (photo, None));
+}
+
+#[test]
+fn an_eps_placed_document_updates_to_an_image_and_back() {
+    let dir = Folder::new("eps-update-to-png");
+    let art = dir.file("art.eps");
+    write(&art, RED_EPS.as_bytes());
+    let mut s = session();
+    let id = place(&mut s, &art);
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+
+    write(&art, &png(60, 30, BLUE));
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    let link = image(&s, id).link.unwrap();
+    assert_eq!((&link.path, link.page), (&art, None));
+
+    write(&art, RED_EPS.as_bytes());
+    let r = s.execute("links.update", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["updated"], json!([id.0]), "{r}");
+    assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+#[test]
+fn opening_updates_only_the_undistorted_image_of_an_eps_file() {
+    let dir = Folder::new("open-distorted-eps");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let (plain, distorted) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+
+    write(&photo, RED_EPS.as_bytes());
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let r = open(&mut s, &doc_path);
+    for (field, id) in [("updatedLinks", plain), ("missingLinks", distorted)] {
+        let rows = r[field].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{r}");
+        assert_eq!(rows[0]["ids"], json!([id.0]), "{r}");
+    }
+    let doc = &s.doc().unwrap().doc;
+    assert!(matches!(doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+    assert!(doc.node(distorted).unwrap().is_distorted_image());
+}
+
+/// An image variable shows an EPS file, and then an image file again, in the bounds of the object it
+/// binds, and a data set records the file's path. The Variables panel's commands bind the placed
+/// document as they bind a linked image.
+#[test]
+fn image_data_sets_swap_between_image_and_eps_files() {
+    let dir = Folder::new("eps-data-sets");
+    let (photo, art, broken) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("broken.eps"));
+    write(&photo, &png(40, 30, RED));
+    write(&art, RED_EPS.as_bytes());
+    write(&broken, b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\nnosuchoperator\n%%EOF\n");
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    let before = bounds(&s, id);
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+    for (name, path) in [("Eps", &art), ("Png", &photo), ("Broken", &broken)] {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
+    }
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        match &doc.node(id).unwrap().kind {
+            NodeKind::PlacedDocument(p) => (true, p.link.path.clone()),
+            NodeKind::Image(im) => (false, im.link.as_ref().unwrap().path.clone()),
+            other => panic!("{other:?}"),
+        }
+    };
+    for (name, applied, want) in [("Eps", 1, (true, &art)), ("Broken", 0, (true, &art)), ("Png", 1, (false, &photo)), ("Eps", 1, (true, &art))] {
+        let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!((r["applied"].as_u64(), r["skipped"].as_u64()), (Some(applied), Some(1 - applied)), "{name}: {r}");
+        if name == "Broken" {
+            let warnings = r["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{r}");
+            let reason = warnings[0].as_str().unwrap().strip_prefix("broken.eps: ").unwrap();
+            assert!(reason.contains("nosuchoperator") && !reason.contains("broken.eps"), "{r}");
+        }
+        assert_eq!(shown(&s), (want.0, want.1.clone()), "{name}");
+        let after = bounds(&s, id);
+        assert!((after.origin() - before.origin()).hypot() < 1e-6 && (after.size() - before.size()).to_vec2().hypot() < 1e-6, "{name}: {after:?}");
+        assert_eq!(s.doc().unwrap().doc.variables.objects_of("Photo"), [id], "{name}: still bound");
+    }
+    s.execute("dataset.capture", &json!({"name": "Now"})).unwrap();
+    let sets = s.execute("dataset.list", &json!({})).unwrap();
+    let now = sets["datasets"].as_array().unwrap().iter().find(|d| d["name"] == "Now").unwrap();
+    assert_eq!(now["values"]["Photo"], json!({"image": art}));
+
+    // Bound by the content slot, from the selection and by name.
+    let r = s.execute("variable.setBinding", &json!({"id": id.0, "slot": "content"})).unwrap();
+    assert_eq!(r["unbound"], json!(["Photo"]), "{r}");
+    s.execute("variable.setBinding", &json!({"id": id.0, "slot": "content", "variable": "Photo"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.variables.objects_of("Photo"), [id]);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let made = s.execute("variable.makeImageDynamic", &json!({})).unwrap();
+    assert_eq!((&made["kind"], &made["ids"]), (&json!("image"), &json!([id.0])), "{made}");
+    let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let e = s.execute("variable.bind", &json!({"variable": "Photo", "ids": [shape]})).unwrap_err().to_string();
+    assert!(e.contains("is not an image or a linked file"), "{e}");
+}
+
+/// A data set warns once for an EPS file that masked or distorted images can't show, even when the row applies nothing.
+#[test]
+fn image_data_sets_warn_when_masked_or_distorted_images_cannot_show_an_eps() {
+    let dir = Folder::new("image-only-eps-data-sets");
+    let (photo, art, other) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("other.png"));
+    write(&photo, &png(60, 30, RED));
+    write(&art, RED_EPS.as_bytes());
+    write(&other, &png(60, 30, BLUE));
+    let mut s = session();
+    let (distorted, masked) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let mask = json!({"ids": [masked.0], "background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0});
+    s.execute("addon.image.colorMask", &mask).unwrap();
+    let images = [distorted, masked];
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": images.map(|id| id.0)})).unwrap();
+    for (name, path) in [("First", &photo), ("Eps", &art), ("Last", &other)] {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
+    }
+
+    let warning = json!(["art.eps: an image with a color mask, or changed by Perspective Distort or Free Distort, shows image files only"]);
+    s.execute("dataset.select", &json!({"name": "First"})).unwrap();
+    assert!(s.doc().unwrap().doc.node(masked).and_then(Document::color_mask_of).is_some());
+    let before = images.map(|id| image(&s, id));
+    let r = s.execute("dataset.next", &json!({})).unwrap();
+    assert_eq!((&r["name"], &r["applied"], &r["skipped"], &r["warnings"]), (&json!("Eps"), &json!(0), &json!(2), &warning), "{r}");
+    assert_eq!(images.map(|id| image(&s, id)), before);
+    let r = s.execute("dataset.next", &json!({})).unwrap();
+    assert_eq!((&r["name"], &r["applied"]), (&json!("Last"), &json!(2)), "{r}");
+
+    let plain = place(&mut s, &photo);
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [plain.0]})).unwrap();
+    let before = images.map(|id| image(&s, id));
+    let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
+    assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(1), &json!(2), &warning), "{r}");
+    assert_eq!(images.map(|id| image(&s, id)), before);
+    assert!(matches!(s.doc().unwrap().doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
+}
+
+/// A `.ai` whose data includes an EPS file that can't be read is written over only with
+/// `acknowledgeLoss`, whether the linked file is found or not: the linked image doesn't keep the
+/// included bytes. One that can be read keeps them, also when an image variable binds it, and nothing
+/// is asked.
+#[test]
+fn an_included_eps_that_is_not_read_asks_before_the_ai_is_written_over() {
+    use vectorcraft_eps::{LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT};
+    let unreadable = RED_EPS.replace("rectfill", "nosuchoperator");
+    for (lost, bound, there) in [(true, true, false), (true, true, true), (false, true, false), (false, false, false)] {
+        let eps = if lost { unreadable.as_str() } else { RED_EPS };
+        let dir = Folder::new("included-eps-of-a-variable");
+        // An image file is there now, which a linked image can show.
+        let linked = dir.file("logo.png");
+        if there {
+            write(&linked, &png(600, 300, RED));
+        }
+        let named = linked.replace('\\', "/");
+        let file = ai_with_a_linked_eps(&named, &format!("%%BeginDocument: {named}\n{eps}\n%%EndDocument"), bound);
+        let path = dir.file("poster.ai");
+        write(&path, &file);
+        let mut s = session();
+        let r = open(&mut s, &path);
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.variables.objects_of("Logo").len(), usize::from(bound), "{r}");
+        assert_eq!(doc.images.values().any(|blob| blob.bytes.as_slice() == eps.as_bytes()), !lost, "the included bytes: {r}");
+        let noted = |note: &str| r["warnings"].as_array().is_some_and(|notes| notes.iter().any(|w| w == note));
+        assert_eq!([noted(PLACED_COPIES_LEFT_OUT), noted(LINKED_PREVIEWS)], [lost, lost && !there], "{r}");
+        if there {
+            assert_eq!(r["missingLinks"], json!([]), "{r}");
+        }
+        if lost {
+            let error = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+            assert!(error.contains("left things out") && error.contains(PLACED_COPIES_LEFT_OUT), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+        }
+        s.execute("document.export", &json!({"path": path, "acknowledgeLoss": lost})).unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), file, "written over");
+    }
+}
+
 /// A linked EPS file that an older `.ai` only names shows a placeholder, and the note on it, while the
 /// file is missing. The file's art takes the placeholder's place, in the same box, when it is there.
 #[test]
@@ -3564,6 +3917,12 @@ fn confined_svg_output_checks_the_images_drawn_for_pixel_effects() {
             assert!(!text.contains(&photo), "{p}: {text}");
         }
     }
+    // So does the file that keeps the image hidden.
+    s.execute("object.hide", &json!({"ids": [a.0]})).unwrap();
+    let kept = json!({"format": "svg", "images": "link", "hiddenLayers": true});
+    let text = svg_text(&confine(roots.as_ref(), || s.execute("document.serialize", &kept)).unwrap());
+    assert!(text.contains("display=\"none\"") && !text.contains(&photo), "{text}");
+    s.execute("object.showAll", &json!({})).unwrap();
     // Without the effect, the image names its file.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("effect.remove", &json!({"index": 0})).unwrap();
@@ -3577,6 +3936,55 @@ fn preview_notes(s: &mut Session, p: &Value) -> usize {
     let r = s.execute("document.serialize", p).unwrap_or_else(|e| panic!("{p}: {e}"));
     let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
     notes.iter().filter(|w| w.as_str().unwrap().contains("1 linked image output as its preview")).count()
+}
+
+/// SVG Tiny 1.2 has no opacity masks, so its export gives no note about a photo that only a mask
+/// shows, unless an effect on a group around the masked object draws it into an image.
+#[test]
+fn svg_tiny_notes_a_photo_in_an_opacity_mask_only_when_an_image_shows_it() {
+    let dir = Folder::new("export-tiny-mask-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    let svg = |profile: &str| json!({"format": "svg", "images": "embed", "profile": profile, "preserveEditing": false});
+    let blur = |s: &mut Session, id: Value| {
+        s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    };
+    for (place_in, tiny_notes) in
+        [("layer", 0), ("blurred group", 1), ("symbol beside a blurred object", 0), ("hidden blurred symbol root", 1), ("unused blurred symbol", 0)]
+    {
+        write(&photo, &png(320, 160, RED));
+        let mut s = session();
+        let shown = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+        let mask = place(&mut s, &photo);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, mask.0]})).unwrap();
+        let beside = super::rect(&mut s, 420.0, 0.0, 40.0, 40.0);
+        if matches!(place_in, "blurred group" | "hidden blurred symbol root") {
+            s.execute("select.set", &json!({"ids": [shown.0, beside.0]})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+            blur(&mut s, group.clone());
+            if place_in == "hidden blurred symbol root" {
+                s.execute("symbol.new", &json!({"name": "Card", "ids": [group]})).unwrap();
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+            }
+        } else if place_in != "layer" {
+            let card = s.execute("symbol.new", &json!({"name": "Card", "ids": [shown.0]})).unwrap()["id"].clone();
+            if place_in == "unused blurred symbol" {
+                s.execute("select.set", &json!({"ids": [card, beside.0]})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+                blur(&mut s, group.clone());
+                s.execute("symbol.new", &json!({"name": "Unused", "ids": [group]})).unwrap();
+                s.execute("edit.clear", &json!({})).unwrap();
+                s.execute("symbol.place", &json!({"name": "Card", "x": 200, "y": 150})).unwrap();
+            } else {
+                blur(&mut s, json!(beside.0));
+            }
+        }
+        save(&mut s, &saved);
+        std::fs::remove_file(&photo).unwrap();
+        open(&mut s, &saved);
+        assert_eq!(preview_notes(&mut s, &svg("svg11")), 1, "SVG 1.1, {place_in}");
+        assert_eq!(preview_notes(&mut s, &svg("tiny12")), tiny_notes, "SVG Tiny 1.2, {place_in}");
+    }
 }
 
 /// A document moved to another folder with its linked photo: every export finds the photo by its
@@ -4159,4 +4567,385 @@ fn svg_link_export_warns_when_colorizing_a_saved_image_preview() {
     assert!(missing["warnings"].to_string().contains(warning), "{}", missing["warnings"]);
     write(&photo, original.get_ref());
     assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+}
+
+/// The file two `links.relink` calls point images at, read ahead of them, is the one both use, also
+/// where one of them copies it: the file holds something else by then. Once the read is dropped, the
+/// command reads the file.
+#[test]
+fn a_file_read_ahead_of_relinks_is_not_read_again() {
+    let dir = Folder::new("relink-ahead");
+    let (first, other) = (dir.file("photo.png"), dir.file("new/blue.png"));
+    write(&first, &png(40, 20, RED));
+    let blue = png(30, 30, BLUE);
+    write(&other, &blue);
+    let mut s = session();
+    let ids = [place(&mut s, &first), place(&mut s, &first)];
+    std::fs::create_dir(dir.file("doc")).unwrap();
+    save(&mut s, &dir.file("doc/art.vectorcraft"));
+    let calls = [json!({"ids": [ids[0].0], "path": other}), json!({"ids": [ids[1].0], "path": other, "copy": true})];
+    let job = s.prepare_relink(&calls).unwrap();
+    assert_eq!((job.name().as_str(), job.calls().len()), ("blue.png", 2));
+    let read = job.read().unwrap();
+    write(&other, b"no picture");
+    s.hand_in_relink(Some(read));
+    for (id, call) in ids.iter().zip(&calls) {
+        let r = s.execute("links.relink", call).unwrap();
+        assert_eq!(r["relinked"], json!([id.0]));
+        let im = image(&s, *id);
+        assert_eq!((im.width, im.height), (30, 30));
+        assert!(*s.doc().unwrap().doc.images[&im.key].bytes == blue, "the pixels that were read");
+    }
+    let copy = image(&s, ids[1]).link.unwrap().path;
+    assert!(copy != other && std::fs::read(&copy).unwrap() == blue, "{copy}");
+    s.hand_in_relink(None);
+    let e = s.execute("links.relink", &calls[0]).unwrap_err().to_string();
+    assert!(e.contains("blue.png"), "{e}");
+}
+
+/// The command reports an open or decode failure from the read ahead even if the file is replaced
+/// before decoding again with the current color settings.
+#[test]
+fn a_file_that_could_not_be_read_ahead_is_reported_by_the_relink() {
+    let dir = Folder::new("relink-ahead-broken");
+    let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    for broken in [false, true] {
+        if broken {
+            write(&other, b"no picture");
+        }
+        let mut s = session();
+        let id = place(&mut s, &first);
+        let call = json!({"ids": [id.0], "path": other});
+        let read = s.prepare_relink(std::slice::from_ref(&call)).unwrap().read().unwrap();
+        write(&other, &png(30, 30, BLUE));
+        let now = vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        s.hand_in_relink(Some(read.with_policies(now).unwrap()));
+        let e = s.execute("links.relink", &call).unwrap_err().to_string();
+        assert!(e.contains("other.png"), "{e}");
+        assert_eq!(image(&s, id).link.unwrap().path, first);
+        s.hand_in_relink(None);
+        s.execute("links.relink", &call).unwrap();
+        assert_eq!(image(&s, id).link.unwrap().path, other);
+    }
+}
+
+/// After the files were read, a call runs with the params it was given while they name the same
+/// images, and otherwise for those of its images that are left.
+#[test]
+fn a_relink_read_ahead_goes_to_the_images_that_are_left() {
+    let dir = Folder::new("relink-ahead-left");
+    let (first, other) = (dir.file("photo.png"), dir.file("new/blue.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &first), place(&mut s, &first)].map(|id| id.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let each = |rows: &[u64]| {
+        let paths: Vec<Value> = rows.iter().map(|id| json!({"ids": [id], "path": if *id == a { &other } else { &first }})).collect();
+        json!({"scope": "each", "paths": paths})
+    };
+    let calls = [json!({"ids": [a, b], "path": other}), json!({"path": other}), each(&[a, b]), json!({"ids": [b], "path": other})];
+    let given = s.prepare_relink(&calls).unwrap().calls().to_vec();
+    let left = |s: &Session| given.iter().map(|call| s.relink_left(call, &Default::default())).collect::<Vec<_>>();
+    assert_eq!(left(&s), calls.clone().map(Some));
+    // The call without ids took the selected images.
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    assert_eq!(left(&s)[1], Some(json!({"scope": "each", "paths": [{"ids": [a, b], "path": other}]})));
+    // Once `b` is deleted, the selected image is the one that is left of the call without ids.
+    s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
+    assert_eq!(left(&s), [Some(each(&[a])), Some(calls[1].clone()), Some(each(&[a])), None]);
+}
+
+/// Relink of All Instances whose files were read keeps to the instances it had: one of them is
+/// relinked after the image it was given for was deleted, and an image that links to the file only
+/// since then keeps its link.
+#[test]
+fn a_relink_of_all_instances_read_ahead_keeps_its_instances() {
+    let dir = Folder::new("relink-ahead-all");
+    let (first, second, other) = (dir.file("photo.png"), dir.file("second.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    write(&second, &png(20, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let [given, instance, late] = [&first, &first, &second].map(|path| place(&mut s, path));
+    let call = json!({"ids": [given.0], "path": other, "scope": "all"});
+    let job = s.prepare_relink(std::slice::from_ref(&call)).unwrap();
+    let calls = job.calls().to_vec();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [given.0]})).unwrap();
+    s.execute("links.relink", &json!({"ids": [late.0], "path": first})).unwrap();
+    let left = s.relink_left(&calls[0], &Default::default()).unwrap();
+    s.hand_in_relink(Some(read));
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([instance.0]));
+    assert_eq!(image(&s, late).link.unwrap().path, first);
+}
+
+#[test]
+fn a_folder_relink_read_ahead_reports_missing_files_after_an_image_is_deleted() {
+    let dir = Folder::new("relink-ahead-folder");
+    let (first, second, third) = (dir.file("a.png"), dir.file("b.png"), dir.file("c.png"));
+    for path in [&first, &second, &third] {
+        write(path, &png(40, 20, RED));
+    }
+    let replacement = dir.file("found/a.png");
+    write(&replacement, &png(30, 30, BLUE));
+    let folder = std::path::Path::new(&replacement).parent().unwrap();
+    let mut s = session();
+    let [a, b, c] = [&first, &second, &third].map(|path| place(&mut s, path).0);
+    let call = json!({"ids": [a, b, c], "folder": folder});
+    let job = s.prepare_relink(&[call]).unwrap();
+    let calls = job.calls().to_vec();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&calls[0], &Default::default()).unwrap();
+    assert_eq!(left, json!({"ids": [a, c], "folder": folder}));
+    let reply = s.execute("links.relink", &left).unwrap();
+    assert_eq!(reply, json!({"relinked": [a], "notFound": ["c.png"]}));
+    assert_eq!(image(&s, NodeId(a)).link.unwrap().path, replacement);
+}
+
+#[test]
+fn a_folder_relink_uses_the_matches_from_before_the_read() {
+    let dir = Folder::new("relink-ahead-folder-matches");
+    let names = ["a.png", "b.png", "c.png", "d.png"];
+    let sources = names.map(|name| dir.file(name));
+    let replacements = names.map(|name| dir.file(&format!("found/{name}")));
+    let folder = std::path::Path::new(&replacements[0]).parent().unwrap();
+    let red = png(40, 20, RED);
+    let blue = png(30, 30, BLUE);
+    for path in &sources {
+        write(path, &red);
+    }
+    for path in &replacements[..2] {
+        write(path, &blue);
+    }
+    let mut s = session();
+    let [a, b, c, d] = sources.each_ref().map(|path| place(&mut s, path).0);
+    let params = json!({"ids": [a, b, c], "folder": folder});
+    let job = s.prepare_relink(std::slice::from_ref(&params)).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    std::fs::remove_file(&replacements[1]).unwrap();
+    for path in &replacements[2..] {
+        write(path, &blue);
+    }
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(left, params);
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [a, b], "notFound": ["c.png"]}));
+    for (id, path) in [(a, &replacements[0]), (b, &replacements[1]), (c, &sources[2])] {
+        assert_eq!(&image(&s, NodeId(id)).link.unwrap().path, path);
+    }
+    let uncovered = json!({"ids": [d], "folder": folder});
+    assert_eq!(s.execute("links.relink", &uncovered).unwrap(), json!({"relinked": [d], "notFound": []}));
+    assert_eq!(image(&s, NodeId(d)).link.unwrap().path, replacements[3]);
+}
+
+#[test]
+fn a_folder_relink_read_ahead_keeps_the_prepared_file_after_a_link_changes_name() {
+    let dir = Folder::new("relink-ahead-folder-renamed");
+    let (first, prepared, other) = (dir.file("a.png"), dir.file("found/a.png"), dir.file("found/b.png"));
+    write(&first, &png(40, 20, RED));
+    write(&prepared, &png(30, 30, BLUE));
+    write(&other, &png(20, 20, RED));
+    let folder = std::path::Path::new(&prepared).parent().unwrap();
+    let mut s = session();
+    let id = place(&mut s, &first);
+    let job = s.prepare_relink(&[json!({"ids": [id.0], "folder": folder})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    assert_eq!(link_path(&s, id), other);
+
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [id.0], "notFound": []}));
+    assert_eq!(link_path(&s, id), prepared);
+}
+
+#[test]
+fn a_missing_in_folder_relink_read_ahead_reports_missing_names_after_a_given_image_is_deleted() {
+    let dir = Folder::new("relink-ahead-missing-in-folder");
+    let sources = ["a.png", "b.png", "c.png", "d.png"].map(|name| dir.file(name));
+    let mut s = session();
+    let [given, deleted, found, missing] = sources.each_ref().map(|path| {
+        write(path, &png(40, 20, RED));
+        place(&mut s, path)
+    });
+    let doc = dir.file("art.vectorcraft");
+    save(&mut s, &doc);
+    for path in &sources {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &doc);
+    let (chosen, matched) = (dir.file("found/chosen.png"), dir.file("found/c.png"));
+    write(&chosen, &png(30, 30, BLUE));
+    write(&matched, &png(20, 20, BLUE));
+    let params = json!({"ids": [given.0, deleted.0], "path": chosen, "scope": "missingInFolder"});
+    let job = s.prepare_relink(&[params]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [deleted.0]})).unwrap();
+    // A file that appears in the folder after it was searched is not one of those that were read.
+    write(&dir.file("found/d.png"), &png(20, 20, BLUE));
+
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [given.0, found.0], "notFound": ["d.png"]}));
+    assert_eq!((link_path(&s, given), link_path(&s, found), link_path(&s, missing)), (chosen, matched, sources[3].clone()));
+}
+
+/// The changed file read ahead of `links.update` is the one the command shows, although the file holds
+/// something else by then. Once the read is used, the command reads the file, which is no picture.
+#[test]
+fn a_file_read_ahead_of_an_update_is_not_read_again() {
+    let dir = Folder::new("update-ahead");
+    let photo = dir.file("photo.png");
+    let blue = png(30, 30, BLUE);
+    for given in [true, false] {
+        write(&photo, &png(40, 20, RED));
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        let call = if given { json!({"ids": [id.0]}) } else { json!({}) };
+        write(&photo, &blue);
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "photo.png");
+        let read = job.read().unwrap();
+        write(&photo, b"no picture");
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([id.0]), &json!([])), "{call}");
+        let im = image(&s, id);
+        assert_eq!((im.width, im.height), (30, 30), "{call}");
+        assert!(*s.doc().unwrap().doc.images[&im.key].bytes == blue, "{call}: the pixels that were read");
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([]), &json!([id.0])), "{call}");
+    }
+}
+
+/// A file that was missing when it was read ahead is reported missing, although it is there again by
+/// then, and an unchanged one is updated only when its image is given.
+#[test]
+fn an_update_reports_what_the_read_ahead_found() {
+    let dir = Folder::new("update-ahead-missing");
+    let [gone, kept] = ["gone.png", "kept.png"].map(|name| dir.file(name));
+    write(&gone, &png(40, 20, RED));
+    write(&kept, &png(40, 20, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &gone).0, place(&mut s, &kept).0];
+    for (call, updated) in [(json!({}), json!([])), (json!({"ids": [a, b]}), json!([b]))] {
+        std::fs::remove_file(&gone).unwrap();
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "2 files");
+        let read = job.read().unwrap();
+        write(&gone, &png(40, 20, RED));
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([a])), "{call}");
+    }
+}
+
+/// Two images of one stored path whose relative paths lead to different files are each given the file
+/// found when they were read ahead, although a file is at the stored path again by then.
+#[test]
+fn an_update_uses_the_places_its_read_ahead_found() {
+    let dir = Folder::new("update-ahead-places");
+    let photo = dir.file("gone/photo.png");
+    write(&photo, &png(40, 20, RED));
+    let mut s = session();
+    place(&mut s, &photo);
+    place(&mut s, &photo);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let mut relatives = ["a/photo.png", "b/photo.png"].into_iter();
+    d.update_links(|l| l.relative = relatives.next().map(String::from));
+    let poster = dir.file("poster.vectorcraft");
+    write(&poster, &vectorcraft_format::save_file(&d));
+    let r = open(&mut s, &poster);
+    assert_eq!((&r["missingLinks"], &r["modifiedLinks"]), (&json!([]), &json!([])), "{r}");
+
+    std::fs::remove_file(&photo).unwrap();
+    write(&dir.file("a/photo.png"), &png(30, 30, BLUE));
+    write(&dir.file("b/photo.png"), &png(60, 30, RED));
+    let read = s.prepare_update(&json!({})).unwrap().read().unwrap();
+    write(&photo, &png(10, 10, BLUE));
+    assert!(read.again(s.doc().unwrap()).is_none(), "the document is unchanged");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((r["updated"].as_array().unwrap().len(), &r["missing"]), (2, &json!([])), "{r}");
+    let mut shown = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| shown.push((PathBuf::from(&im.link.as_ref().unwrap().path), im.width)));
+    shown.sort();
+    assert_eq!(shown, [(PathBuf::from(dir.file("a/photo.png")), 30), (PathBuf::from(dir.file("b/photo.png")), 60)]);
+}
+
+/// A color change retries reads for targets that still have their links. Given an earlier read,
+/// the command still reads a relinked target's current file.
+#[test]
+fn an_update_read_retries_only_targets_that_keep_their_links() {
+    if !super::in_own_process("tests::links::an_update_read_retries_only_targets_that_keep_their_links") {
+        return;
+    }
+    let dir = Folder::new("update-ahead-again");
+    let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &first);
+    let call = json!({"ids": [id.0]});
+    let read = s.prepare_update(&call).unwrap().read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "nothing changed");
+
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB})).unwrap();
+    let read = read.again(s.doc().unwrap()).expect("other color settings").read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "it was read for them");
+
+    let kept = dir.file("kept.png");
+    write(&kept, &png(40, 20, RED));
+    let kept_id = place(&mut s, &kept);
+    let both = s.prepare_update(&json!({"ids": [id.0, kept_id.0]})).unwrap().read().unwrap();
+
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "the only target has another link");
+    assert!(both.again(s.doc().unwrap()).is_none(), "the remaining read still holds");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &call).unwrap();
+    assert_eq!(r["updated"], json!([id.0]));
+    let im = image(&s, id);
+    assert_eq!((im.link.unwrap().path, im.width), (other.clone(), 30));
+
+    // The update found the image as the relink left it, so the last step is the relink's.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::SRGB})).unwrap();
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    let retry = both.again(s.doc().unwrap()).expect("other color settings for the remaining target");
+    assert_eq!(retry.name(), "kept.png");
+    let read = retry.read().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = read.again(s.doc().unwrap()).expect("the original link is restored");
+    assert_eq!(retry.name(), "2 files");
+    assert!(retry.read().unwrap().again(s.doc().unwrap()).is_none());
+}
+
+/// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also
+/// under color policies that change no image: the file is gone when the image is embedded.
+#[test]
+fn the_file_of_an_image_without_pixels_is_read_ahead_of_an_embed() {
+    let dir = Folder::new("embed-ahead-without-pixels");
+    let photo = dir.file("photo.png");
+    let bytes = png(40, 20, RED);
+    write(&photo, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    without_pixels(&mut s, id);
+    let of = json!({"ids": [id.0]});
+    let read = s.prepare_embed(&of).unwrap().read().unwrap();
+    std::fs::remove_file(&photo).unwrap();
+    s.hand_in_embed(Some(read));
+    let r = s.execute("links.embed", &of).unwrap();
+    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id.0]), &json!([])));
+    let im = image(&s, id);
+    assert!(im.link.is_none() && *s.doc().unwrap().doc.images[&im.key].bytes == bytes, "the file's bytes");
 }

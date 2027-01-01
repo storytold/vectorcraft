@@ -60,7 +60,7 @@ pub(super) fn presets_list(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "flattener.presets.save";
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match crate::cmd::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_preset_name(),
@@ -71,11 +71,11 @@ pub(super) fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.saved_index(&name);
     // A saved preset changes from its own options unless `preset` says where to start.
     let mut q = p.clone();
-    if let (Some(i), Some(o), None) = (at, q.as_object_mut(), str_param(p, "preset")) {
+    if let (Some(i), Some(o), None) = (at, q.as_object_mut(), crate::cmd::recorded_text(p, "preset", C)?) {
         o.insert("preset".into(), json!(s.prefs.flattener_presets[i].name));
     }
     let options = s.flatten_options(&q).map_err(|m| bad(C, m))?;
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match crate::cmd::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
@@ -113,13 +113,10 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "flattener.presets.export";
-    let presets = match p.get("names").and_then(Value::as_array) {
+    let presets = match crate::cmd::texts_param(p, "names", C)? {
         Some(names) => {
-            let find = |n: &Value| {
-                let n = n.as_str().unwrap_or_default();
-                s.flattener_preset(n).ok_or_else(|| bad(C, format!("no preset named `{n}`")))
-            };
-            names.iter().map(find).collect::<Result<Vec<_>>>()?
+            let find = |n: &str| s.flattener_preset(n).ok_or_else(|| bad(C, format!("no preset named `{n}`")));
+            names.into_iter().map(find).collect::<Result<Vec<_>>>()?
         }
         None => s.prefs.flattener_presets.clone(),
     };
@@ -128,9 +125,9 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = presets.len();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", C)? {
         Some(path) => {
-            crate::cmd::fileio::write_file(path, text.as_bytes())?;
+            crate::cmd::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

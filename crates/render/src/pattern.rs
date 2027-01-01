@@ -20,8 +20,9 @@
 //! dimmed copies of it at the neighbouring tile positions and the tile edge.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect, Shape, Vec2};
@@ -32,13 +33,14 @@ use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
+use crate::brush_fx::add_brush_cuts;
 use crate::contour::ContourCounts;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::{BandPixels, TileId};
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 use crate::renderer::FramePixels;
-use crate::{Frame, RenderOptions, Rendered, Renderer};
+use crate::{Frame, RenderOptions, Rendered, Renderer, SymbolBoxes};
 
 mod repeat;
 
@@ -66,11 +68,12 @@ type TileKey = (
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour gradient and Rasterize band
-/// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, and
-/// the count of white strokes that Vector Halftone could not cut apart.
+/// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, the
+/// count of white strokes that Vector Halftone could not cut apart, and the count of brush strokes cut at the limit.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
 /// editor marks, and whether it fell back from the round lobe inside tight curves. Its nesting comes last.
-type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64), bool, bool, bool, bool, Nesting);
+type TileHit =
+    (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64, u64), bool, bool, bool, bool, Nesting);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -147,6 +150,9 @@ struct TileEntry {
     /// drawn again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
     failed: crate::paint::DecodeFailures,
     uncut_strokes: u64,
+    /// The brush strokes cut at the limit while the tile was drawn: each frame that draws from the
+    /// tile counts them again ([`add_brush_cuts`]).
+    brush_cuts: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
@@ -215,6 +221,19 @@ impl KeptRenderer {
         self.starts = [first, last, before];
         r.end_frames_since(oldest);
     }
+}
+
+/// Drop this thread's tiles and the renderers kept for them, with the art of the patterns they drew. Nothing changes
+/// while a tile draws.
+pub(crate) fn release() {
+    CACHE.with(|c| {
+        if let Ok(mut c) = c.try_borrow_mut()
+            && c.depth == 0
+        {
+            (c.page.renderer, c.swatches.renderer) = (None, None);
+            c.tiles.iter_mut().for_each(FrameCache::clear);
+        }
+    });
 }
 
 /// A new renderer for tiles.
@@ -298,6 +317,9 @@ thread_local! {
     /// How many times a paint uses a cached tile on this thread.
     #[cfg(test)]
     static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many objects [`draft_can_change`] and [`view_can_change`] have looked at on this thread.
+    #[cfg(test)]
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many band fallbacks the most recent tile draw reports.
     #[cfg(test)]
     static LAST_DRAW_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -378,21 +400,42 @@ fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
 }
 
 /// Can drawing 3D effects at Low quality ([`RenderOptions::three_d_draft`]) change what `art`
-/// draws in `doc`? It can when it holds a 3D effect or a plug-in effect (whose painted pieces can
-/// name a pattern), shows a symbol, a brush, placed document art or inline graphics, has an opacity
-/// mask whose art can change, or is filled or stroked (characters included) with a pattern that
-/// can change. The one paint of a pattern nested past [`MAX_TILE_DEPTH`] does not change.
-pub(crate) fn draft_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
-    draft_can_change_in(doc, art, 0, &mut std::collections::HashMap::new())
+/// draws in the document of `symbols`? It can when it holds a 3D effect or a plug-in effect (whose
+/// painted pieces can name a pattern), shows a symbol, a brush, placed document art or inline
+/// graphics, has an opacity mask whose art can change, or is filled or stroked (characters included)
+/// with a pattern that can change. The one paint of a pattern nested past [`MAX_TILE_DEPTH`] does not
+/// change. The answers for the patterns it shows are kept with `symbols` ([`ArtAnswers`]).
+pub(crate) fn draft_can_change(symbols: &SymbolBoxes, art: &[Arc<Node>]) -> bool {
+    let answers = art_answers(symbols);
+    draft_can_change_in(symbols.document(), art, 0, &mut answers.draft.borrow_mut())
+}
+
+/// The answers of [`draft_can_change`] for patterns, by name and by how many patterns are around each.
+type DraftAnswers = HashMap<(String, u32), bool>;
+
+/// The answers of [`draft_can_change`] and [`view_can_change`] for the symbols and patterns of a
+/// document. Clones share them.
+#[derive(Clone, Default)]
+struct ArtAnswers {
+    draft: Rc<RefCell<DraftAnswers>>,
+    view: Rc<RefCell<ViewAnswers>>,
+}
+
+/// The name that symbol boxes keep [`ArtAnswers`] under ([`SymbolBoxes::kept`]).
+const ART_ANSWERS: &str = "pattern art answers";
+
+/// The [`ArtAnswers`] that `symbols` keep.
+fn art_answers(symbols: &SymbolBoxes) -> Rc<ArtAnswers> {
+    symbols.kept(ART_ANSWERS, "", ArtAnswers::default)
 }
 
 /// [`draft_can_change`] for art `depth` patterns deep, with the answers for the patterns already
-/// looked at (by name and depth) in `seen`, so that each is walked once.
-fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut std::collections::HashMap<(String, u32), bool>) -> bool {
+/// looked at in `seen`, so that each is walked once.
+fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut DraftAnswers) -> bool {
     use crate::effects;
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{AppearanceItem, NodeKind};
-    let pattern_can = |name: &str, seen: &mut std::collections::HashMap<(String, u32), bool>| {
+    let pattern_can = |name: &str, seen: &mut DraftAnswers| {
         if depth >= MAX_TILE_DEPTH {
             return false;
         }
@@ -409,6 +452,8 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
             if can {
                 return;
             }
+            #[cfg(test)]
+            LOOKED_AT.set(LOOKED_AT.get() + 1);
             can = effects::has_revolve(c) || effects::has_solid(c) || effects::has_plugin_effect(c);
             can |= c.extras().mask.as_deref().is_some_and(|m| draft_can_change_in(doc, std::slice::from_ref(&m.art), depth, seen));
             let mut paints: Vec<&Paint> = c.appearance.items.iter().map(AppearanceItem::paint).collect();
@@ -463,6 +508,7 @@ fn rasterize(
     let tile = TileDraw {
         ink: f.ink,
         plates: f.plates,
+        symbols: Some(f.symbols),
         unseparated: f.unseparated,
         bitmap_source: f.bitmap_source,
         mask_source: f.mask_source,
@@ -489,6 +535,10 @@ fn rasterize(
     if tests::REPORT_LOBE_FALLBACK.take() {
         note_lobe_fallback();
     }
+    #[cfg(test)]
+    if tests::REPORT_BRUSH_CUT.take() {
+        add_brush_cuts(1);
+    }
     (image, left_out, marks.get(), r.stats.contours(), band_pixels, repeats)
 }
 
@@ -496,9 +546,12 @@ fn rasterize(
 struct TileDraw<'a> {
     ink: Ink,
     plates: Option<&'a crate::proof::PlateLut>,
-    unseparated: Option<&'a crate::SymbolBoxes<'a>>,
-    bitmap_source: Option<&'a crate::SymbolBoxes<'a>>,
-    mask_source: Option<&'a crate::SymbolBoxes<'a>>,
+    /// The boxes of the frame the tile is made for, whose [`ArtAnswers`] the tile's own boxes share. They
+    /// are of the document the tile draws.
+    symbols: Option<&'a SymbolBoxes<'a>>,
+    unseparated: Option<&'a SymbolBoxes<'a>>,
+    bitmap_source: Option<&'a SymbolBoxes<'a>>,
+    mask_source: Option<&'a SymbolBoxes<'a>>,
     overprint_preview: bool,
     mask_art_depth: usize,
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
@@ -527,19 +580,64 @@ fn leaves_out(opts: &RenderOptions) -> (bool, bool, bool) {
     (skip, skip || opts.hide_templates, skip || opts.hide_guides)
 }
 
-/// Can what a frame leaves out ([`leaves_out`]) change what `art` draws in `doc`? It can when the art
-/// holds a template layer, a layer with Preview off or Dim Images on, a guide, or a colorized image
-/// that shows its white pixels clear on screen, itself or in its opacity masks and the symbols and
-/// patterns it shows. Placed documents, brush art, inline graphics and the art that 3D and plug-in
-/// effects show are not looked into: they count as if they held one.
-fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
+/// Can what a frame leaves out ([`leaves_out`]) change what `art` draws in the document of `symbols`?
+/// It can when the art holds a template layer, a layer with Preview off or Dim Images on, a guide, or a
+/// colorized image that shows its white pixels clear on screen, itself or in its opacity masks and the
+/// symbols and patterns it shows. Placed documents, brush art, inline graphics and the art that 3D and
+/// plug-in effects show are not looked into: they count as if they held one. The answers for the
+/// symbols and patterns it shows are kept with `symbols` ([`ArtAnswers`]).
+fn view_can_change(symbols: &SymbolBoxes, art: &[Arc<Node>]) -> bool {
+    let doc = symbols.document();
+    let answers = art_answers(symbols);
+    let kept = |(kind, name): (ArtKind, &str)| answers.view.borrow().get(&kind).and_then(|k| k.get(name).copied());
+    own_view_can_change(art, &mut |shown| {
+        if let Some(known) = kept(shown) {
+            return known;
+        }
+        let found = vectorcraft_doc::search_shown(shown, kept, |(kind, name), shows| {
+            let art = match kind {
+                ArtKind::Symbol => symbols.symbol(name).map(|s| std::slice::from_ref(&s.art)),
+                ArtKind::Pattern => doc.pattern(name).map(|p| p.art.as_slice()),
+            };
+            let mut show = |shown| {
+                shows.push(shown);
+                false
+            };
+            art.is_some_and(|art| own_view_can_change(art, &mut show))
+        });
+        let mut kept = answers.view.borrow_mut();
+        for (&(kind, name), &can) in &found {
+            kept.entry(kind).or_default().insert(name.to_string(), can);
+        }
+        found.get(&shown).is_some_and(|can| *can)
+    })
+}
+
+/// The art of a symbol or of a pattern, which can have the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ArtKind {
+    Symbol,
+    Pattern,
+}
+
+/// The answers of [`view_can_change`] for symbols and patterns, by name.
+type ViewAnswers = HashMap<ArtKind, HashMap<String, bool>>;
+
+/// [`view_can_change`] for `art` and its opacity masks. `show` gets the name of each symbol and pattern
+/// the art shows, once each, until something in the art can change it. `show` returns whether the art of
+/// that name can.
+fn own_view_can_change<'a>(art: &'a [Arc<Node>], show: &mut dyn FnMut((ArtKind, &'a str)) -> bool) -> bool {
     use crate::effects;
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{AppearanceItem, NodeKind};
-    let (mut symbols, mut patterns) = (std::collections::HashSet::<&str>::new(), std::collections::HashSet::<&str>::new());
-    let mut left: Vec<&Node> = art.iter().map(|a| &**a).collect();
+    let mut listed = HashSet::new();
+    let mut show_once = |shown: (ArtKind, &'a str)| listed.insert(shown) && show(shown);
+    let mut left: Vec<&'a Node> = art.iter().map(|a| &**a).collect();
     while let Some(n) = left.pop() {
+        #[cfg(test)]
+        LOOKED_AT.set(LOOKED_AT.get() + 1);
         let mut paints: Vec<&Paint> = n.appearance.items.iter().map(AppearanceItem::paint).collect();
+        let mut shown = None;
         let own = match &n.kind {
             NodeKind::Layer { template, preview, dim_images, .. } => *template || !*preview || dim_images.is_some(),
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::PlacedDocument(_) => true,
@@ -552,9 +650,7 @@ fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
             NodeKind::SymbolInstance { symbol, .. } => {
                 paints.extend(n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten());
                 paints.extend(n.extras().repeater_color.as_deref());
-                if symbols.insert(symbol) {
-                    left.extend(doc.symbol(symbol).map(|s| &*s.art));
-                }
+                shown = Some(symbol.as_str());
                 false
             }
             _ => false,
@@ -565,14 +661,15 @@ fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
             || shows_art(n)
             || n.type_path_shape().is_some_and(|path| shows_art(&path))
             || n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()))
+            || shown.is_some_and(|symbol| show_once((ArtKind::Symbol, symbol)))
         {
             return true;
         }
         for paint in paints {
             if let Paint::Pattern { pattern, .. } = paint
-                && patterns.insert(pattern)
+                && show_once((ArtKind::Pattern, pattern.as_str()))
             {
-                left.extend(doc.pattern(pattern).into_iter().flat_map(|p| p.art.iter().map(|a| &**a)));
+                return true;
             }
         }
         left.extend(n.extras().mask.as_deref().map(|m| &*m.art));
@@ -631,6 +728,9 @@ fn rasterize_as<T>(
         .with_darkened_files(tile.mask_art_depth == 0 && crate::proof::overprints(&opts))
         .with_brush_plate(tile.brush_plate.is_some_and(|plate| !plate.is_postscript()))
         .with_brush_check(vectorcraft_brush::is_brush);
+    if let Some(around) = tile.symbols {
+        symbols.kept(ART_ANSWERS, "", || ArtAnswers::clone(&art_answers(around)));
+    }
     for a in &def.art {
         crate::placed_document::read_reshaped_files(&symbols, a);
     }
@@ -686,7 +786,7 @@ fn rasterize_as<T>(
     let repeats = r.band_pixels.repeated_draws(&band_pixels);
     let pixels = finish(r, &mut ctx);
     r.mask_art_depth = 0;
-    r.frame_placed_composite_proof = None;
+    r.frame_placed_composite_proofs.clear();
     // Tiles skip the standard frame-end sweep.
     r.brushes.sweep(r.stamp);
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels, repeats)
@@ -922,7 +1022,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed.clone(), e.contours, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes),
+                        (e.failed.clone(), e.contours, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes, e.brush_cuts),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -962,12 +1062,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, nesting): TileHit| {
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
-        let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut) = work;
+        let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut, brush_cuts) = work;
         r.stats.add_contours(contours);
         r.replay_band_pixels(&band_pixels);
         keep_marks(editor_marks);
         failed.count_again();
         add_uncut_strokes(uncut);
+        add_brush_cuts(brush_cuts);
         if lobe_fallback {
             note_lobe_fallback();
         }
@@ -982,16 +1083,16 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let (pm, sx, sy) = match hit {
         Some(hit) => kept(r, hit),
         None => {
-            let draft_sensitive = draft_can_change(doc, &def.art);
+            let draft_sensitive = draft_can_change(f.symbols, &def.art);
             let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
             let (w, h) = def.raster_size(scale);
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
-            let uncut_before = uncut_strokes();
+            let (uncut_before, cuts_before) = (uncut_strokes(), vectorcraft_brush::strokes_cut());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
             let made_left_out = crate::made_art_left_out();
-            let view_sensitive = view_can_change(doc, &def.art);
+            let view_sensitive = view_can_change(f.symbols, &def.art);
             let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
                 let mut key = key_for(false, (None, None), kept_view);
@@ -1073,6 +1174,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     pixmap: pm.clone(),
                     failed,
                     uncut_strokes: uncut_strokes().wrapping_sub(uncut_before),
+                    brush_cuts: vectorcraft_brush::strokes_cut().wrapping_sub(cuts_before),
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,

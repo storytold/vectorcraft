@@ -93,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Fonts for This Document",
             [],
             None,
-            "{} look in the Fonts folder next to the active document's file (File › Package writes it) and in its subfolders for the fonts the document uses that aren't installed, and use the exact matches from where they are, in VectorCraft only, while a document that needs them is open: nothing is copied or installed. Type set in them redraws, without an undo step and without marking the document modified. Another open document whose type is drawn in one keeps it loaded, and closing the last such document releases it. An installed font always comes first. Of two documents' different files of one font, both stay loaded, and type that names no version is drawn from the one loaded first. Looks for at most 1000 fonts and for 10 seconds, reads at most 256 MB a file and 1 GB in all, and follows no links; a note tells of a limit reached. An error when there is no such folder, as on the web → {fonts, notes, warning?} (fonts as text.documentFonts gives them; notes: search limits, files that weren't loaded and fonts drawn from another document's file; warning as text.rescanFonts reports)",
+            "{} look in the Fonts folder next to the active document's file (File › Package writes it) and in its subfolders for the fonts the document uses that aren't installed, and use the exact matches from where they are, in VectorCraft only, while a document that needs them is open: nothing is copied or installed. Type set in them redraws, without an undo step and without marking the document modified. Another open document whose type is drawn in one keeps it loaded, and closing the last such document releases it. An installed font always comes first. Of two documents' different files of one font, both stay loaded, and type that names no version is drawn from the one loaded first. Looks for at most 1000 fonts and for 10 seconds, reads at most 256 MB a file and 1 GB in all, and follows no links; a note tells of a limit reached. An error when there is no such folder, as on the web → {fonts, notes, warning?, warningDetails?} (fonts as text.documentFonts gives them; notes: search limits, files that weren't loaded and fonts drawn from another document's file; warnings as text.rescanFonts reports)",
             has_doc,
             use_fonts
         ),
@@ -540,9 +540,7 @@ pub fn apply(s: &mut Session, uid: u64, found: Found) -> Result<Value> {
     let mut notes = found.notes;
     notes.extend(drawn_elsewhere(st.document_fonts.as_ref()));
     let mut out = json!({ "fonts": rows(st.document_fonts.as_ref()), "notes": notes });
-    if super::fonts::measure_again(s, before) {
-        out["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
-    }
+    super::fonts::include_reflow_warnings(&mut out, &super::fonts::measure_again(s, before));
     Ok(out)
 }
 
@@ -805,7 +803,7 @@ mod tests {
 
     #[test]
     fn looking_at_files_counts_toward_the_most_bytes_read() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
+        let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
         let wanted = [WantedFont { family: "Source Sans 3".into(), style: "Regular".into(), installed: None }];
         let last = MAX_READ_BYTES - LOOK_BYTES;
         let files = AnySize::new(&wanted, last);

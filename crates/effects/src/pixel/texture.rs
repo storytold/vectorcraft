@@ -15,7 +15,7 @@ use craft_geom::{Affine, Point, Vec2};
 use super::canvas;
 use super::loaded::{LOADED, LoadedTexture, texture};
 use super::pixelate::{AROUND, Around, Panes, Place, cell, gap, pane_reach, rand, value_noise};
-use super::{PixelSpace, blur_plane, pick};
+use super::{PixelSpace, pick};
 
 /// Grain's types, in its Grain Type menu's order: (label, parameter value).
 pub const GRAIN_TYPES: [(&str, &str); 10] = [
@@ -245,32 +245,6 @@ pub(super) fn edge(u: f64, v: f64, near: Point, next: Point) -> (f64, Vec2) {
     (((q - next).hypot2() - (q - near).hypot2()) / (2.0 * len), apart / len)
 }
 
-/// The object's straight luminance (0..1) softened by a Gaussian of `sigma` pixels, weighted by
-/// coverage so the transparency around it doesn't darken its edges.
-pub(super) struct Tones {
-    v: Vec<f32>,
-    w: usize,
-    h: usize,
-}
-
-impl Tones {
-    pub(super) fn new(px: &[[u8; 4]], w: usize, h: usize, sigma: f64) -> Self {
-        let mut l: Vec<f32> = px.iter().map(|p| luma([p[0], p[1], p[2]].map(f32::from)) / 255.0).collect();
-        let mut a: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-        blur_plane(&mut l, w, h, sigma);
-        blur_plane(&mut a, w, h, sigma);
-        for (l, a) in l.iter_mut().zip(a) {
-            *l = if a > 1e-4 { (*l / a).clamp(0.0, 1.0) } else { 0.0 };
-        }
-        Self { v: l, w, h }
-    }
-
-    pub(super) fn get(&self, x: usize, y: usize) -> f64 {
-        let (x, y) = (x.min(self.w.saturating_sub(1)), y.min(self.h.saturating_sub(1)));
-        self.v.get(y * self.w + x).map_or(0.0, |v| f64::from(*v))
-    }
-}
-
 /// A random value in [-1, 1) for the `size`-point cell holding `q`; `k` picks one of several.
 pub(super) fn cell_noise(salt: u64, q: Point, size: f64, k: u64) -> f64 {
     match (cell(q.x / size), cell(q.y / size)) {
@@ -366,32 +340,34 @@ fn glass_point(i: i64, j: i64) -> Point {
 /// pane's pitch it takes.
 const LEAD: f64 = 0.4;
 const LEAD_MOST: f64 = 0.35;
-/// How much a step of Stained Glass's Light Intensity adds to the center of the object.
+/// How much a step of Stained Glass's Light Intensity adds to the center of the painted bounds.
 const GLASS_LIGHT: f64 = 0.106;
-/// How far from the center the light fades out, as a share of the shorter side of the object's bounds.
+/// How far from the center the light fades out, as a share of the shorter side of the painted bounds.
 const GLASS_LIGHT_SPREAD: f64 = 0.445;
 
 /// Stained Glass: the object as panes of single colors a little over twice `cell_size` apart, leaded
-/// in the foreground color (black) between them and along the object's bounds, 0.8 points wide per
-/// step of `border` (1..20). A light behind its center adds up to `light` (0..10) and fades out
-/// towards the sides. The object keeps its outline.
-pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64, border: f64, light: f64) {
-    let Some(place) = Place::new(space, w, h) else { return };
+/// in the foreground color (black) between them and along the object's painted bounds, 0.8 points wide
+/// per step of `border` (1..20). A light behind the center of the bounds adds up to `light` (0..10)
+/// and fades out towards the sides. `turn` turns the panes, and not the lead along the bounds. The
+/// object keeps its outline.
+pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (cell_size, border, light): (f64, f64, f64), turn: Affine) {
+    let sheet = space.on_paint();
+    let Some((place, laid)) = Place::new(&sheet, w, h).zip(Place::new(&space.carried(turn), w, h)) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0 && border.is_finite()) {
         return;
     }
     let pitch = glass_pitch(cell_size);
     let half = (LEAD * border).clamp(0.0, LEAD_MOST * pitch);
     let light = GLASS_LIGHT * light.clamp(0.0, 10.0);
-    let bounds = Some(space.size / 2.0).filter(|s| s.is_finite() && s.x > 0.0 && s.y > 0.0);
-    let mut panes = Panes::new(px, &place, pitch);
+    let bounds = Some(sheet.size / 2.0).filter(|s| s.is_finite() && s.x > 0.0 && s.y > 0.0);
+    let mut panes = Panes::new(px, &laid, pitch);
     let mut around = Around::new();
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
-        let q = place.at(x, y);
-        let (u, v) = (q.x / pitch, q.y / pitch);
+        let (q, at) = (place.at(x, y), laid.at(x, y));
+        let (u, v) = (at.x / pitch, at.y / pitch);
         let Some((near, next)) = nearest_two(u, v, &mut around, glass_point) else { return };
         let mut border = edge(u, v, near, next).0 * pitch;
         let mut glow = 0.0;

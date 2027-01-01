@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Rect, Shape};
 
 use super::StrokeProps;
-use super::state::{GlyphRun, GlyphText, stroke_outline};
+use super::state::{GlyphRun, GlyphText, stroke_area};
 
 /// The most steps one import takes to tell whether glyphs overlap: the glyphs compared by their boxes,
 /// the chords made of outlines, and the rows, chords and crossings looked at. A pair of letters takes some
@@ -41,13 +41,13 @@ const MAX_EDGES: usize = 1 << 21;
 const MAX_CROSSINGS: usize = 1 << 20;
 
 /// A straight edge of a shape, in the direction that it is drawn.
-type Edge = (Point, Point);
+pub(super) type Edge = (Point, Point);
 
 /// Where a shape paints along a row, left to right.
 type Row = Vec<(f64, f64)>;
 
 /// Takes `steps` from `work`. `None`: there are not so many left, and none are from here on.
-fn spend(work: &mut usize, steps: usize) -> Option<()> {
+pub(super) fn spend(work: &mut usize, steps: usize) -> Option<()> {
     let left = work.checked_sub(steps);
     *work = left.unwrap_or(0);
     left.map(|_| ())
@@ -330,10 +330,10 @@ fn dash_steps(own: &BezPath, p: &StrokeProps) -> usize {
 }
 
 /// The area that stroke `p` paints along `own` in stroke space, mapped through `ctm`. Dashes that
-/// cannot be outlined, including dots, count as a line without gaps.
+/// cannot be outlined, including dots, count as a line without gaps. A line within a gap paints nothing.
 fn line_outline(own: &BezPath, p: &StrokeProps, ctm: Affine) -> BezPath {
-    let solid = || stroke_outline(own, ctm, &StrokeProps { dash_array: Default::default(), ..p.clone() }, false);
-    stroke_outline(own, ctm, p, false).or_else(solid).unwrap_or_default()
+    let solid = || stroke_area(own, ctm, &StrokeProps { dash_array: Default::default(), ..p.clone() }, false);
+    stroke_area(own, ctm, p, false).or_else(solid).unwrap_or_default()
 }
 
 /// The parts of a row inside a shape that crosses it at `crossed`: where, and in which direction.
@@ -376,7 +376,7 @@ fn chord_count(c: CubicBez, error: f64) -> Option<usize> {
 
 /// The chords of the contours of `path`, each closed as a fill closes it, up to `limit` edges and at most
 /// `error` from the path. Those of its curves are taken from `work` before they are made.
-fn chords(path: &BezPath, error: f64, work: &mut usize, limit: usize) -> Option<Vec<Edge>> {
+pub(super) fn chords(path: &BezPath, error: f64, work: &mut usize, limit: usize) -> Option<Vec<Edge>> {
     let mut out = vec![];
     let (mut start, mut at) = (Point::ZERO, Point::ZERO);
     let mut curve = |out: &mut Vec<Edge>, c: CubicBez| -> Option<()> {
@@ -616,6 +616,9 @@ mod tests {
         assert!(over_gap(bar(&[])));
         assert!(!over_gap(bar(&[10.0, 90.0])));
         assert!(over_gap(bar(&[0.0, 5.0])), "dots count as a line");
+        // The line is 30 pt long. The dashes start 50 pt in, within the gap, or 95 pt in, 5 pt before a dash.
+        let from = |offset: f32| over_gap(bar(&[10.0, 90.0]).map(|p| StrokeProps { dash_offset: offset, ..p }));
+        assert_eq!([50.0, 95.0].map(from), [false, true], "a line within a gap paints nothing");
         // Two squares 1 pt apart: the dash on the right side of the first is over the second, whose own is at
         // its far corner.
         let dash = |path| glyph(svg(path), bar(&[4.0, 100.0]).map(|p| StrokeProps { line_width: 6.0, ..p }));

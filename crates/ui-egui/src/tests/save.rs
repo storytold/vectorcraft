@@ -28,6 +28,82 @@ fn revert_shows_warnings_from_the_reloaded_file() {
     assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
 }
 
+/// The status bar and the reply of a save name an open document that places the file and could not be
+/// updated to show it.
+#[test]
+fn a_save_shows_which_document_refused_the_new_version_of_a_placed_file() {
+    let folder = vectorcraft_testkit::TempDir::new("save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert_eq!(warnings.len(), 1, "{reply}");
+    assert!(warnings[0].contains(&title), "{reply}");
+    assert!(app.ui.status.contains(&warnings[0]), "{}", app.ui.status);
+}
+
+#[test]
+fn a_background_save_shows_its_placement_warning_when_it_finishes() {
+    let folder = vectorcraft_testkit::TempDir::new("background-save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+    let warning = format!("the open document “{title}” could not be updated to show this version of the file");
+    app.status("");
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    assert!(!app.ui.status.contains(&warning), "{}", app.ui.status);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(&warning), "{}", app.ui.status);
+}
+
+/// A save in the background updates the documents that place the file with the file access of the request
+/// that started it: one that may only write the file leaves them alone.
+#[test]
+fn a_background_save_keeps_the_file_access_of_its_request_when_it_updates_placements() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let folder = vectorcraft_testkit::TempDir::new("background-save-access");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    prepare_save_with_refused_placement(&mut app, &path);
+    let write_only = AutomationRoots::new(&[], &[std::path::Path::new(&path).parent().unwrap()]).unwrap();
+
+    let reply = confine(write_only.as_ref(), || app.run("file.save", json!({}))).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    crate::background::wait_all(&mut app);
+    assert!(!app.session.doc().unwrap().is_dirty(), "the file is saved");
+    assert!(!app.ui.status.contains("could not be updated"), "{}", app.ui.status);
+}
+
+/// Prepare a source save that would make its placement reach past the canvas.
+fn prepare_save_with_refused_placement(app: &mut VectorcraftApp, path: &str) -> String {
+    use vectorcraft_doc::{NodeKind, links::Preserve};
+
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(app);
+    let source = app.session.active_index().unwrap();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("file.place", json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let Some(NodeKind::PlacedDocument(placed)) = doc.node_mut(vectorcraft_doc::NodeId(id)).map(|node| &mut node.kind) else {
+        panic!("not a placed document")
+    };
+    placed.xf = craft_geom::Affine::scale(10_000.0);
+    placed.placement.preserve = Preserve::Transforms;
+    let title = st.title();
+
+    app.session.set_active(source);
+    app.run("artboard.setProps", json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    title
+}
+
 #[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");
@@ -1236,6 +1312,32 @@ fn a_held_comparison_of_a_picked_file_stays_pending_when_it_answers_at_once() {
     assert!(pending, "the copy waits for its comparison");
     assert_eq!(early, Vec::<String>::new(), "nothing is written before the test takes the answer");
     assert_eq!(picker.written(), [path], "the copy is written after it");
+}
+
+/// Print and Save As in the app refuse a switch that is not true or false and write no file. A saved Save As step
+/// uses the default, and the next save works.
+#[test]
+fn print_and_save_refuse_a_switch_that_is_not_true_or_false() {
+    let d = dir("wrong-switch");
+    let (pdf, path) = (d.join("job.pdf"), d.join("a.vectorcraft"));
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    for value in [json!("true"), json!(null)] {
+        let error = app.run("file.print", json!({"path": pdf, "forPrinter": value})).unwrap_err();
+        assert!(error.contains("`forPrinter` must be true or false"), "{error}");
+    }
+    let params = json!({"path": path, "separateArtboards": "false"});
+    let error = app.run("file.saveAs", params.clone()).unwrap_err();
+    assert!(error.contains("`separateArtboards` must be true or false"), "{error}");
+    assert!(!pdf.exists() && !path.exists(), "nothing was written");
+
+    app.replay("file.saveAs", params).unwrap();
+    assert!(path.exists(), "the saved step writes the file");
+    rect(&mut app);
+    app.run("file.save", json!({})).unwrap();
+    assert!(!app.session.doc().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(d);
 }
 
 /// Close with Save waits while the save compares the document's file, then closes the document

@@ -1,6 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use vectorcraft_doc::{DocSetup, GridSize, setup::GRID_COLOR_PRESETS};
+use vectorcraft_tools::distort::perspective::define::folded_name;
+use vectorcraft_tools::rotation_step;
 
 use super::{Color, EyedropperOptions, PathfinderOptions, Value, cmd};
+use crate::cmd::unique_name_from;
 
 /// Where new art goes (Illustrator's drawing modes, Shift+D cycles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -33,8 +38,39 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
     Ok(tag.or_else(|| vectorcraft_doc::setup::LANGUAGES.first().map(|(_, t, _)| *t)).unwrap_or_default().to_string())
 }
 
-/// Application preferences (Edit → Preferences). Every field is reachable through `prefs.get` /
-/// `prefs.set {key, value}` (camelCase keys, validated against [`cmd::prefscmds::PREF_SPECS`]).
+/// Takes the spaces off both ends of `names`, the names of saved presets: the preset commands look a
+/// name up without them. Such a name gets a number when another preset has it already, in any case.
+pub(crate) fn trim_preset_names<'a>(names: impl Iterator<Item = &'a mut String>) {
+    let names: Vec<&mut String> = names.collect();
+    let mut taken: HashSet<String> = names.iter().map(|name| name.as_str()).filter(|name| name.trim() == *name).map(folded_name).collect();
+    let mut next = HashMap::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed == name.as_str() {
+            continue;
+        }
+        // A name of spaces only stays empty, which is no name.
+        *name = unique_name_from(trimmed, &mut next, folded_name, |n| !n.is_empty() && taken.contains(&folded_name(n)));
+        taken.insert(folded_name(name));
+    }
+}
+
+/// The saved presets of a library, with their names trimmed ([`trim_preset_names`]).
+fn named_presets<'de, D, T>(saved: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let mut presets = <Vec<Value> as serde::Deserialize>::deserialize(saved)?;
+    trim_preset_names(presets.iter_mut().filter_map(|preset| match preset.get_mut("name") {
+        Some(Value::String(name)) => Some(name),
+        _ => None,
+    }));
+    presets.into_iter().map(|preset| serde_json::from_value(preset).map_err(serde::de::Error::custom)).collect()
+}
+
+/// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
+/// `prefs.set {key, value}` use camelCase keys validated against [`cmd::prefscmds::PREF_SPECS`].
 /// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
 /// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -129,6 +165,10 @@ pub struct Prefs {
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
     pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
+    /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
+    /// key object set, a drag of the bounding box or with a transform tool transforms each selected
+    /// object about its own center. The switch is its control: the Preferences window has no row for it.
+    pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
@@ -162,6 +202,8 @@ pub struct Prefs {
     /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
     /// keeps the tool in use.
     pub artboards_panel_selects_tool: bool,
+    /// Show the transparency grid in documents without their own visibility choice.
+    pub transparency_grid_by_default: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -231,6 +273,9 @@ pub struct Prefs {
     pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
+    /// Show a screen-aligned red cross (+) guide centered on the viewport while rotating the view
+    /// (off by default).
+    pub rotated_view_cross_guide: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
     pub pan_with_space_without_click: bool,
     /// A single-key tool shortcut held down chooses its tool until the key is let go, and then the
@@ -350,6 +395,10 @@ pub struct Prefs {
     /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
     /// outline and bounding box without anchor points.
     pub hide_anchors_with_selection_and_shape_tools: bool,
+    /// Selection & Anchor Display › Mark the First Anchor of Selected Paths (off by default): a ring around the first
+    /// anchor of each selected path, with every tool. While a tool draws on from an end of an open path, the ring marks
+    /// its other end even if the path is unselected.
+    pub mark_path_start: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -407,6 +456,9 @@ pub struct Prefs {
     /// use the displayed unit's step with this preference on or off. They step by 0.1 in Inches,
     /// Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
     pub transform_unit_steps: bool,
+    /// Right-Click W or H to Choose a Unit (VectorCraft's own, off by default): the context menu of W and H lists the
+    /// units in place of the text editing commands, and both fields show in the one picked. The document keeps its units.
+    pub size_unit_menu: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
@@ -452,6 +504,15 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction. Off by default.
+    pub rotation_ctrl_axis_lock: bool,
+    /// Angle Tick Step: the degrees from one tick of `rotation_angle_ticks` to the next
+    /// ([`rotation_step`]).
+    pub rotation_tick_step: f64,
+    /// Shift Step While Rotating: the degrees a rotation drag with Shift held turns in, with Smart Guides on or off.
+    pub rotation_shift_step: f64,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
@@ -513,8 +574,9 @@ pub struct Prefs {
     /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
     /// contrast the system's settings ask for.
     pub ui_contrast: String,
-    /// User Interface › Panel Dividers: the lines between the sections of panels, "gray" (the default), "tint" (toned
-    /// with the accent color) or "glow" (a soft glow in the accent color).
+    /// User Interface › Panel Dividers: the lines between the sections of panels and between the groups of the bars,
+    /// "gray" (the default), "tint" (toned with the accent color) or "glow" (a soft glow in the accent color; the bars
+    /// and upright lines show it as "tint"). With high contrast it has no effect.
     pub panel_dividers: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -525,6 +587,9 @@ pub struct Prefs {
     /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
     /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides and Snapping menus.
     pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Show Render Times in the Status Bar (off by default): the status bar shows the
+    /// time of the last canvas render, the time of the last interface frame and the frame rate.
+    pub show_status_bar_timings: bool,
     /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
     /// panel leaves out the Snap Options section it shows with nothing selected.
     pub hide_properties_snap_options: bool,
@@ -538,10 +603,10 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
-    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
-    /// The menu lists the tools directly by default.
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu, one submenu per heading, beside
+    /// Add Command and Add Menu Item (the default). Off, the menu lists every tool itself.
     pub add_tool_submenus: bool,
-    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
     /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
@@ -578,7 +643,8 @@ pub struct Prefs {
     pub system_title_bar: bool,
     /// Linux and the BSDs: draw the app bar as the title bar in sessions where the desktop draws
     /// the frame (X11, Wayland compositors with server-side decorations, XWayland), as on GNOME.
-    /// Read when the app starts; System Title Bar and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take precedence over it.
+    /// Read when the app starts; `system_title_bar` and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take
+    /// precedence over it. The Preferences window shows both preferences as one choice, Title Bar.
     pub app_title_bar: bool,
     // Performance
     pub gpu_performance: bool,
@@ -707,17 +773,17 @@ pub struct Prefs {
     /// Edit → Transparency Flattener Presets: the user's presets (the built-in ones aren't stored).
     /// Not a `prefs.set` key or group (resetting the preferences keeps them): `flattener.presets.*`
     /// edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub flattener_presets: Vec<cmd::FlattenerPreset>,
     /// Image Trace panel › Manage Presets: the user's tracing presets (the built-in ones aren't
     /// stored). Not a `prefs.set` key or group (resetting the preferences keeps them):
     /// `imageTrace.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub trace_presets: Vec<cmd::TracePreset>,
     /// Gradient panel › Presets: the user's saved gradients (the built-in presets aren't stored).
     /// A local library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `gradient.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub gradient_presets: Vec<cmd::GradientPreset>,
     /// Width profiles saved to the Stroke panel's Profile list (`stroke.widthProfile.*`). Not a
     /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
@@ -746,7 +812,11 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::cmd::pdfcmds::untagged_presets::serialize",
+        deserialize_with = "crate::cmd::pdfcmds::saved_presets"
+    )]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
@@ -775,7 +845,7 @@ pub struct Prefs {
     pub host_save_in_place: bool,
     /// Save for Web: the user's presets (the built-in ones aren't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `webExport.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub web_export_presets: Vec<cmd::webexport::WebPreset>,
     /// The VectorCraft Options a native Save or Save As used last (Preview, Embed ICC Profiles,
     /// Create PDF-Compatible File…; not the artboards it picked, nor Use Compression, which its
@@ -788,14 +858,14 @@ pub struct Prefs {
     pub web_export_settings: Option<cmd::webexport::WebSettings>,
     /// Edit → Print Presets: the user's presets ([Default] isn't stored). A local library, not a
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
     /// Repeater Geometry presets available to every drawing.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
-    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
-    /// Not a Preferences dialog field.
+    /// Print or Done or a script: a document with no print settings of its own prints on it
+    /// ([`crate::Session::first_print_settings`]). Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// The choices the Export for Screens window was last accepted with
@@ -845,8 +915,13 @@ pub struct Prefs {
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
     pub perspective_presets: Vec<vectorcraft_tools::distort::perspective::GridDefinition>,
+    /// View › Guides › Guide Grid presets: the user's (the built-in ones aren't stored). A local
+    /// library, not a Preferences dialog field: resetting the preferences keeps it;
+    /// `guide.gridPresets.*` edit it.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "named_presets")]
+    pub guide_grid_presets: Vec<crate::cmd::guide_grid::GuideGridPreset>,
     /// Blend Options set with no blend selected: what new blends start with
     /// (`object.blend.options`; none: Smooth Color, Align to Page). A tool setting, not a
     /// Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row and resetting the
@@ -993,8 +1068,8 @@ pub const TOOL_SETTINGS_VERSION: u32 = 1;
 
 /// The version of the defaults these preferences are saved with ([`Prefs::defaults_version`]).
 /// Version 1 turns Display Bitmaps as Anti-aliased Images off. Version 2 sets both rows of
-/// Appearance of Black to rich black.
-pub const DEFAULTS_VERSION: u32 = 2;
+/// Appearance of Black to rich black. Version 3 turns Add Tool… Menu in Submenus on.
+pub const DEFAULTS_VERSION: u32 = 3;
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
@@ -1012,6 +1087,18 @@ pub struct UnreadPreference {
 }
 
 impl Prefs {
+    /// The angle ticks' step in use, in degrees: 5 when `rotation_tick_step` holds a number that `prefs.set` refuses, as
+    /// a hand-edited preferences file can.
+    pub fn tick_step(&self) -> f64 {
+        rotation_step::valid_or(self.rotation_tick_step, rotation_step::DEFAULT_TICK)
+    }
+
+    /// Shift's step of a rotation drag in use, in degrees: 45 when `rotation_shift_step` holds a number that `prefs.set`
+    /// refuses.
+    pub fn shift_step(&self) -> f64 {
+        rotation_step::valid_or(self.rotation_shift_step, rotation_step::DEFAULT_SHIFT)
+    }
+
     /// The preferences saved as `saved`, and those whose value is not one the preference can hold
     /// (text for a switch, say). A list, a map or a group of options keeps the entries that can be
     /// read; any other such preference gets its default, and the others are read as they are. A
@@ -1151,7 +1238,8 @@ impl Prefs {
     /// Every preference is saved with its value, changed or not, so before version 1 a saved
     /// `smoothBitmaps` was the old default unless it was off: it becomes off. Before version 2 a
     /// saved `blackOnScreen` or `blackOutput` was the old default, `accurate`, unless it was
-    /// `rich`: both become `rich`. A version newer than this one is kept.
+    /// `rich`: both become `rich`. Before version 3 a saved `addToolSubmenus` was the old default,
+    /// off, unless it was on: it becomes on. A version newer than this one is kept.
     pub fn migrate_defaults(&mut self) {
         if self.defaults_version < 1 {
             self.smooth_bitmaps = false;
@@ -1159,6 +1247,9 @@ impl Prefs {
         if self.defaults_version < 2 {
             self.black_on_screen = "rich".into();
             self.black_output = "rich".into();
+        }
+        if self.defaults_version < 3 {
+            self.add_tool_submenus = true;
         }
         self.defaults_version = self.defaults_version.max(DEFAULTS_VERSION);
     }
@@ -1239,6 +1330,7 @@ impl Default for Prefs {
             action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
+            transform_key_object_each: false,
             align_optical_centers: false,
             align_outside_edges: false,
             align_push_together: false,
@@ -1249,6 +1341,7 @@ impl Default for Prefs {
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
             artboards_panel_selects_tool: false,
+            transparency_grid_by_default: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1272,6 +1365,7 @@ impl Default for Prefs {
             whole_ink_percents: false,
             show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
+            rotated_view_cross_guide: false,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
             hold_shortcuts: false,
@@ -1310,6 +1404,7 @@ impl Default for Prefs {
             highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: false,
             hide_anchors_with_selection_and_shape_tools: true,
+            mark_path_start: false,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,
@@ -1340,6 +1435,7 @@ impl Default for Prefs {
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
             transform_unit_steps: false,
+            size_unit_menu: false,
             dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
@@ -1367,6 +1463,9 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
@@ -1405,11 +1504,12 @@ impl Default for Prefs {
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
             hide_status_bar_snapping: false,
+            show_status_bar_timings: false,
             hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
-            add_tool_submenus: false,
+            add_tool_submenus: true,
             ui_tool_icons: s("classic"),
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
@@ -1507,6 +1607,7 @@ impl Default for Prefs {
             tool_settings_version: 0,
             defaults_version: DEFAULTS_VERSION,
             perspective_presets: vec![],
+            guide_grid_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],

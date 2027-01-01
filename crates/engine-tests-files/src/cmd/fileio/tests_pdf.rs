@@ -1558,6 +1558,79 @@ fn a_pdf_preset_refuses_tagged() {
 }
 
 #[test]
+fn an_imported_pdf_preset_drops_tagged_and_a_tagged_export_can_use_it() {
+    let mut s = session(1);
+    let file = json!({"format": "vcpdfpresets", "presets": [{"name": "Mine", "settings": {"tagged": true, "createLayers": true}}]});
+    s.execute("pdf.preset.import", &json!({"data": file.to_string()})).unwrap();
+    assert!(!s.prefs.pdf_presets[0].settings.tagged);
+
+    for tagged in [json!(true), json!(null), json!("yes")] {
+        let saved = json!({"pdfPresets": [{"name": "Mine", "settings": {"tagged": tagged, "createLayers": true}}]});
+        let prefs: vectorcraft_engine::Prefs = serde_json::from_value(saved).unwrap();
+        assert!(!prefs.pdf_presets[0].settings.tagged && prefs.pdf_presets[0].settings.create_layers, "{tagged}");
+    }
+
+    // The settings a query gives can be saved as a preset, which refuses `tagged`.
+    let listed = s.execute("pdf.preset.list", &json!({})).unwrap()["presets"].as_array().unwrap().last().unwrap()["settings"].clone();
+    let queried = s.execute("document.pdfSettings", &json!({"preset": "Mine", "tagged": true})).unwrap()["settings"].clone();
+    for (name, mut settings) in [("Listed", listed), ("Queried", queried)] {
+        assert_eq!(settings["createLayers"], true, "{name}");
+        settings["name"] = json!(name);
+        let saved = s.execute("pdf.preset.save", &settings).unwrap();
+        assert_eq!(saved["settings"].get("tagged"), None, "{name}");
+    }
+
+    for tagged in [true, false] {
+        let params = json!({"preset": "Mine", "tagged": tagged});
+        let expanded = pdf::expand_preset(&s, "document.exportPdf", &params).unwrap();
+        assert_eq!((&expanded["tagged"], &expanded["createLayers"]), (&json!(tagged), &json!(true)));
+    }
+}
+
+/// The settings that a presets file holds can be given to `pdf.preset.save`, which refuses `tagged`. The
+/// preferences leave it out too.
+#[test]
+fn written_pdf_presets_leave_out_tagged() {
+    let mut s = session(1);
+    s.execute("pdf.preset.save", &json!({"name": "Mine", "description": "For the web", "createLayers": true})).unwrap();
+    let data = s.execute("pdf.preset.export", &json!({})).unwrap()["data"].as_str().unwrap().to_string();
+    let exported: Value = serde_json::from_str(&data).unwrap();
+    for preset in [&exported["presets"][0], &s.prefs.to_json()["pdfPresets"][0]] {
+        assert_eq!((&preset["name"], &preset["description"]), (&json!("Mine"), &json!("For the web")));
+        assert_eq!((preset["settings"].get("tagged"), &preset["settings"]["createLayers"]), (None, &json!(true)));
+    }
+
+    let mut settings = exported["presets"][0]["settings"].clone();
+    settings["name"] = json!("Again");
+    s.execute("pdf.preset.save", &settings).unwrap();
+    assert_eq!(s.prefs.pdf_presets[1].settings, s.prefs.pdf_presets[0].settings);
+
+    let mut other = session(1);
+    other.execute("pdf.preset.import", &json!({"data": data})).unwrap();
+    assert_eq!(other.prefs.pdf_presets, s.prefs.pdf_presets[..1]);
+}
+
+#[test]
+fn a_pdf_presets_file_with_an_option_given_twice_is_refused() {
+    let mut s = session(1);
+    let file =
+        |settings: &str| json!({"data": format!(r#"{{"format": "vcpdfpresets", "presets": [{{"name": "Mine", "settings": {{{settings}}}}}]}}"#)});
+    for (settings, why) in [
+        (r#""createLayers": "invalid", "createLayers": true"#, "invalid type: string"),
+        (r#""createLayers": true, "tagged": false, "createLayers": true"#, "duplicate field `createLayers`"),
+        (r#""marks": {"trim": false, "trim": true}"#, "duplicate field `trim`"),
+        (r#""tagged": false, "tagged": true"#, "duplicate field `tagged`"),
+    ] {
+        let e = s.execute("pdf.preset.import", &file(settings)).unwrap_err().to_string();
+        assert!(e.contains(why), "{settings}: {e}");
+    }
+    assert!(s.prefs.pdf_presets.is_empty(), "nothing is imported");
+
+    s.execute("pdf.preset.import", &file(r#""tagged": "yes", "createLayers": true"#)).unwrap();
+    assert!(s.prefs.pdf_presets[0].settings.create_layers);
+}
+
+#[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();
     let v = s.execute("document.formats", &json!({})).unwrap();

@@ -9,13 +9,15 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Shape};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, BrushLookup, Variation};
 use vectorcraft_doc::{NodeId, NodeKind, StrokeLayer};
 
-use crate::draw2::{FEEDBACK, GestureTool};
-use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at};
+use crate::draw2::GestureTool;
+use crate::{
+    Action, BrushCircle, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at,
+};
 
 /// Create a symbolism tool or the brush-aware Paintbrush (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -50,7 +52,8 @@ pub struct SymbolismTool {
     /// How many points the last preview had ([`previews_at`] thins previews of a long drag).
     previewed: usize,
     active: bool,
-    hover: Option<Point>,
+    /// The pointer is over the canvas.
+    hovers: bool,
     alt: bool,
     /// Shift was held when the drag began (the Shifter, Sizer, Stainer and Styler have a Shift form).
     shift: bool,
@@ -117,7 +120,7 @@ impl SymbolismTool {
             points: vec![],
             previewed: 0,
             active: false,
-            hover: None,
+            hovers: false,
             alt: false,
             shift: false,
             diameter: 80.0,
@@ -235,15 +238,11 @@ impl Tool for SymbolismTool {
         self.active
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
-        self.hover = None;
+        self.hovers = false;
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        match ev.kind {
-            PointerKind::Move | PointerKind::Down | PointerKind::Drag => self.hover = Some(p),
-            PointerKind::Up => self.hover = None,
-            _ => {}
-        }
+        self.hovers = true;
         let sample = (p, f64::from(ev.pressure).clamp(0.0, 1.0));
         match ev.kind {
             PointerKind::Down => {
@@ -302,17 +301,16 @@ impl Tool for SymbolismTool {
         }
         vec![]
     }
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
-        let Some(p) = self.hover.filter(|_| self.show_brush) else { return vec![] };
-        let ring = |radius: f64, dashed| Overlay::Path { path: kurbo::Circle::new(p, radius).to_path(0.1), color: FEEDBACK, width: 1.0, dashed };
-        let mut v = vec![ring(self.diameter / 2.0, false)];
-        // The intensity: a dashed ring that fills the brush at 10. A pen's pressure sets it instead
-        // with Use Pressure Pen, so no ring is drawn then. The Symbol Sprayer uses neither, so it
-        // draws no ring.
-        if self.id != "symbolSprayer" && !self.use_pressure && self.intensity < 10.0 {
-            v.push(ring(self.diameter / 2.0 * self.intensity / 10.0, true));
+    /// Show Brush Size and Intensity: the brush round the pointer, with a dashed circle for the
+    /// intensity that fills the brush at 10. A pen's pressure sets the intensity with Use Pressure
+    /// Pen, so there is no dashed circle then, and none for the Symbol Sprayer, which uses neither.
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
+        if !self.show_brush || !self.hovers {
+            return None;
         }
-        v
+        let radius = self.diameter / 2.0;
+        let shows_intensity = self.id != "symbolSprayer" && !self.use_pressure && self.intensity < 10.0;
+        Some(BrushCircle { radius, intensity: shows_intensity.then_some(radius * self.intensity / 10.0) })
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
         match self.id {
@@ -608,6 +606,10 @@ impl Tool for BrushPaintTool {
     fn busy(&self) -> bool {
         self.inner.busy()
     }
+    /// The path end the Paintbrush stroke continues.
+    fn continued_end(&self, cx: &ToolContext) -> Option<crate::ContinuedEnd> {
+        self.inner.continued_end(cx)
+    }
     fn readout(&self, cx: &ToolContext) -> Option<crate::Readout> {
         Some(crate::Readout::Brush { name: self.brush_name(cx) })
     }
@@ -852,51 +854,39 @@ mod tests {
         assert_eq!((v["color"].clone(), v["keepModel"].clone()), (serde_json::to_value(p.fill.color().unwrap()).unwrap(), json!(true)));
     }
 
-    /// Show Brush Size and Intensity: the brush's outline with a dashed ring for the intensity
-    /// inside it; no ring with Use Pressure Pen, at intensity 10 or for the Symbol Sprayer, and
-    /// nothing with it off.
+    /// Show Brush Size and Intensity gives the pointer the brush's circle with a dashed one for the
+    /// intensity inside it, and the canvas draws neither; no intensity with Use Pressure Pen, at
+    /// intensity 10 or for the Symbol Sprayer, and nothing with it off.
     #[test]
-    fn show_brush_size_and_intensity_draws_the_brush() {
+    fn show_brush_size_and_intensity_gives_the_pointer_the_brush() {
         let (d, _) = doc_with_rect();
         let (s, p) = (Selection::default(), paint());
         let cx = cx(&d, &s, &p);
-        let mut t = SymbolismTool::new("symbolScruncher");
-        assert!(t.overlays(&cx).is_empty(), "no pointer yet");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        let rings = |t: &SymbolismTool| {
-            t.overlays(&cx)
-                .into_iter()
-                .map(|o| match o {
-                    Overlay::Path { path, dashed, .. } => (path.bounding_box().width().round(), dashed),
-                    other => panic!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
+        let circle = |t: &SymbolismTool| {
+            assert_eq!(t.overlays(&cx), vec![], "the canvas draws no circle that could trail the pointer");
+            t.pointer_circle(&cx).map(|c| (c.radius, c.intensity))
         };
-        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
-        t.hover_ended(&cx);
-        assert!(rings(&t).is_empty(), "brush and intensity rings clear when the pointer leaves the canvas");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 55.0, 50.0));
-        assert!(!rings(&t).is_empty(), "rings are visible during the stroke");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
-        assert!(rings(&t).is_empty(), "the stroke's release clears the rings");
-        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
-            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
-            assert!(rings(&t).is_empty(), "a release's multi-click event does not restore hover");
-        }
+        let mut t = SymbolismTool::new("symbolScruncher");
+        assert_eq!(circle(&t), None, "no pointer yet");
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
+        assert_eq!(circle(&t), Some((40.0, Some(20.0))));
+        t.hover_ended(&cx);
+        assert_eq!(circle(&t), None, "the pointer left the canvas");
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
+            assert_eq!(circle(&t), Some((40.0, Some(20.0))), "{kind:?}: the pointer is still on the canvas");
+        }
         t.set_option("intensity", &json!(10));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
         t.set_option("intensity", &json!(2));
         t.set_option("usePressure", &json!(true));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
         t.set_option("showBrush", &json!(false));
-        assert!(t.overlays(&cx).is_empty());
+        assert_eq!(circle(&t), None);
         // The Symbol Sprayer uses neither Intensity nor pen pressure: the outline only.
         let mut t = SymbolismTool::new("symbolSprayer");
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
-        assert_eq!(rings(&t), [(80.0, false)]);
+        assert_eq!(circle(&t), Some((40.0, None)));
     }
 
     #[test]

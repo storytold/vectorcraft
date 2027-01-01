@@ -4,6 +4,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
+use vectorcraft_ui_dialogs::menus::run::opt_texts;
 pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text};
 
 use super::invoke::open_menu_dialog;
@@ -165,10 +166,53 @@ pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> 
     }
 }
 
+/// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
+pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
+    ("edit.preferences", "category"),
+    ("edit.preferences", "setting"),
+    ("print.printerSetup", "printer"),
+    ("ui.brushOptions", "name"),
+    ("ui.flattenerPresetsDialog", "selected"),
+    ("ui.graphicStyleOptions", "name"),
+    ("ui.newSwatch", "group"),
+    ("ui.pdfPresetsDialog", "selected"),
+    ("ui.perspectivePresetsDialog", "selected"),
+    ("ui.printPresetsDialog", "selected"),
+    ("ui.symbolOptions", "name"),
+    ("tool.select", "tool"),
+    ("ui.charStyleOptions", "name"),
+    ("ui.paraStyleOptions", "name"),
+    ("ui.swatchOptions", "name"),
+];
+
+/// Pairs of UI command IDs and params whose values must be lists of names when supplied and non-null.
+pub(crate) const UI_NAME_LIST_PARAMS: &[(&str, &str)] = &[
+    ("ui.mergeGraphicStyles", "names"),
+    ("ui.newColorGroup", "swatches"),
+    ("ui.saveBrushLibrary", "names"),
+    ("ui.saveGraphicStyleLibrary", "names"),
+    ("ui.saveSwatchLibrary", "names"),
+    ("ui.saveSymbolLibrary", "names"),
+];
+
+/// Checks the types of non-null values listed for `id` in [`UI_TEXT_PARAMS`] and [`UI_NAME_LIST_PARAMS`].
+fn check_ui_texts(id: &str, p: &Value) -> Result<(), String> {
+    for (_, key) in UI_TEXT_PARAMS.iter().filter(|(command, _)| *command == id) {
+        opt_text(p, key)?;
+    }
+    for (_, key) in UI_NAME_LIST_PARAMS.iter().filter(|(command, _)| *command == id) {
+        opt_texts(p, key)?;
+    }
+    Ok(())
+}
+
 /// Runs `id` when the UI runs it itself: one of [`UI_COMMANDS`], or an engine command the UI
 /// handles its own way (a Window menu panel item that toggles, …) → `None` to leave it to the
 /// engine.
 pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if let Err(e) = check_ui_texts(id, p) {
+        return Some(Err(e));
+    }
     // Window menu items and the named panel function keys toggle against the checked state;
     // other commands that open panels show them.
     let toggles = if id == "window.panel" { opt_bool(p, "toggle").and_then(|t| Ok((t, opt_bool(p, "toggleGroup")?))) } else { Ok((None, None)) };
@@ -249,7 +293,7 @@ pub(crate) fn hidden_guides_selected(app: &VectorcraftApp) -> bool {
 
 /// Drops the selection when it holds guides that no longer draw ([`hidden_guides_selected`]): their selection overlay
 /// would otherwise reveal the geometry just hidden.
-fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+pub(crate) fn deselect_hidden_guides(app: &mut VectorcraftApp) {
     if hidden_guides_selected(app) {
         // Deselecting a document that is open cannot fail.
         let _ = app.run("select.none", json!({}));
@@ -344,6 +388,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "type.addSessionFonts" => io::add_session_fonts(app),
+        crate::dialogs::added_fonts::COMMAND => crate::dialogs::added_fonts::run(app, p),
         _ => return None,
     };
     Some(r)
@@ -380,6 +425,9 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.exportForScreens" => io::export_for_screens(app, p.clone()),
         "file.export.png" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             io::target_path(app, None, "png", move |app, path| {
                 let f = vectorcraft_engine::cmd::fileio::format("png").ok_or("no PNG encoder")?;
@@ -405,10 +453,8 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => {
-            crate::prefs_dialog::open(app, s("category").as_deref());
-            Ok(Value::Null)
-        }
+        "edit.preferences" => only_params(p, &["category", "setting"])
+            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]
@@ -558,6 +604,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Err("view.fontMetricGuides takes no parameters".into())
         }
         "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
+        "view.objectCenters" => super::selection_options::takes_no_parameters(id, p).and_then(|()| flag(&mut app.ui.view.object_centers)),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -586,6 +633,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.guides" | "view.grid" if app.ui.view.trim_view => Err(TRIM_VIEW_HIDES.into()),
         "view.guides" => {
             let r = flag(&mut app.ui.view.guides);
+            if let Some(open) = &mut app.object_dialogs.guide_grid {
+                open.keep_guide_visibility();
+            }
             deselect_hidden_guides(app);
             r
         }
@@ -593,6 +643,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
         super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
         id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
+        id if let Some(step) = super::smart_guides::step(id) => super::smart_guides::run_step(app, step, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
         super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
@@ -999,7 +1050,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.switchSelectionTools" => {
             if app.session.prefs.keep_drawing_tool_during_selection_hold
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
-                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods_for(app, ctx), true)
             {
                 app.canvas.hover_cursor = None;
                 return Some(Ok(json!({"tool": tool})));
@@ -1062,7 +1113,7 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
         app.session.finish_plugin_loads();
     }
-    if !known(&cmd) {
+    if !known(&cmd) && !crate::panels::in_panel_menu(app, &cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
     // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
@@ -1093,6 +1144,8 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "help.checkForUpdates" => crate::updates_ui::check(app),
+        "help.whatsNew" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("help.whatsNew takes no parameters".into()),
+        "help.whatsNew" => crate::whats_new::open(app),
         "help.safeMode" => crate::dialogs::safe_mode::open(app),
         "help.copyTroubleshootingInfo" => crate::troubleshooting::copy(app),
         "help.commandPalette" => {
@@ -1175,6 +1228,7 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(Value::String(t)) => crate::toolbar::open_options(app, t),
             Some(_) => Err("`tool` must be a string".into()),
         },
+        "tool.settings" => crate::toolbar::run_settings(app, p),
         _ => return None,
     };
     Some(r)
@@ -1333,19 +1387,37 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
+            if let Err(e) = io::export::check_loss_answer(app, p, id, true) {
+                return Some(Err(e));
+            }
             if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
                 return Some(Err("`useArtboards` must be true or false".into()));
             }
             if p.get("range").is_some_and(|v| !v.is_string()) {
                 return Some(Err("`range` must be a string".into()));
             }
-            crate::dialogs::open_export_as(app, s("format").as_deref(), p);
-            Ok(Value::Null)
+            crate::dialogs::open_export_as(app, s("format").as_deref(), p).map(|()| Value::Null)
         }
         "file.exportAs" => io::export(app, s("format").as_deref(), s("path"), p),
         _ => return None,
     };
     Some(r)
+}
+
+/// Opens the options dialog `open` of the export formats `ids` on the active document with the params `p`. A `format` in
+/// `p` (an id or extension) that is none of `ids`, or that this build can't write, is an error, and nothing opens.
+fn open_export_options(app: &mut VectorcraftApp, p: &Value, ids: &[&str], open: fn(&mut VectorcraftApp, &Value)) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err("no document".into());
+    }
+    if let Some(asked) = opt_text(p, "format")? {
+        let f = vectorcraft_engine::cmd::fileio::writable_format(Some(asked), None)?;
+        if !ids.contains(&f.id) {
+            return Err(format!("`format` must be {} here, not `{asked}`", ids.join(" or ")));
+        }
+    }
+    open(app, p);
+    Ok(Value::Null)
 }
 
 /// UI commands, part 11.
@@ -1361,19 +1433,13 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         // Save for Office Documents…: its dialog; with options, pick the file (or write `path`).
         "document.exportForOffice" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::office_export::open(app),
         "document.exportForOffice" => io::save_command_output(app, id, "png", p.clone(), |_, path| Ok(json!({ "path": path }))),
-        "ui.dxfOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.dxfOptionsDialog" => {
-            crate::dialogs::dxf_options::open(app, p);
-            Ok(Value::Null)
-        }
+        "ui.dxfOptionsDialog" => open_export_options(app, p, &["dxf", "dwg"], crate::dialogs::dxf_options::open),
         "links.editOriginal" => crate::panels::links::open_file(app, p, false),
         "links.reveal" => crate::panels::links::open_file(app, p, true),
         "links.copyInfo" => crate::panels::links::copy_info(app, p),
         "ui.placementOptionsDialog" => crate::dialogs::placement_options::open(app, p),
         "ui.relinkDialog" => crate::dialogs::relink::open(app, p),
-        "ui.findLinksInFolder" => {
-            crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids").and_then(Value::as_array).cloned())
-        }
+        "ui.findLinksInFolder" => crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids")),
         "ui.packageDialog" => crate::dialogs::package::open(app),
         "ui.cutDialog" => crate::dialogs::cut::open(app),
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
@@ -1431,16 +1497,8 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         // Slice Options… and Divide Slices…: their dialogs, on the selected slices.
         "object.slice.options" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::slices::open_options(app),
         "object.slice.divide" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::slices::open_divide(app),
-        "ui.epsOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.epsOptionsDialog" => {
-            crate::dialogs::eps_options::open(app, p);
-            Ok(Value::Null)
-        }
-        "ui.hpglOptionsDialog" if app.session.active().is_none() => Err("no document".into()),
-        "ui.hpglOptionsDialog" => {
-            crate::dialogs::hpgl_options::open(app, p);
-            Ok(Value::Null)
-        }
+        "ui.epsOptionsDialog" => open_export_options(app, p, &["eps"], crate::dialogs::eps_options::open),
+        "ui.hpglOptionsDialog" => open_export_options(app, p, &["hpgl"], crate::dialogs::hpgl_options::open),
         // Save for Web: its dialog; with settings, write the files.
         "file.saveForWeb" if p.as_object().is_none_or(|o| o.is_empty()) => crate::dialogs::save_for_web::open(app),
         "file.saveForWeb" => crate::dialogs::save_for_web::save(app, p.clone()),
@@ -1473,7 +1531,7 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "print.printerSetup" => {
             let printer = s("printer").filter(|n| !n.is_empty());
             match app.services.print.as_mut() {
-                Some(service) => service.setup(printer.as_deref()).map(|_| Value::Null),
+                Some(service) => service.setup(printer.as_deref()).map(|sheet| crate::print::sheet_json(&sheet)),
                 None => Err("printing isn't available here".into()),
             }
         }
@@ -1489,11 +1547,7 @@ fn open_presets(app: &mut VectorcraftApp, p: &Value, open: fn(&mut VectorcraftAp
 
 /// Reads the swatch names for a new color group. Omission or null gives an empty list.
 fn color_group_swatches(p: &Value) -> Result<Vec<String>, String> {
-    let error = || "`swatches` must be an array of strings".to_owned();
-    match p.get("swatches") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => value.as_array().ok_or_else(error)?.iter().map(|name| name.as_str().map(str::to_owned).ok_or_else(error)).collect(),
-    }
+    Ok(opt_texts(p, "swatches")?.unwrap_or_default().into_iter().map(str::to_owned).collect())
 }
 
 /// UI commands, part 13.

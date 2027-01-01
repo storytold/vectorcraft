@@ -150,6 +150,94 @@ fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
     }
 }
 
+/// The refusal to replace the document's own file through a link with a name of another format.
+const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+
+/// Runs `id` with `p` → the error of the command, or of the work it left to the background.
+fn refusal(app: &mut VectorcraftApp, id: &str, p: &Value) -> String {
+    let error = app.run(id, p.clone()).err().unwrap_or_default();
+    crate::background::wait_all(app);
+    if error.is_empty() { app.ui.status.clone() } else { error }
+}
+
+/// A file of an export that is a link to the open drawing under a name of another format is
+/// refused before anything is written, without a question, also when the loss is acknowledged.
+#[test]
+fn an_export_refuses_a_link_to_the_open_drawing_without_asking() {
+    for background in [false, true] {
+        for (id, name) in [("file.exportAs", "Art.png"), ("file.export.pdf", "Art.pdf")] {
+            let dir = TempDir::new("exports-drawing");
+            let (out, drawing) = (dir.join("out"), dir.join("drawing.svg"));
+            std::fs::create_dir(&out).unwrap();
+            std::fs::write(&drawing, b"the original").unwrap();
+            let mut p = json!({"path": out.join(name).to_string_lossy()});
+            if id == "file.exportAs" {
+                p["useArtboards"] = json!(true);
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let link = files.last().expect("the export wrote a file");
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            std::fs::hard_link(&drawing, link).unwrap();
+            app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+            for acknowledged in [false, true] {
+                p["acknowledgeLoss"] = json!(acknowledged);
+                let error = refusal(&mut app, id, &p);
+                let case = format!("{id}, background: {background}, acknowledged: {acknowledged}");
+                assert!(error.contains(REPLACES_DRAWING), "{case}: {error}");
+                assert!(open_replace_files(&app).is_none() && open_question(&app).is_none(), "{case}");
+                assert_eq!(files_under(&out), [link.as_path()], "{case}: nothing is written before the check");
+                assert_eq!(std::fs::read(&drawing).unwrap(), b"the original", "{case}");
+            }
+        }
+    }
+}
+
+/// A native file whose path comes to lead to the open drawing while it is written doesn't replace it.
+#[test]
+fn a_native_export_refuses_a_late_link_to_the_open_drawing() {
+    for at_start in [true, false] {
+        let dir = TempDir::new("exports-drawing-streamed");
+        let (drawing, target) = (dir.join("drawing.svg"), dir.join("Art.vectorcraft"));
+        std::fs::write(&drawing, b"the original").unwrap();
+        let mut app = app(false);
+        app.session.doc_mut().unwrap().imported_from = Some(drawing.to_string_lossy().into_owned());
+        streaming_over(&mut app, &drawing, &target, at_start);
+        let error = refusal(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target.to_string_lossy()}));
+        assert!(error.contains(REPLACES_DRAWING), "at the start: {at_start}: {error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"the original", "at the start: {at_start}");
+    }
+}
+
+/// A staged native export checks the drawing again when the replacement answer writes it.
+#[test]
+fn a_staged_native_export_refuses_a_link_to_the_open_drawing_after_consent() {
+    const ORIGINAL: &[u8] = b"the original";
+
+    let dir = TempDir::new("exports-drawing-staged");
+    let (drawing, source, target) = (dir.join("drawing.svg"), dir.join("source.eps"), dir.join("Art.vectorcraft"));
+    std::fs::write(&drawing, ORIGINAL).unwrap();
+    std::fs::write(&source, ORIGINAL).unwrap();
+    let mut app = app(false);
+    let st = app.session.doc_mut().unwrap();
+    st.path = Some(drawing.to_string_lossy().into_owned());
+    st.format = "svg";
+    opened_with_losses(&mut app, &source);
+
+    streaming_over(&mut app, &source, &target, true);
+    export(&mut app, "file.exportAs", &json!({"format": "vectorcraft", "path": target}));
+    assert!(asks_about(&app, &target) && names_the_loss(&app, &target));
+    std::fs::remove_file(&target).unwrap();
+    std::fs::hard_link(&drawing, &target).unwrap();
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(REPLACES_DRAWING), "{}", app.ui.status);
+    assert!(open_replace_files(&app).is_none());
+    assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+}
+
 /// The question about several files the document was read from says what replacing each one loses.
 #[test]
 fn replacing_two_files_read_with_losses_says_what_each_loses() {
@@ -664,6 +752,62 @@ fn a_staged_file_whose_path_became_the_source_while_copying_asks_first() {
             assert_eq!(app.ui.status == "copied", proceed, "{case}: {}", app.ui.status);
         }
     }
+}
+
+/// The app's saves and exports refuse an `acknowledgeLoss` that is neither true, false nor a list of
+/// absolute paths, also for a new file. The OK of the question what replacing the source loses still
+/// writes it.
+#[test]
+fn a_wrong_acknowledge_loss_is_refused_and_the_answer_to_the_question_is_not() {
+    let dir = TempDir::new("lossy-exports-wrong");
+    for (id, name) in [("file.saveAs", "new.svg"), ("file.saveCopy", "new.svg"), ("file.exportAs", "new.svg"), ("file.export.pdf", "new.pdf")] {
+        let mut app = app(false);
+        let new = dir.join(name);
+        for answer in [json!("true"), json!([name])] {
+            let e = app.run(id, json!({"path": new.to_string_lossy(), "acknowledgeLoss": answer})).unwrap_err();
+            assert!(e.contains("`acknowledgeLoss` must be true, false or a list"), "{id} {answer}: {e}");
+            assert!(!new.exists(), "{id} {answer}: nothing is written");
+        }
+    }
+    // Without a path each of these would open a dialog or a save panel first.
+    for id in ["file.exportAs", "file.export.png", "document.exportSelection"] {
+        let e = app(false).run(id, json!({"acknowledgeLoss": "true"})).unwrap_err();
+        assert!(e.contains("`acknowledgeLoss` must be true"), "{id}: {e}");
+    }
+    for (id, name) in [("file.exportAs", "source.svg"), ("file.export.pdf", "source.pdf")] {
+        let mut app = app(false);
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &json!({"path": source.to_string_lossy()}));
+        let (_, detail, _) = open_question(&app).unwrap_or_else(|| panic!("{id} asks: {}", app.ui.status));
+        assert!(detail.contains("hidden layers"), "{id}: {detail}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}: nothing is written while it asks");
+        let question = open_dialogs(&app).pop().map(|d| d.id).expect("the question is open");
+        answer_dialog(&mut app, question, &[], true);
+        crate::background::wait_all(&mut app);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A print job saved to the source file is refused unless the request acknowledges the loss.
+#[test]
+fn a_print_job_saved_to_the_source_needs_acknowledge_loss() {
+    let dir = TempDir::new("lossy-exports-print");
+    let source = dir.join("job.pdf");
+    std::fs::write(&source, b"the original").unwrap();
+    let mut app = app(false);
+    opened_with_losses(&mut app, &source);
+    let mut p = json!({"path": source.to_string_lossy()});
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("hidden layers"), "{e}");
+    p["acknowledgeLoss"] = json!("true");
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("`acknowledgeLoss` must be true or false"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original", "nothing is written");
+    p["acknowledgeLoss"] = json!(true);
+    app.run("file.print", p).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{}", app.ui.status);
 }
 
 /// `document.exportSelection` to a path refuses the source file in every format, also when the path

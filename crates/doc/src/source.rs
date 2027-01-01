@@ -23,12 +23,14 @@ use crate::cancel;
 
 mod chunks;
 mod detached;
+mod file_id;
 
 pub use chunks::{Chunks, Room, SPARE_MEMORY, follow_free_memory, free_memory, need_disk, need_memory};
 #[cfg(any(test, feature = "image-room"))]
 #[doc(hidden)]
 pub use chunks::{with_art_chunk, with_free};
 pub use detached::DetachedReader;
+pub use file_id::{FileId, file_id, open_file_id};
 
 /// The bytes at the start of a file on disk that [`Source::head`] gives, which tell its format.
 pub const HEAD: usize = 64 << 10;
@@ -78,9 +80,14 @@ impl From<cancel::Cancelled> for SourceError {
 }
 
 impl From<io::Error> for SourceError {
-    /// The error a [`SourceReader`] gave, taken back out of the `io::Error` that carried it.
+    /// The error a [`SourceReader`] gave, taken back out of the `io::Error` that carried it. Any other error
+    /// of the kind [`io::ErrorKind::OutOfMemory`] is [`Self::Memory`].
     fn from(e: io::Error) -> Self {
-        e.downcast::<Self>().unwrap_or_else(Self::Io)
+        match e.downcast::<Self>() {
+            Ok(own) => own,
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => Self::Memory,
+            Err(e) => Self::Io(e),
+        }
     }
 }
 
@@ -92,23 +99,23 @@ struct Version {
     len: u64,
     modified: Option<std::time::SystemTime>,
     created: Option<std::time::SystemTime>,
-    /// The volume and the file on it.
-    #[cfg(unix)]
-    file: (u64, u64),
+    /// The file itself. On Windows a file that takes the name of another can have all of its times too.
+    id: Option<FileId>,
 }
 
 impl Version {
-    fn of(meta: &Metadata) -> Self {
-        Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            created: meta.created().ok(),
-            #[cfg(unix)]
-            file: {
-                use std::os::unix::fs::MetadataExt as _;
-                (meta.dev(), meta.ino())
-            },
-        }
+    /// The version of an open file.
+    fn of(file: &File) -> io::Result<Self> {
+        Ok(Self::new(&file.metadata()?, open_file_id(file)))
+    }
+
+    /// The version of the file that is at `path` now.
+    fn at(path: &Path) -> io::Result<Self> {
+        Ok(Self::new(&std::fs::metadata(path)?, file_id(path)))
+    }
+
+    fn new(meta: &Metadata, id: Option<FileId>) -> Self {
+        Self { len: meta.len(), modified: meta.modified().ok(), created: meta.created().ok(), id }
     }
 }
 
@@ -153,11 +160,10 @@ impl OpenFile {
             return Err(if expected.is_some() { SourceError::Changed } else { io::Error::new(io::ErrorKind::InvalidInput, "not a file").into() });
         }
         let file = File::open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
+        if !file.metadata()?.is_file() {
             return Err(SourceError::Changed);
         }
-        let version = Version::of(&meta);
+        let version = Version::of(&file)?;
         if expected.is_some_and(|expected| expected != version) {
             return Err(SourceError::Changed);
         }
@@ -267,9 +273,9 @@ impl OpenFile {
     /// Fails unless the open file and the one at its path, if it has to stay there, still are what was opened.
     fn unchanged(&self) -> Result<(), SourceError> {
         cancel::check()?;
-        let same = |meta: io::Result<Metadata>| meta.is_ok_and(|meta| Version::of(&meta) == self.version);
-        let in_place = || !self.in_place || same(std::fs::metadata(&self.path));
-        if same(self.file.metadata()) && in_place() { Ok(()) } else { Err(SourceError::Changed) }
+        let same = |now: io::Result<Version>| now.is_ok_and(|now| now == self.version);
+        let in_place = || !self.in_place || same(Version::at(&self.path));
+        if same(Version::of(&self.file)) && in_place() { Ok(()) } else { Err(SourceError::Changed) }
     }
 }
 
@@ -460,6 +466,16 @@ mod tests {
         (dir, path, bytes)
     }
 
+    /// Gives the file at `to` the times of the one at `from`, except for the time it was created on Unix, which can't
+    /// be set.
+    fn copy_times(from: &Path, to: &Path) {
+        let meta = std::fs::metadata(from).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(meta.modified().unwrap());
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, meta.created().unwrap());
+        File::options().write(true).open(to).unwrap().set_times(times).unwrap();
+    }
+
     #[test]
     fn a_file_on_disk_and_one_in_memory_give_the_same_bytes() {
         let (_dir, path, bytes) = file_of(HEAD + 1000);
@@ -500,6 +516,7 @@ mod tests {
             ("replaced", |p| {
                 let new = p.with_extension("new");
                 std::fs::write(&new, vec![7; HEAD * 2]).unwrap();
+                copy_times(p, &new);
                 std::fs::rename(&new, p).unwrap();
             }),
             ("removed", |p| std::fs::remove_file(p).unwrap()),
@@ -645,6 +662,14 @@ mod tests {
             assert_eq!((kept.kind(), kept.to_string()), (why.kind(), why.to_string()), "detached {detached}");
             assert!(Source::File(&open.again()).finish().is_ok(), "detached {detached}: another read of the file");
         }
+    }
+
+    #[test]
+    fn an_error_for_want_of_memory_says_so() {
+        for e in [io::Error::from(io::ErrorKind::OutOfMemory), io::Error::other(SourceError::Memory)] {
+            assert!(matches!(SourceError::from(e), SourceError::Memory));
+        }
+        assert!(matches!(SourceError::from(io::Error::from(io::ErrorKind::NotFound)), SourceError::Io(_)));
     }
 
     #[test]

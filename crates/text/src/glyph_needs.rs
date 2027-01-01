@@ -7,7 +7,7 @@ use vectorcraft_doc::{CharStyle, Digits, TextObject, TextRun};
 
 use crate::coverage::{is_hidden, shows_nothing};
 use crate::shape::{Piece, cluster_chars, drawn_chars, shaped_pieces};
-use crate::{FontDb, FontFace};
+use crate::{FontDb, FontFace, MirroredBytes};
 
 /// The characters and grapheme clusters that type is drawn with, each once: in its numeral system, and
 /// in capitals for All Caps and Small Caps. White space is left out, since the layout can take it from
@@ -20,18 +20,27 @@ pub struct GlyphNeeds {
     clusters: HashSet<String>,
     /// Clusters across run boundaries that can still compose during shaping.
     split_clusters: HashSet<String>,
+    /// The clusters with a bracket set right to left, which needs its own glyph or that of the one that
+    /// mirrors it ([`MirroredBytes`]), and whether one run holds all of the cluster.
+    mirrored: HashSet<(String, bool)>,
 }
 
 impl GlyphNeeds {
-    /// The needs of `runs`, for each of the pieces they are shaped in ([`crate::shaped_texts`]), with
-    /// the style of the piece. Pieces in a style that `wanted` turns down are left out.
-    pub fn by_style(runs: &[TextRun], wanted: impl Fn(&CharStyle) -> bool) -> impl Iterator<Item = (&CharStyle, Self)> {
-        shaped_pieces(runs).into_iter().filter(move |p| !p.inline && wanted(p.st)).map(|p| (p.st, Self::of(&p)))
+    /// The needs of the runs of `t`, for each of the pieces they are shaped in ([`crate::shaped_texts`]),
+    /// with the style of the piece. Pieces in a style that `wanted` turns down are left out.
+    pub fn by_style(t: &TextObject, wanted: impl Fn(&CharStyle) -> bool) -> impl Iterator<Item = (&CharStyle, Self)> {
+        let mirrored = MirroredBytes::of(t);
+        shaped_pieces(&t.runs).into_iter().filter(move |p| !p.inline && wanted(p.st)).map(move |p| (p.st, Self::of(&p, &mirrored)))
     }
 
-    fn of(piece: &Piece<'_>) -> Self {
+    fn of(piece: &Piece<'_>, mirrored: &MirroredBytes) -> Self {
         let mut needs = Self::default();
-        for (cluster, whole) in piece.clusters() {
+        for (cluster, whole, at) in piece.clusters() {
+            // A bracket, alone or with marks, a variation selector or a joiner.
+            if mirrored.holds(at) && cluster_chars(cluster, piece.st).any(|c| crate::mirrored_char(c).is_some()) {
+                needs.mirrored.insert((piece.cased_cluster(cluster), whole));
+                continue;
+            }
             // A single letter can have capitals of several characters.
             let several = cluster.chars().nth(1).is_some() || cluster_chars(cluster, piece.st).nth(1).is_some();
             let chars = cluster_chars(cluster, piece.st).filter(|c| !c.is_whitespace());
@@ -54,15 +63,18 @@ impl GlyphNeeds {
         self.chars.extend(other.chars);
         self.clusters.extend(other.clusters);
         self.split_clusters.extend(other.split_clusters);
+        self.mirrored.extend(other.mirrored);
     }
 
     /// Does `face` have the needed glyphs? A letter and its marks can share a composed glyph within
     /// one run. Across runs, the letter and each mark need their own glyph. White space can come
-    /// from a fallback font, even under a mark.
+    /// from a fallback font, even under a mark. A bracket set right to left can be drawn with the one that
+    /// mirrors it, also under a mark.
     pub fn met_by(&self, face: &FontFace) -> bool {
         let map = face.character_map();
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
         self.chars.iter().all(|&c| has(c) || crate::coverage::hides(c, has))
+            && self.mirrored.iter().all(|(c, whole)| face.undrawn_in_cluster(c, *whole, true).iter().all(|c| c.is_whitespace()))
             && self.clusters.iter().all(|c| crate::coverage::undrawn(c, true, Some(face), has).iter().all(|c| c.is_whitespace()))
     }
 
@@ -117,12 +129,20 @@ impl GlyphNeeds {
         })
     }
 
-    /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, and
-    /// those of [`FontFace::composed_in_cluster`].
+    /// The characters that `face` can use to draw it: those typed, which it may have no glyph for, the one
+    /// that mirrors a bracket set right to left when the face has it, and those of
+    /// [`FontFace::composed_in_cluster`].
     fn drawn_in<'a>(&'a self, face: &'a FontFace) -> impl Iterator<Item = char> + 'a {
         let clusters = self.clusters.iter().flat_map(move |c| visible_chars(c).chain(face.composed_in_cluster(c)));
         let split_compositions = self.split_clusters.iter().flat_map(move |c| face.composed_in_cluster(c));
-        self.chars.iter().copied().chain(clusters).chain(split_compositions)
+        let mirrored = self.mirrored.iter().flat_map(move |(cluster, _)| {
+            // The marks compose with the bracket that is drawn.
+            let drawn: String = cluster.chars().map(|c| crate::mirrored_char(c).filter(|&mirror| face.covers(mirror)).unwrap_or(c)).collect();
+            let mut chars = face.composed_in_cluster(&drawn);
+            chars.extend(visible_chars(&drawn));
+            chars
+        });
+        self.chars.iter().copied().chain(mirrored).chain(clusters).chain(split_compositions)
     }
 }
 
@@ -143,11 +163,78 @@ mod tests {
 
     /// The needs of `runs`, all in one font.
     fn needs(runs: &[TextRun]) -> GlyphNeeds {
+        let mut t = TextObject::point(kurbo::Point::ORIGIN, "", CharStyle::default());
+        t.runs = runs.to_vec();
         let mut all = GlyphNeeds::default();
-        for (_, needs) in GlyphNeeds::by_style(runs, |_| true) {
+        for (_, needs) in GlyphNeeds::by_style(&t, |_| true) {
             all.extend(needs);
         }
         all
+    }
+
+    /// A bracket set right to left is drawn with the glyph of the one that mirrors it, so a font with
+    /// that one meets its need. Set left to right, the bracket needs its own glyph.
+    #[test]
+    fn a_font_with_the_mirrored_bracket_meets_the_needs_of_right_to_left_text() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let font = crate::test_fonts::remapped_source_sans("Needs Bracket", "NeedsBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]);
+        assert_eq!(db.add_font(font.expect("the test font builds")), 1);
+        let face = db.face("Needs Bracket", "Regular").expect("the test font is registered");
+        let needs = |text: &str| needs(&[TextRun::new(text, CharStyle::default())]);
+        for (text, met) in [("א)", true), ("א)\u{FE0E}", true), ("א(", true), ("a)", false), ("a)\u{FE0E}", false), ("a(", true), ("א]", false)] {
+            assert_eq!(needs(text).met_by(&face), met, "{text:?}");
+        }
+        let drawn = |text: &str| {
+            let mut chars: Vec<char> = needs(text).drawn_in(&face).collect();
+            chars.sort_unstable();
+            chars
+        };
+        assert_eq!(drawn("א)"), ['(', 'א']);
+        assert_eq!(drawn("א]"), [']', 'א']);
+        // The needs of several texts together keep both rules.
+        let mut both = needs("א)");
+        both.extend(needs("a)"));
+        assert!(!both.met_by(&face));
+    }
+
+    /// A bracket under a mark is mirrored as one alone is, in one run and with its mark in another run. The
+    /// layout sets such type whole in a font that meets its needs, and the mark composes with the bracket drawn.
+    #[test]
+    fn a_mirrored_bracket_with_a_mark_meets_the_needs_as_the_layout_draws_it() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let map = [('א', 'A'), ('a', 'a'), ('(', '('), ('>', '>'), ('\u{301}', '\''), ('\u{338}', '/'), ('≯', '=')];
+        let font = crate::test_fonts::remapped_source_sans("Needs Marked Bracket", "NeedsMarkedBracket-Regular", &map);
+        assert_eq!(db.add_font(font.expect("the test font builds")), 1);
+        let face = db.face("Needs Marked Bracket", "Regular").expect("the test font is registered");
+        let style = CharStyle { font_family: "Needs Marked Bracket".into(), font_style: "Regular".into(), ..Default::default() };
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(200, 30, 30)), ..style.clone() };
+        for (text, mark, met) in [
+            ("א)", "\u{301}", true),
+            ("א(", "\u{301}", true),
+            ("a)", "\u{301}", false),
+            // The font has neither bracket of the pair, or not the mark.
+            ("א]", "\u{301}", false),
+            ("א)", "\u{302}", false),
+        ] {
+            let whole = TextRun::new(format!("{text}{mark}"), style.clone());
+            let split = [TextRun::new(text, style.clone()), TextRun::new(mark, red.clone())];
+            for runs in [vec![whole], split.to_vec()] {
+                assert_eq!(needs(&runs).met_by(&face), met, "{text:?} and {mark:?} in {} runs", runs.len());
+                let mut t = TextObject::point(kurbo::Point::ORIGIN, "", style.clone());
+                t.runs = runs;
+                let laid = crate::layout(&db, &t);
+                let own = laid.glyphs.iter().filter(|g| g.font_id == face.id()).count();
+                assert_eq!(own == laid.glyphs.len(), met, "the layout of {text:?} and {mark:?}");
+            }
+        }
+        let drawn = |text: &str| {
+            let mut chars: Vec<char> = needs(&[TextRun::new(text, style.clone())]).drawn_in(&face).collect();
+            chars.sort_unstable();
+            chars
+        };
+        assert_eq!(drawn("א)\u{301}"), ['(', '\u{301}', 'א']);
+        // The slash composes with the mirrored sign, not with the one typed.
+        assert_eq!(drawn("א<\u{338}"), ['>', '\u{338}', 'א', '≯']);
     }
 
     #[test]
@@ -205,7 +292,7 @@ mod tests {
             t.runs.push(TextRun::new("\u{644}\u{627}", set.clone()));
             t.set_paragraph_styles(composers.map(|composer| ParaStyle { composer, ..Default::default() }).into());
             let mut all = GlyphNeeds::default();
-            GlyphNeeds::by_style(&t.runs, |st| st.font_family == name.0).for_each(|(_, needs)| all.extend(needs));
+            GlyphNeeds::by_style(&t, |st| st.font_family == name.0).for_each(|(_, needs)| all.extend(needs));
             assert!(all.met_by(&face), "the font maps both letters");
             assert_eq!(all.drawn_by(&face, name.0, name.1, &[&t]), drawn, "{composers:?}");
         }

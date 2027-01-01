@@ -152,6 +152,26 @@ fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
     }
 }
 
+#[test]
+fn snapping_type_leaves_the_shared_layout_unchanged() {
+    use crate::text_geom::{laid_out_geom, text_geom_snapped};
+    use vectorcraft_text::{FontDb, OutputLayouts, TextLayout, laid_out, test_fonts::steady_fonts};
+
+    let _steady = steady_fonts(FontDb::global());
+    let _layouts = OutputLayouts::begin();
+    let t = TextObject::point(Point::new(40.37, 80.61), "HI", CharStyle::default());
+    let before = laid_out(&t);
+    let origins = |layout: &TextLayout| layout.glyphs.iter().map(|g| g.origin).collect::<Vec<_>>();
+    let original_origins = origins(&before);
+    let outline = laid_out_geom(&t, &before).all;
+    let snapped = text_geom_snapped(&t, Some(t.xf)).all;
+    let after = laid_out(&t);
+
+    assert_ne!(snapped, outline);
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(origins(&after), original_origins);
+}
+
 /// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
 /// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
 /// shadow here is clear, so both images show the same letters.
@@ -505,6 +525,36 @@ fn outline_view_draws_type_with_a_shadow_on_its_own_fill_as_live_type() {
         assert_eq!(worst(&with, &without), 0, "{what}");
         assert_eq!(worst(&both, &without), 0, "{what} with a shadow of its own as well");
     }
+}
+
+/// Preview draws the facets of a Vector Bevel on type with a shadow on its own fill outside the
+/// letters, and the shadow pass cannot draw that shadow from the facets. Outline view leaves out the
+/// bevel, as it does every effect, and draws the live type.
+#[test]
+fn a_vector_bevel_on_type_with_a_shadow_on_its_own_fill_draws_its_facets() {
+    let _fonts = fonts_steady();
+    let bevel = || fx(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 6}));
+    let drawn = |object: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(vec![shadow(25.0, 35.0)])), true);
+        n.appearance.effects = object;
+        let rows = (crate::fx::draws_type_rows(&n), casts_alone(&n, 1));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let view = |outline: bool| {
+            let opts = RenderOptions { outline, background: Some([255, 255, 255, 255]), ..Default::default() };
+            Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts)
+        };
+        (rows, view(false), view(true))
+    };
+    let (plain, beveled) = with_fonts_unchanged(|| (drawn(vec![]), drawn(vec![bevel()])));
+    assert_eq!((plain.0, beveled.0), ((true, true), (false, false)));
+    // The rows of pixels above the baseline: the letters and the facets around them without the shadow.
+    let painted = |img: &Rendered| img.pixels[..80 * 200 * 4].as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|c| *c < 200)).count();
+    let (letters, facets) = (painted(&plain.1), painted(&beveled.1));
+    assert!(letters > 100, "the letters cover {letters} pixels");
+    assert!(facets > letters + 300, "the facets lie outside the letters: {facets} pixels with them, {letters} without");
+    assert!(plain.2.pixels.as_chunks::<4>().0.iter().any(|p| p[0] < 100), "Outline view draws the letters");
+    assert_eq!(worst(&beveled.2, &plain.2), 0, "Outline view draws the live type");
 }
 
 /// Type that holds an inline graphic leaves out the geometry effects on its own fills, beside a

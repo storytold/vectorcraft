@@ -145,14 +145,15 @@ craft-zip = { workspace = true }
 # `settle_for_tests` behind `screen-testing`.
 craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
-egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
 # FreeHand data built in code, for the clipboard tests.
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "symbol-read-count", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+# The offsets the effect dialog's preview makes on its own threads.
+vectorcraft-effects = { workspace = true, features = ["work-count"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
@@ -177,6 +178,7 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 # The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
+    "apps",
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
     "crates/ui-dialogs/src",

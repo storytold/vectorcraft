@@ -15,6 +15,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         px: 1.0,
         center: Point::new(w / 2.0, h / 2.0),
         size: craft_geom::Vec2::new(w, h),
+        painted: None,
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(h),
@@ -131,10 +132,11 @@ fn stamp_prints_solid_black_and_white() {
 
 #[test]
 fn charcoal_smears_dark_detail_and_leaves_flat_areas_paper() {
-    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 5.0, balance: 50.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.charcoal", json!({})), PixelFx::Charcoal { thickness: 1.0, detail: 5.0, balance: 50.0, basis });
     assert_eq!(
         fx("sketch.charcoal", json!({"thickness": 1e308, "detail": -5, "lightDarkBalance": "x"})),
-        PixelFx::Charcoal { thickness: 7.0, detail: 0.0, balance: 50.0 }
+        PixelFx::Charcoal { thickness: 7.0, detail: 0.0, balance: 50.0, basis }
     );
     let (w, h) = (64, 48);
     // Black on the left, white on the right: bold charcoal draws the edge and leaves both paper.
@@ -272,6 +274,7 @@ fn conte_crayon_params_take_defaults_and_stay_in_range() {
         relief: 4.0,
         light: Light::Top,
         invert: false,
+        basis: Affine::IDENTITY,
     };
     assert_eq!(fx("sketch.conteCrayon", json!({})), defaults);
     assert_eq!(
@@ -286,7 +289,8 @@ fn conte_crayon_params_take_defaults_and_stay_in_range() {
             scaling: 0.5,
             relief: 50.0,
             light: Light::BottomRight,
-            invert: true
+            invert: true,
+            basis: Affine::IDENTITY
         }
     );
     for junk in [

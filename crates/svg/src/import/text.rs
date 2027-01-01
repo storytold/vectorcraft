@@ -5,10 +5,10 @@
 //! `<text>` element with a placeholder `<g>` that carries the element's id, transform, conditional
 //! attributes, opacity, blending, clip, mask and filter. The group holds a rectangle over the text's
 //! bounds (id `{prefix}{i}`, filled with colour `i` so it is still found inside `<use>` instances,
-//! where usvg drops ids), followed by one rectangle per `url(#…)` paint, painted with it. usvg then
-//! keeps the text's z-order, parent groups, clips, masks and `<use>` instances, and resolves its
-//! gradients and patterns in the text's user space; the importer swaps each placeholder for the
-//! [`PendingText`] it stands for.
+//! where usvg drops ids), followed by one rectangle per `url(#…)` paint with id `{prefix}paint-{i}-{k}`.
+//! usvg keeps the text's z-order, parent groups, clips, masks and `<use>` instances and resolves its
+//! gradients and patterns in the text's user space. The importer swaps each placeholder for its
+//! [`PendingText`].
 //!
 //! usvg accepts only shapes, `<text>` and `<use>` as the children of a `<clipPath>`, so a `<text>`
 //! there (and a `<use>` there that shows one) becomes a placeholder path instead, which the importer
@@ -51,10 +51,12 @@ use vectorcraft_text::{
 
 pub(super) use copies::needs_inline_styles;
 
+use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
+use crate::chunks::{self, Past};
 use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -122,11 +124,15 @@ struct ExportedFace {
     italic: bool,
 }
 
+/// Longest name of a font family or style read, in bytes: every character of a text holds a copy of
+/// the names of its font.
+const MAX_FAMILY_BYTES: usize = 1024;
+
 /// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
 const MAX_FACE_LEN: usize = 4096;
 
 /// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
-/// one longer than [`MAX_FACE_LEN`].
+/// one longer than [`MAX_FACE_LEN`] or with a string longer than [`MAX_FAMILY_BYTES`].
 fn exported_face(v: &str) -> Option<ExportedFace> {
     if v.len() > MAX_FACE_LEN {
         return None;
@@ -145,7 +151,7 @@ fn exported_face(v: &str) -> Option<ExportedFace> {
         return None;
     }
     let face = ExportedFace { first, family, style, weight, italic };
-    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+    [&face.first, &face.family, &face.style].iter().all(|s| (1..=MAX_FAMILY_BYTES).contains(&s.len())).then_some(face)
 }
 
 /// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
@@ -183,22 +189,26 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 /// and style are its, unless the first name is one of another installed family. A PostScript name
 /// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
 /// the first name isn't installed and the family is, they are the family and the style its
-/// PostScript name gives. `None` when the first is empty.
+/// PostScript name gives. Names longer than [`MAX_FAMILY_BYTES`] are left out of the list. `None` when
+/// the first of the others is empty or there is none.
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
-    let mut families = Vec::new();
+    let mut families: Vec<String> = Vec::new();
     let mut rest = v;
+    // The first four names, those left out as too long among them: every element that inherits the
+    // list reads it again.
     for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
-                families.push(name);
+                families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES));
                 let Some(next) = tail.strip_prefix(',') else { break };
                 rest = next;
                 continue;
             }
         }
         let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
-        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let name = name.trim().trim_matches(['\'', '"']);
+        families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES).map(str::to_string));
         let Some(next) = next else { break };
         rest = next;
     }
@@ -330,8 +340,8 @@ fn is_font_style(v: &str) -> bool {
 }
 
 /// Whether CSS reads `v` as a value of `property`. Only `font-size`, `font-weight`, `font-style`,
-/// `font-feature-settings`, `font-variation-settings` and `font-optical-sizing` are checked: any value of
-/// another property is taken to be one.
+/// `font-feature-settings`, `font-variation-settings`, `font-optical-sizing`, `fill-opacity` and
+/// `stroke-opacity` are checked: any value of another property is taken to be one.
 pub(super) fn is_value(property: &str, v: &str) -> bool {
     let is_own = match property {
         "font-size" => is_font_size(v.trim()),
@@ -340,6 +350,7 @@ pub(super) fn is_value(property: &str, v: &str) -> bool {
         "font-feature-settings" => feature_settings(v).is_some(),
         "font-variation-settings" => variation_settings(v).is_some(),
         "font-optical-sizing" => optical_sizing(v).is_some(),
+        "fill-opacity" | "stroke-opacity" => paint_opacity(v).is_some(),
         _ => return true,
     };
     is_own || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
@@ -412,7 +423,8 @@ fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<Str
 /// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]). The
+/// caller reads `kern`, which gives manual kerning.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
@@ -441,8 +453,23 @@ fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String
     }
 }
 
-fn solid(c: svgtypes::Color) -> Paint {
-    Paint::solid(Color::rgb8(c.red, c.green, c.blue))
+/// The paint of color `c` in a fill or stroke of `opacity`, and that opacity with the color's own alpha.
+fn solid(c: svgtypes::Color, opacity: f32) -> (Paint, Option<String>, f32) {
+    (Paint::solid(Color::rgb8(c.red, c.green, c.blue)), None, opacity * (f32::from(c.alpha) / 255.0))
+}
+
+/// An SVG paint opacity is a unitless number or percentage. Invalid values leave inheritance intact.
+fn paint_opacity(value: &str) -> Option<f32> {
+    if value.trim().eq_ignore_ascii_case("initial") {
+        return Some(1.0);
+    }
+    let length = svgtypes::Length::from_str(value.trim()).ok()?;
+    let amount = match length.unit {
+        svgtypes::LengthUnit::None => length.number,
+        svgtypes::LengthUnit::Percent => length.number / 100.0,
+        _ => return None,
+    };
+    amount.is_finite().then(|| amount.clamp(0.0, 1.0) as f32)
 }
 
 fn parse_transform(s: Option<&str>) -> Affine {
@@ -815,7 +842,7 @@ fn replaced<'s>(
 
 /// Write the attributes that `edits` puts in the value of an entity in the quotes that don't end it: a `"`
 /// would end one in double quotes. Their values hold no quote ([`xml_escape`]).
-fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
+pub(super) fn quote_for_entities(svg: &str, edits: &mut [(Range<usize>, String)]) {
     let values = depth::in_double_quotes(svg);
     if values.is_empty() {
         return;
@@ -972,28 +999,55 @@ struct Instances {
     /// `None` where the text's own slot serves.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
-    /// [`MAX_INSTANCE_WORK`].
+    /// [`Instances::most`].
     work: usize,
+    /// Why no more [`Instances::work`] is done: `None` while more may fit.
+    past: Option<Past>,
 }
 
-/// The most [`Instances::work`] done for the texts of all `<use>` elements together (the file is
-/// untrusted). Past it, a `<use>` shows its text with the text's own properties.
+/// The most [`Instances::work`] done for the texts of all `<use>` elements together, for each chunk of the
+/// drawing being imported (the file is untrusted). Past it, a `<use>` shows its text with the text's own
+/// properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
+/// About the most bytes that a text built for a `<use>` takes for each unit of [`Instances::work`]: a character
+/// has a style of its own while the text is built, and may have another in a list of runs that grows.
+const INSTANCE_BYTES: u64 = 4 << 10;
+
+/// The warning about the texts that aren't built for a `<use>` because there isn't the memory for them.
+const NO_ROOM_FOR_INSTANCES: &str =
+    "there isn't enough memory for more text shown through <use> elements: the rest show their text without the properties the <use> passes on";
+
 impl Instances {
-    /// Whether `work` more fits in [`MAX_INSTANCE_WORK`]. Once some doesn't, nothing more does, and
-    /// `warnings` says what that leaves out.
+    /// The most [`Instances::work`] in the drawing being imported.
+    fn most() -> usize {
+        chunks::count(MAX_INSTANCE_WORK)
+    }
+
+    /// Whether `work` more fits in [`Instances::most`], and past the limit of one chunk in the free memory.
+    /// Once some doesn't, nothing more does, and `warnings` says what that leaves out.
     fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
-        let total = self.work.saturating_add(work);
-        if self.work < MAX_INSTANCE_WORK && total <= MAX_INSTANCE_WORK {
-            self.work = total;
-            return true;
-        }
-        self.work = MAX_INSTANCE_WORK;
-        let w = format!(
-            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            MAX_INSTANCE_WORK >> 10
-        );
+        let (total, most) = (self.work.saturating_add(work), Self::most());
+        let past = if self.work < most {
+            match chunks::fits(total as u64, MAX_INSTANCE_WORK as u64, (work as u64).saturating_mul(INSTANCE_BYTES)) {
+                Ok(()) => {
+                    self.work = total;
+                    return true;
+                }
+                Err(past) => past,
+            }
+        } else {
+            self.past.unwrap_or(Past::Limit)
+        };
+        self.work = most;
+        self.past = Some(past);
+        let w = match past {
+            Past::Memory => NO_ROOM_FOR_INSTANCES.to_owned(),
+            Past::Limit => format!(
+                "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
+                most >> 10
+            ),
+        };
         if !warnings.contains(&w) {
             warnings.push(w);
         }
@@ -1039,7 +1093,7 @@ fn instance_slot(
         return slot.unwrap_or(shared);
     }
     let label = text_label(style_t);
-    let work = if inst.work < MAX_INSTANCE_WORK {
+    let work = if inst.work < Instances::most() {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
             .descendants()
@@ -1145,17 +1199,6 @@ const IDENTITY: &str = "matrix(1 0 0 1 0 0)";
 /// prepass has written in SVG syntax), else its `transform` attribute; empty when it has none.
 fn own_transform(css: &Styles, n: XNode) -> String {
     css.own(n, "transform").filter(|v| !v.eq_ignore_ascii_case("none")).unwrap_or_default()
-}
-
-/// Each id of `doc` with the first element that has it (a reference goes to that one, as in usvg).
-fn first_ids<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
-    let mut ids = HashMap::new();
-    for n in doc.descendants() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    ids
 }
 
 /// The properties of clip path content that the placeholder of text `t` keeps, as a `style` value:
@@ -1266,10 +1309,12 @@ fn placeholder(
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
-    const REST: &str = "stroke:none;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
+    // The character style carries fill opacity. The paths only identify text or resolve paint servers.
+    const REST: &str = "stroke:none;fill-opacity:1;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
     let _ = write!(out, "<{q}path id=\"{prefix}{index}\" style=\"fill:#{:06x};{REST}\" d=\"{d}\"/>", index & 0xff_ffff);
-    for p in paints {
-        let _ = write!(out, "<{q}path style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
+    // Match the main path's ID presence for author rules. The paint prefix cannot parse as a slot.
+    for (k, p) in paints.iter().enumerate() {
+        let _ = write!(out, "<{q}path id=\"{prefix}paint-{index}-{k}\" style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
     }
     let _ = write!(out, "</{q}g>");
 }
@@ -1612,18 +1657,20 @@ impl Ctx {
         w
     }
 
-    /// A fill or stroke: a ready paint, or a `url(#…)` paint for usvg to resolve.
-    fn paint(&self, n: XNode, prop: &str) -> (Paint, Option<String>) {
+    /// A fill or stroke and its opacity, 1 for no paint. usvg resolves any `url(#…)` paint separately.
+    fn paint(&self, n: XNode, prop: &str, opacity_prop: &str) -> (Paint, Option<String>, f32) {
+        let opacity = self.lineage(n).find_map(|a| self.css.own_as(a, opacity_prop, paint_opacity)).unwrap_or(1.0);
         let initial = if prop == "fill" { Paint::solid(Color::BLACK) } else { Paint::None };
-        let Some(v) = self.prop(n, prop) else { return (initial, None) };
+        let Some(v) = self.prop(n, prop) else { return (initial, None, opacity) };
         match svgtypes::Paint::from_str(&v) {
-            Ok(svgtypes::Paint::None) => (Paint::None, None),
-            Ok(svgtypes::Paint::Color(c)) => (solid(c), None),
-            Ok(svgtypes::Paint::CurrentColor) => {
-                (self.prop(n, "color").and_then(|c| svgtypes::Color::from_str(&c).ok()).map_or(Paint::solid(Color::BLACK), solid), None)
-            }
-            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v)),
-            _ => (initial, None),
+            Ok(svgtypes::Paint::None) => (Paint::None, None, 1.0),
+            Ok(svgtypes::Paint::Color(c)) => solid(c, opacity),
+            Ok(svgtypes::Paint::CurrentColor) => self
+                .prop(n, "color")
+                .and_then(|c| svgtypes::Color::from_str(&c).ok())
+                .map_or((Paint::solid(Color::BLACK), None, opacity), |c| solid(c, opacity)),
+            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v), opacity),
+            _ => (initial, None, opacity),
         }
     }
 
@@ -1659,11 +1706,13 @@ impl Ctx {
             (st.font_family, st.font_style) = (family, style);
         }
         self.set_optical_size(n, &mut st);
-        let (fill, mut fill_url) = self.paint(n, "fill");
+        let (fill, mut fill_url, fill_opacity) = self.paint(n, "fill", "fill-opacity");
         st.fill = fill;
-        let (stroke, mut stroke_url) = self.paint(n, "stroke");
+        st.fill_opacity = fill_opacity;
+        let (stroke, mut stroke_url, stroke_opacity) = self.paint(n, "stroke", "stroke-opacity");
         if !stroke.is_none() || stroke_url.is_some() {
             st.stroke = stroke;
+            st.stroke_opacity = stroke_opacity;
             st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, size)).unwrap_or(1.0);
             st.stroke_cap = match self.prop(n, "stroke-linecap").as_deref() {
                 Some("round") => LineCap::Round,
@@ -1693,19 +1742,21 @@ impl Ctx {
             st.kerning = Some(v / size * 1000.0);
         }
         // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
-        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited. A `kern` of
+        // `font-feature-settings` takes precedence over it
+        // (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
         let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
             "none" => Some(false),
             "auto" | "normal" | "initial" => Some(true),
             _ => None,
         };
-        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        let settings = self.lineage(n).find_map(own).unwrap_or_default();
+        let kern = settings.get("kern").map(|v| *v != 0).or_else(|| self.lineage(n).find_map(font_kerning));
+        if st.kerning.is_none() && kern == Some(false) {
             st.kerning = Some(0.0);
         }
-        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
-        if let Some(settings) = self.lineage(n).find_map(own) {
-            set_features(&mut st, &settings, || all_capitals(n));
-        }
+        set_features(&mut st, &settings, || all_capitals(n));
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");
@@ -1724,6 +1775,7 @@ impl Ctx {
         st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
+            (st.fill_opacity, st.stroke_opacity) = (1.0, 1.0);
         }
         let word_spacing = self.prop(n, "word-spacing").and_then(|v| self.length(&v, size, size)).unwrap_or(0.0);
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;

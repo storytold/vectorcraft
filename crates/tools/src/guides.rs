@@ -82,7 +82,9 @@ pub(crate) use snap::DRAWING_GATHERS;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
+pub(crate) use snap::{
+    SnapSettings, SnappedObject, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point, snap_reference_point_onto,
+};
 use targets::Kind;
 pub(crate) use targets::{ArtWithoutGuides, PIXEL_ALIGNED, ShownTargets, is_whole};
 pub use targets::{SnapArt, SnapScope, Targets};
@@ -97,6 +99,8 @@ pub(crate) struct RotationEdges {
     selected: NodeId,
     visible: Option<Rect>,
     trim: u64,
+    /// The fonts, plug-ins and placed files the targets were gathered with ([`crate::select::hover_inputs`]).
+    inputs: (u64, u64),
     scope: SnapScope,
     targets: Option<Targets>,
     /// The original remains a target when Alt rotates a copy.
@@ -131,6 +135,7 @@ impl RotationEdges {
             selected: id,
             visible: None,
             trim: vectorcraft_effects::stroke::trim_key(),
+            inputs: crate::select::hover_inputs(),
             scope: SnapScope::default(),
             targets: None,
             copy_targets: None,
@@ -142,10 +147,10 @@ impl RotationEdges {
             return None;
         }
         let visible = snap::visible(cx);
-        let trim = vectorcraft_effects::stroke::trim_key();
-        if self.visible != visible || self.trim != trim || self.scope != cx.snap_scope {
+        let (trim, inputs) = (vectorcraft_effects::stroke::trim_key(), crate::select::hover_inputs());
+        if self.visible != visible || (self.trim, self.inputs) != (trim, inputs) || self.scope != cx.snap_scope {
             self.visible = visible;
-            self.trim = trim;
+            (self.trim, self.inputs) = (trim, inputs);
             self.scope = cx.snap_scope;
             self.targets = None;
             self.copy_targets = None;

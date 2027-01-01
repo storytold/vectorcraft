@@ -1484,6 +1484,12 @@ swatch	Copper	مسی
 	Crop	برش
 	Crop Image	برش تصویر
 	Crop Marks	علامت‌های برش
+page-box	Art	طرح
+page-box	Bleed	حاشیهٔ اضافی
+page-box	Bounding Box	کادر محیطی
+page-box	Crop	برش
+page-box	Media	رسانه
+page-box	Trim	اندازهٔ نهایی
 	Crop To	برش به
 	Cross	متقاطع
 @msg	Cross-document placement is not available	قرار دادن میان سندها در دسترس نیست
@@ -9479,7 +9485,7 @@ liquify-kind	envelopes	پاکت‌های اعوجاج
 @msg	give base: "none", "hard", "soft" or a set's name	base را بدهید: "none"، "hard"، "soft" یا نام یک مجموعه
 @msg	give both `start` and `end` [x, y] (or neither)	هر دو `start` و `end` [x, y] را بدهید (یا هیچ‌کدام را)
 @msg	give color, none, swatch or gradient	color، none، swatch یا gradient را بدهید
-@msg	give color, none, swatch, gradient or opacity	color، none، swatch، gradient یا opacity را بدهید
+@msg	give color, none, swatch, gradient, pattern or opacity	color، none، swatch، gradient، pattern یا opacity را بدهید
 @msg	give corners of the path: anchors where its sides meet at an angle	گوشه‌های مسیر را بدهید: لنگرهایی که ضلع‌های مسیر در آن‌ها با زاویه به هم می‌رسند
 @msg	give dataBase64	dataBase64 را بدهید
 @msg	give either `start` for a new path or `id`, not both	یا `start` را برای مسیر جدید بدهید یا `id` را، نه هر دو را

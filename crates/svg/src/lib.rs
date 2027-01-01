@@ -122,6 +122,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 use craft_svg::tree::usvg;
+mod chunks;
 mod css;
 mod entities;
 mod export;
@@ -359,17 +360,19 @@ pub struct ExportOptions {
     pub encoding: Encoding,
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
-    /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
-    /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
-    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
-    /// outlines, with a warning, too.
+    /// its licence allows (whole where it forbids subsetting or the type has the marks of Thai, Lao,
+    /// Khmer, Myanmar, Tibetan or an Indic script or the joined letters of Mongolian or Phags-pa,
+    /// which a subset can't set, left out where it forbids embedding). Not with outlined text or the
+    /// Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
+    /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs
+    /// the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a
+    /// font left out of the file, is written as outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
-    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
-    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// with a warning, and bidirectional type that uses it is written as outlines. A font it refuses
+    /// that would be whole for such marks and letters alone, and that can be subset, is subset with a warning.
+    /// `None` embeds them all. A font only the document carries is not one of them: it has just some of
+    /// its font's glyphs, so its type is written as outlines where the license forbids subsetting. Callers set it, so it
     /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
@@ -433,9 +436,13 @@ pub struct Output {
     /// Notes on the options: one the export didn't apply or applied another way (an encoding, a
     /// font embedded whole).
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: WrittenType,
     /// The encoding [`Self::bytes`] writes.
     pub encoding: Encoding,
 }
+
+pub use vectorcraft_text::WrittenType;
 
 impl Output {
     /// The file: the SVG in its encoding (UTF-16 after a byte order mark).
@@ -514,6 +521,9 @@ pub enum SvgError {
     /// the reader keeps, a declaration counted for each selector of its rule.
     #[error("the SVG's styles have more than {0} parts (selectors, declarations and values)")]
     TooManyStyles(usize),
+    /// The SVG is within the limits for its length, and there isn't the memory to read it.
+    #[error("{}", vectorcraft_doc::source::SourceError::Memory)]
+    NoMemory,
 }
 
 /// Export a document as an SVG string (linked images are not returned: see [`export_full`]).
@@ -534,7 +544,7 @@ pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) 
     export_full_observing_image_sources(doc, opts, native, None)
 }
 
-pub use export::{ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
+pub use export::{CMYK_IMAGES, CMYK_NO_MEMORY, ImageSource, ImageSourceObserver, SHARED_IMAGE_SIZE};
 
 /// A callback receiving an emitted image's key and original pixel blob.
 pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
@@ -558,9 +568,20 @@ pub fn export_full_observing_image_sources(
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
 ) -> Output {
+    export_full_with_image_checks(doc, opts, native, observe, None)
+}
+
+/// Export SVG with an observer and a check for links whose source still has its recorded hash.
+pub fn export_full_with_image_checks(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+    verified: Option<&dyn Fn(&vectorcraft_doc::LinkInfo) -> bool>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native, observe)
+    export::export(doc, opts, native, (observe, verified))
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.
@@ -587,6 +608,7 @@ pub fn editing(svg: &str) -> Option<Editing> {
     if !svg.contains(EDITING_NS) || import::xml_too_deep(svg) || entities::expansion_too_large(svg) {
         return None;
     }
+    chunks::need_tree(svg).ok()?;
     let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let xml = usvg::roxmltree::Document::parse_with_options(svg, opts).ok()?;
     let el = xml.descendants().find(|n| n.tag_name().namespace() == Some(EDITING_NS) && n.tag_name().name() == "document")?;
@@ -651,32 +673,46 @@ pub fn compress_bytes(svg: &[u8]) -> Vec<u8> {
     craft_svg::svgz::compress(svg)
 }
 
-/// Most bytes an SVGZ file may unpack to (a guard against decompression bombs).
+/// Most bytes an SVGZ file may unpack to for each [`chunks::PACKED`] bytes of it (a guard against
+/// decompression bombs). The SVGZ images of an SVG may unpack to this for each chunk that they may unpack
+/// in ([`chunks::Room::unpacked`]).
 pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
 /// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
 /// declaration says so, ISO 8859-1.
+///
+/// An SVGZ file may unpack to `MAX_SVGZ` (512 MiB) for each 4 MiB of compressed input. In the web app
+/// the total limit is `MAX_SVGZ`. Bytes beyond the first `MAX_SVGZ` require free memory
+/// ([`SvgError::NoMemory`]).
 pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
-    text_within(bytes, &std::sync::atomic::AtomicU64::new(0))
+    text_in(bytes, read::room_of(bytes.len() as u64), |_| ())
 }
 
 /// [`text_of`], SVGZ bytes unpacking within what `unpacked`, the bytes SVGZ data unpacked to so
-/// far, leaves of [`MAX_SVGZ`]. What they unpack to is added to it, whether or not it decodes.
+/// far, leaves of [`chunks::Room::unpacked`] in the SVG being imported. What they unpack to is added to
+/// it, whether or not it decodes.
 pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<std::borrow::Cow<'a, str>, SvgError> {
     use std::sync::atomic::Ordering;
+    let room = chunks::Room::unpacked().after(unpacked.load(Ordering::Relaxed));
+    text_in(bytes, room, |len| {
+        unpacked.fetch_add(len, Ordering::Relaxed);
+    })
+}
+
+/// [`text_of`], SVGZ bytes unpacking within `room`. `count` gets the number of bytes they unpack to.
+fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<std::borrow::Cow<'_, str>, SvgError> {
     if !is_svgz(bytes) {
-        return craft_svg::svgz::decode(bytes).map_err(|_| not_utf8());
+        return read::decoded(bytes);
     }
-    let most = usize::try_from(MAX_SVGZ.saturating_sub(unpacked.load(Ordering::Relaxed))).unwrap_or(usize::MAX);
     // Without a check for a cancel: callers leave out a file that gives no text, as they do a damaged one.
-    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), most, || Ok(())) {
+    match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), room, || Ok(())) {
         Ok(raw) => {
-            unpacked.fetch_add(raw.len() as u64, Ordering::Relaxed);
+            count(raw.len() as u64);
             read::owned_text(raw).map(std::borrow::Cow::Owned)
         }
         Err(ReadError::Svg(e)) => Err(e),
         // There isn't the memory for it: bytes in memory give no other error.
-        Err(ReadError::Source(e)) => Err(SvgError::Parse(e.to_string())),
+        Err(ReadError::Source(e)) => Err(SvgError::from_source(e)),
     }
 }
 
@@ -715,7 +751,9 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
     import_within(svg, opts, MAX_NODES)
 }
 
-/// [`import_with`], capping the objects the document may expand to at `max_nodes`.
+/// [`import_with`], capping the objects the document may expand to at `max_nodes` for each chunk of the
+/// SVG: 64 MiB of its text, or as many elements as one chunk may expand to. The SVG files it links to, and
+/// the files those show, count with it. In the web app the cap holds for the whole SVG.
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
@@ -921,6 +959,17 @@ pub fn push_num(out: &mut String, v: f64, decimals: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn reading_editing_data_checks_memory_for_a_large_tree() {
+        use vectorcraft_doc::source::with_free;
+
+        let tags = "<".repeat(import::MAX_SVG_ELEMENTS);
+        let svg = format!(r#"<svg xmlns:vc="{EDITING_NS}"><metadata><vc:document>abc</vc:document></metadata><!--{tags}--></svg>"#);
+        assert_eq!(with_free(Some(0), None, || editing_data(&svg)), None);
+        assert_eq!(with_free(Some(u64::MAX), None, || editing_data(&svg)).as_deref(), Some("abc"));
+    }
 
     #[test]
     fn base64_vectors() {

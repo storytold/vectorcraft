@@ -390,6 +390,33 @@ fn constrained_move_rejects_non_boolean_switch() {
 }
 
 #[test]
+fn a_saved_perspective_edit_keeps_its_plane_fallback() {
+    for (command, mut p) in [
+        ("perspective.move", json!({"from": [480, 410], "to": [490, 412], "snap": false})),
+        ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 8, 4]})),
+    ] {
+        let (mut s, right, _, flat) = two_plane_session();
+        s.execute("perspective.plane.set", &json!({"plane": "right"})).unwrap();
+        p["plane"] = json!("unknown");
+        p["ids"] = json!([right.0]);
+        let before = plane_pts(&s, right, Plane::Right, 0.0);
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("plane must be"), "{command}: {error}");
+        s.replay(command, &p).unwrap();
+        assert_ne!(plane_pts(&s, right, Plane::Right, 0.0), before, "{command}");
+        p["ids"] = json!([flat.0]);
+        let error = s.replay(command, &p).unwrap_err().to_string();
+        assert!(error.contains("isn't on a perspective plane"), "{command}: {error}");
+
+        p["plane"] = json!(5);
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("plane must be left|right|ground"), "{command}: {error}");
+        s.replay(command, &p).unwrap();
+        assert_eq!(attached(&s, flat).map(|(plane, _)| plane), Some(Plane::Right), "{command}");
+    }
+}
+
+#[test]
 fn shift_drag_keeps_its_displacement_after_a_plane_key() {
     let (mut s, id) = persp_session();
     let v = ViewInfo::default();
@@ -1110,6 +1137,24 @@ fn arrow_keys_nudge_in_perspective_by_the_step_with_snap_to_grid() {
         let d = page_step(&s, &before);
         assert!((d - Vec2::new(step, 0.0)).hypot() < 1e-6, "{mods:?} {d:?}");
     }
+}
+
+#[test]
+fn perspective_nudge_uses_the_workspace_increment() {
+    let (mut s, id) = persp_session();
+    s.prefs.keyboard_increment = 3.0;
+    s.keyboard_increment_override = Some(8.0);
+
+    let (mut expected, expected_id) = persp_session();
+    let g = grid(&expected);
+    let (plane, depth, bounds) = g.plane_bounds(&expected.doc().unwrap().doc, &[expected_id]).unwrap();
+    let from = g.homography_at(plane, depth).unwrap().apply(bounds.center()).unwrap();
+    expected
+        .execute("perspective.move", &json!({"ids": [expected_id.0], "from": [from.x, from.y], "to": [from.x + 8.0, from.y], "snap": false}))
+        .unwrap();
+
+    s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert_eq!(plane_pts(&s, id, plane, depth), plane_pts(&expected, expected_id, plane, depth));
 }
 
 #[test]

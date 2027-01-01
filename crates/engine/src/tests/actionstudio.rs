@@ -721,6 +721,31 @@ fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
     assert_eq!(lefts, [50.0, 50.0]);
 }
 
+/// A played fill of mesh points on art whose step ran fills those points of the new mesh. When that step did not run, it
+/// fills the selected mesh, whose points keep their colors.
+#[test]
+fn a_played_fill_of_mesh_points_does_without_art_that_was_not_made() {
+    let rectangle =
+        |mark: &str| json!({ "command": "shape.rectangle", "params": { "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": [mark] } });
+    let mesh = json!({ "command": "object.mesh.create", "params": { "rows": 1, "cols": 1 } });
+    let points = json!([{ "id": 0, "points": [1] }]);
+    let fill = json!({ "command": "paint.setFill",
+        "params": { "color": "#0000ff", "meshPoints": points, "pickedArt": { "/meshPoints/0/id": "rect:0/1" } } });
+    for (mark, colored, mesh_filled) in [("rect", vec![1], false), ("other", vec![], true)] {
+        // A fill also sets the color of new art, so each batch has a session of its own.
+        let mut s = session_with_doc();
+        s.replay("command.batch", &json!({ "commands": [rectangle(mark), mesh, fill] })).unwrap();
+        let st = s.active().unwrap();
+        let node = st.doc.node(st.selection.objects[0]).unwrap();
+        let NodeKind::Mesh(m) = &node.kind else { panic!("not a mesh") };
+        assert_eq!(m.points.len(), 4);
+        let blue: Vec<usize> = m.points.iter().enumerate().filter(|(_, p)| p.color.to_hex() == "#0000ff").map(|(i, _)| i).collect();
+        assert_eq!(blue, colored, "{mark}");
+        let fill = node.appearance.fill_paint().color().map(|c| c.to_hex());
+        assert_eq!(fill.as_deref() == Some("#0000ff"), mesh_filled, "{mark}: {fill:?}");
+    }
+}
+
 #[test]
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();
@@ -804,6 +829,386 @@ fn canceling_undo_group_restores_action_studio_list() {
     assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes, "canceling undo group restores Action Studio list");
 }
 
+/// Canceling a group takes back every entry it recorded, also when it ran more commands than the
+/// journal keeps take-back info for outside a group.
+#[test]
+fn canceling_a_long_undo_group_restores_the_action_studio_list() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 20 })).unwrap();
+    let before = s.active().unwrap().action_studio.clone();
+
+    s.execute("edit.undoGroup.begin", &json!({ "label": "Canceled" })).unwrap();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert_eq!(commands(&mut s), vec!["object.move"; 20], "the moves took the place of the rectangle");
+    s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
+
+    assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes);
+}
+
+/// Once its group is closed, an old entry gives up its take-back info with the next command.
+#[test]
+fn a_closed_undo_group_lets_go_of_old_take_back_info() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    let first = s.journal.len();
+    for _ in 0..journal::Journal::MIN_ENTRIES + 10 {
+        s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    }
+    assert!(s.journal.take_live(first).is_some_and(|live| live.recorded.id.is_some()), "the open group can cancel its first entry");
+    s.end_undo_scope(scope, false);
+    s.execute("object.move", &json!({ "dx": 1, "dy": 0 })).unwrap();
+    assert_eq!(s.journal.take_live(first + 1), None);
+    assert!(s.journal.take_live(s.journal.len() - 1).is_some_and(|live| live.recorded.id.is_some()), "the newest entry keeps its own");
+}
+
+/// Adds a 40 pt square at `(x, y)` with an SVG filter on it, and leaves it selected.
+fn filtered_square(s: &mut Session, x: f64, y: f64) -> NodeId {
+    let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+    let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+    s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+    NodeId(id)
+}
+
+/// The origin of the SVG filter on `id`.
+fn filter_origin(s: &Session, id: NodeId) -> [f64; 2] {
+    let origin = &s.doc().unwrap().doc.node(id).unwrap().appearance.effects[0].params["origin"];
+    [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+}
+
+/// An edit of an SVG filter's origin plays back at the same place of the selected object, whether the
+/// command ran alone, in a batch or in a preview.
+#[test]
+fn an_edited_svg_filter_origin_plays_back_on_the_selection() {
+    let edit = json!({ "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+    let batch = json!({ "commands": [{ "command": "effect.setParams", "params": edit.clone() }] });
+    for (way, command) in [("alone", "effect.setParams"), ("batch", "command.batch"), ("preview", "command.batch")] {
+        let mut s = session_with_doc();
+        let first = filtered_square(&mut s, 10.0, 20.0);
+        match way {
+            "alone" => {
+                s.execute(command, &edit).unwrap();
+            }
+            "batch" => {
+                s.execute(command, &batch).unwrap();
+            }
+            _ => {
+                s.begin_interaction("Effect Options").unwrap();
+                s.preview(command, &batch).unwrap();
+                s.commit_interaction().unwrap();
+            }
+        }
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}");
+        let entry = entry_id(&mut s, command);
+        let second = filtered_square(&mut s, 110.0, 70.0);
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 80.0).abs() < 1e-6, "{way}: 5 pt and 10 pt from the corner, not [{x}, {y}]");
+        assert_eq!(filter_origin(&s, first), [15.0, 30.0], "{way}: the recorded object is left as it is");
+    }
+}
+
+/// A previewed or executed batch that moves a filter's origin and then selects other art records the origin
+/// for the object that had the filter.
+#[test]
+fn a_batch_that_selects_other_art_records_the_origin_of_the_first_selection() {
+    for previewed in [false, true] {
+        let mut s = session_with_doc();
+        let other = filtered_square(&mut s, 200.0, 150.0);
+        filtered_square(&mut s, 10.0, 20.0);
+        let edit = json!({ "command": "effect.setParams", "params": { "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } } });
+        let batch = json!({ "commands": [edit, { "command": "select.set", "params": { "ids": [other.0] } }] });
+        if previewed {
+            s.begin_interaction("Effect Options").unwrap();
+            s.preview("command.batch", &batch).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("command.batch", &batch).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [other], "previewed: {previewed}");
+        let live = list(&mut s);
+        let recorded = live["nodes"].as_array().unwrap().last().unwrap();
+        let params = &recorded["params"]["commands"][0]["params"]["params"];
+        // 5 pt and 10 pt from the corner of a square of 40 pt.
+        assert_eq!(params, &json!({ "originRel": [-0.375, -0.25, 0.0, 0.0] }), "previewed: {previewed}");
+    }
+}
+
+/// What a batch previewed on one object noted of a filter's origin is not used for a later edit of another
+/// object with the same params, whether that preview was canceled or committed.
+#[test]
+fn a_filter_origin_is_not_recorded_from_an_earlier_preview() {
+    let edit = json!({ "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+    let batch = json!({ "commands": [{ "command": "effect.setParams", "params": edit.clone() }] });
+    for earlier in ["none", "canceled", "committed"] {
+        for previewed in [false, true] {
+            let mut s = session_with_doc();
+            let second = filtered_square(&mut s, 110.0, 70.0);
+            filtered_square(&mut s, 10.0, 20.0);
+            if earlier != "none" {
+                s.begin_interaction("Effect Options").unwrap();
+                s.preview("command.batch", &batch).unwrap();
+                if earlier == "canceled" {
+                    s.cancel_interaction().unwrap();
+                } else {
+                    s.commit_interaction().unwrap();
+                }
+            }
+            s.execute("select.set", &json!({ "ids": [second.0] })).unwrap();
+            s.begin_interaction("Effect Options").unwrap();
+            if previewed {
+                s.preview("effect.setParams", &edit).unwrap();
+            } else {
+                s.execute("effect.setParams", &edit).unwrap();
+            }
+            s.execute("effect.duplicate", &json!({ "index": 0, "item": null })).unwrap();
+            s.commit_interaction().unwrap();
+            let live = list(&mut s);
+            let recorded = live["nodes"].as_array().unwrap().last().unwrap();
+            let edited = &recorded["params"]["commands"][0];
+            assert_eq!(edited["command"], "effect.setParams", "{earlier}, previewed: {previewed}");
+            // 95 pt left of the corner of a square of 40 pt, and 40 pt above it.
+            assert_eq!(edited["params"]["params"], json!({ "originRel": [-2.875, -1.5, 0.0, 0.0] }), "{earlier}, previewed: {previewed}");
+        }
+    }
+}
+
+/// The origin of a filter on a horizontal line, whose box has no height, keeps its distance from the
+/// line, and Use Preview Bounds does not change where the origin plays back.
+#[test]
+fn an_svg_filter_origin_off_a_line_plays_back_at_the_same_distance() {
+    for preview_bounds in [false, true] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        let xml = r##"<filter id="Red"><feFlood flood-color="#ff0000"/></filter>"##;
+        let mut line = |x: f64, y: f64| {
+            let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({ "ids": [id], "effect": "svg.filter", "item": null, "params": { "xml": xml } })).unwrap();
+            NodeId(id)
+        };
+        let (first, second) = (line(10.0, 50.0), line(110.0, 90.0));
+        let edit = json!({ "ids": [first.0], "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } });
+        s.execute("effect.setParams", &edit).unwrap();
+        let entry = entry_id(&mut s, "effect.setParams");
+        s.execute("select.set", &json!({ "ids": [second.0] })).unwrap();
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        let [x, y] = filter_origin(&s, second);
+        assert!((x - 115.0).abs() < 1e-6 && (y - 70.0).abs() < 1e-6, "20 pt above the line, not [{x}, {y}] ({preview_bounds})");
+    }
+}
+
+/// How far each edge of the bounds of `second` (left, top, right, bottom) is from that of `first`, to a
+/// millionth of a point.
+fn edges_apart(s: &Session, first: NodeId, second: NodeId) -> [f64; 4] {
+    let doc = &s.doc().unwrap().doc;
+    let [a, b] = [first, second].map(|id| doc.bounds_of(&[id], false).unwrap());
+    [b.x0 - a.x0, b.y0 - a.y0, b.x1 - a.x1, b.y1 - a.y1].map(|apart| (apart * 1e6).round() / 1e6)
+}
+
+/// A transform of a horizontal line about a point above it plays back about the point at the same
+/// distance above another line, also with Use Preview Bounds on and another stroke weight.
+#[test]
+fn a_transform_about_a_point_beside_a_line_plays_back_at_the_same_distance() {
+    let turned = (craft_geom::Affine::translate((30.0, 30.0)) * craft_geom::rotate_deg(-90.0) * craft_geom::Affine::translate((-30.0, -30.0)))
+        .as_coeffs()
+        .to_vec();
+    let transforms = [
+        ("object.rotate", json!({ "angle": 90, "origin": [30, 30] }), "object.rotate"),
+        ("object.scale", json!({ "sx": 100, "sy": 200, "origin": [30, 30] }), "object.scale"),
+        ("object.reflect", json!({ "axis": "horizontal", "origin": [30, 30] }), "object.reflect"),
+        ("object.shear", json!({ "angle": 45, "axis": "horizontal", "origin": [30, 30] }), "object.shear"),
+        ("object.transform", json!({ "matrix": turned }), "object.rotate"),
+        ("object.transform", json!({ "matrix": [1, 0, 0, 2, 0, -30] }), "object.transform"),
+    ];
+    for preview_bounds in [false, true] {
+        for (command, params, recorded) in &transforms {
+            let mut s = session_with_doc();
+            s.prefs.use_preview_bounds = preview_bounds;
+            let line = |s: &mut Session, x: f64, y: f64| {
+                let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+                s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+                NodeId(id)
+            };
+            let first = line(&mut s, 10.0, 50.0);
+            s.execute(command, params).unwrap();
+            let entry = entry_id(&mut s, recorded);
+            let second = line(&mut s, 110.0, 90.0);
+            s.execute("stroke.set", &json!({ "weight": 6 })).unwrap();
+            s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+            assert_eq!(edges_apart(&s, first, second), [100.0, 40.0, 100.0, 40.0], "{command} {params} ({preview_bounds})");
+        }
+    }
+}
+
+/// A scale about a horizontal line itself plays back about the other line with Use Preview Bounds on, also
+/// when an effect draws the lines elsewhere.
+#[test]
+fn a_transform_about_a_line_drawn_elsewhere_plays_back_about_the_line() {
+    let mut s = session_with_doc();
+    s.prefs.use_preview_bounds = true;
+    let line = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.line", &json!({ "x1": x, "y1": y, "x2": x + 40.0, "y2": y })).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        s.execute("effect.apply", &json!({ "effect": "distort.transform", "item": null, "params": { "moveV": 100 } })).unwrap();
+        NodeId(id)
+    };
+    let first = line(&mut s, 10.0, 50.0);
+    s.execute("object.transform", &json!({ "matrix": [2, 0, 0, 2, -30, -50] })).unwrap();
+    let entry = entry_id(&mut s, "object.transform");
+    let second = line(&mut s, 110.0, 90.0);
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert_eq!(edges_apart(&s, first, second), [100.0, 40.0, 100.0, 40.0]);
+}
+
+/// Runs the two `steps` as one entry: a direct batch, a committed preview of a batch, or a preview of the
+/// first step with the second one run inside it. Recording is on when a preview is committed.
+fn run_as_one_entry(s: &mut Session, way: &str, steps: &[Value; 2]) {
+    if way == "batch" {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+        return;
+    }
+    s.begin_interaction("Edit").unwrap();
+    if way == "preview" {
+        s.preview("command.batch", &json!({ "commands": steps })).unwrap();
+    } else {
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview(steps[0]["command"].as_str().unwrap(), &steps[0]["params"]).unwrap();
+        s.execute(steps[1]["command"].as_str().unwrap(), &steps[1]["params"]).unwrap();
+    }
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
+    s.commit_interaction().unwrap();
+}
+
+/// A filter origin set in one entry with a move plays back at the same place of the selected object,
+/// whichever comes first.
+#[test]
+fn a_filter_origin_set_beside_a_move_plays_back_on_the_selection() {
+    let moved = json!({ "command": "object.move", "params": { "dx": 20, "dy": 5 } });
+    let edited = json!({ "command": "effect.setParams", "params": { "index": 0, "item": null, "params": { "origin": [35.0, 40.0] } } });
+    for way in ["batch", "preview", "command in a preview"] {
+        for steps in [[moved.clone(), edited.clone()], [edited.clone(), moved.clone()]] {
+            let mut s = session_with_doc();
+            let first = filtered_square(&mut s, 10.0, 20.0);
+            run_as_one_entry(&mut s, way, &steps);
+            let [x, y] = filter_origin(&s, first);
+            let entry = entry_id(&mut s, "command.batch");
+            let second = filtered_square(&mut s, 110.0, 70.0);
+            s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+            let [played_x, played_y] = filter_origin(&s, second);
+            let off = (played_x - x - 100.0).abs().max((played_y - y - 50.0).abs());
+            assert!(off < 1e-6, "{way}, {} first: [{played_x}, {played_y}] from [{x}, {y}]", steps[0]["command"]);
+            assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}");
+        }
+    }
+}
+
+/// Two transforms in one entry each play back about their own corner of the selected object, also when
+/// recording was paused while they were previewed.
+#[test]
+fn two_transforms_in_one_entry_each_keep_their_pivot() {
+    let steps = [
+        json!({ "command": "object.scale", "params": { "sx": 200, "sy": 100, "origin": [10, 20] } }),
+        json!({ "command": "object.rotate", "params": { "angle": 90, "origin": [50, 60] } }),
+    ];
+    for (way, paused) in [("batch", false), ("preview", false), ("command in a preview", false), ("preview", true), ("command in a preview", true)] {
+        let mut s = session_with_doc();
+        let square = |s: &mut Session, x: f64, y: f64| {
+            let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+            NodeId(id)
+        };
+        let first = square(&mut s, 10.0, 20.0);
+        s.execute("actionStudio.setRecording", &json!({ "paused": paused })).unwrap();
+        run_as_one_entry(&mut s, way, &steps);
+        let entry = entry_id(&mut s, "command.batch");
+        let second = square(&mut s, 110.0, 70.0);
+        s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+        assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0], "{way}, paused: {paused}");
+    }
+}
+
+/// Transforms that run beside a preview of character settings for new type keep their pivots when the
+/// settings are taken back, which leaves the transforms alone in the entry.
+#[test]
+fn transforms_beside_a_preview_that_is_taken_back_keep_their_pivots() {
+    let mut s = session_with_doc();
+    let square = |s: &mut Session, x: f64, y: f64| {
+        let id = s.execute("shape.rectangle", &json!({ "x": x, "y": y, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+        NodeId(id)
+    };
+    let first = square(&mut s, 10.0, 20.0);
+    let start = crate::interaction::NewTypeStart::of(s.doc().unwrap(), None);
+    s.begin_interaction("Edit").unwrap();
+    s.preview("text.newTypeStyle", &json!({ "tracking": 50 })).unwrap();
+    s.execute("object.scale", &json!({ "sx": 200, "sy": 100, "origin": [10, 20] })).unwrap();
+    s.execute("object.rotate", &json!({ "angle": 90, "origin": [50, 60] })).unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().cancel_new_type(&start);
+    s.commit_interaction().unwrap();
+    let entry = entry_id(&mut s, "command.batch");
+    let second = square(&mut s, 110.0, 70.0);
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert_eq!(edges_apart(&s, first, second), [100.0, 50.0, 100.0, 50.0]);
+}
+
+/// An origin that an earlier version saved in two numbers is relative to the box with the stroke while Use Preview
+/// Bounds is on, as it was there. A new one has four numbers, relative to the path alone.
+#[test]
+fn a_saved_svg_filter_origin_of_two_numbers_keeps_its_box() {
+    let recorded = json!([-0.5, -0.5, 0.0, 0.0]);
+    for (preview_bounds, saved, expected) in [
+        (false, json!([-0.5, -0.5]), [10.0, 20.0]),
+        (true, json!([-0.5, -0.5]), [5.0, 15.0]),
+        (false, recorded.clone(), [10.0, 20.0]),
+        (true, recorded.clone(), [10.0, 20.0]),
+    ] {
+        let mut s = session_with_doc();
+        s.prefs.use_preview_bounds = preview_bounds;
+        s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 40, "height": 40 })).unwrap();
+        s.execute("paint.setStroke", &json!({ "color": "#000000" })).unwrap();
+        s.execute("stroke.set", &json!({ "weight": 10 })).unwrap();
+        let mut step = json!({ "effect": "svg.filter", "params": { "originRel": saved } });
+        crate::cmd::actionstudio::resolve_effect_origin(&s, &mut step);
+        let origin = step["params"]["origin"].as_array().unwrap();
+        let [x, y] = [0, 1].map(|i| origin[i].as_f64().unwrap());
+        let near = (x - expected[0]).abs() < 1e-6 && (y - expected[1]).abs() < 1e-6;
+        assert!(near, "{saved} with Use Preview Bounds {preview_bounds}: [{x}, {y}]");
+        let given = json!({ "params": { "origin": [10.0, 20.0] } });
+        let place = crate::cmd::actionstudio::take_origin(&mut s, "effect.setParams", &given);
+        let (_, new) = crate::cmd::actionstudio::recorded_step("effect.setParams", &given, place);
+        assert_eq!(new["params"], json!({ "originRel": recorded }), "Use Preview Bounds {preview_bounds}");
+    }
+}
+
+/// Two edits in one undo step that set different parameters of an effect both stay in the list, and a
+/// later value of the same parameter takes the place of the earlier one.
+#[test]
+fn undo_scope_keeps_edits_to_different_effect_parameters() {
+    let mut s = session_with_doc();
+    filtered_square(&mut s, 10.0, 20.0);
+    let before = commands(&mut s).len();
+    let scope = s.begin_undo_scope().unwrap();
+    for params in [json!({ "scale": 2.0 }), json!({ "origin": [15.0, 30.0] }), json!({ "origin": [20.0, 40.0] })] {
+        s.execute("effect.setParams", &json!({ "index": 0, "item": null, "params": params })).unwrap();
+    }
+    s.end_undo_scope(scope, false);
+    assert_eq!(commands(&mut s)[before..], ["effect.setParams", "effect.setParams"]);
+
+    let entries: Vec<_> = s.active().unwrap().action_studio.nodes[before..].iter().map(LiveNode::id).collect();
+    let second = filtered_square(&mut s, 110.0, 70.0);
+    for id in entries {
+        s.execute("actionStudio.play", &json!({ "id": id })).unwrap();
+    }
+    let params = &s.doc().unwrap().doc.node(second).unwrap().appearance.effects[0].params;
+    assert_eq!(params["scale"], json!(2.0));
+    let [x, y] = filter_origin(&s, second);
+    assert!((x - 120.0).abs() < 1e-6 && (y - 90.0).abs() < 1e-6, "the last origin, not [{x}, {y}]");
+}
+
 #[test]
 fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
     let mut s = session_with_doc();
@@ -860,6 +1265,69 @@ fn drawings_are_recorded_selecting_their_art() {
     ] {
         assert_eq!(crate::cmd::actionstudio::selecting_new_art(command, params), (recorded_command, recorded));
     }
+}
+
+/// A selection restored before drawing stays for Draw Behind, and a restoration after drawing goes.
+#[test]
+fn recorded_drawings_keep_the_selection_restored_before_drawing() {
+    let anchor = json!({ "command": "path.insertAnchor", "params": { "id": 3, "segment": 0, "t": 0.5 } });
+    let before = json!({ "command": "select.set", "params": { "ids": [7] }, "restoredSelection": true });
+    let after = json!({ "command": "select.set", "params": { "ids": [8] }, "restoredSelection": true });
+    let points = [[0, 0], [20, 0], [10, 10]];
+    let circle = json!({ "command": "shape.circleThroughPoints", "params": { "points": points, "select": false } });
+    let drawn = json!({ "command": "shape.circleThroughPoints", "params": { "points": points } });
+    let stroke = json!({ "command": "path.blob", "params": { "points": [[0, 0], [20, 0]] } });
+    let batch = |commands: Vec<Value>| json!({ "commands": commands });
+    let record = |steps| crate::cmd::actionstudio::selecting_new_art("command.batch", batch(steps));
+    for (draw, recorded) in [
+        (circle.clone(), drawn.clone()),
+        (json!({ "command": "perspective.draw", "params": circle }), json!({ "command": "perspective.draw", "params": drawn })),
+        (stroke.clone(), stroke),
+    ] {
+        assert_eq!(
+            record(vec![anchor.clone(), before.clone(), draw, after.clone()]),
+            ("command.batch", batch(vec![anchor.clone(), before.clone(), recorded]))
+        );
+    }
+    assert_eq!(record(vec![anchor.clone(), before, after]), ("command.batch", batch(vec![anchor])));
+}
+
+#[test]
+fn played_tangent_circle_with_added_points_draws_behind_and_selects_its_circle() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = session_with_doc();
+    let mut line = |y| {
+        let p = json!({ "anchors": [{ "x": 25, "y": y }, { "x": 175, "y": y }] });
+        NodeId(s.execute("path.create", &p).unwrap()["id"].as_u64().unwrap())
+    };
+    let (first, second, other) = (line(50), line(90), line(150));
+    s.execute("select.set", &json!({ "ids": [other.0] })).unwrap();
+    s.execute("view.drawMode", &json!({ "mode": "behind" })).unwrap();
+    s.execute("prefs.set", &json!({ "key": "selectNewlyDrawnObjects", "value": false })).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    for (x, y) in [(60.0, 50.0), (100.0, 90.0)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+    }
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.objects, [other]);
+    let entry = entry_id(&mut s, "command.batch");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+
+    let st = s.doc().unwrap();
+    for id in [first, second] {
+        assert_eq!(st.doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+    }
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert!(![first, second, other].contains(&circle));
+    let (circle_parent, circle_index, _) = st.doc.position(circle).unwrap();
+    let (other_parent, other_index, _) = st.doc.position(other).unwrap();
+    assert_eq!((circle_parent, circle_index + 1), (other_parent, other_index));
 }
 
 /// A drawing command run directly keeps its `select: false` and `keepSelected: false`, with Select
@@ -919,6 +1387,26 @@ fn undo_scope_does_not_coalesce_edits_to_different_objects() {
     s.execute("object.setProps", &json!({ "ids": [b], "opacity": 20.0 })).unwrap();
     s.end_undo_scope(scope, false);
     assert_eq!(commands(&mut s).len(), before + 2, "edits to different ids stay separate entries");
+}
+
+/// Two fills of different mesh points in one undo scope are two entries, and a second fill of the same point replaces
+/// the first.
+#[test]
+fn fills_of_different_mesh_points_in_one_undo_scope_are_two_steps() {
+    let mut s = session_with_doc();
+    let m = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({ "rows": 1, "cols": 1 })).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    for (second, colors, entries) in [(2, ["#0000ff", "#00ff00"], 2), (1, ["#ff00ff", "#ffff00"], 1)] {
+        let before = commands(&mut s).len();
+        let scope = s.begin_undo_scope().unwrap();
+        for (index, color) in [1, second].into_iter().zip(colors) {
+            s.set_tool_option("meshPoints", &json!([{ "id": m, "index": index }]));
+            s.execute("paint.setFill", &json!({ "color": color })).unwrap();
+        }
+        s.end_undo_scope(scope, false);
+        assert_eq!(commands(&mut s).len(), before + entries, "points 1 and {second}");
+    }
 }
 
 #[test]

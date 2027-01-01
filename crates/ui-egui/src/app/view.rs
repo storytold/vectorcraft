@@ -21,6 +21,7 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;
     options.flick_panning = false;
+    options.grabbing_hand = true;
     options
 }
 
@@ -46,9 +47,10 @@ pub(crate) fn fits_window(command: ViewCommands) -> Option<bool> {
 /// - Uses the full document bounds (`art_bounds` union artboards) whenever they fit inside the
 ///   viewport at `scheme`'s minimum zoom (so off-area art that can fit in the window, e.g. at
 ///   `x = 9,000`, is included).
-/// - Otherwise falls back to [`VectorcraftApp::content_bounds_of`] (artboards + art intersecting
-///   the drawing area, in full), preventing far-away art (e.g. `x = 1,400,000`) from stranding the
-///   view in blank pasteboard.
+/// - Otherwise uses the artboards and the art ([`vectorcraft_doc::Document::on_canvas_art_bounds`])
+///   that meet the drawing area, each in full, so that an artboard or art far away (e.g.
+///   `x = 1,400,000`) does not leave the view on blank pasteboard. With nothing on the drawing area,
+///   the first artboard is shown.
 pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_windows::Win, cv: &mut CanvasView, ppp: f32, scheme: &ZoomScheme) -> bool {
     let margin = craft_geom::Vec2::new(30.0, 30.0);
     let full_rect = app.session.documents().get(win.0).and_then(|st| {
@@ -76,8 +78,7 @@ pub(crate) fn fit_all_in_window(app: &mut VectorcraftApp, win: crate::doc_window
         }
     }
     let bounded = app.session.documents().get(win.0).and_then(|st| {
-        let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), boards).or_else(|| st.doc.artboards.first().map(|a| a.rect))
+        craft_geom::union_opt(st.doc.on_canvas_art_bounds(), st.doc.on_canvas_artboard_bounds()).or_else(|| st.doc.artboards.first().map(|a| a.rect))
     });
     if let Some(rect) = bounded {
         craft::behavior::canvas::zoom::fit_rect(cv, rect, rect.size(), ppp, margin, scheme);
@@ -125,9 +126,15 @@ impl VectorcraftApp {
         // Each source holds a box for every object of its drawing.
         self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
         self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
+        let closed: Vec<u64> = self.view_uids.iter().filter(|u| !uids.contains(u)).copied().collect();
+        self.closed_memory.closed(&closed);
+        for &uid in &closed {
+            self.ui.stroke_panel.forget_document(uid);
+            self.ui.popup_views.forget_document(uid);
+        }
         if let Some(ctx) = &self.ui_ctx {
-            for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
-                panels::layers::forget(ctx, *closed);
+            for uid in closed {
+                panels::layers::forget(ctx, uid);
             }
             panels::layers::retain_open(ctx, uids);
             panels::history::retain_bookmark_thumbnails(ctx, docs);
@@ -503,11 +510,11 @@ impl VectorcraftApp {
             snap_to_point: self.ui.view.snap_to_point,
             snap_to_glyph: self.ui.view.snap_to_glyph,
             corner_widgets: self.ui.view.corner_widgets && self.ui.view.edges,
+            edges: self.ui.view.edges,
             shape_widgets: self.ui.view.shape_widgets,
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             ruler_ticks: crate::canvas::rulers::video_ticks(self, zoom),
-            precise: self.precise_cursors(),
             // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
             // handle.
             theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
@@ -516,7 +523,7 @@ impl VectorcraftApp {
 
     /// Whether the drawing tools show precise cursors: General › Use Precise Cursors is on, or Caps Lock is
     /// (`Session::caps_lock`, which the canvas keeps at the host's state and `view.capsLock` sets). The canvas's pointer
-    /// and the tools' brush tips both follow it.
+    /// follows it.
     pub(crate) fn precise_cursors(&self) -> bool {
         self.session.prefs.use_precise_cursors || self.session.caps_lock
     }
@@ -534,7 +541,9 @@ impl VectorcraftApp {
         if first_reading && self.session.caps_lock_set {
             return;
         }
-        if self.session.caps_lock != on
+        // During an interaction the command runs for the same value too: a preview may have set it, and Cancel
+        // would then put back the state from before the preview over the host's.
+        if (self.session.caps_lock != on || self.session.in_interaction())
             && let Err(err) = self.run("view.capsLock", serde_json::json!({ "on": on }))
         {
             log::error!("Could not update the Caps Lock state: {err}");
@@ -563,6 +572,25 @@ impl VectorcraftApp {
             None => self.session.shown_box(&st.selection.objects),
         };
         self.canvas.selection_box = Some((key, b));
+        b
+    }
+
+    /// The key object that Transform Each can measure a drag of the selection by
+    /// ([`vectorcraft_doc::hit::transform_each_key`]), with its bounding box, whether or not the switch is on.
+    /// The Control bar and the canvas read it every frame: it is measured once per revision.
+    pub(crate) fn key_object_box(&mut self) -> Option<(vectorcraft_doc::NodeId, vectorcraft_doc::OrientedBox)> {
+        let st = self.session.active()?;
+        st.selection.key?;
+        let measure = self.session.bounds_measure();
+        let measured_for = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let key = (measured_for, self.session.prefs.bounding_box_stays_square);
+        if let Some((k, b)) = self.canvas.key_object_box
+            && k == key
+        {
+            return b;
+        }
+        let b = vectorcraft_doc::hit::transform_each_key(&st.doc, &st.selection).and_then(|id| Some((id, self.session.shown_box(&[id])?)));
+        self.canvas.key_object_box = Some((key, b));
         b
     }
 

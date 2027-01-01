@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 
@@ -168,34 +168,143 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold what a clipping path leaves out of its region and a drawing paints: a symbol instance,
+/// or type with more than its letters ([`effects::paints_beside_letters`])?
+pub(crate) fn holds_painted_parts(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::SymbolInstance { .. }) || effects::paints_beside_letters(c));
+    holds
+}
+
+/// Does `n` hold type that its effects or perspective draw as outlines ([`effects::outlines_type`])?
+pub(crate) fn holds_outlined_type(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::Text(_)) && effects::outlines_type(c));
+    holds
+}
+
+/// Has `n` a visible Rasterize effect of its own on white? Guides draw without their effects.
+pub(crate) fn rasterizes_on_white(n: &Node) -> bool {
+    if n.is_guide() {
+        return false;
+    }
+    makes_white_image(&n.appearance.effects)
+}
+
+/// Is there a visible Rasterize effect on white in `list`?
+pub(crate) fn makes_white_image(list: &[vectorcraft_doc::Effect]) -> bool {
+    let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
+    list.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
+}
+
+/// Does a fill or stroke of `n` draw with a visible Rasterize effect on white of its own? Guides draw
+/// without their effects.
+pub(crate) fn rasterizes_row_on_white(n: &Node) -> bool {
+    !n.is_guide() && n.appearance.items.iter().any(|i| makes_white_image(i.effects()) && effects::draws(i))
+}
+
+/// Is an object in `n`, at any depth, drawn as an image on white ([`rasterizes_on_white`]), or a fill or
+/// stroke of `n` or of such an object ([`rasterizes_row_on_white`])?
+pub(crate) fn holds_white_image(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || (!std::ptr::eq(c, n) && rasterizes_on_white(c)) || rasterizes_row_on_white(c));
+    holds
+}
+
+/// Can the raster effects around `n` have another outline than a clipping path's: with parts beside its
+/// letters and paths ([`holds_painted_parts`]), or with images on white or in other places
+/// ([`holds_white_image`], [`holds_outlined_type`])?
+pub(crate) fn paints_past_clip(n: &Node) -> bool {
+    holds_painted_parts(n) || holds_outlined_type(n) || holds_white_image(n)
+}
+
+/// Does `n` hold type, also in the art of the symbols that its instances show?
+pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bool {
+    fn look(n: &Node, names: &mut Vec<String>) -> bool {
+        let mut type_in = false;
+        n.walk(&mut |c| match &c.kind {
+            NodeKind::Text(_) => type_in = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+            _ => {}
+        });
+        type_in
+    }
+    let mut names = vec![];
+    if look(n, &mut names) {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(name) = names.pop() {
+        let art = if seen.contains(&name) { None } else { symbols.symbol(&name).map(|s| &s.art) };
+        if art.is_some_and(|art| look(art, &mut names)) {
+            return true;
+        }
+        seen.insert(name);
+    }
+    false
+}
+
+/// Does `n` hold art that effect and export measurements measure otherwise than viewport bounds do: a
+/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance, a placed document or a Shaper group,
+/// whose original shapes paint nothing?
+pub(crate) fn holds_output_art(n: &Node) -> bool {
+    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n) || holds_shaper(n)
+}
+
+/// Does `n` hold a Shaper group?
+fn holds_shaper(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= c.extras().shaper.is_some());
+    holds
+}
+
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
 pub(crate) fn holds_brush(n: &Node) -> bool {
-    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
     let mut holds = false;
-    n.walk(&mut |c| {
-        holds = holds
-            || brushed(&c.appearance)
-            || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed))
-            || effects::has_painted_effects(c);
-    });
+    n.walk(&mut |c| holds = holds || has_own_brush(c));
     holds
 }
 
+/// [`holds_brush`] of `n` alone, without the objects in it.
+pub(crate) fn has_own_brush(n: &Node) -> bool {
+    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    brushed(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed)) || effects::has_painted_effects(n)
+}
+
 /// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
-/// ([`holds_instance`]), or type with an inline graphic, whose art can hold type that paints past
-/// the graphic?
+/// ([`holds_instance`]), type with an inline graphic, whose art can hold type that paints past
+/// the graphic, a 3D effect that maps symbols onto its faces ([`crate::live::mapped_symbols`]),
+/// whose art can be all that the effect draws, or a Repeat whose number of copies depends on symbol
+/// art ([`counts_masked_instance`])?
 pub(crate) fn measures_symbol_art(n: &Node) -> bool {
     let mut measures = false;
     n.walk(&mut |c| {
-        measures |= match &c.kind {
-            NodeKind::SymbolInstance { .. } => true,
-            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-            _ => false,
-        }
+        measures = measures
+            || match &c.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            }
+            || !crate::live::mapped_symbols(c).is_empty();
     });
-    measures
+    measures || counts_masked_instance(n, false, &mut HashSet::new())
+}
+
+/// Does a Repeat in `n` copy an object with an enabled opacity mask that holds a symbol instance? A Repeat
+/// makes fewer copies when the art of that symbol makes many. `repeated` is whether `n` is in a Repeat, and
+/// `seen` holds the mask art that is searched already.
+fn counts_masked_instance(n: &Node, repeated: bool, seen: &mut HashSet<*const Node>) -> bool {
+    if repeated
+        && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+        && seen.insert(Arc::as_ptr(&mask.art))
+        && (holds_instance(&mask.art) || counts_masked_instance(&mask.art, true, seen))
+    {
+        return true;
+    }
+    let inside = repeated || matches!(n.kind, NodeKind::Repeat(_));
+    n.children().into_iter().flatten().any(|c| counts_masked_instance(c, inside, seen))
 }
 
 /// Does `n` hold an object that is measured by art the document keeps elsewhere: symbol art
@@ -212,7 +321,7 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
 }
 
 /// [`left_out`] for `a` in a copy of a Repeat, whose ids are not those of the objects it copies.
-fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
+pub(crate) fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
     !a.visible || a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a)
 }
 
@@ -348,10 +457,15 @@ pub(crate) fn repaints_symbol(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) && (n.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::repaints(n))
 }
 
-/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]).
+/// The 3D effects that the art made from an object can hold ([`HeldThreeD::of`]). A symbol instance
+/// that mixes its paints with those of its symbol
+/// ([`vectorcraft_doc::symbol_overrides::mixes_paints`]) counts as one, and so does a blend whose
+/// steps can stain an instance in part ([`vectorcraft_doc::symbol_overrides::blends_a_stain`]): their
+/// art too is made in its own colors and separated afterward.
 #[derive(Default)]
 pub(crate) struct HeldThreeD {
-    /// Whether the object, an object in it, or the type path of type in it has a 3D effect.
+    /// Whether the object, an object in it, or the type path of type in it has a 3D effect, or an
+    /// instance, also as a step of a blend, mixes its paints with those of its symbol.
     effect: bool,
     /// The names of the symbols that instances and inline graphics in it show.
     symbols: Vec<String>,
@@ -366,7 +480,8 @@ impl HeldThreeD {
     pub(crate) fn of(n: &Node) -> Self {
         let mut held = Self::default();
         n.walk(&mut |c| {
-            held.effect |= has_three_d(c) || type_path_has_three_d(c);
+            use vectorcraft_doc::symbol_overrides::{blends_a_stain, mixes_paints};
+            held.effect = held.effect || has_three_d(c) || type_path_has_three_d(c) || mixes_paints(c) || blends_a_stain(c);
             match &c.kind {
                 NodeKind::SymbolInstance { symbol, .. } => held.symbols.push(symbol.clone()),
                 NodeKind::Text(t) => held.symbols.extend(t.runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.clone()))),

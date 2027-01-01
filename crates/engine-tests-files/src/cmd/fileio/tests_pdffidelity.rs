@@ -227,7 +227,7 @@ fn exports_that_draw_type_in_a_missing_font_say_it_is_the_fallback_font() {
 /// A page in a font the file carries that no machine has (`Zyxwvu-Serif`: a
 /// simple TrueType font in WinAnsiEncoding, its program the bundled Source Serif 4's).
 fn carried_font_pdf(content: &str, height: f64) -> Vec<u8> {
-    let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let data = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
     let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let widths: Vec<String> =
         (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();
@@ -553,7 +553,7 @@ fn placed_carried_fonts_survive_break_link_and_older_version_save() {
 
 /// Glyphs `a`, `b`, `a` in an unavailable carried font, all named `a` by ToUnicode.
 fn two_glyphs_for_one_character_pdf(content: &str) -> Vec<u8> {
-    let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let data = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
     let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let widths: Vec<String> =
         (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();

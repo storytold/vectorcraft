@@ -8,6 +8,7 @@ mod alternate;
 mod arearesize;
 mod bitmapglyphs;
 mod blend;
+mod brushartfx;
 mod changed;
 mod charstroke;
 mod clip;
@@ -37,6 +38,8 @@ mod meshwarp;
 mod movedstroke;
 mod objectfx;
 mod outlinetype;
+mod overprintblend;
+mod overprintbrush;
 mod paintedbrush;
 mod paintedlook;
 pub(crate) mod placed_document;
@@ -82,6 +85,20 @@ fn in_own_process(name: &str) -> bool {
         String::from_utf8_lossy(&output.stderr),
     );
     false
+}
+
+/// Gives `layer` a Pathfinder Add effect as its only effect, over more squares on top of each other
+/// than the effect takes in. The effect then keeps every member as it is, and a clipping layer draws
+/// them without its clip. The squares paint nothing and lie at the top left corner of the page.
+pub(crate) fn add_past_its_budget(layer: &mut Node) {
+    let blank = Appearance::basic(Paint::None, Paint::None, 0.0);
+    let square = |i: u64| Arc::new(Node::path(NodeId(1_000_000 + i), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), blank.clone()));
+    layer.children_mut().unwrap().extend((0..200).map(square));
+    layer.appearance.effects = vec![vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true }];
+    let kept = crate::effects::pathfinder_children(None, layer, None).unwrap();
+    let members = layer.children().unwrap();
+    assert_eq!(kept.len(), members.len());
+    assert!(Arc::ptr_eq(&kept[0], &members[0]), "the effect keeps the members past its budget");
 }
 
 fn rect_node(d: &mut Document, r: Rect, fill: Paint, stroke: Paint, w: f64) -> Node {

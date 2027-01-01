@@ -35,12 +35,15 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 
 mod actual_text;
 mod actual_text_parts;
+mod apart;
+mod brackets;
 mod builder;
 mod cid;
 mod cover;
 mod device;
 mod entry;
 mod layer_clips;
+mod note_kind;
 mod overlap;
 mod reshaped;
 mod state;
@@ -48,13 +51,17 @@ mod stretched;
 mod turns;
 mod type3_size;
 
+#[cfg(test)]
+pub(crate) use apart::TEST_MAX_WORK;
+pub(crate) use brackets::{type_pairs, type_unpaired};
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
 #[cfg(test)]
 pub(crate) use entry::{
-    CLIPS_LEFT_OUT, GROUP_SHOWS_BELOW, HIDDEN_ART_MOVED, MASK_HIDES_BELOW, MASKS_SHOW_BELOW, SPAN_LETTERS_SHOW_BELOW, TEST_MAX_OBJECTS,
-    TOO_MANY_OBJECTS, VISIBILITY_READS, WITHHELD_ART_PRINTS, import_with_reader_options, read,
+    CLIPS_LEFT_OUT, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, HIDDEN_ART_MOVED, MASK_HIDES_BELOW, MASKS_SHOW_BELOW, SPAN_LETTERS_SHOW_BELOW,
+    SPAN_STROKES_OVER_FILLS, SPAN_TEXT_ON_FIRST_LINES, TEST_MAX_OBJECTS, TOO_MANY_OBJECTS, TYPE_STROKES_SHOW_FILLS, VISIBILITY_READS,
+    WITHHELD_ART_PRINTS, import_with_reader_options, read,
 };
 pub use entry::{
     CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
@@ -64,6 +71,7 @@ pub use entry::{
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
+pub use note_kind::is_loss;
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
 #[cfg(test)]
 pub(crate) use turns::TEST_MAX_COMPARISONS;

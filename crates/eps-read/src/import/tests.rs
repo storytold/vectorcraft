@@ -1195,24 +1195,34 @@ fn device_settings_are_accepted_and_change_nothing() {
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
 
-/// Check that `body` draws one square, blue: it sets blue when what it checks holds, else red.
 /// `warnings` without the notes naming fonts that aren't available: which those are depends on the
 /// fonts installed where the tests run, not on the program.
 pub(super) fn program_warnings(warnings: &[String]) -> Vec<&String> {
     warnings.iter().filter(|w| !vectorcraft_text::UnavailableFonts::is_note(w)).collect()
 }
 
+/// Check that `body` draws one square, blue, without warnings: it sets blue when what it checks holds, else red.
 fn blue(body: &str) {
+    blue_warned(body, &[]);
+}
+
+/// [`blue`] for a `body` that gives the warnings `warnings`.
+fn blue_warned(body: &str, warnings: &[&str]) {
     let r = read(&format!("{body} 10 10 80 80 rectfill"));
     let o = objects(&r.document);
     assert_eq!(o.len(), 1, "{body}: {:?}", r.warnings);
     assert_eq!(fill(&o[0]), Some(&Paint::solid(Color::rgb(0.0, 0.0, 1.0))), "{body}");
-    assert!(program_warnings(&r.warnings).is_empty(), "{body}: {:?}", r.warnings);
+    assert_eq!(program_warnings(&r.warnings), warnings, "{body}");
 }
 
-/// Check that PostScript `cond` leaves `true`.
+/// Check that PostScript `cond` leaves `true`, without warnings.
 pub(super) fn check(cond: &str) {
-    blue(&format!("{cond} {{ 0 0 1 setrgbcolor }} {{ 1 0 0 setrgbcolor }} ifelse"));
+    check_warned(cond, &[]);
+}
+
+/// Check that PostScript `cond` leaves `true` and gives the warnings `warnings`.
+pub(super) fn check_warned(cond: &str, warnings: &[&str]) {
+    blue_warned(&format!("{cond} {{ 0 0 1 setrgbcolor }} {{ 1 0 0 setrgbcolor }} ifelse"), warnings);
 }
 
 /// #3547: a line before counted metadata ends in CR/LF. Leaving LF unread shifts the
@@ -2211,6 +2221,28 @@ fn stored_graphics_states_use_up_the_memory_budget() {
 fn bitshift_by_the_most_negative_integer_does_not_panic() {
     let r = read("0 0 10 10 rectfill 1 -9223372036854775808 bitshift pop -1 -9223372036854775808 bitshift pop");
     assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+}
+
+/// PostScript `bitshift` performs a logical (zero-filling) shift and yields 0 when the magnitude
+/// meets or exceeds the integer width (PLRM 3rd ed., p. 534).
+#[test]
+fn bitshift_is_logical_and_zeroes_out_of_range_shifts() {
+    let cases = [
+        ("7 3 bitshift 56 eq", "left shift"),
+        ("142 -3 bitshift 17 eq", "positive right shift"),
+        ("1 0 bitshift 1 eq", "zero shift"),
+        ("-1 -1 bitshift 9223372036854775807 eq", "logical zero-fill right shift on negative value"),
+        ("1 64 bitshift 0 eq", "left shift by width zeroes"),
+        ("-1 64 bitshift 0 eq", "left shift of negative by width zeroes"),
+        ("1 -64 bitshift 0 eq", "right shift by width zeroes"),
+        ("-1 -64 bitshift 0 eq", "right shift of negative by width zeroes"),
+        ("-1 -9223372036854775808 bitshift 0 eq", "right shift by i64::MIN zeroes"),
+        ("1 9223372036854775807 bitshift 0 eq", "left shift by i64::MAX zeroes"),
+    ];
+    for (expr, label) in cases {
+        let r = read(&format!("{expr} {{ 0 0 10 10 rectfill }} if"));
+        assert_eq!(objects(&r.document).len(), 1, "{label}: {expr} ({:?})", r.warnings);
+    }
 }
 
 /// The stops (offset, grey's black ink or red) and the start and end of the linear gradient `n` is

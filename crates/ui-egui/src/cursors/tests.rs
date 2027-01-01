@@ -15,8 +15,9 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            // The tool marks are black; their white halo is not a part of the glyph a click lands on.
-            let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
+            // The tool marks are black, with lighter tints of it over their white halo. The halo alone is not a part
+            // of the glyph a click lands on.
+            let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 128);
             for &c in GLYPHS {
                 let cb::Cursor::Painted(painted @ (PaintedCursor::Tool { .. } | PaintedCursor::Drawn { pointer: None, .. })) = tool_cursor(c) else {
                     continue;
@@ -104,8 +105,31 @@ fn a_brush_tips_mark_fits_the_tip() {
     assert_eq!(marks(Cursor::Eraser, 20.0, 0.1), (false, None), "a flat tip");
     assert_eq!(marks(Cursor::Eraser, 500.0, 0.01), (true, None), "a long flat tip");
     assert_eq!(marks(Cursor::Crosshair, 3.0, 1.0), (true, None), "a tool that aims keeps its cross");
-    assert!(takes_tip(Cursor::PaintbrushClose, false), "a closing stroke keeps its tip");
+    assert!(takes_tip(Cursor::PaintbrushClose), "a closing stroke keeps its tip");
     assert_eq!(marks(Cursor::PaintbrushClose, 20.0, 1.0), (false, Some(CursorBadge::Close)));
+}
+
+/// With precise cursors every tool's tip goes round the plain crosshair: a tip smaller than the crosshair, a flat one and
+/// that of a stroke that would close its path. A tip that is not finite leaves the crosshair.
+#[test]
+fn a_precise_brush_tip_is_the_crosshair_in_its_ring() {
+    use craft::ui::canvas::{CanvasSpace, ToolContext};
+    let view = cb::CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)), Point::ZERO, 1.0);
+    let cx = ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0).with_precise(true)));
+    let cursor = |c, radius, roundness| tip_cursor(c, TipRing { radius, map: craft_geom::Affine::scale_non_uniform(1.0, roundness) }, &cx, &view);
+    for (c, radius, roundness) in
+        [(Cursor::BlobBrush, 3.0, 1.0), (Cursor::Eraser, 20.0, 0.1), (Cursor::Crosshair, 20.0, 1.0), (Cursor::PaintbrushClose, 20.0, 1.0)]
+    {
+        let shown = cursor(c, radius, roundness);
+        let cb::Cursor::Painted(PaintedCursor::Ringed { pointer, rings, tone, .. }) = &shown else { panic!("{c:?}: {shown:?}") };
+        assert_eq!((&**pointer, *tone), (&PaintedCursor::Crosshair, RingTone::BlackOnWhite), "{c:?}");
+        assert_eq!(rings.iter().map(|ring| ring.dashed).collect::<Vec<_>>(), [false], "{c:?}: one solid ring");
+    }
+    assert_eq!(cursor(Cursor::Eraser, f64::NAN, 1.0), PaintedCursor::Crosshair.into(), "a tip that is not finite");
+    // The Paintbrush over a path end it goes on from or joins has a glyph with no room for its tip, and the crosshair has.
+    for c in [Cursor::PenContinue, Cursor::PenJoin] {
+        assert_eq!((takes_tip(c), takes_tip(c.precise())), (false, true), "{c:?}");
+    }
 }
 
 /// The width and height in pixels of what `image` draws.
@@ -125,6 +149,48 @@ fn tool_cursors_are_smaller_than_the_standard_size_at_every_display_scale() {
         }
         let (ours, standard) = (drawn_size(&app_image(Cursor::Crosshair, scale, false)), drawn_size(&app_image(Cursor::Crosshair, scale, true)));
         assert!(ours[0] <= standard[0] && ours[1] <= standard[1], "the crosshair at {scale}: {ours:?} beside {standard:?}");
+    }
+}
+
+/// The pointers that point with a tip at their lower left click there: a drawing whose tip points elsewhere needs
+/// another hotspot.
+#[test]
+fn a_pointer_clicks_at_the_tip_of_its_drawing() {
+    for c in [Cursor::Eyedropper, Cursor::Knife, Cursor::LivePaintBucketEdge] {
+        for scale in DISPLAY_SCALES {
+            let image = app_image(c, scale, false);
+            let [width, hx, hy] = [image.size[0], image.hotspot[0], image.hotspot[1]].map(usize::from);
+            let drawn = || image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(_, px)| px[3] > 0).map(|(i, _)| (i % width, i / width));
+            let left = drawn().map(|(x, _)| x).min().expect("the pointer is drawn");
+            let bottom = drawn().map(|(_, y)| y).max().expect("the pointer is drawn");
+            // The white edge around the drawing reaches past its tip.
+            let room = 3.0 * scale;
+            assert!(
+                hx.abs_diff(left) as f32 <= room && hy.abs_diff(bottom) as f32 <= room,
+                "{c:?} at {scale}: the hotspot ({hx}, {hy}) is away from the lower left corner ({left}, {bottom}) of the drawing"
+            );
+        }
+    }
+}
+
+/// The Live Paint buckets click at the bottom of the drop beside the bucket, which is the lowest ink in the right part
+/// of the drawing.
+#[test]
+fn the_buckets_click_at_the_bottom_of_their_drop() {
+    const PIXELS: f32 = 10.0;
+    let side = (24.0 * PIXELS) as u32;
+    for c in [Cursor::LivePaintBucket, Cursor::LivePaintBucketFace] {
+        let cb::Cursor::Painted(PaintedCursor::Tool { icon, hotspot, .. }) = tool_cursor(c) else { panic!("{c:?} shows its tool's icon") };
+        let name = icon.name();
+        let (_, svg) = crate::icons::APP_ICONS.icons.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} is an app icon"));
+        let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} draws"));
+        let inked = |x: u32, y: u32| image[(x as usize, y as usize)].a() > 128;
+        let right_part = side * 3 / 5..side;
+        let lowest = (0..side).rev().find(|&y| right_part.clone().any(|x| inked(x, y))).unwrap_or_else(|| panic!("{name} has a drop"));
+        let row: Vec<u32> = right_part.filter(|&x| inked(x, lowest)).collect();
+        let middle = (row[0] + row[row.len() - 1] + 1) as f32 / 2.0;
+        let drop = Vec2::new(middle, lowest as f32 + 1.0) / PIXELS;
+        assert!((hotspot - drop).length() < 0.5, "{name}: the hotspot {hotspot:?} is away from the bottom of the drop at {drop:?}");
     }
 }
 

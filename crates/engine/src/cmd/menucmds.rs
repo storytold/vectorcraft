@@ -12,8 +12,8 @@ use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::text::wrap_outline_units;
-use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling};
-pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, unique_key};
+use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RepeaterExtent, Scaling, TransformedMasks};
+pub(crate) use vectorcraft_flatten::art::{MAX_PIXELS, isolated_doc, isolated_objects, unique_key};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -21,8 +21,8 @@ use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
 use super::newdoc::{side_error, side_in_range};
 use super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, pieces_keep};
 use super::{
-    CommandSpec, EngineError, MaskPixels, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
-    has_selected_member, has_selection, number_or, switch_or,
+    CommandSpec, EngineError, MaskPixels, Result, Session, at_least, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, fileio,
+    has_doc, has_selected_member, has_selection, in_range, number_at_least, number_or, param_in, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -106,9 +106,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000: 10000000 on a standard canvas, 2000000000 on an infinite one; a scale or move past its limit is an error), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
+        ),
+        cmd!(
+            "object.transformEachByKey",
+            "Transform Each with Key Object",
+            [],
+            None,
+            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown in Object Options with two or more outermost whole objects selected, no selected ruler guides, and a key object with bounds among those objects (select.key); saved with the preferences, off by default. When on for an eligible selection, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
+            super::always,
+            transform_each_by_key
         ),
         cmd!(
             "object.resetBoundingBox",
@@ -142,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Object Mosaic…",
             ["Object"],
             None,
-            "{columns=10, rows=10 (whole numbers, kept within 1..1000), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
+            "{columns=10, rows=10 (whole numbers 1..1000, outside it an error), width?, height? (new size in pt, 0.1..1000000; default the image's), percentages?: bool (width and height are percentages of the image's size, default 100), constrain?: \"width\"|\"height\"|null (Constrain Ratio: the mosaic keeps the image's proportions, the named side's size leads and the other side's is worked out from it, both growing or shrinking in proportion to keep the sizes within 0.1..1000000), useRatio?: bool|\"width\"|\"height\" (square tiles as drawn, spacing taken off: the count on the side named, or with true on the constrained side, columns by default, stays and the other is the count, 1..1000, whose tiles come closest to square), spacingX=0, spacingY=0 (pt between tiles, 0 or more), gray?: bool, deleteRaster?: bool} a group of rectangles colored by the selected image's average tile colors; on an image changed by Perspective Distort or Free Distort each tile is its cell placed between the image's corners, a four-sided shape, and spacing is measured at the mean length of the image's sides → {id, tiles, columns, rows, warning? (the mosaic does not have the image's text wrap options, because wrapping text around it would take too much work), warningDetails? (the same warning in a list)}",
             has_image,
             object_mosaic
         ),
@@ -169,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Trim Marks",
             ["Object"],
             None,
-            "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference; japanese: double lines at the trim and bleed edges plus centre marks), allArtboards?: bool (default: true when nothing is selected), offset?: pt (9, roman), length?: pt (18), bleed?: pt (8.5, japanese), weight?: pt (0.3)} trim marks stroked in [Registration] (printing on every plate) around the selection, or around every artboard, one group each, as one undo step → {id: the first group, ids}",
+            "{style?: \"roman\"|\"japanese\" (default: the japaneseCropMarks preference; japanese: double lines at the trim and bleed edges plus centre marks), allArtboards?: bool (default: true when nothing is selected), offset?: pt (0 or more; 9, roman), length?: pt (0.1 or more; 18), bleed?: pt (0 or more; 8.5, japanese), weight?: pt (0.01 or more; 0.3)} trim marks stroked in [Registration] (printing on every plate) around the selection, or around every artboard, one group each, as one undo step → {id: the first group, ids}",
             has_doc,
             trim_marks
         ),
@@ -196,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rearrange All Artboards…",
             ["Object", "Artboards"],
             None,
-            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are, and the grid can overlap them), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`; without `at` the first artboard laid out stays where it is, and the grid goes right and down from it (left and down with rightToLeft in a grid or a row, up with bottomToTop); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
+            "{layout?: gridByRow|gridByColumn|row|column (gridByRow; byColumn?: true is gridByColumn), order?: leftToRight|rightToLeft|topToBottom|bottomToTop (leftToRight; right-to-left mirrors the order along the rows; topToBottom and bottomToTop only with layout column: bottomToTop puts the first artboard at the bottom, and every other order puts it at the top), columns?: n (2; the rows for gridByColumn; row and column ignore it), spacing?: pt -100000..100000 (20; below minus a grid row's height, the step past that row goes up instead of down, and below minus a grid column's width, the step past that column goes left instead of right; `at` is still the top-left of the cell in the grid's first row and column), moveArtwork?: true (each object of a layer or sublayer moves with the artboard its center is on, else the one it overlaps most, else the one whose bleed holds it, as artboard.move takes art; locked and hidden art, and art on a locked artboard, only with lockedAndHidden), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (default: prefs moveLockedWithArtboard), byColumn?: bool (an older way to ask for layout gridByColumn), indices?: [n] (lay out only these artboards, in document order; the others and their art and guides stay where they are, and the grid can overlap them), at?: [x, y] (the grid's top-left)} lay the artboards out in their order, the grid's top-left at `at`; without `at` the first artboard laid out stays where it is, and the grid goes right and down from it (left and down with rightToLeft in a grid or a row, up with bottomToTop); a locked artboard stays where it is and keeps its place in the grid → {artboards, rows, columns; with indices also indices and moved, the count of artboards that moved}",
             has_doc,
             rearrange_artboards
         ),
@@ -223,8 +232,9 @@ pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<
 
 /// Run a command's implementation without the enablement check or journaling. A command with a
 /// parameter schema runs with its params checked ([`super::run_checked`]).
+#[cfg(test)]
 pub(crate) fn run_raw(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
-    let c = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+    let c = super::find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     super::run_checked(s, c, p)
 }
 
@@ -636,6 +646,14 @@ fn scale_factor(target: f64, current: f64) -> f64 {
     if current.abs() > 1.0e-9 { (target / current).clamp(-1.0e7, 1.0e7) } else { 1.0 }
 }
 
+/// `object.transformEachByKey`: turns the Control bar's Transform Each switch on or off.
+fn transform_each_by_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let on = switch_or(p, "on", !s.prefs.transform_key_object_each, "object.transformEachByKey")?;
+    s.prefs.transform_key_object_each = on;
+    s.note_journal("on", json!(on));
+    Ok(json!({ "on": on }))
+}
+
 fn transform_each(s: &mut Session, p: &Value) -> Result<Value> {
     transform_each_as(s, p, "Transform Each")
 }
@@ -647,9 +665,9 @@ pub(crate) fn transform_each_again(s: &mut Session, p: &Value) -> Result<Value> 
     transform_each_as(s, p, "Transform Again")
 }
 
-/// The params of a Transform Each as Transform Again repeats it: a given `repeaterExtent` as whether it applied, and
-/// without it each Repeater follows its own choice again.
-pub(crate) fn repeated_each_params(p: &Value) -> Value {
+/// Transform Each parameters for Transform Again. Each Repeater uses its own extent setting when omitted.
+/// A saved step uses the nearest limit for its reference, seed, scale and move.
+pub(crate) fn repeated_each_params(p: &Value, coord_limit: f64) -> Value {
     let mut params = p.clone();
     if let Some(params) = params.as_object_mut() {
         params.remove("repeaterExtentDefault");
@@ -657,7 +675,90 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     if let Some(on) = super::object::repeater_extent_option(p) {
         params["repeaterExtent"] = json!(on);
     }
+    let number = |key: &str| p.get(key).and_then(Value::as_f64);
+    if number("reference").is_some_and(|n| n > LAST_REFERENCE) {
+        params["reference"] = json!(LAST_REFERENCE);
+    }
+    if number("seed") == Some(0.0) {
+        params["seed"] = json!(1);
+    } else if seed_overflow(p).is_some() {
+        params["seed"] = json!(u64::MAX);
+    }
+    // test-lint: allow ignored-type Transform Each has run with these params, and it refuses a `relative` of another type
+    for (key, limit) in each_limits(bool_or(p, "relative", true), coord_limit) {
+        if let Some(v) = number(key).filter(|v| v.abs() > limit) {
+            params[key] = json!(limit.copysign(v));
+        }
+    }
     params
+}
+
+/// Transform Each limits in either direction. Relative scale uses percent. Absolute scale and move use points.
+fn each_limits(relative: bool, coord_limit: f64) -> [(&'static str, f64); 4] {
+    let scale = if relative { 100_000.0 } else { MAX_ABSOLUTE };
+    let reach = transform_each_move_limit(coord_limit);
+    [("scaleH", scale), ("scaleV", scale), ("moveH", reach), ("moveV", reach)]
+}
+
+/// Reads Transform Each scale and move values. Omitted values return `None`.
+/// A live call rejects values outside the range. A saved step uses the nearest limit.
+fn each_numbers(p: &Value, relative: bool) -> Result<[Option<f64>; 4]> {
+    let mut out = [None; 4];
+    for (slot, (key, limit)) in out.iter_mut().zip(each_limits(relative, crate::coord_limit())) {
+        *slot = param_in(p, key, (-limit, limit), "object.transformEach")?;
+    }
+    Ok(out)
+}
+
+/// Whether a live Transform Each that only moves objects on a standard canvas gives a move past the
+/// limit, which is wider than the canvas: every object would leave the drawing area, and the error says
+/// so instead of naming the range. A scale, a turn, a reflection or a Random share could keep an object
+/// there, and without Transform Objects only pattern tiles move, so then the error names the range.
+/// `turned` is whether it also rotates, reflects or has Random on.
+fn moves_off_canvas(doc: &vectorcraft_doc::Document, p: &Value, relative: bool, turned: bool) -> bool {
+    let reach = transform_each_move_limit(doc.coord_limit());
+    let far = |key: &str| p.get(key).and_then(Value::as_f64).is_some_and(|v| v.abs() > reach);
+    // A scale left out keeps the size, and so does 100% with Relative.
+    let same = relative.then_some(100.0);
+    let full_size = ["scaleH", "scaleV"].iter().all(|key| p.get(key).and_then(Value::as_f64).is_none_or(|v| Some(v) == same));
+    let only_moves = full_size && !turned && super::object::transforms_objects(p);
+    only_moves && !super::is_reading_saved_step() && !doc.canvas.is_infinite() && (far("moveH") || far("moveV"))
+}
+
+/// The last point of the 9-point grid that Transform Each's `reference` counts from 0.
+const LAST_REFERENCE: f64 = 8.0;
+
+/// Transform Each's `reference`, an index into the 9-point grid (4, the center, when left out).
+fn each_reference(p: &Value) -> Result<usize> {
+    const C: &str = "object.transformEach";
+    let reference = number_or(p, "reference", 4.0, C)?;
+    if reference < 0.0 || reference.fract() != 0.0 {
+        return Err(bad(C, "`reference` must be a whole number"));
+    }
+    in_range(reference, "reference", (0.0, LAST_REFERENCE), C).map(|n| n as usize)
+}
+
+fn seed_overflow(p: &Value) -> Option<f64> {
+    let seed = p.get("seed")?;
+    if seed.as_u64().is_some() {
+        return None;
+    }
+    // Converting u64::MAX to f64 rounds up to 2^64.
+    seed.as_f64().filter(|&n| n >= u64::MAX as f64)
+}
+
+/// Transform Each's `seed`, which [`Rng`] needs to be 1 or more.
+fn each_seed(p: &Value) -> Result<u64> {
+    const C: &str = "object.transformEach";
+    if !super::is_reading_saved_step()
+        && let Some(n) = seed_overflow(p)
+    {
+        return Err(bad(C, format!("`seed` must be at most {}, not {n}", u64::MAX)));
+    }
+    match whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, C)? {
+        0 => at_least(0.0, "seed", 1.0, C).map(|n| n as u64),
+        seed => Ok(seed),
+    }
 }
 
 /// [`transform_each`] under an undo label. Outside an interaction it records what Transform Again
@@ -669,29 +770,26 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     // (`relative: false`, the dialog's Absolute) takes each object to the width and height given,
     // a side left out staying as it is.
     let relative = switch_or(p, "relative", true, "object.transformEach")?;
-    // Bounded so coordinates stay finite (and the document stays serializable).
-    let given = |key: &str| p.get(key).filter(|v| !v.is_null()).and_then(Value::as_f64).map(|v| v.clamp(-MAX_ABSOLUTE, MAX_ABSOLUTE));
-    let (sh, sv) = if relative {
-        (Some(f64_or(p, "scaleH", 100.0).clamp(-100_000.0, 100_000.0)), Some(f64_or(p, "scaleV", 100.0).clamp(-100_000.0, 100_000.0)))
-    } else {
-        (given("scaleH"), given("scaleV"))
-    };
-    let reach = transform_each_move_limit(crate::coord_limit());
-    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
     let random = switch_or(p, "random", false, "object.transformEach")?;
-    let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
     let switches = ["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent", "repeaterExtentDefault"];
     check_switches(p, &switches, "object.transformEach")?;
+    if moves_off_canvas(&s.doc()?.doc, p, relative, rot != 0.0 || rx || ry || random) {
+        // As the check of the moved art words it, so that a commit after a refused preview reports it.
+        return Err(EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+    }
+    let [sh, sv, mh, mv] = each_numbers(p, relative)?;
+    let (sh, sv) = if relative { (sh.or(Some(100.0)), sv.or(Some(100.0))) } else { (sh, sv) };
+    let (mh, mv) = (mh.unwrap_or(0.0), mv.unwrap_or(0.0));
+    let refi = each_reference(p)?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
     }
-    let mut rng = Rng(whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, "object.transformEach")?.max(1));
+    let mut rng = Rng(each_seed(p)?);
     let relative_scale = relative && (sh != Some(100.0) || sv != Some(100.0));
     let mut sc = if !relative || relative_scale { super::object::scaling(s, p) } else { Default::default() };
     sc.patterns = super::object::transform_patterns(s, p, &roots)?;
@@ -742,7 +840,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         let tiles_only = !objects && sc.patterns;
         let drawn: HashMap<NodeId, Affine> =
             if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        let corners = d.corner_placements(targets.iter().copied().filter(|_| objects));
         let mut moves = vec![];
+        let mut masks = TransformedMasks::default();
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
             let own = own.unwrap_or(b);
@@ -790,7 +890,10 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let stretch = super::object::can_resize_repeater_extent(m);
             let sc = if stretch { sc } else { sc.with_repeaters_whole() };
             if let Some(n) = d.node_mut(*id) {
-                super::object::transform_node(n, m, sc, objects);
+                if let Some(placement) = corners.get(id) {
+                    n.start_corner_axes(*placement, Some((m, sc.repeater_extent)));
+                }
+                super::object::transform_node(n, m, sc, objects, &mut masks);
                 if objects && stretch {
                     extent_targets.push(*id);
                 }
@@ -799,7 +902,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 }
             }
             if objects {
-                super::object::keep_compound_aligned(d, *id, sc);
+                super::object::keep_compound_aligned(d, *id, sc, &mut masks);
             }
         }
         if let Some(before) = before_extent {
@@ -810,13 +913,14 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
-        let mut params = repeated_each_params(p);
+    if crate::history::TransformAgain::keeps_step(st, in_batch) {
+        let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
+        crate::history::TransformAgain::record_step(st, in_batch, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -837,19 +941,21 @@ fn render_pixels(
     if region.width() * region.height() * scale * scale > MAX_PIXELS || w > side || h > side {
         return Err(EngineError::Other("image would be too large; lower the resolution".into()));
     }
-    let mut r = vectorcraft_render::Renderer::new();
-    let mut img = r.render_region_with(doc, region, scale, opts);
+    let mut img = vectorcraft_render::Renderer::for_pictures().render_region_with(doc, region, scale, opts);
     color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok(img)
 }
 
-/// The warnings from drawing a raster image.
-fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), uncut_before: u64) -> Vec<&'static str> {
+/// The warnings from drawing a raster image. `strokes` holds the counts of white strokes left in
+/// halftone dots and brush pieces refused at the stroke limit before the draw.
+fn raster_warnings(failed: u64, band_fallbacks: u64, contours: (usize, usize), strokes: (u64, u64)) -> Vec<&'static str> {
+    let (uncut_before, cut_before) = strokes;
     super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
         .chain(super::rasterfx::contour_warnings(contours))
         .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
+        .chain(super::rasterfx::cut_brush_warning(cut_before))
         .collect()
 }
 
@@ -865,10 +971,10 @@ fn render_png(
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = super::rasterfx::contour_counts();
-    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     let img = render_pixels(doc, region, scale, opts, color)?;
     super::rasterfx::refuse_without_inks(failed)?;
-    let warnings = raster_warnings(failed, band_fallbacks, contours, uncut_before);
+    let warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
     Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, warnings))
 }
 
@@ -882,7 +988,7 @@ fn cmyk_raster(
     opts: &vectorcraft_render::RenderOptions,
     img: &vectorcraft_render::Rendered,
 ) -> Result<(vectorcraft_doc::ImageBlob, Option<Vec<u8>>)> {
-    let inks = vectorcraft_render::Renderer::new().render_region_inks(doc, region, scale, opts);
+    let inks = vectorcraft_render::Renderer::for_pictures().render_region_inks(doc, region, scale, opts);
     let alpha = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     let pixels = super::rasterfx::InkPixels::new(img.width, img.height, inks, alpha);
     let blob = pixels.image().ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
@@ -978,13 +1084,14 @@ pub(crate) fn rasterize_art(
     fine_images: bool,
     overprints: bool,
 ) -> Result<Rasterized> {
-    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints))
+    rasterize_art_showing(doc, nodes, None, p, cmd, inks, (fine_images, overprints, false))
 }
 
 /// [`rasterize_art`] of `nodes`, using `shown` for the pixels when given. The image still uses `nodes`
 /// for its bounds and clipping outline. With `shown`, measuring the bounds may use incomplete effects
 /// ([`vectorcraft_render::effects::measuring_effects`]). The outline and pixels are still checked in an
-/// evaluation that requires whole effects.
+/// evaluation that requires whole effects. With `in_place`, `nodes` are objects of `doc` and knock each
+/// other out as the layers and groups around them say ([`isolated_objects`]).
 fn rasterize_art_showing(
     doc: &vectorcraft_doc::Document,
     nodes: Vec<Node>,
@@ -992,7 +1099,7 @@ fn rasterize_art_showing(
     p: &Value,
     cmd: &str,
     inks: bool,
-    (fine_images, overprints): (bool, bool),
+    (fine_images, overprints, in_place): (bool, bool, bool),
 ) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
@@ -1102,13 +1209,14 @@ fn rasterize_art_showing(
         vectorcraft_render::effects::Rasterize::whole_pixels(pixels)
     };
     let region = Rect::new(b.x0, b.y0, b.x0 + px(b.x0, b.x1) / scale, b.y0 + px(b.y0, b.y1) / scale);
-    // Create Clipping Mask: the image is clipped to the art's outline with its geometry effects
-    // applied, as on the canvas.
+    // Create Clipping Mask uses the art's outline with its geometry effects applied. The outline
+    // places letters on the grid of the image that draws them with Type anti-aliasing.
+    let pixels = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
     let clip = look
         .clipping_mask
         .then(|| {
             let outlines = nodes.iter().filter_map(|n| {
-                let (bp, rule) = vectorcraft_render::drawn_outline(doc, n)?;
+                let (bp, rule) = vectorcraft_render::drawn_outline_on_pixels(doc, n, pixels, anti_alias)?;
                 let mut p = Node::path(n.id, PathData::from_bezpath(&bp), Appearance::default());
                 if let NodeKind::Path { rule: r, .. } = &mut p.kind {
                     *r = rule;
@@ -1128,7 +1236,7 @@ fn rasterize_art_showing(
         clip => (clip, None),
     };
     let nodes = shown.map_or(nodes, visible);
-    let mut tmp = isolated_doc(doc, nodes);
+    let mut tmp = if in_place { isolated_objects(doc, nodes) } else { isolated_doc(doc, nodes) };
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
         let art = Node::group(tmp.alloc_id(), children);
@@ -1141,7 +1249,7 @@ fn rasterize_art_showing(
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = super::rasterfx::contour_counts();
-    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let strokes = (vectorcraft_render::addons::halftone::uncut_strokes(), vectorcraft_brush::strokes_cut());
     // Object › Rasterize drops an image that lacks an effect ([`rasterize_whole_art`]), so it is not
     // drawn, or not encoded, once one could not be applied.
     let whole = || {
@@ -1163,7 +1271,7 @@ fn rasterize_art_showing(
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let mut warnings = raster_warnings(failed, band_fallbacks, contours, uncut_before);
+    let mut warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
     warnings.extend(uncut);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
@@ -1171,7 +1279,7 @@ fn rasterize_art_showing(
 
 /// The objects `ids` names for Rasterize, in paint order: each an object of the active document,
 /// listed once, with no locks on it, its descendants, or a layer or group it is in. An object
-/// inside another listed one is left out, as `edit::roots_of` leaves it out of a selection.
+/// inside another listed one is left out, as `edit::roots_in_paint_order` leaves it out of a selection.
 fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let ids = super::checked_ids_param(s, p, "ids", cmd)?;
     let d = &s.doc()?.doc;
@@ -1263,13 +1371,25 @@ const RASTERIZE_INCOMPLETE: &str = "Rasterize: a geometry effect could not be ap
 fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str) -> Result<Rasterized> {
     use vectorcraft_render::effects;
 
-    if let Ok(image) = effects::try_whole_effects(|| rasterize_art(doc, nodes.clone(), p, cmd, true, false, false)) {
+    let draw = |nodes: Vec<Node>, shown: Option<Vec<Node>>| rasterize_art_showing(doc, nodes, shown, p, cmd, true, (false, false, true));
+    if let Ok(image) = effects::try_whole_effects(|| draw(nodes.clone(), None)) {
         return image;
     }
     let shown = super::flatten::shown_art(doc, &nodes);
-    effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, (false, false)))
-        .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
-    rasterize_art(doc, nodes, p, cmd, true, false, false)
+    effects::try_whole_effects(|| draw(nodes.clone(), Some(shown))).map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;
+    draw(nodes, None)
+}
+
+/// The child of the innermost object or layer around all of `roots` that is, or holds, the first of them.
+fn under_common_holder(d: &vectorcraft_doc::Document, roots: &[NodeId]) -> Option<NodeId> {
+    let first = d.ancestry(*roots.first()?)?;
+    let mut shared = first.len().saturating_sub(1);
+    for id in roots {
+        let mut around = d.ancestry(*id)?;
+        around.pop();
+        shared = first.iter().zip(&around).take(shared).take_while(|(a, b)| a == b).count();
+    }
+    first.get(shared).copied()
 }
 
 /// Replace the source objects with their rendered image in the document.
@@ -1305,7 +1425,10 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
         // The image takes the place of the objects in text wrap when they share their options.
         let wrap_dropped = super::textwrap::share_wrap(d, &mut node, &roots);
         let image_id = image_in(&node);
-        let id = d.wrap(&roots, |_| node)?;
+        // The image holds the strokes and effects of the objects too. An envelope around only some of them
+        // maps from the box of what it holds then.
+        let held = under_common_holder(d, &roots);
+        let id = d.keep_envelope_sources(held.as_slice(), |d| d.wrap(&roots, |_| node))?;
         // Rasterized frames of threaded text leave their threads with the text they show.
         super::threads::leave_threads(d, &threaded);
         if given {
@@ -1353,6 +1476,15 @@ struct MosaicPlan {
     delete: bool,
 }
 
+/// Reads a mosaic tile count. A saved step uses the nearest limit.
+fn mosaic_count(p: &Value, key: &str, cmd: &str) -> Result<u32> {
+    let n = number_or(p, key, 10.0, cmd)?;
+    if n < 0.0 || n.fract() != 0.0 {
+        return Err(bad(cmd, format!("`{key}` must be a whole number")));
+    }
+    in_range(n, key, (1.0, 1000.0), cmd).map(|n| n as u32)
+}
+
 /// The mosaic `object.createObjectMosaic` would make from `p`, worked out without decoding the
 /// image or changing the document.
 fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
@@ -1370,8 +1502,7 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
     if !st.doc.images.get(&im.key).is_some_and(|b| !b.bytes.is_empty()) {
         return Err(bad(C, "the image has no embedded pixels"));
     }
-    let mut cols = whole_or(p, "columns", 10, C)?.clamp(1, 1000) as u32;
-    let mut rows = whole_or(p, "rows", 10, C)?.clamp(1, 1000) as u32;
+    let (mut cols, mut rows) = (mosaic_count(p, "columns", C)?, mosaic_count(p, "rows", C)?);
     let gray = switch_or(p, "gray", false, C)?;
     let percentages = switch_or(p, "percentages", false, C)?;
     // A side named "width" (true) or "height" (false), as `constrain` and `useRatio` take it.
@@ -1439,7 +1570,7 @@ fn mosaic_plan(s: &Session, p: &Value) -> Result<MosaicPlan> {
         None => ((xf * Point::new(1.0, 0.0) - xf * Point::ZERO).hypot(), (xf * Point::new(0.0, 1.0) - xf * Point::ZERO).hypot()),
     };
     let (ppx, ppy) = (ppx.max(1e-9), ppy.max(1e-9));
-    let (sx, sy) = (f64_or(p, "spacingX", 0.0).max(0.0), f64_or(p, "spacingY", 0.0).max(0.0));
+    let (sx, sy) = (number_at_least(p, "spacingX", 0.0, 0.0, C)?, number_at_least(p, "spacingY", 0.0, 0.0, C)?);
     // Use Ratio: square tiles as drawn, spacing taken off, from the count on the kept side,
     // measured along the image's axes.
     match use_ratio {
@@ -1888,13 +2019,14 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * Affine::translate(-o)
             * bi.xf;
     }
+    let read_png = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| bad(C, e.to_string()));
     // The image drawn as a PNG, with its size and drawing warnings.
     let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
         let (png, w, h, warnings) =
             render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
         // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
         let Some(t) = target else { return Ok((png, w, h, warnings)) };
-        let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
+        let drawn = read_png(&png)?.into_rgba8();
         // Only the decoded pixels are held while they are resampled.
         drop(png);
         let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
@@ -1916,11 +2048,10 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             let mut tmp = isolated_doc(&st.doc, vec![bare]);
             tmp.images.insert(key, blob);
             let (masked, _, _, masked_warnings) = draw(tmp)?;
-            let read = |png: &[u8]| image::load_from_memory(png).map_err(|e| bad(C, e.to_string()));
             // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
             if masked_warnings != warnings {
                 None
-            } else if hides_any(&read(&png)?, &read(&masked)?) {
+            } else if hides_any(&read_png(&png)?, &read_png(&masked)?) {
                 Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
             } else {
                 Some(MaskPixels::Own)
@@ -2109,19 +2240,16 @@ impl Session {
 
 fn trim_marks(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createTrimMarks";
-    check_numbers(p, &["offset", "length", "bleed", "weight"], C)?;
+    let d = TrimMarks::default();
+    let offset = number_at_least(p, "offset", d.offset, 0.0, C)?;
+    let length = number_at_least(p, "length", d.length, 0.1, C)?;
+    let bleed = number_at_least(p, "bleed", d.bleed, 0.0, C)?;
+    let weight = number_at_least(p, "weight", d.weight, 0.01, C)?;
     let style = match p.get("style") {
         None | Some(Value::Null) => s.crop_mark_style(),
         Some(v) => v.as_str().and_then(MarkStyle::parse).ok_or_else(|| bad(C, "`style` must be roman or japanese"))?,
     };
-    let d = TrimMarks::default();
-    let marks = TrimMarks {
-        style,
-        offset: f64_or(p, "offset", d.offset).max(0.0),
-        length: f64_or(p, "length", d.length).max(0.1),
-        bleed: f64_or(p, "bleed", d.bleed).max(0.0),
-        weight: f64_or(p, "weight", d.weight).max(0.01),
-    };
+    let marks = TrimMarks { style, offset, length, bleed, weight };
     let st = s.doc()?;
     let rects: Vec<Rect> = if switch_or(p, "allArtboards", st.selection.is_empty(), C)? {
         st.doc.artboards.iter().map(|a| a.rect).collect()
@@ -2355,8 +2483,7 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Columns of a grid by row, rows of a grid by column.
     let lines = whole_or(p, "columns", 2, CMD)?;
-    check_numbers(p, &["spacing"], CMD)?;
-    let spacing = f64_or(p, "spacing", 20.0).clamp(-1.0e5, 1.0e5);
+    let spacing = super::number_in(p, "spacing", 20.0, (-1.0e5, 1.0e5), CMD)?;
     let move_art = switch_or(p, "moveArtwork", true, CMD)?;
     check_switches(p, &["patterns"], CMD)?;
     let locked_and_hidden = super::panelcmds::locked_and_hidden(s, p, move_art, CMD)?;
@@ -2430,12 +2557,13 @@ fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_with_mesh_transforms("Rearrange Artboards", |d, _, record| {
         let on_area_before = super::object::on_drawing_area(d, &ids);
         let check_boards = !d.canvas.is_infinite();
+        let mut masks = TransformedMasks::default();
         for (id, dl) in &art {
             if let Some(n) = d.node_mut(*id) {
                 let xf = Affine::translate(*dl);
-                n.transform(xf, sc);
+                n.transform_with(xf, sc, &mut masks);
                 record(*id, xf, sc);
-                super::object::keep_pixel_aligned(n, sc);
+                super::object::keep_pixel_aligned_with(n, sc, &mut masks);
             }
         }
         super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;

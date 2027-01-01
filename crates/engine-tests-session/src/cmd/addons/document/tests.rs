@@ -53,11 +53,13 @@ fn a_timestamped_copy_goes_next_to_the_document_which_stays_as_it_was() {
 fn an_unsaved_document_needs_a_folder_and_other_formats_take_their_extension() {
     let dir = folder("unsaved");
     let mut s = session();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = "project.v2".into();
     let before = s.doc().unwrap().doc.clone();
     assert!(stamp(&mut s, json!({"time": TIME})).is_err(), "no folder to put it in");
     let r = stamp(&mut s, json!({"time": TIME, "folder": dir, "format": "svg"})).unwrap();
     let name = Path::new(r["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.ends_with("_2026-10-05_14-03.svg") && dir.join(&name).is_file(), "{name}");
+    assert_eq!(name, "project.v2_2026-10-05_14-03.svg");
+    assert!(dir.join(&name).is_file());
     let st = s.doc().unwrap();
     assert!(st.path.is_none() && *st.doc == *before, "the document is unchanged");
     let _ = std::fs::remove_dir_all(&dir);
@@ -72,6 +74,8 @@ fn bad_params_are_refused_and_writes_stay_inside_the_automation_roots() {
         json!({"folder": dir, "format": "dxf"}),
         json!({"folder": dir, "time": "now"}),
         json!({"folder": dir, "time": 1.5}),
+        json!({"folder": dir, "time": TIME, "format": 5}),
+        json!({"folder": 5, "time": TIME}),
         json!({"folder": dir.join("missing").join("deeper"), "time": TIME}),
     ] {
         assert!(stamp(&mut s, p.clone()).is_err(), "{p}");
@@ -139,6 +143,74 @@ fn a_link_out_of_the_write_root_takes_a_name() {
     let next = crate::file_access::confine(roots.as_ref(), || stamp(&mut s, p)).unwrap();
     assert_eq!(next["path"].as_str().unwrap(), first.replace(".svg", "-2.svg"));
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "kept");
+}
+
+/// A link to a missing file keeps its name too: the copy takes the next number.
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_nowhere_takes_a_name() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-dangling");
+    let (out, missing) = (dir.join("out"), dir.join("missing.svg"));
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = session();
+    let p = json!({"folder": out, "time": TIME, "format": "svg"});
+    let first = stamp(&mut s, p.clone()).unwrap()["path"].as_str().unwrap().to_owned();
+    std::fs::remove_file(&first).unwrap();
+    std::os::unix::fs::symlink(&missing, &first).unwrap();
+    let next = stamp(&mut s, p).unwrap();
+    assert_eq!(next["path"].as_str().unwrap(), first.replace(".svg", "-2.svg"));
+    assert_eq!(std::fs::read_link(&first).unwrap(), missing);
+    assert!(!missing.exists());
+}
+
+/// A document saved with a file per artboard copies the same way. While one of those names is taken the
+/// copy takes the next number for all of its files, and the artboard files that are there stay.
+#[test]
+fn a_timestamped_copy_replaces_no_artboard_file() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-board-files");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = boards();
+    s.execute("document.save", &json!({"path": dir.join("poster.vectorcraft"), "separateArtboards": true})).unwrap();
+    let p = json!({"folder": out, "time": TIME});
+    let first = stamp(&mut s, p.clone()).unwrap();
+    let main = first["path"].as_str().unwrap();
+    let boards: Vec<&str> = first["files"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|f| *f != main).collect();
+    assert_eq!(boards.len(), 3, "{first}");
+    std::fs::remove_file(main).unwrap();
+    for file in &boards {
+        std::fs::write(file, "kept").unwrap();
+    }
+    let second = stamp(&mut s, p).unwrap();
+    assert_eq!(second["path"].as_str().unwrap(), main.replace(".vectorcraft", "-2.vectorcraft"));
+    assert_eq!(second["files"].as_array().unwrap().len(), 4, "{second}");
+    for file in boards {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "kept", "{file}");
+    }
+    assert!(!Path::new(main).exists(), "nothing is written under the first number");
+}
+
+/// An image that an SVG copy links to is named after its content: the one that is there takes no number
+/// from the next copy, which links to it too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_image_that_is_there_takes_no_name() {
+    let dir = vectorcraft_testkit::TempDir::new("document-tools-linked");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let image = dir.join("a.png");
+    png(&image, true);
+    let mut s = session();
+    let data = vectorcraft_format::base64_encode(&std::fs::read(&image).unwrap());
+    s.execute("file.place", &json!({"name": "a.png", "dataBase64": data})).unwrap();
+    s.execute("document.save", &json!({"path": dir.join("poster.svg"), "format": "svg", "options": {"images": "link"}})).unwrap();
+    let p = json!({"folder": out, "time": TIME});
+    let first = stamp(&mut s, p.clone()).unwrap();
+    assert_eq!(first["linked"].as_array().unwrap().len(), 1, "{first}");
+    std::fs::remove_file(first["path"].as_str().unwrap()).unwrap();
+    let second = stamp(&mut s, p).unwrap();
+    assert_eq!((&second["path"], &second["linked"]), (&first["path"], &first["linked"]));
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "the copy and its image");
 }
 
 #[test]
@@ -975,6 +1047,26 @@ fn export_all_open_documents_writes_each_and_reports_failures() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The copies of a document without a file have valid file names whatever its title holds: the
+/// characters Windows does not allow become `-`, a device name gets a `-` and a long title is cut.
+#[test]
+fn copies_of_an_unsaved_document_have_valid_file_names() {
+    let long = format!("project.{}", "a".repeat(250));
+    let cut = format!("project.{}", "a".repeat(192));
+    for (at, (title, stem)) in [("project.v2?", "project.v2-"), ("nul", "nul-"), (long.as_str(), cut.as_str())].into_iter().enumerate() {
+        let dir = folder(&format!("valid-names-{at}"));
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = title.into();
+        stamp(&mut s, json!({"time": TIME, "folder": dir, "format": "svg"})).unwrap();
+        let r = s.execute("addon.document.exportAllOpen", &json!({"folder": dir, "format": "svg"})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{title}");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [format!("{stem}.svg"), format!("{stem}_2026-10-05_14-03.svg")], "{title}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// An SVG document last saved with linked images exports as one SVG with its images embedded: no
 /// image file is written beside the copies (#4920 review).
 #[test]
@@ -1099,6 +1191,9 @@ fn batch_trace_folder_traces_and_saves_each_image() {
     // Again: the taken names are numbered, nothing is replaced.
     s.execute(C, &json!({"folder": src, "destinationFolder": out, "format": "svg"})).unwrap();
     assert!(out.join("logo-2.svg").exists() && out.join("mark-2.svg").exists());
+    // The journal holds the params as given: the dates of the saves are no part of them.
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!((command.as_str(), params), (C, &json!({"folder": src, "destinationFolder": out, "format": "svg"})));
     // Refused: no folders, an unknown preset or format, a folder without images.
     for bad in [
         json!({"destinationFolder": out}),

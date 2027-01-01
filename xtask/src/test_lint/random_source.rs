@@ -288,25 +288,29 @@ fn matched(m: &[u8], from: usize) -> Option<Span> {
 }
 
 /// The names that the texts of the formatting macros in `span` capture: `n` in `format!("{n:x}")`.
-fn captures<'a>(src: &'a [u8], m: &[u8], span: Span) -> Vec<(usize, &'a [u8])> {
+pub(super) fn captures<'a>(src: &'a [u8], m: &[u8], span: Span) -> Vec<(usize, &'a [u8])> {
     let mut found = vec![];
     for (at, name) in names(m, span) {
         let Some(&(_, text)) = FORMATS.iter().find(|(format, _)| format.as_bytes() == name) else { continue };
         let bang = skip_ws(m, at + name.len());
         let open = skip_ws(m, bang + 1);
         let Some(close) = matching(m, open).filter(|_| m[bang] == b'!') else { continue };
-        let arguments = split_args(m, open + 1, close);
-        let Some((&text, given)) = arguments.get(text..).and_then(<[Span]>::split_first) else { continue };
-        // `format!("{n}", n = 3)` captures no local.
-        let is_given = |name: &[u8]| {
-            given.iter().any(|&(from, _)| {
-                let (from, to) = name_at(m, from);
-                &m[from..to] == name && is_assignment(m, skip_ws(m, to))
-            })
-        };
-        found.extend(placeholders(src, m, text).into_iter().filter(|(_, name)| !is_given(name)));
+        found.extend(captured(src, m, split_args(m, open + 1, close).get(text..).unwrap_or_default()));
     }
     found
+}
+
+/// The names that a format text captures. `arguments` are the text and what follows it.
+pub(super) fn captured<'a>(src: &'a [u8], m: &[u8], arguments: &[Span]) -> Vec<(usize, &'a [u8])> {
+    let Some((&text, given)) = arguments.split_first() else { return vec![] };
+    // `format!("{n}", n = 3)` captures no local.
+    let is_given = |name: &[u8]| {
+        given.iter().any(|&(from, _)| {
+            let (from, to) = name_at(m, from);
+            &m[from..to] == name && is_assignment(m, skip_ws(m, to))
+        })
+    };
+    placeholders(src, m, text).into_iter().filter(|(_, name)| !is_given(name)).collect()
 }
 
 /// The names in the braces of a format text. `{{` is a brace of the text.
@@ -520,13 +524,19 @@ fn call_owner<'a>(m: &'a [u8], imports: &'a [Import], at: usize) -> Option<&'a s
 }
 
 /// Finds the nearest import of a name without crossing a module boundary.
-fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a Import> {
+pub(super) fn visible_import<'a>(m: &[u8], imports: &'a [Import], at: usize, name: &str) -> Option<&'a Import> {
     let mut named = imports.iter().filter(|import| import.name == name).peekable();
     named.peek()?;
+    in_scope(m, at, |block| named.clone().find(|import| import.block == block))
+}
+
+/// What `find` gives for the innermost block around `at` that it has something for, without crossing a module
+/// boundary. A block is its brace, and `None` is the top of the file.
+pub(super) fn in_scope<T>(m: &[u8], at: usize, find: impl Fn(Option<usize>) -> Option<T>) -> Option<T> {
     let mut block = enclosing_block(m, at).map(|(open, _)| open);
     loop {
-        if let Some(import) = named.clone().find(|import| import.block == block) {
-            return Some(import);
+        if let Some(found) = find(block) {
+            return Some(found);
         }
         let open = block?;
         if inline_module_name(&m[..open]).is_some() {

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 
 use craft::pdf::syntax::object::ObjectIdentifier;
 use vectorcraft_doc::cancel;
@@ -10,7 +11,7 @@ use vectorcraft_text::with_deep_stack;
 use super::cid::drawn_paths;
 use super::layer_clips::clip_layers;
 use super::reshaped::KeptFonts;
-use super::state::{Builder, OutlinedLines, touches};
+use super::state::{Builder, OutlinedLines};
 use super::turns::{GroupArt, Turns, paint_turns};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -61,12 +62,13 @@ pub(super) const OUTLINE_MEMORY: u64 = 64;
 /// and their opacity masks, lines of type, and the copies of mask art each masked object takes. It is
 /// half of what a saved document of one chunk may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
-/// groups, clips and layers around them. A page of a million paths still comes in whole, as an
+/// groups, clips and layers around them. A page of a million short paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
-/// are a quarter as many at most ([`Builder::split_objects_left`]).
+/// about 2 GB). A long path drawn, or a long clip round art, counts as more objects
+/// ([`Builder::charge`]). The objects made only to mask objects that overlap one by one are not among
+/// them: they are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].
@@ -84,6 +86,12 @@ pub(crate) const WITHHELD_ART_PRINTS: &str =
 /// Warning: a group that can't be split by layer holds art of a hidden layer and other art.
 pub(crate) const HIDDEN_ART_MOVED: &str =
     "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
+
+/// Warning: hidden layers opened without their art, which showing them for the import would have changed.
+pub(super) const HIDDEN_LAYERS_LEFT_OUT: &str = "the original PDF layer visibility was kept and the art of hidden layers was left out";
+
+/// Warning: hidden layers opened without their art, as the file couldn't be read with them shown.
+pub(super) const HIDDEN_LAYERS_UNREAD: &str = "the art of hidden layers couldn't be read and was left out";
 
 /// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
 /// ([`Builder::pop_clip`]).
@@ -110,17 +118,33 @@ pub(super) const SPAN_OUTLINES_OVER_LETTERS: &str = "some text with replacement 
 pub(crate) const SPAN_LETTERS_SHOW_BELOW: &str = "some see-through letters of text with replacement text are drawn over letters at the same place: \
      they show the letters below them, which they replace in the file";
 
+/// Warning: the import's objects and memory left no room for the knockout group of type and see-through type
+/// over it, such as a stroke over its fill, that replaces it in the file ([`crate::import_lines`]).
+pub(crate) const TYPE_STROKES_SHOW_FILLS: &str = "the file draws more objects than can be imported: \
+     some see-through type shows the type below it, which it replaces in the file";
+
 /// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
 /// fills are over the fills of all of them, and strokes show through each other between type objects only
 /// ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
+pub(crate) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
      and they show through each other only where they are on different type objects";
+
+/// Warning: a span with replacement text has more glyphs, or keeps more for them, than wait for its end to
+/// divide the text over its lines ([`super::actual_text`]). Lines in a font kept with the document come in as
+/// outlines and aren't left out.
+pub(crate) const SPAN_TEXT_ON_FIRST_LINES: &str = "some text with replacement text is too long to divide over its lines: \
+     its first lines have all of the text, and lines after them were left out";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
+
+/// Warning: a knockout group with a blend mode, in which an image mask leaves part of an earlier object,
+/// became elements of the knockout group round it, over art of that one.
+pub(crate) const GROUP_BLENDS_APART: &str = "a group with a blend mode that hides the art below it in a knockout group was taken apart: \
+     where a mask mixes its objects, each blends on its own instead of their mix";
 
 /// Warning: a group with an opacity, a blend mode or a soft mask of its own, whose see-through objects,
 /// or the fill and stroke of one, overlap, is over other art of its knockout group.
@@ -136,6 +160,11 @@ pub(crate) const MASKS_SHOW_BELOW: &str = "art with a soft mask stays in a form 
 /// an explicit mask or an image mask bounds.
 pub(crate) const MASK_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
      in a knockout group, the art under the clear parts of some images and image masks is hidden";
+
+/// Warning: [`MAX_OBJECTS`] left no room for the group of an element of a knockout group whose opacity or soft
+/// mask is part of its shape.
+pub(super) const SHAPE_HIDES_BELOW: &str = "the file draws more objects than can be imported: \
+     in a knockout group, some see-through art hides all of the art below it, some of which it should show";
 
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
@@ -314,46 +343,31 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
-/// `slots`, stacked as `order` (top-level groups) says, with a layer for each group of `order` that no art
-/// was drawn in, right below the next group of `order` that has one: the layers with art keep their places among the
-/// pages' own. The groups that art was moved out of ([`Ocgs::left_out`]) get one in the same way, a
-/// sublayer at the top of the layer of the group it is listed under. A group that has a layer already,
-/// its own or a copy ([`Ocgs::group_of_layer`]), gets no empty one.
-fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
+/// Add empty layers for groups that have no layer of their own or a copy. Insert each empty top-level
+/// layer below the next placed group in `order`, or at the end if none follows. Placed layers keep their
+/// positions among the page layers. Fill in empty sublayers with [`nest_marked_groups`].
+fn with_empty_groups(slots: Vec<Slot>, order: &[usize], sublayers: &Sublayers, ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
     // The first layer of each group: its own comes before the copies.
     let mut layers = HashMap::new();
-    let placed: Vec<usize> = (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)).collect();
-    for &g in &placed {
+    for g in (0..ocgs.list.len()).filter(|g| nesting.contains_key(g)) {
         layers.entry(ocgs.group_of_layer(g)).or_insert(g);
     }
-    for &ancestor in placed.iter().flat_map(|&g| ocgs.left_out(g)) {
-        if layers.contains_key(&ancestor) {
-            continue;
-        }
-        layers.insert(ancestor, ancestor);
-        nesting.insert(ancestor, vec![]);
-        // The group round it is a layer above the same art, so it has a layer by now. A top-level
-        // ancestor is in `order` ([`marked_groups`]).
-        let round = ocgs.list.get(ancestor).and_then(|o| o.parent).and_then(|p| layers.get(&p));
-        if let Some(&layer) = round {
-            nesting.entry(layer).or_default().push(ancestor);
-        }
-    }
-    let mut has_layer: HashSet<usize> = layers.into_keys().collect();
+    let has_layer: HashSet<usize> = layers.keys().copied().collect();
+    nest_marked_groups(sublayers, layers, ocgs, nesting);
     let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
     let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut empty = vec![];
+    let mut added = HashSet::new();
     for &g in order {
         if with_art.contains(&g) {
             below.insert(g, std::mem::take(&mut empty));
-        } else if nesting.contains_key(&g) {
-            empty.push(g);
-        } else {
-            // A copy has the print state of the content it was marked in: an empty layer is the group's own.
-            let own = top_group(ocgs.group_of_layer(g), ocgs);
-            if has_layer.insert(own) {
-                empty.push(own);
-            }
+            continue;
+        }
+        let nested = nesting.contains_key(&g);
+        // A copy has the print state of the content it was marked in: an empty layer is the group's own.
+        let own = if nested { g } else { top_group(ocgs.group_of_layer(g), ocgs) };
+        if (nested || !has_layer.contains(&own)) && added.insert(own) {
+            empty.push(own);
         }
     }
     let mut all = Vec::with_capacity(slots.len());
@@ -365,6 +379,77 @@ fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &m
     }
     all.extend(empty.into_iter().map(Slot::Group));
     all
+}
+
+/// The groups that the pages mark, or that have a marked one listed under them, by the group they are
+/// listed under: bottom first, and as a set.
+type Sublayers = HashMap<usize, (Vec<usize>, HashSet<usize>)>;
+
+/// Create empty sublayers for groups that have no layer, including ancestors the pages mark through
+/// their descendants. Visit parents before their children and use the first layer of each parent.
+/// Place each empty sublayer below the next group in mark order that has a layer there, its own or that of
+/// a group listed under it, or at the end of the parent's contents if none follows.
+fn nest_marked_groups(sublayers: &Sublayers, mut layers: HashMap<usize, usize>, ocgs: &Ocgs, nesting: &mut Nesting) {
+    // Each group comes after the one it is listed under.
+    let mut parents: Vec<usize> = sublayers.keys().copied().filter(|&g| ocgs.list.get(g).is_some_and(|o| o.parent.is_none())).collect();
+    while let Some(parent) = parents.pop() {
+        let Some((order, _)) = sublayers.get(&parent) else { continue };
+        // A top-level group without a layer is in the stacking order ([`marked_groups`]).
+        let layer = *layers.entry(parent).or_insert(parent);
+        let held = nesting.remove(&layer).unwrap_or_default();
+        // The first layer there of each group, a copy too, or of one listed under it.
+        let mut first = HashMap::new();
+        for (at, &c) in held.iter().enumerate() {
+            let mut group = Some(ocgs.group_of_layer(c));
+            for _ in 0..=MAX_NESTING {
+                let Some(g) = group.filter(|&g| g != parent) else { break };
+                first.entry(g).or_insert(at);
+                group = ocgs.list.get(g).and_then(|o| o.parent);
+            }
+        }
+        // The groups without a layer, each with the place in `held` it goes right below.
+        let mut made = vec![];
+        let mut above = held.len();
+        for &g in order.iter().rev() {
+            if let Entry::Vacant(own) = layers.entry(g) {
+                own.insert(g);
+                nesting.insert(g, vec![]);
+                made.push((above, g));
+            }
+            above = first.get(&g).copied().unwrap_or(above);
+        }
+        made.reverse();
+        made.sort_by_key(|&(at, _)| at);
+        let mut made = made.into_iter().peekable();
+        let mut all = Vec::with_capacity(held.len() + made.len());
+        for (at, c) in held.into_iter().enumerate() {
+            all.extend(std::iter::from_fn(|| made.next_if(|&(below, _)| below == at)).map(|(_, g)| g));
+            all.push(c);
+        }
+        all.extend(made.map(|(_, g)| g));
+        nesting.insert(layer, all);
+        parents.extend(order);
+    }
+}
+
+/// Merge the groups that a page marks, its empty ones too, into `sublayers`: those listed under the same
+/// group in the order it first marks each, or one listed under it.
+fn merge_sublayers(scan: &Scan<'_>, ocgs: &Ocgs, sublayers: &mut Sublayers) {
+    let mut page: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut seen = HashSet::new();
+    for layer in scan.tags.iter().filter_map(|&(_, layer)| layer) {
+        let mut group = ocgs.group_of_layer(layer);
+        // The groups round one that was seen were seen with it.
+        while seen.insert(group) {
+            let Some(parent) = ocgs.list.get(group).and_then(|o| o.parent) else { break };
+            page.entry(parent).or_default().push(group);
+            group = parent;
+        }
+    }
+    for (parent, marked) in page {
+        let (order, known) = sublayers.entry(parent).or_default();
+        merge_order(order, known, &marked);
+    }
 }
 
 /// The top-level group that group `g` is listed under (`g` itself when it isn't a sublayer).
@@ -407,7 +492,7 @@ fn marked_groups(scan: &Scan<'_>, ocgs: &Ocgs) -> Vec<usize> {
     order
 }
 
-/// Merge the top-level groups a page marks (`page`, in the order it first marks each, its empty
+/// Merge the groups a page marks (`page`, in the order it first marks each, its empty
 /// ones too) into the stacking order of the pages before (`order`, bottom first; `known`: its
 /// groups). A group new to it goes right below the first group the page marks after it that it
 /// has: a layer whose art starts on a later page keeps its place among the others (#508).
@@ -845,6 +930,8 @@ fn read_pages(
     // The page's art can come in beside art of the editing data, in the profile that has.
     let in_profile = opts.placed || any_picked(crate::pages::has_editing_data);
     b.colors.rgb_apart = in_profile;
+    b.colors.picked = Some(picked.clone());
+    b.colors.all_layers = all_on;
     let cache = InterpreterCache::new();
     let mut x = 0.0;
     // Where the next page's art may begin (a `.ai` page's art reaches past its artboard).
@@ -856,10 +943,14 @@ fn read_pages(
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
     let mut turns = Turns::default();
+    // The empty layers of the pages of a `.ai` that draw nothing.
+    let mut blank_pages = HashSet::new();
     let mut bounding_source = None;
     let mut first_trim_transform = Affine::IDENTITY;
     // The top-level groups in the order the pages mark them, bottom first.
     let (mut order, mut known) = (vec![], HashSet::new());
+    // Those listed under another one, in the order the pages mark them in its layer.
+    let mut sublayers = Sublayers::new();
     // Artboards on the trim boxes have the bleed boxes round them as the document's bleed, so the
     // art there shows and prints as bleed.
     if opts.crop == CropTo::Trim {
@@ -909,8 +1000,8 @@ fn read_pages(
             scan.inks.clear();
         }
         if route {
-            let marked = marked_groups(&scan, &ocgs);
-            merge_order(&mut order, &mut known, &marked);
+            merge_order(&mut order, &mut known, &marked_groups(&scan, &ocgs));
+            merge_sublayers(&scan, &ocgs, &mut sublayers);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
         b.measure_type3(&mut scan, pdf.xref(), &settings);
@@ -930,12 +1021,12 @@ fn read_pages(
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
         }
-        // A file with several artboards writes, on each page, the art of its neighbours that
+        // A file with several artboards writes, on each page, the art of its neighbors that
         // reaches into the page's box: art lying wholly outside this page is theirs (each page
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
+                art.retain(|n| b.shows_on(ab, n));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -979,6 +1070,7 @@ fn read_pages(
         if opts.crop == CropTo::Bounding
             && let Some(art) = shown_bounds(&children, &b.outlined_lines)
         {
+            let art = on_page(art, shown, ai);
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
                 bounding_source = Some(ab);
@@ -1009,7 +1101,11 @@ fn read_pages(
             layer
         };
         if parts.is_empty() {
-            slots.push(Slot::Page(Box::new(page_layer(&mut b, vec![], true))));
+            let layer = page_layer(&mut b, vec![], true);
+            if ai {
+                blank_pages.insert(layer.id);
+            }
+            slots.push(Slot::Page(Box::new(layer)));
         }
         let mut page_layers = vec![];
         for (key, art) in parts {
@@ -1038,13 +1134,15 @@ fn read_pages(
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
+    // The first id after the pages' own objects.
+    let art_end = vectorcraft_doc::NodeId(b.next);
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
     // drawn): a group that first paints on a later page doesn't go on top of the others. Art that
     // overlaps keeps the order the pages paint it in, where some order of the layers does that.
     stack_groups(&mut slots, &order);
     let mut group_art = turns.restack(&mut b, &ocgs, &mut slots, &mut nesting, group_art);
     // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
-    let slots = with_empty_groups(slots, &order, &ocgs, &mut nesting);
+    let slots = with_empty_groups(slots, &order, &sublayers, &ocgs, &mut nesting);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
     let kept = b.keep_fonts();
@@ -1060,6 +1158,8 @@ fn read_pages(
     #[cfg(test)]
     tests::ASSEMBLES_PAGES.set(true);
     let mut clips = clip_layers(&mut group_art, &std::mem::take(&mut b.shared_clips), &ocgs);
+    // The import has no room for another knockout group of type, on any layer.
+    let mut full = false;
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -1071,9 +1171,28 @@ fn read_pages(
         };
         if let Some(art) = layer.children_mut() {
             keep_file_fonts(art, &b.lines, &kept, &b.images);
-            crate::import_lines::rebuild(art, &b.lines, &b.pages, &b.outlined_lines);
+            let lines = std::mem::take(&mut b.lines);
+            let pages = std::mem::take(&mut b.pages);
+            let outlined_lines = std::mem::take(&mut b.outlined_lines);
+            let mut ids = || {
+                let id = if full { None } else { b.group_id() };
+                full = id.is_none();
+                id
+            };
+            crate::import_lines::rebuild(art, &lines, &pages, &outlined_lines, &mut ids);
+            b.lines = lines;
+            b.pages = pages;
+            b.outlined_lines = outlined_lines;
         }
         doc.layers.push(Arc::new(layer));
+    }
+    // The layers of a `.ai` are the editor's: a blank page adds none to them. Without them each page has its
+    // own.
+    if route && doc.layers.iter().any(|l| !blank_pages.contains(&l.id)) {
+        doc.layers.retain(|l| !blank_pages.contains(&l.id));
+    }
+    if full {
+        b.warn(TYPE_STROKES_SHOW_FILLS);
     }
     for (k, blob) in b.images.drain() {
         doc.images.insert(k, blob);
@@ -1129,6 +1248,7 @@ fn read_pages(
         user_unit,
         srgb_but,
         apart,
+        art_pages: crate::ArtPages::new(b.pages.starts, art_end),
     })))
 }
 
@@ -1167,6 +1287,18 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
         _ => n.geometric_bounds().map(|b| outlined.get(&n.id).map_or(b, |(along, _)| along.bounding_box())),
     });
     bounds.reduce(|a, b| a.union(b))
+}
+
+/// `art`, the box of a page's art, limited to the page's box, `shown`. Type may reach past the page
+/// with its own box and not be clipped ([`clip_past_page`]). A box within the page edge tolerance is
+/// kept, and one that shares no area with the page gives `shown`. Art of a PDF-compatible `.ai` (`ai`)
+/// isn't clipped to the page (#646), so its box is kept.
+fn on_page(art: Rect, shown: Rect, ai: bool) -> Rect {
+    if ai || contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
+        return art;
+    }
+    let on_page = art.intersect(shown);
+    if on_page.area() > 0.0 { on_page } else { shown }
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
@@ -1233,11 +1365,7 @@ fn reopen_with_groups_on(
         .filter(|p| Ocgs::read(p).list.is_empty());
     let mut notes = vec![];
     if hide && turned_on.is_none() {
-        let note = if visibility_changes {
-            "the original PDF layer visibility was kept and the art of hidden layers was left out"
-        } else {
-            "the art of hidden layers couldn't be read and was left out"
-        };
+        let note = if visibility_changes { HIDDEN_LAYERS_LEFT_OUT } else { HIDDEN_LAYERS_UNREAD };
         notes.push(note.to_string());
     }
     let all_on = turned_on.is_some();
@@ -1254,8 +1382,8 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     InterpreterSettings {
         warning_sink: Arc::new(move |w| {
             let msg = match w {
-                InterpreterWarning::UnsupportedFont => "a font could not be read; its text was skipped",
-                InterpreterWarning::ImageDecodeFailure => "an image could not be decoded and was skipped",
+                InterpreterWarning::UnsupportedFont => super::note_kind::FONT_SKIPPED,
+                InterpreterWarning::ImageDecodeFailure => super::note_kind::IMAGE_SKIPPED,
                 InterpreterWarning::ContentTruncated => {
                     incomplete.store(true, Ordering::Relaxed);
                     return;
@@ -1335,8 +1463,13 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         }
         // What the page's lines of type were is told where their glyphs are (the outlines
         // stroked on them are looked for there), so that moves with them.
-        for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
-            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        for (_, facts) in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            for ink in facts.ink.iter_mut().chain(&mut facts.painted).chain(&mut facts.undrawn_ink) {
+                *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+            }
+            for ink in &mut facts.ink_turned {
+                ink.rect = ink.rect + ink.to_local(kurbo::Point::new(dx, 0.0)).to_vec2();
+            }
         }
         for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);
@@ -1348,7 +1481,7 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
     dx
 }
 
-/// Clips each object reaching past `page_box` to `shown`. Tells whether any did.
+/// Clips each object that [paints past](Builder::paints_past) `page_box` to `shown`. Tells whether any did.
 fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<'_>, shown: Rect, page_box: Rect) -> bool {
     let mut clipped = false;
     for (_, art) in parts.iter_mut() {
@@ -1356,7 +1489,7 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
             if b.out_of_memory() {
                 return clipped;
             }
-            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
+            if b.paints_past(page_box, n) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);
@@ -1478,6 +1611,22 @@ mod tests {
         let result = cancel::scope(&token, None, || read(&bytes, &ImportOptions::default()));
         assert!(matches!(result, Err(PdfError::Cancelled)));
         assert!(!ASSEMBLES_PAGES.get(), "cancellation stops before layers and text are assembled");
+    }
+
+    /// Art that ends within the tolerance keeps its box, other art stops at the page, and art wholly off
+    /// the page has the page's box.
+    #[test]
+    fn the_box_of_a_pages_art_stops_at_the_page() {
+        let page = Rect::new(0.0, 0.0, 100.0, 50.0);
+        for (art, want) in [
+            (Rect::new(-0.005, 10.0, 40.0, 20.0), Rect::new(-0.005, 10.0, 40.0, 20.0)),
+            (Rect::new(10.0, 10.0, 20.0, 10.0), Rect::new(10.0, 10.0, 20.0, 10.0)),
+            (Rect::new(-10.0, 10.0, 40.0, 60.0), Rect::new(0.0, 10.0, 40.0, 50.0)),
+            (Rect::new(200.0, 10.0, 240.0, 20.0), page),
+        ] {
+            assert_eq!(on_page(art, page, false), want, "{art:?}");
+            assert_eq!(on_page(art, page, true), art, "the art of an .ai keeps its box");
+        }
     }
 
     #[test]

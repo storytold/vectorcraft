@@ -16,6 +16,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         px: 1.0,
         center: (0.5 * size).to_point(),
         size,
+        painted: None,
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * size.hypot(),
@@ -337,6 +338,22 @@ fn a_part_of_the_object_draws_as_in_the_whole() {
                 let off = [0, 1, 2, 3].map(|c| p[c].abs_diff(q[c])).into_iter().max().unwrap();
                 assert!(off <= 2, "{id} at ({x}, {y}): {p:?}, in the whole {q:?}");
             }
+        }
+    }
+}
+
+/// Both of Ocean Ripple's shifts at their longest, turned by 45°, make one of 1.41 times that along
+/// one side of the object's bounds. The color still comes from within the bounds.
+#[test]
+fn turned_ripples_take_colors_from_within_the_bounds() {
+    let length = 40.0;
+    let far = 2.0f64.sqrt();
+    for n in [-far, -1.0, 1.0, far] {
+        for at in [-19.5, -3.0, 0.0, 12.0, 19.5] {
+            let from = at + distort::inward(n, at, length, 80.0);
+            // The longest shift ends at the bound.
+            let bound = 0.5 * length * n.signum();
+            assert!((from - bound).abs() < 1e-9, "a shift by {n} at {at} ends at {from}, not {bound}");
         }
     }
 }

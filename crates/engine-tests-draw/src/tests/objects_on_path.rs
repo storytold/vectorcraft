@@ -138,6 +138,74 @@ fn page_bounds_warn_when_placing_attached_art_snaps_it() {
     assert!((art.center().y - spine.y0).abs() < 1e-9, "{art:?} on {spine:?}");
 }
 
+/// Type with an inline symbol is laid out anew when the symbol gets wider. It stays centered on its place on the
+/// path, also in a group that the same edit adds.
+#[test]
+fn type_with_an_inline_symbol_stays_at_its_place_when_the_symbol_gets_wider() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge"})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [badge.0]})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Badge"})).unwrap();
+    let path = line(&mut s, (50.0, 300.0), (350.0, 300.0));
+    let group = attach(&mut s, path, &[text], json!({"pivot": 4}));
+    let was = bounds(&s, text);
+
+    let copy = s
+        .edit("Widen", |d, _| {
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).transform(craft_geom::Affine::scale_non_uniform(3.0, 1.0), false);
+            let source = d.node(group).unwrap().clone();
+            let copy = d.reid(&source);
+            let text = copy.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, copy).unwrap();
+            Ok(text)
+        })
+        .unwrap();
+    for id in [text, copy] {
+        let now = bounds(&s, id);
+        assert!(now.width() > was.width() + 30.0, "{was:?} {now:?}");
+        assert!((now.center() - was.center()).hypot() < 0.01, "{was:?} {now:?}");
+    }
+}
+
+#[test]
+fn inline_text_uses_the_edited_symbol_width_after_its_path_attachments_move() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge"})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [badge.0]})).unwrap();
+    let wide = rect(&mut s, 20.0, 40.0, 120.0, 20.0);
+    let inside = id_of(&s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": inside.0, "at": 1, "symbol": "Badge"})).unwrap();
+    let path = line(&mut s, (50.0, 300.0), (350.0, 300.0));
+    let group = attach(&mut s, path, &[inside], json!({"pivot": 4}));
+    // The symbol editor spreads the outer group onto its layer, keeping the attachment group intact.
+    let marker = rect(&mut s, 150.0, 298.0, 4.0, 4.0);
+    let card = id_of(&s.execute("symbol.new", &json!({"name": "Card", "ids": [group.0, marker.0]})).unwrap());
+    let outside = id_of(&s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Label", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": outside.0, "at": 1, "symbol": "Card"})).unwrap();
+
+    let layer = NodeId(s.execute("symbol.edit", &json!({"id": card.0})).unwrap()["layer"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let group = d.node(layer).unwrap().children().unwrap().iter().find_map(|n| n.extras().objects_on_path.as_deref()).unwrap();
+    let inside = group.members[0].id;
+    let was_inside = bounds(&s, inside);
+    let was_outside = bounds(&s, outside);
+
+    s.execute("symbol.update", &json!({"name": "Badge", "ids": [wide.0], "keepArt": true})).unwrap();
+
+    let now_inside = bounds(&s, inside);
+    assert!(now_inside.width() > was_inside.width());
+    assert!((now_inside.center() - was_inside.center()).hypot() < 0.01);
+    assert!(bounds(&s, outside).width() > was_outside.width());
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Text(text) = &d.node(outside).unwrap().kind else { panic!("expected outside text") };
+    let inline = text.runs.iter().find_map(|run| run.inline.as_ref()).unwrap();
+    assert_eq!(inline.bounds, d.inline_art_bounds("Card"));
+}
+
 #[test]
 fn objects_in_a_column_go_top_to_bottom() {
     let mut s = session();
@@ -447,6 +515,73 @@ fn attach_without_a_path_chooses_the_tool() {
 }
 
 #[test]
+fn attach_without_a_path_refuses_bad_params_and_keeps_the_tool() {
+    let mut s = session();
+    let ([left, ..], _) = squares_and_line(&mut s);
+    select(&mut s, &[left]);
+    let tool = s.tool_id().to_string();
+    assert_ne!(tool, "objectsOnPath");
+    for (bad, named) in [
+        (json!({"pivot": 9}), "`pivot`"),
+        (json!({"rotate": "x"}), "`rotate`"),
+        (json!({"ids": ["x"]}), "ids"),
+        (json!({"ids": [999999]}), "no such object id 999999"),
+        (json!({"path": null}), "invalid object id null"),
+    ] {
+        let error = s.execute("object.objectsOnPath.attach", &bad).unwrap_err().to_string();
+        assert!(error.contains(named), "{bad}: {error}");
+        assert_eq!(s.tool_id(), tool, "{bad}");
+    }
+    // A saved step without a path still chooses the tool.
+    s.replay("object.objectsOnPath.attach", &json!({"pivot": 9})).unwrap();
+    assert_eq!(s.tool_id(), "objectsOnPath");
+}
+
+#[test]
+fn a_saved_attach_with_a_path_refuses_null_ids() {
+    let mut s = session();
+    let ([left, ..], path) = squares_and_line(&mut s);
+    select(&mut s, &[left]);
+    let error = s.replay("object.objectsOnPath.attach", &json!({"path": path.0, "ids": null})).unwrap_err().to_string();
+    assert!(error.contains("ids must be an array of non-negative integer object ids"), "{error}");
+}
+
+/// These commands refuse null for the options below and read them as omitted in saved steps.
+#[test]
+fn a_null_option_is_refused_and_a_saved_step_keeps_the_value() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    let g = attach(&mut s, path, &[left, middle, right], json!({}));
+    s.execute("object.objectsOnPath.options", &json!({"spacing": 60, "start": 20})).unwrap();
+    // The object that Detach takes off the path without a `member`.
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": middle.0})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (cmd, bad) in [
+        ("object.objectsOnPath.options", json!({"spacing": null})),
+        ("object.objectsOnPath.options", json!({"start": null})),
+        ("object.objectsOnPath.options", json!({"ids": null, "start": 5})),
+        ("object.objectsOnPath.expand", json!({"ids": null})),
+        ("object.objectsOnPath.detach", json!({"member": null})),
+        ("object.objectsOnPath.moveMember", json!({"member": left.0, "target": right.0, "group": null})),
+    ] {
+        assert!(s.execute(cmd, &bad).is_err(), "{cmd} {bad}");
+        assert_eq!((space(&s, g), s.doc().unwrap().history.undo.len()), ((Some(60.0), 20.0), undo), "{cmd} {bad}");
+    }
+    s.replay("object.objectsOnPath.options", &json!({"ids": null, "spacing": null, "start": 30})).unwrap();
+    assert_eq!(space(&s, g), (Some(60.0), 30.0));
+    s.replay("object.objectsOnPath.options", &json!({"spacing": 50, "start": null})).unwrap();
+    assert_eq!(space(&s, g), (Some(50.0), 30.0));
+    s.replay("object.objectsOnPath.moveMember", &json!({"member": left.0, "target": right.0, "group": null})).unwrap();
+    assert_eq!(orders(&s, g).0, [middle, right, left]);
+
+    s.execute("object.objectsOnPath.selectMember", &json!({"member": middle.0})).unwrap();
+    s.replay("object.objectsOnPath.detach", &json!({"member": null})).unwrap();
+    let (parent, index) = place_of(&s, g);
+    assert_eq!(place_of(&s, middle), (parent, index + 1));
+    assert_eq!(orders(&s, g).0, [right, left]);
+}
+
+#[test]
 fn what_cannot_be_attached_is_refused_with_a_reason() {
     let mut s = session();
     let ([left, _, right], path) = squares_and_line(&mut s);
@@ -568,6 +703,25 @@ fn space_sets_the_distance_between_the_objects_in_one_undo_step() {
     s.execute("object.objectsOnPath.options", &json!({"spacing": "auto", "start": 0})).unwrap();
     assert_eq!(space(&s, g), (None, 0.0));
     assert_eq!(center(&s, right).x - center(&s, left).x, 300.0, "Auto spreads them to the end again");
+}
+
+#[test]
+fn options_with_an_unusable_pivot_or_rotate_change_nothing() {
+    let mut s = session();
+    let ([left, middle, right], path) = squares_and_line(&mut s);
+    attach(&mut s, path, &[left, middle, right], json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (bad, field) in [
+        (json!({"pivot": 9, "spacing": 10}), "`pivot`"),
+        (json!({"pivot": "top", "spacing": 10}), "`pivot`"),
+        (json!({"rotate": "x", "spacing": 10}), "`rotate`"),
+    ] {
+        let error = s.execute("object.objectsOnPath.options", &bad).unwrap_err().to_string();
+        assert!(error.contains(field), "{bad}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{bad}");
+    }
 }
 
 #[test]

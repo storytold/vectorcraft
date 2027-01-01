@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
+use crate::cmd::actionstudio::StepOrigins;
+use crate::cmd::relative_point::RelativePoint;
 use vectorcraft_tools::meshedit::MeshPointSelection;
 
 #[derive(Clone, Debug)]
@@ -17,6 +19,19 @@ pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outsi
 /// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
 pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
 
+/// The centers that [`crate::Session::box_centers`] measured, with all it measured them by.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnCenters {
+    pub(crate) doc: std::sync::Weak<Document>,
+    pub(crate) ids: Vec<NodeId>,
+    pub(crate) drawn: bool,
+    pub(crate) measure: vectorcraft_render::effects::preview::Measure,
+    pub(crate) square: bool,
+    /// The [`vectorcraft_doc::stroke_geometry::trim_key`] the strokes were measured with.
+    pub(crate) trim: u64,
+    pub(crate) centers: Vec<(NodeId, craft_geom::Point)>,
+}
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -31,6 +46,9 @@ pub struct Interaction {
     pub(crate) effect: Option<&'static str>,
     /// Whether the current preview should keep its plain step label.
     pub(crate) suppress_subject: bool,
+    /// The last centers measured on the baseline, which later previews of the same objects take, so a drag
+    /// measures them once.
+    pub(crate) own_centers: Arc<std::sync::Mutex<Option<OwnCenters>>>,
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
@@ -38,6 +56,9 @@ pub struct Interaction {
     pub(crate) mesh_picks_before_drop: [Option<MeshPickSnapshot>; 2],
     /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
+    /// The selected freeform point before and after the preview on show removed a point. The next preview and a cancel
+    /// bring that point back, and its selection with it.
+    pub(crate) preview_removed_point: Option<PreviewPointSelection>,
     /// Row at the document baseline, independent of panel actions during a preview.
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
@@ -54,6 +75,9 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The `object.setBounds` request that the matrix in [`Interaction::preview`] was found for. On another baseline
+    /// the request is applied again, since the same matrix gives art of another size other bounds.
+    pub(crate) preview_request: Option<(String, Value)>,
     /// The art drawn or changed by the current stroke preview.
     pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
@@ -63,9 +87,19 @@ pub struct Interaction {
     /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
     /// caller's preview can be the latest.
     pub(crate) tool_preview: bool,
+    /// The drag lost all its targets. Release can still close the interaction.
+    pub(crate) tool_targets_lost: bool,
+    /// The drag's baseline before its first outside edit.
+    pub(crate) tool_start_doc: Option<Arc<Document>>,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
+    /// The origins that the preview's steps and then `preview_commands` gave, numbered through both: the
+    /// objects can have moved by the time the commit records them in the Action Studio list.
+    pub(crate) origins: StepOrigins,
+    /// The watched effects that the preview and `preview_commands` replaced, which counts once the
+    /// interaction is committed ([`crate::Session::watches_effect`]).
+    pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// Counts each replacement of the preview, which drops `preview_commands`.
     pub(crate) preview_run: u64,
     /// Indices of buffered screen exports that finished writing to disk.
@@ -134,10 +168,16 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
+    /// The artboard move or copy the previews make: Transform Again repeats it once the drag is
+    /// committed. None while the artboards are back where the drag began.
+    pub(crate) artboards_again: Option<ArtboardsAgain>,
     /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
+    /// The Caps Lock state ([`crate::Session::caps_lock`]) before a preview changed it, which a cancel puts
+    /// back. A `view.capsLock` call outside a preview keeps its state and clears this.
+    pub(crate) caps_lock: Option<bool>,
     /// The last Repeater made, changed or released by a preview or a command run directly in this
     /// interaction, or else the session's last Repeater once another command in it (a scale)
     /// changed it. Its settings are available within the interaction and are remembered for the
@@ -152,8 +192,9 @@ pub struct Interaction {
     /// Whether this interaction has shown a copy: a preview made one, and it was the last of its batch
     /// where [`crate::Session::pointer_samples`] fed one.
     pub(crate) copy_shown: bool,
-    /// The bounding box of `selection` in `doc`, measured once for a move drag
-    /// ([`crate::Session::move_drag_box`]): each step offsets it by the drag's move.
+    /// The bounding box of `selection` in `doc` for a move drag ([`crate::Session::move_drag_box`]).
+    /// It is measured once for the starting document and again when a command or a patch replaces
+    /// that document. Each step offsets it by the drag's move.
     pub(crate) move_box: std::sync::OnceLock<Option<vectorcraft_doc::OrientedBox>>,
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
@@ -202,11 +243,26 @@ impl Interaction {
     /// was made for draws an object it edits away from where it is stored. The tool gives the points the user sees, and
     /// leaves `drawn` out while both places are the same.
     pub(crate) fn keep_preview_on_canvas(&mut self) {
-        if self.tool_preview
-            && let Some((cmd, params)) = &mut self.preview
-        {
-            crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+        if self.tool_preview {
+            for (cmd, params) in self.preview.iter_mut().chain(&mut self.preview_request) {
+                crate::cmd::oncanvas::mark_drawn(cmd, params, &self.doc, &self.selection);
+            }
         }
+    }
+
+    /// The command and params that apply the preview again on another baseline, and whether to report pixel alignment
+    /// for them. A request ([`Interaction::preview_request`]) decides that itself.
+    pub(crate) fn preview_to_repeat(&self) -> Option<((String, Value), bool)> {
+        let preview = self.preview.as_ref()?;
+        Some(match &self.preview_request {
+            Some(request) => (request.clone(), false),
+            None => (preview.clone(), self.preview_warn_on_snap),
+        })
+    }
+
+    /// Whether what is on show follows the active tool's drag: its preview is the latest, or the drag it began has none.
+    pub(crate) fn follows_tool(&self) -> bool {
+        self.tool_preview || (self.tool && self.preview.is_none())
     }
 
     /// Whether the preview on show is of character settings for new type.
@@ -242,13 +298,36 @@ impl Interaction {
         }
         if self.previews_new_type() {
             self.preview = None;
+            // The commands that ran beside the preview move up into its place.
+            for (step, _) in &mut self.origins {
+                *step = step.saturating_sub(1);
+            }
         }
         start.chosen.clone()
+    }
+
+    /// Keeps the `origins` that the preview's steps gave, unless the preview failed.
+    pub(crate) fn note_preview_origins(&mut self, origins: StepOrigins) {
+        self.origins = if self.preview.is_some() { origins } else { Vec::new() };
+    }
+
+    /// Keeps the `origin` that the last of `preview_commands` gave, by the place that command gets after
+    /// the preview's own steps in the journal entry of a commit.
+    pub(crate) fn note_direct_origin(&mut self, origin: Option<RelativePoint>) {
+        let previewed = match &self.preview {
+            None => 0,
+            Some((command, params)) if command == "command.batch" => params["commands"].as_array().map_or(0, Vec::len),
+            Some(_) => 1,
+        };
+        let step = previewed + self.preview_commands.len().saturating_sub(1);
+        self.origins.extend(origin.map(|origin| (step, origin)));
     }
 
     pub(crate) fn clear_preview_commands(&mut self) {
         self.preview_run += 1;
         self.preview_commands.clear();
+        self.origins.clear();
+        self.replaced_effects.clear();
         self.screen_exports_written.clear();
         self.preview_selection_changed = false;
         self.preview_defaults_only = false;
@@ -260,7 +339,11 @@ impl Interaction {
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
-            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p))
+            || self
+                .preview
+                .iter()
+                .chain(&self.preview_commands)
+                .any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p) || crate::cmd::gradient::reorders_stops(id, p))
             || self.color_mode_paints.is_some()
             || self.inherited_preview_paint.is_some()
             || self.inherited_preview_paint_used
@@ -272,6 +355,13 @@ impl Interaction {
     pub fn by_tool(&self) -> bool {
         self.tool
     }
+}
+
+/// A freeform point selection ([`crate::Session::freeform_point`]) that a preview changed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewPointSelection {
+    pub(crate) before: Option<(usize, crate::cmd::gradient::StopOwner)>,
+    pub(crate) after: Option<(usize, crate::cmd::gradient::StopOwner)>,
 }
 
 #[derive(Clone, Debug)]
@@ -436,6 +526,36 @@ pub enum LastTransform {
     /// The last Transform Each's parameters: each object transforms about its own bounds, so the
     /// repeat runs the command on the selection of the moment rather than one matrix.
     Each(Value),
+    /// The last move or copy of artboards, which is repeated on those artboards or copies.
+    Artboards(Box<ArtboardsAgain>),
+}
+
+/// A move or copy of artboards that Transform Again repeats: a repeated copy copies the copies, so
+/// the artboards make an evenly spaced row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtboardsAgain {
+    /// The ids of the artboards that were moved, or of the copies.
+    pub ids: Vec<u32>,
+    /// The `artboard.move` params without the artboards, with the value each option had.
+    pub params: Value,
+    /// The object transform before it ([`crate::DocState::last_transform`]), which
+    /// `object.transformAgain {artboards: false}` repeats.
+    pub objects: Option<LastTransform>,
+    /// The perspective transform before it ([`crate::DocState::last_perspective`]).
+    pub perspective: Option<Value>,
+}
+
+impl ArtboardsAgain {
+    /// The repeat of an artboard move with `params` that left the artboards `ids` in `st`. `in_batch`: a step of a
+    /// batch made the move ([`crate::DocState::transform_to_repeat`]).
+    pub(crate) fn new(st: &crate::DocState, in_batch: bool, ids: Vec<u32>, params: Value) -> Self {
+        let (last, perspective) = st.transform_to_repeat(in_batch);
+        let (objects, before) = match last {
+            Some(LastTransform::Artboards(again)) => (again.objects.clone(), again.perspective.clone()),
+            last => (last.cloned(), None),
+        };
+        Self { ids, params, objects, perspective: perspective.cloned().or(before) }
+    }
 }
 
 /// This holds the copies that a transform or a perspective edit with `copy` made of an
@@ -569,6 +689,10 @@ pub(crate) struct BatchStash {
     /// The documents of `open` that library items were opened in and that had no file of their own when it started
     /// ([`crate::cmd::library::Libraries::opened`]).
     pub(crate) item_docs: Vec<u64>,
+    /// The new art on locked artboards that was selected in the documents of `open` when it started
+    /// ([`Selection::new_art`]), by [`crate::DocState::uid`] and [`crate::DocState::reverts`]: a step that puts the
+    /// selection back can keep it editable, until a Revert replaces the document.
+    pub(crate) new_art: std::collections::HashMap<(u64, u64), Arc<std::collections::HashSet<NodeId>>>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
@@ -580,7 +704,9 @@ pub(crate) struct BatchStash {
 impl BatchStash {
     /// The stash of a batch that starts with `docs` open.
     pub(crate) fn of(docs: &[crate::DocState]) -> Self {
-        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+        let new_art =
+            docs.iter().filter(|st| !st.selection.new_art.is_empty()).map(|st| ((st.uid, st.reverts), st.selection.new_art.clone())).collect();
+        Self { open: docs.iter().map(|st| st.uid).collect(), new_art, ..Self::default() }
     }
 
     /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so

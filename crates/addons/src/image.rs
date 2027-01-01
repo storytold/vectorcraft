@@ -89,11 +89,12 @@ fn colors_error(cmd: &str) -> vectorcraft_engine_base::EngineError {
 }
 
 /// The colors `v` lists to command `cmd`: an array of strings, or one string of them split by
-/// commas or spaces. Each is read as [`Color::from_hex`] reads it; one with an alpha part is refused.
+/// commas, spaces, tabs or line breaks (LF, CR or CRLF), with empty entries left out. Each is read
+/// as [`Color::from_hex`] reads it; one with an alpha part is refused.
 fn colors(v: &Value, cmd: &str) -> Result<Vec<[u8; 3]>> {
     // One past the most is enough to tell a list that is too long.
     let texts: Vec<&str> = match v {
-        Value::String(s) => s.split([',', ' ', '\t', '\n']).filter(|t| !t.is_empty()).take(MAX_COLORS + 1).collect(),
+        Value::String(s) => s.split([',', ' ', '\t', '\r', '\n']).filter(|t| !t.is_empty()).take(MAX_COLORS + 1).collect(),
         Value::Array(a) => a.iter().take(MAX_COLORS + 1).map(Value::as_str).collect::<Option<_>>().ok_or_else(|| colors_error(cmd))?,
         _ => return Err(colors_error(cmd)),
     };
@@ -358,11 +359,8 @@ pub fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> 
     {
         return Err(bad(cmd, format!("an image of {w} × {h} pixels is too large to change")));
     }
-    let mut opts = craft_image_codecs::DecodeOptions::default();
-    opts.limits.max_alloc = MAX_RASTER_ALLOC;
-    // As stored, which is how an image is drawn: an EXIF orientation does not turn it.
-    opts.keep_orientation = true;
-    let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| match e {
+    let limits = craft_image_codecs::Limits { max_alloc: MAX_RASTER_ALLOC, ..Default::default() };
+    let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &limits).map_err(|e| match e {
         // Within the allowance from its header: a file that can't hold the pixels it declares.
         craft_image_codecs::CodecError::LimitExceeded(_) if header.is_none() => bad(cmd, "the image is too large to change"),
         _ => bad(cmd, format!("the image's pixels can't be read: {e}")),

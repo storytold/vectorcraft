@@ -13,7 +13,7 @@
 //! folder (`ui.runInstalledScript {"script":"Export/PNG.jsx"}`). Chord texts read by [`stored`] are VectorCraft's (`Cmd+Shift+]`,
 //! `Comma`, `Period`, `~` for the backtick key, `=` for Plus with modifiers). Inside an [`Overrides`] keys and texts are the crate's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 pub(crate) use vectorcraft_ui_dialogs::keymap::chord_text;
 pub use vectorcraft_ui_dialogs::keymap::platform;
@@ -47,6 +47,12 @@ pub const TOGGLES: &[&str] = &[
     "perspective.grid.show",
     "perspective.grid.rulers",
 ];
+
+/// `name` with `chords`, every shortcut of what it names, as a hover text shows them: "Pen Tool (P, Shift+F6)". The name
+/// alone when there is none.
+pub(crate) fn with_keys(name: &str, chords: &[Chord]) -> String {
+    craft::ui::contract::tooltip::with_chords(name, chords, platform())
+}
 
 // ---------- entry keys ----------
 
@@ -245,20 +251,28 @@ fn defaults_of(key: &str, p: Platform) -> Vec<Binding> {
 
 /// Returns canvas paste bindings from the active keymap, or the defaults before the keymap is built.
 pub fn paste_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    bindings_where(keymap, platform, |id| id.starts_with("edit.paste"))
+}
+
+/// Returns the bindings of Copy and Cut from the active keymap, or the defaults before the keymap is built.
+pub fn copy_bindings(keymap: Option<&craft::keymap::Keymap>, platform: Platform) -> Vec<Binding> {
+    bindings_where(keymap, platform, |id| matches!(id, "edit.copy" | "edit.cut"))
+}
+
+/// The bindings of the commands whose id `wanted` accepts, as [`paste_bindings`] reads them.
+fn bindings_where(keymap: Option<&craft::keymap::Keymap>, platform: Platform, wanted: impl Fn(&str) -> bool) -> Vec<Binding> {
     if let Some(keymap) = keymap {
-        keymap.catalog().iter().filter(|def| def.command.id.starts_with("edit.paste")).flat_map(|def| keymap.bindings(&def.command)).collect()
+        keymap.catalog().iter().filter(|def| wanted(&def.command.id)).flat_map(|def| keymap.bindings(&def.command)).collect()
     } else {
-        vectorcraft_engine::command_specs()
-            .iter()
-            .filter(|spec| spec.id.starts_with("edit.paste"))
-            .flat_map(|spec| defaults_of(spec.id, platform))
-            .collect()
+        vectorcraft_engine::command_specs().iter().filter(|spec| wanted(spec.id)).flat_map(|spec| defaults_of(spec.id, platform)).collect()
     }
 }
 
 /// Every listed entry as the crate sees it, in dispatch priority: commands (engine, then UI),
 /// panels, tools, then the scripts of the Scripts folder, so that no script takes the place of a
-/// command of the app in a full keymap. Each tool is its own group: tools never cycle.
+/// command of the app in a full keymap. Each tool is its own group: tools never cycle. The names of
+/// plug-ins, scripts and script folders are marked as the user's own, so Keyboard Shortcuts shows
+/// them as written ([`shortcut_editor::menu_path`]).
 pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<CommandDef> {
     let rank = |e: &Entry| {
         if e.key.starts_with(crate::scripts_menu::COMMAND) {
@@ -273,15 +287,18 @@ pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<Comma
     };
     let mut entries: Vec<&Entry> = snapshot.entries.iter().collect();
     entries.sort_by_key(|e| rank(e));
+    let scripts: HashMap<String, &crate::scripts_menu::ScriptRow> = snapshot.scripts.iter().map(|row| (row.command.key(), row)).collect();
     entries
         .into_iter()
         .map(|e| {
-            let mut path: Vec<String> = e.group.split(" › ").filter(|s| !s.is_empty()).map(str::to_string).collect();
             let label = shortcut_editor::composed_label(&e.key).unwrap_or_else(|| e.label.clone());
-            path.push(label.clone());
-            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_path(path);
+            let (path, own) = shortcut_editor::menu_path(e, label.clone(), scripts.get(&e.key).copied());
+            let mut def = CommandDef::new(command_in(&e.key, &snapshot.effects), label, Scope::app()).with_named_path(path, own);
             if let Some(tool) = e.key.strip_prefix("tool:") {
                 def = def.with_kind(CommandKind::Tool { group: Some(tool.to_string()) });
+                if def.label != e.label {
+                    def = def.with_alias(e.label.clone());
+                }
             }
             // The release of the key fires too, and it puts the setting back.
             if def.command.id == switches::WHILE_HELD {

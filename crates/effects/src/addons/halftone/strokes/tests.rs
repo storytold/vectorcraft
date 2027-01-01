@@ -39,6 +39,7 @@ const RULES: Rules = Rules {
     whole: &|_| true,
     brush_reach: &|_, _| 0.0,
     symbol_brush_reach: |_, _, _, _, _| 0.0,
+    live_brush_reach: &|_, _| 0.0,
 };
 
 fn apart(nodes: Vec<Node>) -> Unstroked {
@@ -339,6 +340,37 @@ fn a_knockout_group_can_show_the_white_stroke_under_it() {
         assert_samples_through(&out);
         assert!(shows(&out.below[0], (15.0, 0.5)));
     }
+}
+
+/// The stroke goes above the dots of its own fill. With a see-through object over it in the same group,
+/// which removes the art under it there, the stroke stays in the sample.
+#[test]
+fn a_knockout_group_keeps_its_white_strokes_unless_it_removes_art() {
+    let framed = || leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    let translucent = |x| {
+        let mut n = leaf(7, x, vec![fill(BLACK)]);
+        n.opacity = 0.5;
+        n
+    };
+    let knocking = |members: Vec<Node>| {
+        let mut n = group(9, members);
+        n.knockout = Knockout::On;
+        n
+    };
+    assert_eq!(kept(vec![knocking(vec![framed(), leaf(6, 10.0, vec![fill(BLACK)])])]), (0, 1), "opaque art over it");
+    assert_eq!(kept(vec![knocking(vec![framed(), translucent(60.0)])]), (0, 1), "see-through art beside it");
+    let over = vec![knocking(vec![framed(), translucent(10.0)])];
+    let out = apart(over.clone());
+    assert_eq!((out.art, out.below.len(), out.above.len()), (over, 0, 0), "see-through art over it");
+    // A group inside it takes its knockout, but for one that is off.
+    for (knockout, strokes) in [(Knockout::Neutral, (0, 0)), (Knockout::Off, (1, 1))] {
+        let mut inner = group(8, vec![framed(), translucent(10.0)]);
+        inner.isolate = true;
+        inner.knockout = knockout;
+        assert_eq!(kept(vec![knocking(vec![inner])]), strokes, "in a group with {knockout:?}");
+    }
+    let opaque = knocking(vec![leaf(6, 10.0, vec![fill(BLACK)]), leaf(7, 12.0, vec![fill(BLACK)])]);
+    assert_eq!(kept(vec![framed(), opaque]), (0, 1), "opaque members hide the stroke below the group");
 }
 
 #[test]
@@ -796,12 +828,17 @@ fn a_brushed_stroke_can_cover_a_white_stroke_past_its_nominal_line() {
     brush.brush = Some("Wide".into());
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     let over = leaf(6, 29.0, vec![AppearanceItem::Stroke(brush)]);
-    let rules = Rules { brush_reach: &|_, _| 12.0, ..RULES };
-    let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under, over], &rules);
-    assert_eq!((out.below.len(), out.above.len()), (1, 1));
-    assert_samples_through(&out);
-    assert!(shows(&out.below[0], (19.5, 10.0)) && !shows(&out.above[0], (19.5, 10.0)));
-    assert!(shows(&out.above[0], (0.5, 10.0)) && !shows(&out.below[0], (0.5, 10.0)));
+    // The live effects in the art and the rest of it both count from the path, so the farther one is the reach.
+    for (plain, live) in [(12.0, 0.0), (4.0, 12.0), (12.0, 12.0)] {
+        let rules = Rules { brush_reach: &|_, _| plain, live_brush_reach: &|_, _| live, ..RULES };
+        let out = without_white_strokes(&Document::new(100.0, 100.0), vec![under.clone(), over.clone()], &rules);
+        assert_eq!((out.below.len(), out.above.len()), (1, 1), "{plain}, {live}");
+        assert_samples_through(&out);
+        assert!(shows(&out.below[0], (19.5, 10.0)) && !shows(&out.above[0], (19.5, 10.0)), "{plain}, {live}");
+        for kept in [(0.5, 10.0), (10.0, 0.5)] {
+            assert!(shows(&out.above[0], kept) && !shows(&out.below[0], kept), "{plain}, {live}: {kept:?}");
+        }
+    }
 }
 
 #[test]

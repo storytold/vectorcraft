@@ -864,7 +864,7 @@ pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
 /// Open New Document with the next untitled name and the initial settings from [`offered`].
 pub fn open(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else {
-        app.status(tl!("There is no window to show New Document in."));
+        app.status("There is no window to show New Document in.");
         return;
     };
     let setup = Setup::of(app);
@@ -1568,7 +1568,8 @@ mod tests {
             assert_eq!(fields(&app)["profile"], profile);
             create(&mut app);
             assert!(app.dialogs().unwrap().with(|h| !h.is_open::<Hosted>()), "{:?}", app.ui.status);
-            assert_eq!(app.session.active().unwrap().transparency_grid, shown, "{profile}");
+            let session = &app.session;
+            assert_eq!(session.active().unwrap().transparency_grid_enabled(session.prefs.transparency_grid_by_default), shown, "{profile}");
         }
     }
 

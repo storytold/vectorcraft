@@ -131,6 +131,8 @@ pub(super) struct PlacementDepth {
     patterns: HashMap<String, usize>,
     structural_symbols: HashMap<usize, StructuralHeight>,
     source_counts: RefCell<HashMap<String, (Weak<Node>, usize)>>,
+    /// The art of each symbol before placement changes it.
+    sources: HashMap<String, Arc<Node>>,
     drawn_definitions: RefCell<Option<Vec<DefinitionRoot>>>,
     definition_revision: usize,
     starts_over_depth: bool,
@@ -153,9 +155,17 @@ impl PlacementDepth {
         count
     }
 
+    /// The art of `symbol` for its instance `n`: `placed`, its definition with the placements made so
+    /// far, or its own art when `n` repaints it. A stain on `n` also colors the stains of the instances
+    /// in that art, which `placed` can have mixed into theirs already.
+    pub(super) fn source_for<'a>(&'a self, symbol: &str, placed: &'a Arc<Node>, n: &Node) -> &'a Arc<Node> {
+        self.sources.get(symbol).filter(|_| vectorcraft_doc::symbol_overrides::repaints(n)).unwrap_or(placed)
+    }
+
     pub(super) fn of(doc: &Document) -> Self {
         let mut out = Self::default();
         for (i, symbol) in doc.symbols.iter().enumerate() {
+            out.sources.entry(symbol.name.clone()).or_insert_with(|| symbol.art.clone());
             let id = out.add_art();
             out.symbols.entry(symbol.name.clone()).or_insert(id);
             out.symbol_art.push(id);
@@ -917,10 +927,8 @@ fn drawn_paints<'a>(doc: &Document, node: &'a Node) -> impl Iterator<Item = &'a 
 /// Inline symbols that survive layout, including the area frame's overset cutoff.
 pub(super) fn drawn_inline_symbols<'a>(doc: &Document, text: &'a TextObject) -> impl Iterator<Item = &'a str> + use<'a> {
     let layout = text.runs.iter().any(|run| run.inline.is_some()).then(|| crate::export::text_layout(doc, text).1);
-    layout
-        .into_iter()
-        .flat_map(|layout| layout.inlines)
-        .filter_map(|graphic| text.runs.get(graphic.run)?.inline.as_ref().map(|art| art.symbol.as_str()))
+    let runs: Vec<usize> = layout.iter().flat_map(|layout| &layout.inlines).map(|graphic| graphic.run).collect();
+    runs.into_iter().filter_map(|run| text.runs.get(run)?.inline.as_ref().map(|art| art.symbol.as_str()))
 }
 
 /// Art that can contribute to drawing depth. The PDF writer forces the root of placed symbols,
@@ -1352,11 +1360,24 @@ mod tests {
             assert_eq!(result, !depth, "a newly visible graphic must also pass the draw depth check");
             assert_eq!(index.definition_roots().contains(&late), !depth, "refresh inline users and roll back on refusal");
 
-            assert_eq!(super::super::place_repainted_instances(&mut doc, false).placement_limited, depth);
-            assert_eq!(matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), depth);
+            // Placement keeps the size of the lead graphic, so the second one stays out of the frame.
+            let size = doc.inline_art_bounds("Lead");
+            assert!(!super::super::place_repainted_instances(&mut doc, false).placement_limited);
+            assert!(!matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), "the lead graphic is placed");
+            assert_eq!(doc.inline_art_bounds("Lead"), size);
+            assert_ne!(doc.symbol_art_bounds("Lead"), size);
+            let mut shown = vec![];
+            for layer in &doc.layers {
+                layer.walk(&mut |node| {
+                    if let NodeKind::Text(text) = &node.kind {
+                        shown.extend(drawn_inline_symbols(&doc, text).map(str::to_owned));
+                    }
+                });
+            }
+            assert_eq!(shown, ["Lead"]);
             let mut live_repeat = false;
             doc.symbols[1].art.walk(&mut |node| live_repeat |= matches!(node.kind, NodeKind::Repeat(_)));
-            assert_eq!(live_repeat, depth, "the next placement pass must discover newly visible inline art");
+            assert!(live_repeat, "art that nothing draws is not placed");
         }
     }
 

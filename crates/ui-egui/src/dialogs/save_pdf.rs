@@ -261,7 +261,7 @@ fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<Sa
 /// holds and the export needs.
 fn settings_json(s: &PdfSettings) -> Map<String, Value> {
     // A plain settings struct always serializes; an empty object only stands in for the impossible.
-    let Ok(Value::Object(mut m)) = serde_json::to_value(s) else { return Map::new() };
+    let Ok(Value::Object(mut m)) = pdf::settings_value(s) else { return Map::new() };
     if let Some(Value::Object(security)) = m.get_mut("security") {
         for (key, password) in [("openPassword", &s.security.open_password), ("permissionsPassword", &s.security.permissions_password)] {
             if !password.is_empty() {
@@ -360,9 +360,9 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
         });
     } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, open.option_generation)) {
         open.save_summary_for = None;
-        let message = tl!("Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
+        let message = "Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.";
         app.status(message);
-        announce(ctx, message, Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
         ctx.request_repaint();
     }
     let scope = open.save_summary_for.as_ref().map_or_else(ScopeHandle::capture, |pending| pending.scope.clone());
@@ -922,13 +922,13 @@ impl Drop for Checking {
 
 /// The document's warnings for `settings` (`document.pdfSettings` with an export in memory), kept
 /// until a field, the document, the saved PDF or flattener presets, the color settings in use, the loaded color
-/// profiles or the available fonts change, or the caller needs a scope with different read access. The export runs on a
-/// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
-/// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
+/// profiles, the installed plug-ins or the available fonts change, or the caller needs a scope with different read
+/// access. The export runs on a worker: `None` while it runs, unless `wait`, which waits for the current check. A stale
+/// check is canceled and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
 /// can replace a stale worker that has not started at once; it waits for one already in the encoder, and for one that
 /// OK or another drawing canceled. A check dropped by a closed dialog is waited for the same way. `None` also when fonts or
-/// a color profile arrived or the color settings changed before the check ended, with a result or without one: the next
-/// call checks again.
+/// a color profile arrived or the color settings or plug-ins changed before the check ended, with a result or without
+/// one: the next call checks again.
 fn check<'a>(
     app: &VectorcraftApp,
     open: &'a mut SavePdfOpen,
@@ -1038,13 +1038,14 @@ fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<
 
 /// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the
 /// revision of the saved PDF presets (which `preset` can name) and flattener presets (which
-/// `flattenerPreset` can name), the color settings in use and the loaded color profiles (which
-/// `output.destination` and `output.outputIntent` can name; [`crate::panels::color_key`]) and the
-/// available fonts (which decide what is embedded or outlined).
+/// `flattenerPreset` can name), the color settings in use, the loaded color profiles (which
+/// `output.destination` and `output.outputIntent` can name) and the installed plug-ins (whose effects make
+/// the art that is written; [`crate::panels::picture_key`]) and the available fonts (which decide what is embedded or
+/// outlined).
 fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -> egui::Id {
     let document = app.session.active().map(|s| (s.uid, s.revision));
     let presets = app.session.export_presets_revision();
-    let shared = (crate::panels::color_key(), vectorcraft_text::FontDb::global().generation());
+    let shared = (crate::panels::picture_key(), vectorcraft_text::FontDb::global().generation());
     egui::Id::unique((option_generation, settings.to_string(), document, presets, shared))
 }
 
@@ -1128,9 +1129,9 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
 }
 
 /// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
-/// during the wait, or a change of the color settings, makes the result stale, so the document is laid out and checked
-/// again. So does one that arrived after the document was laid out and before its check started: the document is laid
-/// out again before its result counts.
+/// during the wait, or a change of the color settings or the plug-ins, makes the result stale, so the document is laid
+/// out and checked again. So does one that arrived after the document was laid out and before its check started: the
+/// document is laid out again before its result counts.
 fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
     let scope = ScopeHandle::capture();
     lay_out_in_fonts_now(app);
@@ -1181,8 +1182,7 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
 /// Write the Summary's `text` (UTF-8) to `path`, else to a picked `<document> PDF Summary.txt`
 /// next to the document → `{path, bytes}`; a failed write is told over the dialog `over`, the one it was asked from.
 fn write_summary(app: &mut VectorcraftApp, over: Option<DialogId>, path: Option<String>, text: &str) -> Result<Value, String> {
-    let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+    let stem = app.session.active().map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let (name, bytes) = (format!("{stem} PDF Summary.txt"), text.len());
     let saved = move |app: &mut VectorcraftApp, path: String| {
         app.status(format!("Saved {path}"));

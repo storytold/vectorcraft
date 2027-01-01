@@ -17,12 +17,12 @@ use vectorcraft_brush::serde_json::Value;
 use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, paint_bounds, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, holds_area, paint_bounds, split, without_white_strokes,
 };
 
-use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
+use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback, without_lobe_fallback};
 use crate::live::Found;
 use crate::pattern::{Nesting, tile_depth, with_nesting};
 use crate::{RenderOptions, Renderer, region_pixels};
@@ -210,12 +210,39 @@ pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Opt
     (area.width() > 0.0 && area.height() > 0.0).then_some(InvertedPaper::Clipped(area))
 }
 
+/// Does `ht`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
+/// art that has no outline, such as a symbol instance? False when the art is only white strokes.
+pub(crate) fn leaves_dots_free(doc: &Document, n: &Node, ht: &Halftone) -> bool {
+    if holds_area(n) {
+        return !ht.clip;
+    }
+    let nodes = vec![split(n).0];
+    let measure = || {
+        let placed = shown_resources(doc, &nodes);
+        let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes.clone(), ht, true);
+        !art.is_empty() && outline.is_none()
+    };
+    crate::effects::measuring_effects(|| without_lobe_fallback(measure))
+}
+
+/// How many objects, anchors and bytes of type [`separated`] may make to measure brush art with live effects.
+/// Brush art past them counts as reaching everything, so white strokes under it stay in the dots.
+const MOST_BRUSH_PIECES: usize = 10 * crate::effects::MAX_LOOKED_AT;
+
 /// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the
 /// outline Clip to Art clips the dots to. With `retry_unclipped`, a missing outline lets the
 /// separation run again using the rules for unclipped dots.
 fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: bool) -> (Unstroked, Option<(BezPath, FillRule)>) {
     // Inverted dots that are not clipped fill the paper too, so no stroke can go below them.
-    let brushes = BrushLookup::default();
+    let (brushes, brush_effects) = (BrushLookup::default(), crate::effects::BrushArtBaker::default());
+    // The brush pieces that every measurement of the separation may make together.
+    let pieces_left = Cell::new(MOST_BRUSH_PIECES);
+    let live_brush_reach = |symbols: &SymbolBoxes, n: &Node| {
+        let mut left = pieces_left.get();
+        let reach = brush_effects.reach_past_paths_within(symbols, &brushes, n, &mut left);
+        pieces_left.set(left);
+        reach.min(MAX_COORD)
+    };
     let rules = Rules {
         below: ht.clip || !ht.invert,
         fills_clips: ht.invert,
@@ -224,6 +251,7 @@ fn separated(doc: &Document, nodes: Vec<Node>, ht: &Halftone, retry_unclipped: b
         whole: &|s| draws_whole(doc, &brushes, s),
         brush_reach: &vectorcraft_brush::reach,
         symbol_brush_reach: vectorcraft_brush::instance_reach,
+        live_brush_reach: &live_brush_reach,
     };
     let original = (ht.clip && retry_unclipped).then(|| nodes.clone());
     let mut separated = without_white_strokes(doc, nodes, &rules);
@@ -290,14 +318,14 @@ fn coverage(doc: &Document, outline: &(BezPath, FillRule), region: Rect, scale: 
     if let NodeKind::Path { rule, .. } = &mut area.kind {
         *rule = outline.1;
     }
-    let px = Renderer::new().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
+    let px = Renderer::for_pictures().render_region_with(&holding(doc, vec![area]), region, scale, &RenderOptions::default()).pixels;
     px.as_chunks::<4>().0.iter().map(|p| p[3]).collect()
 }
 
 /// [`sample`], with the 3D effects' rendered images made at Low quality when `draft` is set.
 fn sample_drafted(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, mono: bool, invert: bool, draft: bool) -> Option<Samples> {
     let tmp = holding(doc, nodes);
-    let mut r = Renderer::new();
+    let mut r = Renderer::for_pictures();
     let (w, h) = region_pixels(region, scale);
     let px = if mono {
         let white = RenderOptions { background: Some([255, 255, 255, 255]), skip_templates: true, three_d_draft: draft, ..Default::default() };

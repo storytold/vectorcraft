@@ -507,11 +507,15 @@ fn file_new_and_artboard_new_take_the_same_largest_side() {
     s.execute("artboard.new", &json!({"x": 0, "y": 20})).unwrap();
     assert_eq!(boards(&s)[1..], [Rect::new(0.0, 10.0, 0.5, 10.75), Rect::new(0.0, 20.0, 0.5, 20.75)]);
     // artboard.setProps keeps such sides when it changes something else, on a locked artboard too,
-    // and still raises a supplied side to 1 pt.
+    // and refuses another side below 1 pt. A saved step raises that side to 1 pt.
     s.execute("artboard.setProps", &json!({"index": 1, "name": "Small"})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 2, "locked": true})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 2, "name": "Small locked"})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "height": 0.5})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "height": 0.25})).unwrap();
+    let short = json!({"index": 0, "height": 0.5});
+    assert!(s.execute("artboard.setProps", &short).is_err());
+    assert_eq!(boards(&s)[0], Rect::new(0.0, 0.0, 0.5, 0.25));
+    s.replay("artboard.setProps", &short).unwrap();
     assert_eq!(boards(&s), [Rect::new(0.0, 0.0, 0.5, 1.0), Rect::new(0.0, 10.0, 0.5, 10.75), Rect::new(0.0, 20.0, 0.5, 20.75)]);
 }
 
@@ -609,11 +613,11 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
 }
 
 /// A document of the shipped Film & Video profile starts with the transparency grid shown; the
-/// other shipped profiles and the defaults start with it hidden. An edited profile's own setting
+/// other shipped profiles and the defaults inherit the preference. An edited profile's own setting
 /// wins, either way, and a profile file that can't be read leaves the shipped setting.
 #[test]
 fn film_and_video_documents_start_with_the_transparency_grid_shown() {
-    let grid = |s: &Session| s.doc().unwrap().transparency_grid;
+    let grid = |s: &Session| s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default);
     let mut s = Session::new();
     s.execute("file.new", &json!({"preset": "HDTV 1080p"})).unwrap();
     assert!(grid(&s));
@@ -633,6 +637,13 @@ fn film_and_video_documents_start_with_the_transparency_grid_shown() {
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     assert!(!grid(&s));
 
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    for params in [json!({"preset": "Letter"}), json!({"preset": "HDTV 1080p", "profile": null})] {
+        s.execute("file.new", &params).unwrap();
+        assert!(!s.doc().unwrap().transparency_grid_enabled(false), "{params} must inherit the preference");
+        assert!(grid(&s));
+    }
+
     // The shipped profile file has it on; hiding it there and saving starts its documents without it,
     // and Reset brings it back.
     let (mut s, dir, _root) = with_profiles("video-grid");
@@ -640,8 +651,10 @@ fn film_and_video_documents_start_with_the_transparency_grid_shown() {
     assert!(grid(&s));
     s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
     s.execute("document.save", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
     s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
     assert!(!grid(&s));
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
     s.execute("file.newProfiles.reset", &json!({"name": "Film & Video"})).unwrap();
     s.execute("file.new", &json!({"preset": "4K UHD"})).unwrap();
     assert!(grid(&s));
@@ -1722,6 +1735,40 @@ fn profile_defaults_stay_with_an_unrelated_object_selected() {
     assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.25));
     let id = s.execute("shape.rectangle", &json!({"x": 60, "y": 80, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
     assert_eq!((look(&s, id).0, look(&s, id).2), (Paint::None, Some(0.25)));
+}
+
+/// The profile's default style replaces the effects of the objects linked to it, also by equal ones. An object
+/// without the style keeps its own.
+#[test]
+fn profile_defaults_replace_the_effects_of_linked_objects() {
+    let (mut s, _, _root) = with_profiles("apply-defaults-effects");
+    let rotated = |s: &mut Session, fill: &str| {
+        let square = json!({"x": 10, "y": 10, "width": 40, "height": 40});
+        let id = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": fill})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.rotate", "item": null})).unwrap();
+        id
+    };
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    rotated(&mut s, "#ff0000");
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    s.execute("file.new", &json!({})).unwrap();
+    let linked = rotated(&mut s, "#00ff00");
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    let other = rotated(&mut s, "#0000ff");
+    let uid = s.doc().unwrap().uid;
+    let slots = [linked, other].map(|id| (uid, id, None, 0));
+    let effects = |s: &Session| slots.map(|slot| effect_at(&s.doc().unwrap().doc, &slot).cloned());
+    let before = effects(&s);
+    assert_eq!(before.each_ref().map(Option::is_some), [true; 2], "{before:?}");
+    slots.iter().for_each(|slot| s.watch_effect(*slot));
+    assert_eq!(slots.map(|slot| s.watches_effect(&slot)), [true; 2]);
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(effects(&s), before);
+    assert_eq!(slots.map(|slot| s.watches_effect(&slot)), [false, true]);
 }
 
 /// A profile whose [Normal Character Style] is set in one of its composite fonts gives the open

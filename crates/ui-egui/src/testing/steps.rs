@@ -262,17 +262,26 @@ pub mod dialogs {
         }
     }
 
+    /// Inspect open messages and confirmation dialogs.
     pub mod confirm {
+        /// The message open now, if one is: its message and detail.
         pub fn open_message(app: &crate::VectorcraftApp) -> Option<(String, String)> {
             crate::dialogs::confirm::open_message(app)
         }
 
+        /// The OK or Cancel confirmation open now, if one is: its message and detail as shown, and the command OK runs.
         pub fn open_question(app: &crate::VectorcraftApp) -> Option<(String, String, String)> {
             crate::dialogs::confirm::open_question(app)
         }
 
+        /// The files the question about replacing files names, while it is open.
         pub fn open_replace_files(app: &crate::VectorcraftApp) -> Option<Vec<String>> {
             crate::dialogs::confirm::open_replace_files(app)
+        }
+
+        /// The text under the question about replacing files as shown, while it is open.
+        pub fn open_replace_note(app: &crate::VectorcraftApp) -> Option<String> {
+            crate::dialogs::confirm::open_replace_note(app)
         }
     }
 
@@ -329,13 +338,17 @@ pub mod dialogs {
         pub const KEY: &str = crate::dialogs::relink::KEY;
     }
 
-    pub mod repeater_style {
-        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
-            crate::dialogs::repeater_style::open(app)
-        }
+    /// Repeat Options for a Repeater.
+    pub mod repeater_options {
+        /// The dialog's key in the window's dialogs.
+        pub const KEY: &str = crate::dialogs::repeater_options::KEY;
 
-        pub mod adjustment {
-            pub const KEY: &str = vectorcraft_ui_dialogs::repeater_style::adjustment::testing::KEY;
+        /// The reason Resize Changes Copy Count gives for a Repeater that has a template.
+        pub const RESIZE_COUNT_TEMPLATE_NOTE: &str = vectorcraft_ui_dialogs::panels::repeater::RESIZE_COUNT_TEMPLATE_NOTE;
+
+        /// Opens the dialog on the first selected Repeater.
+        pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
+            crate::dialogs::repeater_options::open(app)
         }
     }
 

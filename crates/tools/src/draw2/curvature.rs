@@ -31,7 +31,7 @@ use vectorcraft_doc::{NodeId, Selection};
 use super::{FEEDBACK, anchor_in, curvature_spline, editable_paths, end_handle, segment_in, smooth_handles};
 use crate::guides::{DrawSnap, Leave, Targets};
 use crate::select::past_mark;
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
+use crate::{Action, ContinuedEnd, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The command that edits a selected path.
 const EDIT: &str = "path.curvatureEdit";
@@ -166,17 +166,24 @@ fn resized(sp: &SubPath, pts: &[(Point, bool)], from: &[usize]) -> bool {
 }
 
 /// Whether the anchors of `sp` are the points of `pts`, in their order, moved and scaled along each axis. With
-/// `turned` they are also turned by a quarter, so that each axis lies along the other one.
+/// `turned` they are also turned by a quarter, so that each axis lies along the other one; a mirror that swaps
+/// the axes does not count.
 fn stretched(sp: &SubPath, pts: &[(Point, bool)], turned: bool) -> bool {
+    // The scale from one axis of the points to an axis of the anchors.
     let fits = |was: fn(Point) -> f64, now: fn(Point) -> f64| {
         let pairs = || pts.iter().zip(sp.anchors.iter()).map(|((p, _), a)| (was(*p), now(a.p)));
         let low = pairs().min_by(|a, b| a.0.total_cmp(&b.0));
         let high = pairs().max_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(((from, to), (far, far_to))) = low.zip(high) else { return false };
+        let ((from, to), (far, far_to)) = low.zip(high)?;
         let scale = if far > from { (far_to - to) / (far - from) } else { 0.0 };
-        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6)
+        pairs().all(|(was, now)| (to + (was - from) * scale - now).abs() <= 1e-6).then_some(scale)
     };
-    if turned { fits(|p| p.x, |p| p.y) && fits(|p| p.y, |p| p.x) } else { fits(|p| p.x, |p| p.x) && fits(|p| p.y, |p| p.y) }
+    if turned {
+        // A turn takes one axis to the other and that one to the opposite of the first.
+        fits(|p| p.x, |p| p.y).zip(fits(|p| p.y, |p| p.x)).is_some_and(|(across, down)| across * down <= 0.0)
+    } else {
+        fits(|p| p.x, |p| p.x).is_some() && fits(|p| p.y, |p| p.y).is_some()
+    }
 }
 
 /// The points of `sp` with the corner flags and the current point of `pts`, as many points. Anchors all at
@@ -907,6 +914,17 @@ impl CurvatureTool {
         vec![Action::Exec("path.curvature".into(), self.params(cx)), Action::Notify(done.into())]
     }
 
+    /// Turns point `i` of the path being drawn into a corner, or a corner into a smooth point, as one
+    /// undo step also when the curve stays the same: two points draw a line whatever they are.
+    fn toggle_corner(&mut self, cx: &ToolContext, i: usize) -> Vec<Action> {
+        self.pts[i].1 = !self.pts[i].1;
+        let mut out = self.draw(cx);
+        if let Some(Action::Exec(_, params)) = out.first_mut() {
+            params["cornerToggled"] = json!(true);
+        }
+        out
+    }
+
     /// Takes the points of the path being drawn, `id`, from where the canvas shows them when a blend
     /// turns it, or did before: a point placed can change that turn.
     fn follow_turn(&mut self, cx: &ToolContext, id: NodeId) {
@@ -1057,6 +1075,24 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    /// The object a new point snaps to, or with Alt the path whose end a press goes on from: a plain press
+    /// on that end selects and moves the point. None during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        let (snapped, tol) = (self.snap.hover_object(cx, p), point_tol(cx));
+        if self.busy() || (snapped.is_none() && !self.snap.may_have_anchor_near(cx, p, tol)) {
+            return None;
+        }
+        let end = || anchor_in(cx, editable_paths(cx), p, tol).map(|(id, ..)| id);
+        crate::pen::placed_or_continued(self.cursor(cx, p, mods), snapped, || if mods.alt { end() } else { None })
+    }
+    /// The draft continues from its last anchor. Outside a draft, it continues from the selected end.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if let Some(drawing) = self.drawing(cx) {
+            let &(other, _) = drawing.pts.first()?;
+            return (!drawing.closed).then_some(ContinuedEnd { path: drawing.id, subpath: 0, other });
+        }
+        current_end(cx).map(|end| ContinuedEnd { path: end.id, subpath: end.si, other: end.other })
+    }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.drag.is_none() {
             self.hover = None;
@@ -1092,8 +1128,7 @@ impl Tool for CurvatureTool {
                     if let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) {
                         let was_current = self.current.replace(i);
                         if ev.mods.alt {
-                            self.pts[i].1 = !self.pts[i].1;
-                            return self.draw(cx);
+                            return self.toggle_corner(cx, i);
                         }
                         if i == 0 && !self.closed && self.pts.len() >= 3 {
                             // Closing finishes the path.
@@ -1175,8 +1210,7 @@ impl Tool for CurvatureTool {
                     return anchor_in(cx, editable_paths(cx), p, point_tol(cx)).and_then(|hit| toggle(cx, hit)).into_iter().collect();
                 }
                 let Some(i) = self.drawing(cx).and_then(|d| d.hit_point(cx, p)) else { return vec![] };
-                self.pts[i].1 = !self.pts[i].1;
-                self.draw(cx)
+                self.toggle_corner(cx, i)
             }
             PointerKind::TripleClick => vec![],
         }

@@ -562,6 +562,25 @@ pub(super) fn keep_bare(path: &mut PathData, bare: &[bool]) {
     path.subpaths.retain(|_| bare.next() == Some(&true));
 }
 
+/// Does `n` show an object whose shape gives [`art_outline`] an area and leaves art without its white
+/// strokes: a filled path or compound path that encloses one, type with filled letters or an image, itself
+/// or in its plain groups and layers? False says nothing about the outline.
+pub fn holds_area(n: &Node) -> bool {
+    let encloses = |path: &PathData| path.subpaths.iter().any(|sp| !is_flat(sp));
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => n.appearance.has_drawn_fill() && encloses(path),
+        NodeKind::Compound { children, .. } => {
+            n.appearance.has_drawn_fill() && children.iter().any(|c| matches!(&c.kind, NodeKind::Path { path, .. } if encloses(path)))
+        }
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_none() && !r.style.fill.is_none() && r.text.chars().any(char::is_alphanumeric)),
+        NodeKind::Image(_) => true,
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            is_plain_container(n) && children.iter().any(|c| c.visible && holds_area(c))
+        }
+        _ => false,
+    }
+}
+
 /// Does any subpath of `path` enclose an area, once closed?
 fn has_area(path: &BezPath) -> bool {
     PathData::from_bezpath(path).subpaths.iter().any(|sp| !is_flat(sp))
@@ -701,6 +720,13 @@ mod tests {
 
     fn stroke(width: f64) -> AppearanceItem {
         AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), width))
+    }
+
+    /// A stroke with a brush, whose art the test gives.
+    fn brushed(width: f64) -> AppearanceItem {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        stroke.brush = Some("Marks".into());
+        AppearanceItem::Stroke(stroke)
     }
 
     fn path(id: u64, path: PathData, items: Vec<AppearanceItem>) -> Node {
@@ -1141,9 +1167,7 @@ mod tests {
             let square = self::path(0, shapes::rectangle(Rect::new(b.x0, b.y0 - 30.0, b.x0 + 20.0, b.y0)), vec![fill()]);
             Some(vec![square, line(0, b.y0 + 30.0, vec![stroke(10.0)])])
         };
-        let mut brushed = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-        brushed.brush = Some("Marks".into());
-        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![AppearanceItem::Stroke(brushed)])], &art).unwrap();
+        let o = art_outline(&Document::new(200.0, 200.0), &[line(1, 50.0, vec![brushed(2.0)])], &art).unwrap();
         assert!(holds(&o, 10.0, 30.0) && holds(&o, 60.0, 83.0), "{:?}", o.0);
         assert!(!holds(&o, 60.0, 50.0), "the stroke itself is not drawn: {:?}", o.0);
     }
@@ -1189,13 +1213,14 @@ mod tests {
     #[test]
     fn a_brush_draws_along_the_whole_path() {
         let subpaths = std::cell::Cell::new(0);
-        let art = |path: &PathData, _: &StrokeLayer, _: &mut usize| {
+        let art = |path: &PathData, s: &StrokeLayer, _: &mut usize| {
+            s.brush.as_ref()?;
             subpaths.set(path.subpaths.len());
             Some(vec![self::path(0, shapes::rectangle(Rect::new(80.0, 70.0, 90.0, 90.0)), vec![fill()])])
         };
         let mut both = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
         both.subpaths.extend(shapes::line(Point::new(0.0, 80.0), Point::new(100.0, 80.0)).subpaths);
-        let o = art_outline(&Document::new(200.0, 200.0), &[path(1, both, vec![fill(), stroke(2.0)])], &art).unwrap();
+        let o = art_outline(&Document::new(200.0, 200.0), &[path(1, both, vec![fill(), brushed(2.0)])], &art).unwrap();
         assert_eq!(subpaths.get(), 2);
         assert!(holds(&o, 20.0, 20.0) && holds(&o, 85.0, 85.0), "{:?}", o.0);
     }
@@ -1248,14 +1273,15 @@ mod tests {
     fn a_brush_with_too_much_art_is_left_out() {
         let square = |y: f64| self::path(0, shapes::rectangle(Rect::new(0.0, y, 20.0, y + 20.0)), vec![fill()]);
         let room = std::cell::Cell::new(0);
-        let art = |_: &PathData, _: &StrokeLayer, left: &mut usize| {
+        let art = |_: &PathData, s: &StrokeLayer, left: &mut usize| {
+            s.brush.as_ref()?;
             room.set(*left);
             *left = left.saturating_sub(5);
             Some(vec![square(80.0)])
         };
         let within =
             |nodes: &[Node], elements| art_outline_within(&Document::new(200.0, 200.0), nodes, &art, (MOST_STROKES, elements), MOST_EVALUATED);
-        let brushed = line(1, 50.0, vec![stroke(2.0)]);
+        let brushed = line(1, 50.0, vec![brushed(2.0)]);
         let nodes = [square(0.0), brushed.clone()];
         for (elements, held) in [(100, true), (4, false)] {
             let o = within(&nodes, elements).unwrap();

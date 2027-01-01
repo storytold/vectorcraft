@@ -101,12 +101,19 @@ pub enum PathEffect {
     Rainbow,
     /// Vertical edges stay vertical; the baseline follows the path.
     Skew,
-    /// Horizontal edges stay horizontal; vertical edges are perpendicular to the path.
+    /// Horizontal edges stay horizontal. Vertical edges are perpendicular to the path.
+    /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     #[serde(rename = "3dRibbon")]
     Ribbon3d,
-    /// No rotation: the left end of each glyph's baseline sits on the path.
+    /// Glyphs stay upright with the left end of each baseline on the path.
+    /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     StairStep,
-    /// The baseline centre sits on the path and glyphs point away from the path's centre.
+    /// The middle of the glyph's baseline sits on the path. Its vertical edges point at the path's center.
+    /// A glyph that does not join stands as with Rainbow when the middle of its baseline is at the
+    /// center or the line from the center runs along the path or nearly so.
+    /// In horizontal type, a joined letter bends along the path, as with Rainbow and Skew. Its
+    /// vertical edges point at the center all along the letter. They stand across the path where it
+    /// runs straight through the center and lie along the path where a curve passes through the center.
     Gravity,
 }
 
@@ -247,6 +254,16 @@ impl AreaOptions {
         }
         self.inset = near(self.inset * between);
         self.first_baseline_min = near(self.first_baseline_min * between);
+    }
+    /// Multiplies by `k` the gutters that a frame of one cell doesn't use, which
+    /// [`Self::scale_lengths`] keeps. The gutter that new area type has stays as it is.
+    pub(super) fn scale_unused_gutters(&mut self, k: f64) {
+        let new = Self::default();
+        if self.rows > 1 || self.columns > 1 || (self.gutter, self.row_gutter) == (new.gutter, new.row_gutter) {
+            return;
+        }
+        self.gutter = super::round_drawn_length(self.gutter * k);
+        self.row_gutter = self.row_gutter.map(|rows| super::round_drawn_length(rows * k));
     }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP

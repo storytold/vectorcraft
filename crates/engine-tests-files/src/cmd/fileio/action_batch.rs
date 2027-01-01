@@ -231,6 +231,31 @@ mod tests {
         assert_eq!(files.each_ref().map(|f| std::fs::read(f).unwrap()), before, "the files on disk are unchanged");
     }
 
+    /// An object that a random Transform effect moves in its file is moved as far where the batch places it.
+    #[test]
+    fn batch_placing_keeps_the_values_of_random_transforms() {
+        use vectorcraft_doc::random_transform::{flag, num, share};
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-random");
+        let mut in_file = 0.0;
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mut art = square_at(doc, 10.0);
+            let params = json!({"moveH": 40, "random": true});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            in_file = 40.0 * share(art.id.0, 2);
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let mut placed = vec![];
+        s.active().unwrap().doc.walk(|n| {
+            placed.extend(n.appearance.effects.iter().map(|e| (flag(&e.params, "random", false), num(&e.params, "moveH", 0.0))));
+        });
+        let [(random, moved)] = placed.as_slice() else { panic!("one effect: {placed:?}") };
+        assert!(!random && (moved - in_file).abs() < 1e-6, "{placed:?}, expected {in_file}");
+    }
+
     #[test]
     fn batch_placing_is_one_undo_step() {
         let dir = vectorcraft_testkit::TempDir::new("batch-place-undo");
@@ -2294,6 +2319,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_data_set_rows_keep_selection_warnings() {
+        use vectorcraft_engine_test_support::links::{Folder, RED, place, png, session, write};
+
+        let dir = Folder::new("batch-data-set-warnings");
+        let (photo, broken) = (dir.file("photo.png"), dir.file("broken.eps"));
+        write(&photo, &png(40, 30, RED));
+        write(&broken, b"%!PS-Adobe-3.0 EPSF-3.0\n%%EndComments\nnosuchoperator\n%%EOF\n");
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Alpha", "values": {"Photo": broken}})).unwrap();
+        s.execute("select.set", &json!({"ids": []})).unwrap();
+        let selected = s.execute("dataset.select", &json!({"name": "Alpha"})).unwrap();
+        assert_eq!(selected["warnings"].as_array().unwrap().len(), 1, "{selected}");
+
+        for (commands, failed) in [(json!([{"command": "object.unlockAll"}]), 0), (open_then_failing_align(), 1)] {
+            let r = s.execute("action.batch", &json!({"source": "datasets", "commands": commands, "stopOnError": false})).unwrap();
+            assert_eq!(r["count"], 1, "{r}");
+            assert_eq!(r["failed"], failed, "{r}");
+            let row = &r["processed"][0];
+            assert_eq!(row["dataset"], "Alpha", "{r}");
+            assert_eq!(row["warnings"], selected["warnings"], "{r}");
+        }
+    }
+
+    #[test]
     fn batch_data_sets_reserve_the_actual_numbered_export() {
         let dest = vectorcraft_testkit::TempDir::new("batch-data-set-numbered-export");
         let existing = dest.join("A-2-4.svg");
@@ -2462,6 +2514,27 @@ mod tests {
             assert_eq!(std::fs::read(existing).unwrap(), b"keep", "{command}");
             assert_eq!(file_names(&dest), [file("Alpha-2", 1), file("Alpha-2", 2), file("Alpha", 1)], "{command}");
         }
+    }
+
+    /// A step whose command does not write its `format` fails its data set and writes no file.
+    #[test]
+    fn batch_reports_an_export_step_with_a_format_its_command_does_not_write() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-refused-format");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let r = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets", "datasetFileNaming": "dataSetName",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [{"command": "document.exportEps", "params": {"format": "svg"}}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 1, "{r}");
+        assert!(r["processed"][0]["error"].as_str().unwrap().contains("`format` must be eps here, not `svg`"), "{r}");
+        assert_eq!(file_names(&dest), [""; 0], "{r}");
     }
 
     #[test]
@@ -2970,7 +3043,7 @@ mod tests {
         }
         let dest = tmp("save-after-linked-export");
         let other = tmp("save-after-linked-export-other");
-        let own = other.join("a.pdf");
+        let own = other.join("a.svg");
         write_svg(&dest, "a.svg", "red");
         // The source file, which the batch may save over in its folder, has a second name in another
         // folder. Neither folder takes a new file, so each step writes into the one file.
@@ -2991,7 +3064,7 @@ mod tests {
                     "destinationFolder": dest.to_string_lossy(), "overrideExport": false,
                     "commands": [
                         {"command": "file.saveAs", "params": {"format": "svg"}},
-                        {"command": "document.export", "params": {"format": "pdf", "path": own.to_string_lossy()}},
+                        {"command": "document.export", "params": {"format": "svg", "responsive": true, "path": own.to_string_lossy()}},
                         {"command": "file.saveAs", "params": {"format": "svg"}}
                     ]
                 }),
@@ -3000,7 +3073,9 @@ mod tests {
         assert_eq!(r["failed"], 1, "{r}");
         let error = r["processed"][0]["error"].as_str().unwrap_or_default();
         assert!(error.contains("action step 3 (`file.saveAs`) failed: the save would replace a.svg"), "{error}");
-        assert!(std::fs::read(&own).unwrap().starts_with(b"%PDF"), "the export is kept");
+        let kept = std::fs::read_to_string(&own).unwrap();
+        let root = kept.split_once("<svg").and_then(|(_, rest)| rest.split_once('>')).map(|(root, _)| root);
+        assert!(root.is_some_and(|root| !root.contains(" width=")), "the responsive export is kept: {kept}");
     }
 
     /// Whether the folder `dir` opens a name in another case as the same file.
@@ -3877,11 +3952,101 @@ mod tests {
             assert!(with(json!({"commands": step})), "{id} keeps its path without a destination folder");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
         }
-        for id in ["css.export", "file.print"] {
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed", "file.print"] {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
         }
-        assert!(!with(json!({"commands": [{"command": "css.export", "params": {}}]})), "CSS without a path: the data comes back");
+        for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed"] {
+            assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
+        }
+        let compare = |params: Value| json!({"commands": [{"command": "document.compare", "params": params}]});
+        assert!(with(compare(json!({"path": "/x/a.png", "diffPath": "/x/diff.png"}))), "each comparison replaces the picture of the last");
+        assert!(!with(compare(json!({"path": "/x/a.png"}))), "the image at `path` is only read");
+        let package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "file.package", "params": params}]});
+        assert!(with(package(json!({"folder": "/x"}))), "each package replaces the last in its own folder");
+        assert!(with(package(json!({"folder": ""}))), "an empty folder still writes the package");
+        assert!(!with(package(json!({}))), "without a folder the package data comes back");
+        let save_then_package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "document.save"}, {"command": "file.package", "params": params}]});
+        assert!(!with(save_then_package(json!({"folder": "/x"}))), "the redirected save gives each package its own name");
+        assert!(with(save_then_package(json!({"folder": "/x", "name": "Fixed"}))), "an explicit name keeps the package folder fixed");
+        let package = json!({"command": "file.package", "params": {"folder": "/x"}});
+        let (save, save_as) = (json!({"command": "document.save"}), json!({"command": "file.saveAs"}));
+        let template = json!({"command": "document.save", "params": {"format": "template"}});
+        for (steps, warned) in [
+            // A save after the package leaves the last data set's name for the next one.
+            (json!([package, save]), true),
+            (json!([package, save, package]), true),
+            (json!([template, package, save_as]), true),
+            (json!([save_as, package]), false),
+            (json!([save, package, package, save]), false),
+        ] {
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{steps}");
+        }
+        let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": [{"command": "object.unlockAll"}, save]});
+        assert!(!with(close), "Save and Close comes after every step");
+        // The save may be of the document that a step before it made or activated.
+        for (id, warned) in [("document.activate", true), ("file.new", true), ("file.recovery.restore", true), ("document.open", false)] {
+            let steps = json!([{"command": id}, {"command": "document.save"}, {"command": "document.activate", "params": {"index": 0}}, package]);
+            assert!(with(json!({"destinationFolder": "/out", "commands": steps})), "{id}, then back to the data sets' document");
+            let steps = json!([{"command": id}, {"command": "document.save"}, package]);
+            assert_eq!(with(json!({"destinationFolder": "/out", "commands": steps})), warned, "{id}, then a package");
+            let steps = json!([{"command": id}, {"command": "document.save"}]);
+            let close = json!({"destination": "saveAndClose", "destinationFolder": "/out", "commands": steps});
+            assert_eq!(with(close), warned, "{id}, then Save and Close");
+        }
+    }
+
+    /// For every engine command and param that name a write destination, the batch warns when the
+    /// step keeps that destination, or the pair is exempt for one of the reasons below.
+    #[test]
+    fn every_command_that_writes_files_is_covered_or_is_exempt() {
+        const EXEMPT: &[(&str, &str)] = &[
+            // A batch does not run in a batch.
+            ("action.batch", "destinationFolder"),
+            ("action.batch", "errorLogPath"),
+            // A number is added when the name is taken.
+            ("addon.document.exportAllOpen", "folder"),
+            ("addon.document.saveTimestampedCopy", "folder"),
+            ("links.unembed", "folder"),
+            // Paired PDFs refuse existing files.
+            ("cut.exportPdfs", "folder"),
+            // Batch Trace traces the files in a folder.
+            ("addon.document.batchTraceFolder", "destinationFolder"),
+            // These only set a preference.
+            ("prefs.set", "recoveryFolder"),
+            ("prefs.set", "templatesFolder"),
+            // Libraries, presets, preferences and settings.
+            ("brush.saveLibrary", "path"),
+            ("document.exportPresets.export", "path"),
+            ("file.info.saveTemplate", "path"),
+            ("flattener.presets.export", "path"),
+            ("graphicStyle.saveLibrary", "path"),
+            ("imageTrace.presets.export", "path"),
+            ("library.export", "path"),
+            ("material.export", "path"),
+            ("pdf.preset.export", "path"),
+            ("perspective.presets.export", "path"),
+            ("prefs.export", "path"),
+            ("print.presets.export", "path"),
+            ("swatch.library.save", "path"),
+            ("symbol.saveLibrary", "path"),
+            ("type.compositeFonts.export", "path"),
+            ("type.mojikumiSets.export", "path"),
+            ("view.proofSetup.save", "path"),
+            // Every data set in one file.
+            ("dataset.export", "path"),
+            ("variable.saveLibrary", "path"),
+        ];
+        let session = with_data_sets(&["A", "B"]);
+        let warns = |id: &str, key: &str| {
+            let step = json!({"command": id, "params": {key: "/x/a.out"}});
+            batch_overwrites_one_file(&session, &json!({"source": "datasets", "commands": [step]}))
+        };
+        let mut not_covered: Vec<_> = vectorcraft_testkit::path_roots::write_destinations().filter(|(id, key)| !warns(id, key)).collect();
+        let mut exempt = EXEMPT.to_vec();
+        not_covered.sort_unstable();
+        exempt.sort_unstable();
+        assert_eq!(not_covered, exempt);
     }
 
     /// An asset export that names a folder writes every data set there unless Override Export gives

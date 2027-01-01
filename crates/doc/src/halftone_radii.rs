@@ -3,11 +3,13 @@
 //! (#3260). [`Document::migrate_halftone_radii`] converts the radii of older documents, and
 //! [`Document::halftone_radii_to_points`] converts them back for a file saved for an older app.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::limits::FORMAT_VERSION;
+use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
 use crate::{Appearance, Document, Effect, Node, NodeKind, RepeatKind};
 
@@ -17,7 +19,7 @@ const HALFTONE: &str = "pixelate.colorHalftone";
 const RADIUS: &str = "maxRadius";
 /// The key of `Document::unknown` that holds the brush definitions (`vectorcraft-brush`'s
 /// `DOC_KEY`), whose art can carry effects.
-const BRUSHES: &str = "brushes";
+pub(crate) const BRUSHES: &str = "brushes";
 /// The radius (points) an older document's halftone without one drew with.
 const OLD_DEFAULT: f64 = 8.0;
 /// The range the radius was kept within in points, and is kept within in pixels.
@@ -83,6 +85,71 @@ impl Document {
             brushes(b, id, fix);
         }
     }
+
+    /// Do the params of any effect `id` that [`Document::each_effect`] reaches pass `test`?
+    pub(crate) fn any_effect(&self, id: &str, test: &dyn Fn(&Value) -> bool) -> bool {
+        self.any_saved_object(&|n| object_any(n, id, test))
+            || self.graphic_styles.iter().any(|s| appearance_any(&s.appearance, id, test))
+            || self.unknown.get(BRUSHES).is_some_and(|b| brushes_any(b, id, test))
+    }
+
+    /// Does any object in the art, symbols, patterns (and the one being edited as it was), graph
+    /// designs and their opacity masks pass `test`?
+    pub(crate) fn any_saved_object(&self, test: &dyn Fn(&Node) -> bool) -> bool {
+        let patterns = self.patterns.iter().chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+        let mut roots = self
+            .layers
+            .iter()
+            .chain(self.symbols.iter().map(|s| &s.art))
+            .chain(patterns.flat_map(|p| p.art.iter()))
+            .chain(self.graph_designs.iter().map(|g| &g.art));
+        roots.any(|n| any_object(n, test))
+    }
+}
+
+/// Does any object of `n`'s subtree, its opacity masks included, pass `test`?
+fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool) -> bool {
+    test(n)
+        || n.extras().mask.as_ref().is_some_and(|m| any_object(&m.art, test))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| any_object(c, test)))
+}
+
+/// `fix` each object of `n`'s subtree, its opacity masks included, that passes `test`. Only those
+/// objects and the ones they are in are copied: a save shares the rest with the open document.
+pub(crate) fn fix_objects(n: &mut Arc<Node>, test: &dyn Fn(&Node) -> bool, fix: &mut dyn FnMut(&mut Node)) {
+    let mut found = HashSet::new();
+    if find_objects(n, test, &mut found) {
+        fix_found(n, &found, test, fix);
+    }
+}
+
+/// Add the objects of `n`'s subtree that pass `test`, and the ones they are in, to `found`.
+/// Returns `true` when there is any.
+fn find_objects(n: &Arc<Node>, test: &dyn Fn(&Node) -> bool, found: &mut HashSet<*const Node>) -> bool {
+    let mut any = test(n);
+    for c in n.extras().mask.iter().map(|m| &m.art).chain(n.children().into_iter().flatten()) {
+        any |= find_objects(c, test, found);
+    }
+    if any {
+        found.insert(Arc::as_ptr(n));
+    }
+    any
+}
+
+fn fix_found(n: &mut Arc<Node>, found: &HashSet<*const Node>, test: &dyn Fn(&Node) -> bool, fix: &mut dyn FnMut(&mut Node)) {
+    if !found.contains(&Arc::as_ptr(n)) {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if test(n) {
+        fix(n);
+    }
+    if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
+        fix_found(&mut m.art, found, test, fix);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        fix_found(c, found, test, fix);
+    }
 }
 
 impl StyleLibrary {
@@ -116,6 +183,16 @@ fn brushes(v: &mut Value, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     }
 }
 
+/// Do the params of any effect `id` in JSON `v` (brush definitions) pass `test`?
+fn brushes_any(v: &Value, id: &str, test: &dyn Fn(&Value) -> bool) -> bool {
+    match v {
+        Value::Object(m) if m.get("id").and_then(Value::as_str) == Some(id) => test(m.get("params").unwrap_or(&Value::Null)),
+        Value::Object(m) => m.values().any(|v| brushes_any(v, id, test)),
+        Value::Array(a) => a.iter().any(|v| brushes_any(v, id, test)),
+        _ => false,
+    }
+}
+
 /// `e`'s radius times `k` (pixels a point, or points a pixel), within the effect's range, when it
 /// is a Color Halftone. Its default is 8 in either unit. `true` when the range changes the scaled
 /// radius by more than rounding does (4 pt opened at 300 ppi is a hair off 4 pt again).
@@ -123,7 +200,7 @@ fn rescale(e: &mut Effect, k: f64) -> bool {
     if e.id != HALFTONE {
         return false;
     }
-    let pt = e.params.get(RADIUS).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(OLD_DEFAULT);
+    let pt = num(&e.params, RADIUS, OLD_DEFAULT);
     let px = pt.clamp(*RANGE.start(), *RANGE.end()) * k;
     if !e.params.is_object() {
         e.params = Value::Object(Default::default());
@@ -133,8 +210,37 @@ fn rescale(e: &mut Effect, k: f64) -> bool {
     (kept - px).abs() > 1e-9
 }
 
+fn appearance_any(a: &Appearance, id: &str, test: &dyn Fn(&Value) -> bool) -> bool {
+    a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.id == id && test(&e.params))
+}
+
 fn has_effect(a: &Appearance, id: &str) -> bool {
-    a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.id == id)
+    appearance_any(a, id, &|_| true)
+}
+
+/// Do the params of any effect `id` that [`node`] fixes on `n` itself pass `test`?
+fn object_any(n: &Node, id: &str, test: &dyn Fn(&Value) -> bool) -> bool {
+    let shaper = n.extras().shaper.as_deref();
+    let mut edits = shaper.into_iter().flat_map(|s| {
+        let faces = s.faces.iter().filter_map(|f| f.paint.as_ref());
+        faces.chain(s.edges.iter().filter_map(|e| e.paint.as_ref()))
+    });
+    appearance_any(&n.appearance, id, test) || (id != HALFTONE && own_lists_any(n, id, test)) || edits.any(|p| appearance_any(p, id, test))
+}
+
+/// Do the params of any effect `id` of `n`'s type path, or in the list a Repeater keeps of its
+/// boundary's effects, pass `test`?
+fn own_lists_any(n: &Node, id: &str, test: &dyn Fn(&Value) -> bool) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().is_some_and(|a| appearance_any(a, id, test)),
+        NodeKind::Repeat(r) => match &r.kind {
+            RepeatKind::Repeater(grid) => {
+                grid.boundary_distortion.as_deref().is_some_and(|b| b.effects.iter().any(|e| e.id == id && test(&e.params)))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
@@ -149,7 +255,11 @@ fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
 /// pixels in every document version, also in the version 2 documents that VectorCraft 0.26 and
 /// 0.27 save for older apps.
 fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
-    let n = Arc::make_mut(n);
+    fix_objects(n, &|n| object_any(n, id, &|_| true), &mut |n| object(n, id, fix));
+}
+
+/// [`node`] for `n` itself, without its opacity mask and the objects in it.
+fn object(n: &mut Node, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     if has_effect(&n.appearance, id) {
         appearance(&mut n.appearance, id, fix);
     }
@@ -169,21 +279,11 @@ fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     {
         b.effects.iter_mut().filter(|e| e.id == id).for_each(&mut *fix);
     }
-    if let Some(x) = n.extras_if_any() {
-        if let Some(m) = x.mask.as_mut() {
-            node(&mut m.art, id, fix);
-        }
-        // A Shaper Group's face and edge edits paint with appearances of their own.
-        if let Some(s) = x.shaper.as_mut() {
-            let faces = s.faces.iter_mut().filter_map(|f| f.paint.as_mut());
-            for p in faces.chain(s.edges.iter_mut().filter_map(|e| e.paint.as_mut())) {
-                appearance(p, id, fix);
-            }
-        }
-    }
-    if let Some(ch) = n.children_mut() {
-        for c in ch {
-            node(c, id, fix);
+    // A Shaper Group's face and edge edits paint with appearances of their own.
+    if let Some(s) = n.extras_if_any().and_then(|x| x.shaper.as_mut()) {
+        let faces = s.faces.iter_mut().filter_map(|f| f.paint.as_mut());
+        for p in faces.chain(s.edges.iter_mut().filter_map(|e| e.paint.as_mut())) {
+            appearance(p, id, fix);
         }
     }
 }
@@ -213,10 +313,34 @@ mod tests {
         let mut e = halftone(None);
         rescale(&mut e, 300.0 / 72.0);
         assert!((radius(&e) - 33.333333333333336).abs() < 1e-9);
+        // Text drew at the number it starts with.
+        let mut e = halftone(None);
+        e.params[RADIUS] = json!("16 pt");
+        rescale(&mut e, 150.0 / 72.0);
+        assert!((radius(&e) - 33.333333333333336).abs() < 1e-9);
         // Other effects keep their parameters.
         let mut blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };
         rescale(&mut blur, 300.0 / 72.0);
         assert_eq!(blur.params, json!({"radius": 8.0}));
+    }
+
+    /// The fix reaches an object in an opacity mask in a group, and the art beside it stays shared.
+    #[test]
+    fn a_fix_copies_only_the_objects_that_need_it() {
+        let group = |id: u64, children: Vec<Arc<Node>>| Node::group(crate::NodeId(id), children);
+        let mut found = group(1, vec![]);
+        found.appearance.effects.push(halftone(Some(8.0)));
+        let mask = crate::OpacityMask::new(found, true);
+        let (masked, plain) = (group(2, vec![]).with_mask(Some(Box::new(mask))), group(3, vec![Arc::new(group(4, vec![]))]));
+        let before = Arc::new(group(5, vec![Arc::new(masked), Arc::new(plain)]));
+        let mut after = before.clone();
+        node(&mut after, HALFTONE, &mut |e| e.params[RADIUS] = json!(9.0));
+        let in_mask = |n: &Node| radius(&n.children().unwrap()[0].extras().mask.as_ref().unwrap().art.appearance.effects[0]);
+        assert_eq!((in_mask(&before), in_mask(&after)), (8.0, 9.0));
+        assert!(Arc::ptr_eq(&before.children().unwrap()[1], &after.children().unwrap()[1]), "the group without one");
+        let mut same = after.clone();
+        node(&mut same, "blur.gaussian", &mut |_| panic!("no such effect"));
+        assert!(Arc::ptr_eq(&same, &after));
     }
 
     #[test]

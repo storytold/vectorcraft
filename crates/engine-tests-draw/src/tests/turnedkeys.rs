@@ -13,6 +13,7 @@ use crate::*;
 mod boxes;
 mod drags;
 mod drawing;
+mod envelopes;
 mod keys;
 
 include!("../../../engine/src/tests/support/turnedkeys.rs");

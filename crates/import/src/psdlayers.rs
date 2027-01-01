@@ -1166,14 +1166,41 @@ struct Canvas {
     /// Its colors are sRGB in a file whose other colors are numbers of its profile: a fill that
     /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
     srgb: bool,
-    /// Some of its colors are inks converted to RGB ([`Builder::drawn_from_inks`]).
-    inks: bool,
+    /// The place of the canvas (its left, top, right and bottom) around its colors that are inks
+    /// converted to RGB ([`Builder::drawn_from_inks`]), if it has any.
+    inks: Option<[i64; 4]>,
+}
+
+/// Is `x`, `y` of the canvas in `place`, a left, top, right and bottom?
+fn within([left, top, right, bottom]: [i64; 4], x: i64, y: i64) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
+/// `place`, a left, top, right and bottom, grown around the pixel at `x`, `y` of the canvas.
+fn reach(place: &mut Option<[i64; 4]>, x: i64, y: i64) {
+    let [left, top, right, bottom] = place.unwrap_or([x, y, x, y]);
+    *place = Some([left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1)]);
 }
 
 impl Canvas {
     fn from_image(left: i64, top: i64, img: &RgbaImage) -> Self {
         let px = img.pixels().map(|p| p.0.map(|v| f32::from(v) / 255.0)).collect();
-        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false, inks: false }
+        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false, inks: None }
+    }
+    /// Can the color at `x`, `y` of the canvas be an ink's ([`Self::inks`])?
+    fn inked(&self, x: i64, y: i64) -> bool {
+        self.inks.is_some_and(|place| within(place, x, y))
+    }
+    /// The place around the painted pixels in [`Self::inks`].
+    fn painted_inks(&self) -> Option<[i64; 4]> {
+        let painted = |x: i64, y: i64| self.get(x, y).is_some_and(|p| p[3] > 0.0);
+        let [left, top, right, bottom] = self.inks?;
+        // Each side moves in to the first painted pixel: at once where the place is all painted.
+        let top = (top..bottom).find(|&y| (left..right).any(|x| painted(x, y)))?;
+        let bottom = (top..bottom).rfind(|&y| (left..right).any(|x| painted(x, y)))? + 1;
+        let left = (left..right).find(|&x| (top..bottom).any(|y| painted(x, y)))?;
+        let right = (left..right).rfind(|&x| (top..bottom).any(|y| painted(x, y)))? + 1;
+        Some([left, top, right, bottom])
     }
     /// Its left, top, right and bottom.
     fn edges(&self) -> [i64; 4] {
@@ -1416,10 +1443,17 @@ fn note(out: &mut Vec<String>, n: usize, (one, many): (&str, &str)) {
     }
 }
 
+const TYPE_AS_PIXELS: (&str, &str) =
+    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable");
+const INKS_AS_RGB: (&str, &str) = (
+    "1 CMYK layer came in as RGB: its inks need more memory than allowed",
+    "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
+);
+
 /// The layer warnings in English, the form for one layer and the form for more, in the order a
 /// file's warnings list them.
 pub const LAYER_WARNINGS: [(&str, &str); 14] = [
-    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable"),
+    TYPE_AS_PIXELS,
     ("1 adjustment layer was not applied", "{n} adjustment layers were not applied"),
     (
         "1 fill layer was not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
@@ -1447,14 +1481,30 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
         "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed",
         "{n} layers clipped to the layer below came in unclipped: the merge needs more memory than allowed",
     ),
-    (
-        "1 CMYK layer came in as RGB: its inks need more memory than allowed",
-        "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
-    ),
+    INKS_AS_RGB,
 ];
 
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
 pub const MERGED_WARNING: &str = "layers in blend modes VectorCraft doesn't have ({modes}) were merged with the layers below them";
+
+/// Does the warning report layers left out, merged or drawn without a part of their look or of the chosen
+/// layer comp, or slices that can't be read? Type that came in as pixels, CMYK layers that came in as RGB
+/// and slices without a place on the canvas do not count.
+pub fn is_loss(note: &str) -> bool {
+    fn matches_template(note: &str, template: &str, field: &str, valid: impl FnOnce(&str) -> bool) -> bool {
+        template.split_once(field).and_then(|(start, end)| note.strip_prefix(start)?.strip_suffix(end)).is_some_and(valid)
+    }
+
+    LAYER_WARNINGS
+        .into_iter()
+        .filter(|w| ![TYPE_AS_PIXELS, INKS_AS_RGB].contains(w))
+        .chain([COMP_SETTINGS_UNREAD, PLACED_LAYER_COMPS])
+        .any(|(one, many)| note == one || matches_template(note, many, "{n}", |count| count.parse::<usize>().is_ok_and(|n| n > 1)))
+        || matches_template(note, MERGED_WARNING, "{modes}", |modes| !modes.is_empty())
+        || note == UNCHECKED_WARNING
+        || note.starts_with(super::psdslices::SLICES_UNREAD)
+        || note == vectorcraft_doc::depth::merged_note()
+}
 
 impl Notes {
     fn warnings(self) -> Vec<String> {
@@ -1748,7 +1798,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let rec = self.record(i)?;
         Ok(match rec.content {
             Content::Solid(Some(paint)) if rec.color_over_canvas() => matches!(paint, Paint::Cmyk(_)),
-            _ => true,
+            _ => self.h.mode == Mode::Cmyk,
         })
     }
 
@@ -2503,7 +2553,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         for p in &mut c.px {
                             p[3] = fill;
                         }
-                        c.inks = c.inks && fill > 0.0;
+                        c.inks = c.inks.filter(|_| fill > 0.0);
                         (c, Clip::Shape(shape))
                     }
                 }
@@ -3475,7 +3525,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 }
                 let Some((left, top, img)) = self.image(*i)? else { return Ok(Drawn::Nothing) };
                 self.spend(canvas)?;
-                Canvas { srgb: self.srgb_fill(*i)?, inks: self.drawn_from_inks(*i)?, ..Canvas::from_image(left, top, &img) }
+                let c = Canvas::from_image(left, top, &img);
+                Canvas { srgb: self.srgb_fill(*i)?, inks: self.drawn_from_inks(*i)?.then_some(c.edges()), ..c }
             }
             Body::Group(g, _) if self.fails_again(*g, None) => return Ok(Drawn::TooLarge),
             Body::Group(g, items) => {
@@ -3526,7 +3577,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         // sRGB colors that no pixel shows don't change the colors of what they are drawn onto.
         c.srgb = c.srgb && self.shows(&c);
-        c.inks = c.inks && c.px.iter().any(|p| p[3] > 0.0);
+        c.inks = c.painted_inks();
         Ok(Drawn::Canvas(c))
     }
 
@@ -3790,7 +3841,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             },
             Body::Merged(c) => match c.to_image(|held| self.check_buffer(held))? {
                 Some((left, top, img)) => {
-                    self.notes.converted |= c.inks;
+                    self.notes.converted |= c.inks.is_some();
                     let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
                     vec![Arc::new(image?)]
                 }
@@ -3963,7 +4014,9 @@ fn clip_onto(base: &mut Canvas, shape: &[f32], layer: &Canvas, blend: Blend, opa
             let k = (y - base.top) as usize * base.width + (x - base.left) as usize;
             let Some(b) = base.px.get_mut(k) else { continue };
             s[3] = coverage(blend, s[3] * opacity, x, y, record);
-            base.inks |= layer.inks && s[3] > 0.0 && shape.get(k).is_some_and(|&a| a > 0.0);
+            if layer.inked(x, y) && s[3] > 0.0 && shape.get(k).is_some_and(|&a| a > 0.0) {
+                reach(&mut base.inks, x, y);
+            }
             *b = over(blend, *b, s);
         }
     }
@@ -3976,9 +4029,11 @@ fn mask_at(mask: Option<&Gray>, x: i64, y: i64) -> u8 {
 }
 
 /// `after` faded back toward `before` (transparent where it has no pixels) by `opacity` times the
-/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color.
+/// value of `mask` ([`mask_at`]) at each pixel, in premultiplied color. The inks of each count where
+/// it shows.
 fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<&Gray>) {
     let width = after.width.max(1);
+    let (drawn, mut inks) = (after.inks, None);
     for (k, p) in after.px.iter_mut().enumerate() {
         let (x, y) = (after.left + (k % width) as i64, after.top + (k / width) as i64);
         let t = opacity * f32::from(mask_at(mask, x, y)) / 255.0;
@@ -3988,9 +4043,14 @@ fn fade(after: &mut Canvas, before: Option<&Canvas>, opacity: f32, mask: Option<
             *p = [0.0; 4];
             continue;
         }
+        let shown = t * p[3] > 0.0 && drawn.is_some_and(|place| within(place, x, y));
+        if shown || ((1.0 - t) * b[3] > 0.0 && before.is_some_and(|c| c.inked(x, y))) {
+            reach(&mut inks, x, y);
+        }
         let mix = |i: usize| ((1.0 - t) * b[3] * b[i] + t * p[3] * p[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    after.inks = inks;
 }
 
 /// `c` changed by adjustment `a` (of record `record`): at each pixel, the adjusted color is
@@ -4039,7 +4099,9 @@ fn blend_onto(
         let Some(p) = out.px.get_mut((y0 + k / sw) * out.width + x0 + k % sw) else { continue };
         let (x, y) = (src.left + (k % sw) as i64, src.top + (k / sw) as i64);
         let a = coverage(blend, s[3] * opacity, x, y, record);
-        out.inks |= src.inks && a > 0.0 && clip.is_none_or(|[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y));
+        if src.inked(x, y) && a > 0.0 && clip.is_none_or(|place| within(place, x, y)) {
+            reach(&mut out.inks, x, y);
+        }
         *p = over(blend, *p, [s[0], s[1], s[2], a]);
     }
     Ok(true)
@@ -4068,17 +4130,22 @@ fn knock_onto(
     let (kw, x0, y0) = (knock.width.max(1), (knock.left - out.left) as usize, (knock.top - out.top) as usize);
     for (k, s) in knock.px.iter().enumerate() {
         let Some(p) = out.px.get_mut((y0 + k / kw) * out.width + x0 + k % kw) else { continue };
-        let t = coverage(blend, s[3].clamp(0.0, 1.0) * opacity, knock.left + (k % kw) as i64, knock.top + (k / kw) as i64, record);
+        let (x, y) = (knock.left + (k % kw) as i64, knock.top + (k / kw) as i64);
+        let t = coverage(blend, s[3].clamp(0.0, 1.0) * opacity, x, y, record);
         let below = p[3].clamp(0.0, 1.0);
         let alpha = (1.0 - t) * below + t * fill;
         if alpha <= 0.0 {
             *p = [0.0; 4];
             continue;
         }
-        out.inks |= knock.inks && t * fill > 0.0;
+        if knock.inked(x, y) && t * fill > 0.0 {
+            reach(&mut out.inks, x, y);
+        }
         let mix = |i: usize| ((1.0 - t) * below * p[i] + t * fill * s[i]) / alpha;
         *p = [mix(0), mix(1), mix(2), alpha];
     }
+    // Inks that were cleared don't show.
+    out.inks = out.painted_inks();
     Ok(true)
 }
 
@@ -4116,7 +4183,7 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
         }
         spend(bytes)?;
         let srgb = acc.as_ref().map_or(src.srgb, |a| a.srgb);
-        let inks = acc.as_ref().is_some_and(|a| a.inks);
+        let inks = acc.as_ref().and_then(|a| a.inks);
         let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height], srgb, inks };
         if let Some(a) = acc.take() {
             for (y, row) in a.px.chunks(a.width.max(1)).enumerate() {
@@ -4245,7 +4312,7 @@ pub(super) fn import_comp(
 }
 
 /// The warning for layers whose layer comp settings can't be read, for one layer and for more.
-const COMP_SETTINGS_UNREAD: (&str, &str) = (
+pub(super) const COMP_SETTINGS_UNREAD: (&str, &str) = (
     "1 layer's settings for the layer comp can't be read: it came in as the file stores it",
     "{n} layers' settings for the layer comp can't be read: they came in as the file stores them",
 );
@@ -4254,7 +4321,8 @@ const COMP_SETTINGS_UNREAD: (&str, &str) = (
 pub(super) const UNCHECKED_WARNING: &str =
     "checking which layers draw nothing needs more memory than allowed: adjustment layers and knockouts may not be applied where they should be";
 
-const PLACED_LAYER_COMPS: (&str, &str) = (
+/// The warning for placed layers whose own layer comp the chosen comp picks, for one layer and for more.
+pub(super) const PLACED_LAYER_COMPS: (&str, &str) = (
     "1 placed layer shows its stored pixels, not the layer comp the comp picks for it",
     "{n} placed layers show their stored pixels, not the layer comps the comp picks for them",
 );

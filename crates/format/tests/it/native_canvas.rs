@@ -45,8 +45,36 @@ fn a_standard_canvas_writes_no_canvas_key_and_still_drops_far_art() {
     assert!(json["document"].get("canvas").is_none(), "a standard canvas's file is as before");
     let back = load_file(&standard).unwrap();
     assert!(back.doc.node(id).is_none(), "a standard canvas removes the far line");
-    assert_eq!(back.depth_notes.len(), 1, "{:?}", back.depth_notes);
-    assert!(back.depth_notes[0].contains(&format!("more than {MAX_COORD} pt")), "{:?}", back.depth_notes);
+    let limit = format!("(more than {MAX_COORD} pt from the origin)");
+    assert_eq!(
+        back.depth_notes,
+        [format!("1 object beyond the canvas {limit} was removed"), format!("the ruler origin lay beyond the canvas {limit} and was reset")]
+    );
+}
+
+/// A file whose artboards all reach beyond the canvas can't be read, so none is written. With another
+/// artboard in range the file is written, and tells that reading it removes the far one.
+#[test]
+fn a_document_whose_artboards_all_reach_beyond_the_canvas_is_not_saved() {
+    let mut d = Document::new(MAX_COORD, 100.0);
+    let save_to_end = |d: &Document| save_with(d, &SaveOptions::default());
+    load_file(&save_to_end(&d).unwrap()).expect("an artboard that ends at the limit");
+    d.artboards[0].rect.x1 = MAX_COORD + 1.0;
+    assert!(matches!(save_to_end(&d), Err(FormatError::ArtboardsBeyondCanvas(limit)) if limit == MAX_COORD));
+    // For a program that takes the JSON itself.
+    let kept = save_with(&d, &SaveOptions { artboards_beyond_canvas: true, ..SaveOptions::default() }).unwrap();
+    let json: Value = serde_json::from_slice(vectorcraft_format::json_part(&kept)).unwrap();
+    assert_eq!(json["document"]["artboards"][0]["rect"]["x1"], MAX_COORD + 1.0);
+
+    let mut near = d.artboards[0].clone();
+    near.id += 1;
+    near.rect.x1 = 100.0;
+    d.artboards.push(near);
+    assert_eq!(load_file(&save_to_end(&d).unwrap()).unwrap().doc.artboards.len(), 1);
+
+    d.artboards.truncate(1);
+    d.canvas = CanvasKind::Infinite;
+    load_file(&save_to_end(&d).unwrap()).expect("an infinite canvas holds it");
 }
 
 /// Without a version asked for, a standard canvas is written as version 5 and reads back as a

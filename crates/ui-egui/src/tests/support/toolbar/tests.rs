@@ -40,9 +40,17 @@ fn bounds(node: &Node) -> Option<egui::Rect> {
     Some(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
 }
 
+/// The node named `label`. The rail's Color, Gradient and None chips share their names with buttons and wells of the
+/// panels right of the rail, so of several nodes the leftmost color well is taken.
+fn named<'a>(nodes: &'a [Node], label: &str) -> Option<&'a Node> {
+    let left = |n: &Node| bounds(n).map_or(f32::INFINITY, |r| r.left());
+    let wells = nodes.iter().filter(|n| n.role() == Role::ColorWell && n.label() == Some(label));
+    wells.min_by(|a, b| left(a).total_cmp(&left(b))).or_else(|| nodes.iter().find(|n| n.label() == Some(label)))
+}
+
 /// Where the node named `label` is drawn.
 fn named_rect(nodes: &[Node], label: &str) -> egui::Rect {
-    nodes.iter().find(|n| n.label() == Some(label)).and_then(bounds).unwrap_or_else(|| panic!("{label} is drawn"))
+    named(nodes, label).and_then(bounds).unwrap_or_else(|| panic!("{label} is drawn"))
 }
 
 /// The name of `tool`'s button: the rail names a tool by its label (its shortcut is in its tip).

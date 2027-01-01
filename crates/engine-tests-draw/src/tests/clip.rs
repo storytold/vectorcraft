@@ -158,24 +158,254 @@ fn text_on_top_clips_by_its_glyphs() {
     assert!((b.x0 as u32 + 1..b.x1 as u32 + 1).any(|x| opaque(&r, x, cy)), "the ring shows art");
     let probes: Vec<(u32, u32)> = (0..100).step_by(3).map(|x| (x, cy)).collect();
     assert_outputs_agree(&mut s, &probes);
-    // Text clips clicks by its frame.
-    assert_eq!(hit(&s, (b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0), Some(art));
+    // Clicks reach the art where the letters show it.
+    let [counter, ring] = counter_and_ring(&s.doc().unwrap().doc, t);
+    let picks = |s: &Session| [counter, ring].map(|p| hit(s, p.x, p.y));
+    assert_eq!(picks(&s), [None, Some(art)]);
     assert!(b.x1 < 95.0, "{b:?}");
     assert_eq!(hit(&s, b.x1 + 3.0, (b.y0 + b.y1) / 2.0), None, "beside the text");
-    // An effect that does not reshape it, such as a drop shadow, leaves clicks on its frame.
+    // An effect that does not reshape it, such as a drop shadow, leaves clicks on its letters.
     s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}, "ids": [t.0], "item": null})).unwrap();
-    assert_eq!(hit(&s, (b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0), Some(art), "in the counter, with a drop shadow");
+    assert_eq!(picks(&s), [None, Some(art)], "with a drop shadow");
     // Release gives the text back.
     select(&mut s, &[g]);
     s.execute("object.clippingMask.release", &json!({})).unwrap();
     assert!(matches!(s.doc().unwrap().doc.node(t).unwrap().kind, NodeKind::Text(_)));
 }
 
+/// Two points across the middle of the "O" that `t` holds: one in its counter and one on its left stroke.
+fn counter_and_ring(d: &Document, t: NodeId) -> [craft_geom::Point; 2] {
+    use craft_geom::Shape as _;
+
+    let (outline, rule) = vectorcraft_render::effects::clip_outline(d.node(t).unwrap()).unwrap();
+    let r = outline.bounding_box();
+    let points = [r.center(), craft_geom::Point::new(r.x0 + 0.04 * r.width(), r.center().y)];
+    assert_eq!(points.map(|p| craft_geom::hit::fill_contains(&outline, rule, p)), [false, true], "the letter is a ring in {r:?}");
+    points
+}
+
+/// Clicks, marquees and the Select Behind list pass the hole of a letter that clips, to what shows there.
+/// The selection tools still pick the clipping type on its baseline beside the letters, and Outline view,
+/// which draws the clipped art whole, reaches it in the hole.
 #[test]
-fn a_hidden_member_of_a_clipping_group_leaves_clicks_on_the_type_frame() {
+fn clicks_and_marquees_pass_the_hole_of_a_letter_that_clips() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test, marquee, objects_at};
+
+    let mut s = session();
+    let below = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
+    let [counter, ring] = counter_and_ring(&s.doc().unwrap().doc, t);
+    let mut square = |p: Point| id_of(&s.execute("shape.rectangle", &json!({"x": p.x - 1.0, "y": p.y - 1.0, "width": 2, "height": 2})).unwrap());
+    let (hidden, shown) = (square(counter), square(ring));
+    s.execute("object.arrange.bringToFront", &json!({"ids": [t.0]})).unwrap();
+    select(&mut s, &[hidden, shown, t]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let d = &s.doc().unwrap().doc;
+
+    let leaf = |p: Point, opt: HitOptions| hit_test(d, p, opt).map(|h| h.leaf);
+    let selecting = HitOptions { clip_outlines: true, tol: 1.0, ..Default::default() };
+    for opt in [HitOptions::default(), selecting] {
+        assert_eq!([counter, ring].map(|p| leaf(p, opt)), [Some(below), Some(shown)]);
+    }
+    let outline = HitOptions { outline: true, ..Default::default() };
+    assert_eq!(leaf(Point::new(counter.x + 1.0, counter.y), outline), Some(hidden), "Outline view");
+    assert_eq!([counter, ring].map(|p| objects_at(d, p, selecting, None)), [vec![below], vec![g, below]]);
+
+    // The left end of the baseline lies below the round of the letter, outside it.
+    let beside = Point::new(ring.x, 80.0);
+    assert_eq!([HitOptions { tol: 1.0, ..Default::default() }, selecting].map(|opt| leaf(beside, opt)), [Some(below), Some(t)]);
+
+    let around = |p: Point| marquee(d, Rect::from_center_size(p, (4.0, 4.0)), None, true);
+    assert!(!around(counter).contains(&hidden), "{:?}", around(counter));
+    assert!(around(ring).contains(&shown), "{:?}", around(ring));
+}
+
+/// A marquee can reach clipped art through uncached type on a straight path.
+#[test]
+fn a_marquee_reaches_letters_outside_an_uncached_type_path() {
+    use craft_geom::{BezPath, PathData, Point};
+    use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject, hit::marquee};
+
+    let s = session();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let mut baseline = BezPath::new();
+    baseline.move_to((5.0, 80.0));
+    baseline.line_to((145.0, 80.0));
+    let mut text = TextObject::point(Point::ZERO, "O", CharStyle { size: 60.0, ..Default::default() });
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&baseline), start: 0.0, end: None };
+    assert!(text.cached_bounds.is_none() && text.letters_box().is_none());
+    let id = d.alloc_id();
+    let mask = Node::new(id, NodeKind::Text(Box::new(text)));
+    let art = d.alloc_id();
+    let layer = d.layers[0].id;
+    let mut alone = d.clone();
+    alone.insert(Some(layer), 0, mask.clone()).unwrap();
+    let [hole, ring] = counter_and_ring(&alone, id);
+    let around = |p| Rect::from_center_size(p, (1.0, 1.0));
+    assert!(!craft_geom::hit::intersects_rect(&PathData::from_bezpath(&baseline), around(ring)));
+    // A marquee takes a path by its edges, not by its fill: the art's top edge runs through both points.
+    let rect = craft_geom::shapes::rectangle(Rect::new(0.0, hole.y, 150.0, 150.0));
+    assert_eq!([hole, ring].map(|p| craft_geom::hit::intersects_rect(&rect, around(p))), [true, true]);
+    for grouped in [false, true] {
+        let mut d = d.clone();
+        let mut clip = mask.clone();
+        if grouped {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            clip.extras_mut().clip_pieces = true;
+        }
+        let clipped = Node::path(art, rect.clone(), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+
+        assert!(marquee(&d, around(ring), None, true).contains(&art), "grouped: {grouped}");
+        assert!(!marquee(&d, around(hole), None, true).contains(&art), "grouped: {grouped}");
+    }
+}
+
+#[test]
+fn the_type_tool_reaches_clipping_type_through_its_hole_and_frame() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test, hit_test_passing};
+
+    for area in [false, true] {
+        let mut s = session();
+        let square = json!({"x": 0, "y": 0, "width": 100, "height": 100});
+        let below = id_of(&s.execute("shape.rectangle", &square).unwrap());
+        let art = id_of(&s.execute("shape.rectangle", &square).unwrap());
+        let mut params = json!({"x": 5, "y": 75, "text": "O", "size": 60});
+        if area {
+            params["y"] = json!(5);
+            params["area"] = json!({"width": 85, "height": 90});
+        }
+        let t = id_of(&s.execute("text.create", &params).unwrap());
+        select(&mut s, &[art, t]);
+        let mask = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let [hole, ring] = counter_and_ring(&d, t);
+        let opt = HitOptions { area_type_interior: true, tol: 0.5, ..Default::default() };
+        for pieces in [false, true] {
+            if pieces {
+                let text = d.remove(t).unwrap();
+                let mut group = Node::group(d.alloc_id(), vec![text]);
+                group.extras_mut().clip_pieces = true;
+                d.insert(Some(mask), 0, group).unwrap();
+            }
+            let at = |p| hit_test(&d, p, opt).map(|h| (h.leaf, h.ancestry));
+            assert_eq!(at(hole), Some((t, d.ancestry(t).unwrap())));
+            assert_eq!(at(ring), Some((art, d.ancestry(art).unwrap())));
+            if area {
+                assert_eq!(at(Point::new(80.0, 80.0)), Some((t, d.ancestry(t).unwrap())));
+            }
+            assert_eq!(hit_test_passing(&d, hole, opt, &|id| id == t).map(|h| h.leaf), Some(below));
+        }
+    }
+}
+
+/// A stroke of a letter that clips reaches past the letter into its hole, where it takes clicks.
+#[test]
+fn clicks_pick_the_stroke_of_a_letter_that_clips_in_its_hole() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
+    let [counter, ring] = counter_and_ring(&s.doc().unwrap().doc, t);
+    let (outline, rule) = vectorcraft_render::effects::clip_outline(s.doc().unwrap().doc.node(t).unwrap()).unwrap();
+    let filled = |x: f64| craft_geom::hit::fill_contains(&outline, rule, craft_geom::Point::new(x, counter.y));
+    let edge = (0..1000).map(|i| ring.x + 0.1 * f64::from(i)).find(|x| !filled(*x)).unwrap();
+    select(&mut s, &[art, t]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let near_edge = |s: &Session| {
+        let opt = vectorcraft_doc::hit::HitOptions { tol: 0.5, ..Default::default() };
+        let p = craft_geom::Point::new(edge + 2.0, counter.y);
+        vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, p, opt).map(|h| h.leaf)
+    };
+    assert_eq!(near_edge(&s), None);
+    s.edit("Stroke the letter", |d, _| {
+        let Some(NodeKind::Text(text)) = d.node_mut(t).map(|n| &mut n.kind) else { panic!("still text") };
+        let style = &mut text.runs[0].style;
+        (style.stroke, style.stroke_width) = (vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK), 6.0);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(near_edge(&s), Some(t), "3 pt of the stroke lie in the hole");
+    assert_eq!(hit(&s, counter.x, counter.y), None, "past the stroke");
+}
+
+/// The stroke of clipping type is picked where its own or its appearance item's Transform draws it.
+#[test]
+fn clicks_follow_transforms_of_clipping_type_strokes() {
+    use craft_geom::{Point, Shape as _};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+
+    for item in [None, Some(0)] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+        let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
+        let (outline, _) = vectorcraft_render::effects::clip_outline(s.doc().unwrap().doc.node(t).unwrap()).unwrap();
+        let bounds = outline.bounding_box();
+        let original = Point::new(bounds.x0 - 2.0, bounds.center().y);
+        let moved = Point::new(original.x + 120.0, original.y);
+        select(&mut s, &[art, t]);
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.edit("Stroke the type", |d, _| {
+            let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 8.0));
+            d.node_mut(t).unwrap().appearance = Appearance { items: vec![stroke], ..Default::default() }.into();
+            Ok(())
+        })
+        .unwrap();
+        let at = |s: &Session, p| hit_test(&s.doc().unwrap().doc, p, HitOptions { tol: 0.5, ..Default::default() }).map(|h| h.leaf);
+        assert_eq!(at(&s, original), Some(t));
+        s.execute("effect.apply", &json!({"ids": [t.0], "item": item, "effect": "distort.transform", "params": {"moveH": 120}})).unwrap();
+        assert_eq!([original, moved].map(|p| at(&s, p)), [None, Some(t)], "item {item:?}");
+    }
+}
+
+/// An unstroked run cannot be hit past its letter edge when another run has a stroke.
+#[test]
+fn clicks_past_clipping_letters_require_stroke_paint_on_that_run() {
+    use craft_geom::{Point, Shape as _};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 75, "text": "OO", "size": 55})).unwrap());
+    select(&mut s, &[art, t]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.edit("Stroke the first letter", |d, _| {
+        let NodeKind::Text(text) = &mut d.node_mut(t).unwrap().kind else { panic!("still text") };
+        let first = text.runs.first_mut().unwrap();
+        let mut second = first.clone();
+        first.text = "O".into();
+        (first.style.stroke, first.style.stroke_width) = (Paint::solid(Color::BLACK), 8.0);
+        second.text = "O".into();
+        second.style.stroke = Paint::None;
+        text.runs.push(second);
+        text.cached_bounds = None;
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (outline, _) = vectorcraft_render::effects::clip_outline(d.node(t).unwrap()).unwrap();
+    let bounds = outline.bounding_box();
+    let points = [bounds.x0 - 0.25, bounds.x1 + 0.25].map(|x| {
+        (0..=100)
+            .map(|i| Point::new(x, bounds.y0 + bounds.height() * f64::from(i) / 100.0))
+            .find(|p| craft_geom::hit::stroke_contains(&outline, 0.0, 0.5, *p))
+            .unwrap()
+    });
+    let opt = HitOptions { tol: 1.0, ..Default::default() };
+    assert_eq!(points.map(|p| hit_test(d, p, opt).map(|h| h.leaf)), [Some(t), None]);
+}
+
+#[test]
+fn a_hidden_member_of_a_clipping_group_leaves_clicks_on_the_letters() {
     // The clipping path is a group of an "O" and a hidden rectangle with a Transform effect. The
     // hidden rectangle does not clip, so clicks inside the clip group still count the type by its
-    // frame, the counter of the "O" included.
+    // letters.
     let mut s = session();
     let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
     let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
@@ -192,9 +422,9 @@ fn a_hidden_member_of_a_clipping_group_leaves_clicks_on_the_type_frame() {
     let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![text, Arc::new(rect)]);
     d.insert(Some(g), 0, group).unwrap();
     let leaf = |x: f64, y: f64| vectorcraft_doc::hit::hit_test(&d, craft_geom::Point::new(x, y), Default::default()).map(|h| h.leaf);
-    let middle = ((b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0);
-    assert_eq!(leaf(middle.0, middle.1), Some(art), "in the counter, inside the frame");
-    assert_eq!(leaf(b.x1 + 3.0, middle.1), None, "beside the text");
+    let [counter, ring] = counter_and_ring(&d, t);
+    assert_eq!([counter, ring].map(|p| leaf(p.x, p.y)), [None, Some(art)]);
+    assert_eq!(leaf(b.x1 + 3.0, counter.y), None, "beside the text");
 }
 
 #[test]
@@ -759,7 +989,7 @@ fn the_clipping_path_is_on_top_in_a_document_and_first_in_its_file() {
 }
 
 /// Deleting the clipping path, or moving it out of its clip group (into the layer, or into a group
-/// made of it and art inside the clip), releases the clip: no other member becomes the clipping
+/// made of it and some of the art inside the clip), releases the clip: no other member becomes the clipping
 /// path, and the art shows whole. The path moved out is a plain path, and stays one when it goes
 /// back. The same for a clipping layer.
 #[test]
@@ -856,7 +1086,7 @@ fn moving_the_only_mask_out_of_a_layer_with_a_ruler_guide_releases_it() {
 
 /// The clipping path wrapped alone inside its clip, in a group or a compound path, gives the
 /// wrapper its place: the clip clips by the same shape, on the canvas, in the SVG and PDF output
-/// and in its file opened again, and undo gives the path back. Wrapped together with art, it
+/// and in its file opened again, and undo gives the path back. Wrapped together with some of the art, it
 /// releases the clip ([`deleting_the_clipping_path_or_moving_it_out_releases_the_clip`]).
 #[test]
 fn the_clipping_path_wrapped_alone_in_a_group_or_a_compound_path_still_clips() {
@@ -910,6 +1140,177 @@ fn the_clipping_path_wrapped_alone_in_a_group_or_a_compound_path_still_clips() {
     assert!(node(&s, layer).clips(), "the layer still clips");
     assert_eq!(clips_by(&s, layer), Some(w));
     assert!(clipped(&s));
+}
+
+/// Two rectangles that reach past a circle over them, colored apart, with the circle painted after it became
+/// their clipping path. Returns the clip group and the rectangles and the circle in it, bottom first.
+fn painted_clip(s: &mut Session) -> (NodeId, [NodeId; 3]) {
+    let mut rect = |x: f64, color: &str| {
+        let id = id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 40, "height": 60})).unwrap());
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+        id
+    };
+    let (left, right) = (rect(5.0, "#ff0000"), rect(50.0, "#0000ff"));
+    let circle = ellipse(s, 15.0, 65.0);
+    select(s, &[left, right, circle]);
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [circle.0], "color": "#ffff00"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [circle.0], "color": "#00ff00"})).unwrap();
+    (clip, [left, right, circle])
+}
+
+/// Group of the clipping path and all the art it clips makes a clip group of them in their old one,
+/// and what shows stays the same (#16985), in one undo step. A hidden member and a guide left out do not count.
+#[test]
+fn grouping_the_clipping_path_with_all_its_art_keeps_the_clip() {
+    for left_out in [false, true] {
+        let mut s = session();
+        let (clip, members) = painted_clip(&mut s);
+        let mut others = vec![];
+        if left_out {
+            let hidden = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 9, "height": 9})).unwrap());
+            // The art covers the guide, whose place in the paint order changes.
+            let guide = id_of(&s.execute("shape.rectangle", &json!({"x": 25, "y": 50, "width": 9, "height": 9})).unwrap());
+            s.edit("Hidden member and guide", |d, _| {
+                d.move_node(hidden, Some(clip), 0)?;
+                d.move_node(guide, Some(clip), 1)?;
+                d.node_mut(hidden).unwrap().visible = false;
+                let NodeKind::Path { guide, .. } = &mut d.node_mut(guide).unwrap().kind else { panic!("still a path") };
+                *guide = true;
+                Ok(())
+            })
+            .unwrap();
+            others = vec![hidden, guide];
+        }
+        let before = render(&s);
+        assert!(!opaque(&before, 7, 32) && opaque(&before, 30, 50), "clipped at first");
+        let steps = s.doc().unwrap().history.undo.len();
+        let group = group_of(&mut s, &members);
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        assert_eq!(child_ids(&s, group), members);
+        assert_eq!(clips_by(&s, group), Some(members[2]));
+        assert_eq!(child_ids(&s, clip), [others.as_slice(), &[group]].concat());
+        assert_eq!(clips_by(&s, clip), None, "the old clip group is a plain group");
+        assert_eq!(render(&s).pixels, before.pixels, "left out: {left_out}");
+        assert_outputs_agree(&mut s, &[(7, 32), (30, 50), (88, 88)]);
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, clip), Some(members[2]), "undone");
+        assert_eq!(render(&s).pixels, before.pixels, "undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(render(&s).pixels, before.pixels, "redone");
+        // Ungroup of the plain group around it leaves the new clip group.
+        select(&mut s, &[clip]);
+        s.execute("object.ungroup", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, group), Some(members[2]), "ungrouped");
+        assert_eq!(render(&s).pixels, before.pixels, "ungrouped");
+    }
+}
+
+#[test]
+fn grouping_selected_art_in_a_subgroup_keeps_the_clip_when_all_of_it_is_selected() {
+    for complete in [false, true] {
+        let mut s = session();
+        let (clip, [left, right, mask]) = painted_clip(&mut s);
+        let subgroup = group_of(&mut s, &[left, right]);
+        let before = render(&s);
+        assert!(!opaque(&before, 7, 32) && opaque(&before, 30, 50));
+
+        let members = if complete { vec![left, right, mask] } else { vec![left, mask] };
+        let group = group_of(&mut s, &members);
+        assert_eq!(child_ids(&s, group), members);
+        assert_eq!(clips_by(&s, clip), None);
+        assert_eq!(clips_by(&s, group), complete.then_some(mask));
+        let after = render(&s);
+        if complete {
+            assert_eq!(after.pixels, before.pixels);
+        } else {
+            assert_eq!(child_ids(&s, subgroup), [right]);
+            assert!(opaque(&after, 7, 32));
+        }
+    }
+}
+
+/// The same for a clipping layer, whose members go in a clip group: the new group, or one in it when art of
+/// another layer is grouped too, which stays unclipped.
+#[test]
+fn grouping_a_clipping_layers_path_with_all_its_art_keeps_the_clip() {
+    for with_other in [false, true] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 60})).unwrap());
+        let circle = ellipse(&mut s, 20.0, 60.0);
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("layer.clippingMask.toggle", &json!({})).unwrap();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        assert_eq!(clips_by(&s, layer), Some(circle));
+        s.execute("layer.new", &json!({})).unwrap();
+        let other = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 80, "width": 100, "height": 15})).unwrap());
+        let before = render(&s);
+        assert!(!opaque(&before, 3, 3) && opaque(&before, 50, 50) && opaque(&before, 3, 85));
+        let mut ids = vec![art, circle];
+        ids.extend(with_other.then_some(other));
+        let group = group_of(&mut s, &ids);
+        let inner = if with_other { child_ids(&s, group)[0] } else { group };
+        assert_eq!((child_ids(&s, inner), clips_by(&s, inner)), (vec![art, circle], Some(circle)), "with other art: {with_other}");
+        if with_other {
+            assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![inner, other], None));
+        }
+        assert!(matches!(s.doc().unwrap().doc.node(layer).unwrap().kind, NodeKind::Layer { clip: false, .. }));
+        assert_eq!(render(&s).pixels, before.pixels, "with other art: {with_other}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, layer), Some(circle), "undone");
+    }
+}
+
+/// Grouped with objects outside it, a clip group whose members are all selected goes into the new group whole. In
+/// a clip group inside another, the members of both are grouped as the inner clip group and the rest of the outer
+/// one, which goes on clipping them.
+#[test]
+fn grouping_a_whole_clip_with_other_objects_keeps_each_clip() {
+    let mut s = session();
+    let (clip, members) = painted_clip(&mut s);
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 10})).unwrap());
+    let before = render(&s);
+    let mut ids = members.to_vec();
+    ids.push(other);
+    let group = group_of(&mut s, &ids);
+    assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![clip, other], None));
+    assert_eq!((child_ids(&s, clip), clips_by(&s, clip)), (members.to_vec(), Some(members[2])));
+    assert_eq!(render(&s).pixels, before.pixels);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let window = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 100})).unwrap());
+    select(&mut s, &[clip, other, window]);
+    let outer = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let before = render(&s);
+    assert!(opaque(&before, 50, 50) && !opaque(&before, 70, 50) && !opaque(&before, 70, 5));
+    ids.push(window);
+    let group = group_of(&mut s, &ids);
+    assert_eq!((child_ids(&s, group), clips_by(&s, group)), (vec![clip, other, window], Some(window)));
+    assert_eq!((child_ids(&s, clip), clips_by(&s, clip)), (members.to_vec(), Some(members[2])));
+    assert_eq!((child_ids(&s, outer), clips_by(&s, outer)), (vec![group], None));
+    assert_eq!(render(&s).pixels, before.pixels);
+}
+
+#[test]
+fn grouping_two_sibling_clips_keeps_loose_art_between_them() {
+    let mut s = session();
+    let (back_clip, back) = painted_clip(&mut s);
+    let loose = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 45, "width": 65, "height": 10})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [loose.0], "color": "#ff00ff"})).unwrap();
+    let (front_clip, front) = painted_clip(&mut s);
+    s.execute("object.move", &json!({"ids": [front_clip.0], "dx": 15, "dy": 10})).unwrap();
+    assert_eq!(layer_top(&s), [back_clip, loose, front_clip]);
+    let before = render(&s);
+
+    let group = group_of(&mut s, &[back.as_slice(), &[loose], front.as_slice()].concat());
+    assert_eq!(child_ids(&s, group), [back_clip, loose, front_clip]);
+    assert_eq!(clips_by(&s, group), None);
+    for (clip, members) in [(back_clip, back), (front_clip, front)] {
+        assert_eq!(child_ids(&s, clip), members);
+        assert_eq!(clips_by(&s, clip), Some(members[2]));
+    }
+    assert_eq!(render(&s).pixels, before.pixels);
 }
 
 /// A command that puts one live or generated object in the place of the clipping path alone keeps
@@ -1659,8 +2060,8 @@ fn check_mask_conversion(command: &str, params: Value) {
     }
 }
 
-/// One object made of the clipping path and art it clips is art, as a group of them is: the clip is
-/// released, so the rest of its art still shows.
+/// One object made of the clipping path and some of the art it clips is art, as a group of them is: the
+/// clip is released, so the rest of its art still shows.
 #[test]
 fn an_object_made_of_the_clipping_path_and_clipped_art_releases_the_clip() {
     for (command, params) in [
@@ -2379,6 +2780,54 @@ fn review_cleanup_keeps_reshaped_masks() {
     let g = id_of(&plain.execute("object.clippingMask.make", &json!({})).unwrap());
     plain.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
     assert!(plain.doc().unwrap().doc.node(g).is_none(), "disjoint plain masks still clean up");
+}
+
+/// Cleanup removes a clip group whose clipping path Offset Path shrinks to nothing, also where the
+/// hidden art covers the origin of the page, and keeps one of which part is left.
+#[test]
+fn cleanup_removes_a_clip_group_whose_path_is_shrunk_to_nothing() {
+    for (offset, kept) in [(-2, true), (-20, false)] {
+        let mut s = session();
+        let art = id_of(&s.execute("shape.rectangle", &json!({"x": -30, "y": -30, "width": 60, "height": 60})).unwrap());
+        let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap());
+        select(&mut s, &[art, mask]);
+        let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": offset}, "ids": [mask.0], "item": null})).unwrap();
+        s.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(g).is_some(), kept, "offset by {offset}");
+    }
+}
+
+/// Cleanup removes a clip group whose clipping path is a lone anchor over its art, or a compound path
+/// of one, and keeps one whose clipping path is a triangle there.
+#[test]
+fn cleanup_removes_a_clip_group_whose_path_has_no_segments() {
+    let anchor = craft_geom::Point::new(20.0, 20.0);
+    let triangle = [anchor, craft_geom::Point::new(40.0, 20.0), craft_geom::Point::new(20.0, 40.0)];
+    for compound in [false, true] {
+        for (points, kept) in [(vec![anchor], false), (triangle.to_vec(), true)] {
+            let mut s = session();
+            let art = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap());
+            let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap());
+            select(&mut s, &[art, mask]);
+            let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+            s.edit("replace the clipping path", |d, _| {
+                let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&points, true)]);
+                if compound {
+                    let member = Node::path(d.alloc_id(), path, Appearance::default());
+                    let clip = d.node_mut(mask).unwrap();
+                    clip.kind = NodeKind::Compound { children: vec![Arc::new(member)], rule: Default::default() };
+                    clip.set_clipping_path(true);
+                } else {
+                    *d.node_mut(mask).unwrap().path_data_mut().unwrap() = path;
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.node(g).is_some(), kept, "compound {compound}, {} anchors", points.len());
+        }
+    }
 }
 
 /// Make Clipping Mask marks the clipping path whatever its kind (a compound path and type too, which

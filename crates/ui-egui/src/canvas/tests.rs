@@ -42,6 +42,150 @@ fn held_canvas_modifiers_follow_the_window_platform() {
     }
 }
 
+/// Off macOS Ctrl is folded into Cmd, but a Ctrl-held Rotate press only keeps the axis lock when the preference and
+/// Smart Guides are on; with either off, Cmd stays and the press borrows the last-used selection tool, as it always
+/// did.
+#[test]
+fn a_ctrl_rotate_press_only_keeps_the_axis_lock_when_the_preference_is_on() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("directSelection");
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)], ..Default::default() }, |_| {})
+        .textures_delta
+        .clear();
+    let held = |app: &VectorcraftApp| held_mods_for(app, &ctx);
+
+    app.session.prefs.rotation_ctrl_axis_lock = false;
+    let off = held(&app);
+    assert!(off.cmd, "with the preference off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&off), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let on = held(&app);
+    assert!(!on.cmd, "with the preference on, off macOS the folded Cmd is cleared");
+    assert_eq!(app.session.hover_tool_id(&on), "rotate", "Rotate keeps the gesture for the axis lock");
+
+    app.ui.view.smart_guides = false;
+    let no_guides = held(&app);
+    assert!(no_guides.cmd, "with Smart Guides off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_guides), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.ui.view.smart_guides = true;
+    app.session.prefs.allow_snapping = false;
+    let no_snapping = held(&app);
+    assert!(no_snapping.cmd, "with Allow Snapping off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_snapping), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.allow_snapping = true;
+    app.ui.view.pixel_preview = true;
+    let pixel = held(&app);
+    assert!(pixel.cmd, "with Pixel Preview on Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&pixel), "directSelection", "Ctrl borrows the last-used selection tool");
+}
+
+#[test]
+fn ctrl_held_rotate_cursor_uses_the_adjusted_mods_of_the_press() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("directSelection");
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let raw = |events: Vec<egui::Event>| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+        events,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![]));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::PointerMoved(at)]));
+    let mods = held_mods_for(&app, &ctx);
+    assert!(mods.ctrl && !mods.cmd, "Rotate keeps the Ctrl press instead of lending it: {mods:?}");
+    let (id, with, cursor) = app.canvas.hover_cursor.expect("the canvas asks the tool for a cursor");
+    assert_eq!(id, "rotate");
+    assert_eq!(with, mods, "the cursor uses the same adjusted modifiers as the press");
+    let doc_at = app.canvas_view().unwrap().to_doc(at);
+    assert_eq!(cursor, app.session.cursor(doc_at, mods, app.view_info()), "the cursor is the Rotate tool's");
+}
+
+/// Off macOS Ctrl is folded into Cmd for the tools; only Rotate with its axis lock active keeps
+/// physical Ctrl. With the Selection tool active on Windows, Ctrl alone gives the cursor Cmd, as
+/// the press does.
+#[test]
+fn selection_cursor_keeps_cmd_and_no_ctrl_on_windows() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let raw = |events: Vec<egui::Event>| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+        events,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![]));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::PointerMoved(at)]));
+    let (id, mods, _) = app.canvas.hover_cursor.expect("the canvas asks the tool for a cursor");
+    assert_eq!(id, "selection");
+    assert!(mods.cmd && !mods.ctrl, "Selection keeps Cmd and no physical Ctrl for the cursor: {mods:?}");
+}
+
+/// On Windows a fast Rotate drag with Ctrl held, whose button comes up in the pass that starts the drag, reports its
+/// release in the next pass. Letting go of Ctrl before that pass must still commit the locked turn: the release keeps
+/// the Ctrl the button came up with, not the keyboard's state when the release reaches the tool.
+#[test]
+fn a_fast_ctrl_locked_rotate_drag_commits_the_locked_turn_after_ctrl_is_let_go() {
+    use craft::keymap::Platform;
+    use egui::{Event, Modifiers};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    frame(&mut app, vec![]);
+    let view = app.canvas_view().unwrap();
+    // The rectangle turns about its centre (150, 130); press level to its right and drag 80° down.
+    let from = view.to_screen(Point::new(250.0, 130.0));
+    let (dx, dy) = (80.0_f64.to_radians().cos(), 80.0_f64.to_radians().sin());
+    let to = view.to_screen(Point::new(150.0 + 100.0 * dx, 130.0 + 100.0 * dy));
+    let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    // Press with Ctrl held.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(from), button(from, true, Modifiers::CTRL)]);
+    // Move and let go of the button in one frame: the canvas starts the drag in this pass and gets the release in the next.
+    frame(&mut app, vec![Event::PointerMoved(to), button(to, false, Modifiers::CTRL)]);
+    // Let go of Ctrl before the pass that reports the release.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let bounds = node.geometric_bounds().unwrap();
+    assert!(
+        (bounds.width() - 60.0).abs() < 1e-3 && (bounds.height() - 100.0).abs() < 1e-3,
+        "the turn locks upright at 90°, not the free 80° angle: {bounds:?}"
+    );
+    assert!(bounds.center().distance(Point::new(150.0, 130.0)) < 1e-3, "the turn keeps the centre: {bounds:?}");
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();
@@ -190,6 +334,41 @@ fn canvas_accessibility_refreshes_preview_bounds_and_keeps_literal_text_labels()
     app.run("select.set", json!({"ids": [text]})).unwrap();
     let (text, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 170.0);
     assert!(text.contains("Type, <Type>"), "the actual text keeps its Layers label: {text}");
+}
+
+/// A stroke with more brush art than one description measures says that its bounds are approximate, also in the
+/// art of a symbol. The plain object after it does not.
+#[test]
+fn canvas_accessibility_says_when_brush_bounds_are_approximate() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
+
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let past_limit = vectorcraft_effects::MAX_LOOKED_AT + 1;
+    for (count, in_symbol, approximate) in [(10, false, 0), (past_limit, false, 1), (10, true, 0), (past_limit, true, 1)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+        let plain = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+        let brushed = {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let id = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            let line = Node::path(id, PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            json!(doc.insert(Some(layer), 0, line).unwrap().0)
+        };
+        let shown = if in_symbol { app.run("symbol.new", json!({"name": "Mark", "ids": [brushed]})).unwrap()["id"].clone() } else { brushed };
+        app.session.prefs.use_preview_bounds = true;
+        app.run("select.set", json!({"ids": [shown, plain]})).unwrap();
+        let win = doc_windows::current(&app).unwrap();
+        let (said, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.0);
+        assert_eq!(said.matches("height ").count(), 2, "{count} anchors, in a symbol: {in_symbol}: {said}");
+        assert_eq!(said.matches("Approximate bounds.").count(), approximate, "{count} anchors, in a symbol: {in_symbol}: {said}");
+    }
 }
 
 #[test]
@@ -361,11 +540,11 @@ fn shaper_selection_highlights_only_the_visible_result() {
     let st = s.active().unwrap();
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert!(g.extras().shaper.is_some());
-    let symbols = st.doc.symbol_boxes();
-    let bounds = node_outline(g, &symbols, ViewHides::default()).bounding_box();
+    let boxes = st.doc.node_boxes();
+    let bounds = node_outline(g, &boxes, ViewHides::default()).bounding_box();
     assert!((bounds.x0 - 100.0).abs() < 0.01 && (bounds.x1 - 200.0).abs() < 0.01, "{bounds:?}");
     assert_eq!(
-        node_outline(st.doc.node(line).unwrap(), &symbols, ViewHides::default()).bounding_box().x0,
+        node_outline(st.doc.node(line).unwrap(), &boxes, ViewHides::default()).bounding_box().x0,
         50.0,
         "an isolated original still shows its full outline"
     );
@@ -385,7 +564,7 @@ fn a_symbol_instance_is_outlined_around_its_art() {
             inst = Some(n);
         }
     });
-    assert_eq!(node_outline(inst.unwrap(), &st.doc.symbol_boxes(), ViewHides::default()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
+    assert_eq!(node_outline(inst.unwrap(), &st.doc.node_boxes(), ViewHides::default()).bounding_box(), Rect::new(20.0, 30.0, 40.0, 50.0));
 }
 
 /// The points of `bp`'s move and line elements, in order.
@@ -431,7 +610,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         }
     });
     let inst = inst.unwrap();
-    let symbols = st.doc.symbol_boxes();
+    let boxes = st.doc.node_boxes();
     let square = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)].map(|(x, y)| Point::new(x, y));
     let placed = |a: Affine| {
         let mut n = inst.clone();
@@ -446,7 +625,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         ("skewed", Affine::skew(0.5, 0.0)),
     ] {
         let (n, frame) = placed(a);
-        let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+        let got = outline_points(&node_outline(&n, &boxes, ViewHides::default()));
         assert!(same_points(&got, &frame), "{case}: {got:?} is not the frame {frame:?}");
     }
     // In perspective, the frame's corners go through the projection.
@@ -455,7 +634,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
     in_perspective(&mut n, h);
     let (_, flat) = placed(Affine::IDENTITY);
     let drawn = flat.map(|p| h.apply(p).unwrap());
-    let got = outline_points(&node_outline(&n, &symbols, ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &boxes, ViewHides::default()));
     assert!(same_points(&got, &drawn), "in perspective: {got:?} is not the projected frame {drawn:?}");
 }
 
@@ -472,10 +651,10 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
-    let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &st.doc.node_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
     // With its baselines, the line the letters stand on follows, through the projection too. The type stands at y = 150.
-    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.node_boxes(), ViewHides::default()));
     let (outline, baseline) = got.split_at(4);
     assert!(same_points(outline, &drawn), "{outline:?} is not the projected box {drawn:?}");
     assert_eq!(baseline.len(), 2, "one line: {baseline:?}");
@@ -497,7 +676,7 @@ fn baselines_past_the_horizon_or_the_point_limit_are_left_out() {
         t.cached_baselines = baselines;
         n
     };
-    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.symbol_boxes(), ViewHides::default())).len();
+    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.node_boxes(), ViewHides::default())).len();
     let frame = points(&with_baselines(vec![]));
     let line = |length: f64| (Point::ZERO, Point::new(length, 0.0));
     assert_eq!(points(&with_baselines(vec![line(50.0), line(900.0)])), frame + 4, "both lines");
@@ -532,7 +711,7 @@ fn turned_type_in_perspective_is_outlined_along_its_own_box() {
     let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(turn * Point::new(x, y)).unwrap());
-    let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let got = outline_points(&node_outline(&n, &st.doc.node_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
 }
 
@@ -3365,6 +3544,24 @@ fn the_task_bar_leaves_isolate_out_while_an_opacity_mask_is_edited() {
     assert_eq!(task_bar_actions(&mut app), ["Ungroup", "Duplicate"]);
 }
 
+/// The Contextual Task Bar offers Ungroup for a group used as a clipping path only while Ungroup Keeps Clipping Masks
+/// is off.
+#[test]
+fn the_task_bar_offers_ungroup_for_a_group_mask_only_while_ungroup_takes_it_apart() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let [art, a, b] =
+        [20, 30, 50].map(|x| app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone());
+    let mask = app.session.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"].clone();
+    app.session.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [mask]})).unwrap();
+    assert!(task_bar_actions(&mut app).contains(&"Ungroup"));
+    app.session.execute("prefs.set", &json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Duplicate") && !actions.contains(&"Ungroup"), "{actions:?}");
+}
+
 /// The names of the actions the Contextual Task Bar shows, in order; none while it isn't shown.
 fn task_bar_actions(app: &mut VectorcraftApp) -> Vec<&'static str> {
     offer(app).map(|o| o.actions.iter().map(|a| a.0).collect()).unwrap_or_default()
@@ -3468,18 +3665,18 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
     let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(source), Arc::new(art)]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
+    let boxes = doc.node_boxes();
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
         let mut visited = vec![];
         walk_drawn(&group, ViewHides::default(), &mut |n| visited.push(n.id));
         assert_eq!(visited.contains(&NodeId(2)), view.shows_source());
         let want = if view.shows_source() { craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0) } else { craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0) };
-        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), want);
+        assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), want);
     }
     // Without a trace the image is an ordinary hidden member, which the canvas does not draw.
     group.extras_mut().trace = None;
-    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
+    assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
     // A hidden path sent to the back of a trace is not its source image, in any view.
     let mut path = Node::path(NodeId(4), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
     path.visible = false;
@@ -3487,7 +3684,7 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
     let mut group = Node::group(NodeId(1), vec![Arc::new(path), Arc::new(art)]);
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
-        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
+        assert_eq!(node_outline(&group, &boxes, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
     }
 }
 
@@ -3508,8 +3705,8 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     let children =
         || vec![rect(2, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)];
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
-    let contours = |n: &Node| node_outline(n, &symbols, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let boxes = doc.node_boxes();
+    let contours = |n: &Node| node_outline(n, &boxes, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
     assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Compound { children: children(), rule: FillRule::EvenOdd })), 2, "a compound path");
     assert_eq!(contours(&Node::new(NodeId(1), NodeKind::Blend { children: children(), spec: Default::default() })), 1, "a blend");
     assert_eq!(contours(&Node::group(NodeId(1), children())), 1, "a group");
@@ -5528,6 +5725,240 @@ fn a_newer_job_frees_the_document_of_the_one_waiting() {
     assert!(edits[99].upgrade().is_none(), "nothing keeps its document once it is done");
 }
 
+/// When a document closes, its job that waits and its finished frames are dropped, and those of an open one are kept.
+#[test]
+fn a_closed_documents_job_and_frames_are_dropped() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, _) = isolation_canvas(&ctx);
+    let closed = app.canvas.key.clone().unwrap();
+    let closed_doc = app.session.active().unwrap().doc.clone();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let open = key.doc as u64;
+    assert_ne!(key.doc, closed.doc);
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+
+    assert!(worker.submit(pan_job(&closed_doc, &closed, (0.0, 0.0))));
+    worker.release_closed(&[open]);
+    assert!(worker.pending.is_none() && jobs.try_recv().is_err(), "the closed document's job is gone");
+
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    worker.release_closed(&[open]);
+    assert!(worker.pending.is_some());
+    assert!(matches!(jobs.next(), Ok(crate::render_worker::Work::Release)), "the release goes before the job");
+    let job = jobs.try_recv().expect("the open document's job stays");
+    done.send(finished(&job)).unwrap();
+    worker.forget_closed(&[open]);
+    assert!(worker.poll().is_some(), "the open document's frame stays");
+
+    let closed_job = pan_job(&closed_doc, &closed, (0.0, 0.0));
+    for release in [false, true] {
+        let mut clean = || {
+            if release {
+                worker.release_closed(&[open]);
+            } else {
+                worker.forget_closed(&[open]);
+            }
+            worker.poll().map(|frame| frame.key)
+        };
+        for order in [[&job, &closed_job], [&closed_job, &job]] {
+            for finished_job in order {
+                done.send(finished(finished_job)).unwrap();
+            }
+            assert_eq!(clean(), Some(job.key.clone()), "the open document's arriving frame stays");
+        }
+    }
+
+    done.send(finished(&job)).unwrap();
+    worker.look();
+    done.send(finished(&closed_job)).unwrap();
+    worker.forget_closed(&[open]);
+    assert_eq!(worker.poll().map(|frame| frame.key), Some(job.key), "the open document's ready frame stays");
+
+    // A frame that was rendering when its document closed.
+    done.send(finished(&pan_job(&closed_doc, &closed, (0.0, 0.0)))).unwrap();
+    done.fail(closed.clone()).unwrap();
+    worker.forget_closed(&[open]);
+    assert!(worker.poll().is_none() && !worker.failed_in(closed.doc));
+}
+
+/// The worker thread keeps its last frame, with that frame's document, until a document closes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_thread_lets_go_of_a_closed_document() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let (held, holds) = std::sync::mpsc::channel();
+    let watched = snapshot.clone();
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        || 0,
+        move |renderer, kept, job| {
+            held.send((kept.is_some(), watched.strong_count())).unwrap();
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    drop(worker.wait_for_completion().expect("the frame"));
+    assert!(!holds.recv().unwrap().0);
+    drop(doc);
+    assert!(snapshot.strong_count() > 0, "the kept frame holds the document");
+
+    worker.release_closed(&[]);
+    let (other, other_key) = pan_doc();
+    assert!(worker.submit(pan_job(&other, &other_key, (0.0, 0.0))));
+    assert_eq!(holds.recv().unwrap(), (false, 0), "nothing of the closed document is left");
+    drop(worker.wait_for_completion().expect("the second frame"));
+    assert!(worker.forget_closed(&[other_key.doc as u64]), "the thread released its caches");
+    assert!(!worker.forget_closed(&[other_key.doc as u64]), "the release was already reported");
+}
+
+/// A release wakes the worker when no render waits and frees the document held by its last frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_release_wakes_an_idle_worker() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let ctx = egui::Context::default();
+    let (repaint, repaints) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = repaint.send(());
+    });
+    let mut worker = crate::render_worker::Worker::spawn_with_render(ctx.clone(), || 0, crate::render_worker::render).unwrap();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    drop(worker.wait_for_completion().expect("the frame"));
+    repaints.recv().unwrap();
+    drop(doc);
+    assert!(snapshot.upgrade().is_some(), "the last frame holds the document");
+
+    for _ in 0..10 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the render's repaint request has been serviced");
+    let (repaint, repaints) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = repaint.send(());
+    });
+    worker.release_closed(&[]);
+    repaints.recv().unwrap();
+    assert!(snapshot.upgrade().is_none(), "the release freed the document");
+}
+
+/// A stopped worker drops a buffered frame of a closed document and clears its pending job.
+#[test]
+fn a_release_drops_a_closed_documents_frame_after_the_worker_stops() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    let next_job = pan_job(&doc, &CacheKey { revision: key.revision + 1, ..key }, (0.0, 0.0));
+    let next = next_job.key.clone();
+    assert!(worker.submit(next_job));
+    drop(doc);
+    drop(jobs);
+    drop(done);
+    assert_eq!(worker.pending.as_ref(), Some(&next));
+    assert!(snapshot.upgrade().is_some(), "the buffered frame holds the document");
+
+    worker.release_closed(&[]);
+    assert!(worker.disconnected() && worker.pending.is_none());
+    assert!(snapshot.upgrade().is_none() && worker.poll().is_none());
+}
+
+/// Closing a document frees it in both render threads, which keep their last frame of it until then.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_close_frees_the_document_in_both_render_threads() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, _) = isolation_canvas(&ctx);
+    shapes(&mut app, &ctx);
+    let key = app.canvas.key.clone().expect("the first document is shown");
+    let doc = app.session.active().unwrap().doc.clone();
+    let spawn = || {
+        // Each thread has a copy of its own, which nothing else holds.
+        let doc = std::sync::Arc::new((*doc).clone());
+        let (held, holds) = std::sync::mpsc::channel();
+        let watched = std::sync::Arc::downgrade(&doc);
+        let mut worker = crate::render_worker::Worker::spawn_with_render(
+            ctx.clone(),
+            || 0,
+            move |renderer, kept, job| {
+                held.send((kept.is_some(), watched.strong_count())).unwrap();
+                crate::render_worker::render(renderer, kept, job)
+            },
+        )
+        .unwrap();
+        assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+        drop(worker.wait_for_completion().expect("a frame of the first document"));
+        assert!(!holds.recv().unwrap().0);
+        (worker, holds)
+    };
+    let (worker, holds) = spawn();
+    let (fill_worker, fill_holds) = spawn();
+    app.canvas.worker = Some(worker);
+    app.canvas.fill_worker = Some(fill_worker);
+    drop(doc);
+
+    app.session.execute("file.new", &json!({"width": 256, "height": 128})).unwrap();
+    app.tick(&ctx);
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.tick(&ctx);
+    let open = app.session.active().unwrap();
+    let (other, other_key) = (open.doc.clone(), CacheKey { doc: open.uid as usize, ..key });
+    for (worker, holds) in [(&mut app.canvas.worker, holds), (&mut app.canvas.fill_worker, fill_holds)] {
+        let worker = worker.as_mut().unwrap();
+        assert!(worker.submit(pan_job(&other, &other_key, (0.0, 0.0))));
+        assert_eq!(holds.recv().unwrap(), (false, 0), "nothing of the closed document is left");
+        drop(worker.wait_for_completion().expect("a frame of the open document"));
+    }
+}
+
+/// Closing a document drops the canvas's frame of it, and closing another one leaves the frame shown.
+#[test]
+fn a_close_drops_the_frame_of_the_closed_document_only() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, group) = isolation_canvas(&ctx);
+    let first = app.session.active().unwrap().uid;
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    shapes(&mut app, &ctx);
+    let shown = app.canvas.key.clone().expect("the isolated document is shown");
+    assert_eq!(shown.doc, first as usize);
+    assert!(app.canvas.isolation_frame.is_some());
+
+    let (w, h, view) = fill_view(&shown);
+    let tex = ctx.load_texture("fill", egui::ColorImage::filled([w as usize, h as usize], Color32::WHITE), egui::TextureOptions::LINEAR);
+    let fill_id = tex.id();
+    app.canvas.fill = Some(super::fill::Fill { key: shown.clone(), view, size: (w, h), tex });
+    app.canvas.still = Some((shown.clone(), 0.0));
+
+    app.tick(&ctx);
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    app.tick(&ctx);
+    assert!(app.session.set_active(0));
+    app.session.execute("file.close", &json!({"index": 1})).unwrap();
+    app.tick(&ctx);
+    assert_eq!(app.canvas.key.as_ref(), Some(&shown), "the other document's close leaves the frame shown");
+    assert!(app.canvas.texture.is_some() && app.canvas.isolation_frame.is_some());
+    assert_eq!(app.canvas.fill.as_ref().map(|fill| fill.tex.id()), Some(fill_id));
+    assert_eq!(app.canvas.still.as_ref().map(|(key, _)| key), Some(&shown));
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.tick(&ctx);
+    let canvas = &app.canvas;
+    assert!(canvas.key.is_none() && canvas.shown.is_none() && canvas.texture.is_none() && canvas.isolation_frame.is_none());
+    assert!(canvas.fill.is_none() && canvas.still.is_none());
+}
+
 /// A worker that stops frees the document of the job that waits, and one that has stopped keeps no
 /// document: the canvas is told its job was not queued.
 #[test]
@@ -5601,6 +6032,7 @@ fn the_render_worker_waits_for_a_frame_only_as_long_as_asked() {
 
     w.pending = Some(job.key.clone());
     done_tx.send(finished(&job)).unwrap();
+    // test-lint: allow short-limit the frame is in the channel before the wait starts, so the wait takes it at once
     assert_eq!(w.wait(super::raster::FIRST_FRAME_GRACE).map(|d| d.key), Some(job.key.clone()), "finished before the wait");
     assert!(w.pending.is_none());
 
@@ -6903,6 +7335,60 @@ fn fit_all_bounds_to_drawing_area_and_does_not_strand_in_void() {
     let vis = v3.visible();
     assert!(vis.x1 >= partial_x1, "visible right {} must show the full partially-outside object up to {}", vis.x1, partial_x1);
     assert!(v3.center.x > da.x1 / 2.0, "center {:?} must reflect the full object extent past da.x1", v3.center);
+
+    // 5. An artboard far outside the drawing area is left out as the art there is:
+    app.session.execute("artboard.new", &json!({"x": -1_400_000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v4 = app.canvas_view().unwrap();
+    assert!((v4.center - v3.center).hypot() < 1.0 / v3.zoom, "a far artboard moved the view from {:?} to {:?}", v3.center, v4.center);
+    assert!((v4.zoom / v3.zoom - 1.0).abs() < 1e-6, "a far artboard changed the zoom from {} to {}", v3.zoom, v4.zoom);
+}
+
+/// Fit All that waits for the canvas's next pass fits the document in the part inside the rulers, as Fit All run at
+/// once on the canvas laid out does.
+#[test]
+fn queued_fit_all_fits_inside_the_rulers() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.ui.view.rulers = true;
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let queued = app.canvas_view().unwrap();
+    app.view_now(craft::ui::canvas::ViewCommands::FitOnScreen, None);
+    let at_once = app.canvas_view().unwrap();
+    assert!((queued.zoom / at_once.zoom - 1.0).abs() < 1e-6, "{} against {}", queued.zoom, at_once.zoom);
+}
+
+/// With every artboard far outside the drawing area and no art, Fit All shows the first artboard.
+#[test]
+fn fit_all_shows_the_first_artboard_when_the_drawing_area_is_empty() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600, "artboards": 2})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let da = doc.drawing_area();
+    let first = Rect::new(1_400_000.0, 0.0, 1_400_800.0, 600.0);
+    let second = Rect::new(-1_400_000.0, 0.0, -1_399_200.0, 600.0);
+    doc.artboards[0].rect = first;
+    doc.artboards[1].rect = second;
+    assert_eq!(doc.drawing_area(), da);
+    assert!(doc.artboards.iter().all(|a| doc.falls_off_drawing_area(a.rect)));
+
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let visible = app.canvas_view().unwrap().visible();
+    assert!(visible.contains(Point::new(first.x0, first.y0)));
+    assert!(visible.contains(Point::new(first.x1, first.y1)));
+    assert!(!visible.contains(second.center()));
 }
 
 #[test]
@@ -7007,4 +7493,194 @@ fn wheel_zooms_a_large_document_below_standard_floor() {
     app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(center), wheel]);
     let pct = crate::state::zoom_display_percent(app.view().unwrap().zoom, app.print_ppi());
     assert!((0.31..3.13).contains(&pct), "wheel zoom on large canvas must go below 3.13%: {pct}%");
+}
+
+#[test]
+fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_release() {
+    fn run(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Shape> {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 850.0))), events, ..Default::default() };
+        let mut out = crate::testing::app_frame(app, ctx, raw);
+        out.textures_delta.clear();
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn collect_red_cross_lines(shapes: &[egui::Shape], red: Color32, out: &mut Vec<[Pos2; 2]>) {
+        for s in shapes {
+            match s {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == red => out.push(*points),
+                egui::Shape::Vec(v) => collect_red_cross_lines(v, red, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn red_cross_lines(shapes: &[egui::Shape], red: Color32) -> Vec<[Pos2; 2]> {
+        let mut out = Vec::new();
+        collect_red_cross_lines(shapes, red, &mut out);
+        out
+    }
+
+    fn theme_red(app: &mut VectorcraftApp, ctx: &egui::Context) -> Color32 {
+        let mut color = Color32::TRANSPARENT;
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 850.0))), ..Default::default() };
+        let _ = crate::testing::part_frame(app, ctx, raw, |_, ui| {
+            let env = Env::of(ui);
+            let style = craft::ui::style::StyleCx::of_env(ui.ctx(), &env);
+            color = style.color(style.tokens.color.data.red).egui();
+        });
+        color
+    }
+
+    struct TouchReset;
+    impl Drop for TouchReset {
+        fn drop(&mut self) {
+            crate::touch::set_source(crate::touch::Source::Mouse);
+            crate::touch::set_pen_seen(false);
+        }
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    assert!(!app.session.prefs.rotated_view_cross_guide, "default off");
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = crate::testing::ui_context();
+    let none = egui::Modifiers::NONE;
+    let shift = egui::Modifiers::SHIFT;
+    run(&mut app, &ctx, vec![]);
+    run(&mut app, &ctx, vec![]);
+    let red = theme_red(&mut app, &ctx);
+
+    let center = app.canvas_view().unwrap().rect.center();
+    let start = center + vec2(0.0, -80.0);
+    let mid = center + vec2(60.0, -40.0);
+    let end = center + vec2(80.0, 0.0);
+    let button = |pos, pressed, modifiers| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    let key = |k, pressed, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+
+    // Off by default: dragging Rotate View shows no red cross.
+    let off = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(red_cross_lines(&off, red).len(), 0);
+    run(&mut app, &ctx, vec![button(start, false, none)]);
+
+    // Turn preference on: selected Rotate View shows 2 red cross lines crossing at the view pivot.
+    app.session.execute("prefs.set", &json!({"key": "rotatedViewCrossGuide", "value": true})).unwrap();
+    let idle = run(&mut app, &ctx, vec![]);
+    assert_eq!(red_cross_lines(&idle, red).len(), 0);
+    let drag = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    let lines = red_cross_lines(&drag, red);
+    assert_eq!(lines.len(), 2);
+    let horiz = lines.iter().find(|[a, b]| (a.y - b.y).abs() < 0.5).expect("horizontal cross line");
+    let vert = lines.iter().find(|[a, b]| (a.x - b.x).abs() < 0.5).expect("vertical cross line");
+    assert!((horiz[0].y - center.y).abs() < 0.5, "horizontal line crosses pivot y={}: {:?}", center.y, horiz);
+    assert!((vert[0].x - center.x).abs() < 0.5, "vertical line crosses pivot x={}: {:?}", center.x, vert);
+    let released = run(&mut app, &ctx, vec![button(start, false, none)]);
+    assert_eq!(red_cross_lines(&released, red).len(), 0);
+
+    // One-finger pan after a pen has been seen must not show the cross even with Rotate View selected.
+    {
+        let _guard = TouchReset;
+        crate::touch::set_pen_seen(true);
+        crate::touch::set_source(crate::touch::Source::Finger);
+        let finger = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+        assert_eq!(red_cross_lines(&finger, red).len(), 0, "finger pan must not show cross");
+        run(&mut app, &ctx, vec![button(start, false, none)]);
+    }
+
+    // Space+Shift from Selection: releasing Shift mid-drag keeps the cross visible until mouse release.
+    app.select_tool("selection");
+    run(&mut app, &ctx, vec![]);
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, none)]);
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
+    let start_shift = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, shift)]);
+    assert_eq!(red_cross_lines(&start_shift, red).len(), 2);
+    let shift_released = run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), egui::Event::PointerMoved(mid)]);
+    assert_eq!(red_cross_lines(&shift_released, red).len(), 2, "cross stays latched after Shift release");
+    let still_held = run(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    assert_eq!(red_cross_lines(&still_held, red).len(), 2);
+    let done = run(&mut app, &ctx, vec![button(end, false, none)]);
+    assert_eq!(red_cross_lines(&done, red).len(), 0, "cross hides on mouse release");
+    run(&mut app, &ctx, vec![key(egui::Key::Space, false, none)]);
+
+    // Releasing a Rotate View drag and pressing a Hand drag in the same frame clears the latch.
+    app.select_tool("rotateView");
+    run(&mut app, &ctx, vec![]);
+    let start_rot = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(red_cross_lines(&start_rot, red).len(), 2);
+    app.select_tool("hand");
+    let same_frame_hand = run(&mut app, &ctx, vec![button(start, false, none), egui::Event::PointerMoved(mid), button(mid, true, none)]);
+    assert_eq!(red_cross_lines(&same_frame_hand, red).len(), 0, "same-frame release and Hand press must hide cross");
+    run(&mut app, &ctx, vec![button(mid, false, none)]);
+
+    // Switching away from Rotate View mid-drag hides the cross immediately.
+    app.select_tool("rotateView");
+    run(&mut app, &ctx, vec![]);
+    let mid_rot = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(red_cross_lines(&mid_rot, red).len(), 2);
+    app.select_tool("selection");
+    let after_switch = run(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    assert_eq!(red_cross_lines(&after_switch, red).len(), 0, "switching tool mid-drag hides cross");
+    run(&mut app, &ctx, vec![button(mid, false, none)]);
+
+    // Eyedropper sampling with Rotate View selected must not show the cross.
+    app.select_tool("rotateView");
+    let fill = vectorcraft_engine::cmd::search_replace::ConditionField::FillColor;
+    app.ui.search_replace_panel.conditions[0].set_field(fill);
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": true})).unwrap();
+    run(&mut app, &ctx, vec![]);
+    let field = crate::color_fields::ColorField::SearchReplace { row: 1, replace: false };
+    crate::color_fields::activate(&mut app, field);
+    crate::color_fields::set_sampling(&mut app, field, true);
+    run(&mut app, &ctx, vec![]);
+    let rot_before_sample = app.canvas_view().unwrap().rotation;
+    let sampling_drag = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper remains armed during drag");
+    assert_eq!(app.canvas_view().unwrap().rotation, rot_before_sample, "eyedropper drag must not rotate view");
+    assert_eq!(red_cross_lines(&sampling_drag, red).len(), 0, "eyedropper sampling must not show cross");
+    run(&mut app, &ctx, vec![button(start, false, none)]);
+
+    // Space+Shift drag with an eyedropper armed turns the view and shows the cross.
+    crate::color_fields::set_sampling(&mut app, field, true);
+    run(&mut app, &ctx, vec![]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper is armed before Space+Shift rotate");
+    run(&mut app, &ctx, vec![key(egui::Key::Space, true, none)]);
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift)]);
+    let eyedropper_rotate = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, shift)]);
+    let eyedropper_rotate_move = run(&mut app, &ctx, vec![egui::Event::PointerMoved(mid)]);
+    assert!(crate::color_fields::sampling(&app), "eyedropper remains armed during Space+Shift rotate");
+    assert_ne!(app.canvas_view().unwrap().rotation, rot_before_sample, "Space+Shift drag rotates view despite eyedropper");
+    assert_eq!(red_cross_lines(&eyedropper_rotate, red).len(), 2, "Space+Shift drag with eyedropper shows cross");
+    assert_eq!(red_cross_lines(&eyedropper_rotate_move, red).len(), 2, "Space+Shift drag with eyedropper keeps cross");
+    let eyedropper_rotate_done = run(&mut app, &ctx, vec![button(mid, false, shift)]);
+    assert_eq!(red_cross_lines(&eyedropper_rotate_done, red).len(), 0, "cross hides on release");
+    run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
+    crate::color_fields::set_sampling(&mut app, field, false);
+    app.run("window.panel", json!({"panel": "advancedSearchReplace", "open": false})).unwrap();
+    app.run("view.rotateReset", json!({})).unwrap();
+    run(&mut app, &ctx, vec![]);
+
+    // Color Theme Picker drag with Rotate View selected must not rotate the view or show the cross.
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("ui.recolorDialog", json!({})).unwrap();
+    for _ in 0..8 {
+        run(&mut app, &ctx, vec![]);
+    }
+    assert!(crate::dialogs::recolor::edit_tab::set_theme_picker(&mut app, true), "recolor dialog opens");
+    app.select_tool("rotateView");
+    for _ in 0..3 {
+        run(&mut app, &ctx, vec![]);
+    }
+    let rot_before_theme = app.canvas_view().unwrap().rotation;
+    let theme_start = app.canvas_view().unwrap().rect.left_top() + vec2(20.0, 20.0);
+    let theme_end = theme_start + vec2(60.0, 40.0);
+    run(&mut app, &ctx, vec![egui::Event::PointerMoved(theme_start)]);
+    let theme_drag = run(&mut app, &ctx, vec![button(theme_start, true, none)]);
+    let theme_move = run(&mut app, &ctx, vec![egui::Event::PointerMoved(theme_end)]);
+    assert!(in_gesture(&app, &ctx), "Color Theme Picker drag runs on the canvas (at={theme_start:?}, layer={:?})", ctx.layer_id_at(theme_start));
+    assert_eq!(app.canvas_view().unwrap().rotation, rot_before_theme, "Color Theme Picker drag must not rotate view");
+    assert_eq!(red_cross_lines(&theme_drag, red).len(), 0, "Color Theme Picker press must not show cross");
+    assert_eq!(red_cross_lines(&theme_move, red).len(), 0, "Color Theme Picker drag must not show cross");
+    run(&mut app, &ctx, vec![button(theme_end, false, none)]);
 }

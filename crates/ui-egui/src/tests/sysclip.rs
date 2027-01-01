@@ -3,16 +3,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use craft::platform::clipboard::{ClipboardError, CopyPart, RGBA8};
+use craft::platform::clipboard::{ClipboardError, CopyPart, EventClipboard, Flavor, RGBA8};
 use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::{AICB, EMF, Flavour, OBJECTS, PDF, PNG, PRIVATE, SVG, TEXT};
 
 use crate::sysclip::{SystemPaste, UNREADABLE};
 pub(crate) use crate::testing::clipboard::*;
-use crate::{VectorcraftApp, background};
+use crate::{Services, VectorcraftApp, background};
 
 /// How many times the app asked the fake clipboard's `has`.
 pub(super) fn has_calls(board: &Arc<Mutex<Board>>) -> usize {
@@ -173,6 +174,26 @@ fn a_copy_leaves_out_its_own_formats_over_the_clipboards_limit_and_writes_the_re
     assert!(cb.has(&[SVG, PNG, TEXT]), "the clipboard keeps the earlier copy");
 }
 
+/// Copy notes why it goes without VectorCraft's own copy and without the objects for other Craft
+/// apps, once when the reason is the same, and notes nothing when it makes both.
+#[test]
+fn a_copy_notes_why_its_own_formats_are_left_out() {
+    let (mut app, _) = app();
+    copy_rect(&mut app);
+    let mut clip = app.session.clipboard.clone();
+    let noted = |clip: &InternalClipboard| {
+        let notes = Arc::default();
+        let parts = crate::sysclip::copy_parts(&Arc::new(clip.clone()), false, false, false, &notes).into_iter().take(2).collect();
+        let (parts, _) = crate::sysclip::rendered(parts, &notes);
+        let made: Vec<bool> = parts.iter().map(|part| matches!(part, CopyPart::Now(_))).collect();
+        (made, crate::sysclip::CopyNotes::take(&notes))
+    };
+    assert_eq!(noted(&clip), (vec![true, true], vec![]));
+    clip.shared_mask_objects = 250_001;
+    let note = clip.mask_note().unwrap();
+    assert_eq!(noted(&clip), (vec![false, false], vec![note]));
+}
+
 #[test]
 fn craft_objects_paste_before_svg_and_give_way_to_it_when_they_dont_decode() {
     let (mut source, _) = app();
@@ -187,6 +208,27 @@ fn craft_objects_paste_before_svg_and_give_way_to_it_when_they_dont_decode() {
         let copy = matches!(read, Ok(Some(crate::sysclip::SystemPaste::Copy(..))));
         let svg = matches!(&read, Ok(Some(crate::sysclip::SystemPaste::Flavour(f))) if f.mime == SVG);
         assert_eq!((copy, svg), (from_objects, !from_objects));
+    }
+}
+
+/// Another app can take long to hand over its text, so Copy and Cut do not read it on a host whose clipboard counts its
+/// changes. Without the counter they read it to tell a later copy.
+#[test]
+fn copy_and_cut_read_no_text_beside_a_change_counter() {
+    for command in ["edit.copy", "edit.cut"] {
+        for counted in [true, false] {
+            let (mut app, board) = app();
+            run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40}));
+            if !counted {
+                app.services.clipboard_changes = None;
+            }
+            copy_elsewhere(&board, vec![(TEXT, b"foo".to_vec())]);
+            run(&mut app, command, json!({}));
+            background::wait_all(&mut app);
+            let board = board.lock().unwrap();
+            assert!(board.ours, "{command}: the formats are written");
+            assert_eq!(board.text_reads == 0, counted, "{command}: {} reads", board.text_reads);
+        }
     }
 }
 
@@ -240,6 +282,61 @@ fn ai3_clipboard_checks_the_actual_stroke_and_keeps_the_copy_time_trim_setting()
     assert!(rendered(&clip, false, true).is_some(), "an earlier copy still carries the untrimmed curve");
     Arc::make_mut(&mut clip).nodes[0].appearance.stroke_mut().unwrap().width = 1.0;
     assert!(rendered(&clip, true, true).is_some(), "a thin stroke has no lobe to trim");
+}
+
+/// Objects that share too large an opacity mask get no formats: a Copy of them empties the system
+/// clipboard, so Paste does not take what another app copied before, and the status bar says why.
+/// Type still offers its text.
+#[test]
+fn a_copy_that_shares_too_large_an_opacity_mask_offers_only_the_text_of_type() {
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    app.session.clipboard.shared_mask_objects = 250_001;
+    let note = app.session.clipboard.mask_note().unwrap();
+    app.publish_clipboard(false);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), Vec::<&str>::new());
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
+    let refused = app.run("edit.paste", json!({})).unwrap_err();
+    assert!(refused.contains("would hold too many objects"), "{refused}");
+
+    let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [words]}));
+    run(&mut app, "edit.copy", json!({}));
+    app.session.clipboard.shared_mask_objects = 250_001;
+    app.status("Ready");
+    app.publish_clipboard(false);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [TEXT]);
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
+}
+
+/// Where the clipboard is read only inside a paste event, type that shares too large an opacity mask
+/// offers its text in place of the SVG, and the status bar says why.
+#[test]
+fn on_the_web_type_that_shares_too_large_an_opacity_mask_offers_its_text() {
+    let sent = Arc::new(Mutex::new(Vec::<Flavor>::new()));
+    let out = sent.clone();
+    let clipboard = EventClipboard::new(
+        || 0,
+        move |flavors| {
+            out.lock().unwrap().extend_from_slice(flavors);
+            Ok(0)
+        },
+    );
+    let mut app = VectorcraftApp::new(Session::new(), Services { clipboard: Some(Box::new(clipboard)), ..Default::default() });
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let words = run(&mut app, "text.create", json!({"x": 20, "y": 200, "text": "Words"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [words]}));
+    run(&mut app, "edit.copy", json!({}));
+    app.session.clipboard.shared_mask_objects = 250_001;
+    let note = app.session.clipboard.mask_note().unwrap();
+    sent.lock().unwrap().clear();
+    app.publish_clipboard(false);
+    let sent: Vec<(String, Vec<u8>)> = sent.lock().unwrap().iter().map(|f| (f.mime.to_string(), f.data.clone())).collect();
+    assert_eq!(sent, [(TEXT.to_string(), b"Words".to_vec())]);
+    assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
 }
 
 /// The status bar names how many notes a Copy's or Cut's formats have and the first of them, and
@@ -607,6 +704,62 @@ fn a_picture_supplied_when_asked_for_still_pastes() {
     assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "{:?}", pasted(&app)[0].kind);
 }
 
+/// An invalid paste parameter is refused before the internal clipboard is replaced. The next paste
+/// still takes what the other app copied.
+#[test]
+fn a_refused_paste_leaves_the_internal_clipboard() {
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    for cmd in ["edit.paste", "edit.pasteWithoutFormatting"] {
+        for (params, named) in [
+            (json!({"center": [1, 2, 3]}), "`center` must be [x, y]"),
+            (json!({"artboardsAt": "here"}), "`artboardsAt` must be [x, y]"),
+            (json!({"dx": "7"}), "`dx` must be a number"),
+            (json!({"dy": "7"}), "`dy` must be a number"),
+        ] {
+            let error = app.run(cmd, params.clone()).unwrap_err();
+            assert!(error.starts_with(&format!("invalid parameters for `{cmd}`:")), "{cmd} {params}: {error}");
+            assert!(error.contains(named), "{cmd} {params}: {error}");
+            assert!(app.session.clipboard.is_empty(), "{cmd} {params}");
+        }
+    }
+    for cmd in ["edit.paste", "edit.pasteWithoutFormatting", "edit.pasteInFront", "edit.pasteInBack", "edit.pasteInPlace", "edit.pasteOnAllArtboards"]
+    {
+        for (params, named) in [
+            (json!({"swatchConflict": "replace"}), "swatchConflict must be \"merge\" or \"add\""),
+            (json!({"profileMismatch": "replace"}), "`profileMismatch` must be one of"),
+        ] {
+            let error = app.run(cmd, params.clone()).unwrap_err();
+            assert!(error.contains(named), "{cmd} {params}: {error}");
+            assert!(app.session.clipboard.is_empty(), "{cmd} {params}");
+        }
+    }
+    run(&mut app, "edit.paste", json!({}));
+    assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)), "{:?}", pasted(&app)[0].kind);
+}
+
+#[test]
+fn a_replayed_paste_accepts_centers_from_saved_steps() {
+    for center in [json!([80, 90, 3]), json!(null)] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(PNG, blue_png())]);
+        app.replay("edit.paste", json!({"center": center})).unwrap();
+        assert!(matches!(pasted(&app)[0].kind, NodeKind::Image(_)));
+    }
+}
+
+/// Without a view to center on, what another app copied is centered on the first artboard.
+#[test]
+fn a_copy_adopted_without_a_view_is_centered_on_the_artboard() {
+    let (mut app, _) = app();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="20"/></svg>"#.to_vec();
+    app.adopt_flavour(&Flavour { mime: SVG, data: svg }, None).unwrap();
+    app.session.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let art = pasted(&app)[0].geometric_bounds().unwrap().center();
+    let artboard = app.session.active().unwrap().doc.artboards[0].rect.center();
+    assert!(art.distance(artboard) < 1e-6, "{art:?} {artboard:?}");
+}
+
 /// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:
 /// it encodes them once for the document and decodes nothing, before or after the paste.
 #[test]
@@ -778,4 +931,28 @@ fn on_the_web_a_paste_read_after_another_document_shows_pastes_nothing_in_it() {
     app.session.set_active(0);
     app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
     assert_eq!(count(&app), 1);
+}
+
+/// A picture pasted while type is edited is not for the canvas, also when the edit ended before the page read the
+/// file. A paste that comes after the edit goes in.
+#[test]
+fn on_the_web_a_paste_into_edited_type_read_after_the_edit_pastes_nothing() {
+    let mut app = web_app();
+    run(&mut app, "file.new", json!({"width": 400, "height": 300}));
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Type", "size": 12}))["id"].as_u64().unwrap();
+    let ctx = crate::testing::ui_context();
+    let view = app.view_info();
+    app.session.select_tool("type", view).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"id": text, "start": 1, "end": 1}));
+    assert!(app.session.tool_wants_text());
+    app.note_paste_origin(&ctx);
+    let origin = VectorcraftApp::paste_origin(&ctx);
+    app.session.select_tool("selection", view).unwrap();
+    assert!(!app.session.tool_wants_text());
+
+    let picture = || Flavour { mime: PNG, data: blue_png() };
+    app.paste_from_host(&ctx, picture(), egui::Modifiers::COMMAND, origin);
+    assert_eq!(count(&app), 1, "only the type is there");
+    host_paste(&mut app, &ctx, picture(), egui::Modifiers::COMMAND);
+    assert_eq!(count(&app), 2);
 }

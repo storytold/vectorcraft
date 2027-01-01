@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_format::{PREVIEW_SIDE, SaveOptions};
+use vectorcraft_render::effects::settle_document_pieces;
 
 use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad};
@@ -29,7 +30,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "version",
         ty: "integer",
         default: "5",
-        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas, a Pucker & Bloat amount past 100% either way or the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi needs), 5 (which VectorCraft 0.25.3 to 0.27 open), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document that needs it, else 5",
     },
     FormatOption {
         name: "preview",
@@ -163,7 +164,7 @@ pub(super) struct Extras {
 /// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
 pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
-    super::wait_for_native_type_fonts(&doc);
+    super::wait_for_native_type_fonts(&doc)?;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
     let native = Native {
         pdf_compatible: info.pdf_compatible,
@@ -183,6 +184,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
         version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
+        settle_groups: Some(settle_document_pieces),
         ..SaveOptions::default()
     };
     if o.embed_profiles.unwrap_or(true) {
@@ -215,10 +217,29 @@ const PUCKER_BLOAT_LIMITED: &str =
 const HALFTONE_LIMITED: &str =
     "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
 
-/// A warning for each kind of effect setting that the version of a file can't hold.
+/// The warning of a file with something beyond the canvas, which opening it removes or resets.
+pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
+/// The warning of a file whose version can't hold a Mojikumi set of the document.
+const MOJIKUMI_LIMITED: &str = "the file's version can't hold the Mojikumi sets GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi: their type is saved with the closest set that version has, and its spacing changes";
+
+/// A warning for each kind of effect or paragraph setting that the version of a file can't hold, and
+/// one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
-    let vectorcraft_format::Limited { pucker_bloat, halftone_radius } = limited;
-    [(pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi } = limited;
+    let kinds =
+        [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED), (mojikumi, MOJIKUMI_LIMITED)];
+    kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+}
+
+/// `Ok` holds the native bytes and warns when reopening removes or resets content.
+/// `Err` means no native data could be serialized.
+pub(in crate::cmd) type SavedAttachment = std::result::Result<(Vec<u8>, Option<&'static str>), vectorcraft_format::FormatError>;
+
+/// Serialize editing data and report what reopening it removes or resets.
+pub(in crate::cmd) fn save_attachment(doc: &Document, options: &SaveOptions) -> SavedAttachment {
+    let mut bytes = Vec::new();
+    let limited = vectorcraft_format::save_to(doc, options, &mut bytes)?;
+    Ok((bytes, limited.beyond_canvas.then_some(BEYOND_CANVAS)))
 }
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
@@ -246,14 +267,17 @@ fn document_for<'a>(doc: &'a Document, f: &Format) -> Cow<'a, Document> {
 /// [`encode`], written to `w` as it is made ([`vectorcraft_format::save_to`]: give it a buffered
 /// writer) → its warnings.
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<String>> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let doc = &*document_for(doc, f);
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
     // linked image is saved as a link with its preview whether or not its file is found.
+    let includes_files = so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE;
     let (full, mut warnings) = if so.version < vectorcraft_format::PLACED_SINCE {
         crate::cmd::place::document::editable_documents(doc, base, so.include_linked)
-    } else if so.include_linked {
-        crate::cmd::place::document::full_documents(doc, base)
+    } else if includes_files {
+        crate::cmd::place::document::included_documents(doc, base)
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
@@ -274,14 +298,17 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
     }
     drop(drawn);
     let native = match full {
-        Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
+        Cow::Owned(full) if includes_files => {
             // Include available bytes without replacing missing, relinkable placed objects.
             Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full))
         }
         other => other,
     };
+    if includes_files {
+        crate::cmd::place::document::warn_links_not_included(&native, &mut warnings);
+    }
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
+    let native = super::access::for_native_file(&native, so.include_linked);
     so.pretty = so.pretty_fits(&native);
     let limited = vectorcraft_format::save_to(&native, &so, w).map_err(|e| bad(cmd, e.to_string()))?;
     warnings.extend(limited_warnings(limited).into_iter().map(str::to_owned));
@@ -294,7 +321,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: 
 fn rounded(doc: &Document, version: u32, decimals: u8) -> Document {
     let mut d = doc.clone();
     if version < vectorcraft_format::PLACED_SINCE {
-        vectorcraft_format::placed_as_groups(&mut d);
+        vectorcraft_format::placed_as_groups_settled(&mut d, settle_document_pieces);
     }
     d.round_geometry(decimals.min(vectorcraft_format::MAX_PRECISION));
     d
@@ -366,25 +393,25 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(so)
 }
 
-/// The original native document carried by an AI file, with validated save options → its bytes and
-/// a warning for the linked files that Include Linked Files can't include. The files it includes are
-/// looked for from `base`.
+/// The native document an AI file carries and its warnings. Links are looked for from `base`.
 pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<String>)> {
-    let (native, warnings) = if so.include_linked {
-        match crate::cmd::place::document::full_documents(doc, base) {
-            (Cow::Borrowed(d), warnings) => (Cow::Borrowed(d), warnings),
-            (Cow::Owned(full), warnings) => {
-                // Include available files, retaining placed objects even when their files
-                // are missing. Only drawn output substitutes unlinked preview images.
-                (Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)), warnings)
-            }
-        }
+    let (native, mut warnings) = if so.include_linked {
+        let (full, mut warnings) = crate::cmd::place::document::included_documents(doc, base);
+        let native = match full {
+            Cow::Borrowed(d) => Cow::Borrowed(d),
+            // Include available files, retaining placed objects even when their files
+            // are missing. Only drawn output substitutes unlinked preview images.
+            Cow::Owned(full) => Cow::Owned(crate::cmd::place::document::with_files_of(doc, &full)),
+        };
+        crate::cmd::place::document::warn_links_not_included(&native, &mut warnings);
+        (native, warnings)
     } else {
         (Cow::Borrowed(doc), Vec::new())
     };
     // Without an Export for Screens folder outside the read roots.
-    let native = super::access::with_readable_settings_folder(&native);
-    let bytes = vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    let native = super::access::for_native_file(&native, so.include_linked);
+    let (bytes, warning) = save_attachment(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    warnings.extend(warning.map(str::to_owned));
     Ok((bytes, warnings))
 }
 

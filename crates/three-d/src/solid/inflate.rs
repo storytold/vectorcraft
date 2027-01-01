@@ -716,7 +716,7 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
                         budget: &mut *budget,
                     };
                     let mesh = BandMesh { part: MeshPart::Side, u: &u, v: [across(k), across(k + 1)], normals: None };
-                    b.curved_band([&at(ring, k), &at(ring, k + 1)], pieces, |i| outward(ring, i, 0.0), Some(curves), None, &mesh)?;
+                    b.curved_band([&at(ring, k), &at(ring, k + 1)], pieces, |i| Some(outward(ring, i, 0.0)), Some(curves), None, &mesh)?;
                 }
             }
             Ok(())

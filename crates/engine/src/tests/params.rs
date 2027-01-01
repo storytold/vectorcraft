@@ -1,6 +1,6 @@
 //! The params descriptions name the keys their commands accept (#1442).
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cmd::params::{UNCHECKED, accepted_keys, check_params, doc_keys};
 use crate::{EngineError, Session, find_command};
@@ -44,7 +44,7 @@ fn export_options_pass_every_listed_key() {
         let prose = if id == "document.exportPdf" { vec!["BleedBox", "MediaBox"] } else { vec![] };
         assert_eq!(refused, prose, "{id} names and refuses these");
     }
-    let settings = serde_json::to_value(vectorcraft_pdf::PdfSettings::default()).unwrap();
+    let settings = crate::cmd::fileio::pdf::settings_value(&vectorcraft_pdf::PdfSettings::default()).unwrap();
     for key in settings.as_object().unwrap().keys() {
         assert!(OPTIONS.iter().any(|o| o.name == key), "document.formats doesn't list the PDF option `{key}`");
     }
@@ -56,6 +56,57 @@ fn export_options_pass_every_listed_key() {
     for id in ["document.export", "document.exportPdf", "document.pdfSettings", "pdf.preset.save"] {
         check_params(id, &every).unwrap_or_else(|e| panic!("{id}: {e}"));
     }
+}
+
+/// A save takes `acknowledgeLoss` as true, false or a list of absolute paths, and an export to the file
+/// at its `path` as true or false. Any other value is refused, also for a path that needs no answer.
+#[test]
+fn a_wrong_acknowledge_loss_is_refused() {
+    use crate::cmd::fileio::MAX_ACKNOWLEDGED;
+    let file = std::env::temp_dir().join("a.svg").to_string_lossy().into_owned();
+    let list = |n: usize| json!(vec![file.as_str(); n]);
+    let check = |id: &str, answer: &Value| check_params(id, &json!({"path": "new.svg", "acknowledgeLoss": answer})).map_err(|e| e.to_string());
+    let refuses = |id: &str, answer: &Value, says: &str| {
+        let e = check(id, answer).unwrap_err();
+        assert!(e.contains(says), "{id} {answer}: {e}");
+    };
+    for id in ["document.save", "file.saveAs", "file.saveCopy", "file.saveAsTemplate"] {
+        for answer in [json!(null), json!(false), json!(true), list(0), list(MAX_ACKNOWLEDGED)] {
+            assert_eq!(check(id, &answer), Ok(()), "{id}");
+        }
+        for answer in [json!("true"), json!(1), json!([file, 1]), json!([file, "a.svg"]), list(MAX_ACKNOWLEDGED + 1)] {
+            refuses(id, &answer, "`acknowledgeLoss` must be true, false or a list");
+        }
+    }
+    for id in [
+        "document.export",
+        "document.exportSelection",
+        "document.exportPdf",
+        "document.exportEps",
+        "document.exportDxf",
+        "document.exportForOffice",
+        "cut.export",
+        "file.print",
+    ] {
+        for answer in [json!(null), json!(false), json!(true)] {
+            assert_eq!(check(id, &answer), Ok(()), "{id}");
+        }
+        for answer in [json!("true"), json!(1), list(1)] {
+            refuses(id, &answer, "`acknowledgeLoss` must be true or false");
+        }
+    }
+}
+
+/// A batch with a save or an export whose `acknowledgeLoss` is wrong runs none of its steps.
+#[test]
+fn a_wrong_acknowledge_loss_stops_a_batch_before_its_first_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let layers = s.doc().unwrap().doc.layers.len();
+    let steps = json!([{"command": "layer.new"}, {"command": "document.export", "params": {"format": "svg", "acknowledgeLoss": "true"}}]);
+    let e = s.execute("command.batch", &json!({"commands": steps})).unwrap_err().to_string();
+    assert!(e.contains("`acknowledgeLoss` must be true or false"), "{e}");
+    assert_eq!(s.doc().unwrap().doc.layers.len(), layers, "no layer is added");
 }
 
 /// Export for Screens passes each key its description names, each option of a format in a row or
@@ -103,6 +154,7 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
         "ids" => json!([7]),
         "item" => json!(0),
         "knockout" => json!("on"),
+        "meshPoints" => json!([{"id": 7, "index": 0}]),
         "name" => json!("A"),
         "opacity" => json!(50),
         "target" => json!("contents"),
@@ -132,6 +184,18 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
     }
 }
 
+/// `PAINTS_MESH_POINTS`, which gives a step the version of its action set file, lists every command whose params
+/// describe `meshPoints`, except those that move or remove the points.
+#[test]
+fn every_command_that_paints_mesh_points_is_listed() {
+    let edits_points = ["edit.clear", "object.nudge", "path.moveAnchors"];
+    let named = |id: &str| doc_keys(find_command(id).unwrap().params).unwrap().keys.contains(&"meshPoints");
+    assert_eq!(edits_points.map(named), [true; 3]);
+    let mut paints: Vec<&str> = crate::command_specs().iter().map(|c| c.id).filter(|id| !edits_points.contains(id) && named(id)).collect();
+    paints.sort_unstable();
+    assert_eq!(paints, crate::action_art::PAINTS_MESH_POINTS);
+}
+
 /// An effect parameter that only the effect's params description names, with no dialog default,
 /// is held to the type the effect reads: the earlier 3D Perspective and light, Scribble's
 /// `variation` and an Outline Stroke's `width` are numbers, and a Gaussian Blur's `linear` is true
@@ -153,6 +217,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         "_rasterEffects" => effect == "distort.transform",
         "version" => takes_map_version(effect),
         "style" => effect == "cropMarks",
+        "stackOrder" => effect == "distort.transform",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
         "moveMap" | "referenceMap" => effect == "distort.transform",
         _ => false,
@@ -182,6 +247,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("distort.transform", json!({"moveMap": [1, 0, 0]}), "`moveMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"referenceMap": "x"}), "`referenceMap` must be four finite coefficients [a, b, c, d]"),
         ("distort.transform", json!({"scaleSharesSwapped": 1}), "`scaleSharesSwapped` must be true or false"),
+        ("distort.transform", json!({"randomSettled": 1}), "`randomSettled` must be true or false"),
         ("distort.twist", json!({"strokeBounds": 1}), "`strokeBounds` must be true or false"),
         ("warp.arc", json!({"strokeBounds": "yes"}), "`strokeBounds` must be true or false"),
     ] {
@@ -199,6 +265,8 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
         ("cropMarks", json!({})),
         // What a placement stores can be read and given again.
         ("distort.transform", json!({"moveMap": [1, 0, 0, 1], "scaleSharesSwapped": true, "referenceMap": [0.8, 0.6, -0.6, 0.8]})),
+        // So can what an expansion of a placed document stores.
+        ("distort.transform", json!({"moveH": 25, "random": false, "randomSettled": true})),
     ] {
         assert!(check_params("effect.apply", &apply(effect, params.clone())).is_ok(), "{effect} {params}");
     }

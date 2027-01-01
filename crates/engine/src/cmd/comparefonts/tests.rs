@@ -33,6 +33,46 @@ fn add_font(family: &str, chars: &[char]) {
 }
 
 #[test]
+fn partial_font_changes_warn_only_for_readings_whose_font_changes() {
+    const OLD: &str = "Source Sans 3";
+    const BASE: &str = "Partial Ruby Base";
+    const MIX: &str = "Partial Ruby Mix";
+    const CHANGED: &str = "Missing Changed Ruby Part";
+    const UNCHANGED: &str = "Missing Unchanged Ruby Part";
+    add_font(BASE, &['A', 'B']);
+    for cmd in ["text.keepFont", "text.setStyle", "text.setRangeStyle", "text.replaceFont"] {
+        let mut s = session();
+        let composite = json!({
+            "name": MIX,
+            "parts": {"kanji": {"font": BASE}, "roman": {"font": BASE}},
+            "custom": [
+                {"name": "Changed", "characters": "\u{0378}", "font": CHANGED},
+                {"name": "Unchanged", "characters": "\u{0379}", "font": UNCHANGED}
+            ]
+        });
+        s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+        let id = new_id(&s.execute("text.create", &json!({"x": 10, "y": 20, "text": "ABx", "font": OLD})).unwrap());
+        s.prefs.missing_glyph_protection = false;
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 2, "font": MIX})).unwrap();
+        for (start, reading) in [(0, "\u{0378}"), (1, "\u{0379}")] {
+            s.execute("type.ruby", &json!({"ids": [id], "start": start, "end": start + 1, "text": reading})).unwrap();
+        }
+        s.prefs.missing_glyph_protection = cmd == "text.keepFont";
+        let params = match cmd {
+            "text.keepFont" => json!({"id": id, "font": MIX}),
+            "text.replaceFont" => json!({"from": {"family": OLD}, "to": {"family": MIX}}),
+            _ => json!({"id": id, "start": 0, "end": 1, "font": MIX}),
+        };
+        let reply = s.execute(cmd, &params).unwrap();
+        let warning = reply["warning"].as_str().expect("font warning");
+        assert!(warning.contains(CHANGED) && !warning.contains(UNCHANGED), "{cmd}: {reply}");
+        if cmd == "text.keepFont" {
+            assert_eq!(text(&s, id).runs.last().map(|r| (r.text.as_str(), r.style.font_family.as_str())), Some(("x", OLD)));
+        }
+    }
+}
+
+#[test]
 fn comparison_bounds_include_brushed_object_stroke() {
     let mut s = session();
     let id = NodeId(point_type(&mut s, "Compare"));
@@ -293,6 +333,45 @@ fn mixed_text_ends_in_one_family_with_its_own_or_the_given_style() {
     let expected = face("Source Sans 3", "Semibold");
     assert!(!kept.is_empty());
     assert!(kept.iter().all(|f| f == &expected), "{kept:?}");
+}
+
+/// A font with `(` alone draws `)` where it is set right to left. There Compare Fonts and Find Font count no
+/// missing glyph, Missing Glyph Protection keeps no earlier font, and the font counts as taken.
+#[test]
+fn a_right_to_left_bracket_needs_only_the_glyph_of_the_one_that_mirrors_it() {
+    const FULL: &str = "Compare Brackets Full 16990";
+    const SHORT: &str = "Compare Brackets Short 16990";
+    add_font(FULL, &['א', 'a', '(', ')']);
+    add_font(SHORT, &['א', 'a', '(']);
+    let set_in = |text: &str, family: &str| {
+        TextObject::point(Point::ZERO, text, CharStyle { font_family: family.into(), font_style: "Regular".into(), ..Default::default() })
+    };
+    for (text, missing) in [("א)", vec![]), ("a)", vec![")"])] {
+        let mut s = session();
+        point_type(&mut s, text);
+        s.execute("text.setStyle", &json!({"font": FULL})).unwrap();
+        s.execute("prefs.set", &json!({"key": "missingGlyphProtection", "value": false})).unwrap();
+        let r = s.execute("text.compareFonts", &json!({"fonts": [{"font": FULL}, {"font": SHORT}]})).unwrap();
+        assert_eq!(r["fonts"][1]["missing"], json!(missing), "{text}");
+        s.execute("text.setStyle", &json!({"font": SHORT})).unwrap();
+        let inventory = s.execute("text.fonts", &json!({})).unwrap();
+        let row = inventory.as_array().unwrap().iter().find(|f| f["family"] == SHORT).unwrap();
+        assert_eq!(row["missingGlyphs"], missing.len(), "{inventory}");
+
+        let kept = super::super::textedit::protect_missing_glyphs(&set_in(text, FULL), &mut set_in(text, SHORT));
+        let bracket = text.find(')').unwrap();
+        let expected = if missing.is_empty() { vec![] } else { vec![(bracket, bracket + 1)] };
+        assert_eq!(kept, expected, "{text}");
+    }
+    // A bracket alone takes the direction of its paragraph.
+    for (direction, drawn) in [(Some(vectorcraft_doc::ParaDirection::RightToLeft), true), (None, false)] {
+        let mut after = set_in(")", SHORT);
+        after.para.direction = direction;
+        let mut taken = super::super::textedit::FamilyTaken::default();
+        // With a range kept in the earlier font, only a character the new font draws counts.
+        taken.add(&set_in(")", FULL).runs, &after, &[(0, 1)]);
+        assert_eq!(taken.any(), drawn, "{direction:?}");
+    }
 }
 
 /// Lists missing glyphs once each and skips format controls with protection on or off.

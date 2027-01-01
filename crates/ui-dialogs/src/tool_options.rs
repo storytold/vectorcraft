@@ -24,9 +24,33 @@ pub fn title(tool: &str) -> String {
     crate::i18n::fmt(tl!("{tool} Options"), &[("tool", tl!(label))])
 }
 
+/// The title of `tool`'s settings dialog, which holds preferences: "{tool} Settings".
+pub fn settings_title(tool: &str) -> String {
+    let label = vectorcraft_tools::tool_info(tool).map_or("", |t| t.label);
+    crate::i18n::fmt(tl!("{tool} Settings"), &[("tool", tl!(label))])
+}
+
+/// The menu row that opens `tool`'s settings: "{tool} Settings…".
+pub fn settings_entry(tool: &str) -> String {
+    let label = vectorcraft_tools::tool_info(tool).map_or("", |t| t.label);
+    crate::i18n::fmt(tl!("{tool} Settings…"), &[("tool", tl!(label))])
+}
+
 /// Sets `tool`'s options to `values` (`tool.setOption`), the options its next drag and click use.
 pub fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, Value>) -> Result<(), String> {
     app.run("tool.setOption", json!({"tool": tool, "values": values})).map(|_| ())
+}
+
+/// The options `tool` has before any are set, which Reset in its options dialog puts back.
+pub fn default_options(tool: &str) -> Value {
+    vectorcraft_tools::create(tool).options()
+}
+
+/// The [`default_options`] of `tool` that `params` have rows for, as the rows hold them.
+pub fn default_fields(tool: &str, params: &[Param]) -> DialogFields {
+    let Value::Object(mut options) = default_options(tool) else { return DialogFields::new() };
+    options.retain(|key, _| params.iter().any(|row| row.key == *key));
+    form::fields_of(params, &options)
 }
 
 /// Sets the options of `tool` its dialog changed: those in `values` that differ from `opened`, the options the dialog

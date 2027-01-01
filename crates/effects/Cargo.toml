@@ -8,11 +8,17 @@ description = "VectorCraft live effects evaluated to geometry"
 [lints]
 workspace = true
 
+[features]
+# `vectorcraft_effects::offsets_made` for other crates' tests (dev-dependencies only).
+work-count = []
+
 [dependencies]
 craft-geom = { workspace = true }
 # Effect › Artistic › Cutout: the object traced into flat pieces.
 craft-cutout = { workspace = true }
 vectorcraft-three-d = { workspace = true }
+# Preview bounds hold the brush art in a Rasterize image.
+vectorcraft-brush = { workspace = true }
 vectorcraft-doc = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-text = { workspace = true }

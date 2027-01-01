@@ -3,7 +3,9 @@ use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
 use craft::ui::dialog::{DialogId, HeldOk};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
+use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::fileio::check_data_file;
 use vectorcraft_engine::cmd::links::is_url;
 use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_ui_dialogs::control::{file_url_path, path_member};
@@ -14,8 +16,10 @@ use crate::services::WriteFn;
 
 /// Writes a capture's PNG where the app's file authority allows: through the host's writer, inside
 /// the automation roots. An error shows the `path` sent as its file name only when it lies outside
-/// the read root, as every reply does (`hiding`).
+/// the read root, as every reply does (`hiding`). A link to the file of a document open in `session` is
+/// refused.
 fn write_automation_file(
+    session: &Session,
     roots: Option<&std::sync::Arc<AutomationRoots>>,
     write: &mut Option<WriteFn>,
     hiding: &control::Hiding,
@@ -24,7 +28,7 @@ fn write_automation_file(
 ) -> Result<(), String> {
     file_access::confine(roots, || {
         let written = match write {
-            Some(write) => write(path, png),
+            Some(write) => check_data_file(session, path).and_then(|()| write(path, png)),
             None => Err("no writer configured".to_owned()),
         };
         written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))
@@ -49,6 +53,35 @@ fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<c
 fn cancels_reading(req: &craft::automation::ControlRequest) -> bool {
     let command = req.params["command"].as_str().or(req.params["id"].as_str());
     matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command") && matches!(command, Some("file.cancelOpen" | "file.cancelPlace"))
+}
+
+/// Which files automation may use in the window now: the agent folders, or any file for a session that was started without
+/// folders while “Let agents use files outside their folders” is on. One of the two holds for the whole window at a time,
+/// so input, captures and dialogs that run in later passes have the access of the request they come from. A dialog that
+/// is still open when the window goes back to the agent folders depends on the setting until it closes ([`Self::left_open`]).
+#[derive(Default)]
+pub(crate) struct OutsideFolders {
+    /// The request taken from the queue last came in [`control::ANY_FILE_METHOD`].
+    asked: bool,
+    /// Automation may use any file: [`VectorcraftApp::automation_roots`] grants it.
+    active: bool,
+    /// The agent folders, while `active`; for an app started with `--control`, its own, or `None` when it has none.
+    folders: Option<std::sync::Arc<AutomationRoots>>,
+    /// A request kept to the agent folders ran, and what it opened or typed may still be there.
+    folder_agent_asked: bool,
+    /// The roots for any file that a dialog, Preferences or a typed field had, while it stays open after the window went
+    /// back to the agent folders ([`VectorcraftApp::dialog_roots`]).
+    left_open: Option<std::sync::Arc<AutomationRoots>>,
+}
+
+impl OutsideFolders {
+    /// Forgets the requests of before once the window holds nothing of theirs (`held`).
+    fn settle(&mut self, held: bool) {
+        self.folder_agent_asked &= held;
+        if !held {
+            self.left_open = None;
+        }
+    }
 }
 
 /// The work that control requests left to the dialog pumps ([`VectorcraftApp::with_dialog_origin`]).
@@ -237,7 +270,9 @@ impl VectorcraftApp {
         let settle = settle_ms(ctx.global_style().animation_time);
         let mut handled = 0usize;
         let mut waiting_for_first_draw = false;
-        while let Some(req) = self.deferred_control.take().or_else(|| self.channel.as_mut().and_then(ControlChannel::next_request)) {
+        let held = self.automation_work_waits(&host) || self.holds_automations_work();
+        self.outside.settle(held);
+        while let Some(req) = self.next_control() {
             // A request held past its deadline is answered as one still queued then.
             if req.deadline.is_some_and(|deadline| self.instant() >= deadline) {
                 let _ = req.reply.send(json!({"ok": false, "error": craft::automation::control::expired_error()}));
@@ -287,6 +322,12 @@ impl VectorcraftApp {
                 ctx.request_repaint();
                 break;
             }
+            let Some(req) = self.with_its_access(ctx, req) else {
+                if self.deferred_control.is_some() {
+                    break;
+                }
+                continue;
+            };
             let on_dialog = req.method.starts_with("ui.dialog.");
             if on_dialog {
                 let automated = self.automation_is_acting();
@@ -296,7 +337,11 @@ impl VectorcraftApp {
             let automated = self.automation_is_acting();
             self.note_dialog_paths(automated, &Value::Null, false);
             // Guarded per request: a panic must not stop the requests behind it.
-            let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
+            let answer = if on_dialog {
+                self.with_control_origin(|app| control::handle(app, ctx, &req))
+            } else {
+                self.with_request_origin(|app| control::handle(app, ctx, &req))
+            };
             handled += 1;
             self.note_dialog_paths(true, &req.params, false);
             if on_dialog {
@@ -334,6 +379,215 @@ impl VectorcraftApp {
         self.answer_pointer_waits(ctx);
     }
 
+    /// The control request to run next: the one that waited, else the next in the queue, taken out of
+    /// [`control::ANY_FILE_METHOD`] when it came in it.
+    fn next_control(&mut self) -> Option<craft::automation::ControlRequest> {
+        if let Some(waited) = self.deferred_control.take() {
+            return Some(waited);
+        }
+        let mut req = self.channel.as_mut().and_then(ControlChannel::next_request)?;
+        self.outside.asked = control::take_any_file(&mut req);
+        Some(req)
+    }
+
+    /// Switches the window's automation to the files that `req`, the next request, may use: the agent folders, or any
+    /// file for a request that came in [`control::ANY_FILE_METHOD`]. What earlier requests left to later passes (input,
+    /// captures, a dialog's OK) runs first, in its own access. `None` when `req` waits for that, as the deferred
+    /// request, or was answered with an error. A window started with `--control` keeps the folders it was started with
+    /// ([`Self::use_any_file`]).
+    fn with_its_access(&mut self, ctx: &egui::Context, req: craft::automation::ControlRequest) -> Option<craft::automation::ControlRequest> {
+        let refuse = |req: craft::automation::ControlRequest, why: &str| {
+            let _ = req.reply.send(json!({"ok": false, "error": why}));
+            None
+        };
+        let launch_folders = self.started_with_control();
+        let mut any_file = self.outside.asked;
+        if any_file && !self.grants_any_file() {
+            // A batch can still close its undo group after the setting is turned off.
+            if !control::closes_undo_group(&req) {
+                return refuse(req, control::ANY_FILE_OFF);
+            }
+            // Keep the window's roots while a dialog or Preferences may still hold session paths.
+            any_file = launch_folders || self.outside.active;
+        }
+        if any_file != self.outside.active {
+            let host = WindowHost::of(ctx);
+            if self.automation_work_waits(&host) {
+                if self.viewport_hidden(ctx) {
+                    host.paint_while_hidden();
+                }
+                self.deferred_control = Some(req);
+                ctx.request_repaint();
+                return None;
+            }
+            if !any_file {
+                self.use_agent_folders();
+            } else if !launch_folders && self.outside.folder_agent_asked && self.holds_automations_work() {
+                return refuse(req, control::ANY_FILE_HELD);
+            } else {
+                self.use_any_file();
+            }
+        }
+        self.outside.folder_agent_asked |= !any_file;
+        Some(req)
+    }
+
+    /// Whether earlier requests left work that a later pass finishes: input to inject, a file drop, a capture, a
+    /// dialog's OK or a tool's edit.
+    fn automation_work_waits(&self, host: &WindowHost) -> bool {
+        !host.injected_idle()
+            || self.confined_drop.is_some()
+            || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending())
+            || !self.held_confirms.is_empty()
+            || !self.pointer_waits.is_empty()
+            || self.dialog_work.is_automated()
+    }
+
+    /// Whether the window shows something that may hold a path or an answer of automation's for as long as it is open: a
+    /// dialog, Preferences, an action that waits, or a field with text automation typed.
+    fn holds_automations_work(&self) -> bool {
+        self.prefs.is_some()
+            || self.ui.action_playing.is_some()
+            || self.dialog_work.typed.pending()
+            || self.dialogs().is_some_and(|dialogs| dialogs.with(|host| !host.openings().is_empty()))
+    }
+
+    /// Whether “Let agents use files outside their folders” is saved as on, as the window shows it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn files_outside_folders(&self) -> bool {
+        self.agents.as_ref().is_some_and(|agents| agents.files_outside_folders())
+    }
+
+    /// Whether a request that came in [`control::ANY_FILE_METHOD`] may use any file now.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn grants_any_file(&self) -> bool {
+        self.agents.as_ref().is_some_and(|agents| agents.any_file().grants_any_file())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn grants_any_file(&self) -> bool {
+        false
+    }
+
+    /// The web app has no agents.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn files_outside_folders(&self) -> bool {
+        false
+    }
+
+    /// Whether the control channel is the one of `--control`, whose folders are those of the launch options.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn started_with_control(&self) -> bool {
+        self.agents.as_ref().is_some_and(|agents| agents.status().launch_flags)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn started_with_control(&self) -> bool {
+        false
+    }
+
+    /// Lets the requests and what they leave to later passes use any file, while the setting is on. An app started with
+    /// `--control` and folders grants only those, also only while it is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_any_file(&mut self) {
+        let Some(any_file) = self.agents.as_ref().map(|agents| agents.any_file()) else { return };
+        let roots = match &self.automation_roots {
+            Some(own) if self.started_with_control() => any_file.intersect(own),
+            _ => any_file,
+        };
+        self.outside.folders = self.automation_roots.replace(roots);
+        self.outside.active = true;
+        self.outside.folder_agent_asked = false;
+        self.outside.left_open = None;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn use_any_file(&mut self) {}
+
+    /// Keeps automation, with what it left to later passes, to the agent folders again, or to what the launch options
+    /// of `--control` grant.
+    pub(crate) fn use_agent_folders(&mut self) {
+        if self.outside.active {
+            let folders = self.leave_any_file();
+            self.automation_roots = if self.started_with_control() { folders } else { Some(folders.unwrap_or_else(AutomationRoots::none)) };
+        }
+        self.outside.folder_agent_asked = true;
+    }
+
+    /// Ends the time in which automation may use any file → the agent folders. What a request of that time left open
+    /// keeps depending on the setting ([`Self::dialog_roots`]), except in an app started with `--control`, where every
+    /// client has the same folders.
+    fn leave_any_file(&mut self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if std::mem::take(&mut self.outside.active) && !self.started_with_control() && self.holds_automations_work() {
+            self.outside.left_open = self.automation_roots.clone();
+        }
+        self.outside.folders.take()
+    }
+
+    /// The roots of automation's work in a dialog, Preferences or a typed field, and of the input it injects: those of
+    /// the requests. While something is still open from a request that could use any file, they grant the agent folders
+    /// only as long as the setting is on, and nothing once it is off, whichever request or Apple event came in between.
+    pub(crate) fn dialog_roots(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        match (&self.outside.left_open, &self.automation_roots) {
+            (Some(left_open), Some(roots)) => Some(left_open.intersect(roots)),
+            (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// Restore the agent folders after pending work finishes and UI that may hold work closes.
+    /// Until then, the roots grant no file while the setting is off.
+    /// An app started with `--control` keeps those roots until the next request.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_any_file(&mut self, ctx: &egui::Context) {
+        if self.outside.active
+            && !self.started_with_control()
+            && !self.grants_any_file()
+            && !self.automation_work_waits(&WindowHost::of(ctx))
+            && !self.holds_automations_work()
+        {
+            self.use_agent_folders();
+        }
+    }
+
+    /// The roots of everything but a request that may use any file: the agent folders, or what the launch options of
+    /// `--control` grant.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn agent_folders(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if self.outside.active { self.outside.folders.clone() } else { self.automation_roots.clone() }
+    }
+
+    /// The files an Apple event may use: any while “Let agents use files outside their folders” is on, as a session that
+    /// names no folders may, and those in [`Self::agent_folders`] otherwise. A window started with `--control` keeps
+    /// events to its own folders whatever the setting says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn event_roots(&self) -> Option<std::sync::Arc<AutomationRoots>> {
+        if !self.started_with_control() && self.grants_any_file() { Some(self.any_file_roots()) } else { self.agent_folders() }
+    }
+
+    /// Whether a request that may use any file left work to a later pass, which an Apple event waits for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn any_file_work_waits(&self, ctx: &egui::Context) -> bool {
+        let host = WindowHost::of(ctx);
+        let waits = self.outside.active && self.automation_work_waits(&host);
+        if waits && self.viewport_hidden(ctx) {
+            host.paint_while_hidden();
+        }
+        waits
+    }
+
+    /// Makes `folders` the agent folders, for what automation left to later passes too; `None` ends all its access, as
+    /// agents may no longer use the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_agent_folders(&mut self, folders: Option<std::sync::Arc<AutomationRoots>>) {
+        if self.outside.active && folders.is_some() {
+            self.outside.folders = folders;
+            return;
+        }
+        self.leave_any_file();
+        self.automation_roots = Some(folders.unwrap_or_else(AutomationRoots::none));
+    }
+
     /// Whether a control request waits for a later frame or a capture for its window to settle.
     pub(crate) fn control_waits(&self) -> bool {
         self.deferred_control.is_some() || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending())
@@ -361,9 +615,28 @@ impl VectorcraftApp {
         }
     }
 
-    /// Runs a control request or its deferred action within the configured automation roots.
+    /// Runs a control request on a dialog, or a request's deferred action, within the roots of automation's dialogs
+    /// ([`Self::dialog_roots`]).
     pub(crate) fn with_control_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
-        let roots = self.automation_roots.clone();
+        self.with_origin(self.dialog_roots(), run)
+    }
+
+    /// Runs any other control request within the configured automation roots, whatever is open.
+    pub(crate) fn with_request_origin<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        self.with_origin(self.automation_roots.clone(), run)
+    }
+
+    /// Runs an Apple event within `roots`, those of [`Self::event_roots`], whatever is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_event_origin<T>(
+        &mut self,
+        roots: Option<std::sync::Arc<AutomationRoots>>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, String> {
+        self.with_origin(roots, run)
+    }
+
+    fn with_origin<T>(&mut self, roots: Option<std::sync::Arc<AutomationRoots>>, run: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
         let answering_control = std::mem::replace(&mut self.ui.answering_control, true);
         let pumping = std::mem::take(&mut self.dialog_work.pumping);
         let answer = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| run(self)));
@@ -390,7 +663,7 @@ impl VectorcraftApp {
         self.note_dialog_paths(automated || typed, &Value::Null, false);
         let request_pump = self.dialog_work.is_automated();
         let confined = request_pump || self.dialog_work.confines_answers();
-        let roots = self.automation_roots.clone().filter(|_| confined);
+        let roots = self.dialog_roots().filter(|_| confined);
         let pumped = catch_unwind(AssertUnwindSafe(|| {
             if request_pump {
                 self.with_control_origin(|app| {
@@ -459,7 +732,7 @@ impl VectorcraftApp {
             // What asked keeps its own access: a dialog that holds a path of automation's does not confine another answer.
             return (self.dialog_work.person_access.clone().unwrap_or_else(ScopeHandle::capture), self.automation_asked());
         }
-        (file_access::confine(self.automation_roots.as_ref(), ScopeHandle::capture), true)
+        (file_access::confine(self.dialog_roots().as_ref(), ScopeHandle::capture), true)
     }
 
     /// Runs `f` as automation's when a request gave the answer it goes on from (`automated`), and tells the user of what
@@ -552,9 +825,9 @@ impl VectorcraftApp {
         }
         let hiding = control::deferred_hiding(self);
         let roots = self.automation_roots.clone();
-        let write = &mut self.services.write;
+        let (session, write) = (&self.session, &mut self.services.write);
         if let Some(channel) = self.channel.as_mut() {
-            channel.finish_captures(finished, &mut |path, png| write_automation_file(roots.as_ref(), write, &hiding, path, png));
+            channel.finish_captures(finished, &mut |path, png| write_automation_file(session, roots.as_ref(), write, &hiding, path, png));
         }
     }
 
@@ -568,6 +841,24 @@ impl VectorcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screenshot does not replace the drawing that is open, through a link that was made after the request.
+    #[test]
+    fn a_capture_keeps_the_open_drawing_behind_a_link() {
+        let dir = vectorcraft_testkit::TempDir::new("capture-link");
+        let (own, link) = (dir.join("drawing.svg"), dir.join("shot.png"));
+        std::fs::write(&own, b"the original").unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.session.add_document(crate::testing::two_stacks(), Some(own.to_string_lossy().into_owned()));
+        let hiding = control::deferred_hiding(&app);
+        let mut write: Option<WriteFn> = Some(Box::new(|path, png| std::fs::write(path, png).map_err(|e| e.to_string())));
+        let mut capture = |path: &std::path::Path| write_automation_file(&app.session, None, &mut write, &hiding, &path.to_string_lossy(), b"png");
+        let error = capture(&link).unwrap_err();
+        assert!(error.contains("the file of an open document"), "{error}");
+        assert_eq!(std::fs::read(&own).unwrap(), b"the original");
+        assert_eq!(capture(&dir.join("other.png")), Ok(()));
+    }
 
     /// A dialog that opened since the last look holds a path of automation's only when the request that ran sent it, as
     /// a path or a `file:` URL at any depth. In a dialog known before, every new path is of whoever acted.

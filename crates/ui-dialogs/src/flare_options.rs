@@ -2,12 +2,12 @@
 //! keeps, which draw the next flare dragged out, last across tool switches and are saved with the
 //! preferences. OK sets them with `tool.setOption {tool: "flare", values}`; opened by a click, it
 //! accepts a flare preview there with them (`shape.flare`, on the active perspective plane while the
-//! grid shows). While Alt (Option on macOS) is held, Cancel reads Reset, which puts every option
-//! back to the tool's default and leaves the dialog open. A click-opened
+//! grid shows). Reset puts every option back to the tool's default and leaves the dialog open, as
+//! Cancel does while Alt (Option on macOS) is held. A click-opened
 //! dialog previews its settings live; Reset refreshes that preview and Cancel rolls it back.
 //! Opened from the toolbar with flares selected, it shows the first one's settings, and OK draws
 //! the selected flares again with the settings changed in the dialog (`shape.editFlare`); the tool
-//! keeps its options.
+//! keeps its options, and the dialog has no Reset button.
 //!
 //! Fields: the options (`vectorcraft_tools::extra::FLARE_OPTIONS`): `diameter` and `pathLength`
 //! (points), `opacity`, `brightness`, `growth`, `fuzziness`, `longest`, `rayFuzziness` and
@@ -102,7 +102,7 @@ pub fn open(app: &mut VectorcraftApp, at: Option<Point>) -> Value {
     let lengths = general_lengths(app);
     let rows = params(lengths);
     let fields = form::fields_of(&rows, &options);
-    let mut defaults = match vectorcraft_tools::create("flare").options() {
+    let mut defaults = match super::tool_options::default_options("flare") {
         Value::Object(o) => o,
         _ => Map::new(),
     };
@@ -111,6 +111,8 @@ pub fn open(app: &mut VectorcraftApp, at: Option<Point>) -> Value {
     }
     let defaults = form::fields_of(&rows, &defaults);
     let previews = at.is_some() || edit.is_some();
+    // The settings of selected flares are not the tool's options, so their dialog has no Reset button.
+    let reset_button = edit.is_none();
     let Some(ctx) = app.ui_ctx() else {
         app.status("no window");
         return Value::Null;
@@ -135,6 +137,7 @@ pub fn open(app: &mut VectorcraftApp, at: Option<Point>) -> Value {
             .values(Bind::bound(fields))
             .previews_on(previews, canvas)
             .reset_to(defaults.clone())
+            .reset_button(reset_button)
     });
     let document = app.session().active().map(|st| (st.uid, st.reverts));
     match open_held_with(app, dialog, ok, held) {
@@ -199,21 +202,26 @@ fn edit_params(ids: &Value, start: &Map<String, Value>, fields: &Map<String, Val
     let mut params = json!({ "ids": ids });
     for (key, v) in shown(fields) {
         if start.get(&key) != Some(&v) {
-            params[key.as_str()] = if matches!(key.as_str(), "rays" | "rings") { json!(v.as_f64().unwrap_or(0.0) as u64) } else { v };
+            params[key.as_str()] = match key.as_str() {
+                "rays" | "rings" => json!(v.as_f64().unwrap_or(0.0) as u64),
+                // A flare is at least 1 pt across; the field goes down to 0.
+                "diameter" => json!(v.as_f64().unwrap_or(0.0).max(1.0)),
+                _ => v,
+            };
         }
     }
     params
 }
 
 /// The rows of the dialog; the distances are shown in the document's unit (`lengths`). The ranges and defaults are
-/// the tool's (`FLARE_OPTIONS`).
+/// the tool's (`FLARE_OPTIONS`). The numbers of rays and rings are whole.
 fn params(lengths: LengthUnits) -> Vec<Param> {
     let row = |key: &'static str, label: &'static str| {
         let (default, lo, hi) = FLARE_OPTIONS.iter().find(|(k, ..)| *k == key).map_or((0.0, 0.0, 1000.0), |&(_, d, lo, hi)| (d, lo, hi));
         let row = Param::number(key, label, default, 1.0, 0).bounds(Some(lo), Some(hi));
         match key {
             "diameter" | "pathLength" => row.length(lengths),
-            "rays" | "rings" => row,
+            "rays" | "rings" => Param::new(key, label, ParamKind::int(Some(lo as i64), Some(hi as i64), default as i64)),
             "direction" => row.unit(UnitKind::Degrees),
             _ => row.unit(UnitKind::Percent),
         }
@@ -239,18 +247,9 @@ fn params(lengths: LengthUnits) -> Vec<Param> {
 }
 
 /// The option rows of the Flare tool with the values the next flare is drawn with. They edit no selected flare. Halo and
-/// Rays both have a Fuzziness, and Rays and Rings both have a Number, so a panel section shows the headings. The two
-/// numbers are whole.
+/// Rays both have a Fuzziness, and Rays and Rings both have a Number, so a panel section shows the headings.
 pub fn rows(app: &VectorcraftApp) -> ToolRows {
-    let mut params = params(general_lengths(app));
-    for row in &mut params {
-        if matches!(row.key.as_str(), "rays" | "rings")
-            && let ParamKind::Number { min, max, default, .. } = row.kind
-        {
-            row.kind = ParamKind::int(min.map(|n| n as i64), max.map(|n| n as i64), default as i64);
-        }
-    }
-    ToolRows::of(app, "flare", params).with_headings()
+    ToolRows::of(app, "flare", params(general_lengths(app))).with_headings()
 }
 
 /// What the preview and OK run for the dialog `open` with the values `fields`: a click-created flare at that

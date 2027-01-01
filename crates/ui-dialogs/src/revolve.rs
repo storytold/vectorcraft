@@ -26,6 +26,7 @@ use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_RE
 use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::json_of;
+use super::set_rules::{SetRule, number_in, set_count_in, set_number_in};
 use super::three_d::Data;
 use crate::VectorcraftApp;
 use crate::tab_picks::picked_tab;
@@ -184,12 +185,69 @@ pub(crate) fn cap_row() -> Param {
     )
 }
 
-/// Automation's write of `key` on a page that has no row for it: an on/off setting takes a Boolean, as its own
-/// row does. `null` clears a setting, except Cap, whose row refuses it.
+// The number rows and the tabs use the same bounds.
+pub(crate) const DEPTH_RANGE: (f64, f64) = (0.0, 2000.0);
+const TWIST_RANGE: (f64, f64) = (0.0, 360.0);
+const TAPER_RANGE: (f64, f64) = (1.0, 100.0);
+pub(crate) const PERCENT_RANGE: (f64, f64) = (0.0, 100.0);
+const BEVEL_SIZE_RANGE: (f64, f64) = (0.0, 1000.0);
+const BEVEL_REPEAT_RANGE: (f64, f64) = (1.0, 32.0);
+const BEVEL_SPACE_RANGE: (f64, f64) = (0.0, 90.0);
+const SEGMENTS_RANGE: (f64, f64) = (8.0, 128.0);
+pub(crate) const SWEEP_RANGE: (f64, f64) = (0.0, 360.0);
+const OFFSET_RANGE: (f64, f64) = (0.0, 100000.0);
+const PERSPECTIVE_RANGE: (f64, f64) = (0.0, 160.0);
+const AMBIENT_RANGE: (f64, f64) = (0.0, 200.0);
+const ENVIRONMENT_ROTATION_RANGE: (f64, f64) = (-180.0, 180.0);
+const ENVIRONMENT_INTENSITY_RANGE: (f64, f64) = (0.0, 200.0);
+const SHADOW_BOUNDS_RANGE: (f64, f64) = (10.0, 400.0);
+const LIGHT_ROTATION_RANGE: (f64, f64) = (-180.0, 180.0);
+const LIGHT_HEIGHT_RANGE: (f64, f64) = (0.0, 90.0);
+pub(crate) const CLASSIC_BEVEL_HEIGHT_RANGE: (f64, f64) = (1.0, 100.0);
+pub(crate) const CLASSIC_OFFSET_RANGE: (f64, f64) = (0.0, 1000.0);
+pub(crate) const BLEND_STEPS_RANGE: (f64, f64) = (1.0, 256.0);
+
+/// The bounds of a numeric row, including those that differ between effects.
+fn number_range(effect: Option<&str>, key: &str) -> Option<(f64, f64)> {
+    Some(match key {
+        "rotationX" | "rotationY" | "rotationZ" if effect == Some(REVOLVE) => REVOLVE_ROTATION,
+        "rotationX" | "rotationY" | "rotationZ" => VIEW_ROTATION,
+        "perspectiveAngle" => PERSPECTIVE_RANGE,
+        "angle" => SWEEP_RANGE,
+        "offset" if effect == Some(CLASSIC_REVOLVE) => CLASSIC_OFFSET_RANGE,
+        "offset" => OFFSET_RANGE,
+        "depth" => DEPTH_RANGE,
+        "twist" => TWIST_RANGE,
+        "taper" => TAPER_RANGE,
+        "bevelHeight" if effect == Some(CLASSIC_EXTRUDE) => CLASSIC_BEVEL_HEIGHT_RANGE,
+        "bevelWidth" | "bevelHeight" => BEVEL_SIZE_RANGE,
+        "bevelRepeat" => BEVEL_REPEAT_RANGE,
+        "bevelSpace" => BEVEL_SPACE_RANGE,
+        "segments" => SEGMENTS_RANGE,
+        "ambient" if effect.is_some_and(vectorcraft_effects::is_classic_three_d) => PERCENT_RANGE,
+        "ambient" => AMBIENT_RANGE,
+        "volume" | "highlightIntensity" | "highlightSize" | "shadowDistance" | "lightIntensity" | "lightSoftness" => PERCENT_RANGE,
+        "environmentRotation" => ENVIRONMENT_ROTATION_RANGE,
+        "environmentIntensity" => ENVIRONMENT_INTENSITY_RANGE,
+        "shadowBounds" => SHADOW_BOUNDS_RANGE,
+        "blendSteps" => BLEND_STEPS_RANGE,
+        "lightRotation" => LIGHT_ROTATION_RANGE,
+        "lightHeight" => LIGHT_HEIGHT_RANGE,
+        _ => return None,
+    })
+}
+
+/// Sets a field from another page. Numeric values use the same bounds as their rows.
 fn set_from_tabs(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let default = fields.text("__effect").and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
-    let clears = value.is_null() && key != "cap";
-    if default.is_some_and(|d| d.is_boolean()) && !value.is_boolean() && !clears {
+    if value.is_null() && key != "cap" {
+        return set_dialog_field(fields, key, value);
+    }
+    let effect = fields.text("__effect");
+    if let Some(range) = number_range(effect, key) {
+        return set_number_in(fields, key, &value, range);
+    }
+    let default = effect.and_then(vectorcraft_effects::default_params).and_then(|p| p.get(key).cloned());
+    if default.is_some_and(|d| (d.is_boolean() && !value.is_boolean()) || (d.is_number() && !value.is_number())) {
         return Err(FieldRefusal::Rejects(&value).message(key));
     }
     set_dialog_field(fields, key, value)
@@ -334,13 +392,13 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
     }
     let mut out = vec![
         Param::section(tl!("Object")),
-        rows.length("depth", tl!("Depth"), (0.0, 2000.0)),
-        rows.degrees("twist", tl!("Twist"), (0.0, 360.0), 1),
-        rows.percent("taper", tl!("Taper"), (1.0, 100.0)),
+        rows.length("depth", tl!("Depth"), DEPTH_RANGE),
+        rows.degrees("twist", tl!("Twist"), TWIST_RANGE, 1),
+        rows.percent("taper", tl!("Taper"), TAPER_RANGE),
         cap_row(),
     ];
     if effect == INFLATE {
-        out.push(rows.percent("volume", tl!("Volume"), (0.0, 100.0)));
+        out.push(rows.percent("volume", tl!("Volume"), PERCENT_RANGE));
         out.push(rows.flag("bothSides", tl!("Both sides")));
         return out;
     }
@@ -352,10 +410,10 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
     let sized = |p: Param| p.enabled_when_in("bevel", shaped.clone());
     out.push(bevel_heading());
     out.push(bevel_row(data, effect, place));
-    out.push(sized(rows.length("bevelWidth", tl!("Width"), (0.0, 1000.0))));
-    out.push(sized(rows.length("bevelHeight", tl!("Height"), (0.0, 1000.0))));
-    out.push(sized(rows.plain("bevelRepeat", tl!("Repeat"), (1.0, 32.0), 0)));
-    out.push(sized(rows.percent("bevelSpace", c3(tl_later!("Space")), (0.0, 90.0))));
+    out.push(sized(rows.length("bevelWidth", tl!("Width"), BEVEL_SIZE_RANGE)));
+    out.push(sized(rows.length("bevelHeight", tl!("Height"), BEVEL_SIZE_RANGE)));
+    out.push(sized(rows.plain("bevelRepeat", tl!("Repeat"), BEVEL_REPEAT_RANGE, 0)));
+    out.push(sized(rows.percent("bevelSpace", c3(tl_later!("Space")), BEVEL_SPACE_RANGE)));
     out.push(sized(rows.flag("bevelInside", tl!("Bevel Inside"))));
     out.push(sized(rows.flag("bevelBothSides", tl!("Bevel both sides"))));
     out
@@ -391,7 +449,7 @@ fn bevel_heading() -> Param {
         shown.output.response
     })
     .companions(keys)
-    .on_set(set_dialog_field)
+    .on_set(set_from_tabs)
     .full_width()
 }
 
@@ -504,7 +562,7 @@ const ROTATION_DECIMALS: u32 = 3;
 
 /// Revolve's Rotation page: shape, view and the advanced settings.
 fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
-    let mut advanced = vec![rows.plain("segments", tl!("Segments"), (8.0, 128.0), 0)];
+    let mut advanced = vec![rows.plain("segments", tl!("Segments"), SEGMENTS_RANGE, 0)];
     if place == Place::Dialog {
         advanced.push(rows.flag("__showAxis", tl!("Show axis")));
     }
@@ -515,16 +573,16 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.flag("cap", c3(tl_later!("Cap"))).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
     let mut out = vec![
         Param::section(tl!("Shape")),
-        rows.degrees("angle", tl!("Revolve angle"), (0.0, 360.0), 1),
+        rows.degrees("angle", tl!("Revolve angle"), SWEEP_RANGE, 1),
         rows.choice(effect, "edge", tl!("Axis side")),
-        rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
+        rows.length("offset", tl!("Offset"), OFFSET_RANGE),
         cap,
         Param::section(tl!("View")),
-        presets_row(),
-        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0), 0.1),
-        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 0.1),
-        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 0.1),
-        rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
+        presets_row(|fields, key, value| set_rotation(fields, key, &value, REVOLVE_ROTATION)),
+        rows.rotation("rotationX", tl!("Rotation X"), REVOLVE_ROTATION, 0.1),
+        rows.rotation("rotationY", tl!("Rotation Y"), REVOLVE_ROTATION, 0.1),
+        rows.rotation("rotationZ", tl!("Rotation Z"), REVOLVE_ROTATION, 0.1),
+        rows.degrees("perspectiveAngle", tl!("Perspective"), PERSPECTIVE_RANGE, 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
     out.extend(advanced);
@@ -536,20 +594,35 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
 /// which have the track cube below the presets.
 fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
     let _ = effect;
-    let mut out = vec![Param::section(tl!("Rotation")), presets_row()];
+    let mut out = vec![Param::section(tl!("Rotation")), presets_row(|fields, key, value| set_rotation(fields, key, &value, VIEW_ROTATION))];
     if classic {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.rotation(key, name, (-180.0, 180.0), 0.01));
+        out.push(rows.rotation(key, name, VIEW_ROTATION, 0.01));
     }
-    out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
+    out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), PERSPECTIVE_RANGE, 1));
     out
 }
 
-/// The rotation presets by name, then Custom for angles none of them has.
-fn presets_row() -> Param {
-    const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
+/// The fields a rotation preset writes.
+const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
+/// The degrees Revolve's Rotation X, Y and Z rows take, and those the other effects' rows take.
+const REVOLVE_ROTATION: (f64, f64) = (-360.0, 360.0);
+const VIEW_ROTATION: (f64, f64) = (-180.0, 180.0);
+
+/// Sets a rotation from outside the rows: degrees in `range`. The presets row, which is listed before the rotations,
+/// takes their fields; its own key holds no value.
+fn set_rotation(fields: &mut DialogFields, key: &str, value: &Value, range: (f64, f64)) -> Result<(), String> {
+    if !ROTATION_KEYS.contains(&key) {
+        return Err(FieldRefusal::Unknown.message(key));
+    }
+    set_number_in(fields, key, value, range)
+}
+
+/// The rotation presets by name, then Custom for angles none of them has. `rule` is [`set_rotation`] over the range of
+/// the rows under it.
+fn presets_row(rule: SetRule) -> Param {
     let names = [
         tl!("Front"),
         tl!("Back"),
@@ -586,6 +659,7 @@ fn presets_row() -> Param {
         ui.response()
     })
     .companions(ROTATION_KEYS)
+    .on_set(rule)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).
@@ -596,14 +670,14 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
         rows.flag("shade", tl!("Shading")),
         shaded(lighting_presets_row(effect)),
         shaded(light_editor(data, place, false)),
-        shaded(place.lighting_row(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0)))),
+        shaded(place.lighting_row(rows.percent("ambient", tl!("Ambient Light"), AMBIENT_RANGE))),
     ];
     let environment = [
         shaded(rows.choice(effect, "environment", tl!("Environment")).tooltip(tl!(
             "The surroundings the surface reflects, scaled by Ambient Light. A rendered image shows Studio as even light without reflections."
         ))),
-        shaded(place.lighting_row(rows.degrees("environmentRotation", tl!("Environment Rotation"), (-180.0, 180.0), 1))),
-        shaded(place.lighting_row(rows.percent("environmentIntensity", tl!("Environment Intensity"), (0.0, 200.0)))),
+        shaded(place.lighting_row(rows.degrees("environmentRotation", tl!("Environment Rotation"), ENVIRONMENT_ROTATION_RANGE, 1))),
+        shaded(place.lighting_row(rows.percent("environmentIntensity", tl!("Environment Intensity"), ENVIRONMENT_INTENSITY_RANGE))),
     ];
     if place == Place::Panel {
         // A frame's rows have a label column of their own: in the page's, these long labels would put every label of the
@@ -617,8 +691,8 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
     out.push(shaded(rows.flag("shadow", tl!("Shadows"))));
     if fields.bool("shadow").unwrap_or(false) || fields.is_mixed("shadow") {
         out.push(shaded(rows.choice(effect, "shadowPosition", tl!("Position"))));
-        out.push(shaded(place.lighting_row(rows.percent("shadowDistance", tl!("Distance from Object"), (0.0, 100.0)))));
-        out.push(shaded(place.lighting_row(rows.percent("shadowBounds", tl!("Shadow Bounds"), (10.0, 400.0)))));
+        out.push(shaded(place.lighting_row(rows.percent("shadowDistance", tl!("Distance from Object"), PERCENT_RANGE))));
+        out.push(shaded(place.lighting_row(rows.percent("shadowBounds", tl!("Shadow Bounds"), SHADOW_BOUNDS_RANGE))));
     }
     out
 }
@@ -643,6 +717,10 @@ fn lighting_presets_row(effect: &str) -> Param {
         ui.response()
     })
     .companions(["__light"])
+    .on_set(|fields, key, value| match key {
+        "__light" => set_light_index(fields, key, &value),
+        _ => Err(FieldRefusal::Unknown.message(key)),
+    })
 }
 
 /// The id of the footer's Reset all button.
@@ -733,6 +811,12 @@ pub(crate) fn explicit_lights(fields: &DialogFields) -> Option<Vec<Value>> {
         _ => return None,
     };
     (!list.is_empty() && list.len() <= vectorcraft_three_d::MAX_LIGHTS).then_some(list)
+}
+
+/// Selects a light from the explicit list, or the single light when there is no list.
+fn set_light_index(fields: &mut DialogFields, key: &str, value: &Value) -> Result<(), String> {
+    let last = explicit_lights(fields).map_or(0, |lights| lights.len() as i64 - 1);
+    set_count_in(fields, key, value, (0, last))
 }
 
 fn light_index(fields: &DialogFields, count: usize) -> usize {
@@ -931,20 +1015,24 @@ fn light_rows(classic: bool) -> Vec<Param> {
         Param::new(
             "lightIntensity",
             tl!("Intensity"),
-            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { list_light_intensity() }, SliderScale::Linear),
+            ParamKind::range(PERCENT_RANGE.0, PERCENT_RANGE.1, if classic { 100.0 } else { list_light_intensity() }, SliderScale::Linear),
         )
         .decimals(1)
         .unit(UnitKind::Percent)
         .resettable(),
-        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, default_rotation_in_row(), SliderScale::Linear))
+        Param::new(
+            "lightRotation",
+            tl!("Rotation"),
+            ParamKind::range(LIGHT_ROTATION_RANGE.0, LIGHT_ROTATION_RANGE.1, default_rotation_in_row(), SliderScale::Linear),
+        )
+        .decimals(1)
+        .unit(UnitKind::Degrees)
+        .resettable(),
+        Param::new("lightHeight", tl!("Height"), ParamKind::range(LIGHT_HEIGHT_RANGE.0, LIGHT_HEIGHT_RANGE.1, DEFAULT_LIGHT.1, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
-        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, DEFAULT_LIGHT.1, SliderScale::Linear))
-            .decimals(1)
-            .unit(UnitKind::Degrees)
-            .resettable(),
-        Param::new("lightSoftness", tl!("Softness"), ParamKind::range(0.0, 100.0, 0.0, SliderScale::Linear))
+        Param::new("lightSoftness", tl!("Softness"), ParamKind::range(PERCENT_RANGE.0, PERCENT_RANGE.1, 0.0, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Percent)
             .resettable(),
@@ -976,7 +1064,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 let list_settings = (classic && explicit_lights(fields).is_some()).then(|| {
                     let mut rows = settings.clone();
                     if let Some(intensity) = rows.iter_mut().find(|row| row.key == "lightIntensity") {
-                        intensity.kind = ParamKind::range(0.0, 100.0, list_light_intensity(), SliderScale::Linear);
+                        intensity.kind = ParamKind::range(PERCENT_RANGE.0, PERCENT_RANGE.1, list_light_intensity(), SliderScale::Linear);
                     }
                     rows
                 });
@@ -1083,7 +1171,15 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
 
 /// The light editor's set-time rule: a light setting set from outside goes to the selected light, as its rows do.
 fn set_light_field(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if key == "__light" {
+        return set_light_index(fields, key, &value);
+    }
     if LIGHT_KEYS.iter().any(|(_, k)| *k == key) {
+        if !value.is_null()
+            && let Some(range) = number_range(fields.text("__effect"), key)
+        {
+            number_in(key, &value, range)?;
+        }
         set_light_value(fields, key, value);
     } else {
         set_value(fields, key, &value);

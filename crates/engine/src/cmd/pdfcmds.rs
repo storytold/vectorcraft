@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
-use super::fileio::pdf::{find_preset, resolve};
+use super::fileio::pdf::{find_preset, resolve, settings_value};
 use super::{CommandSpec, Result, Session, always, bad, cmd, str_param, switch_or};
 use crate::store::preset_file;
 
@@ -21,8 +21,70 @@ pub const PRESET_EXTS: &[&str] = &[PRESET_FORMAT];
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PresetFile {
     pub(crate) format: String,
-    #[serde(default)]
+    #[serde(default, with = "untagged_presets")]
     pub(crate) presets: Vec<PdfPreset>,
+}
+
+/// The presets of saved preferences, without `tagged` ([`untagged_presets`]) and with their names trimmed
+/// ([`crate::prefs::trim_preset_names`]).
+pub(crate) fn saved_presets<'de, D: serde::Deserializer<'de>>(saved: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    let mut presets = untagged_presets::deserialize(saved)?;
+    crate::prefs::trim_preset_names(presets.iter_mut().map(|preset| &mut preset.name));
+    Ok(presets)
+}
+
+/// The presets of a presets file or of saved preferences without `tagged`, which no preset keeps: it is
+/// not written, and is ignored whatever its value when read.
+pub(crate) mod untagged_presets {
+    use serde::de::IgnoredAny;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+    use vectorcraft_pdf::{PdfPreset, PdfSettings};
+
+    use crate::cmd::fileio::pdf::settings_value;
+
+    /// A [`PdfPreset`] as it is written.
+    #[derive(Serialize)]
+    struct Written<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        description: &'a str,
+        settings: Value,
+    }
+
+    /// A [`PdfPreset`] as it is read.
+    #[derive(Deserialize)]
+    struct Read {
+        name: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        settings: ReadSettings,
+    }
+
+    /// The settings of a preset as they are read, with `tagged` apart. An option given twice is refused.
+    #[derive(Default, Deserialize)]
+    struct ReadSettings {
+        #[serde(default, rename = "tagged")]
+        _tagged: IgnoredAny,
+        #[serde(flatten)]
+        kept: PdfSettings,
+    }
+
+    /// Writes `presets` without `tagged`.
+    pub(crate) fn serialize<S: Serializer>(presets: &[PdfPreset], out: S) -> Result<S::Ok, S::Error> {
+        let written = presets.iter().map(|PdfPreset { name, description, settings }| {
+            let settings = settings_value(settings).map_err(serde::ser::Error::custom)?;
+            Ok(Written { name, description, settings })
+        });
+        written.collect::<Result<Vec<_>, S::Error>>()?.serialize(out)
+    }
+
+    /// Reads presets, ignoring a `tagged` among their settings.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(file: D) -> Result<Vec<PdfPreset>, D::Error> {
+        let read = Vec::<Read>::deserialize(file)?;
+        Ok(read.into_iter().map(|Read { name, description, settings }| PdfPreset { name, description, settings: settings.kept }).collect())
+    }
 }
 
 impl PresetFile {
@@ -118,18 +180,19 @@ impl Session {
     }
 }
 
-fn row(p: PdfPreset, built_in: bool) -> Value {
-    json!({ "name": p.name, "builtIn": built_in, "supported": p.settings.check(&ActiveProfiles::default()).is_ok(), "description": p.description, "settings": p.settings })
+fn row(p: PdfPreset, built_in: bool) -> Result<Value> {
+    let supported = p.settings.check(&ActiveProfiles::default()).is_ok();
+    Ok(json!({ "name": p.name, "builtIn": built_in, "supported": supported, "description": p.description, "settings": settings_value(&p.settings)? }))
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let rows = builtin_presets(APP).into_iter().map(|p| row(p, true)).chain(s.prefs.pdf_presets.iter().cloned().map(|p| row(p, false)));
-    Ok(json!({ "presets": rows.collect::<Vec<_>>() }))
+    Ok(json!({ "presets": rows.collect::<Result<Vec<_>>>()? }))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.save";
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_pdf_preset_name(),
@@ -142,18 +205,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let old_name = saved.as_ref().map(|old| old.name.clone());
     // A saved preset changes from its own settings unless `preset` says where to start.
     let mut q = if p.is_object() { p.clone() } else { json!({}) };
-    if let (Some(old), None) = (&saved, str_param(p, "preset")) {
+    if let (Some(old), None) = (&saved, super::recorded_text(p, "preset", C)?) {
         q["preset"] = json!(old.name);
     }
     let mut settings = resolve(C, &q, &s.prefs.pdf_presets)?;
     settings.clear_passwords();
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.pdf_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
         None => saved.as_ref().map_or(name, |old| old.name.clone()),
     };
-    let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
+    let description = super::recorded_text(p, "description", C)?.map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
     preset_file(&preset).map_err(|e| bad(C, format!("`{name}` can't be kept: {e}")))?;
     s.store_pdf_preset(old_name.as_deref(), &preset);
@@ -171,7 +234,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.export_presets_changed();
     }
-    Ok(json!({ "name": name, "created": at.is_none(), "settings": settings }))
+    Ok(json!({ "name": name, "created": at.is_none(), "settings": settings_value(&settings)? }))
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -189,13 +252,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.export";
-    let presets = match p.get("names").and_then(Value::as_array) {
+    let presets = match super::texts_param(p, "names", C)? {
         Some(names) => {
-            let find = |n: &Value| {
-                let n = n.as_str().unwrap_or_default();
-                find_preset(n, &s.prefs.pdf_presets).ok_or_else(|| bad(C, format!("no PDF preset named `{n}`")))
-            };
-            names.iter().map(find).collect::<Result<Vec<_>>>()?
+            let find = |n: &str| find_preset(n, &s.prefs.pdf_presets).ok_or_else(|| bad(C, format!("no PDF preset named `{n}`")));
+            names.into_iter().map(find).collect::<Result<Vec<_>>>()?
         }
         None => s.prefs.pdf_presets.clone(),
     };
@@ -204,9 +264,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = presets.len();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

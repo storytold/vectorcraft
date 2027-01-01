@@ -16,48 +16,37 @@ const FILLS: &[(&str, &[u8], [u8; 4])] = &[
 /// their strokes at the width it draws the catalog's.
 pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.5), ICONS).with_fills(FILLS);
 
-/// The Lucide icons the catalog lacks, with Lucide's own stroke width.
-pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(2.0), LUCIDE_ICONS);
+/// The icons after Lucide's that the catalog lacks, redrawn with the stroke width of the app's own.
+pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(1.5), LUCIDE_ICONS);
 
-/// Registers both of the app's icon sets beside the framework's catalog.
+/// Registers the app's icon sets beside the framework's catalog.
 pub fn register() {
     craft::ui::primitives::register_app_icons(&APP_ICONS);
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
+    craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
 }
 
-/// The Classic tool icons whose names the framework's catalog also has: the app's own drawings, as 0.24 drew
-/// them, under names of their own (the catalog's icon of the same name would be drawn in their place). The
-/// Enclosing Lasso and Slice Selection tools, which shared the Lasso's and the Slice's icon in 0.24, have Classic
-/// drawings of their own.
+/// Tool icons under names of their own: the framework's catalog has a `star` too and would draw it in place of the
+/// app's file, which both sets show. The Enclosing Lasso and Slice Selection tools have Classic drawings of their own.
 const CLASSIC: &[(&str, &[u8])] = &[
-    ("classic-brush", include_bytes!("../../../assets/icons/brush.svg")),
-    ("classic-eraser", include_bytes!("../../../assets/icons/eraser.svg")),
-    ("classic-hand", include_bytes!("../../../assets/icons/hand.svg")),
-    ("classic-lasso", include_bytes!("../../../assets/icons/lasso.svg")),
     ("classic-lasso-enclosing", include_bytes!("../../../assets/icons/lasso-enclosing.svg")),
-    ("classic-pencil", include_bytes!("../../../assets/icons/pencil.svg")),
-    ("classic-ruler", include_bytes!("../../../assets/icons/ruler.svg")),
-    ("classic-scaling", include_bytes!("../../../assets/icons/scaling.svg")),
-    ("classic-scissors", include_bytes!("../../../assets/icons/scissors.svg")),
     ("classic-slice-select", include_bytes!("../../../assets/icons/slice-select.svg")),
-    ("classic-spline", include_bytes!("../../../assets/icons/spline.svg")),
-    ("classic-square", include_bytes!("../../../assets/icons/square.svg")),
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
-/// The Classic tool icons the app's set does not hold, for `register_app_icons`, with Lucide's own stroke width.
-pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2.0), CLASSIC);
+/// The tool icons the app's set does not hold, for `register_app_icons`.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.5), CLASSIC);
 
 /// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
-    /// The tool icons of version 0.24 where available, with the shared Spiral icon and Classic icons of their own for
-    /// the Enclosing Lasso and Slice Selection tools. Every tool shows an icon no other tool shows: the tools that
-    /// showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools other
-    /// than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide Anchor
-    /// and Shared Edge tools) show their current icons.
+    /// Version 0.24's choice of tool icons, redrawn with more detail. Tools whose redrawn icon serves both sets, such as
+    /// Rectangle, Zoom and Artboard, show it here too. Every tool shows an icon no other tool shows: the
+    /// tools that showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools
+    /// other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+    /// Anchor and Shared Edge tools) show their current icons.
     #[default]
     Classic,
 }
@@ -82,37 +71,21 @@ impl ToolIcons {
     }
 }
 
-/// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
-/// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
-/// since 0.24 and the 3D Box tool, which had no icon of its own then. Spiral uses the shared icon, and the Enclosing
-/// Lasso and Slice Selection tools have Classic icons of their own. `None` also for a tool whose 0.24 icon was
-/// another tool's, such as the Symbol Shifter's (the Symbol Sprayer's) or the Bar Graph's (the Column Graph's), so
-/// that each tool shows an icon of its own.
+/// The icon Classic shows for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s. `None` for a
+/// tool that shows the same icon in both sets, and for the tools added since 0.24 and the 3D Box tool, which had no icon
+/// of its own then. `None` also for a tool whose 0.24 icon was another tool's, such as the Symbol Shifter's (the Symbol
+/// Sprayer's) or the Bar Graph's (the Column Graph's), so that each tool shows an icon of its own.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
-        "tool-magic-wand" => "wand-sparkles",
-        "tool-lasso" => "classic-lasso",
+        "tool-lasso" => "dc-lasso-tool",
         "tool-lasso-enclosing" => "classic-lasso-enclosing",
-        "tool-curvature" => "classic-spline",
-        "tool-rect" => "classic-square",
-        "tool-star" => "classic-star",
-        "tool-blob-brush" => "classic-brush",
-        "tool-shaper" => "shapes",
-        "tool-pencil" => "classic-pencil",
-        "tool-eraser" => "classic-eraser",
-        "tool-scissors" => "classic-scissors",
-        "tool-rotate" => "rotate-ccw",
-        "tool-scale" => "classic-scaling",
-        "tool-warp" => "waves",
-        "tool-eyedropper" => "pipette",
-        "tool-graph" => "chart-column",
-        "tool-artboard" => "frame",
-        "tool-slice" => "slice",
+        "tool-blob-brush" => "dc-blob-brush-tool",
+        "tool-rotate" => "dc-rotate-tool",
+        "tool-scale" => "dc-scale-tool",
+        "tool-graph" => "dc-graph-column-tool",
+        "tool-slice" => "dc-slice-tool",
         "tool-slice-select" => "classic-slice-select",
-        "tool-hand" => "classic-hand",
-        "tool-print-tiling" => "printer",
-        "tool-zoom" => "zoom-in",
-        // The app's own drawings as 0.24 drew them, where the current set has since redrawn them.
+        "tool-print-tiling" => "dc-print-tiling-tool",
         "tool-path-eraser" => "dc-path-eraser-classic",
         "tool-mirror-cut" => "dc-mirror-cut-classic",
         "tool-rect-cut" => "dc-rect-cut-classic",
@@ -126,8 +99,6 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-width" => "dc-width-classic",
         // The Path Precision Tools add-on's tools.
         "dc-arrow-extend" => "dc-arrow-extend-classic",
-        "dc-measure-inspect" => "classic-ruler",
-        "dc-parametric-shape" => "hexagon",
         _ => return None,
     })
 }
@@ -140,15 +111,15 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
         "tool-shared-points" => "dc-shared-points",
-        "tool-magic-wand" => "wand_sparkles",
+        "tool-magic-wand" => "dc-magic-wand",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",
-        "tool-pen" => "pen-tool",
-        "tool-pen-add" => "pen-tool-add",
-        "tool-pen-delete" => "pen-tool-delete",
-        "tool-anchor" => "dc-anchor",
+        "tool-pen" => "dc-pen",
+        "tool-pen-add" => "dc-pen-add",
+        "tool-pen-delete" => "dc-pen-delete",
+        "tool-anchor" => "dc-pen-convert",
         "tool-quick-pen" => "dc-quick-pen",
-        "tool-curvature" => "spline",
+        "tool-curvature" => "dc-curvature",
         "tool-type" => "dc-type",
         "tool-type-area" => "dc-type-area",
         "tool-type-path" => "dc-type-path",
@@ -169,23 +140,23 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-circle" => "dc-circle-points",
         "tool-curvature-circle" => "dc-curvature-circle",
         "tool-polygon" => "dc-polygon",
-        "tool-star" => "star",
+        "tool-star" => "classic-star",
         "tool-flare" => "dc-flare",
-        "tool-brush" => "paintbrush",
+        "tool-brush" => "dc-paintbrush",
         "tool-blob-brush" => "dc-blob-brush",
         "tool-shaper" => "dc-shaper",
-        "tool-pencil" => "pencil",
+        "tool-pencil" => "dc-pencil",
         "tool-smooth" => "dc-smooth",
         "tool-path-eraser" => "dc-path-eraser",
         "tool-join" => "dc-join",
-        "tool-eraser" => "eraser",
-        "tool-scissors" => "scissors",
+        "tool-eraser" => "dc-eraser",
+        "tool-scissors" => "dc-scissors",
         "tool-knife" => "dc-knife",
         "tool-mirror-cut" => "dc-mirror-cut",
         "tool-line-cut" => "dc-line-cut",
         "tool-rect-cut" => "dc-rect-cut",
         "tool-rotate" => "dc-rotate",
-        "tool-reflect" => "flip-horizontal-2",
+        "tool-reflect" => "dc-reflect",
         "tool-scale" => "dc-scale",
         "tool-shear" => "dc-shear",
         "tool-reshape" => "dc-reshape",
@@ -207,7 +178,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-perspective-select" => "dc-perspective-select",
         "tool-mesh" => "dc-mesh",
         "tool-gradient" => "dc-gradient",
-        "tool-eyedropper" => "eyedropper",
+        "tool-eyedropper" => "pipette",
         "tool-measure" => "dc-measure",
         "tool-dimension" => "dc-dimension",
         "tool-contour" => "dc-contour",
@@ -233,10 +204,10 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-artboard" => "dc-artboard",
         "tool-slice" => "dc-slice",
         "tool-slice-select" => "dc-slice-select",
-        "tool-hand" => "hand",
+        "tool-hand" => "dc-hand",
         "tool-rotate-view" => "dc-rotate-view",
         "tool-print-tiling" => "dc-print-tiling",
-        "tool-zoom" => "zoom_in",
+        "tool-zoom" => "dc-zoom",
         // The icon a plug-in's tool draws itself goes by the tool's id (`crate::plugin_icons`).
         own if vectorcraft_tools::plugin_tool::plugin_id(own).is_some() => vectorcraft_plugins::registry::intern(own),
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
@@ -298,25 +269,31 @@ mod tests {
         assert!(off.is_empty(), "app icons whose outlines do not draw at the catalog width: {off:#?}");
     }
 
-    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
-    /// The arrow over the dashed line and the dashed fold lines inside the box outline have real gaps round them.
-    #[test]
-    fn the_gaps_in_an_icon_are_transparent() {
+    /// The coverage, 0 to 255, of the drawn icon `name` at a point of its 24-unit box.
+    fn icon_coverage(name: &str) -> impl Fn(f32, f32) -> i32 {
         const SCALE: f32 = 10.0;
-        // The points are in the icon's 24-unit box: one in a gap, then two in the shapes round it.
-        for (name, gap, inked) in
-            [("dc-arrow-extend", [14.0, 7.75], [[14.0, 5.0], [15.0, 12.0]]), ("dc-check-fold-lines", [7.75, 6.5], [[9.0, 6.5], [6.5, 3.5]])]
-        {
-            let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
-            let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
-            let side = (24.0 * SCALE) as u32;
-            let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
-            let coverage = |[x, y]: [f32; 2]| image[((x * SCALE) as usize, (y * SCALE) as usize)].a();
-            assert_eq!(coverage(gap), 0, "{name} paints its gap at {gap:?}");
-            for point in inked {
-                assert_eq!(coverage(point), 255, "{name} leaves {point:?} empty");
-            }
-        }
+        let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
+        let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
+        let side = (24.0 * SCALE) as u32;
+        let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
+        move |x, y| i32::from(image[((x * SCALE) as usize, (y * SCALE) as usize)].a())
+    }
+
+    /// The least difference in coverage at which a line stands out from what is beside it.
+    const STANDS_OUT: i32 = 64;
+
+    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
+    /// The arrow has a real gap to the dashed line it reaches. The box's fold lines run over its tint, which shows
+    /// lighter between their dashes.
+    #[test]
+    fn the_gaps_in_an_icon_are_lighter_than_its_lines() {
+        let arrow = icon_coverage("dc-arrow-extend");
+        let (dash, gap, head) = (arrow(14.64, 4.02), arrow(14.64, 6.68), arrow(15.55, 12.0));
+        assert_eq!(gap, 0, "the arrow and the dashed line it reaches run together");
+        assert!(dash >= STANDS_OUT && head >= STANDS_OUT, "the arrow ({head}) and the dashed line ({dash}) are drawn");
+        let net = icon_coverage("dc-check-fold-lines");
+        let (dash, between) = (net(7.56, 6.03), net(9.2, 6.03));
+        assert!(dash >= between + STANDS_OUT, "the fold line's dashes ({dash}) stand out from the tint between them ({between})");
     }
 
     /// The ways a source line writes an icon id as a literal; a `const` that holds one is read by `const_icon`.
@@ -375,9 +352,12 @@ mod tests {
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
         let cursors: std::collections::HashSet<&str> = crate::cursors::CURSOR_ICONS.icons.iter().map(|(name, _)| *name).collect();
-        let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
+        // The set of the custom toolbars' buttons is registered only when a toolbar holds one of them, so its icons do not
+        // count here, whether or not another test has registered it.
+        let commands: std::collections::HashSet<&str> = crate::custom_toolbars::icons::COMMAND_ICONS.icons.iter().map(|(name, _)| *name).collect();
+        let resolves = |id: &str| !commands.contains(id) && has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let here = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"));
         let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -400,7 +380,11 @@ mod tests {
                     let literal = |form: &&str| {
                         line.match_indices(*form).filter_map(|(at, form)| line[at + form.len()..].split('"').next()).collect::<Vec<_>>()
                     };
-                    for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)) {
+                    // A button of the Contextual Task Bar: `items.push((tl!("Label"), "<id>", …`.
+                    let task_bar = line.trim_start().strip_prefix("items.push((tl!(").and_then(|rest| rest.split_once("\"), \""));
+                    // An empty id is a button that shows its label alone.
+                    let task_bar = task_bar.and_then(|(_, rest)| rest.split('"').next()).filter(|id| !id.is_empty());
+                    for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)).chain(task_bar) {
                         seen += 1;
                         let cursor = path == here.join("src/cursors.rs") && cursors.contains(id);
                         if !cursor && !resolves(id) {
@@ -441,7 +425,7 @@ mod tests {
         assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
         let glyphs = panel("glyphs");
         assert!(resolves(glyphs), "{glyphs} is not an icon");
-        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
+        assert!(!glyphs.contains("cursor"), "{glyphs} pictures a text cursor");
     }
 
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
@@ -449,29 +433,25 @@ mod tests {
     // as opaque as the line, so the line vanished where it crossed the bar.
     #[test]
     fn the_cap_icons_mark_the_path_end_in_one_place_over_a_lighter_stroke() {
-        let svg = app_svg;
-        // The end-of-path line is the icon's last shape, a vertical line `M{x} …V…`.
-        let end_line = |icon: &str| -> String {
-            let last = icon.rsplit("<path").next().unwrap_or_default();
-            last.split('"').nth(1).unwrap_or_default().to_string()
+        // Above the stroke an icon has the line alone, so the middle of its ink there is where the path ends.
+        let end_of = |icon: &dyn Fn(f32, f32) -> i32| {
+            let inked: Vec<f32> = (0..240).map(|x| x as f32 / 10.0).filter(|&x| icon(x, 4.5) > 0).collect();
+            (inked[0] + inked[inked.len() - 1]) / 2.0
         };
-        let stroke_opacity = |icon: &str| -> f32 {
-            icon.split(r#"fill-opacity=""#).nth(1).and_then(|s| s.split('"').next()).and_then(|v| v.parse().ok()).unwrap_or(1.0)
-        };
-        let icons = [("butt", svg("dc-cap-butt")), ("round", svg("dc-cap-round")), ("square", svg("dc-cap-square"))];
-        let butt_end = end_line(&icons[0].1);
-        assert!(butt_end.starts_with('M') && butt_end.contains('V'), "the butt cap icon ends with a vertical end-of-path line: {butt_end}");
-        for (name, icon) in &icons {
-            assert_eq!(end_line(icon), butt_end, "the {name} cap icon marks the end of the path where the butt cap icon does");
-            assert!(stroke_opacity(icon) < 1.0, "the {name} cap icon's stroke is lighter than its end-of-path line");
-        }
-        // The stroke bar, everything before the end-of-path line, shows each cap differently.
-        let bar = |icon: &str| -> String { icon.rsplit_once("<path").map(|(b, _)| b.to_string()).unwrap_or_default() };
-        for (i, (a, icon_a)) in icons.iter().enumerate() {
-            for (b, icon_b) in &icons[i + 1..] {
-                assert_ne!(bar(icon_a), bar(icon_b), "the {a} and {b} cap icons draw the same stroke");
+        let end = end_of(&icon_coverage("dc-cap-butt"));
+        // The line runs past the stroke above and below, and through it.
+        for name in ["dc-cap-butt", "dc-cap-round", "dc-cap-square"] {
+            let icon = icon_coverage(name);
+            assert!((end_of(&icon) - end).abs() < 0.1, "{name} ends the path at {}, the butt cap at {end}", end_of(&icon));
+            for (y, place) in [(4.5, "above the stroke"), (10.2, "in the stroke"), (19.5, "below the stroke")] {
+                let (line, beside) = (icon(end, y), icon(end - 2.65, y));
+                assert!(line >= beside + STANDS_OUT, "{name}: the end-of-path line ({line}) does not stand out {place} ({beside})");
             }
+            assert!(icon(end - 2.65, 10.2) > 0, "{name} draws no stroke up to the end of the path");
         }
+        // Past the end of the path: nothing for Butt, a full corner for Square, and Round's curve inside that corner.
+        let past = |name: &str| (icon_coverage(name)(end + 2.85, 10.2) > 0, icon_coverage(name)(end + 4.35, 7.5) > 0);
+        assert_eq!([past("dc-cap-butt"), past("dc-cap-round"), past("dc-cap-square")], [(false, false), (true, false), (true, true)]);
     }
 
     /// These tools used general-purpose library icons whose picture did not show the tool (a tornado
@@ -505,23 +485,28 @@ mod tests {
     }
 
     // Regression test for #479: the Add and Delete Anchor Point tools' icons were drawn apart from
-    // the Pen tool's, so the three tools didn't read as one family. They are the Pen's pen with a
-    // plus or a minus beside it.
+    // the Pen tool's, so the tools didn't read as one family. The Pen's icon is a nib alone, and every
+    // other pen tool shows the same nib with a badge of its own beside it.
     #[test]
-    fn the_add_and_delete_anchor_tool_icons_are_the_pen_icon_with_a_badge() {
-        let svg = |tool: &str| app_svg(tool_icon(tool));
-        let shapes =
-            |svg: &str| svg.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with("<path") || l.starts_with("<circle")).collect::<Vec<_>>();
-        let pen = shapes(&svg("tool-pen"));
-        assert!(!pen.is_empty(), "the Pen's icon has shapes");
-        let (add, delete) = (shapes(&svg("tool-pen-add")), shapes(&svg("tool-pen-delete")));
-        for (tool, icon) in [("tool-pen-add", &add), ("tool-pen-delete", &delete)] {
-            for shape in &pen {
-                assert!(icon.contains(shape), "{tool}'s icon lacks the Pen's {shape}");
-            }
-            assert!(icon.len() > pen.len(), "{tool}'s icon has a badge of its own");
+    fn the_pen_tools_show_the_pen_icon_with_a_badge_each() {
+        // The nib is the icon's turned group; the badge follows it.
+        let split = |tool: &str| -> (String, String) {
+            let svg = app_svg(tool_icon(tool));
+            let (nib, badge) = svg.split_once("</g>").unwrap_or_else(|| panic!("{tool}'s icon has a nib group"));
+            let nib = nib.split_once("<g ").unwrap_or_else(|| panic!("{tool}'s icon has a nib group")).1;
+            (nib.to_owned(), badge.trim().trim_end_matches("</svg>").to_owned())
+        };
+        let (pen, no_badge) = split("tool-pen");
+        assert!(pen.matches("<path").count() == 2, "the nib has a light and a shaded half: {pen}");
+        assert_eq!(no_badge, "", "the Pen shows the nib alone");
+        let mut badges = std::collections::HashSet::new();
+        for tool in ["tool-pen-add", "tool-pen-delete", "tool-anchor", "tool-curvature", "tool-quick-pen", "dc-smart-pen"] {
+            let (nib, badge) = split(tool);
+            assert_eq!(nib, pen, "{tool} shows the Pen's nib");
+            assert!(!badge.is_empty(), "{tool} has a badge");
+            assert!(badges.insert(badge), "{tool} shares its badge with another pen tool");
         }
-        assert_ne!(add, delete, "plus and minus differ");
+        assert_eq!((tool_icon("tool-pen-add"), tool_icon("tool-pen-delete")), ("dc-pen-add", "dc-pen-delete"), "each tool shows its own badge");
     }
 
     /// The seven type tools each have an icon of their own, drawn for VectorCraft (the vertical
@@ -543,7 +528,6 @@ mod tests {
     #[test]
     fn every_tool_has_an_icon_no_other_tool_uses() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         for set in [ToolIcons::Current, ToolIcons::Classic] {
             let mut users: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
             for tool in vectorcraft_tools::catalog::all_tools() {
@@ -553,6 +537,20 @@ mod tests {
             }
             let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
             assert!(shared.is_empty(), "{set:?}: tools that share an icon: {shared:?}");
+        }
+    }
+
+    /// Both sets draw every tool from the app's own files. A name the framework's catalog holds would draw the
+    /// framework's picture instead.
+    #[test]
+    fn both_sets_draw_every_tool_from_the_apps_own_icons() {
+        let own = |name: &str| APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).any(|(n, _)| *n == name);
+        let catalog = icon_names();
+        for set in [ToolIcons::Current, ToolIcons::Classic] {
+            for tool in vectorcraft_tools::catalog::all_tools() {
+                let name = set.tool_icon(tool.icon);
+                assert!(own(name) && !catalog.contains(&name), "{set:?}: {} shows {name}, which isn't the app's own drawing", tool.id);
+            }
         }
     }
 
@@ -591,7 +589,6 @@ mod tests {
     #[test]
     fn the_classic_set_has_an_icon_for_every_tool() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         for tool in vectorcraft_tools::catalog::all_tools() {
             let name = ToolIcons::Classic.tool_icon(tool.icon);
             assert!(resolves(name) && name != "rect_dashed" && name != "square-dashed", "{} has no Classic icon: {name}", tool.id);
@@ -602,36 +599,47 @@ mod tests {
         }
     }
 
-    /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
-    /// name. Classic is the default; Current keeps this version's icons; Spiral and the tools added since 0.24 show
-    /// the same icon in both sets.
+    /// Classic is the default and has drawings of its own for tools such as Lasso and Rotate; Current keeps this
+    /// version's icons. Tools such as Rectangle, Zoom and Spiral, and the tools added since 0.24, show the same icon in
+    /// both sets.
     #[test]
-    fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
+    fn classic_has_drawings_of_its_own_and_is_the_default() {
         assert_eq!(ToolIcons::default(), ToolIcons::Classic);
         assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Classic);
         let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
-        let then = [
-            ("rectangle", "classic-square"),
-            ("zoom", "zoom-in"),
-            ("eyedropper", "pipette"),
-            ("hand", "classic-hand"),
-            ("warp", "waves"),
-            ("measureInspect", "classic-ruler"),
-            ("columnGraph", "chart-column"),
-        ];
-        for (id, icon_then) in then {
-            assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
-            assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
+        let classic = [("lasso", "dc-lasso-tool"), ("rotate", "dc-rotate-tool"), ("columnGraph", "dc-graph-column-tool")];
+        for (id, own) in classic {
+            assert_eq!(icon(ToolIcons::Classic, id), own, "{id}");
+            assert_ne!(icon(ToolIcons::Current, id), own, "{id}");
         }
-        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d", "symbolSprayer", "symbolSizer", "barGraph", "perspectiveSelection"] {
+        for id in [
+            "selection",
+            "pen",
+            "magicWand",
+            "zoom",
+            "eyedropper",
+            "hand",
+            "star",
+            "rectangle",
+            "warp",
+            "measureInspect",
+            "spiral",
+            "circle",
+            "fillArea",
+            "box3d",
+            "symbolSprayer",
+            "symbolSizer",
+            "barGraph",
+            "perspectiveSelection",
+        ] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.
         for (name, svg) in CLASSIC_ICONS.icons {
             let file = name.strip_prefix("classic-").unwrap_or_else(|| panic!("{name}"));
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
+            let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
             assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), *svg, "{name}");
         }
     }
@@ -641,20 +649,19 @@ mod tests {
     #[test]
     fn classic_enclosing_lasso_and_slice_selection_have_their_own_icons() {
         register();
-        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
         let icon = |id: &str| ToolIcons::Classic.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         for (tool, shared) in [("enclosingLasso", "lasso"), ("sliceSelection", "slice")] {
             assert_ne!(icon(tool), icon(shared), "{tool} borrows {shared}'s Classic icon");
             assert!(resolves(icon(tool)), "{tool} maps to {}, which isn't an icon", icon(tool));
         }
-        assert_eq!(icon("lasso"), "classic-lasso");
-        assert_eq!(icon("slice"), "slice");
+        assert_eq!(icon("lasso"), "dc-lasso-tool");
+        assert_eq!(icon("slice"), "dc-slice-tool");
     }
 
-    /// A tool whose current icon was redrawn after 0.24 keeps the 0.24 drawing in Classic: Classic and Current name
+    /// A tool with a Classic drawing in the app's set does not show the current one in Classic: Classic and Current name
     /// different icons, and the Classic one's document is not the current one's.
     #[test]
-    fn classic_keeps_the_0_24_drawing_of_a_redrawn_tool_icon() {
+    fn classic_and_current_draw_these_tools_differently() {
         let svg = |name: &str| APP_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| *svg);
         for id in ["blend", "pathEraser", "width", "extendPath"] {
             let icon = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon;

@@ -17,6 +17,8 @@ const WARNING: &str = "A placed file has not been read in full, so its inks may 
 const INK: &str = "Label Red";
 /// The row of [`INK`]'s plate.
 const PLATE: &str = "Label Red (spot)";
+/// How the scan of a file read in full ends.
+const READ: PlacedScan = PlacedScan { complete: true, found: 1, after: 0, limited: false };
 
 /// The panel as a window shows it: the finished reads are taken before the panel is drawn.
 fn frame(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -177,7 +179,7 @@ fn added_plates_are_those_of_a_read_or_of_the_same_revision() {
     assert!(reads.added(2, 2, &doc, &catalog(&["Label Gold"])).is_empty());
 
     let (tx, brought) = channel();
-    reads.running.push(Reading { document: 2, files: vec![10], token: CancelToken::new(), brought });
+    reads.running.push(Reading { document: 2, revision: 2, files: vec![10], token: CancelToken::new(), brought });
     let two = catalog(&["Label Gold", "Own Ink", "Label Blue"]);
     assert_eq!(reads.added(2, 3, &doc, &two), ["Label Blue"], "an edit while a file is read");
     drop(tx);
@@ -421,21 +423,21 @@ fn a_file_read_with_no_ink_of_its_own_is_sampled_again() {
 fn collect_counts_one_redraw_per_reading_with_new_files() {
     let mut reads = PlateReads::default();
     let (tx, brought) = channel();
-    reads.running.push(Reading { document: 1, files: vec![10, 20, 30], token: CancelToken::new(), brought });
+    reads.running.push(Reading { document: 1, revision: 1, files: vec![10, 20, 30], token: CancelToken::new(), brought });
     reads.seen = Some((1, 0, 0));
 
-    tx.send((Some(10), true)).unwrap();
-    tx.send((None, true)).unwrap();
+    tx.send((10, READ, true)).unwrap();
+    tx.send((40, PlacedScan::default(), true)).unwrap();
     assert!(reads.collect());
     assert_eq!(reads.redraws, 1);
     assert_eq!(reads.running.len(), 1);
 
-    tx.send((Some(20), false)).unwrap();
+    tx.send((20, READ, false)).unwrap();
     assert!(!reads.collect());
     assert_eq!(reads.redraws, 1);
     assert_eq!(reads.running.len(), 1);
 
-    tx.send((Some(30), true)).unwrap();
+    tx.send((30, READ, true)).unwrap();
     assert!(reads.collect());
     assert_eq!(reads.redraws, 2);
     assert_eq!(reads.running.len(), 1);
@@ -455,7 +457,7 @@ fn a_read_of_other_files_waits_for_the_one_it_replaces() {
         let mut reads = PlateReads::default();
         assert_eq!(reads.ask(1, &[10, 20], false), [10, 20]);
         let (tx, brought) = channel();
-        reads.running.push(Reading { document: 1, files: vec![10, 20], token: CancelToken::new(), brought });
+        reads.running.push(Reading { document: 1, revision: 1, files: vec![10, 20], token: CancelToken::new(), brought });
         assert!(reads.ask(1, &[20], false).is_empty());
         assert!(reads.reads(1), "20 is still unread");
         assert!(reads.ask(1, &[], false).is_empty());
@@ -485,12 +487,86 @@ fn returning_to_a_document_retries_a_file_read_in_the_background() {
     let files = reads.ask(1, &[10, 20], true);
     assert_eq!(files, [10, 20]);
     let (tx, brought) = channel();
-    reads.running.push(Reading { document: 1, files, token: CancelToken::new(), brought });
+    reads.running.push(Reading { document: 1, revision: 1, files, token: CancelToken::new(), brought });
     assert!(reads.ask(2, &[], true).is_empty());
 
-    // File 20 fails without changing the cache or sending a message.
-    tx.send((Some(10), false)).unwrap();
+    // File 20 fails without changing the cache.
+    tx.send((10, READ, false)).unwrap();
+    tx.send((20, PlacedScan::default(), false)).unwrap();
     drop(tx);
     reads.collect();
     assert_eq!(reads.ask(1, &[10, 20], true), [10]);
+}
+
+/// A list of document 1 in which the files `unread` are unread, their scans ended as given.
+fn unread_list(unread: &[(u64, PlacedScan)]) -> proof::PlacedPlates {
+    let mut plates = proof::placed_plates(&Document::new(100.0, 50.0), proof::PlacedFiles::Held);
+    plates.unread.extend(unread.iter().map(|(file, _)| file));
+    plates.unread_scans.extend(unread.iter().map(|(_, scan)| scan));
+    plates
+}
+
+/// The files asked for as [`poll`] does, for a lookup of document 1.
+fn look(reads: &mut PlateReads, revision: u64, unread: &[(u64, PlacedScan)], shown_again: bool) -> Vec<u64> {
+    let plates = unread_list(unread);
+    reads.forget_readable(1, revision, &plates, shown_again);
+    reads.ask(1, &plates.unread, shown_again)
+}
+
+/// Runs a read of the files `scans` of document 1 at `revision` to its end.
+fn read_to_end(reads: &mut PlateReads, revision: u64, scans: &[(u64, PlacedScan)]) {
+    let (tx, brought) = channel();
+    let files = scans.iter().map(|(file, _)| *file).collect();
+    reads.running.push(Reading { document: 1, revision, files, token: CancelToken::new(), brought });
+    for (file, scan) in scans {
+        tx.send((*file, *scan, true)).unwrap();
+    }
+    drop(tx);
+    reads.collect();
+}
+
+/// A file whose nested files were past the limit is asked for again once for an edit that leaves it more
+/// of the limit. One that is missing, or cut short with as many files before it, is not.
+#[test]
+fn an_edit_that_frees_the_nested_limit_has_the_files_cut_short_read_again() {
+    let part = |after| PlacedScan { complete: false, found: 1, after, limited: false };
+    let cut = |after| PlacedScan { limited: true, ..part(after) };
+    let missing = |after| PlacedScan { after, ..PlacedScan::default() };
+    let mut reads = PlateReads::default();
+    assert_eq!(look(&mut reads, 1, &[(10, missing(0)), (20, missing(0))], true), [10, 20]);
+    read_to_end(&mut reads, 1, &[(10, cut(200)), (20, missing(240))]);
+
+    let none: [u64; 0] = [];
+    assert_eq!(look(&mut reads, 1, &[(10, part(150)), (20, missing(150))], false), none, "no edit");
+    assert_eq!(look(&mut reads, 2, &[(10, part(200)), (20, missing(200))], false), none, "the edit freed nothing");
+    assert_eq!(look(&mut reads, 3, &[(10, part(100)), (20, missing(100))], false), [10]);
+
+    // The document is edited again while the file is read, and the read is cut short once more.
+    let (tx, brought) = channel();
+    reads.running.push(Reading { document: 1, revision: 3, files: vec![10], token: CancelToken::new(), brought });
+    assert_eq!(look(&mut reads, 4, &[(10, part(0)), (20, missing(0))], false), none, "the read goes on");
+    tx.send((10, cut(100), true)).unwrap();
+    drop(tx);
+    reads.collect();
+    assert_eq!(look(&mut reads, 4, &[(10, part(0)), (20, missing(0))], false), [10]);
+    read_to_end(&mut reads, 4, &[(10, cut(0))]);
+    assert_eq!(look(&mut reads, 5, &[(10, part(0)), (20, missing(0))], false), none, "nothing is left to free");
+}
+
+/// The inks of a file read in part can be let go of while another document is in front. The file is asked
+/// for again when its document returns, but not when its inks are still known or nothing of it was read.
+#[test]
+fn returning_to_a_document_retries_a_file_read_in_part_that_was_let_go() {
+    let part = |found| PlacedScan { found, ..PlacedScan::default() };
+    let missing = PlacedScan::default();
+    let mut reads = PlateReads::default();
+    assert_eq!(look(&mut reads, 1, &[(10, missing), (20, missing)], true), [10, 20]);
+    read_to_end(&mut reads, 1, &[(10, part(3)), (20, missing)]);
+    let none: [u64; 0] = [];
+    assert_eq!(look(&mut reads, 1, &[(10, part(3)), (20, missing)], true), none, "its inks are known");
+    assert_eq!(look(&mut reads, 1, &[(10, part(1)), (20, missing)], false), none, "the document stayed in front");
+    assert_eq!(look(&mut reads, 1, &[(10, part(1)), (20, missing)], true), [10], "only the outer file is known");
+    read_to_end(&mut reads, 1, &[(10, part(2)), (20, missing)]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(2)), (20, missing)], true), none, "a file in it is gone");
+    assert_eq!(look(&mut reads, 1, &[(10, missing), (20, missing)], true), [10]);
 }

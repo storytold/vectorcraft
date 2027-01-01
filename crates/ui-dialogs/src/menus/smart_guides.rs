@@ -53,10 +53,67 @@ impl GuideOption {
     }
 }
 
+/// The command that sets the step of the angle ticks a rotation shows.
+pub const TICK_STEP: &str = "view.smartGuides.rotationTickStep";
+
+/// The command that sets the step a rotation with Shift held turns in.
+pub const SHIFT_STEP: &str = "view.smartGuides.rotationShiftStep";
+
+/// A step of rotation drags that a command sets, with a submenu of ready steps.
+#[derive(Clone, Copy, Debug)]
+pub struct StepOption {
+    /// The command.
+    pub id: &'static str,
+    /// The preference it sets.
+    pub key: &'static str,
+    /// The label of its submenu and the heading of the dialog that asks for a step, in English.
+    pub label: &'static str,
+    /// The label of the submenu's row that opens the dialog, in English.
+    pub other: &'static str,
+    step: fn(&Prefs) -> f64,
+}
+
+impl StepOption {
+    /// The step in use, in degrees.
+    pub fn step(&self, prefs: &Prefs) -> f64 {
+        (self.step)(prefs)
+    }
+
+    /// The tooltip of its submenu's row, translated ([`tip`]).
+    pub fn tip(&self, guides: bool) -> String {
+        tip(self.id, self.key, guides)
+    }
+}
+
+/// Angle Tick Step, which the settings of the Rotate and Selection tools also show.
+pub const ANGLE_TICK_STEP: StepOption =
+    StepOption { id: TICK_STEP, key: "rotationTickStep", label: "Angle Tick Step", other: "Other Angle Tick Step…", step: Prefs::tick_step };
+
+/// The steps: the ticks', which belongs under Angle Ticks While Rotating, and Shift's.
+pub static STEPS: [StepOption; 2] = [
+    ANGLE_TICK_STEP,
+    StepOption {
+        id: SHIFT_STEP,
+        key: "rotationShiftStep",
+        label: "Shift Step While Rotating",
+        other: "Other Shift Step While Rotating…",
+        step: Prefs::shift_step,
+    },
+];
+
+/// The ready steps of both submenus and of the settings of the Rotate and Selection tools: the label and the degrees.
+pub const STEP_CHOICES: [(&str, u32); 10] =
+    [("1°", 1), ("2°", 2), ("3°", 3), ("5°", 5), ("10°", 10), ("15°", 15), ("20°", 20), ("30°", 30), ("45°", 45), ("90°", 90)];
+
+/// The step command `id` sets.
+pub fn step(id: &str) -> Option<&'static StepOption> {
+    STEPS.iter().find(|step| step.id == id)
+}
+
 /// Why command `id` has no effect now, in English: it is a choice that needs Smart Guides, and `guides` says they are
 /// off.
 pub fn idle_reason(id: &str, guides: bool) -> Option<&'static str> {
-    let needs_guides = id == ANGLES || option(id).is_some_and(|option| option.needs_guides);
+    let needs_guides = [ANGLES, TICK_STEP].contains(&id) || option(id).is_some_and(|option| option.needs_guides);
     (needs_guides && !guides).then_some(tl_later!("Has no effect while Smart Guides is off."))
 }
 
@@ -82,6 +139,13 @@ const fn with_guides(id: &'static str, key: &'static str, label: &'static str, g
 pub const ANGLE_TICKS: GuideOption =
     with_guides("view.smartGuides.rotationAngleTicks", "rotationAngleTicks", "Angle Ticks While Rotating", Group::Angles, |p| p.rotation_angle_ticks);
 
+/// Ctrl Locks the Rotation Line to an Axis: hold Ctrl while rotating to snap the pointer line to
+/// the nearest horizontal or vertical axis.
+pub const CTRL_AXIS_LOCK: GuideOption =
+    with_guides("view.smartGuides.rotationCtrlAxisLock", "rotationCtrlAxisLock", "Ctrl Locks the Rotation Line to an Axis", Group::Angles, |p| {
+        p.rotation_ctrl_axis_lock
+    });
+
 /// Level Guides While Rotating, which the Rotate tool's Control bar also shows.
 pub const LEVEL_GUIDES: GuideOption =
     with_guides("view.smartGuides.rotationLevelGuides", "rotationLevelGuides", "Level Guides While Rotating", Group::Angles, |p| {
@@ -89,7 +153,7 @@ pub const LEVEL_GUIDES: GuideOption =
     });
 
 /// The options, in the order their menus show them.
-pub static OPTIONS: [GuideOption; 16] = [
+pub static OPTIONS: [GuideOption; 17] = [
     always("view.allowSnapping", "allowSnapping", "Allow Snapping", Group::Allow, |p| p.allow_snapping),
     always("view.snapActiveArtboardOnly", "snapActiveArtboardOnly", "Snap Only to the Active Artboard", Group::Scope, |p| {
         p.snap_active_artboard_only
@@ -108,6 +172,7 @@ pub static OPTIONS: [GuideOption; 16] = [
     always("view.smartGuides.measurementLabels", "measurementLabels", "Measurement Labels", Group::Labels, |p| p.measurement_labels),
     always("view.smartGuides.transformTools", "transformToolsGuides", "Transform Tools", Group::Labels, |p| p.transform_tools_guides),
     ANGLE_TICKS,
+    CTRL_AXIS_LOCK,
     LEVEL_GUIDES,
     with_guides("view.smartGuides.typePathAngleTicks", "typePathAngleTicks", "Angle Ticks for Type on a Path", Group::Angles, |p| {
         p.type_path_angle_ticks

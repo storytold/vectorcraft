@@ -15,7 +15,7 @@ use vectorcraft_render::effects::pixel::LoadedTexture;
 use super::pcraftread::is_pcraft;
 use super::ppi::pt_per_px;
 use super::psdsource::PsdSource;
-use super::{EngineError, Result, in_order, jxlread, psdread};
+use super::{EngineError, Result, cut_short, in_order, jxlread, psdread};
 
 /// Can [`raster_image`] read the pixels of `kind`, an image format craft-image-codecs tells?
 pub(crate) fn reads_kind(kind: ImageFormat) -> bool {
@@ -43,17 +43,27 @@ pub struct RasterImage {
     /// the ICC profile of a PSD or PSB file that can't be used ([`psdread::samples_profile`],
     /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
     /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
-    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]). Also
-    /// that the resolution of a JPEG XL file was not looked for in all of it.
+    /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]), and that
+    /// a PNG, JPEG or GIF file ([`super::cut_short`]) or the merged image of a PSD or PSB file
+    /// ([`psdread::MERGED_CUT_SHORT`]) ends early. Also that the resolution of a JPEG XL file was not
+    /// looked for in all of it.
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
     /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
     pub icc_left_out: bool,
+    /// The file stores RGB numbers and nothing that says which colors they are, and `blob` holds those
+    /// numbers. The engine sets it for a file that a document places or links, where they are read in
+    /// the document's RGB space. False also means the file was not checked.
+    pub untagged: bool,
     /// What the object that shows the image gets as [`vectorcraft_doc::NodeExtras::embedded_profile`],
     /// as Color Settings' CMYK policy has it (the engine's `ImagePolicies` sets it). `None` when
     /// no policy was applied: an object that shows another image already keeps what it has.
     pub embedded_profile: Option<bool>,
+    /// The file this image was read from is black-and-white or gray, including a palette of grays
+    /// ([`super::freehand::is_gray`]), whatever pixels `blob` holds. The engine sets this for linked
+    /// files and for bytes that replace an image. False also means the file was not checked.
+    pub gray: bool,
 }
 
 /// An error with the text of `e`.
@@ -128,17 +138,17 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
 /// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
 /// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
-/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
+/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_image`]). Opaque CMYK
 /// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
 /// allocation limit ([`psdread::decode_cmyk`]); other CMYK composites use the RGBA decoder's allocation
 /// limit and convert as those TIFFs do. 8- and 16-bit gray and RGB ones keep the gray or RGB ICC
 /// profile their file embeds, 32-bit RGB ones can carry one made from it, and 32-bit gray ones carry
 /// none ([`psdread::decode_tagged`]).
-/// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
-/// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
-/// Grayscale TIFFs with 32-bit offsets and extra channels become RGBA, whether they store their
-/// channels together or one plane per channel. Gray BigTIFFs keep their gray samples and alpha at
-/// their original depth.
+/// 1-bit TIFFs compressed with CCITT Group 3 become 8-bit gray.
+/// Grayscale TIFFs with 32-bit offsets and extra channels become 8-bit gray, with alpha when one of
+/// those channels is the alpha, and keep the gray ICC profile their file embeds, whether they store
+/// their channels together or one plane per channel. Gray BigTIFFs keep their gray samples and alpha
+/// at their original depth.
 /// A TIFF's extra channels besides its alpha are left out, with a [`RasterImage::note`].
 /// BMP, Targa, PCX and Pixar files are read in order ([`in_order::image`]).
 /// A PCX file is recognized by its header ([`super::pcxread::is_pcx`]) and read by
@@ -253,17 +263,38 @@ fn box_image(bytes: &[u8], ppi: Option<(f64, f64)>, allowance: u64) -> Result<Ra
 pub(super) fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u64) -> Result<RasterImage> {
     let mut img = decode_raster(bytes, shared, most)?;
     if img.note.is_none() {
-        img.note = tiff_channels_note(bytes);
+        img.note = cut_short::note(bytes).map(str::to_string).or_else(|| tiff_channels_note(bytes));
     }
     Ok(img)
 }
+
+/// Does `note` ([`RasterImage::note`]) say that part of the picture is missing or was left out, so that
+/// writing the document over the file loses it?
+pub fn is_loss(note: &str) -> bool {
+    [
+        cut_short::PNG,
+        cut_short::JPEG,
+        cut_short::GIF,
+        psdread::MERGED_CUT_SHORT,
+        super::large_tiff::CUT_SHORT,
+        super::large_tiff::LAYERS_LEFT_OUT,
+        TIFF_CHANNEL,
+        TIFF_CHANNELS,
+    ]
+    .iter()
+    .any(|part| note.contains(part))
+}
+
+/// The note of a TIFF with one extra channel, and the end of that of one with more.
+const TIFF_CHANNEL: &str = "an extra channel of this TIFF image isn't shown";
+const TIFF_CHANNELS: &str = " extra channels of this TIFF image aren't shown";
 
 /// Describe the extra channels left out of a TIFF.
 pub(super) fn tiff_channels_note(bytes: &[u8]) -> Option<String> {
     match vectorcraft_doc::cmyk::tiff_channels_left_out(bytes) {
         0 => None,
-        1 => Some("an extra channel of this TIFF image isn't shown".into()),
-        n => Some(format!("{n} extra channels of this TIFF image aren't shown")),
+        1 => Some(TIFF_CHANNEL.into()),
+        n => Some(format!("{n}{TIFF_CHANNELS}")),
     }
 }
 
@@ -317,6 +348,7 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
         },
         _ => None,
     };
+    vectorcraft_doc::cancel::check()?;
     if let Some(kept) = kept {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         let img = stored(kept, kind.mime_type(), size, ppi)?;
@@ -331,14 +363,18 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     {
         return Ok(img);
     }
-    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes, most);
-    // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels and
-    // refuse a file that is cut short.
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_image(bytes, most);
+    // The ICC profile of the samples as they are read: that of gray samples with extra channels, or
+    // of those the image decoder reads. The other readers give sRGB pixels. Only the image decoder
+    // reads a file that is cut short.
     let (mut icc, mut cut_short) = (None, false);
     let mut img = match (kind == F::Tiff).then(extra_samples).transpose().map_err(err)?.flatten() {
-        Some(img) => image::DynamicImage::ImageRgba8(img),
-        None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba_within(bytes, most)).flatten() {
-            Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
+        Some((img, profile)) => {
+            icc = profile;
+            img
+        }
+        None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_gray_within(bytes, most)).flatten() {
+            Some(read) => image::DynamicImage::ImageLuma8(read.map_err(err)?),
             None => {
                 // The allowance counts the decoded samples and the RGBA pixels they become (#1717).
                 let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind).ok_or_else(|| err("the image's size can't be read"))?;
@@ -385,12 +421,13 @@ fn past_one_part(bytes: &[u8], allowance: u64) -> bool {
     })
 }
 
-/// The ICC profile of the image TIFF `bytes` are shown as, for which the image decoder gives `decoded`.
-/// The TIFF reader reads that of the first page of a file that is not a BigTIFF. That of a BigTIFF, also
-/// in colors that reader doesn't take, or of a later page, shown when the first is a reduced copy, is
-/// the decoder's.
+/// Returns the ICC profile for the page shown from TIFF `bytes`. For the first page of a classic TIFF,
+/// the TIFF reader supplies the profile. If it cannot read an ICC profile for that page, the result
+/// is `None` even if `decoded` contains a profile. The result is `decoded` for a BigTIFF, a later page,
+/// or a file whose first directory cannot be read.
 pub(super) fn tiff_profile(bytes: &[u8], decoded: Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let first_page = craft_image_codecs::tiff_info(bytes).is_ok_and(|info| !info.big_tiff && info.default_page() == Some(0));
+    let classic = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
+    let first_page = classic && craft_image_codecs::tiff_default_page(bytes).is_ok_and(|page| page.index == 0);
     if first_page { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { decoded }
 }
 
@@ -475,8 +512,19 @@ pub fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
     if u64::from(w) * u64::from(h) * 4 > max {
         return Err(err(too_large_to_draw(w, h, 4, max)));
     }
+    // The buffer of decoded pixels can be longer than the pixels it holds, which the encoder refuses
+    // by a panic.
+    let padded = img.as_rgba8().and_then(|p| {
+        let len = w as usize * h as usize * 4;
+        p.as_raw().get(..len).filter(|_| p.as_raw().len() > len)
+    });
     let mut png = Vec::new();
-    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    match padded {
+        Some(pixels) => image::ImageEncoder::write_image(encoder, pixels, w, h, image::ExtendedColorType::Rgba8),
+        None => img.write_with_encoder(encoder),
+    }
+    .map_err(err)?;
     stored(png, "image/png", (w, h), None)
 }
 
@@ -529,7 +577,19 @@ pub fn stored(
     }
     let blob = ImageBlob { bytes: bytes.into(), ..ImageBlob::new(mime, Vec::new()) };
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
-    Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None, icc_left_out: false, embedded_profile: None })
+    Ok(RasterImage {
+        key: blob.content_key(),
+        blob,
+        width,
+        height,
+        ppi,
+        clip,
+        note: None,
+        icc_left_out: false,
+        untagged: false,
+        embedded_profile: None,
+        gray: false,
+    })
 }
 
 /// The keyword of the PNG text chunk holding the clipping path of the file a PNG was made from
@@ -671,7 +731,9 @@ pub fn psd_image(file: &PsdSource<'_>) -> Result<RasterImage> {
 /// [`psd_image`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
 fn psd_image_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
     let allowance = file.raster_allowance().min(most);
-    match psd_spot_image_within(file, &cms::active(), allowance) {
+    let spot = psd_spot_image_within(file, &cms::active(), allowance);
+    vectorcraft_doc::cancel::check()?;
+    match spot {
         Ok(Some(img)) => Ok(img),
         Ok(None) => psd_composite_within(file, allowance),
         Err(SpotError::Unavailable(error) | SpotError::Damaged(error)) if !file.is_readable() => Err(err(error)),
@@ -709,7 +771,8 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
     let had_clip = path.is_some();
     let clip = path.filter(|_| blob.separated_clip().is_some());
-    let notes = [(had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
+    let cut_short = psdread::merged_cut_short(file).map_err(|e| SpotError::Unavailable(e.to_string()))?.then_some(psdread::MERGED_CUT_SHORT);
+    let notes = [cut_short, (had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
     let note = notes.into_iter().flatten().collect::<Vec<_>>().join(". ");
     Ok(Some(RasterImage {
         key: blob.content_key(),
@@ -720,7 +783,9 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         clip: clip.map(|p| (p, craft_geom::FillRule::EvenOdd)),
         note: (!note.is_empty()).then_some(note),
         icc_left_out: false,
+        untagged: false,
         embedded_profile: None,
+        gray: false,
     }))
 }
 
@@ -730,8 +795,18 @@ pub fn psd_composite<'a>(file: impl Into<PsdSource<'a>>) -> Result<RasterImage> 
 }
 
 /// [`psd_composite`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
-/// Opaque CMYK whose inks don't fit is read in RGB within [`MAX_RASTER_ALLOC`] at most.
+/// Its note says when the file ends inside the merged image.
 fn psd_composite_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
+    let mut img = psd_merged_within(file, most)?;
+    if psdread::merged_cut_short(file)? {
+        img.note = Some(std::iter::once(psdread::MERGED_CUT_SHORT.to_string()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
+    }
+    Ok(img)
+}
+
+/// [`psd_composite_within`] without a look for the end of the file. Opaque CMYK whose inks don't fit is
+/// read in RGB within [`MAX_RASTER_ALLOC`] at most.
+fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
     let allowance = file.raster_allowance().min(most);
     let ppi = super::ppi::psd_resolution(file);
     if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(file, allowance).map_err(err)? {

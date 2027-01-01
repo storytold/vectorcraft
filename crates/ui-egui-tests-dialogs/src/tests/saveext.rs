@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
 use super::picks::{self, Picker, answer_dialog, answer_replace, cancel_dialog, open_dialogs, replace_asked, scripted};
+use crate::dialogs::confirm;
 use crate::{Services, VectorcraftApp, io};
 
 include!("../../../ui-egui/src/tests/support/tests/saveext.rs");
@@ -127,6 +128,103 @@ fn a_name_given_its_extension_asks_before_replacing_a_file_there() {
     assert!(!app.any_dialog_open());
     assert_ne!(std::fs::read(&card).unwrap(), b"the old card", "OK replaces it");
     assert_eq!(app.session.active().unwrap().path.as_deref(), Some(path.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two documents with files of their own, the first one (`own`) in front, for a Save As to the second one's file
+/// → (the app, its save panel, the folder, the second one's file).
+fn beside_another_open(tag: &str) -> (VectorcraftApp, Picker, PathBuf, String) {
+    let (mut app, picker, dir) = on_disk(tag);
+    app.run("file.saveAs", json!({"path": in_dir(&dir, "own.vectorcraft")})).unwrap();
+    let other = in_dir(&dir, "other.vectorcraft");
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    app.run("file.saveAs", json!({"path": other})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    (app, picker, dir, other)
+}
+
+/// The files of the open documents.
+fn files(app: &VectorcraftApp) -> Vec<Option<String>> {
+    app.session.documents().iter().map(|st| st.path.clone()).collect()
+}
+
+/// Save As to the file of another open document writes nothing and says that the file is open. The question's button
+/// opens the save panel again in that folder, and the name picked there is written. Cancel leaves everything as it was.
+#[test]
+fn save_as_to_the_file_of_another_open_document_asks_for_another_name() {
+    let (mut app, picker, dir, other) = beside_another_open("open-elsewhere");
+    let before = std::fs::read(&other).unwrap();
+    let was = files(&app);
+    for ok in [false, true] {
+        save_with(&mut app, &picker, "file.saveAs", json!({"format": "vectorcraft", "options": {"compress": false}}), (&other, None));
+        let (message, _, _) = confirm::open_question(&app).expect("the question is open");
+        assert!(message.contains("other.vectorcraft"), "{message}");
+        let panels = picker.requests().len();
+        answer_top(&mut app, &[], ok);
+        poll(&mut app);
+        assert!(!app.any_dialog_open());
+        assert_eq!(picker.requests().len(), panels + usize::from(ok), "the button opens the save panel, Cancel does not");
+        assert_eq!((std::fs::read(&other).unwrap(), files(&app)), (before.clone(), was.clone()));
+    }
+    assert_eq!(suggested_name(&picker).as_deref(), Some("own.vectorcraft"));
+    assert_eq!(panel_folder(&picker).as_deref(), Some(dir.as_path()));
+    let new = in_dir(&dir, "new.vectorcraft");
+    picker.answer_saved(&new, None);
+    poll(&mut app);
+    assert_eq!(files(&app), [Some(new), Some(other)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name typed without its extension that names the file of another open document is refused before the question whether to
+/// replace that file.
+#[test]
+fn a_name_given_its_extension_that_another_open_document_has_asks_for_another_name() {
+    let (mut app, picker, dir, _other) = beside_another_open("open-elsewhere-bare");
+    save_with(&mut app, &picker, "file.saveAs", json!({}), (&in_dir(&dir, "other"), None));
+    assert!(replace_asked(&app).is_none());
+    assert!(confirm::open_question(&app).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client's Save As to the file of another open document fails with the reason, and no question stays open.
+#[test]
+fn a_clients_save_as_to_the_file_of_another_open_document_fails() {
+    let (mut app, _picker, dir, other) = beside_another_open("open-elsewhere-client");
+    let (before, was) = (std::fs::read(&other).unwrap(), files(&app));
+    // As the control channel runs a client's request.
+    app.ui.answering_control = true;
+    let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": other}}));
+    app.ui.answering_control = false;
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].to_string().contains("open in another document"), "{r}");
+    assert!(!app.any_dialog_open());
+    assert_eq!((std::fs::read(&other).unwrap(), files(&app)), (before, was));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file that the Save As of one document is still writing is not saved to from another document meanwhile.
+#[test]
+fn save_as_to_a_file_that_another_document_is_being_saved_to_asks_for_another_name() {
+    let (mut app, _picker, dir) = on_disk("saving-elsewhere");
+    app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    crate::testing::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+    app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+    let path = in_dir(&dir, "same.vectorcraft");
+    assert_eq!(app.run("file.saveAs", json!({"path": path})).unwrap()["background"], true);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(files(&app), [None, None], "the first save has not ended");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    assert!(confirm::open_question(&app).is_some());
+    answer_top(&mut app, &[], false);
+    let refused = app.run("document.save", json!({"path": path})).unwrap_err();
+    assert!(refused.contains("open in another document"), "{refused}");
+    let step = json!({"command": "document.save", "params": {"path": path}});
+    let refused = app.run("command.batch", json!({"commands": [step]})).unwrap_err();
+    assert!(refused.contains("open in another document"), "a step of a batch: {refused}");
+    // File › Open waits for the save and brings the document to the front.
+    io::open_path(&mut app, &path).unwrap();
+    assert_eq!((app.session.active_index(), app.session.documents().len()), (Some(1), 2));
+    assert_eq!(files(&app), [None, Some(path)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

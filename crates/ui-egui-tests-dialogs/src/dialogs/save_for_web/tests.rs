@@ -613,12 +613,28 @@ fn the_web_downloads_and_has_no_browser_preview() {
 fn preview_in_browser_opens_the_page() {
     let dir = vectorcraft_testkit::temp_dir("sfw-browser");
     let (mut app, _) = app(&dir, false);
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = "project.v2".into();
     let r = app.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap();
     let page = r["path"].as_str().unwrap().to_string();
-    assert!(page.ends_with("/Untitled-1.html"));
-    assert!(std::fs::read_to_string(&page).unwrap().contains("images/Untitled-1.jpg"));
+    assert!(page.ends_with("/project.v2.html"));
+    assert!(std::fs::read_to_string(&page).unwrap().contains("images/project.v2.jpg"));
     let urls = opened(&mut app);
-    assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("Untitled-1.html")), "{urls:?}");
+    assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("project.v2.html")), "{urls:?}");
+}
+
+/// The page and the images of a document whose title is longer than a file name can be are written
+/// under a shorter name, which an unnamed slice's number still follows.
+#[test]
+fn preview_in_browser_shortens_a_long_title() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-browser-long");
+    let (mut app, _) = app(&dir, false);
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = format!("project.{}", "a".repeat(250));
+    let short = format!("project.{}", "a".repeat(192));
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+    let r = app.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap();
+    let page = std::path::Path::new(r["path"].as_str().unwrap());
+    assert_eq!(page.file_name().unwrap().to_string_lossy(), format!("{short}.html"));
+    assert!(page.with_file_name("images").join(format!("{short}_01.jpg")).is_file(), "{r}");
 }
 
 /// Each preview has its own folder: a second one, from another app or the same one, leaves the
@@ -787,6 +803,31 @@ fn web_exports_resume_the_retained_companion_after_a_commit_collision() {
             }
         }
     }
+}
+
+/// A page that another program creates after the dialog's save panel closed was not approved in it: the export asks,
+/// and Cancel keeps that page.
+#[test]
+fn the_hosted_web_dialog_asks_about_a_page_created_after_its_save_panel_closed() {
+    let dir = vectorcraft_testkit::TempDir::new("web-hosted-late-page");
+    let (mut app, _) = app(&dir, false);
+    let picker = crate::tests::picks::scripted_unasked(&mut app);
+    let ctx = app.ui_ctx().clone().unwrap();
+    let page = dir.join("Untitled-1.html");
+    std::fs::write(&page, b"late page").unwrap();
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "html", json!(true));
+    let id = id(&app);
+    host(&app).with(|h| h.confirm_by_id(&ctx, id));
+    settle(&mut app);
+    picker.answer_saved(&page.to_string_lossy(), None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    settle(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).unwrap().iter().map(std::path::Path::new).eq([page.as_path()]));
+    crate::tests::picks::answer_replace(&mut app, false);
+    settle(&mut app);
+    assert_eq!(std::fs::read(&page).unwrap(), b"late page");
 }
 
 /// Only a native save-panel answer exempts the selected page; setting path alone grants no approval.

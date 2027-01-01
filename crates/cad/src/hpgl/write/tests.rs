@@ -29,6 +29,19 @@ fn filled(d: &mut Document, p: PathData, c: Color) -> Node {
     Node::path(d.alloc_id(), p, Appearance::basic(Paint::solid(c), Paint::None, 1.0))
 }
 
+fn placed_image(d: &mut Document) -> Node {
+    let image = vectorcraft_doc::ImageObject {
+        key: "raster-1".into(),
+        width: 4,
+        height: 2,
+        xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+}
+
 /// The pieces made to see whether a brushed stroke draws come off what the plot may look at. A stroke
 /// with more of them counts as drawing, so its blur is reported.
 #[test]
@@ -293,35 +306,11 @@ fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
             },
             true,
         ),
-        (
-            "image",
-            |d| {
-                let image = vectorcraft_doc::ImageObject {
-                    key: "raster-1".into(),
-                    width: 4,
-                    height: 2,
-                    xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
-                    link: None,
-                    placement: Default::default(),
-                    pixels: None,
-                };
-                Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
-            },
-            true,
-        ),
+        ("image", placed_image, true),
         (
             "image with Crop Marks",
             |d| {
-                let image = vectorcraft_doc::ImageObject {
-                    key: "raster-1".into(),
-                    width: 4,
-                    height: 2,
-                    xf: Affine::translate((10.0, 20.0)) * Affine::scale(5.0),
-                    link: None,
-                    placement: Default::default(),
-                    pixels: None,
-                };
-                let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+                let mut n = placed_image(d);
                 n.appearance.effects.push(vectorcraft_doc::Effect { id: "cropMarks".into(), params: serde_json::json!({}), visible: true });
                 n
             },
@@ -542,7 +531,880 @@ fn hidden_and_non_printing_art_is_left_out() {
     let art = stroked(&mut d, rect(50.0, 10.0, 60.0, 20.0), Color::BLACK);
     layer.children_mut().unwrap().push(Arc::new(art));
     d.layers.push(Arc::new(layer));
-    assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
+    let out = plot(&d, &opts(&d));
+    assert_eq!(text(&out), "IN;PU;SP0;");
+    assert_eq!((out.empty, out.left_out), (true, LeftOut { off: false, hidden: true, unpainted: true }));
+}
+
+/// A plot says whether it draws lines, and why art of the document is not in it. Art on another
+/// artboard is only reported by a plot without lines, and a clipping path without paint not at all.
+#[test]
+fn a_plot_tells_why_art_is_left_out() {
+    fn hidden(d: &mut Document) -> Node {
+        let mut n = stroked(d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+        n.visible = false;
+        n
+    }
+    fn bare(d: &mut Document, r: PathData) -> Node {
+        Node::path(d.alloc_id(), r, Appearance::basic(Paint::None, Paint::None, 1.0))
+    }
+    fn on(d: &mut Document) -> Node {
+        stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK)
+    }
+    fn off(d: &mut Document) -> Node {
+        stroked(d, rect(300.0, 10.0, 360.0, 40.0), Color::BLACK)
+    }
+    fn group(d: &mut Document, members: Vec<Node>, clip: bool) -> Node {
+        Node::new(d.alloc_id(), NodeKind::Group { children: members.into_iter().map(Arc::new).collect(), clip })
+    }
+    let none = LeftOut::default();
+    let second = Rect::new(280.0, 0.0, 480.0, 100.0);
+    /// What is drawn, the art, whether there is a second artboard, whether the plot is empty, and why.
+    type Case = (&'static str, fn(&mut Document) -> Vec<Node>, bool, bool, LeftOut);
+    let cases: [Case; _] = [
+        ("art on the artboard", |d| vec![on(d)], false, false, none),
+        ("no art", |_| vec![], false, true, none),
+        ("art off the artboard", |d| vec![off(d)], false, true, LeftOut { off: true, ..none }),
+        ("art on and off it", |d| vec![on(d), off(d)], false, false, LeftOut { off: true, ..none }),
+        (
+            "a symbol without paint off the artboard",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+                vec![on(d), Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            },
+            false,
+            false,
+            none,
+        ),
+        (
+            "a stained instance of a symbol without paint off the artboard",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+                let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                vec![on(d), stained]
+            },
+            false,
+            false,
+            none,
+        ),
+        (
+            "a symbol whose root is hidden off the artboard",
+            |d| {
+                let mut art = off(d);
+                art.visible = false;
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+                vec![on(d), Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "an instance off the artboard that paints a symbol without paint, beside one that does not",
+            |d| {
+                let art = Arc::new(bare(d, rect(300.0, 10.0, 360.0, 40.0)));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "s".into(), art });
+                let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                let mut painted = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+                let stroke = Some(Paint::solid(Color::BLACK));
+                painted.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+                vec![on(d), group(d, vec![plain, painted], false)]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "a member off it",
+            |d| {
+                let members = vec![on(d), off(d)];
+                vec![group(d, members, false)]
+            },
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        ("art on another artboard", |d| vec![on(d), off(d)], true, false, none),
+        (
+            "a filled path whose closing segment crosses another artboard",
+            |d| {
+                let mut bp = BezPath::new();
+                bp.move_to((270.0, 50.0));
+                bp.line_to((270.0, -10.0));
+                bp.line_to((490.0, -10.0));
+                bp.line_to((490.0, 50.0));
+                vec![on(d), filled(d, PathData::from_bezpath(&bp), Color::BLACK)]
+            },
+            true,
+            false,
+            none,
+        ),
+        (
+            "a frame around another artboard",
+            |d| vec![on(d), stroked(d, rect(270.0, -10.0, 490.0, 110.0), Color::BLACK)],
+            true,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "a compound frame around another artboard",
+            |d| {
+                let outer = stroked(d, rect(260.0, -20.0, 500.0, 120.0), Color::BLACK);
+                let inner = stroked(d, rect(270.0, -10.0, 490.0, 110.0), Color::BLACK);
+                let look = outer.appearance.clone();
+                let mut frame =
+                    Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: FillRule::EvenOdd });
+                frame.appearance = look;
+                vec![on(d), frame]
+            },
+            true,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        ("only art on another artboard", |d| vec![off(d)], true, true, LeftOut { off: true, ..none }),
+        (
+            "a frame around the artboard",
+            |d| vec![stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)],
+            false,
+            true,
+            LeftOut { off: true, ..none },
+        ),
+        ("hidden art", |d| vec![hidden(d)], false, true, LeftOut { hidden: true, ..none }),
+        (
+            "a hidden image",
+            |d| {
+                let mut image = placed_image(d);
+                image.visible = false;
+                vec![image]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "art on the artboard and a frame around it",
+            |d| vec![on(d), stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)],
+            false,
+            false,
+            LeftOut { off: true, ..none },
+        ),
+        (
+            "a frame that a clipping mask hides",
+            |d| {
+                let members = vec![bare(d, rect(50.0, 20.0, 80.0, 60.0)), stroked(d, rect(-50.0, -50.0, 250.0, 150.0), Color::BLACK)];
+                vec![group(d, members, true)]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "a path without paint in a group with a hidden fill",
+            |d| {
+                let path = bare(d, rect(10.0, 10.0, 20.0, 20.0));
+                let mut g = group(d, vec![path], false);
+                let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+                if let Some(AppearanceItem::Fill(f)) = look.items.first_mut() {
+                    f.visible = false;
+                }
+                g.appearance = look.into();
+                vec![g]
+            },
+            false,
+            true,
+            LeftOut { unpainted: true, ..none },
+        ),
+        (
+            "an empty hidden group",
+            |d| {
+                let mut empty = group(d, vec![], false);
+                empty.visible = false;
+                vec![on(d), empty]
+            },
+            false,
+            false,
+            none,
+        ),
+        ("a path without paint", |d| vec![bare(d, rect(10.0, 10.0, 20.0, 20.0))], false, true, LeftOut { unpainted: true, ..none }),
+        ("a point without paint", |d| vec![on(d), bare(d, line((10.0, 10.0), (10.0, 10.0)))], false, false, none),
+        (
+            "a path that only moves between two points",
+            |d| {
+                let mut bp = BezPath::new();
+                bp.move_to((10.0, 10.0));
+                bp.move_to((20.0, 20.0));
+                vec![bare(d, PathData::from_bezpath(&bp))]
+            },
+            false,
+            true,
+            none,
+        ),
+        (
+            "a clipping path without paint",
+            |d| {
+                let members = vec![bare(d, rect(0.0, 0.0, 30.0, 30.0)), on(d), off(d)];
+                vec![group(d, members, true)]
+            },
+            false,
+            false,
+            none,
+        ),
+    ];
+    for (what, nodes, two, empty, left_out) in cases {
+        let mut d = doc_with(nodes);
+        if two {
+            let board = vectorcraft_doc::Artboard { id: 2, rect: second, ..d.artboards[0].clone() };
+            d.artboards.push(board);
+        }
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (empty, left_out), "{what}: {}", text(&out));
+    }
+}
+
+/// A clipped layer or group counts as one object. The mask's bounds determine whether it is off the artboard.
+#[test]
+fn art_under_the_clipping_mask_of_a_layer_is_left_out_as_one_object() {
+    fn clipped(d: &mut Document, layer: bool, mask: Node, art: Node) -> Node {
+        let mut holder = if layer { Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+        holder.children_mut().unwrap().extend([Arc::new(mask), Arc::new(art)]);
+        holder.set_clips(true);
+        holder
+    }
+
+    #[derive(Debug)]
+    enum Mask {
+        Bare,
+        GroupedStroke,
+        Stroked,
+    }
+    #[derive(Debug)]
+    enum Layout {
+        BesidePlot,
+        OnSecondBesidePlot,
+        OnlyOnSecond,
+        UnderOnBoardMask,
+    }
+    use Layout::{BesidePlot, OnSecondBesidePlot, OnlyOnSecond, UnderOnBoardMask};
+    use Mask::{Bare, GroupedStroke, Stroked};
+
+    let none = LeftOut::default();
+    let off = LeftOut { off: true, ..none };
+    let unpainted = LeftOut { unpainted: true, ..none };
+    // Each row gives the mask's left edge, its paint, whether the clipped art is painted, the layout,
+    // whether the plot is empty, and what it leaves out. The clipped art is off the first artboard.
+    let cases = [
+        (300.0, Bare, true, BesidePlot, false, off),
+        (300.0, Bare, true, OnSecondBesidePlot, false, none),
+        (300.0, Bare, true, OnlyOnSecond, true, off),
+        (300.0, Bare, true, UnderOnBoardMask, true, none),
+        (300.0, Bare, false, BesidePlot, false, unpainted),
+        (300.0, GroupedStroke, true, BesidePlot, false, off),
+        (300.0, GroupedStroke, false, BesidePlot, false, unpainted),
+        (300.0, Stroked, false, BesidePlot, false, LeftOut { unpainted: true, ..off }),
+        (100.0, Bare, true, BesidePlot, false, none),
+    ];
+    for (left, mask, painted, layout, empty, left_out) in cases {
+        for layer in [true, false] {
+            let mut d = doc_with(|d| {
+                let area = rect(left, 0.0, 400.0, 100.0);
+                let clip = match mask {
+                    Bare => Node::path(d.alloc_id(), area, Appearance::default()),
+                    GroupedStroke => {
+                        let member = Arc::new(stroked(d, area, Color::BLACK));
+                        Node::group(d.alloc_id(), vec![member])
+                    }
+                    Stroked => stroked(d, area, Color::BLACK),
+                };
+                let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                let art = Node::path(d.alloc_id(), rect(310.0, 10.0, 360.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0));
+                let holder = clipped(d, layer, clip, art);
+                let on_board = rect(10.0, 10.0, 60.0, 40.0);
+                match layout {
+                    BesidePlot | OnSecondBesidePlot => vec![stroked(d, on_board, Color::BLACK), holder],
+                    OnlyOnSecond => vec![holder],
+                    UnderOnBoardMask => {
+                        let outer = Node::path(d.alloc_id(), on_board, Appearance::default());
+                        vec![clipped(d, true, outer, holder)]
+                    }
+                }
+            });
+            if matches!(layout, OnSecondBesidePlot | OnlyOnSecond) {
+                let board = vectorcraft_doc::Artboard { id: 2, rect: Rect::new(280.0, 0.0, 480.0, 100.0), ..d.artboards[0].clone() };
+                d.artboards.push(board);
+            }
+            let out = plot(&d, &opts(&d));
+            assert_eq!(
+                (out.empty, out.left_out),
+                (empty, left_out),
+                "mask {mask:?} from {left}, painted {painted}, layout {layout:?}, layer {layer}"
+            );
+        }
+    }
+}
+
+/// Blur on an unpainted clipping mask leaves the art under it unpainted.
+#[test]
+fn blur_on_an_unpainted_clipping_mask_does_not_count_as_off_the_artboard() {
+    for layer in [true, false] {
+        let d = doc_with(|d| {
+            let unpainted = || Appearance::basic(Paint::None, Paint::None, 1.0);
+            let mut clip = Node::path(d.alloc_id(), rect(300.0, 0.0, 400.0, 100.0), unpainted());
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            let art = Node::path(d.alloc_id(), rect(310.0, 10.0, 360.0, 40.0), unpainted());
+            let mut holder = if layer { Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+            holder.children_mut().unwrap().extend([Arc::new(clip), Arc::new(art)]);
+            holder.set_clips(true);
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), holder]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { unpainted: true, ..LeftOut::default() }), "layer: {layer}");
+    }
+}
+
+/// A live object off the artboard is left out only when the objects it is made from would plot. The
+/// boundary of a Repeater draws nothing, and the steps of a blend can draw where its keys do not.
+#[test]
+fn a_live_object_off_the_artboard_is_left_out_when_its_art_would_plot() {
+    fn key(d: &mut Document, x: f64, stroke: Paint) -> Node {
+        Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0))
+    }
+    fn live(d: &mut Document, kind: NodeKind) -> Node {
+        Node::new(d.alloc_id(), kind)
+    }
+    fn arcs(keys: Vec<Node>) -> Vec<Arc<Node>> {
+        keys.into_iter().map(Arc::new).collect()
+    }
+    let left_out = |make: &dyn Fn(&mut Document) -> Node| {
+        let d = doc_with(|d| vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), make(d)]);
+        let out = plot(&d, &opts(&d));
+        (out.empty, out.left_out)
+    };
+    let off = |off: bool| (false, LeftOut { off, ..LeftOut::default() });
+
+    type Make = fn(&mut Document, Vec<Node>) -> Node;
+    let kinds: [(&str, Make); _] = [
+        ("a blend", |d, keys| blend_of(d, keys, 2)),
+        ("an envelope", envelope),
+        ("an envelope in a blend", |d, keys| {
+            let (first, second) = (envelope(d, keys), key(d, 420.0, Paint::None));
+            blend_of(d, vec![first, second], 2)
+        }),
+        ("a grid repeat", |d, keys| live(d, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(arcs(keys), 5.0, 5.0)))),
+        ("a Repeater in a painted boundary", |d, keys| {
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            live(d, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::repeater(arcs(keys), Arc::new(boundary))))
+        }),
+        ("intertwined objects", |d, keys| live(d, NodeKind::Intertwine { children: arcs(keys) })),
+    ];
+    for (what, make) in kinds {
+        for painted in [true, false] {
+            let stroke = || if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            let found = left_out(&|d| {
+                let keys = vec![key(d, 300.0, stroke()), key(d, 340.0, stroke())];
+                make(d, keys)
+            });
+            assert_eq!(found, off(painted), "{what}, painted: {painted}");
+        }
+    }
+
+    // Neither key plots, but the steps have half the opacity of one and half the stroke of the other.
+    let faded = |d: &mut Document, x: f64| {
+        let (mut clear, thin) = (key(d, x, Paint::solid(Color::BLACK)), rect(x + 40.0, 10.0, x + 70.0, 40.0));
+        clear.opacity = 0.0;
+        let thin = Node::path(d.alloc_id(), thin, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
+        blend_of(d, vec![clear, thin], 1)
+    };
+    let on_board = doc_with(|d| vec![faded(d, 10.0)]);
+    assert!(!plot(&on_board, &opts(&on_board)).empty, "a step between keys that draw nothing");
+    assert_eq!(left_out(&|d| faded(d, 300.0)), off(true), "a blend whose steps alone draw");
+
+    // The copies of a Repeater can take a color from what is behind them in place of a clear paint.
+    for sampled in [true, false] {
+        let found = left_out(&|d| {
+            let clear = key(d, 340.0, Paint::Gradient(Box::new(clear_gradient())));
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(clear)], Arc::new(boundary));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            if sampled {
+                grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+            }
+            live(d, NodeKind::Repeat(spec))
+        });
+        assert_eq!(found, off(sampled), "a Repeater of a clear path, sampled: {sampled}");
+    }
+}
+
+/// A frame of blank intertwined type counts as off the artboard only if its stroke would plot.
+#[test]
+fn a_painted_frame_of_blank_intertwined_type_counts_as_off_the_artboard() {
+    let cases = [
+        ("visible stroke", Paint::solid(Color::BLACK), 1.0, true),
+        ("zero-width stroke", Paint::solid(Color::BLACK), 0.0, false),
+        ("clear gradient", Paint::Gradient(Box::new(clear_gradient())), 1.0, false),
+    ];
+    for (what, paint, width, off) in cases {
+        let d = doc_with(|d| {
+            let mut area = TextObject::point(Point::ZERO, "", CharStyle::default());
+            area.kind = vectorcraft_doc::TextKind::Area { frame: rect(300.0, 10.0, 360.0, 40.0) };
+            area.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, paint, width)));
+            let framed = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+            let intertwined = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(framed)] });
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), intertwined]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { off, ..LeftOut::default() }), "{what}");
+    }
+}
+
+/// A Template Repeater counts as off the artboard only if an area names its painted source.
+#[test]
+fn a_template_repeater_counts_only_sources_named_by_its_areas() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for (name, off) in [("Tile", true), ("Unused", false)] {
+        let d = doc_with(|d| {
+            let mut source = stroked(d, rect(310.0, 10.0, 340.0, 40.0), Color::BLACK);
+            source.name = Some(name.into());
+            let boundary = stroked(d, rect(300.0, 0.0, 400.0, 100.0), Color::BLACK);
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.geometry = RepeaterGeometry::Template;
+            let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+            grid.template = Some(Box::new(RepeaterTemplate::new(vec![area]).unwrap()));
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            vec![stroked(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK), repeat]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out), (false, LeftOut { off, ..LeftOut::default() }), "source: {name}");
+    }
+}
+
+/// The search for art that is left out copies symbol art only within its limit. An instance past the limit
+/// counts as drawing nothing. The objects of a symbol's art are counted once.
+#[test]
+fn the_search_for_left_out_art_copies_symbol_art_within_a_limit() {
+    let bare = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+    let d = symbol_doc(bare, |n| {
+        let stroke = Some(Paint::solid(Color::BLACK));
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+    });
+    let instance = &d.layers[0].children().unwrap()[0];
+    let copies = left_out::SeenSymbols::new(1);
+    let draws = || left_out::draws(&d, &Default::default(), instance, 0, &copies);
+    assert!(draws(), "the instance paints the path of its symbol");
+    assert_eq!(copies.left.get(), 0);
+    assert!(!draws(), "nothing more is copied");
+
+    copies.left.set(1);
+    let counted = copies.sizes.borrow_mut().insert(d.symbols[0].name.clone(), 2);
+    assert_eq!(counted, Some(1), "the first look counted the symbol's art");
+    assert!(!draws(), "the count of the symbol's art is kept");
+    assert_eq!(copies.left.get(), 1, "art that is too large takes nothing");
+}
+
+/// A symbol whose art was cut off by the nesting limit is looked at again where fewer symbols are around
+/// it. A symbol that holds itself draws nothing.
+#[test]
+fn the_search_for_left_out_art_looks_again_at_a_symbol_nested_less_deep() {
+    let instance = |id: u64, symbol: String| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol, xf: Affine::IDENTITY });
+    let drawn = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let mut d = doc_with(|_| vec![]);
+    let mut add = |name: String, art: Node| d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(art) });
+    add("s0".into(), drawn);
+    for i in 1..=8 {
+        add(format!("s{i}"), instance(900 + i, format!("s{}", i - 1)));
+    }
+    add("itself".into(), Node::group(NodeId(920), vec![Arc::new(instance(921, "itself".into()))]));
+
+    // `s8` puts eight symbols around the instance of `s0`, and `s1` puts one around it.
+    for (symbols, expected) in [(&["s8"][..], false), (&["s1"], true), (&["s8", "s1"], true), (&["s1", "s8"], true), (&["itself"], false)] {
+        let members = symbols.iter().zip(930..).map(|(s, id)| Arc::new(instance(id, s.to_string()))).collect();
+        let group = Node::group(NodeId(929), members);
+        let seen = left_out::SeenSymbols::new(0);
+        assert_eq!(left_out::draws(&d, &Default::default(), &group, 0, &seen), expected, "{symbols:?}");
+    }
+
+    // One search keeps what it found for the objects after it.
+    let seen = left_out::SeenSymbols::new(0);
+    for (symbol, expected) in [("s8", false), ("s1", true), ("s8", false), ("s1", true)] {
+        let n = instance(930, symbol.to_string());
+        assert_eq!(left_out::draws(&d, &Default::default(), &n, 0, &seen), expected, "{symbol} after others");
+    }
+}
+
+/// The search for art that is left out looks at the art of a symbol once for all plain instances of it,
+/// whether it draws or not: symbols that trade their art after the first look keep what it found.
+#[test]
+fn the_search_for_left_out_art_looks_once_at_a_symbol_of_many_instances() {
+    let path = |stroke: Paint| Arc::new(Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, stroke, 1.0)));
+    let (drawn, bare) = (path(Paint::solid(Color::BLACK)), path(Paint::None));
+    let instance = |symbol: &str| Node::new(NodeId(930), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let with_art = |first: &Arc<Node>, second: &Arc<Node>| {
+        let mut d = doc_with(|_| vec![]);
+        for (name, art) in [("first", first), ("second", second)] {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::clone(art) });
+        }
+        d
+    };
+    let found =
+        |d: &Document, seen: &left_out::SeenSymbols| ["first", "second"].map(|s| left_out::draws(d, &Default::default(), &instance(s), 0, seen));
+    let (before, after) = (with_art(&drawn, &bare), with_art(&bare, &drawn));
+    let seen = left_out::SeenSymbols::new(0);
+    assert_eq!(found(&before, &seen), [true, false]);
+    assert_eq!(found(&after, &seen), [true, false], "the art is not looked at again");
+    assert_eq!(found(&after, &left_out::SeenSymbols::new(0)), [false, true], "another search looks at it");
+}
+
+/// A symbol that holds an instance with changes of its own is looked at again when more is left to copy
+/// than at the look that left that instance out, and not when as much is left.
+#[test]
+fn the_search_for_left_out_art_looks_again_when_more_is_left_to_copy() {
+    let bare = Node::path(NodeId(900), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+    let mut d = symbol_doc(bare, |n| {
+        let stroke = Some(Paint::solid(Color::BLACK));
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke, ..Default::default() });
+    });
+    let changed = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "outer".into(), art: changed });
+    let outer = Node::new(NodeId(930), NodeKind::SymbolInstance { symbol: "outer".into(), xf: Affine::IDENTITY });
+    let seen = left_out::SeenSymbols::new(0);
+    let draws = || left_out::draws(&d, &Default::default(), &outer, 0, &seen);
+    assert_eq!([draws(), draws()], [false, false], "nothing is left to copy");
+    seen.left.set(1);
+    assert!(draws(), "the changed instance paints the path of its symbol");
+    assert_eq!(seen.left.get(), 0);
+    assert!(draws(), "what the look found is kept");
+}
+
+/// What moves the line of [`placed_past_box`] out of the box of its file.
+#[derive(Clone, Copy, PartialEq)]
+enum Moved {
+    /// Nothing: it is drawn there.
+    Drawn,
+    /// A Transform effect on it.
+    Effect,
+    /// A Transform effect on it in a symbol of the file.
+    SymbolEffect,
+}
+
+/// A file placed with its 10 pt box at `x`, 40, with a line from 60 to 90 pt right of the left side of the
+/// box, at half its height.
+fn placed_past_box(d: &mut Document, key: &str, x: f64, moved: Moved) -> Node {
+    let mut file = Document::new(10.0, 10.0);
+    let from = if moved == Moved::Drawn { 60.0 } else { 0.0 };
+    let mut art = stroked(&mut file, line((from, 5.0), (from + 30.0, 5.0)), Color::BLACK);
+    if moved != Moved::Drawn {
+        let params = serde_json::json!({"moveH": 60.0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    }
+    if moved == Moved::SymbolEffect {
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "moved".into(), art: Arc::new(art) });
+        art = Node::new(file.alloc_id(), NodeKind::SymbolInstance { symbol: "moved".into(), xf: Affine::IDENTITY });
+    }
+    place_in_box(d, key, x, file, vec![art])
+}
+
+/// `file`, which draws `art`, placed with its 10 pt box at `x`, 40.
+fn place_in_box(d: &mut Document, key: &str, x: f64, file: Document, art: Vec<Node>) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/past.vectorcraft"),
+        key: format!("hpgl-past-{key}"),
+        bounding: true,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::translate((x, 40.0)),
+        placement: Default::default(),
+    };
+    let art = Node::group(NodeId(0), art.into_iter().map(Arc::new).collect());
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", vec![]);
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+    d.images.insert(p.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// A file placed with its 10 pt box at `x`, 40, with `count` lines from 60 to 90 pt right of the left side of
+/// the box.
+fn placed_lines(d: &mut Document, key: &str, x: f64, count: usize) -> Node {
+    let mut file = Document::new(10.0, 10.0);
+    let art = (0..count).map(|_| stroked(&mut file, line((60.0, 5.0), (90.0, 5.0)), Color::BLACK)).collect();
+    place_in_box(d, key, x, file, art)
+}
+
+/// Puts an object into another one.
+type Holder = fn(&mut Document, Node) -> Node;
+
+fn in_group(d: &mut Document, n: Node) -> Node {
+    Node::group(d.alloc_id(), vec![Arc::new(n)])
+}
+
+fn in_symbol(d: &mut Document, n: Node) -> Node {
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "holder".into(), art: Arc::new(n) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
+}
+
+fn in_intertwine(d: &mut Document, n: Node) -> Node {
+    Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(n)] })
+}
+
+/// What can hold a placed file with too many objects.
+const HOLDERS: [(&str, Holder); 4] = [("direct", |_, n| n), ("group", in_group), ("symbol", in_symbol), ("intertwine", in_intertwine)];
+
+/// A placed file with too many objects gives a warning, with its box off the plot or on it, and leaves
+/// the objects that live art and placed files may make to the other files.
+#[test]
+fn a_placed_file_with_too_many_objects_leaves_the_others_in_the_plot() {
+    let alone = doc_with(|d| vec![placed_lines(d, "on by itself", -35.0, 600)]);
+    let want = plot(&alone, &opts(&alone));
+    for (holder_name, holder) in HOLDERS {
+        for x in [-35.0, 20.0] {
+            let case = format!("{holder_name}, box at {x}");
+            let d = doc_with(|d| {
+                let large = placed_lines(d, "too many", x, 1_100);
+                let large = holder(d, large);
+                vec![placed_lines(d, "first off", -535.0, 600), large, placed_lines(d, "second off", -535.0, 600), placed_lines(d, "on", -35.0, 600)]
+            });
+            let out = plot(&d, &opts(&d));
+            let warned = |out: &HpglOutput| [LIVE_LEFT_OUT, FILES_LEFT_OUT].map(|limit| out.warnings.iter().any(|w| w == limit));
+            assert_eq!([warned(&out), warned(&want)], [[false, true], [false, false]], "{case}");
+            assert_eq!(text(&out).matches("PD").count(), 600, "{case}");
+            assert_eq!(out.bytes, want.bytes, "{case}");
+        }
+    }
+}
+
+/// A placed file whose art is a clip group around a file with too many objects still plots the stroke of
+/// the clipping path.
+#[test]
+fn a_stroked_clipping_path_around_a_placed_file_with_too_many_objects_is_plotted() {
+    let d = doc_with(|d| {
+        let mut file = Document::new(10.0, 10.0);
+        let large = placed_lines(&mut file, "too many", 20.0, 1_100);
+        // Mounting the outer file reads the inner one again, under this name.
+        let NodeKind::PlacedDocument(p) = &large.kind else { panic!("a placed document") };
+        let mounted = vectorcraft_doc::PlacedDocument { key: format!("placed:hpgl-past-frame/{}", p.key), ..(**p).clone() };
+        let read = p.art_read(Some(&file)).0.expect("the inner file");
+        let art = (Document::clone(&read.doc), Node::clone(&read.art), read.frame);
+        vectorcraft_doc::placed_document::prime(&mounted, file.images[&p.key].bytes.clone(), art);
+        let clip = stroked(&mut file, rect(60.0, 5.0, 90.0, 25.0), Color::BLACK);
+        let mut group = Node::group(file.alloc_id(), vec![Arc::new(clip), Arc::new(large)]);
+        group.set_clips(true);
+        vec![place_in_box(d, "frame", -35.0, file, vec![group])]
+    });
+    let out = plot(&d, &opts(&d));
+    assert!(!out.empty, "{}", text(&out));
+    assert!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), "{:?}", out.warnings);
+}
+
+/// A placed file with too many objects gives no warning where no plot would show it: hidden or at 0%
+/// opacity in a visible group, in a symbol without an instance, or in one with only a hidden instance.
+#[test]
+fn a_placed_file_with_too_many_objects_that_is_not_shown_gives_no_warning() {
+    let visible = |d: &mut Document| stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK);
+    let alone = doc_with(|d| vec![visible(d)]);
+    let want = plot(&alone, &opts(&alone));
+    let cases: [(&str, Holder); 4] = [
+        ("hidden in a group", |d, mut n| {
+            n.visible = false;
+            in_group(d, n)
+        }),
+        ("clear in a group", |d, mut n| {
+            n.opacity = 0.0;
+            in_group(d, n)
+        }),
+        ("symbol without an instance", |d, n| {
+            in_symbol(d, n);
+            Node::group(d.alloc_id(), vec![])
+        }),
+        ("hidden instance", |d, n| {
+            let mut n = in_symbol(d, n);
+            n.visible = false;
+            in_group(d, n)
+        }),
+    ];
+    for (case, holder) in cases {
+        let d = doc_with(|d| {
+            let large = placed_lines(d, "not shown", 20.0, 1_100);
+            vec![holder(d, large), visible(d)]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!((&out.bytes, &out.warnings), (&want.bytes, &want.warnings), "{case}");
+    }
+}
+
+/// A placed file with too many objects does not count as art off the artboard, alone or beside art that is
+/// plotted. One that would be plotted there counts.
+#[test]
+fn a_placed_file_with_too_many_objects_is_not_reported_as_off_the_artboard() {
+    for (holder_name, holder) in HOLDERS {
+        for (key, count, off) in [("off, too many", 1_100, false), ("off, few", 2, true)] {
+            for beside in [false, true] {
+                let case = format!("{holder_name}, {key}, beside plotted art: {beside}");
+                let d = doc_with(|d| {
+                    let file = placed_lines(d, key, -535.0, count);
+                    let mut nodes = vec![holder(d, file)];
+                    if beside {
+                        nodes.push(stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK));
+                    }
+                    nodes
+                });
+                let out = plot(&d, &opts(&d));
+                assert_eq!((out.empty, out.left_out), (!beside, LeftOut { off, ..LeftOut::default() }), "{case}");
+                assert_eq!(out.warnings.iter().any(|w| w == FILES_LEFT_OUT), !off, "{case}");
+            }
+        }
+    }
+}
+
+/// A placed file with too many objects, on the region asked for but past the plotter's range, is reported
+/// as not plotted and not as cut off by that range.
+#[test]
+fn a_placed_file_with_too_many_objects_past_the_plotter_range_is_not_cut_off() {
+    let d = doc_with(|d| vec![stroked(d, line((10.0, 20.0), (50.0, 20.0)), Color::BLACK), placed_lines(d, "past range", 650_000.0, 1_100)]);
+    let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+    assert_eq!((out.empty, out.warnings), (false, vec![FILES_LEFT_OUT.to_string()]));
+}
+
+/// A placed file whose art lies past its box on both sides of the artboard, but not on it, counts as art
+/// off the artboard beside art that is plotted.
+#[test]
+fn a_placed_file_with_its_box_and_art_on_two_sides_of_the_artboard_is_left_out() {
+    let mut d = doc_with(|d| vec![stroked(d, line((2.0, 5.0), (8.0, 5.0)), Color::BLACK), placed_past_box(d, "sides", -35.0, Moved::Drawn)]);
+    // The line starts at 25, and the box round what its stroke can paint starts 5 pt before that.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 15.0, 100.0);
+    let out = plot(&d, &opts(&d));
+    assert_eq!((out.empty, out.left_out.off), (false, true), "{}", text(&out));
+}
+
+/// A placed file whose art reaches onto the artboard from a box off it is plotted, also inside other
+/// objects and where an effect in the file moves its art. One with all its art off the artboard is left
+/// out.
+#[test]
+fn a_placed_file_plots_the_art_it_draws_past_its_box() {
+    let alone: Holder = |_, n| n;
+    let cases: [(&str, Moved, Holder); 7] = [
+        ("alone", Moved::Drawn, alone),
+        ("effect", Moved::Effect, alone),
+        ("symbol effect", Moved::SymbolEffect, alone),
+        ("group", Moved::Drawn, in_group),
+        ("intertwine", Moved::Effect, in_intertwine),
+        ("clip", Moved::Drawn, |d, n| {
+            let clip = Node::path(d.alloc_id(), rect(-40.0, 30.0, 100.0, 60.0), Appearance::basic(Paint::None, Paint::None, 1.0));
+            let mut g = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(n)]);
+            g.set_clips(true);
+            g
+        }),
+        ("symbol", Moved::Drawn, in_symbol),
+    ];
+    let plain = doc_with(|d| vec![stroked(d, line((25.0, 45.0), (55.0, 45.0)), Color::BLACK)]);
+    let want = plot(&plain, &opts(&plain));
+    assert!(!want.empty);
+    for (what, moved, holder) in cases {
+        let of = |x: f64| {
+            let d = doc_with(|d| {
+                let n = placed_past_box(d, what, x, moved);
+                vec![holder(d, n)]
+            });
+            plot(&d, &opts(&d))
+        };
+        let out = of(-35.0);
+        assert_eq!((text(&out), out.left_out.off), (text(&want), false), "{what}");
+        if what != "clip" {
+            let out = of(-535.0);
+            assert_eq!((out.empty, out.left_out.off), (true, true), "{what}: all of it off the artboard");
+        }
+    }
+}
+
+fn envelope(d: &mut Document, content: Vec<Node>) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let content = content.into_iter().map(Arc::new).collect();
+    let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
+    Node::new(d.alloc_id(), NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 100.0, editing: false, options, frame: Default::default() })
+}
+
+/// An envelope that distorts appearance bends the outline of each stroke. A plot of it draws the bent
+/// path once, open or closed, also where the envelope is in a symbol or in another envelope.
+#[test]
+fn a_stroke_in_an_envelope_is_its_center_line() {
+    fn art(d: &mut Document) -> Node {
+        let mut square = stroked(d, rect(60.0, 40.0, 90.0, 70.0), Color::BLACK);
+        square.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0).into();
+        let open = stroked(d, line((100.0, 40.0), (130.0, 70.0)), Color::BLACK);
+        envelope(d, vec![square, open])
+    }
+    let alone = doc_with(|d| vec![art(d)]);
+    let nested = doc_with(|d| {
+        let inner = art(d);
+        vec![envelope(d, vec![inner])]
+    });
+    let mut in_symbol = symbol_doc(Node::group(NodeId(900), vec![]), |_| {});
+    let content = art(&mut in_symbol);
+    in_symbol.symbols[0].art = Arc::new(content);
+    for (what, d) in [("alone", alone), ("nested", nested), ("in a symbol", in_symbol)] {
+        let ends: Vec<bool> = polylines_of(&text(&plot(&d, &opts(&d)))).iter().map(|l| l.first() == l.last()).collect();
+        assert_eq!(ends, [true, false], "{what}: the square closes and the line stays open");
+    }
+}
+
+/// The points of each pen-down line of the plot `t`, in the order they are drawn. A `PU` without
+/// coordinates ends a line too, also when a `PD` without coordinates follows it.
+fn polylines_of(t: &str) -> Vec<Vec<(i64, i64)>> {
+    let mut lines: Vec<Vec<(i64, i64)>> = vec![];
+    let mut lifted = false;
+    for i in t.split_terminator(';') {
+        let (op, params) = i.split_at(2);
+        if !matches!(op, "PU" | "PD") {
+            continue;
+        }
+        if params.is_empty() {
+            lifted |= op == "PU";
+            continue;
+        }
+        let after_lift = std::mem::take(&mut lifted);
+        let goes_on = op == "PD" && !after_lift;
+        let numbers: Vec<i64> = params.split(',').map(|v| v.parse().unwrap()).collect();
+        let points = numbers.as_chunks::<2>().0.iter().map(|[x, y]| (*x, *y));
+        match lines.last_mut().filter(|_| goes_on) {
+            Some(line) => line.extend(points),
+            None => lines.push(points.collect()),
+        }
+    }
+    lines
+}
+
+/// The lines that tests read from a plot end where the pen is lifted, with or without a move.
+#[test]
+fn a_lifted_pen_ends_a_line() {
+    assert_eq!(polylines_of("IN;PU;SP1;PU0,0;PD1,1;PD2,2;PU;SP0;"), [vec![(0, 0), (1, 1), (2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD1,1;PU;PD2,2;"), [vec![(0, 0), (1, 1)], vec![(2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD1,1;PU;PD;PD2,2;"), [vec![(0, 0), (1, 1)], vec![(2, 2)]]);
+    assert_eq!(polylines_of("PU0,0;PD;PD1,1;"), [vec![(0, 0), (1, 1)]]);
+}
+
+/// The moves of a long path are split over several `PD` instructions of at most 255 bytes, with the pen
+/// down throughout, so that a reader with a short buffer takes each one whole.
+#[test]
+fn a_long_path_takes_short_instructions() {
+    let points: Vec<Point> = (0..600).map(|i| Point::new(10.0 + f64::from(i) * 0.25, if i % 2 == 0 { 10.0 } else { 90.0 })).collect();
+    let d = doc_with(|d| {
+        let mut bp = BezPath::new();
+        for (i, p) in points.iter().enumerate() {
+            if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+        }
+        vec![stroked(d, PathData::from_bezpath(&bp), Color::BLACK)]
+    });
+    let t = text(&plot(&d, &opts(&d)));
+    let longest = t.split_inclusive(';').map(str::len).max();
+    assert!(longest.is_some_and(|n| n <= 255), "{longest:?}");
+    assert!(t.matches("PD").count() > 1, "{t}");
+    let drawn: Vec<(i64, i64)> = points.iter().map(|p| to_plu(*p, Point::new(0.0, 100.0))).collect();
+    assert_eq!(polylines_of(&t), [drawn]);
 }
 
 /// Hidden and template layers, guides of either kind and placed images draw nothing; an image
@@ -644,6 +1506,34 @@ fn a_gradient_takes_the_average_of_its_stops() {
     let d =
         doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0))]);
     assert_eq!(plot(&d, &opts(&d)).pens, [[128, 0, 128]]);
+}
+
+/// A CMYK document draws a solid color, a gradient's stops, the art of a pattern and the points of a
+/// gradient mesh in the inks they separate into, and the pens have the colors those show.
+#[test]
+fn the_pens_of_a_cmyk_document_have_the_colors_its_inks_show() {
+    let (gray, blue, red, green) = (Color::gray(0.5), Color::rgb8(0, 0, 255), Color::rgb8(255, 0, 0), Color::rgb8(0, 255, 0));
+    let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+    // One color, so that the average is that color's.
+    g.gradient.stops.iter_mut().for_each(|s| s.color = red);
+    let mut d = doc_with(|d| {
+        let mesh = vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| Point::new(150.0 + u * 30.0, 10.0 + v * 30.0), &|_, _| green);
+        let mut with = |x: f64, paint: Paint| Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), Appearance::basic(paint, Paint::None, 1.0));
+        let solid = with(10.0, Paint::solid(gray));
+        let gradient = with(50.0, Paint::Gradient(Box::new(g)));
+        let pattern = with(100.0, vectorcraft_doc::pattern::pattern_paint("tiles"));
+        vec![solid, gradient, pattern, Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
+    });
+    let art = filled(&mut d, rect(0.0, 0.0, 5.0, 5.0), blue);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tiles", vec![Arc::new(art)]));
+    let rgb8 = |c: Color| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        [r, g, b]
+    };
+    let colors = [gray, red, blue, green];
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(rgb8));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_eq!(plot(&d, &opts(&d)).pens, colors.map(|c| rgb8(c.separated())));
 }
 
 /// A white to black gradient with both stops at 0% opacity.
@@ -890,6 +1780,31 @@ fn a_fill_only_path_in_a_type_clip_plots_below_the_clipped_art() {
         vec![group]
     });
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0], [255, 0, 0]]);
+}
+
+/// Two squares that clip by their overlap are plotted with their fill or stroke when they overlap. Apart
+/// they clip to nothing, and neither they nor the clipped line are plotted.
+#[test]
+fn clipping_pieces_apart_are_not_plotted() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    for (fill, stroke, painted) in [(blue.clone(), Paint::None, vec![[0u8, 0, 255], [0, 255, 0]]), (blue, red, vec![[0, 255, 0], [255, 0, 0]])] {
+        for (second, overlap) in [(20.0, true), (60.0, false)] {
+            let d = doc_with(|d| {
+                let look = Appearance::basic(fill.clone(), stroke.clone(), 1.0);
+                let parts = [10.0, second].map(|x| Arc::new(Node::path(d.alloc_id(), rect(x, 10.0, x + 30.0, 40.0), look.clone())));
+                let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+                clip.extras_mut().clip_pieces = true;
+                clip.extras_mut().clip_intersect = true;
+                let clipped = stroked(d, line((0.0, 25.0), (200.0, 25.0)), Color::rgb8(0, 255, 0));
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+                group.set_clips(true);
+                vec![group, stroked(d, line((0.0, 90.0), (200.0, 90.0)), Color::BLACK)]
+            });
+            let mut want = if overlap { painted.clone() } else { vec![] };
+            want.push([0, 0, 0]);
+            assert_eq!(plot(&d, &opts(&d)).pens, want, "second from {second}, stroked: {}", !stroke.is_none());
+        }
+    }
 }
 
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
@@ -1538,6 +2453,257 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
     }
 }
 
+/// An object just off the artboard whose own shadow can fall on it gives the warning about raster
+/// effects, though nothing is plotted and nothing around it has effects: a path, a stroke, a member of
+/// a group, symbol art and a clipping path. One farther off gives none, and neither does a shadow that
+/// a clipping mask cuts.
+#[test]
+fn an_object_s_own_shadow_warns_only_when_it_can_fall_on_the_artboard() {
+    let shadow = |x: f64| vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": x, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    // A line that ends at `x`, left of the artboard, with a shadow 10 pt to the right.
+    let shadowed = |d: &mut Document, x: f64| {
+        let mut n = stroked(d, line((x - 20.0, 50.0), (x, 50.0)), Color::BLACK);
+        n.appearance.effects.push(shadow(10.0));
+        n
+    };
+    // Type in a frame that ends at `x`. The stroke of the frame has a shadow 10 pt to the right.
+    let framed_type = |x: f64| {
+        let mut frame = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        frame.effects.push(shadow(10.0));
+        let mut area = TextObject::point(Point::ZERO, "O", CharStyle { size: 8.0, ..CharStyle::default() });
+        area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x - 40.0, 30.0, x, 60.0)) };
+        area.type_path_paint = Some(Box::new(frame));
+        Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(area)))
+    };
+    // A square right of the artboard with a fill and a stroke. Its fill has a shadow to the left, or its
+    // stroke. It is a clipping path or an object of its own.
+    let square = |fill: bool, clips: bool| {
+        let mut d = doc_with(|d| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
+            let mut n = Node::path(d.alloc_id(), rect(205.0, 0.0, 300.0, 100.0), look);
+            n.appearance.items.iter_mut().filter(|i| i.is_fill() == fill).for_each(|i| i.effects_mut().push(shadow(-20.0)));
+            vec![n]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(clips);
+        d
+    };
+    for (what, d, warned) in [
+        ("a line near the artboard", doc_with(|d| vec![shadowed(d, -8.0)]), true),
+        ("a line whose shadow ends short of it", doc_with(|d| vec![shadowed(d, -18.0)]), false),
+        (
+            "a line whose stroke has the shadow",
+            doc_with(|d| {
+                let mut n = stroked(d, line((-28.0, 50.0), (-8.0, 50.0)), Color::BLACK);
+                n.appearance.stroke_mut().unwrap().effects.push(shadow(10.0));
+                vec![n]
+            }),
+            true,
+        ),
+        (
+            "a line in a group in a group",
+            doc_with(|d| {
+                let inner = Node::group(d.alloc_id(), vec![Arc::new(shadowed(d, -8.0))]);
+                vec![Node::group(d.alloc_id(), vec![Arc::new(inner)])]
+            }),
+            true,
+        ),
+        (
+            "a group with a line near the artboard and a shadow farther off",
+            doc_with(|d| {
+                let near = stroked(d, line((-28.0, 50.0), (-8.0, 50.0)), Color::BLACK);
+                vec![Node::group(d.alloc_id(), vec![Arc::new(near), Arc::new(shadowed(d, -60.0))])]
+            }),
+            false,
+        ),
+        ("symbol art near the artboard", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -8.0), |_| {}), true),
+        ("symbol art farther off", symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -60.0), |_| {}), false),
+        ("symbol art of type whose frame has the shadow", symbol_doc(framed_type(-8.0), |_| {}), true),
+        ("symbol art of type whose frame has the shadow farther off", symbol_doc(framed_type(-160.0), |_| {}), false),
+        (
+            "an instance near the artboard",
+            symbol_doc(shadowed(&mut Document::new(200.0, 100.0), -18.0), |n| n.appearance.effects.push(shadow(10.0))),
+            true,
+        ),
+        ("a square whose fill has a shadow", square(true, false), true),
+        ("a clipping path whose fill has a shadow", square(true, true), false),
+        ("a clipping path whose stroke has a shadow", square(false, true), true),
+        (
+            "a clip group whose clipping path is its top member",
+            doc_with(|d| {
+                let art = stroked(d, line((250.0, 50.0), (400.0, 50.0)), Color::BLACK);
+                let mut clip = stroked(d, rect(205.0, 0.0, 300.0, 100.0), Color::BLACK);
+                clip.appearance.effects.push(shadow(-20.0));
+                clip.set_clipping_path(true);
+                vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(clip)], clip: true })]
+            }),
+            true,
+        ),
+    ] {
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
+        assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
+    }
+}
+
+/// A group or layer with fills and strokes of its own plots the outline of each member once, as a path
+/// with those fills and strokes does: in the color of the top stroke, closed where it has a fill. A
+/// row whose own effect moves its outline is drawn as well.
+#[test]
+fn the_fills_and_strokes_of_a_group_plot_each_outline_once() {
+    let (red, green, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 255, 0), Color::rgb8(0, 0, 255));
+    let mut open = BezPath::new();
+    open.move_to((10.0, 10.0));
+    open.line_to((20.0, 30.0));
+    open.line_to((10.0, 30.0));
+    // The two squares lie on one another, and each is an outline of its own.
+    let paths = [PathData::from_bezpath(&open), rect(40.0, 10.0, 60.0, 30.0), rect(40.0, 10.0, 60.0, 30.0)];
+    let both = Appearance::basic(Paint::solid(blue), Paint::solid(red), 1.0);
+    let mut strokes = Appearance::basic(Paint::None, Paint::solid(red), 3.0);
+    let mut upper = strokes.items.iter().find(|i| !i.is_fill()).unwrap().clone();
+    if let AppearanceItem::Stroke(s) = &mut upper {
+        s.paint = Paint::solid(green);
+        s.width = 1.0;
+    }
+    strokes.items.push(upper);
+    for (look, pen, open_ends) in [(both.clone(), [255, 0, 0], false), (strokes, [0, 255, 0], true)] {
+        let alone = doc_with(|d| paths.iter().map(|p| Node::path(d.alloc_id(), p.clone(), look.clone())).collect());
+        let bare = |d: &mut Document| paths.iter().map(|p| Node::path(d.alloc_id(), p.clone(), Appearance::default())).collect::<Vec<_>>();
+        let grouped = doc_with(|d| {
+            let members = bare(d).into_iter().map(Arc::new).collect();
+            let mut group = Node::group(d.alloc_id(), members);
+            group.appearance = look.clone().into();
+            vec![group]
+        });
+        let mut layered = doc_with(bare);
+        Arc::make_mut(&mut layered.layers[0]).appearance = look.clone().into();
+        for (what, d) in [("paths", alone), ("a group", grouped), ("a layer", layered)] {
+            let out = plot(&d, &opts(&d));
+            let lines = polylines_of(&text(&out));
+            assert_eq!(out.pens, [pen], "{what}");
+            let [first, second, third] = lines.as_slice() else { panic!("{what}: {lines:?}") };
+            assert_eq!(first.first() != first.last(), open_ends, "{what}: {first:?}");
+            assert_eq!(second.first(), second.last(), "{what}");
+            assert_eq!(second, third, "{what}");
+        }
+    }
+
+    let mut mixed = doc_with(|d| {
+        let mut path = paths[0].clone();
+        path.subpaths.extend(paths[1].subpaths.iter().cloned());
+        let member = Node::path(d.alloc_id(), path, Appearance::default());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        group.appearance = both.clone().into();
+        vec![group]
+    });
+    mixed.setup.dont_fill_open_paths = true;
+    let out = plot(&mixed, &opts(&mixed));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens, [[255, 0, 0]]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.iter().filter(|line| line.first() != line.last()).count(), 1, "{lines:?}");
+
+    // A fill and two strokes, the upper of which moves its outline: the lower one draws for the fill.
+    let mut stacked = both.clone();
+    let mut upper = stacked.items.iter().find(|i| !i.is_fill()).unwrap().clone();
+    let params = serde_json::json!({ "moveH": 5.0 });
+    upper.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    stacked.items.push(upper);
+    let mut moved = both.clone();
+    let mut blurred = both;
+    for (look, effect, params) in [
+        (&mut moved, "distort.transform", serde_json::json!({ "moveH": 5.0 })),
+        (&mut blurred, "blur.gaussian", serde_json::json!({ "radius": 2.0 })),
+    ] {
+        let fill = look.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+    }
+    for (look, drawn, warned) in [(stacked, 2, false), (moved, 2, false), (blurred, 1, true)] {
+        let d = doc_with(|d| {
+            let member = Node::path(d.alloc_id(), rect(40.0, 10.0, 60.0, 30.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            group.appearance = look.into();
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(polylines_of(&text(&out)).len(), drawn, "{}", text(&out));
+        assert_eq!(out.warnings.iter().any(|w| w == RASTER_FX), warned, "{:?}", out.warnings);
+    }
+}
+
+/// Round Corners on the upper of two strokes changes the outline of a square member and leaves a line
+/// and a member of two lines as they are: the lower stroke draws the square alone.
+#[test]
+fn an_effect_that_changes_one_member_leaves_the_outlines_of_the_others_drawn_once() {
+    let mut two = line((10.0, 60.0), (90.0, 60.0));
+    two.subpaths.extend(line((10.0, 70.0), (90.0, 70.0)).subpaths);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 1.0);
+    let mut upper = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 255, 0)), 1.0);
+    let params = serde_json::json!({ "radius": 5.0 });
+    upper.stroke_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "stylize.roundCorners".into(), params, visible: true });
+    look.items.extend(upper.items.into_iter().filter(|i| !i.is_fill()));
+    let d = doc_with(|d| {
+        let members = [rect(10.0, 10.0, 40.0, 40.0), line((10.0, 50.0), (90.0, 50.0)), two];
+        let members = members.map(|p| Arc::new(Node::path(d.alloc_id(), p, Appearance::default())));
+        let mut group = Node::group(d.alloc_id(), members.to_vec());
+        group.appearance = look.into();
+        vec![group]
+    });
+    let out = plot(&d, &opts(&d));
+    let lines = polylines_of(&text(&out));
+    assert_eq!(out.pens, [[255, 0, 0], [0, 255, 0]]);
+    // The first pen draws the square, and the second the rounded square and the three lines.
+    assert_eq!(lines.iter().map(|l| l.len() == 2).collect::<Vec<_>>(), [false, false, true, true, true], "{lines:?}");
+}
+
+/// Two equal strokes of a clip group that holds only its clipping path draw the outline of that path once.
+#[test]
+fn equal_strokes_of_a_group_that_holds_only_its_clipping_path_draw_once() {
+    for strokes in [1, 2] {
+        let d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.items.iter().find(|i| !i.is_fill()).unwrap();
+            group.appearance.items.extend(std::iter::repeat_n(stroke.clone(), strokes));
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(polylines_of(&text(&out)).len(), 1, "{strokes} strokes: {}", text(&out));
+    }
+}
+
+/// The comparison of outlines stops after 100 different ones: two equal strokes left after that are both
+/// drawn, with a warning.
+#[test]
+fn the_outline_comparison_limit_warns_when_two_pieces_are_left() {
+    for (count, warned, drawn) in [(102, true, 102), (3, false, 2)] {
+        let d = doc_with(|d| {
+            let member = Node::path(d.alloc_id(), rect(10.0, 10.0, 20.0, 20.0), Appearance::default());
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
+            let stroke = look.items.iter().find(|i| !i.is_fill()).unwrap();
+            // The two matching strokes sit below the moved strokes, which are compared first.
+            for i in 0..count {
+                let mut stroke = stroke.clone();
+                if i >= 2 {
+                    let params = serde_json::json!({ "moveH": i });
+                    stroke.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+                }
+                group.appearance.items.push(stroke);
+            }
+            vec![group]
+        });
+        let out = plot(&d, &opts(&d));
+        assert_eq!(out.warnings.iter().any(|w| w == OUTLINE_WORK), warned, "{count} strokes: {:?}", out.warnings);
+        assert_eq!(polylines_of(&text(&out)).len(), drawn, "{count} strokes");
+    }
+}
+
 /// Measuring the shadows in nested instances that each change their art copies the art of up to 100,000
 /// objects. Past that, the art is measured as the symbols have it.
 #[test]
@@ -1821,6 +2987,199 @@ fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() 
         assert_eq!(!walk.runs.is_empty(), plotted, "clipped from {left}");
         let expected: &[&str] = if plotted { &[vectorcraft_effects::REPEATER_UNDISTORTED] } else { &[] };
         assert_eq!(walk.warnings, expected, "clipped from {left}");
+    }
+}
+
+/// Distorted Repeater of a square of 10 pt in a square boundary of 60 pt, whose copies move by 5 pt.
+fn moved_copies(d: &mut Document) -> Node {
+    let tile = Arc::new(filled(d, rect(0.0, 0.0, 10.0, 10.0), Color::BLACK));
+    let boundary = Arc::new(filled(d, rect(0.0, 0.0, 60.0, 60.0), Color::BLACK));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![tile], boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A Pathfinder group over an instance of the symbol `Copies`, a distorted Repeater ([`moved_copies`]).
+fn group_over_copies() -> Document {
+    let mut d = doc_with(|d| {
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        vec![group]
+    });
+    let art = Arc::new(moved_copies(&mut d));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    d
+}
+
+/// Of the plots of a region with a group that keeps its effects, one with other art and an empty one, only the
+/// first warns of effects that combine the members. The second one warns too when an effect can move art.
+#[test]
+fn a_plot_warns_of_a_kept_group_effect_only_when_its_region_can_show_the_group() {
+    for (moves, warns) in [(false, [true, false, false]), (true, [true, true, false])] {
+        let mut d = group_over_copies();
+        if moves {
+            let group = d.layers[0].children().unwrap()[0].id;
+            let params = serde_json::json!({ "moveH": 5 });
+            let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+            d.node_mut(group).unwrap().appearance.effects.push(effect);
+        }
+        let beside = filled(&mut d, rect(130.0, 10.0, 150.0, 30.0), Color::BLACK);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, beside).unwrap();
+        let regions = [(0.0, 0.0), (120.0, 0.0), (0.0, 200.0)].map(|(x, y)| Rect::new(x, y, x + 80.0, y + 100.0));
+        let plots = vectorcraft_effects::with_repeater_allowance(0, || export_regions(&d, &opts(&d), &regions)).unwrap();
+        let warned: Vec<bool> = plots.iter().map(|out| out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT)).collect();
+        assert_eq!(plots.iter().map(|out| out.empty).collect::<Vec<_>>(), [false, false, true], "moves: {moves}");
+        assert_eq!(warned, warns, "moves: {moves}");
+    }
+}
+
+/// The effects of a member of a blend and of a clipping path count for the object that holds them. Those of a
+/// member of a group and of a clipped member do not, as a plot draws these members as objects of their own.
+#[test]
+fn kept_effects_count_for_a_blend_and_a_clip_group_that_hold_them() {
+    let mut d = Document::new(200.0, 100.0);
+    let plain = filled(&mut d, rect(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+    let member = filled(&mut d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+    let mut combined = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    combined.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let mut group = |members: [&Node; 2], clips: bool| {
+        let mut group = Node::group(d.alloc_id(), members.map(|n| Arc::new(n.clone())).to_vec());
+        group.set_clips(clips);
+        group
+    };
+    let clipped_by_it = group([&combined, &plain], true);
+    let clips_it = group([&plain, &combined], true);
+    let around_it = group([&combined, &plain], false);
+    let blend = blend_of(&mut d, vec![combined, plain], 1);
+    assert_eq!([&blend, &clipped_by_it, &clips_it, &around_it].map(keeps_effects), [true, true, false, false]);
+}
+
+/// A kept effect that moves art counts for the plots of all regions, also deep in a layer. One that combines
+/// the members where they are, and one of a hidden group, do not. A hidden key of a blend counts, as it shows
+/// in the steps.
+#[test]
+fn a_kept_effect_that_moves_art_is_told_from_one_that_combines_it() {
+    let holds = |id: &str, visible: bool, in_blend: bool| {
+        let d = doc_with(|d| {
+            let member = filled(d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+            assert!(keeps_effects(&group), "{id}");
+            group.visible = visible;
+            if in_blend {
+                let key = filled(d, rect(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+                return vec![blend_of(d, vec![group, key], 1)];
+            }
+            vec![Node::group(d.alloc_id(), vec![Arc::new(group)])]
+        });
+        holds_moving_effect(&d.layers, false)
+    };
+    let found = [holds("distort.transform", true, false), holds("pathfinder.add", true, false), holds("distort.transform", false, false)];
+    assert_eq!(found, [true, false, false]);
+    assert_eq!([holds("distort.transform", false, true), holds("pathfinder.add", false, true)], [true, false], "a hidden key");
+}
+
+/// A plot makes nothing of the art in opacity masks, which it leaves out: a group whose effect would move a
+/// distorted Repeater in the mask of a member takes no more work than one with an empty mask.
+#[test]
+fn the_repeater_in_an_opacity_mask_takes_no_work_from_a_plot() {
+    const ROOM: usize = 1_000_000;
+    let plotted = |repeater: bool| {
+        let d = doc_with(|d| {
+            let art = if repeater { moved_copies(d) } else { Node::group(d.alloc_id(), vec![]) };
+            let mut member = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+            member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            let params = serde_json::json!({ "moveV": 5 });
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            vec![group]
+        });
+        let mut left = ROOM;
+        let (out, _) = vectorcraft_doc::live::with_placement_work(&mut left, || (plot(&d, &opts(&d)), 0)).unwrap();
+        assert_warnings(&out, &[MASKS], if repeater { "a Repeater" } else { "an empty mask" });
+        (text(&out), ROOM - left)
+    };
+    let (lines, work) = plotted(false);
+    assert_eq!(polylines_of(&lines).len(), 1, "{lines}");
+    assert_eq!(plotted(true), (lines, work));
+}
+
+/// Masks whose art is made when it is drawn get empty art that hides nothing, in groups, layers and
+/// symbols. A mask of plain paths stays as it is.
+#[test]
+fn masks_with_live_art_are_emptied_for_a_plot() {
+    let masked = |d: &mut Document, art: Node| {
+        let mut n = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
+    let plain = doc_with(|d| {
+        let art = filled(d, rect(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+        vec![masked(d, art)]
+    });
+    assert!(left_out::document_without_made_masks(&plain).is_none());
+
+    let mut live = plain;
+    let copies = moved_copies(&mut live);
+    let member = Arc::new(masked(&mut live, copies.clone()));
+    let group = Node::group(live.alloc_id(), vec![member.clone()]);
+    let layer = live.layers[0].id;
+    live.insert(Some(layer), usize::MAX, group).unwrap();
+    live.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: member });
+    Arc::make_mut(&mut live.layers[0]).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(copies, true)));
+    let out = left_out::document_without_made_masks(&live).unwrap();
+    let mask = |n: &Node| n.extras().mask.as_ref().map(|m| (m.clip, m.art.children().map(Vec::len)));
+    let emptied = Some((false, Some(0)));
+    let shapes = out.layers[0].children().unwrap();
+    assert_eq!(mask(&shapes[0]), Some((true, None)), "a mask of one path");
+    assert_eq!(mask(&shapes[1].children().unwrap()[0]), emptied, "in a group");
+    assert_eq!([mask(&out.layers[0]), mask(&out.symbols[0].art)], [emptied, emptied], "on a layer and in a symbol");
+}
+
+/// A mask of a plain path is emptied when a geometry effect is on the path, its fill or its stroke, and stays
+/// when that effect is hidden.
+#[test]
+fn a_mask_with_a_geometry_effect_on_a_fill_or_stroke_is_emptied_for_a_plot() {
+    for place in ["the object", "the fill", "the stroke"] {
+        for visible in [true, false] {
+            let d = doc_with(|d| {
+                let mut art = filled(d, rect(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+                art.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0).into();
+                let effects = match place {
+                    "the object" => &mut art.appearance.effects,
+                    "the fill" => &mut art.appearance.fill_mut().unwrap().effects,
+                    _ => &mut art.appearance.stroke_mut().unwrap().effects,
+                };
+                effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "copies": 3 }), visible });
+                let mut n = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                vec![n]
+            });
+            let out = left_out::document_without_made_masks(&d);
+            let members = out.as_ref().map(|out| {
+                let n = &out.layers[0].children().unwrap()[0];
+                n.extras().mask.as_ref().unwrap().art.children().map(Vec::len)
+            });
+            assert_eq!(members, visible.then_some(Some(0)), "{place}, visible: {visible}");
+        }
+    }
+}
+
+/// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
+/// instance, than one export may make is plotted without its effect, with a warning.
+#[test]
+fn a_pathfinder_group_over_an_instance_whose_repeater_does_not_fit_warns() {
+    let d = group_over_copies();
+    for (limit, warned) in [(0, true), (vectorcraft_doc::live::MAX_GENERATED, false)] {
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || plot(&d, &opts(&d)));
+        assert!(text(&out).contains("PD"), "room for {limit}: {}", text(&out));
+        let left_out = out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
+        assert_eq!(left_out, warned, "room for {limit}: {:?}", out.warnings);
     }
 }
 

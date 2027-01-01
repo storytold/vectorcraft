@@ -4,12 +4,26 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
 use super::nodes::{drawn_members, item_paints, node_appearances, paints_nothing, shapeless};
 use super::paint::{blurs, filters_paint_silhouette, has_halo, pixel_gradient, sd};
-use super::{AppearanceItem, Arc, CharStyle, GradientKind, Node, NodeKind, Paint, Writer, fmt_num};
+use super::{AppearanceItem, Arc, BlendMode, CharStyle, GradientKind, Node, NodeKind, Paint, Writer, blend_css, fmt_num};
 use vectorcraft_effects::RasterFx;
 
 /// The primitives of an Inner Glow whose color `flood` paints, blurred by `blur` points. `gain`
-/// multiplies the object's alpha into the silhouette that the glow follows ([`Writer::glow_gain`]).
-pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
+/// multiplies the object's alpha into the silhouette that the glow follows ([`Writer::glow_gain`]). The
+/// glow blends with the object with `mode`, as on the canvas.
+pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Option<&str>, mode: BlendMode) -> String {
+    let paint = glow_paint(blur, center, flood, gain);
+    match mode {
+        BlendMode::Normal => format!("{paint}{GLOW_OVER_ART}"),
+        _ => format!("{paint}<feBlend in=\"paint\" in2=\"SourceGraphic\" mode=\"{}\"/>", blend_css(mode)),
+    }
+}
+
+/// The last primitive of an Inner Glow with the Normal blend mode, which puts what [`glow_paint`] made
+/// over the art.
+pub(crate) const GLOW_OVER_ART: &str = r#"<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge>"#;
+
+/// The primitives of [`inner_glow_filter`] that make the glow alone.
+pub(super) fn glow_paint(blur: f64, center: bool, flood: &str, gain: Option<&str>) -> String {
     let (silhouette, alpha) = match gain {
         Some(gain) => (
             format!(
@@ -28,9 +42,7 @@ pub(super) fn inner_glow_filter(blur: f64, center: bool, flood: &str, gain: Opti
             sd(blur)
         )
     };
-    format!(
-        "{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/><feMerge><feMergeNode in=\"SourceGraphic\"/><feMergeNode in=\"paint\"/></feMerge>"
-    )
+    format!("{silhouette}{source}{flood}<feComposite in2=\"glow\" operator=\"in\"/><feComposite in2=\"{alpha}\" operator=\"in\" result=\"paint\"/>")
 }
 
 /// `opacity` as the file has it.
@@ -91,7 +103,8 @@ impl Writer<'_> {
     /// silhouette ([`filters_paint_silhouette`]), as on the canvas, and art that holds a Drop Shadow
     /// or Outer Glow of its own, which keeps the halo. When the least opacity is unknown or too low
     /// for an exact gain, art that holds a Gaussian Blur or Feather uses raw alpha to preserve its
-    /// soft edges.
+    /// soft edges. The glow of an object whose art holds such effects starts at the object's outline
+    /// instead where it has one ([`Writer::silhouette`]).
     pub(super) fn glow_gain(&self, n: &Node, item: Option<&AppearanceItem>, before: &[RasterFx]) -> Option<f64> {
         if matches!(n.kind, NodeKind::Image(_)) || filters_paint_silhouette(before) {
             return None;
@@ -142,7 +155,7 @@ impl Writer<'_> {
                 return 0.0;
             }
             match &n.kind {
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => nodes.extend(drawn_members(&n).into_iter().map(|c| (c, around))),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => nodes.extend(drawn_members(&n).into_iter().rev().map(|c| (c, around))),
                 NodeKind::Path { .. } | NodeKind::Compound { .. } => {}
                 _ if self.draws(&n, &translucent) => return 0.0,
                 _ => {
@@ -163,7 +176,8 @@ impl Writer<'_> {
 
     /// The least written opacity of the fill or stroke `i` of `n`, including its gradient stops, unless
     /// its brush has art of its own, which leaves them out. Returns `None` for transparent paint and zero
-    /// for unknown opacity, as when `search`, for translucent art, finds some in its pattern or brush.
+    /// for unknown opacity, as when `search`, for translucent art, finds some in its pattern or brush. A
+    /// pattern written as one paint counts with the opacity of that paint.
     fn least_item_opacity(&self, n: &Node, i: &AppearanceItem, search: &DrawnSearch) -> Option<f64> {
         let row_opacity = written_opacity(i.opacity());
         if row_opacity <= 0.0 {
@@ -178,8 +192,21 @@ impl Writer<'_> {
         if !own_art && clear_gradient(i.paint()) {
             return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
         }
-        let opacity = if own_art { row_opacity } else { row_opacity * least_stop(i) };
-        let unknown = opacity < 1.0 && (brush.is_some() || !plain) || self.paint_draws(n, i, DrawnPlace::default(), search);
+        let stand_in = if own_art { None } else { self.pattern_stand_in(i.paint(), DrawnPlace::default()) };
+        let (opacity, faint_art) = match stand_in {
+            Some(found) => {
+                let opacity = written_opacity(i.opacity() * found.opacity);
+                if found.paint.is_none() || opacity <= 0.0 {
+                    return vectorcraft_effects::item_paints_without_input(i).then_some(0.0);
+                }
+                (opacity, false)
+            }
+            None => {
+                let opacity = if own_art { row_opacity } else { row_opacity * least_stop(i) };
+                (opacity, self.paint_draws(n, i, DrawnPlace::default(), search))
+            }
+        };
+        let unknown = opacity < 1.0 && (brush.is_some() || !plain) || faint_art;
         Some(if unknown { 0.0 } else { opacity })
     }
 
@@ -201,7 +228,9 @@ impl Writer<'_> {
     /// Is `n` itself, a mask on it, or one of its fills, strokes or characters that paint, not opaque?
     /// The art in `n` and in its patterns and brushes, and the pixels of an image, are left out.
     fn translucent(&self, n: &Node, at: DrawnPlace) -> bool {
-        let faint_style = |st: &CharStyle| faint(&st.fill, 1.0) || (st.has_stroke() && faint(&st.stroke, st.stroke_layer().opacity));
+        // Characters without a fill keep an opacity for it, which paints nothing.
+        let faint_style =
+            |st: &CharStyle| (!st.fill.is_none() && faint(&st.fill, st.fill_opacity)) || (st.has_stroke() && faint(&st.stroke, st.stroke_opacity));
         let faint_item = |i: &AppearanceItem| {
             let paint = if self.draws_brush_art(i, at) { &Paint::None } else { i.paint() };
             item_paints(i) && faint(paint, i.opacity())

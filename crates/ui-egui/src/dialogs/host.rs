@@ -149,7 +149,10 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::missing_links::pump,
         super::find_links::pump,
     );
+    crate::kept_fonts::pump(app, ctx);
+    super::added_fonts::pump(app, ctx);
     super::missing_fonts::open_next(app);
+    super::missing_fonts::follow_notice(app);
     super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
@@ -176,7 +179,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::save_pdf::pump,
         super::flatten::pump,
         super::preset_manager::pump,
-        super::repeater_style::pump,
+        super::repeater_options::pump,
         super::print::pump,
         super::javascript_files::pump,
         super::script_check::pump,
@@ -216,7 +219,6 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::swatch_options::pump,
         super::new_swatch::pump,
         super::brush_options::pump,
-        super::freehand::pump,
         super::brush_delete::pump,
         super::failed_plugins::pump,
         super::brush_replace_art::pump,

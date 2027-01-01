@@ -805,6 +805,12 @@ font-technology	Variable	Варіативні
 	Edit Path	Редагувати контур
 	Mask	Маска
 	Crop Marks	Мітки обрізання
+page-box	Art	Ілюстрація
+page-box	Bleed	Виліт
+page-box	Bounding Box	Обмежувальна рамка
+page-box	Crop	Обрізання
+page-box	Media	Носій
+page-box	Trim	Обрізний формат
 	Crop To	Обрізати до
 	Crystallize Tool	Інструмент «Кристалізація»
 	CSS Properties	Властивості CSS
@@ -9650,7 +9656,7 @@ breakText	Glyphs	Гліфи
 @msg	give a pattern name or select an object painted with a pattern	укажіть ім’я візерунка або виділіть об’єкт, зафарбований візерунком
 @msg	give at least one of clip, invert, disabled, linked	укажіть принаймні одне з: clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	укажіть color, none, swatch або gradient
-@msg	give color, none, swatch, gradient or opacity	укажіть color, none, swatch, gradient або opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	укажіть color, none, swatch, gradient, pattern або opacity
 @msg	give dataBase64	укажіть dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	укажіть at (клацання) або area (контур, намальований навколо перекриттів)
 @msg	give exactly one of `path`, `data` and `dataBase64`	укажіть рівно одне з: `path`, `data`, `dataBase64`

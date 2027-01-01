@@ -32,6 +32,7 @@ use vectorcraft_doc::{
     Burasagari, Composer, HyphenationOptions, JustificationOptions, Justify, KinsokuShoriType, LeadingModel, Mojikumi, NodeKind, ParaDirection,
     ParaStyle, SingleWordJustify,
 };
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
 use super::option_rows;
@@ -158,6 +159,7 @@ pub(crate) fn target_paragraphs(app: &mut VectorcraftApp, p: &mut Value) -> Resu
                 p["end"] = json!(b);
             }
         }
+        p[TYPE_SELECTION] = json!(true);
     } else {
         super::character::target_selected_stories(app, p);
     }
@@ -766,9 +768,11 @@ pub(crate) fn values(app: &VectorcraftApp) -> ParagraphValues {
 
 /// One change of the panel's controls, on the paragraphs the panel acts on.
 fn apply(app: &mut VectorcraftApp, change: &ParagraphChange) {
+    // A length past the largest the command takes stops there.
+    let most = vectorcraft_doc::text::MAX_PARA_DISTANCE;
     let length = |key: &str, v: f32| {
         let mut p = json!({});
-        p[key] = json!(f64::from(v));
+        p[key] = json!(f64::from(v).clamp(-most, most));
         p
     };
     match *change {

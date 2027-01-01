@@ -45,6 +45,9 @@ pub(super) struct Content<'a> {
     /// `reach` before the effects of an earlier part of a split stack spread it: the bounds Radial
     /// Blur's Blur Center is placed in, so the center stays put wherever the stack splits.
     pub(super) object: Rect,
+    /// Measures the box of what the object paints before these effects, without the room in `object`
+    /// that nothing paints ([`effects::PixelSpace::painted`]). `None` stands for `object`.
+    pub(super) painted: &'a dyn Fn() -> Option<Rect>,
     /// Its silhouette: Feather and Inner Glow clip to it (without one, Feather only blurs and
     /// Inner Glow is skipped).
     pub(super) outline: Option<(&'a BezPath, FillRule)>,
@@ -54,8 +57,8 @@ pub(super) struct Content<'a> {
     /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
     /// the pixels it draws there.
     pub(super) loose: bool,
-    /// What Rasterize makes its image over: the object's [`drawn_bounds`] as far as the effects
-    /// before it spread them (`None`: `reach`).
+    /// What Rasterize makes its image over and De-Interlace ends its picture at: the object's
+    /// [`drawn_bounds`] as far as the effects before it spread them (`None`: `reach`).
     pub(super) bounds: Option<Rect>,
     /// Where the image of the Rasterize first in these effects is kept for the effects after a
     /// split ([`Renderer::raster_fx`]), which draw this content more than once.
@@ -420,7 +423,8 @@ pub(crate) struct ShadowEntry {
     pub(super) anchor: craft_geom::Point,
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
-    pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// The blurred, tinted shadow raster.
+    pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// The part of a pixel that the type in the silhouette was put on whole pixels for
     /// ([`crate::Frame::type_phase`]): the raster is made again at another one.
     pub(super) phase: Option<[i64; 2]>,
@@ -867,6 +871,11 @@ pub(super) type Held = (Vec<Weak<Node>>, Vec<Weak<Vec<u8>>>, Weak<Cms>);
 /// was made from ([`Made`]): the least recently drawn go beyond it.
 pub(crate) const FX_RASTER_BUDGET: usize = 512 << 20;
 
+/// [`FX_RASTER_BUDGET`], or less when the limit on generated objects is lowered.
+pub(super) fn fx_raster_budget() -> usize {
+    crate::lru::made_budget(FX_RASTER_BUDGET)
+}
+
 pub(super) fn raster_bytes(pm: &vello_cpu::Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4
 }
@@ -884,19 +893,26 @@ pub(crate) struct FxGeom {
     pub(super) items: Vec<Option<ItemGeom>>,
     /// Painted bounds, measured when object filters need them, and what they were measured with.
     pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
+    /// The path with its fills' and strokes' white image boxes and the inputs that determine them.
+    pub(super) row_images: Option<(PaintedWith, Option<RowImages>)>,
 }
+
+/// An outline with its fill rule ([`FxGeom::row_images`]).
+pub(super) type RowImages = Arc<(BezPath, FillRule)>;
 
 impl FxGeom {
     /// Approximate bytes of the geometry, without the node it was made of.
     pub(super) fn bytes(&self) -> usize {
         let items: usize = self.items.iter().flatten().map(|(path, ..)| size_of::<BezPath>() + crate::lru::path_bytes(path)).sum();
         let carried = self.carried.as_deref().map_or(0, crate::lru::node_bytes);
+        let images = self.row_images.as_ref().and_then(|(_, made)| made.as_ref()).map_or(0, |made| crate::lru::path_bytes(&made.0));
         size_of::<Self>()
             + size_of::<BezPath>()
             + crate::lru::path_bytes(&self.g)
             + self.items.len() * size_of::<Option<ItemGeom>>()
             + items
             + carried
+            + images
     }
 }
 
@@ -905,6 +921,10 @@ impl FxGeom {
 pub(super) struct PaintedWith {
     /// The document's raster resolution, as bits.
     pub(super) ppi: u64,
+    /// Whether dashed lines are drawn as solid lines ([`Frame::stroke`]).
+    ///
+    /// [`Frame::stroke`]: crate::frame::Frame::stroke
+    pub(super) solid_dashes: bool,
     /// For a path with a brushed stroke, what its brush art is made from and shows, as
     /// [`Renderer::brush_area`] compares them: the inputs of its rasters, whether strokes are trimmed
     /// of their lobes, and the revision of the placed files read.

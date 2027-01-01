@@ -18,8 +18,8 @@ const YELLOW: [u8; 3] = [255, 255, 0];
 const CUT: &str = "0 50 m 50 0 l 100 50 l 50 100 l h W n";
 
 /// The graphics states of the page and its groups: /H is 50% opaque, /S takes alpha as shape, /O takes it as
-/// opacity, and /N does not say which.
-const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >>";
+/// opacity, and /N does not say which. /Y multiplies.
+const STATES: &str = "/H << /ca 0.5 >> /S << /AIS true >> /O << /AIS false >> /N << /ca 1 >> /Y << /BM /Multiply >>";
 
 /// A soft mask that is 50% all over the page.
 const FAINT: &str = "0.5 g 0 0 100 100 re f";
@@ -180,6 +180,85 @@ fn an_image_with_a_mask_that_bounds_its_shape_is_a_group_in_a_knockout_group() {
     }
 }
 
+/// With alpha as shape, an opacity of 50% and a soft mask leave half of the art below an object in a knockout
+/// group, white over green, in a clip and in a form too. As opacity, they show the yellow below the group.
+#[test]
+fn opacity_that_is_a_shape_leaves_the_art_of_a_knockout_group_below() {
+    let square = "1 g 10 40 50 20 re f";
+    for (alpha, mixed) in [("/S gs", [128, 192, 128]), ("/O gs", [255, 255, 128])] {
+        for (draw, in_form) in [
+            (format!("q {alpha} /H gs {square} Q"), ""),
+            (format!("q {alpha} /D gs {square} Q"), ""),
+            (format!("q {CUT} {alpha} /H gs {square} Q"), ""),
+            (drawn(&format!("{alpha} /H gs"), "I"), ""),
+            (format!("q {alpha} /H gs /F Do Q"), square),
+        ] {
+            // A soft mask that is opaque on the right half leaves the image as white as the square there.
+            let d = import(&page_and_form(&RGB, Clear::Soft, true, &draw, "/X0 Do", in_form)).unwrap();
+            let image = draw.contains("/I Do");
+            let left = match (image, alpha) {
+                (true, "/S gs") => GREEN,
+                (true, _) => YELLOW,
+                _ => mixed,
+            };
+            assert_colors(&d, left, mixed, &format!("{draw} {in_form}"));
+        }
+    }
+}
+
+/// A white square at 50%, with alpha as shape, in a form at 50% with alpha as opacity leaves half of the green
+/// below it. The other half is white at 50% on the yellow below the group. An opaque square leaves no green. A
+/// clip in the form changes nothing.
+#[test]
+fn a_shape_in_a_form_with_an_opacity_leaves_only_its_own_part_of_the_art_below() {
+    for clip in ["", CUT] {
+        for (opacity, color) in [("/H gs", [128, 192, 64]), ("", [255, 255, 128])] {
+            let in_form = format!("q {clip} /S gs {opacity} 1 g 10 40 50 20 re f Q");
+            let d = import(&page_and_form(&RGB, Clear::Soft, true, "/O gs /H gs /F Do", "/X0 Do", &in_form)).unwrap();
+            assert_colors(&d, color, color, &format!("{clip} {opacity}"));
+        }
+    }
+}
+
+/// Two objects of a form with alpha as shape become elements of the knockout group and still show through each
+/// other. One that multiplies would blend with the first one in the form, so the import warns.
+#[test]
+fn shapes_of_a_form_taken_apart_show_through_each_other_and_a_blend_mode_warns() {
+    for (second, warns) in [("/H gs", false), ("/Y gs", true)] {
+        let in_form = format!("/S gs q /H gs 1 g 10 40 50 20 re f Q {second} 0 g 30 40 30 20 re f");
+        let bytes = page_and_form(&RGB, Clear::Soft, true, "/F Do", "/X0 Do", &in_form);
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(report.warnings.iter().any(|w| w.contains("was taken apart")), warns, "{second}: {:?}", report.warnings);
+        if !warns {
+            assert_colors(&report.document, [128, 192, 128], [64, 96, 64], second);
+        }
+    }
+}
+
+/// `B` draws its fill and its stroke in a knockout group: with alpha as shape, a stroke at 50% leaves half of
+/// the fill below it, so the path is one object with both opacities.
+#[test]
+fn a_stroke_whose_opacity_is_a_shape_shows_the_fill_of_its_operator() {
+    let page = PdfPage {
+        resources: "/ExtGState << /S << /ca 0.5 /CA 0.5 /AIS true >> >>".into(),
+        ..PdfPage::new(100.0, 100.0, "/S gs 0 0 1 rg 1 0 0 RG 20 w 30 20 40 60 re B")
+    };
+    let d = import(&pdf_with(&[page], &[], None)).unwrap();
+    let mut paths = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            paths.push(n.appearance.items.len());
+        }
+    });
+    assert_eq!(paths, [2], "the fills and strokes of each path");
+    let drawn = render_artboard(&d);
+    // The outer half of the stroke, the half over the fill, and the fill alone.
+    for (at, want) in [(25, [255u8, 128, 128]), (35, [191, 64, 128]), (50, [128, 128, 255])] {
+        let got = drawn.over_white(at, 50);
+        assert!((0..3).all(|i| got[i].abs_diff(want[i]) <= 5), "{got:?} at x = {at}, want {want:?}");
+    }
+}
+
 /// An image mask painted in a color leaves the art below it where it does not paint.
 #[test]
 fn an_image_mask_in_a_color_leaves_the_art_of_a_knockout_group_below_it() {
@@ -253,8 +332,9 @@ fn a_soft_masked_image_alone_in_a_masked_form_hides_the_art_of_the_knockout_grou
     }
 }
 
-/// The two masks stay apart outside a knockout group, where the green shows through both, when the form holds
-/// another object, and when the mask of the image is a shape, which leaves the green where it is clear.
+/// The two masks stay apart outside a knockout group, where the green shows through both, and when the mask of
+/// the image is a shape, which leaves the green where it is clear. Beside another object in the form they are
+/// one mask, so that the image hides the green in all of its rectangle.
 #[test]
 fn a_masked_form_keeps_its_mask_apart_from_one_that_its_image_needs() {
     let image = drawn("", "I");
@@ -267,10 +347,10 @@ fn a_masked_form_keeps_its_mask_apart_from_one_that_its_image_needs() {
         let d = import(&page_with_masked_form(pixels, Clear::Soft, true, &format!("{image} 0 g 60 40 10 20 re f"))).unwrap();
         let drawn_two = render_artboard(&d);
         // Black at 50% on the yellow.
-        for (at, want) in [(5, GREEN), (40, [255, 255, 128]), (65, [128, 128, 0]), (80, GREEN)] {
+        for (at, want) in [(5, GREEN), (20, YELLOW), (40, [255, 255, 128]), (65, [128, 128, 0]), (80, GREEN)] {
             assert_rgb(&drawn_two, at, 50, want, 5);
         }
-        assert_eq!(masks_in_one(&d), 0, "{}", pixels.space);
+        assert_eq!(masks_in_one(&d), 1, "{}", pixels.space);
 
         let d = import(&page_with_masked_form(pixels, Clear::Soft, true, &drawn("/S gs", "I"))).unwrap();
         assert_colors(&d, GREEN, [255, 255, 128], pixels.space);
@@ -303,6 +383,96 @@ fn a_half_clear_soft_mask_that_is_a_shape_shows_half_of_the_art_of_a_knockout_gr
         for clip in ["", CUT] {
             let d = import(&page(pixels, Clear::Half, true, &drawn(&format!("{clip} /S gs"), "I"))).unwrap();
             assert_colors(&d, half, WHITE, &format!("{} {clip}", pixels.space));
+        }
+    }
+}
+
+/// A gray page with a knockout group that draws `ops`. /F is a knockout group from x = 10 to 90 and y = 40 to
+/// 60: a white square at 50% and, in the graphics state `image_state`, a black image whose soft mask is 50%.
+/// `flags` are its own ones. /P is a form that draws `in_plain`, and /W one that draws `in_faint`. The graphics
+/// state /D has the blend mode Difference. Gives the document, how many objects each knockout group in it
+/// holds, outermost first, and whether the import warns that a group with a blend mode was taken apart.
+fn mixed_page(ops: &str, in_plain: &str, in_faint: &str, (flags, image_state): (&str, &str)) -> (Document, Vec<usize>, bool) {
+    let x = first_extra(1);
+    let names = format!("/F {} 0 R /I {} 0 R /P {} 0 R /W {} 0 R", x + 1, x + 2, x + 4, x + 5);
+    let states = format!("{STATES} /M << /BM /Multiply >> /D << /BM /Difference >>");
+    let form = |flags: &str, content: &str| {
+        let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency";
+        stream(&format!("{dict} {flags} >> /Resources << /XObject << {names} >> /ExtGState << {states} >> >>"), content)
+    };
+    let pixel = |entries: &str, sample: &str| {
+        let size = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode";
+        stream(&format!("{size} {entries}"), sample)
+    };
+    let extra = [
+        form("/K true", ops),
+        form(&format!("/K true {flags}"), &format!("q /H gs 1 g 10 40 80 20 re f Q {}", drawn(image_state, "I"))),
+        pixel(&format!("/SMask {} 0 R", x + 3), "00>"),
+        pixel("", "80>"),
+        form("", in_plain),
+        form("", in_faint),
+    ];
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let resources = format!("/XObject << /X0 {x} 0 R >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "0.5 g 0 0 100 100 re f /X0 Do") };
+    let report = import_with_report(&pdf_with(&[page], &extra, None), &ImportOptions::default()).unwrap();
+    let apart = report.warnings.iter().any(|w| w == crate::import::GROUP_BLENDS_APART);
+    let mut groups = vec![];
+    report.document.walk(|n| groups.extend(n.children().filter(|_| n.knockout == Knockout::On).map(Vec::len)));
+    (report.document, groups, apart)
+}
+
+/// A black image whose soft mask is a shape at 50% over a white square at 50%, both in a knockout group with
+/// the blend mode Difference in another one. The mode is on what the two make together, a gray at 75%, so
+/// the gray page below it is darker (ISO 32000-1, 11.4.6). On each of them alone it would leave the page as
+/// it is. Over other art of the outer group they are elements of it, which hide that art, with a warning.
+#[test]
+fn a_blend_mode_on_a_knockout_group_is_on_the_mix_that_a_mask_as_shape_makes() {
+    for (other, held) in [
+        ("0 g 90 90 5 5 re f", vec![2, 2]),
+        // The black rectangle meets the inner group only outside the outer group's clip.
+        ("20 35 70 30 re W n 0 g 10 40 8 20 re f", vec![2, 2]),
+        ("0 0.5 0 rg 0 0 100 100 re f", vec![3]),
+    ] {
+        // Multiply keeps the image black and gives the clip group a blend mode of its own.
+        let clipped = (held.len() == 2).then_some(("/I true", "15 35 30 30 re W n 25 42 15 16 re W n /M gs /S gs"));
+        for inner in [("", "/S gs"), ("/I true", "/S gs")].into_iter().chain(clipped) {
+            let (d, groups, apart) = mixed_page(&format!("{other} /D gs /F Do"), "", "", inner);
+            assert_eq!((groups.as_slice(), apart), (held.as_slice(), held.len() == 1), "{other} {inner:?}");
+            if !apart {
+                assert_rgb(&render_artboard(&d), 30, 50, [64; 3], 5);
+            }
+        }
+    }
+}
+
+/// The group of [`mixed_page`] with the blend mode Difference in a form whose objects become elements of the
+/// knockout group round it, because one of them, a blue square, shows other art of that group. The mode stays
+/// on the mix, unless the group is over an earlier object of the form.
+#[test]
+fn a_blend_mode_on_a_knockout_group_in_a_form_that_is_taken_apart_is_on_the_mix() {
+    let other = "0 g 90 90 5 5 re f";
+    let blue = "q /H gs 0 0 1 rg 88 88 6 6 re f Q";
+    let green = "q 0 0.5 0 rg 5 35 90 30 re f Q";
+    let mixed = "/D gs /F Do";
+    let faint = format!("{blue} {mixed}");
+    // A clip paints nothing, so the group is over no art in one, nor after one that cuts a square off it.
+    let in_clip = format!("{blue} q 5 30 80 40 re W n {mixed} Q");
+    let after_clip = format!("{blue} q 5 5 90 90 re W n 0 g 0 80 9 4 re f Q {mixed}");
+    for (in_plain, in_faint, held, gray) in [
+        // The form at 50% in the plain one halves what the group does to the page.
+        ("/H gs /W Do".to_string(), &faint, vec![3, 2], Some(96)),
+        ("/H gs /W Do".to_string(), &in_clip, vec![3, 2], Some(96)),
+        ("/H gs /W Do".to_string(), &after_clip, vec![4, 2], Some(96)),
+        (format!("{green} /H gs /W Do"), &faint, vec![5], None),
+        // The two squares show through each other, so the plain form is one object at first.
+        (format!("{blue} q /H gs 1 0 0 rg 89 89 3 3 re f Q {mixed}"), &faint, vec![4, 2], Some(64)),
+        (format!("{blue} {green} {mixed}"), &faint, vec![5], None),
+    ] {
+        let (d, groups, apart) = mixed_page(&format!("{other} /P Do"), &in_plain, in_faint, ("", "/S gs"));
+        assert_eq!((groups, apart), (held, gray.is_none()), "{in_plain} {in_faint}");
+        if let Some(gray) = gray {
+            assert_rgb(&render_artboard(&d), 30, 50, [gray; 3], 5);
         }
     }
 }

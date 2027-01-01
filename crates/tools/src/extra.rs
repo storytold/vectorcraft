@@ -162,13 +162,18 @@ fn option_json(key: &str, x: f64) -> Value {
 }
 
 /// `shape.flare`'s params for a flare at `c` drawn with the Flare Tool Options `o` (as the tool
-/// reports them, [`Tool::options`]): with Rays or Rings off it has none. Its rays and its rings'
+/// reports them, [`Tool::options`]): with Rays or Rings off it has none, and a diameter below 1 pt is
+/// 1 pt, the least the command takes. Its rays and its rings'
 /// direction are turned by General › Constrain Angle `constrain` (degrees counter-clockwise); at 0°
 /// and whole turns they are the options' as they are, without a `rotation`.
 pub fn flare_params(o: &Value, c: Point, constrain: f64) -> Value {
     let mut v = json!({ "cx": c.x, "cy": c.y });
     for (key, default, ..) in FLARE_OPTIONS {
         v[key] = o.get(key).cloned().unwrap_or_else(|| option_json(key, default));
+    }
+    // The option goes down to 0, and a flare is at least 1 pt across.
+    if v["diameter"].as_f64().is_some_and(|d| d < 1.0) {
+        v["diameter"] = json!(1.0);
     }
     for (on, key) in [("raysOn", "rays"), ("ringsOn", "rings")] {
         if o.get(on).and_then(Value::as_bool) == Some(false) {
@@ -819,7 +824,7 @@ impl Tool for ShaperTool {
                     // source shape's outline enters Construction mode.
                     let construction =
                         cx.isolation.and_then(|id| cx.doc.node(id)).is_some_and(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES));
-                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0)});
+                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0), "outline": cx.outline});
                     if construction {
                         params["source"] = json!(true);
                     }
@@ -838,13 +843,13 @@ impl Tool for ShaperTool {
                     }
                     Some(Recognized::Scribble(_)) => vec![Action::Exec(
                         "shaper.scribble".into(),
-                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0)}),
+                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0), "outline": cx.outline}),
                     )],
                     None => vec![],
                 }
             }
             PointerKind::DoubleClick => vec![
-                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true})),
+                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true, "outline": cx.outline})),
                 Action::SwitchTool("selection".into()),
             ],
             _ => vec![],
@@ -968,6 +973,37 @@ impl Tool for GraphTool {
 mod tests {
     use super::*;
 
+    /// The Shaper tool sends the view's outline setting with a tap, a scribble, and a double-click.
+    #[test]
+    fn shaper_gestures_send_the_view_outline_setting() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let mut tool = ShaperTool::default();
+        for outline in [false, true] {
+            cx.outline = outline;
+            let mut send = |kind, x, y| tool.pointer(&cx, &PointerEvent::new(kind, x, y));
+            send(PointerKind::Down, 100.0, 100.0);
+            let tap = send(PointerKind::Up, 100.0, 100.0);
+
+            send(PointerKind::Down, 100.0, 100.0);
+            for (x, y) in [(160.0, 105.0), (100.0, 110.0), (160.0, 115.0), (100.0, 120.0), (160.0, 125.0)] {
+                send(PointerKind::Drag, x, y);
+            }
+            let scribble = send(PointerKind::Up, 100.0, 130.0);
+            let double_click = send(PointerKind::DoubleClick, 100.0, 100.0);
+            for (actions, command) in [(tap, "shaper.select"), (scribble, "shaper.scribble"), (double_click, "shaper.select")] {
+                let Some(Action::Exec(id, params)) = actions.first() else { panic!("expected {command}, got {actions:?}") };
+                assert_eq!(id, command);
+                assert_eq!(params["outline"], json!(outline));
+            }
+        }
+    }
+
     /// The Flare Tool Options: kept within their ranges, and what the next drag draws with.
     #[test]
     fn flare_options_last_and_draw_the_next_flare() {
@@ -988,6 +1024,9 @@ mod tests {
         assert_eq!(p["longest"].as_f64(), Some(300.0));
         t.set_option("raysOn", &json!(false));
         assert_eq!(t.params(Point::ZERO, 1.0, None)["rays"].as_u64(), Some(0));
+        // A flare placed with a diameter option of 0 is 1 pt across.
+        t.set_option("diameter", &json!(0));
+        assert_eq!(flare_params(&t.options(), Point::ZERO, 0.0)["diameter"].as_f64(), Some(1.0));
     }
 
     /// The last `shape.flare` preview of `a`.

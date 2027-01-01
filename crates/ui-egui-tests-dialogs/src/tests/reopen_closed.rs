@@ -2,6 +2,7 @@
 //! view, edits and undo steps, and the files that changed, went or are open already.
 
 use std::path::Path;
+use std::sync::Arc;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use craft::automation::ControlRequest;
@@ -170,6 +171,31 @@ fn a_file_open_already_comes_to_the_front() {
         assert_eq!(listed(&app).len(), usize::from(modified), "modified: {modified}");
         assert_eq!(app.ui.status.contains("close this tab first"), modified, "{}", app.ui.status);
     }
+}
+
+/// Reopening waits for the save and brings the document that takes the file to the front.
+#[test]
+fn a_file_being_saved_to_comes_to_the_front() {
+    let folder = TempDir::new("reopen-saving");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    close(&mut app, 0);
+    assert_eq!(listed(&app), ["a.vectorcraft"]);
+
+    app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    crate::testing::background::with_jobs(&mut app, Arc::new(craft::host::InlineJobs));
+    new_doc(&mut app, "B");
+    new_doc(&mut app, "C");
+    assert_eq!(run(&mut app, "file.saveAs", json!({"path": path}))["background"], true);
+    run(&mut app, "document.activate", json!({"index": 0}));
+    assert_eq!(app.session.active_index(), Some(0));
+    let paths: Vec<_> = app.session.documents().iter().map(|doc| doc.path.as_deref()).collect();
+    assert_eq!(paths, [None, None], "the save has not ended");
+
+    run(&mut app, LAST, json!({}));
+    assert_eq!(app.session.active_index(), Some(1));
+    let paths: Vec<_> = app.session.documents().iter().map(|doc| doc.path.as_deref()).collect();
+    assert_eq!(paths, [None, Some(path.as_str())]);
 }
 
 /// The open tab holds a newer version of the file: the closed one stays on the list.

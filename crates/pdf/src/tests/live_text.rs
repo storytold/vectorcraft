@@ -206,7 +206,7 @@ fn cid_tables_ignore_fonts_that_are_not_cid_keyed_cff() {
         cff.extend_from_slice(&junk);
         let _ = crate::import::CidText::of(&cff);
     }
-    let sans = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let sans = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
     assert!(crate::import::CidText::of(&sans).is_none(), "a TrueType font has no CID charset");
 }
 
@@ -493,7 +493,7 @@ fn hebrew_comes_back_in_logical_order() {
         eprintln!("SKIPPED: hebrew_comes_back_in_logical_order; no font covers Hebrew");
         return;
     };
-    for text in ["שלום עולם", "שלום 123", "Hello שלום"] {
+    for text in ["שלום עולם", "שלום 123", "Hello שלום", "(שלום)", "שלום (123)", "א)"] {
         let style = vectorcraft_doc::CharStyle { font_family: face.family.clone(), size: 24.0, ..Default::default() };
         let mut d = Document::new(300.0, 200.0);
         let l = d.layers[0].id;

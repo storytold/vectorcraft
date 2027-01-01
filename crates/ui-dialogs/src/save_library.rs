@@ -29,8 +29,7 @@ pub(crate) struct Library {
 /// The active document's name without its extension: the library name the save commands use when
 /// none is given.
 fn document_name(app: &VectorcraftApp) -> Option<String> {
-    let title = app.session().active()?.title();
-    Some(title.rsplit_once('.').map_or(title.as_str(), |(s, _)| s).to_string())
+    Some(app.session().active()?.save_stem())
 }
 
 /// Open the dialog for `library`: `extra` rows sit under the Name row. `names` are the items selected in the
@@ -104,8 +103,8 @@ fn save(app: &mut VectorcraftApp, cmd: &str, ext: fn(&DialogFields) -> String, r
     let p = params(result);
     let name = result.fields.text("name").unwrap_or_default().trim().to_string();
     if p["user"] == json!(true) {
-        app.run(cmd, p)?;
-        app.status(format!("Saved to User Defined: {}", result.fields.text("name").unwrap_or_default()));
+        let answer = app.run(cmd, p)?;
+        app.status_with_warnings(format!("Saved to User Defined: {}", result.fields.text("name").unwrap_or_default()), &answer);
         return Ok(());
     }
     let name = Some(name).filter(|n| !n.is_empty()).or_else(|| document_name(app)).unwrap_or_default();

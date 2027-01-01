@@ -9,7 +9,7 @@ pub(crate) use vectorcraft_flatten::art::is_trace_group;
 
 use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
-    Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
+    Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, switch_or, tr,
 };
 use crate::cmd::edit::check_named_editable;
 use crate::cmd::textwrap_results::{WRAPS_DROPPED, warn_dropped};
@@ -318,7 +318,7 @@ pub(super) fn trace_presets_export(s: &mut Session, p: &Value) -> Result<Value> 
     }
     match opt_str(C, p, "path")? {
         Some(path) => {
-            crate::cmd::fileio::write_file(path, text.as_bytes())?;
+            crate::cmd::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
@@ -1413,7 +1413,7 @@ fn prepare(s: &Session, c: &str, p: &Value) -> Result<Prepared> {
     let params_json = serde_json::to_value(&params).map_err(|e| EngineError::Other(e.to_string()))?;
     // The preset's name if the parameters are exactly that preset's or its enhanced version's (a
     // saved preset's under its saved name), else "Custom".
-    let named = str_param(p, "preset").unwrap_or("Default");
+    let named = crate::cmd::recorded_text(p, "preset", c)?.unwrap_or("Default");
     let is = |b: Option<tr::TraceParams>| b.and_then(|b| serde_json::to_value(&b).ok()).as_ref() == Some(&params_json);
     let saved = s.trace_preset(named).filter(|q| tr::preset(named).is_none() && is(Some(q.params.clone()))).map(|q| q.name.clone());
     let preset_label = match saved {
@@ -1861,6 +1861,18 @@ impl TraceRun {
     }
 }
 
+/// Put `tracing` in place of `target`, an image or its earlier tracing. The paths can cover less than the
+/// image, so the envelopes around them keep the boxes that they map from.
+fn put_tracing(d: &mut Document, target: NodeId, mut tracing: Node) -> Result<()> {
+    let (parent, index, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
+    crate::cmd::object::mark_replacement(d, &[target], &mut tracing);
+    d.keep_envelope_sources(&[target], |d| -> Result<()> {
+        d.remove(target)?;
+        d.insert(parent, index, tracing)?;
+        Ok(())
+    })
+}
+
 /// Apply a trace, looking up library paints with the very keys the worker matched against.
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
@@ -1871,7 +1883,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     let group_by_color = expand && by_color_param(c, p)?;
     // A saved preset's settings join the journal entry, so a replay traces as this run did after
     // the preset is changed, renamed or deleted.
-    let named = str_param(p, "preset").unwrap_or("Default");
+    let named = crate::cmd::recorded_text(p, "preset", c)?.unwrap_or("Default");
     if let Some(q) = s.trace_preset(named).filter(|_| tr::preset(named).is_none()) {
         let recorded = serde_json::to_value(&q.params).map_err(|e| EngineError::Other(e.to_string()))?;
         s.note_journal("savedPreset", recorded);
@@ -2074,10 +2086,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
             g.walk(&mut |n| made.push(n.id));
             g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
         }
-        let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
-        crate::cmd::object::mark_replacement(d, &[target], &mut g);
-        d.remove(target)?;
-        d.insert(par, idx, g)?;
+        put_tracing(d, target, g)?;
         sel.set([gid]);
         Ok((gid, wrap_dropped))
     })?;
@@ -2187,6 +2196,7 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
     let view = view_param(C, p)?.ok_or_else(|| bad(C, "view is required"))?;
     let split = split_param(C, p)?;
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     let d = &s.doc()?.doc;
     let result = |d: &vectorcraft_doc::Document| {
         let mut r = json!({ "ids": ids_json(&targets), "view": view.id() });
@@ -2201,19 +2211,22 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(result(d));
     }
     s.edit("Image Trace View", |d, _| {
-        for g in &targets {
-            let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            if n.extras_if_any().and_then(|e| e.trace.as_deref()).is_none_or(|t| !t.is_object()) {
-                n.extras_mut().trace = Some(Box::new(json!({ "preset": "Custom" })));
-            }
-            if let Some(t) = n.extras_if_any().and_then(|e| e.trace.as_deref_mut()).and_then(Value::as_object_mut) {
-                t.insert("view".into(), json!(view.id()));
-                if let Some(f) = split {
-                    t.insert("split".into(), json!(f));
+        // A view that shows the source image counts it in the box of the tracing.
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            for g in &targets {
+                let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+                if n.extras_if_any().and_then(|e| e.trace.as_deref()).is_none_or(|t| !t.is_object()) {
+                    n.extras_mut().trace = Some(Box::new(json!({ "preset": "Custom" })));
+                }
+                if let Some(t) = n.extras_if_any().and_then(|e| e.trace.as_deref_mut()).and_then(Value::as_object_mut) {
+                    t.insert("view".into(), json!(view.id()));
+                    if let Some(f) = split {
+                        t.insert("split".into(), json!(f));
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(result(&s.doc()?.doc))
 }
@@ -2223,18 +2236,20 @@ pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     check_named_editable(s, p, &targets, "imageTrace.release")?;
     let ids = s.edit_keeping_template_sources("Release Image Trace", &targets, |d, sel| {
         let mut out = vec![];
-        let mut released = Beside::replacing(d, &targets);
-        for g in &targets {
-            let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
-            let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
-            img.visible = true;
-            crate::cmd::object::mark_replacement(d, &[*g], &mut img);
-            // An image's outline is within the limit.
-            let _ = img.take_text_wrap(&n);
-            out.push(img.id);
-            released.put(d, *g, vec![img])?;
-        }
-        released.finish(d)?;
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            let mut released = Beside::replacing(d, &targets);
+            for g in &targets {
+                let n = d.node(*g).cloned().ok_or(EngineError::NoNode(*g))?;
+                let mut img = (**n.children().and_then(|c| c.first()).ok_or(EngineError::NoNode(*g))?).clone();
+                img.visible = true;
+                crate::cmd::object::mark_replacement(d, &[*g], &mut img);
+                // An image's outline is within the limit.
+                let _ = img.take_text_wrap(&n);
+                out.push(img.id);
+                released.put(d, *g, vec![img])?;
+            }
+            released.finish(d)
+        })?;
         sel.set(out.iter().copied());
         Ok(out)
     })?;
@@ -2259,31 +2274,35 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
         let mut wrap_dropped = false;
-        for g in &targets {
-            let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            n.name = None;
-            let wrap_left = n.trace_wrap_left();
-            n.extras_mut().trace = None;
-            let has_wrap = n.extras().wrap.is_some();
-            if let Some(ch) = n.children_mut() {
-                let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
-                let source = ch.first().map(|c| c.id);
-                ch.retain(|c| Some(c.id) != source);
-                // Warn about the options that the limit left on the source, also when the paths were
-                // simplified since, but not about ones the source was given later. A tracing that does
-                // not record which they are is measured.
-                wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
-            }
-            if by_color {
-                let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
-                // The paths may have been moved or reshaped since the trace was made, so any trace's
-                // paths are taken to overlap.
-                let groups = color_groups(C, d, items)?;
-                if let Some(ch) = d.node_mut(*g).and_then(Node::children_mut) {
-                    *ch = groups;
+        // A view that shows the source image counts it in the box of the trace.
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            for g in &targets {
+                let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+                n.name = None;
+                let wrap_left = n.trace_wrap_left();
+                n.extras_mut().trace = None;
+                let has_wrap = n.extras().wrap.is_some();
+                if let Some(ch) = n.children_mut() {
+                    let source_has_wrap = ch.first().is_some_and(|c| c.extras().wrap.is_some());
+                    let source = ch.first().map(|c| c.id);
+                    ch.retain(|c| Some(c.id) != source);
+                    // Warn about the options that the limit left on the source, also when the paths were
+                    // simplified since, but not about ones the source was given later. A tracing that does
+                    // not record which they are is measured.
+                    wrap_dropped |= !has_wrap && source_has_wrap && wrap_left.unwrap_or_else(|| wrap_outline_units(n) > MAX_TAKEN_WRAP);
+                }
+                if by_color {
+                    let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
+                    // The paths may have been moved or reshaped since the trace was made, so any trace's
+                    // paths are taken to overlap.
+                    let groups = color_groups(C, d, items)?;
+                    if let Some(ch) = d.node_mut(*g).and_then(Node::children_mut) {
+                        *ch = groups;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         sel.set(targets.iter().copied());
         Ok(wrap_dropped)
     })?;

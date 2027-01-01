@@ -14,6 +14,55 @@ mod tests {
 
     include!("../../../ui-egui/src/tests/support/panels/repeater/tests.rs");
 
+    /// A value typed for a Repeater and not entered is dropped when another document shows a Repeater with the same id.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_of_another_document() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let first = option(&panel, "id");
+        for (command, params) in [
+            ("file.new", json!({"width": 200, "height": 200})),
+            ("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})),
+            ("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})),
+            ("select.all", json!({})),
+            ("object.repeater.make", json!({})),
+        ] {
+            panel.app().run(command, params).unwrap();
+        }
+        assert_eq!(option(&panel, "id"), first, "both documents' Repeaters have the same id");
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40");
+        panel.app().run("document.activate", json!({"index": 0})).unwrap();
+        let before = option(&panel, "spaceX");
+        panel.frame();
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_ne!(before, json!(40.0));
+        assert_eq!(option(&panel, "spaceX"), before, "the first document's Repeater keeps its spacing");
+    }
+
+    /// Undo and Make give another Repeater the same id, and it does not get a value typed for the one before.
+    #[test]
+    fn an_unfinished_value_does_not_reach_a_repeater_that_reuses_the_id() {
+        use egui::{Key, Modifiers};
+        let mut panel = panel();
+        let (id, before) = (option(&panel, "id"), option(&panel, "spaceX"));
+        panel.click_role("Space X", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("40+");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert!(selected(&mut panel.app()).is_none(), "the typing is no undo step, so Undo takes Make back");
+        panel.app().run("select.all", json!({})).unwrap();
+        panel.app().run("object.repeater.make", json!({})).unwrap();
+        assert_eq!(option(&panel, "id"), id, "the new Repeater has the id of the one undone");
+        panel.frame();
+        panel.type_text("2");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(option(&panel, "spaceX"), before, "the new Repeater keeps its spacing");
+    }
+
     #[test]
     fn ring_spacing_edits_only_the_shape_options() {
         let mut panel = panel();
@@ -109,6 +158,24 @@ mod tests {
         assert!(!panel.shows("Gap"));
     }
 
+    /// Match Shape Angle turns the grid to the hexagon it repeats, until a Rotation is typed.
+    #[test]
+    fn the_hex_grid_can_match_the_angle_of_its_hexagon() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.polygon", json!({"cx": 150, "cy": 50, "radius": 10, "rotation": 15})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Hex Grid");
+        panel.click("Match Shape Angle");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("matchShape"), json!(45.0)));
+        panel.type_into("Rotation", "20");
+        assert_eq!((option(&panel, "hexGrid"), option(&panel, "angle")), (json!("auto"), json!(20.0)));
+    }
+
     /// Artwork edited after the hex grid was set has other proportions than the cell, and the typed extent holds.
     #[test]
     fn a_linked_extent_in_a_hex_grid_keeps_the_typed_length() {
@@ -174,7 +241,7 @@ mod tests {
         assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
     }
 
-    /// Rotating a Repeater can leave its Angle a rounding residual away from a quarter turn
+    /// Rotating a Repeater can leave its Rotation a rounding residual away from a quarter turn
     /// (`RepeaterGrid::transform` measures the angle again with `atan2`). Such an angle keeps the
     /// flip descriptions on the page's axes.
     #[test]
@@ -309,7 +376,7 @@ mod tests {
     }
 
     /// A rest on a flip button shows a tooltip that names the button and says which way it mirrors.
-    /// The tooltip follows the grid's Angle.
+    /// The tooltip follows the grid's Rotation.
     #[test]
     fn a_flip_buttons_tooltip_names_it_and_says_which_way_it_mirrors() {
         let mut panel = panel();
@@ -423,7 +490,7 @@ mod tests {
         panel.click("Scaling");
         panel.click("Backdrop Content");
         assert_eq!(option(&panel, "scaling"), json!("backdropContent"));
-        panel.type_into("Scale Min", "32");
+        panel.type_into("Minimum Scale", "32");
         assert_eq!(option(&panel, "scaleMin"), json!(32.0));
         panel.click("Rotate by Tone");
         panel.type_into("Tone Rotation", "90");
@@ -441,7 +508,7 @@ mod tests {
         let check = Role::CHECK_BOX;
         for (start, change, off_before, off_after, off_stays) in [
             (json!({}), json!({"rotateByTone": true}), vec![("Tone Rotation", field)], vec![], vec![]),
-            (json!({}), json!({"scaling": "backdropContent"}), vec![("Scale Min", field), ("Scale Max", field)], vec![], vec![]),
+            (json!({}), json!({"scaling": "backdropContent"}), vec![("Minimum Scale", field), ("Maximum Scale", field)], vec![], vec![]),
             (
                 json!({"geometry": "offsetPath"}),
                 json!({"pathOptions": {"mode": "nodes"}}),
@@ -450,6 +517,15 @@ mod tests {
                 vec![],
             ),
             (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
+            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedStripes": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (json!({"geometry": "waves"}), json!({"pathOptions": {"fixedSegments": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (
+                json!({"geometry": "waves", "pathOptions": {"fixedSegments": 5}}),
+                json!({"pathOptions": {"fixedSegments": 0}}),
+                vec![("Gap", field)],
+                vec![],
+                vec![],
+            ),
             (
                 json!({"geometry": "alongPath"}),
                 json!({"pathOptions": {"shape": "ellipse"}}),
@@ -557,6 +633,51 @@ mod tests {
         panel.frame();
         panel.type_into("Copy Rotation", "45");
         assert_eq!(option(&panel, "copyRotation"), json!(45.0));
+    }
+
+    include!("../../../ui-egui/src/tests/support/panels/repeater/sources.rs");
+
+    /// Selecting a source turns on the buttons that act on it and moves no control of the panel (#13886).
+    #[test]
+    fn selecting_a_source_keeps_the_panel_in_place() {
+        let mut panel = sources_panel();
+        let controls = ["Add Symbol", "Move Later", "Randomize Sources", "Release"].map(|name| (name, Role::BUTTON));
+        let before = rects(&mut panel, &controls);
+        assert_eq!(source_buttons(&panel), [false; 4], "no source is selected");
+        panel.click("First");
+        assert_eq!(rects(&mut panel, &controls), before);
+        assert_eq!(source_buttons(&panel), [false, true, false, true], "no symbol is chosen, and the first source is selected");
+        panel.click_role("Move Later", Role::BUTTON);
+        assert_eq!(rects(&mut panel, &controls), before);
+        assert_eq!(source_buttons(&panel), [false, true, true, false], "the source is the last one now");
+    }
+
+    /// Selection sets the option, and Randomize Sources stays, dimmed until Selection is Random Sources.
+    #[test]
+    fn the_seed_button_is_dimmed_until_the_sources_are_random() {
+        let mut panel = sources_panel();
+        let seed = |panel: &Panel| option(panel, "sourceSeed").as_u64().unwrap();
+        let (undo, start) = (steps(&panel), seed(&panel));
+        panel.click_role("Randomize Sources", Role::BUTTON);
+        assert_eq!((steps(&panel), seed(&panel)), (undo, start), "a dimmed button changes nothing");
+        panel.click("Selection");
+        panel.click("Random Sources");
+        assert_eq!(option(&panel, "sourceSelection"), json!("random"));
+        panel.frame();
+        panel.click_role("Randomize Sources", Role::BUTTON);
+        assert_eq!(seed(&panel), start + 1);
+        assert_eq!(steps(&panel), undo + 2);
+    }
+
+    /// A scatter layout has Minimum Separation in the panel.
+    #[test]
+    fn minimum_separation_is_set_in_the_panel() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "halton"})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.type_into("Minimum Separation", "5");
+        assert_eq!(option(&panel, "scatterOptions")["minimumSeparation"], json!(5.0));
     }
 
     #[test]

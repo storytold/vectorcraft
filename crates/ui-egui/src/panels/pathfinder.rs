@@ -2,8 +2,10 @@
 //! Alt-clicking a Shape Mode makes a compound shape; with members of one selected, a Shape Mode
 //! sets theirs.
 
+use std::sync::Arc;
+
 use craft::behavior::{IconId, Mixed};
-use craft::keymap::CommandRef;
+use craft::keymap::{Chord, CommandRef};
 use craft::theme::{ColorToken, Srgba};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, Gap, MemoProps, Props as _, Show as _, ShowContainer as _, TooltipSpec};
@@ -15,9 +17,9 @@ use craft::ui::runtime::env::Direction;
 use craft::ui::style::UiTokens;
 use egui::{Align2, Color32, FontId, Painter, Rect, Stroke, Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_engine::cmd::{OperandTaker, operand_count};
 use vectorcraft_engine::doc::ShapeMode;
 
-use super::selection_len;
 use crate::VectorcraftApp;
 
 pub const SHAPE_MODES: [(&str, &str, &str); 4] = [
@@ -63,7 +65,7 @@ pub fn repeat(app: &mut VectorcraftApp) -> Result<Value, String> {
     match app.last_pathfinder.clone() {
         Some(op) => {
             let min = minimum_operands(&op);
-            if operands(app) < min {
+            if operands_for(app, &op) < min {
                 return Err(selection_hint(min).into());
             }
             app.run(&format!("object.pathfinder.{op}"), json!({}))
@@ -72,11 +74,31 @@ pub fn repeat(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
 }
 
-/// How many operands the selection gives an operation. A single object contributes the shapes
-/// the operation takes from it, including the leaves of nested groups (#1450, #1635).
+/// How many operands the selection gives a Shape Mode, counted up to two for several objects. A
+/// single object contributes the shapes the operation takes from it, including the leaves of nested groups
+/// (#1450, #1635). Hidden objects give none.
 pub(crate) fn operands(app: &VectorcraftApp) -> usize {
-    let alone = app.session.active().filter(|d| d.selection.len() == 1).and_then(|d| d.doc.node(*d.selection.objects.first()?));
-    alone.map_or_else(|| selection_len(app), vectorcraft_engine::cmd::shape_count)
+    count_operands(app, OperandTaker::ShapeMode)
+}
+
+/// [`operands`] for operation `op`, one of [`SHAPE_MODES`] or [`PATHFINDERS`].
+pub(crate) fn operands_for(app: &VectorcraftApp, op: &str) -> usize {
+    let pathfinder = matches!(op, "divide" | "trim" | "merge" | "crop" | "outline");
+    count_operands(app, if pathfinder { OperandTaker::Pathfinder } else { OperandTaker::ShapeMode })
+}
+
+/// The count that the Shape Mode buttons are on by. A click that makes a compound shape, with Alt held or by
+/// the Compound Shapes setting but not both, takes two selected objects whether they show or not. Another
+/// click takes the [`operands`].
+pub(crate) fn button_operands(app: &VectorcraftApp, ui: &Ui) -> usize {
+    let makes_compound = ui.input(|i| i.modifiers.alt) != app.ui.shape_modes_compound;
+    let selected = if makes_compound { super::selection_len(app).min(2) } else { 0 };
+    operands(app).max(selected)
+}
+
+/// The operands that the selection gives `taker`.
+fn count_operands(app: &VectorcraftApp, taker: OperandTaker) -> usize {
+    app.session.active().map_or(0, |d| operand_count(&d.doc, &d.selection.objects, taker))
 }
 
 /// A Shape Mode's icon. While `mixed` (the selected members' modes differ) a question mark sits on a
@@ -109,12 +131,14 @@ fn tip(name: &str, op: &str) -> TooltipSpec {
     TooltipSpec::new(name.to_string()).disabled_text(tl!(selection_hint(minimum_operands(op))).to_string())
 }
 
+const UNITE_ALT_HINT: &str = tl_later!("Hold Alt to unite a single path");
+
 fn selection_hint(minimum: usize) -> &'static str {
     if minimum == 1 { "Select Art" } else { "Select two or more objects, or a group" }
 }
 
 /// A Shape Mode button activated: Alt makes a compound shape of the selection in `mode`; with
-/// members of compound shapes selected they take `mode`, and nothing runs when they all have it
+/// members of compound shapes selected they take `mode`, and an explanatory status appears when they all have it
 /// already; otherwise operation `op` runs. With the Compound Shapes add-on's setting on, a click on
 /// the selection (not on members) makes the compound shape and Alt gives the permanent result.
 /// Every Shape Mode button goes through here: this panel's, the Properties panel's and the
@@ -125,9 +149,11 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
             crate::menus::invoke(app, "object.compoundShape.make", json!({"mode": mode.name()}));
         } else if !vectorcraft_engine::cmd::selected_member_modes(&app.session).iter().all(|m| *m == mode) {
             crate::menus::invoke(app, "object.compoundShape.setMode", json!({"mode": mode.name()}));
+        } else {
+            app.status("Members already use this mode. For a permanent result, select their containing compound shapes and choose Expand Compound Shape in the Pathfinder panel.");
         }
     } else if alt != app.ui.shape_modes_compound {
-        if operands(app) >= 2 {
+        if super::selection_len(app) >= 2 {
             crate::menus::invoke(app, "object.compoundShape.make", json!({"mode": mode.name()}));
         } else {
             app.status(selection_hint(2));
@@ -137,10 +163,34 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
     }
 }
 
+/// The shortcuts for a Shape Mode while it runs its Pathfinder command.
+pub(crate) fn shape_mode_shortcuts(app: &VectorcraftApp, command: &str, members: bool, alt: bool) -> Arc<[Chord]> {
+    if members || alt != app.ui.shape_modes_compound {
+        return Arc::default();
+    }
+    crate::menus::all_shortcuts_of(app, command)
+}
+
+/// The shortcut tooltip for a Shape Mode that runs its Pathfinder command.
+pub(crate) fn shape_mode_shortcut_tip(app: &VectorcraftApp, command: &str, name: &str, members: bool, alt: bool) -> Option<String> {
+    let chords = shape_mode_shortcuts(app, command, members, alt);
+    (!chords.is_empty()).then(|| crate::keymap::with_keys(name, &chords))
+}
+
+/// The modifier, setting and shortcut inputs of the retained Shape Mode buttons.
+pub(crate) fn shortcut_inputs(app: &VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
+    let chords = crate::menus::command_chords(app);
+    (
+        ctx.input(|i| i.modifiers.alt),
+        app.ui.shape_modes_compound,
+        SHAPE_MODES.map(|(_, _, op)| chords(&CommandRef::new(format!("object.pathfinder.{op}")))),
+    )
+}
+
 /// The four Shape Mode buttons, in [`SHAPE_MODES`]'s order, each with the icon `icons` names for
 /// it: the Pathfinder panel's and the Properties panel's. A click goes through [`shape_mode`].
 pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [&'static str; 4]) {
-    let n = operands(app);
+    let n = button_operands(app, ui);
     // The modes of the compound-shape members selected: their Shape Mode button lights when they
     // share one, and every Shape Mode button shows a question mark when they differ.
     let modes = vectorcraft_engine::cmd::selected_member_modes(&app.session);
@@ -148,6 +198,7 @@ pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [
     let mixed = !modes.is_empty() && shared.is_none();
     // Selected members can always take a mode.
     let count = if modes.is_empty() { n } else { n.max(2) };
+    let alt = ui.input(|i| i.modifiers.alt);
     for (((_, label, op), mode), icon) in SHAPE_MODES.into_iter().zip(ShapeMode::ALL).zip(icons) {
         let glyph = ShapeModeGlyph { icon: IconId::new(icon), mixed };
         // The glyph paints the icon in its own inks, so it is used only for the question mark (mixed modes
@@ -155,10 +206,11 @@ pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [
         let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
         let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
         let name = operation_name(op).unwrap_or(label);
-        let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound {
-            TooltipSpec::new(tl!("Hold Alt to unite a single path").to_string())
+        let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound && !alt {
+            TooltipSpec::new(tl!(UNITE_ALT_HINT).to_string())
         } else {
-            tip(name, op)
+            let shortcut = shape_mode_shortcut_tip(app, &format!("object.pathfinder.{op}"), name, !modes.is_empty(), alt);
+            tip(shortcut.as_deref().unwrap_or(name), op)
         };
         let out = ToggleButton::new(name.to_string(), Bind::given(value))
             .icon(spec)
@@ -216,7 +268,8 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// The states of the panel's own menu commands; the others read the commands' own rules.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(CommandRef::new("ui.pathfinder.trap"), CommandState::new().enabled(operands(app) >= 2).title(tl!("Trap…")));
+    let two = count_operands(app, OperandTaker::Trap) >= 2;
+    states.set(CommandRef::new("ui.pathfinder.trap"), CommandState::new().enabled(two).title(tl!("Trap…")));
 }
 
 /// Runs the panel's own menu commands; `None` for any other id.
@@ -262,11 +315,142 @@ mod tests {
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (5.0, 5.0, 65.0, 65.0), "the stroke's outer edge");
     }
 
+    /// A Shape Mode button names the shortcut of its command in its hover text while a click runs that command. It names
+    /// none while a click makes a compound shape, which the shortcut does not do.
+    #[test]
+    fn a_shape_mode_names_its_shortcut_while_a_click_runs_the_command() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = Panel::new(two_squares(), show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        for (compound, mods, wanted) in [
+            (false, Modifiers::NONE, [1, 0]),
+            (true, Modifiers::NONE, [0, 1]),
+            // Alt turns what a click makes the other way.
+            (true, Modifiers::ALT, [1, 0]),
+            (false, Modifiers::ALT, [0, 1]),
+        ] {
+            panel.app().ui.shape_modes_compound = compound;
+            panel.frame_with(vec![egui::Event::ModifiersChanged(mods)]);
+            hover_unite(&mut panel);
+            let shown = [named.as_str(), "Unite"].map(|text| panel.painted(text).len());
+            assert_eq!(shown, wanted, "compound {compound}, {mods:?}: {:?}", panel.texts());
+        }
+    }
+
+    fn hover_unite(panel: &mut Panel) {
+        panel.hover("Unite");
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+    }
+
+    #[test]
+    fn a_shape_mode_omits_the_shortcut_for_a_selected_compound_shape_member() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = two_squares();
+        app.run("object.compoundShape.make", json!({"mode": "subtract"})).unwrap();
+        let st = app.session.active().unwrap();
+        let shape = st.doc.node(st.selection.objects[0]).unwrap();
+        let member = shape.children().unwrap().last().unwrap().id;
+        app.run("select.set", json!({"ids": [member.0]})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&app.session), [ShapeMode::Subtract]);
+        let mut panel = Panel::new(app, show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        hover_unite(&mut panel);
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        assert!(!panel.painted("Unite").is_empty());
+        assert!(panel.painted(&named).is_empty(), "{:?}", panel.texts());
+    }
+
+    #[test]
+    fn unite_on_one_path_shows_the_alt_hint_and_then_the_shortcut() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = two_squares();
+        let path = app.session.active().unwrap().selection.objects[0];
+        app.run("select.set", json!({"ids": [path.0]})).unwrap();
+        app.ui.shape_modes_compound = true;
+        let mut panel = Panel::new(app, show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        hover_unite(&mut panel);
+        assert!(!panel.painted(UNITE_ALT_HINT).is_empty(), "{:?}", panel.texts());
+        panel.frame_with(vec![egui::Event::ModifiersChanged(Modifiers::ALT)]);
+        hover_unite(&mut panel);
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        assert!(!panel.painted(&named).is_empty(), "{:?}", panel.texts());
+        assert!(panel.painted(UNITE_ALT_HINT).is_empty());
+    }
+
     /// Whether the panel menu's Trap… row is enabled, as the panel menu shows it.
     fn trap_enabled(app: &VectorcraftApp) -> bool {
         let mut states = CommandStates::new();
         menu_states(app, &mut states);
         states.get(&CommandRef::new("ui.pathfinder.trap")).is_some_and(CommandState::is_enabled)
+    }
+
+    /// The Shape Modes, Trap and Repeat each count what takes part in their own operation. A hidden square
+    /// does not count. The copy that a group's Transform makes of its only square counts, except for Trap,
+    /// whose traps go inside this group and are made from its shapes without the effect. A live compound shape
+    /// still takes two selected objects.
+    #[test]
+    fn the_panel_counts_what_takes_part_in_each_operation() {
+        let on = |app: &VectorcraftApp| [operands(app) >= 2, trap_enabled(app), crate::menus::enabled(app, "pathfinder.repeat")];
+        let mut app = two_squares();
+        app.run("object.pathfinder.minusFront", json!({})).unwrap();
+        select_two_squares(&mut app, 110.0);
+        assert_eq!(on(&app), [true; 3], "two squares");
+
+        let squares = app.session.active().unwrap().selection.objects.clone();
+        app.session
+            .edit("Hide", |d, _| {
+                d.node_mut(squares[1]).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
+        app.run("select.set", json!({"ids": squares.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+        assert_eq!(crate::panels::selection_len(&app), 2, "the hidden square stays selected");
+        assert_eq!(on(&app), [false; 3], "one of the two is hidden");
+
+        app.run("select.set", json!({"ids": [squares[0].0]})).unwrap();
+        app.run("stroke.set", json!({"weight": 2})).unwrap();
+        let group = app.run("object.group", json!({})).unwrap()["id"].clone();
+        let copy = json!({"moveH": 20, "copies": 1});
+        app.run("effect.apply", json!({"ids": [group], "effect": "distort.transform", "params": copy})).unwrap();
+        assert_eq!(on(&app), [true, false, true], "the only square of a group and its copy");
+        shape_mode(&mut app, "minusFront", ShapeMode::Subtract, false, true);
+        assert_eq!(compound_shapes(&app), 0, "one object makes no compound shape");
+    }
+
+    /// With two objects selected, one of them hidden, the Shape Mode buttons of both panels are on while a
+    /// click makes a compound shape, which takes hidden objects too: with Alt held, or without it when the
+    /// Compound Shapes setting is on. They are off for the permanent result, which has only one shape.
+    #[test]
+    fn shape_modes_make_a_compound_shape_with_a_hidden_object() {
+        let section: fn(&mut VectorcraftApp, &mut Ui) = crate::panels::properties::pathfinder_section;
+        for (what, draw) in [("Pathfinder", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", section)] {
+            for by_setting in [false, true] {
+                let mut app = two_squares();
+                app.ui.shape_modes_compound = by_setting;
+                let ids = app.session.active().unwrap().selection.objects.clone();
+                app.session
+                    .edit("Hide", |d, _| {
+                        d.node_mut(ids[1]).unwrap().visible = false;
+                        Ok(())
+                    })
+                    .unwrap();
+                app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+                let mut p = Panel::new(app, draw);
+                p.frame();
+                let on = ["Minus Front", "Intersect", "Exclude"].map(|name| p.enabled(name));
+                assert_eq!(on, [by_setting; 3], "{what} without Alt, setting {by_setting}");
+                let (permanent, compound) = if by_setting { (Modifiers::ALT, Modifiers::NONE) } else { (Modifiers::NONE, Modifiers::ALT) };
+                let before = objects(&p.app());
+                p.click_with("Minus Front", permanent);
+                assert_eq!(objects(&p.app()), before, "{what}, permanent, setting {by_setting}");
+                p.click_with("Minus Front", compound);
+                assert_eq!(compound_shapes(&p.app()), 1, "{what}, compound, setting {by_setting}");
+            }
+        }
     }
 
     /// The panel menu's Trap… is enabled for two objects and opens the Trap options; OK adds the

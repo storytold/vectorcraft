@@ -15,8 +15,11 @@ pub use layers::{
     Effect, FillLayer, ON_ART, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds,
     stroke_width_in_range, takes_on_art,
 };
-pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
-pub(crate) use mesh_inks::{kept_corners, kept_links};
+pub use mesh_inks::{
+    CutMesh, MeshCorner, MeshInks, MeshSource, existing_mesh_ink_losses, note_recolored_meshes, recolor_with_mesh_sources, with_mesh_inks,
+    with_mesh_sources,
+};
+pub(crate) use mesh_inks::{Cutting, kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -63,6 +66,14 @@ impl AppearanceItem {
         match self {
             AppearanceItem::Fill(f) => f.visible,
             AppearanceItem::Stroke(s) => s.visible,
+        }
+    }
+    /// Is this a hidden fill or stroke that is there for Crop Marks to go around
+    /// ([`FillLayer::measure_for_marks`], [`StrokeLayer::measure_for_marks`])?
+    pub fn measure_for_marks(&self) -> bool {
+        match self {
+            AppearanceItem::Fill(f) => f.measure_for_marks,
+            AppearanceItem::Stroke(s) => s.measure_for_marks,
         }
     }
     pub fn opacity(&self) -> f32 {
@@ -161,7 +172,7 @@ fn may_create_pixels(effect: &Effect) -> bool {
     if effect.id != Appearance::SVG_FILTER {
         return true;
     }
-    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| xml.len() <= crate::SvgFilter::MAX_XML) else {
+    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| crate::SvgFilter::is_short_enough(xml)) else {
         return false;
     };
     let tags = || {
@@ -430,6 +441,14 @@ impl Appearance {
             _ => None,
         })
     }
+    /// The strokes that count in visual bounds: [`Self::painted_strokes`], and the hidden ones that
+    /// Crop Marks go around ([`StrokeLayer::measure_for_marks`]).
+    pub(crate) fn measured_strokes(&self) -> impl Iterator<Item = &StrokeLayer> {
+        self.items.iter().filter_map(|i| match i {
+            AppearanceItem::Stroke(s) if (s.visible || s.measure_for_marks) && !s.paint.is_none() => Some(s),
+            _ => None,
+        })
+    }
     /// Does any fill draw: one that is shown, has paint and has an opacity above 0, wherever it
     /// sits in the stack?
     pub fn has_drawn_fill(&self) -> bool {
@@ -447,19 +466,33 @@ impl Appearance {
     pub fn paints_members(&self) -> bool {
         self.has_drawn_fill() || self.has_drawn_stroke() || self.items.iter().any(AppearanceItem::paints_without_input)
     }
+    /// Whether a fill or stroke with which a group or layer paints its members' shapes draws in a blend
+    /// mode other than Normal. A stroke without a weight does only when it paints without input
+    /// ([`AppearanceItem::paints_without_input`]).
+    pub(crate) fn blends_on_members(&self) -> bool {
+        let weightless = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        let draws = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.opacity() > 0.0 && (!weightless(i) || i.paints_without_input());
+        self.items.iter().any(|i| i.blend() != BlendMode::Normal && draws(i))
+    }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
         self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
     }
+    /// [`Self::outset`], without the miter spikes of the brushed strokes, for a measure to which their
+    /// brush art is added ([`crate::SymbolBoxes::beside_brush_art`]).
+    pub(crate) fn outset_beside_brush_art(&self) -> f64 {
+        self.painted_strokes().map(StrokeLayer::reach_beside_brush_art).fold(self.fill_outset(), f64::max)
+    }
     /// How far a visible contour fill grows past the path's own bounds.
     pub(crate) fn fill_outset(&self) -> f64 {
         self.contour_fills().map(ContourGradient::outset).fold(0.0, f64::max)
     }
-    /// The contour gradients of the fills that draw.
+    /// The contour gradients of the fills that draw, and of the hidden ones that Crop Marks go around
+    /// ([`FillLayer::measure_for_marks`]).
     pub(crate) fn contour_fills(&self) -> impl Iterator<Item = ContourGradient> {
         self.items.iter().filter_map(|it| match it {
-            AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 => f.paint.contour(),
+            AppearanceItem::Fill(f) if (f.visible || f.measure_for_marks) && f.opacity > 0.0 => f.paint.contour(),
             _ => None,
         })
     }
@@ -553,7 +586,7 @@ impl Appearance {
         })
     }
     /// Gradient paints of the fills and strokes, with those kept for a print plate.
-    pub(crate) fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
+    pub fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
         self.items
             .iter()
             .flat_map(|item| {
@@ -662,7 +695,8 @@ impl Appearance {
     }
     /// Fit the gradients to the object's box again that `source`, the appearance this one was pinned
     /// and warped from, fits to it, each at the angle that the warp gave it. As in every fitted
-    /// gradient, a radial one is round, whatever the warp made of it.
+    /// gradient, a radial one is round, or has its [`vectorcraft_color::GradientPaint::shape`],
+    /// whatever the warp made of it.
     pub fn refit_gradients_of(&mut self, source: &Appearance) {
         for (g, fitted) in self.drawing_gradients_mut().zip(source.drawing_gradients()) {
             if !fitted.is_positioned() {

@@ -125,7 +125,7 @@ impl Store for SharedStore {
 }
 
 /// A font as a document names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Font {
     pub family: String,
     pub style: String,
@@ -633,6 +633,12 @@ impl Runtime {
         if let Some(job) = &self.job {
             job.cancel.cancel();
         }
+    }
+
+    /// Whether the ended download installed a font, or `None` if no ended download is pending.
+    pub(crate) fn ended(&self) -> Option<bool> {
+        let job = self.job.as_ref().filter(|job| job.worker.is_finished())?;
+        Some(lock(&job.shared).results.iter().any(Result::is_ok))
     }
 
     /// The download that ended since the last call.

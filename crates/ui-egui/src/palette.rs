@@ -14,7 +14,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
-use crate::prefs_dialog::moved::{of_command, window_command};
+use crate::prefs_dialog::moved::window_command;
 use crate::{VectorcraftApp, menus};
 
 mod panel_options;
@@ -138,20 +138,7 @@ impl Draft {
     /// The name in `lang`: the path's segments and the label translate on their own, and the id
     /// follows in parentheses when the result shows it.
     fn name(&self, lang: crate::i18n::Lang) -> String {
-        // A plug-in command shows its label and its plug-in's name as its menu item does.
-        if self.plugin_command
-            && let Some((plugin, command)) = vectorcraft_engine::cmd::plugin::command_of(&self.id)
-        {
-            let m = plugin.manifest();
-            // A command placed in another menu keeps that menu's path, and its label names the plug-in.
-            let placed = vectorcraft_engine::cmd::plugin::placed_menu(&plugin, &command).is_some();
-            let path = if self.in_context || placed {
-                shown_label(lang, &self.path)
-            } else {
-                let top = self.path.rsplit_once(" › ").map_or("", |(top, _)| top);
-                format!("{} › {}", shown_label(lang, top), m.shown_name(lang.code()))
-            };
-            let label = if placed { m.shown_command_menu_label(&command, lang.code()) } else { m.shown_command_label(&command, lang.code()) };
+        if let Some((path, label)) = self.plugin_item(lang) {
             let name = format!("{path} › {label}");
             return if self.keyed { format!("{name} ({})", self.id) } else { name };
         }
@@ -160,7 +147,10 @@ impl Draft {
         } else {
             // Effects and filters use the same names as their menu items.
             std::borrow::Cow::Borrowed(match self.id.strip_prefix("effect:") {
-                _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
+                // Keep the cached label if the plug-in is gone.
+                _ if !self.translates || self.plugin_command => {
+                    crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str())
+                }
                 Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
                 None => crate::i18n::tr(lang, &self.label),
             })
@@ -169,8 +159,38 @@ impl Draft {
             true => std::borrow::Cow::Borrowed(self.path.as_str()),
             false => std::borrow::Cow::Owned(crate::dialogs::plugin::item_group_in(&self.id, &self.path, lang.code())),
         };
-        let name = if path.is_empty() { label.to_string() } else { format!("{} › {label}", shown_label(lang, &path)) };
+        let name = if path.is_empty() { label.to_string() } else { format!("{} › {label}", self.shown_path(lang, &path)) };
         if self.keyed { format!("{name} ({})", self.id) } else { name }
+    }
+
+    /// The menu path and the label of a plug-in command in `lang`, as its menu item shows them, but
+    /// without the ellipsis the item of a command with parameters has; `None` for any other result and
+    /// once the plug-in is gone.
+    fn plugin_item(&self, lang: crate::i18n::Lang) -> Option<(String, String)> {
+        let (plugin, command) = vectorcraft_engine::cmd::plugin::command_of(&self.id).filter(|_| self.plugin_command)?;
+        let m = plugin.manifest();
+        // A command placed in another menu keeps that menu's path, and its label names the plug-in.
+        let placed = vectorcraft_engine::cmd::plugin::placed_menu(&plugin, &command).is_some();
+        let path = if self.in_context || placed {
+            self.shown_path(lang, &self.path)
+        } else {
+            format!("{} › {}", self.shown_path(lang, &self.plug_ins_menu()), m.shown_name(lang.code()))
+        };
+        let label = if placed { m.shown_command_menu_label(&command, lang.code()) } else { m.shown_command_label(&command, lang.code()) };
+        Some((path, label))
+    }
+
+    /// The menu that holds the submenu of a plug-in command that no other menu lists: Object › Plug-ins or
+    /// Effect › Plug-ins. The plug-in's name follows it in the path, and can have ` › ` in it.
+    fn plug_ins_menu(&self) -> String {
+        self.path.split(" › ").take(2).collect::<Vec<_>>().join(" › ")
+    }
+
+    /// Menu path `path` of this result in `lang`: each `›`-separated menu title translates on its own,
+    /// except an installed plug-in's name in the path of its own items
+    /// ([`crate::dialogs::plugin::translate_path`]).
+    fn shown_path(&self, lang: crate::i18n::Lang, path: &str) -> String {
+        crate::dialogs::plugin::translate_path(path, self.plugin_command || !self.translates, |s| crate::i18n::tr(lang, s))
     }
 
     /// The English name a query matches: a plug-in item that shows a translated name by the
@@ -185,8 +205,7 @@ impl Draft {
                 return format!("{} › {}", self.path, command.menu_label(&plugin.manifest().name));
             }
             let own = permissions::display_text(plugin.manifest().name.trim(), permissions::MAX_SHOWN_NAME);
-            let top = self.path.rsplit_once(" › ").map_or("", |(top, _)| top);
-            return format!("{top} › {own} › {}", command.shown_label());
+            return format!("{} › {own} › {}", self.plug_ins_menu(), command.shown_label());
         }
         match &self.own {
             Some((path, label)) if path.is_empty() => label.clone(),
@@ -211,9 +230,14 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
-/// The UI commands that are no result of their own ([`drafts`] tells why).
-const UI_SKIPPED: [&str; 5] =
-    ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE, crate::shortcuts::switches::TOGGLE, crate::shortcuts::switches::WHILE_HELD];
+/// Lists UI command `id` unless it is the palette toggle, sets the size of the Libraries panel's thumbnails, which its
+/// panel menu picks, only returns a value, or its params doc names a field the caller must supply to run the command's
+/// named action.
+fn lists_ui_command(id: &str) -> bool {
+    ![PALETTE_TOGGLE, crate::panels::libraries::THUMBNAILS].contains(&id)
+        && !crate::shortcut_editor::UI_ANSWERS.contains(&id)
+        && !crate::shortcut_editor::ui_command_needs_params(id)
+}
 
 /// The palette's results before their names are made distinct: every listed engine command and
 /// plug-in command, UI command, tool, panel and Effect menu item.
@@ -225,13 +249,9 @@ fn drafts() -> Vec<Draft> {
     for c in vectorcraft_engine::cmd::plugin::command_specs() {
         out.push(Draft { plugin_command: true, ..Draft::new(&c.menu.join(" › "), c.label, c.id.to_string()) });
     }
-    // `plugin.dialog` runs nothing without an id: [`named_drafts`] lists each filter instead. A
-    // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
-    // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
-    // engine command's id, takes that command's menu path, so a search for the path still finds it.
-    // A UI command that only answers when it runs with no params is no result either, nor are the two that only a row of
-    // Keyboard Shortcuts gives their params.
-    for c in menus::UI_COMMANDS.iter().filter(|c| !UI_SKIPPED.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
+    // A UI command that wraps an engine command, or has an engine command's id, takes that command's menu path, so a
+    // search for the path still finds it.
+    for c in menus::UI_COMMANDS.iter().filter(|c| lists_ui_command(c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -333,13 +353,6 @@ fn distinct_names(drafts: &mut [Draft], langs: &[crate::i18n::Lang]) {
             break;
         }
     }
-}
-
-/// A palette label in `lang`: each `›`-separated menu segment and the command label translate on
-/// their own, except a plug-in's name and items after Object › Plug-ins or Effect › Plug-ins
-/// ([`crate::dialogs::plugin::translate_path`]).
-fn shown_label(lang: crate::i18n::Lang, label: &str) -> String {
-    crate::dialogs::plugin::translate_path(label, |s| crate::i18n::tr(lang, s))
 }
 
 /// The label of the item of the menu bar that runs result `id`, English `menu_item`, in `lang`,
@@ -640,11 +653,8 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
             // The entry of `d`, or of `d` with the other label of a [`Toggle`].
             let entry_of = |d: &Draft| {
                 let shown = d.name(lang);
-                // A plug-in command's path names its plug-in as the menu does ([`Draft::name`]).
-                let path = match shown.rsplit_once(" › ") {
-                    Some((path, _)) if d.plugin_command && !d.in_context => path.to_string(),
-                    _ => shown_label(lang, &d.path),
-                };
+                // A plug-in command's path names its plug-in as the menu does.
+                let path = d.plugin_item(lang).map_or_else(|| d.shown_path(lang, &d.path), |(path, _)| path);
                 // A row with a home shows its label without the menu path in front of it. A path that
                 // makes the name distinct ([`distinct_names`]) stays, unless the row's home shows that
                 // same path or it is the Tools in front of a tool's name, which the tool's toolbar shows.
@@ -854,19 +864,43 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
-    ButtonText { label: last_segment(e.label().as_str()).to_string(), name: full_name(e), command: e.command().clone() }
+    ButtonText { label: own_label(e).to_string(), name: full_name(e), command: e.command().clone() }
 }
 
 /// The full name of the entry `e` in the interface language: its menu path and its label.
 fn full_name(e: &HelpEntry) -> String {
-    let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
-    // A label that already starts with its menu path (a plug-in command's) is the full name.
-    let joined = path.join(" › ");
-    let full = e.label().as_str();
-    if path.is_empty() || full.starts_with(&format!("{joined} › ")) { full.to_string() } else { format!("{joined} › {full}") }
+    let (path, label) = path_and_label(e);
+    if path.is_empty() { label.to_string() } else { format!("{path} › {label}") }
 }
 
-/// The label at the end of the full name `name`, without the menu path in front of it and without a closing ellipsis.
+/// The label of the entry `e` in the interface language without its menu path and without a closing ellipsis. A
+/// plug-in's label can have ` › ` in it and stays whole.
+fn own_label(e: &HelpEntry) -> &str {
+    without_ellipsis(path_and_label(e).1.trim_end())
+}
+
+/// The menu path of the entry `e` and its label without that path. A row whose home shows its path, alone or with the
+/// label of its menu item, has left the path out of its label: a label that starts with the same words is a plug-in's own.
+/// The item does not have the id that a result with another's name shows ([`distinct_names`]).
+fn path_and_label(e: &HelpEntry) -> (String, &str) {
+    let path = e.path().iter().map(|p| p.as_str()).collect::<Vec<_>>().join(" › ");
+    let label = e.label().as_str();
+    let left_out = e.home().is_some_and(|home| {
+        let home = home.as_str();
+        let unkeyed = e.ids().first().and_then(|id| label.strip_suffix(&format!(" ({id})"))).unwrap_or(label);
+        home == path || after_path(home, &path).is_some_and(|item| [label, unkeyed].map(without_ellipsis).contains(&without_ellipsis(item)))
+    });
+    let own = if left_out { label } else { after_path(label, &path).unwrap_or(label) };
+    (path, own)
+}
+
+/// What follows the menu path `path` in `text`; none when `text` does not start with that path.
+fn after_path<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    text.strip_prefix(path)?.strip_prefix(" › ")
+}
+
+/// The label at the end of a built-in result's full name `name`, without the menu path in front of it and without a
+/// closing ellipsis. For a plug-in's result, whose label can have ` › ` in it, see [`own_label`].
 fn last_segment(name: &str) -> &str {
     let name = name.trim_end();
     without_ellipsis(name.rsplit(" › ").next().unwrap_or(name))
@@ -924,9 +958,9 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
-/// palette result other than a tool, and not a UI command that fails without params a click does
-/// not give ([`crate::shortcut_editor::ui_command_needs_params`]: `toolbar.addTool` needs a
-/// `tool`)? The ids are listed again when the plug-ins change, not on every call.
+/// palette result other than a tool? A click gives no params, as a pick does, so a command that no
+/// pick can run ([`lists_ui_command`]) is no button. The ids are listed again when the plug-ins
+/// change, not on every call.
 pub(crate) fn is_command(id: &str) -> bool {
     type Ids = (u64, Arc<std::collections::HashSet<String>>);
     static IDS: std::sync::Mutex<Option<Ids>> = std::sync::Mutex::new(None);
@@ -937,10 +971,7 @@ pub(crate) fn is_command(id: &str) -> bool {
     let kept = IDS.lock().ok().and_then(|ids| ids.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()));
     let ids = kept.unwrap_or_else(|| {
         let filters: Vec<String> = crate::shortcut_editor::filter_items().iter().map(|f| format!("plugin:{}", f.id)).collect();
-        let ids = drafts()
-            .into_iter()
-            .map(|d| d.id)
-            .filter(|id| !id.starts_with("tool:") && id != menus::TODO && !crate::shortcut_editor::ui_command_needs_params(id));
+        let ids = drafts().into_iter().map(|d| d.id).filter(|id| !id.starts_with("tool:") && id != menus::TODO);
         let ids: Arc<std::collections::HashSet<String>> = Arc::new(ids.chain(filters).collect());
         if let Ok(mut kept) = IDS.lock() {
             *kept = Some((key, ids.clone()));
@@ -970,7 +1001,8 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// paths of panels and `window.` commands are searched. The build key includes the menu layout, so a layout change
 /// rebuilds the index. When the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
 /// labels are searched. The options of the panels are read again when the palette opens and when the
-/// menus' states change while it is open, and the index is made again only when their names change.
+/// menus' states or, with settings listed, the preferences change while it is open, and the index is made again only when their
+/// names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
@@ -978,6 +1010,7 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         Some((kept, built)) if kept == key => built,
         _ => {
             app.canvas.palette_options = Some(app.menus.states.revision());
+            app.canvas.palette_prefs = app.session.prefs.search_finds_settings.then(|| Box::new(app.session.prefs.clone()));
             Arc::new(build(app, ui))
         }
     };
@@ -1001,8 +1034,14 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         renamed = true;
     }
     let states_now = Some(app.menus.states.revision());
-    if app.ui.palette_open && app.canvas.palette_options != states_now {
+    // The menus' states do not follow every preference that a row shows.
+    let prefs = &app.session.prefs;
+    let prefs_changed = prefs.search_finds_settings && app.canvas.palette_prefs.as_deref() != Some(prefs);
+    if app.ui.palette_open && (app.canvas.palette_options != states_now || prefs_changed) {
         app.canvas.palette_options = states_now;
+        if prefs_changed {
+            app.canvas.palette_prefs = Some(Box::new(app.session.prefs.clone()));
+        }
         let options = panel_options::rows(app, ui.ctx(), &built.entries, &built.by_id);
         let b = Arc::make_mut(&mut built);
         renamed |= !panel_options::same_names(&b.options, &options);
@@ -1191,6 +1230,7 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.palette_open {
         app.canvas.palette_options = None;
+        app.canvas.palette_prefs = None;
         return;
     }
     let built = kept_build(app, ui);
@@ -1207,11 +1247,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
-    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
-    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
-        let panel = window_command(setting);
+    // A setting picked is listed among the recent picks as its panel or Preferences page, as the other settings of a
+    // panel are.
+    if let Some(window) = recent_commands.first().map(window_command).filter(|window| recent_commands.first() != Some(window)) {
         *recent_commands = before;
-        CommandPalette::remember(recent_commands, panel);
+        CommandPalette::remember(recent_commands, window);
     }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
@@ -1439,6 +1479,45 @@ mod tests {
         pick(&mut app, command);
         assert!(!app.any_dialog_open());
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
+    }
+
+    /// A rotation step dialog keeps fractions and shows the closest allowed value before saving it.
+    #[test]
+    fn a_pick_of_a_rotation_step_asks_for_the_step() {
+        use craft::ui::contract::Role;
+
+        let mut app = app_on(Session::new());
+        app.session.prefs.rotation_angle_ticks = true;
+        let commands = [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP];
+        for command in commands {
+            app.run(command, json!({"angle": 22.5})).unwrap();
+            pick(&mut app, command);
+            close_dialogs(&mut app, true);
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 22.5}), "OK with nothing changed keeps the step in use");
+
+            pick(&mut app, command);
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+            crate::tests::picks::answer_dialog(&mut app, dialog, &[("angle", json!(11.25))], true);
+            assert!(!app.any_dialog_open());
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+        }
+        let prefs = &app.session.prefs;
+        assert_eq!([prefs.rotation_tick_step, prefs.rotation_shift_step], [11.25, 11.25]);
+
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        for command in commands {
+            pick(&mut panel.app(), command);
+            // Enter commits the typed field and leaves the corrected number in the open dialog.
+            panel.type_into("Angle", "181");
+            assert!(panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.value_role("Angle", Role::SPIN_BUTTON).unwrap().parse::<f64>(), Ok(180.0));
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+
+            panel.click("OK");
+            panel.frame();
+            assert!(!panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 180.0}), "{command}");
+        }
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -1747,8 +1826,6 @@ mod tests {
             ("window.brushLibrary.other", "Window › Brush Libraries › Other Library…"),
             ("type.fitHeadline", "Type › Fit Headline (type.fitHeadline)"),
             ("text.fitHeadline", "Type › Fit Headline (text.fitHeadline)"),
-            ("ui.action.play", "Play Action (ui.action.play)"),
-            ("ui.action.playAt", "Play Action (ui.action.playAt)"),
             ("ui.batchDialog", "Batch…"),
             ("ui.flattenerPreview", "Flattener Preview"),
         ] {
@@ -2057,18 +2134,40 @@ mod tests {
         assert!(app.ui.status.contains("agents can't use this window"), "{}", app.ui.status);
     }
 
-    /// The UI commands that open an engine command's dialog or ask first are still listed, and the
-    /// engine commands they wrap are not.
+    /// The UI commands that open an engine command's dialog or ask first are listed, and the engine
+    /// commands they wrap are not. A UI command that needs a param a pick does not give is no result.
+    /// Rotate View, which opens its dialog without the angle, is one, and so are the commands whose
+    /// params are all optional.
     #[test]
     fn the_wrapping_ui_commands_stay_listed() {
         let ids: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
+        for id in [
+            "ui.panelView",
+            "toolbar.addTool",
+            "plugin.dialog",
+            "window.swatchLibrary",
+            "ui.colorGuideLimit",
+            crate::shortcuts::switches::TOGGLE,
+            crate::scripts_menu::COMMAND,
+        ] {
+            assert!(menus::UI_COMMANDS.iter().any(|c| c.0 == id), "{id} is a UI command");
+            assert!(!ids.contains(id), "{id} needs a param");
+        }
+        for id in ["view.rotate", "ui.copyScriptConsole", "ui.foldPreview", "ui.rename"] {
+            assert!(ids.contains(id), "{id} runs without params");
+        }
+        let failing: Vec<&String> = ids.iter().filter(|id| crate::shortcut_editor::ui_command_needs_params(id)).collect();
+        assert_eq!(failing, [""; 0], "results that need a param");
         let answers = crate::shortcut_editor::UI_ANSWERS;
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !UI_SKIPPED.contains(c) && !answers.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - UI_SKIPPED.len() - answers.len(), "each skipped command is a UI command");
-        assert!(kept.iter().all(|c| ids.contains(*c)));
+        let missing: Vec<&str> = menus::UI_COMMANDS
+            .iter()
+            .map(|c| c.0)
+            .filter(|id| !ids.contains(*id) && *id != PALETTE_TOGGLE && !answers.contains(id) && !crate::shortcut_editor::ui_command_needs_params(id))
+            .collect();
+        assert_eq!(missing, [""; 0], "commands that run without params and are no result");
     }
 
     /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
@@ -2225,6 +2324,83 @@ mod tests {
         assert!(haystack.contains("trim pack › shave ends"), "{haystack}");
     }
 
+    /// A plug-in command whose label and plug-in name have ` › ` in them shows its whole label, and a
+    /// search for its whole name finds it. A command placed in another menu has that menu's path and
+    /// names its plug-in in its label, and the plug-in's own item has the plug-in's name once in its
+    /// path. A result whose plug-in is gone keeps the path and the label it was made with.
+    #[test]
+    fn a_plugins_results_keep_the_path_separators_in_its_names() {
+        use vectorcraft_plugins::wat as tpl;
+        let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "test.UI.palette_separators";
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Batch › Output","version":"1","api":2,"kind":"filter","commands":[{{"id":"crop","label":"Crop › Preview"}},
+                {{"id":"put","label":"Lift","menu":{{"path":["Object"]}}}}]}}"#
+        );
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let key = format!("plugin.{id}.crop");
+        crate::i18n::set_current(Lang::EN);
+        let app = app_on(Session::new());
+        let found = entries(&app, Lang::EN).iter().find(|e| id_of(e) == key).map(|e| (e.label().as_str().to_string(), haystack(e)));
+        let names = names(Lang::EN);
+        vectorcraft_plugins::registry::remove(id);
+        let (shown, haystack) = found.expect("the command is a result");
+        assert_eq!(shown, "Crop › Preview");
+        assert!(haystack.contains("object › plug-ins › batch › output › crop › preview"), "{haystack}");
+        assert_eq!(name_of(&names, &format!("plugin.{id}.put")), "Object › Lift (Batch › Output)");
+        assert_eq!(name_of(&names, &format!("plugin:{id}")), "Object › Plug-ins › Batch › Output › Batch › Output");
+        let gone = Draft { plugin_command: true, ..Draft::new("Object › Plug-ins › Batch › Output", "Open", key) };
+        let de = Lang::from_code("de").unwrap();
+        let [object, plugins, open] = ["Object", "Plug-ins", "Open"].map(|s| crate::i18n::tr(de, s));
+        assert_ne!(open, "Open", "German translates the app's Open");
+        assert_eq!(gone.name(de), format!("{object} › {plugins} › Batch › Output › Open"));
+    }
+
+    /// A toolbar button shows the whole label of a plug-in's result that has ` › ` in it, also one that starts with
+    /// the title of the menu that holds it, and the full name has the menu path once.
+    #[test]
+    fn a_plugins_button_shows_its_whole_label() {
+        use vectorcraft_plugins::wat as tpl;
+        let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "test.UI.palette_button_label";
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Batch › Output","version":"1","api":2,"kind":"filter","commands":[{{"id":"crop","label":"Crop › Preview"}},
+                {{"id":"put","label":"Object › Lift","menu":{{"path":["Object"]}}}}]}}"#
+        );
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        crate::i18n::set_current(Lang::EN);
+        let entries = entries(&app_on(Session::new()), Lang::EN);
+        vectorcraft_plugins::registry::remove(id);
+        let button = |key: &str| {
+            let text = button_text_of(entry(&entries, key));
+            (text.label, text.name)
+        };
+        let shown = |label: &str, name: &str| (label.to_string(), name.to_string());
+        assert_eq!(button(&format!("plugin.{id}.crop")), shown("Crop › Preview", "Object › Plug-ins › Batch › Output › Crop › Preview"));
+        assert_eq!(button(&format!("plugin.{id}.put")), shown("Object › Lift (Batch › Output)", "Object › Object › Lift (Batch › Output)"));
+        assert_eq!(button(&format!("plugin:{id}")), shown("Batch › Output", "Object › Plug-ins › Batch › Output › Batch › Output"));
+    }
+
+    /// A row that keeps its menu path in its label gives a button the label after that path, without its ellipsis.
+    #[test]
+    fn a_button_leaves_out_the_menu_path_its_row_shows() {
+        let row = HelpEntry::new(CommandRef::new("test.row"), "File › Export › Large…").with_path(["File".to_string()]).with_home("No menu item");
+        let text = button_text_of(&row);
+        assert_eq!((text.label.as_str(), text.name.as_str()), ("Export › Large", "File › Export › Large…"));
+        // The home names the item, so the label has no path in front of it: alone, with the id after it that makes its
+        // name distinct, and with that id as a part of the item's own label.
+        for (label, item) in
+            [("File › Large", "File › Large…"), ("File › Large (test.row)", "File › Large…"), ("File › Large (test.row)", "File › Large (test.row)…")]
+        {
+            let row = HelpEntry::new(CommandRef::new("test.row"), label)
+                .with_path(["File".to_string()])
+                .with_home(format!("File › {item}"))
+                .with_ids(["test.row"]);
+            let text = button_text_of(&row);
+            assert_eq!((text.label, text.name), (label.to_string(), format!("File › {label}")));
+        }
+    }
+
     /// A filter whose name the UI language translates shows the translation, English included, and
     /// a search for the manifest's own name still finds it; in German, so does a search for its
     /// English translation.
@@ -2271,6 +2447,16 @@ mod tests {
         assert_ne!(crate::i18n::tr(de, "Open"), "Open", "German translates the app's Open");
         let path = format!("{} › {}", crate::i18n::tr(de, "Object"), crate::i18n::tr(de, "Plug-ins"));
         assert_eq!(shown, Some(format!("{path} › Open › Open")));
+    }
+
+    /// The submenus of Object › Plug-ins that VectorCraft itself has are in the UI language, as the
+    /// menu shows them.
+    #[test]
+    fn a_built_in_submenu_of_plug_ins_is_translated() {
+        let de = Lang::from_code("de").unwrap();
+        let [object, plugins, pen, label] = ["Object", "Plug-ins", "Smart Pen", "Close or Join"].map(|s| crate::i18n::tr(de, s));
+        assert_ne!(pen, "Smart Pen");
+        assert_eq!(name_of(&names(de), "addon.pen.closeJoin"), format!("{object} › {plugins} › {pen} › {label}"));
     }
 
     /// The home English result `id` shows with the app's current layout.

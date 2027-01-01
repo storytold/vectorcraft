@@ -101,7 +101,7 @@ fn vector_stop_edits_skip_a_freeform_fill_selected_after_a_linear_fill() {
 
     let p = paint();
     let mut cx = cx(&d, &s, &p);
-    let skips = |v: &Value| v["skipFreeform"] == json!(true);
+    let skips = |v: &Value| v["skipFreeform"] == json!(true) || v["stop"]["skipFreeform"] == json!(true);
     let mut t = GradientTool::default();
     // A stop drag.
     let chip = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap();
@@ -150,6 +150,10 @@ fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let cx = cx(&d, &s, &p);
     let mut tool = GradientTool::default();
     assert!(tool.overlays(&cx).is_empty(), "generated art does not offer editable gradient handles");
+    let corner = Point::new(100.0, 100.0);
+    tool.pointer(&cx, &ev(PointerKind::Move, corner));
+    assert!(tool.snap.hover_object(&cx, corner).is_some());
+    assert!(tool.hover_object(&cx, corner, Mods::default()).is_none());
     tool.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
     assert!(tool.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, 150.0))).is_empty(), "generated art does not start a gradient edit");
     s.set([mark_id]);
@@ -224,6 +228,12 @@ fn point(v: &Value) -> Point {
 /// Stop offsets in percent (rounded: offsets travel as f32).
 fn offsets(v: &Value) -> Vec<f64> {
     v["stops"].as_array().unwrap().iter().map(|s| (s["offset"].as_f64().unwrap() * 100.0).round()).collect()
+}
+
+/// The stop that a `paint.editGradient` call edits alone, and the `field` it sets there.
+fn one_stop(v: &Value, field: &str) -> (Option<u64>, f64) {
+    assert_eq!(v.get("stops"), None, "the other stops stay out of the call: {v}");
+    (v["stop"]["index"].as_u64(), v["stop"][field].as_f64().unwrap())
 }
 
 #[test]
@@ -426,12 +436,15 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     let mut t = GradientTool::default();
     // Pressing a stop selects it; dragging moves it.
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Down, chip)), vec![GradientTool::select_stop(0)]);
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y))))), vec![40.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, chip.y)))).clone();
+    let (index, offset) = one_stop(&v, "offset");
+    assert_eq!((index, (offset * 100.0).round()), (Some(0), 40.0));
     assert_eq!(t.cursor(&cx, chip, Mods::default()), Cursor::Move);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(0)]);
     // Two stops never lose one: dragged off the bar, the stop stays.
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    assert_eq!(offsets(preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0))))), vec![0.0, 100.0]);
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0)))).clone();
+    assert_eq!(one_stop(&v, "offset"), (Some(0), 0.0));
     t.pointer(&cx, &ev(PointerKind::Up, Point::new(100.0, 260.0)));
     // Alt-drag leaves the original and drags a copy.
     t.pointer(&cx, &with(ALT, ev(PointerKind::Down, chip)));
@@ -457,7 +470,8 @@ fn diamonds_move_midpoints() {
     let mut t = GradientTool::default();
     t.pointer(&cx, &ev(PointerKind::Down, diamond));
     let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(130.0, diamond.y)))).clone();
-    assert!((v["stops"][0]["midpoint"].as_f64().unwrap() - 0.3).abs() < 1e-6, "{v}");
+    let (index, midpoint) = one_stop(&v, "midpoint");
+    assert!(index == Some(0) && (midpoint - 0.3).abs() < 1e-6, "{v}");
 }
 
 #[test]
@@ -473,7 +487,8 @@ fn delete_and_arrows_act_on_the_selected_stop() {
     assert!(t.key(&cx, ToolKey::Delete, Mods::default()).is_empty());
     let a = t.key(&cx, ToolKey::Left, SHIFT);
     let (c, v) = exec(&a[0]);
-    assert_eq!((c, offsets(v)), ("paint.editGradient", vec![0.0, 90.0]));
+    let (index, offset) = one_stop(v, "offset");
+    assert_eq!((c, index, (offset * 100.0).round()), ("paint.editGradient", Some(1), 90.0));
     assert_eq!(a[1], GradientTool::select_stop(1));
     // With three stops Delete removes the selected one and selects its successor.
     let (d, s) = graded(three());

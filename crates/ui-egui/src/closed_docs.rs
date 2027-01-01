@@ -46,6 +46,13 @@ pub(crate) struct ClosedDocs {
     asking: Option<(u64, ScopeHandle)>,
 }
 
+impl ClosedDocs {
+    /// Whether the file of closed document `uid` is being read again.
+    pub(crate) fn is_reading(&self, uid: u64) -> bool {
+        self.reading.iter().any(|r| r.uid == uid)
+    }
+}
+
 /// A closed document whose file is being read again.
 struct Reading {
     uid: u64,
@@ -171,7 +178,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
         return Ok(r);
     }
     if io::being_opened(app, &path) {
-        app.status(crate::i18n::fmt(tl!("“{name}” is being opened."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” is being opened.", &[("name", &name)]));
         return Ok(Value::Null);
     }
     let changed = app.saves.changed_on_disk(uid, std::path::Path::new(&path));
@@ -181,7 +188,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     if changed {
         let Some(dialogs) = app.dialogs() else {
             let r = bring_back(app, uid)?;
-            app.status(crate::i18n::fmt(tl!("“{name}” is open as you closed it. Its file has changed on disk."), &[("name", &name)]));
+            app.status(crate::i18n::fmt("“{name}” is open as you closed it. Its file has changed on disk.", &[("name", &name)]));
             return Ok(r);
         };
         let prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("The file of “{name}” has changed on disk."), &[("name", &name)]))
@@ -196,7 +203,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     let missing = !io::is_web(app) && !std::path::Path::new(&path).exists();
     let r = bring_back(app, uid)?;
     if missing {
-        app.status(crate::i18n::fmt(tl!("“{name}” is open as you closed it. Its file is no longer there."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” is open as you closed it. Its file is no longer there.", &[("name", &name)]));
     }
     Ok(r)
 }
@@ -205,10 +212,11 @@ fn find(app: &VectorcraftApp, uid: u64) -> Option<&ClosedDocument> {
     app.session.closed_documents().iter().find(|c| c.uid() == uid)
 }
 
-/// Brings the tab that has the file `path` open to the front, when there is one. The closed
-/// document stays on the list while what is kept of it is not what the file holds: it has unsaved
+/// Brings the tab that has the file `path` open to the front, when there is one, after a running save to that file. The
+/// closed document stays on the list while what is kept of it is not what the file holds: it has unsaved
 /// changes, or the file has changed. On the web `path` is only a name, which two files can share.
 fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Value>, String> {
+    io::wait_for_save_of(app, path)?;
     let canonical = std::fs::canonicalize(path).ok();
     let Some(index) = io::document_index_for_path(app, path, canonical.as_deref(), &Value::Null) else { return Ok(None) };
     let Some(r) = app.session.activated_reply(index) else { return Ok(None) };
@@ -297,7 +305,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     app.sync_views();
     restore_view(app, uid, index);
     if changed && let Some(name) = app.session.documents().get(index).map(|d| d.title()) {
-        app.status(crate::i18n::fmt(tl!("“{name}” has changed on disk since you closed it. It is open as the file is now."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” has changed on disk since you closed it. It is open as the file is now.", &[("name", &name)]));
     }
 }
 

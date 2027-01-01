@@ -17,7 +17,7 @@ use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
-    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
+    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, NodeId, Unit,
 };
 pub use vectorcraft_engine_base::MAX_ARTBOARDS;
 
@@ -376,7 +376,7 @@ impl DocSettings {
         if !side_in_range(self.width) || !side_in_range(self.height) {
             return Err(side_error(cmd, self.units));
         }
-        match p.get("orientation").and_then(Value::as_str) {
+        match super::recorded_text(p, "orientation", cmd)? {
             None => {}
             Some(o) if o.eq_ignore_ascii_case("portrait") => (self.width, self.height) = (self.width.min(self.height), self.width.max(self.height)),
             Some(o) if o.eq_ignore_ascii_case("landscape") => (self.width, self.height) = (self.width.max(self.height), self.width.min(self.height)),
@@ -395,7 +395,7 @@ impl DocSettings {
         if let Some(b) = p.get("backgroundContents").filter(|v| !v.is_null()) {
             self.background = super::docsetup::background_param(b, cmd)?;
         }
-        if let Some(m) = str_param(p, "colorMode") {
+        if let Some(m) = super::recorded_text(p, "colorMode", cmd)? {
             self.color_mode = match m.to_ascii_lowercase().as_str() {
                 "rgb" | "rgb color" => ColorMode::Rgb,
                 "cmyk" | "cmyk color" => ColorMode::Cmyk,
@@ -495,7 +495,7 @@ impl DocSettings {
     }
 
     /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
-    /// document of the Film & Video profile and hidden in the others.
+    /// document of the Film & Video profile. Other documents inherit the preference.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         if self.color_mode == ColorMode::Cmyk {
@@ -507,7 +507,7 @@ impl DocSettings {
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
         d.canvas = self.canvas;
-        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
+        d.transparency_grid = (self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE)).then_some(true);
         d.artboards = self
             .boards()
             .into_iter()
@@ -1027,6 +1027,8 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
+    let (name, title) = (super::recorded_text(p, "name", C)?, super::recorded_text(p, "title", C)?);
+    let title = name.or(title).map(str::trim).filter(|t| !t.is_empty());
     let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
@@ -1049,7 +1051,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         None => (settings.document(), None, vec![]),
     };
     d.grid = s.prefs.grid();
-    d.title = match str_param(p, "name").or(str_param(p, "title")).map(str::trim).filter(|t| !t.is_empty()) {
+    d.title = match title {
         // New Document offers the next untitled name: taking it uses it up.
         Some(t) if t == s.peek_untitled() => s.next_untitled(),
         Some(t) => t.to_string(),
@@ -1094,7 +1096,7 @@ fn remember(s: &mut Session, settings: &DocSettings) {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<&str> = match str_param(p, "category") {
+    let names: Vec<&str> = match super::recorded_text(p, "category", "file.newPresets")? {
         Some(c) => vec![
             category_names()
                 .find(|n| n.eq_ignore_ascii_case(c))
@@ -1152,7 +1154,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newPresets.delete";
-    let name = str_param(p, "name").unwrap_or("").trim();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim();
     let saved = &mut s.prefs.new_doc_presets;
     let i = saved.iter().position(|q| q.name.eq_ignore_ascii_case(name)).ok_or_else(|| bad(C, format!("no saved preset called `{name}`")))?;
     Ok(json!({ "deleted": saved.remove(i).name }))
@@ -1281,7 +1283,7 @@ impl Session {
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
-        super::fileio::wait_for_native_type_fonts(&doc);
+        super::fileio::wait_for_native_type_fonts(&doc)?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
@@ -1435,7 +1437,8 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
         None => vec![],
     };
-    let apply = |d: &mut Document| -> Result<Vec<String>> {
+    // The warnings, and the objects that took the new style.
+    let apply = |d: &mut Document| -> Result<(Vec<String>, Vec<NodeId>)> {
         if let Some(after) = &fonts {
             super::compositefonts::set_fonts(d, after, &fonts_changed)?;
         }
@@ -1450,25 +1453,28 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
                 .attrs
         };
         let new = GraphicStyle { appearance, ..look.clone() };
-        match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {
-            Some(i) if d.graphic_styles[i].same_look(&new) => {}
+        let followed = match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {
+            Some(i) if d.graphic_styles[i].same_look(&new) => vec![],
             Some(i) => super::style::redefine_in(d, &before, i, new, None, chars),
             None => {
                 let id = d.next_graphic_style_id();
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
+                vec![]
             }
-        }
+        };
         super::textstyles::redefine_normal_char(d, &attrs)?;
-        Ok(warnings)
+        Ok((warnings, followed))
     };
     // An undo step only when the document changes; Undo puts the new-art paints back too.
     let paint_before = super::colormgmt::new_art_colors_before(s)?;
     let mut run = || -> Result<(bool, Vec<String>)> {
         let mut trial = (*s.doc()?.doc).clone();
-        let mut warnings = apply(&mut trial)?;
+        let (mut warnings, _) = apply(&mut trial)?;
         let changed = trial != *s.doc()?.doc;
         if changed {
-            warnings = s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            let followed;
+            (warnings, followed) = s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            s.note_replaced_looks(&followed);
         }
         Ok((changed, warnings))
     };

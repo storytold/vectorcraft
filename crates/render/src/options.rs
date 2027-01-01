@@ -317,7 +317,7 @@ impl RenderOptions {
     }
 
     /// The Image Trace view this render uses for a group.
-    pub(crate) fn trace_view(&self, n: &Node) -> TraceView {
+    pub fn trace_view(&self, n: &Node) -> TraceView {
         if !self.trace_views || self.outline || !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
             return TraceView::Result;
         }
@@ -325,6 +325,13 @@ impl RenderOptions {
             Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
             _ => n.trace_view(),
         }
+    }
+
+    /// The Outline state inside a layer, including its Layer Options.
+    pub fn layer_outline(&self, n: &Node) -> bool {
+        crate::placed_document::LayerMode { options: self.dim_templates && !self.skip_templates, outline: self.outline, images: false }
+            .inside(n)
+            .map_or(self.outline, |mode| mode.outline)
     }
 
     /// The source image the trace view draws, including a hidden source.
@@ -343,6 +350,16 @@ impl RenderOptions {
             }
         }
         Some(source)
+    }
+
+    /// The image transform and the image-space rectangle left of the divider in a Split view.
+    pub fn trace_split_source(&self, n: &Node) -> Option<(craft_geom::Affine, Rect)> {
+        if self.trace_view(n) != TraceView::Split {
+            return None;
+        }
+        let NodeKind::Image(im) = &self.trace_view_source(n)?.kind else { return None };
+        let left = Rect::new(0.0, 0.0, f64::from(im.width) * n.trace_split(), f64::from(im.height));
+        Some((im.xf, left))
     }
 
     /// Whether Rasterize bands are planned as for a coverage draw.

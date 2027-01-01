@@ -13,10 +13,12 @@
 //! read), `download` (set it and confirm to download: `true` for every font that can be, or an array of `{family, style}`) and
 //! `stopDownload` (set it and confirm to stop the download). Both action fields read `false` when unset.
 
+use std::collections::{HashMap, HashSet};
+
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Politeness, Props as _, Show as _, ShowContainer as _, clicked};
-use craft::ui::dialog::{DialogId, FieldRefusal, dialog_id};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Progress as ProgressBar, Shade, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::Notice;
@@ -24,7 +26,7 @@ use craft::ui::patterns::language_packs::{injected, shown, shown_error, size_tex
 use egui::Ui;
 use serde_json::{Value, json};
 
-use super::{KIND, MissingFontsDialog, POLL, State, files_for, missing_rows};
+use super::{FoundFiles, MissingFontsDialog, POLL, State, missing_rows, refresh_open};
 use crate::VectorcraftApp;
 use crate::font_downloads::{self, Access, Caller, End, Font, Offer, Progress};
 
@@ -160,10 +162,24 @@ pub(crate) fn running(ui: &mut Ui, progress: Progress) -> bool {
     stop
 }
 
-/// The offer of `font` in `offers`.
-fn offer_in<'a>(offers: &'a [(Font, Offer)], font: &Font) -> Option<&'a Offer> {
-    offers.iter().find(|(f, _)| f == font).map(|(_, offer)| offer)
+/// `list` by font: the first entry of each.
+fn by_font<T>(list: &[(Font, T)]) -> HashMap<&Font, &T> {
+    let mut first = HashMap::with_capacity(list.len());
+    for (font, value) in list {
+        first.entry(font).or_insert(value);
+    }
+    first
 }
+
+/// What the rows of the missing fonts show about downloads ([`row`]).
+pub(super) struct Rows<'a> {
+    part: &'a Part,
+    offers: HashMap<&'a Font, &'a Offer>,
+    errors: HashMap<&'a Font, &'a String>,
+}
+
+/// The font whose Download was pressed, as it was offered.
+pub(super) struct Wanted(Font, Offer);
 
 impl Part {
     /// Looks the fonts up again when the list version changes. The last offers stay until the lookup finishes.
@@ -179,14 +195,22 @@ impl Part {
         self.progress.is_some()
     }
 
-    fn offer(&self, font: &Font) -> Option<&Offer> {
-        offer_in(&self.offers, font)
+    /// The offers and errors by font, for [`row`].
+    pub(super) fn rows(&self) -> Rows<'_> {
+        Rows { part: self, offers: by_font(&self.offers), errors: by_font(&self.errors) }
+    }
+
+    /// Asks for the font whose Download was pressed, when one was.
+    pub(super) fn want(&mut self, ui: &Ui, wanted: Option<Wanted>) -> Option<Ask> {
+        let Wanted(font, offer) = wanted?;
+        self.wanted = vec![(font, offer)];
+        Some(Ask::Download(caller(ui)))
     }
 
     /// Drops the errors of fonts that are now offered from another file than the one that failed.
     fn drop_old_errors(&mut self) {
-        let Self { errors, offers, tried, .. } = self;
-        errors.retain(|(font, _)| offer_in(offers, font).is_none_or(|now| offer_in(tried, font).is_some_and(|tried| tried.file == now.file)));
+        let (offers, tried) = (by_font(&self.offers), by_font(&self.tried));
+        self.errors.retain(|(font, _)| offers.get(font).is_none_or(|now| tried.get(font).is_some_and(|tried| tried.file == now.file)));
     }
 
     fn may_start(&self) -> bool {
@@ -270,10 +294,11 @@ impl Part {
                 Ok(())
             }
             ("download", Value::Array(fonts)) if !fonts.is_empty() => {
+                let offers = by_font(&self.offers);
                 let named = |font: &Value| {
                     let keys = font.as_object().is_some_and(|o| o.len() == 2) && font["family"].is_string() && font["style"].is_string();
                     let font = font_of(font);
-                    let offer = self.offer(&font).filter(|_| keys)?.clone();
+                    let offer = offers.get(&font).copied().filter(|_| keys)?.clone();
                     Some((font, offer))
                 };
                 match fonts.iter().map(named).collect::<Option<Vec<_>>>() {
@@ -292,13 +317,14 @@ impl Part {
 }
 
 /// Under the missing font `f`: where it can be downloaded from, with its button, and why its last download failed.
-pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
-    let font = font_of(f);
-    if let Some((_, error)) = part.errors.iter().find(|(failed, _)| *failed == font) {
+/// Returns the font when its button was pressed.
+pub(super) fn row(ui: &mut Ui, rows: &Rows, f: &Value) -> Option<Wanted> {
+    let (part, font) = (rows.part, font_of(f));
+    if let Some(error) = rows.errors.get(&font) {
         let text = crate::i18n::fmt(tl!("Couldn't download this font: {error}"), &[("error", &translated(error))]);
         Notice::new(Tone::Bad, text).announce(Politeness::Assertive).show(ui);
     }
-    let Some(offer) = part.offer(&font).cloned() else {
+    let Some(&offer) = rows.offers.get(&font) else {
         if part.looked_up {
             Text::new(tl!("Not available to download")).shade(Shade::Muted).show(ui);
         }
@@ -307,14 +333,11 @@ pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
     let label = crate::i18n::fmt(tl!("Download {font}"), &[("font", &name(&font))]);
     let mut pressed = false;
     Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(details(ui, &offer)).shade(Shade::Muted).show(ui);
+        Text::new(details(ui, offer)).shade(Shade::Muted).show(ui);
         let id = format!("download {} {}", font.family, font.style);
         pressed = clicked(&Button::new(label.clone()).id_salt(id).enabled(part.may_start()).show(ui));
     });
-    pressed.then(|| {
-        part.wanted = vec![(font, offer)];
-        Ask::Download(caller(ui))
-    })
+    pressed.then(|| Wanted(font, offer.clone()))
 }
 
 /// Explain what downloading does before the first per-font button.
@@ -374,7 +397,8 @@ fn start(app: &mut VectorcraftApp, state: &mut State, caller: Caller, mut wanted
     check_roots(app, caller)?;
     // A font installed since the dialog opened is not downloaded.
     let fonts = missing_rows(app, state.uid).map(<[Value]>::to_vec).unwrap_or_default();
-    wanted.retain(|(font, _)| fonts.iter().any(|row| font_of(row) == *font));
+    let missing: HashSet<Font> = fonts.iter().map(font_of).collect();
+    wanted.retain(|(font, _)| missing.contains(font));
     set_fonts(state, fonts);
     if wanted.is_empty() {
         app.status("The fonts are available now, so nothing was downloaded");
@@ -387,27 +411,37 @@ fn start(app: &mut VectorcraftApp, state: &mut State, caller: Caller, mut wanted
 }
 
 /// Lists `fonts` in the dialog; the files found for fonts that are gone go with them.
-fn set_fonts(state: &mut State, fonts: Vec<Value>) {
-    let gone: Vec<Value> = state.fonts.iter().filter(|old| !fonts.iter().any(|new| font_of(new) == font_of(old))).cloned().collect();
-    let files = |of: &[Value], file: &Value| of.iter().any(|font| files_for(&state.found, font).contains(file));
-    let chosen: Vec<Value> = state.chosen.iter().filter(|file| !files(&gone, file) || files(&fonts, file)).cloned().collect();
+pub(super) fn set_fonts(state: &mut State, fonts: Vec<Value>) {
+    let listed: HashSet<Font> = fonts.iter().map(font_of).collect();
+    let gone: Vec<&Value> = state.fonts.iter().filter(|old| !listed.contains(&font_of(old))).collect();
+    let found = FoundFiles::new(&state.found);
+    let files_gone: HashSet<&Value> = gone.iter().flat_map(|font| found.of(font)).collect();
+    let files_left: HashSet<&Value> = fonts.iter().flat_map(|font| found.of(font)).collect();
+    let chosen: Vec<Value> = state.chosen.iter().filter(|file| !files_gone.contains(file) || files_left.contains(file)).cloned().collect();
     state.chosen = chosen;
-    state.found.retain(|row| !gone.iter().any(|font| font_of(font) == font_of(row)));
+    let gone: HashSet<Font> = gone.into_iter().map(font_of).collect();
+    state.found.retain(|row| !gone.contains(&font_of(row)));
     state.download.looked_up = false;
-    state.download.offers.retain(|(font, _)| fonts.iter().any(|row| font_of(row) == *font));
+    state.download.offers.retain(|(font, _)| listed.contains(font));
     state.fonts = fonts;
 }
 
+/// Whether the ended download installed a font, or `None` if no ended download is pending.
+pub(super) fn ended(app: &VectorcraftApp) -> Option<bool> {
+    app.font_downloads.ended()
+}
+
 /// After a download ended: the open documents are laid out in the fonts it installed, as after Add Fonts, and the
-/// dialog lists the fonts still missing, or closes when none is. While a script or a plug-in holds the documents, the
-/// ended download waits.
+/// dialog lists the fonts still missing, or closes when none are missing. Completion waits for scripts and
+/// open plug-in calls. Installed fonts also wait for filters and font previews.
 pub(super) fn finish(app: &mut VectorcraftApp) {
-    if app.session.script_running() || app.session.plugin_calls_open() {
+    let Some(has_fonts) = ended(app) else { return };
+    if app.session.script_running() || app.session.plugin_calls_open() || (has_fonts && app.fonts_held()) {
         return;
     }
     let Some(End { id, fonts, stopped }) = app.font_downloads.take_end() else { return };
     let mut warning = None;
-    if fonts.iter().any(|(_, result)| result.is_ok()) {
+    if has_fonts {
         match app.run("text.rescanFonts", json!({})) {
             Ok(r) => warning = r["warning"].as_str().filter(|w| !w.is_empty()).map(str::to_string),
             Err(e) => {
@@ -417,17 +451,20 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
         }
     }
     let retype_style_missing = crate::panels::retype::similar::ended(app, id, &fonts);
-    let dialogs = app.dialogs();
-    let open = dialogs.as_ref().and_then(|d| d.with(|h| h.get::<MissingFontsDialog>().map(|d| (d.state.uid, d.state.download.job))));
-    let left = open.map(|(uid, _)| missing_rows(app, uid).map(<[Value]>::to_vec).unwrap_or_default());
-    let owns_job = open.is_some_and(|(_, job)| job == Some(id));
+    let dialogs = refresh_open(app).and_then(|_| app.dialogs());
+    let still_missing: HashSet<Font> = dialogs
+        .as_ref()
+        .and_then(|d| {
+            d.with(|h| {
+                h.get::<MissingFontsDialog>().filter(|d| d.state.download.job == Some(id)).map(|d| d.state.fonts.iter().map(font_of).collect())
+            })
+        })
+        .unwrap_or_default();
     let mut installed = 0;
     let mut errors: Vec<(Font, String)> = Vec::new();
     for (font, result) in fonts {
         match result {
-            Ok(()) if owns_job && left.as_ref().is_some_and(|rows| rows.iter().any(|row| font_of(row) == font)) => {
-                errors.push((font, STYLE_NOT_FOUND.to_string()))
-            }
+            Ok(()) if still_missing.contains(&font) => errors.push((font, STYLE_NOT_FOUND.to_string())),
             Ok(()) => installed += 1,
             Err(error) => errors.push((font, error)),
         }
@@ -435,34 +472,17 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
     if let Some(status) = status(installed, &errors, stopped, warning.as_deref(), retype_style_missing) {
         app.status(status);
     }
-    let (Some(dialogs), Some(left)) = (dialogs, left) else { return };
-    let empty = left.is_empty();
+    let Some(dialogs) = dialogs else { return };
     dialogs.with(|h| {
-        if let Some(dialog) = h.get_mut::<MissingFontsDialog>() {
-            set_fonts(&mut dialog.state, left);
-            if owns_job {
-                let part = &mut dialog.state.download;
-                (part.job, part.progress, part.errors) = (None, None, errors);
-                part.drop_old_errors();
-            }
+        if let Some(dialog) = h.get_mut::<MissingFontsDialog>().filter(|d| d.state.download.job == Some(id)) {
+            let part = &mut dialog.state.download;
+            (part.job, part.progress, part.errors) = (None, None, errors);
+            part.drop_old_errors();
         }
     });
-    let ctx = app.ui_ctx.clone();
-    if let (true, Some(ctx)) = (empty, &ctx) {
-        // The answer is taken here: the next document's dialog may open in this frame.
-        dialogs.with(|h| {
-            h.cancel_by_id(ctx, own_id());
-            let _ = h.take::<MissingFontsDialog>();
-        });
-        app.ui.pending_font_answer = None;
-    }
-    if let Some(ctx) = ctx {
+    if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-}
-
-fn own_id() -> DialogId {
-    dialog_id(KIND)
 }
 
 /// Reports the download outcome. Returns `None` when every font was downloaded and the rescan left a warning,

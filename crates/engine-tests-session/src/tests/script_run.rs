@@ -42,6 +42,63 @@ fn a_run_that_changes_nothing_leaves_no_step_no_mark_and_no_journal_entry() {
     }
 }
 
+/// Moving a path back to its starting point in a script keeps redo. A save after the moves still saves the document.
+#[test]
+fn a_run_with_canceling_moves_keeps_redo_and_preserves_a_save() {
+    let dir = fresh_folder("canceling-moves");
+    let path = dir.join("moves.vectorcraft");
+    let moves = "vc.run('object.move', {dx: 8, dy: 0}); vc.run('object.move', {dx: -8, dy: 0});";
+    for save in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("path.create", &json!({"d": "M 10 10 H 30 V 30 Z"})).unwrap();
+        s.execute("object.move", &json!({"dx": 4, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let st = s.active().unwrap();
+        let before = st.doc.clone();
+        let undo = st.history.undo.len();
+        let result = if save {
+            let source = format!("{moves} vc.run('file.saveAs', {{path: {:?}, modified: 123}});", path.to_string_lossy());
+            run_allowed(&mut s, &dir, &source)
+        } else {
+            run(&mut s, moves)
+        };
+        assert_eq!(result.unwrap()["changed"], json!([]));
+        let st = s.active().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+        assert_eq!(st.doc.layers, before.layers);
+        if save {
+            assert!(path.exists());
+            assert_eq!(st.doc.metadata.modified, Some(123));
+            assert!(!st.is_dirty());
+        }
+    }
+}
+
+/// A script that restores the selected stroke's weight still records the change to new art's stroke weight.
+#[test]
+fn a_run_keeps_a_change_to_new_art_weight_when_the_document_matches() {
+    // The moves push the steps that changed the weight out of the history.
+    let moves = "for (var i = 0; i < 20; i++) { vc.run('object.move', {dx: i % 2 ? -5 : 5, dy: 0}); }";
+    for (limit, more) in [(None, ""), (Some(4), moves)] {
+        let mut s = two_docs();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1, "defaultsOnly": true})).unwrap();
+        let st = s.doc_mut().unwrap();
+        // The undo step for the run, when it gets one, must not push out one of the steps counted here.
+        st.history.undo.truncate(1);
+        st.history.limit = limit.unwrap_or(st.history.limit);
+        let (before, undo) = (st.doc.clone(), st.history.undo.len());
+        run(&mut s, &format!("vc.run('stroke.weightUp'); vc.run('stroke.weightDown'); {more}")).unwrap();
+        let st = s.active().unwrap();
+        assert!(st.doc.unchanged_since(&before), "{limit:?}");
+        assert_eq!(st.history.undo.len(), undo + 1, "{limit:?}");
+        assert_eq!(st.history.undo.last().unwrap().label, "Run Script");
+        assert_eq!(s.paint.stroke_width, 3.0);
+    }
+}
+
 #[test]
 fn a_caught_command_failure_leaves_nothing_behind_and_the_script_goes_on() {
     let mut s = two_docs();
@@ -290,12 +347,12 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
         assert!(e.contains("SyntaxError"), "{name}: {e}");
     }
     // Script text given without a file keeps the ExtendScript language.
-    assert!(run(&mut s, "const c = 1;").unwrap_err().to_string().contains("SyntaxError"));
+    assert!(run(&mut s, "let c = 1;").unwrap_err().to_string().contains("SyntaxError"));
     // A named engine reads each run the way that run's script does.
     s.execute("script.run", &path(&write("first.jsx", "#targetengine kept\nvar kept = 1;"))).unwrap();
     let modern = s.execute("script.run", &path(&write("second.js", "#targetengine kept\nlet k2 = kept + 1;\nvc.log(k2);"))).unwrap();
     assert_eq!(modern["log"], json!([2]), "{modern}");
-    let legacy = s.execute("script.run", &path(&write("third.jsx", "#targetengine kept\nvc.log(k2);\nconst c = 1;")));
+    let legacy = s.execute("script.run", &path(&write("third.jsx", "#targetengine kept\nvc.log(k2);\nlet c = 1;")));
     assert!(legacy.unwrap_err().to_string().contains("SyntaxError"));
     let fourth = "#targetengine kept\nvc.log(k2 + kept);\ntry { eval('let x = 1'); } catch (e) { vc.log(e.name); }";
     let legacy = s.execute("script.run", &path(&write("fourth.jsx", fourth))).unwrap();
@@ -310,6 +367,36 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     assert_eq!(kept["log"], json!(["1xy"]), "{kept}");
     let e = s.execute("script.run", &path(&write("pattern.jsx", "var [a] = [1];"))).unwrap_err().to_string();
     assert!(e.contains("SyntaxError"), "{e}");
+}
+
+#[test]
+fn a_jsx_script_and_the_files_it_reads_may_declare_constants() {
+    let dir = fresh_folder("jsx-const");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        json!({"path": p.to_string_lossy()})
+    };
+    write("lib.jsxinc", "const libVersion = 'one';\nfunction version() { return libVersion; }\n");
+    write("more.jsx", "const more = libVersion + '+';\nmore;\n");
+    let main = "#include \"lib.jsxinc\"\nlibVersion = 'two';\nvc.log(version());\nvc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n";
+    let mut s = two_docs();
+    let r = s.execute("script.run", &write("main.jsx", main)).unwrap();
+    assert_eq!(r["log"], json!(["one", "one+"]), "{r}");
+    let r = run(&mut s, "const c = 1; c = 2; vc.log(c);").unwrap();
+    assert_eq!(r["log"], json!([1]), "{r}");
+    // `#strict on` makes the assignment an error.
+    let e = run(&mut s, "#strict on\nconst c = 1; c = 2;").unwrap_err().to_string();
+    assert!(e.contains("TypeError"), "{e}");
+    // A kept engine keeps a constant between runs, and a run that declares it again gives it the new value.
+    let kept = |n: i32| format!("#targetengine jsxconst\nconst k = {n};\nk = 0;\nvc.log(k);");
+    assert_eq!(run(&mut s, &kept(1)).unwrap()["log"], json!([1]));
+    assert_eq!(run(&mut s, "#targetengine jsxconst\nk = 5;\nvc.log(k);").unwrap()["log"], json!([1]));
+    assert_eq!(run(&mut s, &kept(2)).unwrap()["log"], json!([2]));
+    // An engine that a `.js` script started reads the statement in a later `.jsx` run too.
+    s.execute("script.run", &write("start.js", "#targetengine jsconst\nlet started = 1;\n")).unwrap();
+    let later = "#targetengine jsconst\nconst k = 1;\nk = 2;\nvc.log(k + ' ' + new Function('const f = 3; return f;')());";
+    assert_eq!(run(&mut s, later).unwrap()["log"], json!(["1 3"]));
 }
 
 #[test]
@@ -909,7 +996,9 @@ fn values_that_cannot_cross_are_named_and_shared_ones_can() {
     let cases = [
         ("var a = {}; a.a = a; vc.run('shape.rectangle', a);", "RangeError|TypeError"),
         ("var a = {}, c = a; for (var i = 0; i < 100; i++) { c.n = {}; c = c.n; } vc.run('shape.rectangle', a);", "RangeError|TypeError"),
-        ("vc.run('shape.rectangle', {x: 1/0});", "RangeError|TypeError"),
+        ("vc.run('shape.rectangle', {x: 1/0});", ".x is not a finite number"),
+        ("vc.run('shape.rectangle', {x: NaN});", ".x is not a finite number"),
+        ("vc.run('command.batch', {commands: [{command: 'shape.rectangle', params: {x: -1/0}}]});", ".x is not a finite number"),
         ("vc.run('shape.rectangle', {x: function () {}});", "RangeError|TypeError"),
         ("vc.run('shape.rectangle', 7);", "TypeError"),
         ("vc.run(7);", "TypeError"),

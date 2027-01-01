@@ -5,7 +5,7 @@ arbitrary machine code and cannot work in the browser build. Instead, plug-ins a
 sandbox. One `.wasm` file works on macOS, Windows, Linux and the web. The design follows PhotoCraft's plug-in API (same
 sandbox, same manifest and parameter schema), extended for vector documents.
 
-There are five kinds of plug-in:
+There are seven kinds of plug-in:
 
 - **Object filters** read the selected paths and compound paths (geometry, fills, strokes, gradients, opacity)
   and return the objects to keep, change or add. A run is one undo step, and a run that changes nothing records
@@ -21,6 +21,8 @@ There are five kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
+- **Generators** draw art from their parameters and are given no objects of the document. The art goes into a generated
+  art object that keeps the parameters, so it can be drawn again with changed ones ([generators](#generators)).
 - **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
   opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
   one undo step ([panels](#panels)).
@@ -44,7 +46,7 @@ The existing plug-in interface includes dedicated dockable panels, native number
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
-| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) or [exporter](#heavy-exporters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
+| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli run` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). An `mcp` session without a window keeps an installed plug-in only for that session. A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) or [exporter](#heavy-exporters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in `vectorcraft-cli run` started with `--allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.capabilities` | `{}` | Reports supported manifest API levels, the WebAssembly ABI version, plug-in kinds, permission names, events and WebAssembly host imports. Works without an open document or an installed module. Use `plugin.inspect` to validate a specific module. A supported permission name does not grant that permission. |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` with optional `entry` and `archiveHash` for `.zip` archives, or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
@@ -182,7 +184,7 @@ field for the plug-in.
 
 ### Generators
 
-A plug-in of kind `generator` draws art from its parameters alone. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
+A plug-in of kind `generator` draws art from its parameters and is given no objects of the document. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
 art was drawn with and the art itself, so the art can be drawn again when the parameters change.
 
 - **Menus.** Installed generators are listed under **Object › Plug-ins** with the filters. One without parameters
@@ -329,7 +331,7 @@ to be installed at once. When the desktop app starts, its window shows while the
 finish. Plug-in commands, commands that edit a document, exports, File › Open, control-channel requests and files
 opened at launch wait for them first; view commands and queries chosen from a menu do not. Until then a live effect
 whose plug-in is still loading is drawn as if it weren't there, and another window's `plugin.list` reports the folder
-as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli` and `plugin.reload` wait for
+as `{"folder", "loading": true}`. A folder set later in Preferences, `vectorcraft-cli run` and `plugin.reload` wait for
 the loads before they go on. A module whose load panics is skipped with a log record and listed as one that
 [didn't load](#plug-ins-that-didnt-load), and the others install. So is a module whose read and load take 10 s or longer (VectorCraft's own limit), also one that would have
 finished later, such as a module on a slow network share. The launch marker names every module still loading, so when
@@ -743,7 +745,8 @@ events of a gesture ([limits](#tools)). A failure, including an `error`, clears 
 failures in a row after which the tool stops. The failure that stops the tool also discards `state` and shows its
 message in the status bar. Other failures keep `state` and show no message. If a `hoverEnd` stops the tool, the message
 shows at the next move or press. Over MCP, a `move` event of [`pointer_gesture`](mcp.md) outside a gesture is a hover,
-also in Presentation Mode or with a popup open. It has no event for the pointer leaving, so it sends no `hoverEnd`.
+even in Presentation Mode or with a popup open. A `leave` event after the `move` sends the `hoverEnd`. In the desktop
+app's Presentation Mode, the next frame clears the guides without a `hoverEnd`.
 
 ## The sandbox
 
@@ -813,10 +816,10 @@ how much there is only once the run has ended.
 
 - **Installing asks first.** Install Plug-in… and File › Open show what the filter asks for, with its ID and file
   SHA-256, and install it once the user clicks OK (see [Permissions](#permissions) for who can). `plugin.install` refuses it without `allowHeavy: true`,
-  and refuses `allowHeavy` from a request except in a session started with `vectorcraft-cli --allow-plugin-grants`
-  (`plugin.inspect` shows the budget beforehand). A filter kept in the `Plug-ins` folder was agreed to and is installed
-  again at startup. The Additional Plug-ins Folder skips heavy filters with a note in its report, since loading a folder
-  asks nobody.
+  and refuses `allowHeavy` from a request except in `vectorcraft-cli run` started with `--allow-plugin-grants`
+  (`plugin.inspect` shows the budget beforehand). The desktop app and `vectorcraft-cli run` keep an approved filter
+  in the `Plug-ins` folder and load it again at startup. The Additional Plug-ins Folder skips heavy filters with a note
+  in its report, since loading a folder asks nobody.
 - **It runs in the background.** Its dialog has no Preview. OK (or the menu item, without parameters) runs it on a
   thread of its own while editing goes on, shown in the status bar and, after a moment, in a progress window with
   Cancel (also Esc) and Continue in Background (`plugin.cancelRuns`, `plugin.hideRuns`). When it is done its result is
@@ -942,12 +945,12 @@ capability model proposed for PhotoCraft plug-ins
   needs no approval still installs at once from any request. This is VectorCraft's own rule.
 - `plugin.install` refuses the module, naming the permissions it needs, unless this module already has a recorded grant
   (`plugin.inspect`'s `needsApproval` tells it beforehand). A request's `grant` is refused too: `plugin.install` takes
-  it only with the approval the dialog gives. A `vectorcraft-cli mcp` or `run` started with `--allow-plugin-grants`
+  it only with the approval the dialog gives. A `vectorcraft-cli run` started with `--allow-plugin-grants`
   takes `grant` and `allowHeavy` from any request; only the person starting the process can set that flag, and it
-  doesn't apply to a running app. `mcp` refuses the flag together with `--automation-read-root` or
-  `--automation-write-root`: a server confined to folders has no plug-in store, so it reads no `grants.json`, and a
-  module that lists permissions or asks for a heavy budget does not install there. Without the flag, MCP in headless
-  mode and the CLI install a module that lists permissions only when its hash is recorded in the shared `grants.json`.
+  doesn't apply to a running app. `mcp` doesn't take the flag: without a window, its server is confined to folders and
+  has no plug-in store, so it reads no `grants.json`, and a
+  module that lists permissions or asks for a heavy budget does not install there. Without the flag, `run`
+  installs a module that lists permissions only when its hash is recorded in the shared `grants.json`.
   A person's approval in the desktop app records it, and so does a `grant` accepted under `--allow-plugin-grants`. A
   recorded grant counts as approved in later sessions without the flag and in the desktop app. With
   `VECTORCRAFT_NO_PREFS` set there is no store, and a `grant` accepted under the flag lasts for that session only.
@@ -989,7 +992,7 @@ capability model proposed for PhotoCraft plug-ins
   if the other plug-in would need `replace: true` or the changed grant no longer approves the module. A
   `plugin.remove` in another session waits until the install has written the `Plug-ins` folder, and then removes the
   module and its grant. Loading the `Plug-ins` folder or a plug-ins folder in another session waits for it too.
-  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli` beside the app, waits as well: each
+  Another process using the same `Plug-ins` folder, for example `vectorcraft-cli run` beside the app, waits as well: each
   window or process locks `disabled.lock` in the folder while it reads and changes the stored modules, `grants.json`,
   `disabled.json` and the plug-ins' settings and caches. An install therefore keeps a module with its own grant, and a
   grant or setting written in one process does not undo one written in another. When `disabled.lock` can't be
@@ -1010,7 +1013,7 @@ capability model proposed for PhotoCraft plug-ins
   stops counting in either of these cases
   does not count for any session in the same process that uses the same `Plug-ins` folder, by any path to it, until
   `grants.json` can be written for that plug-in, as when the plug-in is granted again. Another process on the same
-  folder, for example `vectorcraft-cli` beside the app, still reads `grants.json` as it is written. A grant for the
+  folder, for example `vectorcraft-cli run` beside the app, still reads `grants.json` as it is written. A grant for the
   same id kept in another `Plug-ins` folder counts. In Safe Mode, and for a stored module that the user disabled,
   VectorCraft does not read the module, and `grants.json` keeps the grant for its id. The Additional Plug-ins Folder
   and `plugin.reload` do not change the `Plug-ins` folder: when they leave a module that lists no permissions under an
@@ -1066,6 +1069,8 @@ Drawing evaluates effects often, so live-effect results are cached by plug-in in
 geometry, fill rule, reference box and the paints the effect is given: a plug-in runs again only when one of them
 changes. Failures are cached too. The swatches and patterns a painted result names are checked against the document
 each time it is drawn, and a paint linked to a global swatch is drawn in that swatch's current color at its own tint.
+A gradient stop with process `plates` is drawn in the color of the spot ink and the plates together. When the effect was
+given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color.
 
 #### Grants file integrity
 
@@ -1122,9 +1127,13 @@ store can't raise the generation, VectorCraft logs a warning.
 When the key store can't be reached (it is locked, or a headless Linux session has no Secret Service), no
 `grants.json` grants anything and VectorCraft writes none: an approval lasts for the session only, the module stored
 for the id is not replaced, and `plugin.remove` of a plug-in returns an error and leaves the plug-in installed, as for a
-grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in.
-`plugin.remove` of an id that isn't installed deletes the module stored for it that didn't load, such as one an
-earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
+grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in, when
+the plug-in lists no permissions, and when its module is stored but isn't installed. The error says why the key store
+can't be used. Start or unlock the key store and run `plugin.remove` again. To keep the plug-in from loading at the next
+launch without a key store, run `plugin.setEnabled` with `"enabled": false`; it returns `"saved": true` when the choice
+is stored.
+While the key store can be reached, `plugin.remove` of an id that isn't installed deletes the module stored for it that
+didn't load, such as one an earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
 MAC does not protect against another program running as the same user, which can read the key from the key store or
 change VectorCraft itself.
 
@@ -1246,7 +1255,7 @@ the run waits for it. A live effect runs while the art draws, so keep the entrie
   automatic eviction: a write past a cap fails with `-4`, and the plug-in or the user clears entries. A cache write
   also fails with `-4` when the `cache` folder holds more than 8,192 items; clearing the cache removes every file in
   it.
-- The desktop app and `vectorcraft-cli` keep them in a folder named from the id under `storage/` in the `Plug-ins`
+- The desktop app and `vectorcraft-cli run` keep them in a folder named from the id under `storage/` in the `Plug-ins`
   folder (ids that differ only in case get two folders): `settings.json` and a `cache` folder with one file per entry,
   named by the host. A settings file that is too large or doesn't parse is moved to `settings.unreadable.json`,
   replacing an earlier one there, and the settings start empty. A link in that folder is refused (`-5`). Writes go to a
@@ -1604,7 +1613,7 @@ or the document's contents.
   `plugin.run` may be a color object as paints hold one or a hex string, and the plug-in always gets a color object, its
   components clamped, such as `{"model": "rgb", "r": 0.23, "g": 0.48, "b": 0.84}`; a hex string and the picker's choice
   are display colors, given as the working RGB color that shows as them, so in a working RGB space other than sRGB the
-  numbers differ from the hex) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
+  numbers differ from the hex, and the alpha part of `#rrggbbaa` is left out) and, at `api` 8, `file` ([chosen files](#chosen-files-api-level-8)). Hosts from before
   `color` refuse a manifest that uses it. A plug-in declares up to 256
   parameters in total per parameter list. At most 64 ungrouped parameters may appear in any tab, counting shared
   ungrouped parameters toward each tab's limit. Without tabs the limit is 64 ungrouped parameters in the dialog.
@@ -1751,7 +1760,9 @@ An importer that sets `readsParts` gets no bytes and [reads the file in parts](#
   `{"type": "gradient", "gradient": {"kind": "Linear"|"Radial"|"Conic"|"Diamond"|"Freeform"|"Contour", "stops": [{offset,
   color, opacity, midpoint, swatch?, tint?, plates?}], "dither"?, "method"?: "Perceptual"|"HueClockwise"|"HueCounterclockwise",
   "spread"?: "Repeat"|"Reflect", "repeats"?: 1–100, "midpoints"?: "Smooth"}, "geom"?, "angle", "freeform"?, "contour"?: {"distance", "direction":
-  "inward"|"outward", "corners"?: "sharp"}}`, `{"type": "pattern", "pattern", "xf"?}`. Without `spread` the end colors
+  "inward"|"outward", "corners"?: "sharp"}, "shape"?}`, `{"type": "pattern", "pattern", "xf"?}`. `shape` has the form of
+  `geom` and gives a radial, conic or diamond gradient without a `geom` its aspect ratio and focal point on each object
+  it fits; its vector is not used. Without `spread` the end colors
   carry on past the ends (`"Pad"`), without `repeats` the stops run once, and without `corners` an outward contour
   gradient goes round the corners of its shape. Colours are `{"model": "rgb", r, g, b}`,
   `{"model": "cmyk", c, m, y, k}`, `{"model": "gray", k}` (ink: 0 white, 1 black) or `{"model": "lab", l, a, b}`; components 0–1 except Lab's.
@@ -2023,8 +2034,14 @@ For an **object filter**, the output is the new state of the input objects:
   objects' faces, reading or outlining an anchor of the art counting as 16. Building the solids and surfaces of the 3D
   effects one output adds may take 1,000,000,000 steps together: a face counts as 32, a point of an outline as 8, and an
   inflated shape takes about a million. The solid is built from the shape after the geometry effects listed before the 3D
-  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). An output past either limit is
-  refused and nothing changes. One effect alone has only the limits `effect.apply` has.
+  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). The visible 3D effects that an output
+  makes build again count toward both limits as well. They are the ones an object keeps when the output changes its path,
+  its text, the outline of its strokes, the kind of its paints, the effects before the 3D effect, or its opacity from or
+  to 0, and the ones of the groups and layers around changed, new and deleted objects. Another color, pattern or gradient
+  of the same kind counts only where a visible live-effect plug-in, which is given the paints, is on the object or on a
+  group or layer around it. An object is drawn without its kept 3D effect when the effect can't be built from the new
+  shape. An output past either limit is refused and nothing changes. One effect alone has only the limits `effect.apply`
+  has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.

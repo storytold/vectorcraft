@@ -106,7 +106,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 ),
                 session.documents().iter().map(|doc| doc.uid).collect::<Vec<_>>(),
                 file_capabilities(app),
-                (prefs.export_for_screens_extended, vectorcraft_render::effects::stroke::trim_key()),
+                (
+                    prefs.export_for_screens_extended,
+                    vectorcraft_render::effects::stroke::trim_key(),
+                    vectorcraft_ui_dialogs::panels::asset_export::thumb_drops(),
+                ),
             ),
         ),
         "attributes" => generation(ctx, id, (ui.attributes_panel.clone(), session.recent_urls.clone())),
@@ -215,7 +219,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                         borrowed(ctx, "layer-rows", &st.layer_rows),
                         st.active_layer,
                         st.isolation,
-                        crate::canvas::shows_transparency_grid(st),
+                        crate::canvas::shows_transparency_grid(st, app.session.prefs.transparency_grid_by_default),
                         ui.layers_ui.art_anchors.get(&st.uid).copied(),
                     )
                 }),
@@ -234,8 +238,16 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             (
                 alignment(app),
                 transform(app),
-                (ui.view.snap_to_point, ui.view.snap_to_grid, ui.view.rulers, ui.view.grid, ui.view.guides, ui.view.smart_guides),
-                (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
+                (
+                    ui.view.snap_to_point,
+                    ui.view.snap_to_grid,
+                    ui.view.rulers,
+                    ui.view.grid,
+                    ui.view.guides,
+                    ui.view.smart_guides,
+                    crate::menus::toggle_on(app, "view.transparencyGrid", &Value::Null) == Some(true),
+                ),
+                (session.keyboard_increment(), prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (
@@ -261,7 +273,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),
-                panels::properties::memo_quick_actions(app),
+                (panels::properties::memo_quick_actions(app), panels::pathfinder::shortcut_inputs(app, ctx)),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
                 (vectorcraft_render::effects::stroke::trim_key(), borrowed(ctx, "new-doc-presets", &prefs.new_doc_presets)),
             ),
@@ -398,13 +410,13 @@ pub(crate) fn alignment(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
 pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
     let prefs = &app.session.prefs;
     (
-        app.ui.transform_panel.reference_point,
+        (app.ui.transform_panel.reference_point, app.ui.transform_panel.size_unit, app.ui.transform_panel.artboard_size_unit),
         app.ui.transform_panel.popover,
         (app.ruler_origin(), app.view().map(|v| v.artboard), app.session.active().and_then(|st| st.isolation)),
         app.ui.screen_mode,
         panels::part_hidden(app, "xf-hide-options"),
         prefs.use_registration_point_for_symbol,
-        (prefs.constrain_proportions, prefs.transform_unit_steps),
+        (prefs.constrain_proportions, prefs.transform_unit_steps, prefs.size_unit_menu),
         prefs.transform_panel_patterns.clone(),
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),

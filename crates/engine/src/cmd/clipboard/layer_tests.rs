@@ -301,25 +301,28 @@ fn a_clipping_layer_of_a_copied_svg_pastes_as_a_clip_group() {
     assert!(matches!(&trim.kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{trim:?}");
 }
 
-/// `clipboard.importSvg` brings in the art of a hidden layer visible: the objects of a plain layer,
-/// and the group of a layer with a look of its own with what it holds.
+/// `clipboard.importSvg` brings in the art of a hidden layer hidden: the objects of a plain layer,
+/// and the group of a layer with a look of its own, whose members keep their own setting. The art
+/// of a visible layer beside them stays visible.
 #[test]
-fn hidden_layers_of_a_copied_svg_paste_visible() {
+fn hidden_layers_of_a_copied_svg_paste_hidden() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
         <clipPath id="round"><circle cx="200" cy="150" r="40"/></clipPath>
+        <g id="Shown"><rect x="100" y="50" width="200" height="200" fill="#00ff00"/></g>
         <g id="Below" display="none"><rect x="100" y="50" width="200" height="200" fill="#8080ff"/></g>
         <g id="Trim" clip-path="url(#round)" display="none"><rect x="120" y="70" width="160" height="160" fill="#ff0000"/></g>
     </svg>"##;
     let (file, _) = crate::cmd::fileio::import_svg(svg, None).unwrap();
     let hidden: Vec<bool> = file.layers.iter().map(|l| !l.visible).collect();
-    assert_eq!(hidden, [true, true], "both layers of the file are hidden");
+    assert_eq!(hidden, [false, true, true], "two layers of the file are hidden");
     let mut s = session();
     let read = s.execute("clipboard.importSvg", &json!({ "svg": svg })).unwrap();
-    assert_eq!(read["count"], 2, "{read}");
+    assert_eq!(read["count"], 3, "{read}");
     let ids = paste_in_place(&mut s);
-    assert!(node(&s, ids[0]).visible);
-    let trim = node(&s, ids[1]);
-    assert_eq!((trim.name.as_deref(), trim.clips(), trim.visible), (Some("Trim"), true, true));
+    let visible: Vec<bool> = ids.iter().map(|id| node(&s, *id).visible).collect();
+    assert_eq!(visible, [true, false, false]);
+    let trim = node(&s, ids[2]);
+    assert_eq!((trim.name.as_deref(), trim.clips()), (Some("Trim"), true));
     let members: Vec<bool> = trim.children().unwrap().iter().map(|c| c.visible).collect();
     assert_eq!(members, [true, true]);
 }
@@ -524,7 +527,7 @@ fn a_paste_keeps_a_painted_clipping_path_whose_art_is_drawn_too_deep() {
         assert!(!d.too_deep(None), "the file is within the caps");
 
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let group = isolated_group(&mut t);
         if target_painted {
             doc_mut(&mut t).node_mut(group).unwrap().appearance.set_fill(yellow());
@@ -560,7 +563,7 @@ fn a_paste_that_draws_other_art_too_deep_is_refused() {
     }
     for (name, use_parent) in [("innermost group (children 32 deep)", false), ("parent group (children 31 deep)", true)] {
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let innermost = deepest_isolated_group(&mut t);
         let group = if use_parent {
             let parent = t.doc().unwrap().doc.parent_of(innermost).unwrap();
@@ -611,7 +614,7 @@ fn art_drawn_too_deep_in_the_deepest_group_is_left_out_with_a_warning() {
         assert!(!d.too_deep(None), "the file is within the caps");
 
         let mut t = session();
-        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
         let innermost = deepest_isolated_group(&mut t);
         let pasted = t.execute("edit.pasteInPlace", &json!({}));
         if alone {

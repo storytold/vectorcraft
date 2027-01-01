@@ -5,7 +5,7 @@ use crate::*;
 use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, Knockout, Node, OpacityMask};
+use vectorcraft_doc::{Appearance, AppearanceItem, Knockout, Node, OpacityMask, StrokeLayer};
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -346,11 +346,16 @@ fn assert_blends_as_drawn_directly(what: &str, show: &dyn Fn(&mut Document, Blen
             assert_same_picture(&drawn(show, blend), &art, &format!("{what}, {how}, {blend:?}"));
             art
         });
-        // The blue channel of the art is full: Multiply lets the backdrop's 20% through.
-        let blue = |r: &Rendered| r.pixels.iter().skip(2).step_by(4).copied().collect::<Vec<u8>>();
-        let differ = blue(&plain).into_iter().zip(blue(&multiplied)).filter(|(a, b)| a.abs_diff(*b) > 40).count();
+        let differ = blue_differences(&plain, &multiplied);
         assert_eq!(differ >= 100, how != "isolated", "{what}, {how}: {differ} pixels show the blend mode");
     }
+}
+
+/// How many pixels of `a` and `b` differ in the blue channel, which is full in the art: Multiply lets the
+/// backdrop's 20% through.
+fn blue_differences(a: &Rendered, b: &Rendered) -> usize {
+    let blue = |r: &Rendered| r.pixels.iter().skip(2).step_by(4).copied().collect::<Vec<u8>>();
+    blue(a).into_iter().zip(blue(b)).filter(|(a, b)| a.abs_diff(*b) > 40).count()
 }
 
 /// A group around a placed document blends with the art below as the group around the art of its file
@@ -564,6 +569,80 @@ fn a_group_around_a_brushed_stroke_blends_as_the_brush_art_does() {
         };
         assert_blends_as_drawn_directly(what, &show, &direct);
     }
+}
+
+/// The strokes that a group paints its members with blend with the art below a group around it as strokes of
+/// the members do: by their own blend mode, and by the art of their brush, also when a translucent stroke
+/// paints several members.
+#[test]
+fn a_group_around_a_group_with_a_stroke_of_its_own_blends_as_that_stroke_does() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let with_stroke = |d: &mut Document, members: Vec<Node>, stroke: &StrokeLayer| {
+        let mut g = group(d, members, 1.0, Blend::Normal, false);
+        g.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() }.into();
+        g
+    };
+    let square = |d: &mut Document| rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+    let wide = |blend: Blend| StrokeLayer { blend, ..StrokeLayer::new(Paint::solid(Color::rgb(S[0], S[1], S[2])), 20.0) };
+    let show = |d: &mut Document, blend: Blend| {
+        let member = square(d);
+        with_stroke(d, vec![member], &wide(blend))
+    };
+    let direct = |d: &mut Document, blend: Blend| {
+        let (member, mut line) = (square(d), square(d));
+        line.appearance = Appearance { items: vec![AppearanceItem::Stroke(wide(blend))], ..Default::default() }.into();
+        group(d, vec![member, line], 1.0, Blend::Normal, false)
+    };
+    assert_blends_as_drawn_directly("a blend mode", &show, &direct);
+
+    let lines = |d: &mut Document, blend: Blend| {
+        let mut art = rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+        art.blend = blend;
+        let kind = BrushKind::Scatter(Scatter { art, spacing: (150.0, 150.0), ..Default::default() });
+        store(d, &[Brush { name: "Brush".into(), kind }]);
+        let (upper, mut lower) = (brushed_line(d), brushed_line(d));
+        lower.transform(Affine::translate((0.0, 30.0)), false);
+        vec![upper, lower]
+    };
+    for opacity in [1.0, 0.5] {
+        let show = |d: &mut Document, blend: Blend| {
+            let mut members = lines(d, blend);
+            let Some(AppearanceItem::Stroke(mut stroke)) = members[0].appearance.items.last().cloned() else { panic!("a stroke") };
+            stroke.opacity = opacity;
+            for member in &mut members {
+                member.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            }
+            with_stroke(d, members, &stroke)
+        };
+        let direct = |d: &mut Document, blend: Blend| {
+            let members = lines(d, blend);
+            group(d, members, opacity, Blend::Normal, false)
+        };
+        assert_blends_as_drawn_directly(&format!("brush art at {opacity}"), &show, &direct);
+
+        let [plain, multiplied] = [Blend::Normal, Blend::Multiply].map(|blend| {
+            let art = in_a_knockout_element(&direct, blend);
+            assert_same_picture(&in_a_knockout_element(&show, blend), &art, &format!("a knockout element at {opacity}, {blend:?}"));
+            art
+        });
+        let differ = blue_differences(&plain, &multiplied);
+        assert!(differ >= 100, "a knockout element at {opacity}: {differ} pixels show the blend mode");
+    }
+}
+
+/// What `make` makes, over a rectangle in the backdrop color, as an element of an isolated knockout group.
+fn in_a_knockout_element(make: &dyn Fn(&mut Document, Blend) -> Node, blend: Blend) -> Rendered {
+    render(&doc(|d| {
+        let whole = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let (lower, n) = (rect(d, whole, B), make(d, blend));
+        let mut element = group(d, vec![lower, n], 1.0, Blend::Normal, false);
+        // One element of the knockout group, not two.
+        element.knockout = Knockout::Off;
+        let below = rect(d, whole, [1.0, 0.0, 0.0]);
+        let mut knockout = group(d, vec![below, element], 1.0, Blend::Normal, true);
+        knockout.knockout = Knockout::On;
+        knockout
+    }))
 }
 
 /// The tile of a pattern is drawn as a picture of its own: a blend mode in it shows neither the art
@@ -1608,6 +1687,222 @@ fn isolation_mode_does_not_dim_the_brush_art_of_the_isolated_path() {
     let (brushed, isolated) = alphas(Some(other_id));
     assert_eq!(isolated, 255, "the other object isolated");
     assert!((120..=135).contains(&brushed), "the brush art around it: {brushed}");
+}
+
+/// A document with a full-page rectangle of the page color of [`isolated_view`] at the bottom: art
+/// for the art over it to blend with, which looks the same however far it is dimmed.
+fn doc_over_page_art() -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let page = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), B);
+    d.insert(Some(d.layers[0].id), usize::MAX, page).unwrap();
+    d
+}
+
+/// The color [`S`] takes in `blend` over the art of [`doc_over_page_art`] dimmed to `dim`: that art
+/// is `dim` opaque, and what is transparent below a color leaves it as it is.
+fn blended_over_page(blend: Blend, dim: f32) -> [f32; 3] {
+    lerp(S, blend_rgb(blend, B, S), dim)
+}
+
+/// The screen view of `d` over the page color [`B`], with `isolated` isolated and the art around it at `dim`.
+fn isolated_view(d: &Document, isolated: NodeId, dim: f32) -> Rendered {
+    let [r, g, b] = to8(B);
+    let opts = RenderOptions { background: Some([r, g, b, 255]), isolated: Some(isolated), isolation_dim: dim, ..Default::default() };
+    render_with(&mut Renderer::new(), d, &opts)
+}
+
+/// In a knockout group, each run of elements around the isolated object draws dimmed as one, plain
+/// paths as well as groups. It knocks out what is below it by as much as it shows: at 0% it leaves
+/// the isolated object whole, and at 100% the group draws as it does outside isolation mode.
+#[test]
+fn isolation_mode_dims_the_elements_of_a_knockout_group_around_the_isolated_object() {
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    type Make = fn(&mut Document, Node) -> Node;
+    let isolated: [(&str, Make); 4] = [
+        ("a path", |_, n| n),
+        ("a neutral group", |d, n| group(d, vec![n], 1.0, Blend::Normal, false)),
+        ("a neutral group of one element", |d, n| {
+            let mut inner = group(d, vec![n], 1.0, Blend::Normal, false);
+            inner.knockout = Knockout::Off;
+            group(d, vec![inner], 1.0, Blend::Normal, false)
+        }),
+        ("one element", |d, n| {
+            let mut g = group(d, vec![n], 1.0, Blend::Normal, false);
+            g.knockout = Knockout::Off;
+            g
+        }),
+    ];
+    for (what, make) in isolated {
+        for (opacity, blend) in [(1.0, Blend::Normal), (0.5, Blend::Normal), (1.0, Blend::Multiply), (0.5, Blend::Multiply)] {
+            let mut d = doc_over_page_art();
+            let red = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), RED);
+            let over_red = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), S);
+            let inside = rect(&mut d, Rect::new(20.0, 20.0, 60.0, 60.0), GREEN);
+            let inside = make(&mut d, inside);
+            let id = inside.id;
+            let mut above = rect(&mut d, Rect::new(50.0, 50.0, 90.0, 90.0), S);
+            (above.opacity, above.blend) = (opacity, blend);
+            let mut knockout = group(&mut d, vec![red, over_red, inside, above], 1.0, Blend::Normal, false);
+            knockout.knockout = Knockout::On;
+            d.insert(Some(d.layers[0].id), usize::MAX, knockout).unwrap();
+            for dim in [0.0, 0.5, 1.0] {
+                // What the element above shows over the page once it has knocked out the art below it.
+                let shown = lerp(B, blended_over_page(blend, dim), opacity);
+                let img = isolated_view(&d, id, dim);
+                let case = |place: &str| format!("{what}, {opacity} {blend:?}, dimmed to {dim}: {place}");
+                assert_near(img.pixel(30, 10), lerp(B, RED, dim), &case("the path below"));
+                assert_near(img.pixel(10, 10), lerp(B, S, dim), &case("two paths below"));
+                assert_near(img.pixel(30, 30), GREEN, &case("the isolated object over the path below"));
+                assert_near(img.pixel(55, 55), lerp(GREEN, shown, dim), &case("the path above, over the isolated object"));
+                assert_near(img.pixel(80, 80), lerp(B, shown, dim), &case("the path above"));
+            }
+        }
+    }
+}
+
+#[test]
+fn isolation_mode_dims_siblings_inside_and_above_a_knockout_element() {
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    let mut d = doc_over_page_art();
+    let object = rect(&mut d, Rect::new(20.0, 20.0, 60.0, 60.0), GREEN);
+    let isolated = object.id;
+    let beside = rect(&mut d, Rect::new(10.0, 65.0, 40.0, 90.0), RED);
+    let mut element = group(&mut d, vec![object, beside], 1.0, Blend::Normal, false);
+    element.knockout = Knockout::Off;
+    let above = rect(&mut d, Rect::new(50.0, 50.0, 90.0, 90.0), S);
+    let mut knockout = group(&mut d, vec![element, above], 1.0, Blend::Normal, false);
+    knockout.knockout = Knockout::On;
+    d.insert(Some(d.layers[0].id), usize::MAX, knockout).unwrap();
+
+    for dim in [0.0, 0.5, 1.0] {
+        let img = isolated_view(&d, isolated, dim);
+        let case = |place: &str| format!("{place} at dim {dim}");
+        assert_near(img.pixel(30, 30), GREEN, &case("the isolated object"));
+        assert_near(img.pixel(20, 75), lerp(B, RED, dim), &case("the sibling inside the element"));
+        assert_near(img.pixel(80, 80), lerp(B, S, dim), &case("the sibling above the element"));
+        assert_near(img.pixel(55, 55), lerp(GREEN, S, dim), &case("the sibling over the isolated object"));
+    }
+}
+
+/// Art around the isolated object keeps its blend mode while it is dimmed: it blends with the art
+/// below it, and that result fades. A path and a group beside the object, and a path at the top level.
+#[test]
+fn isolation_mode_blends_the_dimmed_art_with_the_art_below_it() {
+    const GREEN: [f32; 3] = [0.2, 0.9, 0.4];
+    let mut d = doc_over_page_art();
+    let layer = d.layers[0].id;
+    let inside = rect(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0), GREEN);
+    let id = inside.id;
+    let path = multiply_in(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), S);
+    let member = multiply_in(&mut d, Rect::new(60.0, 10.0, 90.0, 40.0), S);
+    let grouped = group(&mut d, vec![member], 1.0, Blend::Normal, false);
+    let holder = group(&mut d, vec![inside, path, grouped], 1.0, Blend::Normal, false);
+    let top = multiply_in(&mut d, Rect::new(10.0, 60.0, 40.0, 90.0), S);
+    for n in [holder, top] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    for dim in [0.0, 0.5, 0.9, 1.0] {
+        let img = isolated_view(&d, id, dim);
+        for (what, over_page, over_object) in
+            [("a path", (15, 15), (30, 30)), ("a group", (85, 15), (70, 30)), ("at the top level", (15, 85), (30, 70))]
+        {
+            let [page, object] = [blended_over_page(Blend::Multiply, dim), blend_rgb(Blend::Multiply, GREEN, S)];
+            for (below, shown, (x, y)) in [(B, page, over_page), (GREEN, object, over_object)] {
+                let want = lerp(below, shown, dim);
+                assert_near(img.pixel(x, y), want, &format!("{what}, dimmed to {dim}, at {x}, {y}"));
+            }
+        }
+    }
+}
+
+/// The fill and stroke that a clipping path paints are art around an object isolated inside its clip
+/// group: they draw dimmed, in their blend mode. With the clip group isolated they draw as usual.
+#[test]
+fn isolation_mode_dims_the_paint_of_the_clipping_path_around_the_isolated_object() {
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    const BLACK: [f32; 3] = [0.0; 3];
+    for (knockout, blend) in [(Knockout::Neutral, Blend::Normal), (Knockout::On, Blend::Normal), (Knockout::Neutral, Blend::Multiply)] {
+        let mut d = doc_over_page_art();
+        let paint = Appearance::basic(Paint::solid(Color::rgb(S[0], S[1], S[2])), Paint::solid(Color::BLACK), 8.0);
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 80.0, 80.0)), paint);
+        clip.blend = blend;
+        let inside = rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), GREEN);
+        let inside_id = inside.id;
+        let mut clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inside)], clip: true });
+        clipped.knockout = knockout;
+        let clipped_id = clipped.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, clipped).unwrap();
+        for dim in [0.0, 0.5, 1.0] {
+            for (isolated, strength) in [(inside_id, dim), (clipped_id, 1.0)] {
+                let img = isolated_view(&d, isolated, dim);
+                let case = |place: &str| format!("{knockout:?}, {blend:?}, {isolated:?} isolated, dimmed to {dim}: {place}");
+                assert_near(img.pixel(25, 25), lerp(B, blended_over_page(blend, dim), strength), &case("the fill"));
+                assert_near(img.pixel(7, 45), lerp(B, BLACK, strength), &case("the stroke beside the fill"));
+                assert_near(img.pixel(50, 50), GREEN, &case("the clipped object"));
+            }
+        }
+    }
+}
+
+#[test]
+fn isolating_an_unpainted_clipping_path_dims_its_single_image() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    let mut d = doc_over_page_art();
+    let png = super::encoded(image::RgbImage::from_pixel(40, 40, image::Rgb(to8(RED))).into(), image::ImageFormat::Png);
+    d.images.insert("red".into(), ImageBlob::new("image/png", png));
+    let im = ImageObject {
+        key: "red".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    let clip = clip_path(&mut d, Rect::new(25.0, 25.0, 55.0, 55.0));
+    let isolated = clip.id;
+    let region = clip.path_data().unwrap().to_bezpath();
+    assert!(matches!(&image.kind, NodeKind::Image(im) if crate::blobs::plain_image(&image, im, Some(&region))));
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true });
+    d.insert(Some(d.layers[0].id), usize::MAX, clipped).unwrap();
+
+    for dim in [0.0, 0.5, 1.0] {
+        let img = isolated_view(&d, isolated, dim);
+        assert_near(img.pixel(40, 40), lerp(B, RED, dim), &format!("the clipped image at dim {dim}"));
+    }
+}
+
+/// In Outline view, the clipping path and the members of a clip group around the isolated object draw
+/// dimmed, a plain path as well as a group.
+#[test]
+fn isolation_mode_dims_the_members_of_a_clip_group_in_outline_view() {
+    let mut d = Document::new(100.0, 100.0);
+    let clip = clip_path(&mut d, Rect::new(5.0, 5.0, 95.0, 95.0));
+    let path = rect(&mut d, Rect::new(15.0, 15.0, 35.0, 35.0), [0.0; 3]);
+    let member = rect(&mut d, Rect::new(45.0, 15.0, 65.0, 35.0), [0.0; 3]);
+    let grouped = group(&mut d, vec![member], 1.0, Blend::Normal, false);
+    let inside = rect(&mut d, Rect::new(15.0, 55.0, 35.0, 75.0), [0.0; 3]);
+    let id = inside.id;
+    let children = [clip, path, grouped, inside].into_iter().map(Arc::new).collect();
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    d.insert(Some(d.layers[0].id), usize::MAX, clipped).unwrap();
+    // The darkest pixel across the left edge of each object, in the red channel over white.
+    let edges = |isolation_dim: f32| {
+        let opts = RenderOptions { background: Some([255; 4]), isolated: Some(id), isolation_dim, outline: true, ..Default::default() };
+        let img = render_with(&mut Renderer::new(), &d, &opts);
+        [(5, 45), (15, 25), (45, 25), (15, 65)].map(|(x, y)| (x - 2..x + 2).map(|x| img.pixel(x, y)[0]).min().unwrap())
+    };
+    let [none, half, full] = [0.0, 0.5, 1.0].map(edges);
+    for (i, what) in ["the clipping path", "a path", "a group"].into_iter().enumerate() {
+        assert_eq!(none[i], 255, "{what} at 0%");
+        assert!(full[i] < half[i] && half[i] < 255, "{what}: {} at 50%, {} at 100%", half[i], full[i]);
+    }
+    assert!(full[3] < 255 && none[3] == full[3] && half[3] == full[3], "the isolated path: {}, {}, {}", none[3], half[3], full[3]);
 }
 
 /// Symbol editing mode entered from an instance of art at 50% opacity, plain, with a drop shadow,

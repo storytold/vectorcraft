@@ -970,6 +970,85 @@ fn clipping_type_that_paints_nothing_becomes_a_region_past_the_graphics_limit() 
     }
 }
 
+/// Clipping type that paints as a group stays whole when no objects are left for the inline graphic of one
+/// frame, on a perspective plane and turned by a shape effect: its other frame stays type too, and no
+/// paint moves out of the clipping path. With objects left, both frames become outlines.
+#[test]
+fn a_painted_clipping_group_stays_whole_past_the_graphics_limit() {
+    for left in [0, vectorcraft_doc::MAX_SYMBOL_NODES] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let plain = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
+        let graphic = label(&mut d, "B", (20.0, 160.0), Color::BLACK);
+        let graphic = turned_on_a_plane(with_graphics(graphic, &["Dot"]));
+        let mut frames = group(&mut d, vec![plain, graphic]);
+        frames.extras_mut().clip_pieces = true;
+        let block = square(&mut d, Rect::new(10.0, 10.0, 190.0, 190.0), Color::BLACK);
+        let mut art = group(&mut d, vec![frames, block]);
+        art.set_clips(true);
+        add(&mut d, art);
+
+        let mut out = d.clone();
+        let mut outliner = super::outlines::TypeOutliner::with_graphics(left, left);
+        outliner.document(&mut out);
+        let warnings: Vec<String> = outliner.warnings().collect();
+        if left == 0 {
+            assert_eq!(out.layers, d.layers, "the clip group is the same");
+            assert_eq!(warnings, [HELD]);
+        } else {
+            assert_eq!(count(&out, is_type), 0, "{warnings:?}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+}
+
+/// A clipping group with one inline graphic in type that shows and one in hidden type, with objects left
+/// only for the first: the group stays type, and other type that shows still becomes outlines.
+#[test]
+fn hidden_clipping_type_past_the_graphics_limit_leaves_the_limit_to_type_that_shows() {
+    let clipping = |d: &mut Document, frames: Vec<Node>| {
+        let mut frames = group(d, frames);
+        frames.extras_mut().clip_pieces = true;
+        let block = square(d, Rect::new(10.0, 10.0, 190.0, 190.0), Color::BLACK);
+        let mut art = group(d, vec![frames, block]);
+        art.set_clips(true);
+        art
+    };
+    // The other type is on its own, or clips as a group too.
+    for clips in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let [shown, mut hidden, other] = [60.0, 110.0, 160.0].map(|y| {
+            let n = label(&mut d, "A", (20.0, y), Color::BLACK);
+            turned_on_a_plane(with_graphics(n, &["Dot"]))
+        });
+        hidden.visible = false;
+        let other_id = other.id;
+        let art = clipping(&mut d, vec![shown, hidden]);
+        let art_id = art.id;
+        add(&mut d, art);
+        let other = if clips { clipping(&mut d, vec![other]) } else { other };
+        add(&mut d, other);
+
+        // The least limit that is enough for the other type alone, and so for the frame that shows.
+        let mut alone = d.clone();
+        alone.remove(art_id).unwrap();
+        let enough = |shown: &u64| {
+            let mut out = alone.clone();
+            super::outlines::TypeOutliner::with_graphics(*shown, 0).document(&mut out);
+            count(&out, is_type) == 0
+        };
+        let needed = (1..100).find(enough).expect("100 objects are enough for one letter and one square");
+
+        let mut out = d.clone();
+        super::outlines::TypeOutliner::with_graphics(needed, 0).document(&mut out);
+        assert_eq!(out.node(art_id), d.node(art_id), "the clip group is the same, the other type clips: {clips}");
+        assert!(!out.node(other_id).is_some_and(is_type), "the other type becomes outlines, it clips: {clips}");
+    }
+}
+
 /// Type with inline graphics in an opacity mask that does not show takes no objects from the limit of the
 /// type that shows: the mask of a hidden object, of an object in a hidden group, and of an object in the
 /// mask of a hidden object, those of such objects at 0% opacity, and a disabled mask. The type in the
@@ -1051,13 +1130,24 @@ fn type_in_mask_art_with_a_hidden_root_takes_from_the_limit_of_type_that_shows()
 /// the type that shows only where the mask still changes the page. On a knockout page and in a knockout
 /// group, a group at 0% opacity removes the art below it as the masks of its members shape it, and an
 /// object without its own mask. The fill of a group takes the shapes of its members without their masks.
-/// With no objects left in that limit, the type stays type.
+/// The art of a pattern that is being edited is drawn apart from a knockout page. With no objects left in
+/// that limit, the type stays type.
 #[test]
 fn type_in_masks_at_no_opacity_shows_where_the_masks_change_the_page() {
-    let cases = [("a plain group", [0, 0]), ("a knockout page", [0, 1]), ("a knockout group", [0, 1]), ("a filled group", [0, 0])];
+    let cases = [
+        ("a plain group", [0, 0]),
+        ("a knockout page", [0, 1]),
+        ("a pattern edited in a knockout page", [0, 0]),
+        ("a knockout group", [0, 1]),
+        ("a filled group", [0, 0]),
+    ];
     for (case, of_member, stays) in cases.into_iter().flat_map(|(case, [own, member])| [(case, false, own), (case, true, member)]) {
         let mut d = Document::new(200.0, 200.0);
-        d.page_knockout = case == "a knockout page";
+        d.page_knockout = case.ends_with("a knockout page");
+        if case.starts_with("a pattern") {
+            d.patterns.push(PatternDef::new("Tile", vec![]));
+            d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original: None });
+        }
         let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         add_symbol(&mut d, "Dot", dot);
         let word = label(&mut d, "A", (20.0, 60.0), Color::BLACK);
@@ -1140,8 +1230,9 @@ fn area_type_of_a_symbol_opened_as_outlines_goes_around_the_same_shape() {
     }
 }
 
-/// Type with an inline graphic stays type in a group with a fill and in a group that a Pathfinder
-/// effect unites, which take its letters alone. Without the graphic it becomes outlines there.
+/// Type with an inline graphic stays type in a group with a fill, which paints its letters alone, and in a
+/// group that a Pathfinder effect unites in the style of the letters. Without the graphic it becomes
+/// outlines there.
 #[test]
 fn type_with_inline_graphics_in_a_painted_or_united_group_stays_type() {
     for (united, graphic) in [(false, false), (false, true), (true, false), (true, true)] {

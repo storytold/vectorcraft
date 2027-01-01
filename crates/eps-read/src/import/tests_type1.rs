@@ -1,107 +1,13 @@
 //! Type 1 fonts embedded in the file: their encrypted part (`eexec`) is read for their glyphs
 //! (Adobe Type 1 Font Format, chapters 6 and 7), so their type keeps the font's own widths, and
-//! glyphs that stand for no character are drawn from their outlines. The font here is written
-//! from scratch: two square and triangle glyphs in hand-made charstrings.
+//! glyphs that stand for no character are drawn from their outlines. The font is the one of
+//! [`vectorcraft_testkit::type1`].
 
 use vectorcraft_doc::{NodeKind, TextObject};
+use vectorcraft_testkit::type1::{OWN, cs, font, font_private, font_with};
 
 use super::tests::{all, bounds, check, program_warnings, read};
 use crate::import::import;
-
-/// A Type 1 charstring number (§6.2).
-fn num(v: i32) -> Vec<u8> {
-    match v {
-        -107..=107 => vec![(v + 139) as u8],
-        108..=1131 => vec![((v - 108) / 256 + 247) as u8, ((v - 108) % 256) as u8],
-        -1131..=-108 => vec![((-v - 108) / 256 + 251) as u8, ((-v - 108) % 256) as u8],
-        _ => [vec![255], v.to_be_bytes().to_vec()].concat(),
-    }
-}
-
-/// A charstring (`hsbw` 13, `rmoveto` 21, `rlineto` 5, `closepath` 9, `endchar` 14).
-fn cs(parts: &[(&[i32], u8)]) -> Vec<u8> {
-    parts.iter().flat_map(|(args, op)| args.iter().flat_map(|a| num(*a)).chain([*op])).collect()
-}
-
-/// `plain` encrypted with key `r` after 4 leading bytes (§7.1: 55665 for the encrypted part,
-/// 4330 for charstrings).
-fn encrypt(plain: &[u8], mut r: u16) -> Vec<u8> {
-    [0u8; 4]
-        .iter()
-        .chain(plain)
-        .map(|&p| {
-            let c = p ^ (r >> 8) as u8;
-            r = (u16::from(c).wrapping_add(r)).wrapping_mul(52845).wrapping_add(22719);
-            c
-        })
-        .collect()
-}
-
-/// Font `/TestOne`: A a square (100 to 500 across, 500 high) 600 wide, B a triangle (500
-/// across, 400 high) 500 wide, and the triangle again under the name `g1`, which says nothing,
-/// at code 67 (C). Its encoding is `encoding` (a PostScript expression); its encrypted part
-/// written in hexadecimal when `hex`.
-pub(super) fn font(encoding: &str, hex: bool) -> Vec<u8> {
-    font_with(encoding, hex, &[], None)
-}
-
-/// [`font`] with subroutines `subrs` and, when given, charstring `a` for A.
-fn font_with(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>) -> Vec<u8> {
-    font_private(encoding, hex, subrs, a, b"")
-}
-
-/// [`font_with`] with `extra` in the encrypted part, after `Subrs` and before `CharStrings`.
-fn font_private(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>, extra: &[u8]) -> Vec<u8> {
-    let square = a.unwrap_or_else(|| cs(&[(&[0, 600], 13), (&[100, 0], 21), (&[400, 0], 5), (&[0, 500], 5), (&[-400, 0], 5), (&[], 9), (&[], 14)]));
-    let triangle = cs(&[(&[0, 500], 13), (&[0, 0], 21), (&[500, 0], 5), (&[-250, 400], 5), (&[], 9), (&[], 14)]);
-    let notdef = cs(&[(&[0, 250], 13), (&[], 14)]);
-    let mut private = b"dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n\
-        /ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n/lenIV 4 def\n/password 5839 def\n\
-        /MinFeature {16 16} def\n"
-        .to_vec();
-    private.extend(format!("/Subrs {} array\n", subrs.len()).into_bytes());
-    for (i, subr) in subrs.iter().enumerate() {
-        let e = encrypt(subr, 4330);
-        private.extend(format!("dup {i} {} RD ", e.len()).into_bytes());
-        private.extend(e);
-        private.extend(b" NP\n");
-    }
-    private.extend(b"readonly def\n");
-    private.extend(extra);
-    private.extend(b"2 index /CharStrings 4 dict dup begin\n");
-    for (name, glyph) in [(".notdef", &notdef), ("A", &square), ("B", &triangle), ("g1", &triangle)] {
-        let e = encrypt(glyph, 4330);
-        private.extend(format!("/{name} {} RD ", e.len()).into_bytes());
-        private.extend(e);
-        private.extend(b" ND\n");
-    }
-    private.extend(b"end\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
-    let encrypted = encrypt(&private, 55665);
-    let mut out = format!(
-        "%!FontType1-1.0: TestOne 001\n12 dict begin\n/FontName /TestOne def /FontType 1 def /PaintType 0 def\n\
-         /FontMatrix [0.001 0 0 0.001 0 0] readonly def /FontBBox {{0 0 1000 1000}} readonly def\n\
-         /Encoding {encoding} def\ncurrentdict end\ncurrentfile eexec\n"
-    )
-    .into_bytes();
-    if hex {
-        for line in encrypted.chunks(32) {
-            out.extend(line.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes());
-            out.push(b'\n');
-        }
-    } else {
-        out.extend(encrypted);
-        out.push(b'\n');
-    }
-    for _ in 0..8 {
-        out.extend(b"0".repeat(64));
-        out.push(b'\n');
-    }
-    out.extend(b"cleartomark\n");
-    out
-}
-
-/// The font's own encoding: A, B and `g1` at codes 65 to 67.
-pub(super) const OWN: &str = "256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /A put dup 66 /B put dup 67 /g1 put readonly";
 
 fn texts(r: &crate::Imported) -> Vec<TextObject> {
     all(&r.document)
@@ -271,39 +177,6 @@ fn a_second_glyph_for_a_character_keeps_its_type_as_outlines() {
     assert!(paths.iter().any(|b| (b.width() - 10.0).abs() < 0.05 && (b.height() - 25.0).abs() < 0.05), "the narrow A as outlines: {paths:?}");
 }
 
-/// The type opened in the app keeps the file's glyphs through a save and a reopen, takes the
-/// fallback font once its text is edited, and gets the file's glyphs back on undo, as PDF type in
-/// a font the file carries does.
-#[test]
-fn kept_type1_glyphs_survive_saving_and_go_when_the_text_is_edited() {
-    use vectorcraft_testkit::{Session, json};
-    let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
-    let file = [head, font(OWN, false), b"/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show\nshowpage\n%%EOF\n".to_vec()].concat();
-    let mut s = Session::new();
-    let opened = s.execute("document.open", &json!({"name": "kept.eps", "dataBase64": vectorcraft_testkit::format::base64_encode(&file)})).unwrap();
-    assert!(opened["warnings"].to_string().contains("until their text is edited"), "{opened}");
-    let carried = |s: &Session| {
-        let (mut glyphs, mut id) = (vec![], None);
-        s.doc().unwrap().doc.walk(|n| {
-            if let NodeKind::Text(t) = &n.kind {
-                glyphs.extend(laid_out(t).into_iter().map(|g| g.2));
-                id = Some(n.id);
-            }
-        });
-        (glyphs, id)
-    };
-    let (glyphs, id) = carried(&s);
-    assert_eq!(glyphs, [true, true]);
-    let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].as_str().unwrap().to_string();
-    s.execute("document.open", &json!({"name": "kept.vectorcraft", "dataBase64": native})).unwrap();
-    assert_eq!(carried(&s).0, [true, true], "saved and opened again");
-    let id = carried(&s).1.or(id).unwrap();
-    s.execute("text.setText", &json!({"id": id, "text": "ABA"})).unwrap();
-    assert!(carried(&s).0.iter().all(|g| !g), "edited: the fallback font");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(carried(&s).0, [true, true], "undone: the file's glyphs again");
-}
-
 #[test]
 fn embedded_type1_fonts_measure_and_outline_their_glyphs() {
     let fonts = String::from_utf8(font(OWN, true)).unwrap();
@@ -345,6 +218,357 @@ fn named_fonts_set_the_characters_their_glyph_names_say() {
          currentdict end /Helv-Re exch definefont pop /Helv-Re 20 selectfont 10 20 moveto (\\001\\002\\003) show",
     );
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "Hié");
+}
+
+/// Names that only the Adobe Glyph List has, of Cyrillic and Central European letters, set those
+/// letters too. A name for a small capital, which has no character of its own, leaves its code.
+#[test]
+fn named_fonts_set_the_letters_of_the_glyph_list() {
+    let r = read(
+        "/Helvetica findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall\n\
+         /Encoding StandardEncoding 256 array copy dup 200 /afii10049 put dup 201 /ccaron put dup 202 /ohungarumlaut put dup 65 /Asmall put def\n\
+         currentdict end /Helv-Re exch definefont pop /Helv-Re 20 selectfont 10 20 moveto (\\310\\311\\312A) show",
+    );
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "ЯčőA");
+}
+
+/// A program that sets a copy of Helvetica, 20 points, whose encoding has the names `names` (`dup 200 /ccaron
+/// put …`), and runs `body`.
+pub(super) fn helvetica_with(names: &str, body: &str) -> crate::Imported {
+    let setup = named_font_setup("Helvetica", names);
+    read(&format!("{setup} {body}"))
+}
+
+/// Set a named font with a custom encoding without changing its font name.
+fn named_font_setup(font: &str, names: &str) -> String {
+    format!(
+        "/{font} findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall\n\
+         /Encoding StandardEncoding 256 array copy {names} def currentdict end /TestEncoding exch definefont pop\n\
+         /TestEncoding 20 selectfont"
+    )
+}
+
+/// Install the synthetic font that forms lam with alef through a required ligature.
+pub(super) fn required_ligature_setup() -> String {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::lam_alef_font(b"rlig").unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    named_font_setup("LamtestRlig-Regular", "dup 200 /uni0627 put dup 201 /uni0644 put dup 202 /uni06440627 put")
+}
+
+/// Separate positioned lam and alef while keeping the required ligature of a single code.
+#[test]
+fn required_ligatures_only_split_across_codes() {
+    let setup = required_ligature_setup();
+    let r = read(&format!("{setup} 10 20 moveto (\\310\\311) [20 20] xshow 10 50 moveto (\\312) show"));
+    let t = texts(&r);
+    let [separate, joined] = t.as_slice() else { panic!("{t:#?}") };
+    let mut drawn = drawn_at(separate);
+    drawn.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let [(alef, left), (lam, right)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    assert_eq!((*alef, *lam), ('\u{0627}', '\u{0644}'));
+    assert!((right - left - 20.0).abs() < 0.05, "{drawn:?}");
+    assert_eq!(drawn_at(joined).len(), 1);
+}
+
+/// In one string, letters of separate codes are placed one by one and those of one code stay joined, also where
+/// the string is set in several pieces.
+#[test]
+fn a_ligature_of_one_code_stays_beside_letters_of_separate_codes() {
+    let setup = required_ligature_setup();
+    // Lam and alef joined at the left, then alef and lam.
+    for moves in ["20 20 20", "20 300 20"] {
+        let r = read(&format!("{setup} 10 20 moveto (\\312\\310\\311) [{moves}] xshow"));
+        let mut drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
+        drawn.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let [(joined, first), (alef, left), (lam, right)] = drawn.as_slice() else { panic!("{moves}: {drawn:?}") };
+        assert_eq!((*joined, *alef, *lam), ('\u{0644}', '\u{0627}', '\u{0644}'), "{moves}");
+        assert!((first - 10.0).abs() < 0.05, "{moves}: {drawn:?}");
+        assert!((left - first - 20.0).abs() < 0.05, "{moves}: {drawn:?}");
+        let apart = if moves == "20 20 20" { 20.0 } else { 300.0 };
+        assert!((right - left - apart).abs() < 0.05, "{moves}: {drawn:?}");
+    }
+}
+
+/// Set a standard ligature of one left-to-right code and keep the next code at the file's position.
+#[test]
+fn a_left_to_right_ligature_of_one_code_keeps_the_files_spacing() {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::ligature_caret_font(None).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    let setup = named_font_setup("CarettestSans-Regular", "dup 200 /f_i put");
+    for (codes, first, second) in [("\\310i", 'f', 'i'), ("i\\310", 'i', 'f')] {
+        let program = format!("{setup} 10 20 moveto ({codes}) [20 300] xshow");
+        let r = read(&program);
+        let drawn: Vec<_> = texts(&r).iter().flat_map(drawn_at).collect();
+        let [(a, left), (b, right)] = drawn.as_slice() else { panic!("{codes}: {drawn:?}") };
+        assert_eq!((*a, *b), (first, second), "{codes}");
+        assert!((left - 10.0).abs() < 0.05, "{codes}: {drawn:?}");
+        assert!((right - 30.0).abs() < 0.05, "{codes}: {drawn:?}");
+        check(&format!("{setup} gsave nulldevice 10 20 moveto ({codes}) [20 300] xshow currentpoint pop grestore 330 sub abs 0.01 lt"));
+    }
+}
+
+/// Type at a code whose glyph name says no character has the code's own letter, with a warning that counts as a
+/// loss when the type or its outline is painted. Measuring it, and a name of a code that shows nothing, give none.
+#[test]
+fn glyph_names_that_say_no_character_are_noted_where_type_shows() {
+    use super::text::UNREAD_NAMES;
+    let names = "dup 200 /nosuchglyph put dup 201 /controlHT put dup 202 /.notdef put dup 32 /nosuchblank put";
+    let cases = [
+        // The code is that of a space.
+        ("( ) show", 1),
+        ("(A ) [20 3 20 0] xyshow", 1),
+        ("( ) stringwidth pop pop", 0),
+        ("(\\310) show", 1),
+        ("(A\\310) [20 20] xshow", 1),
+        ("(\\310) false charpath fill", 1),
+        ("(\\310) stringwidth pop pop", 0),
+        ("(\\310) false charpath newpath", 0),
+        // The second code stays on the baseline and has no paint.
+        ("{pop pop nulldevice} (A ) kshow", 0),
+        ("{pop pop nulldevice} (A\\310) kshow", 0),
+        // The second code moves across the baseline and is not painted.
+        ("{pop pop 0 5 rmoveto nulldevice} (A\\310) kshow", 0),
+        ("{pop pop 0 5 rmoveto nulldevice} (\\310A) kshow", 1),
+        ("(A) show", 0),
+        ("(A\\311) show", 0),
+        ("(A\\312) show", 0),
+    ];
+    for (shown, notes) in cases {
+        let r = helvetica_with(names, &format!("10 20 moveto {shown} 0 0 5 5 rectfill"));
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{shown}: {:?}", r.warnings);
+    }
+}
+
+/// Measure exactly the advances used by the outlines of reordered text.
+#[test]
+fn reordered_stringwidth_agrees_with_charpath() {
+    let setup = required_ligature_setup();
+    check(&format!(
+        "{setup} newpath 10 20 moveto (A\\310\\3111) true charpath currentpoint pop 10 sub \
+         (A\\310\\3111) stringwidth pop sub abs 0.01 lt"
+    ));
+}
+
+/// Measure separate right-to-left codes by the same advances that show uses.
+#[test]
+fn right_to_left_stringwidth_agrees_with_show() {
+    let setup = required_ligature_setup();
+    check(&format!(
+        "{setup} gsave nulldevice 10 20 moveto (\\310\\311) show currentpoint pop grestore 10 sub \
+         (\\310\\311) stringwidth pop sub abs 0.01 lt"
+    ));
+}
+
+/// Letters that join between a Latin letter and a number, which are drawn one code at a time, are measured
+/// as they join, by `stringwidth`, `charpath` and `show`.
+#[test]
+fn joined_letters_in_mixed_text_measure_as_they_show() {
+    static FONT: std::sync::Once = std::sync::Once::new();
+    FONT.call_once(|| {
+        let font = vectorcraft_text::test_fonts::joining_alternates_font().unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    });
+    // Teh and beh, as they are drawn from the left: beh is typed first.
+    let setup = named_font_setup("JointestSans-Regular", "dup 200 /uni062A put dup 201 /uni0628 put");
+    let shown = "gsave nulldevice 10 20 moveto (A\\310\\3111) show currentpoint pop grestore 10 sub";
+    let outlined = "newpath 10 20 moveto (A\\310\\3111) true charpath currentpoint pop 10 sub";
+    for moved in [shown, outlined] {
+        check(&format!("{setup} {moved} (A\\310\\3111) stringwidth pop sub abs 0.01 lt"));
+    }
+    // The outlines are where the letters show: the number ends as far before the end as it does alone.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop 3 1 roll pop pop 10 sub ({text}) stringwidth pop sub");
+    check(&format!("{setup} {} {} sub abs 0.01 lt", right("A\\310\\3111"), right("1")));
+    let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
+    check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
+    // The outline of the number, the last one, lies where the joined letters end.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop exch pop exch pop");
+    let (whole, number) = (right("A\\310\\3111"), right("1"));
+    check(&format!("{setup} {whole} {number} sub (A\\310\\311) stringwidth pop sub abs 0.01 lt"));
+}
+
+/// The extra movement of a code of both directions is put after the character drawn at its right end, so its
+/// own characters stay together.
+#[test]
+fn a_code_of_both_directions_is_tracked_after_its_rightmost_character() {
+    let r = helvetica_with("dup 200 /uni004105D00031 put", "10 20 moveto (\\310) [90] xshow");
+    let t = texts(&r);
+    let [t] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(t.plain_text(), "A\u{5D0}1");
+    let tracked: Vec<_> = t.runs.iter().filter(|run| run.style.tracking != 0.0).map(|run| run.text.as_str()).collect();
+    assert_eq!(tracked, ["\u{5D0}"]);
+}
+
+/// A letter and the combining mark after it in one code are tracked together, whichever of them is drawn at
+/// the code's right end, and the next code starts where the file puts it.
+#[test]
+fn a_mark_in_a_code_is_tracked_with_its_letter() {
+    let cases = [
+        ("dup 200 /uni00410301 put dup 201 /B put", ["A\u{301}", "B"].as_slice(), 'A', 'B'),
+        ("dup 200 /uni05D005B7 put dup 201 /uni05D1 put", &["\u{5D1}", "\u{5D0}\u{5B7}"], '\u{5D0}', '\u{5D1}'),
+        // The second code has the letter with the mark at its right end.
+        ("dup 200 /uni05D0 put dup 201 /uni0061030105D1 put", &["a\u{301}", "\u{5D1}", "\u{5D0}"], '\u{5D0}', '\u{5D1}'),
+    ];
+    for (names, runs, first, second) in cases {
+        let t = texts(&helvetica_with(names, "10 20 moveto (\\310\\311) [30 40] xshow"));
+        let [t] = t.as_slice() else { panic!("{t:#?}") };
+        assert_eq!(t.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), runs);
+        let drawn = drawn_at(t);
+        let x = |c: char| drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((x(second) - x(first) - 30.0).abs() < 0.05, "{drawn:?}");
+    }
+}
+
+/// Start a stretch at a mark that tracking cannot reach in either writing direction.
+#[test]
+fn a_mark_beyond_tracking_starts_a_stretch() {
+    let names = "dup 200 /uni0301 put dup 201 /afii57664 put";
+    for (letter, next) in [("A", "B"), ("\\311", "1")] {
+        let r = helvetica_with(names, &format!("currentfont 0.25 scalefont setfont 10 20 moveto ({letter}\\310{next}) [60 0 8] xshow"));
+        let t = texts(&r);
+        let mark = t.iter().find(|t| t.plain_text().starts_with('\u{0301}')).unwrap_or_else(|| panic!("{t:#?}"));
+        let origin = craft_geom::Point::ZERO;
+        assert!(((mark.xf * origin).x - (t[0].xf * origin).x - 60.0).abs() < 0.05);
+    }
+}
+
+/// Position a combining mark and the next letter at the points given by `xshow`.
+#[test]
+fn xshow_positions_a_combining_mark_from_its_own_code() {
+    let setup = named_font_setup("Inter-Regular", "dup 200 /uni0301 put");
+    let r = read(&format!(
+        "{setup} 10 20 moveto (A\\310B) [40 0 15] xshow \
+         50 50 moveto (\\310) show 50 80 moveto (B) show"
+    ));
+    let t = texts(&r);
+    let [positioned, mark_alone, next_alone] = t.as_slice() else { panic!("{t:#?}") };
+    let drawn = drawn_at(positioned);
+    let [('A', _), ('\u{0301}', mark), ('B', next)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    let reference = [drawn_at(mark_alone), drawn_at(next_alone)].concat();
+    let [('\u{0301}', expected_mark), ('B', expected_next)] = reference.as_slice() else { panic!("{reference:?}") };
+    assert!((mark - expected_mark).abs() < 0.05, "{drawn:?} vs {reference:?}");
+    assert!((next - expected_next).abs() < 0.05, "{drawn:?} vs {reference:?}");
+}
+
+/// Compare the memory peak of equal byte strings with different decoded lengths.
+#[test]
+fn expanded_glyph_names_count_their_extra_characters() {
+    use super::obj::Op;
+    use super::tests_strings::after;
+
+    let setup = named_font_setup("Helvetica", "dup 200 /uni05D005D105D205D305D405D505D605D7 put");
+    let peak = |byte| {
+        let body = format!("{setup} 10 20 moveto /s 128 string def 0 1 127 {{ s exch {byte} put }} for s");
+        let mut it = after(body.as_bytes());
+        let before = it.allocated();
+        it.peak = before;
+        assert_eq!(it.op(Op::StringWidth), Ok(()));
+        let peak = it.peak - before;
+        assert_eq!(it.allocated(), before);
+        it.release();
+        peak
+    };
+    assert!(peak(200) > peak(65));
+}
+
+/// The characters of `t` with where each is drawn across the page.
+fn drawn_at(t: &TextObject) -> Vec<(char, f64)> {
+    let text = t.plain_text();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    layout.glyphs.iter().filter_map(|g| Some((text.get(g.byte..)?.chars().next()?, (t.xf * g.origin).x))).collect()
+}
+
+/// Hebrew letters, shown from left to right, are typed in reading order, from the right, and each stays
+/// where the file puts it. A space at the left end keeps its place too.
+#[test]
+fn hebrew_names_set_letters_in_reading_order_where_the_file_shows_them() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put dup 202 /uni05D2 put";
+    let r = helvetica_with(names, "10 20 moveto (\\310\\311\\312) [30 40 50] xshow 10 60 moveto ( \\310) [20 30] xshow 10 90 moveto (A) show");
+    let t = texts(&r);
+    let [word, spaced, latin] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(word.plain_text(), "\u{5D2}\u{5D1}\u{5D0}");
+    assert_eq!(word.para.direction, Some(vectorcraft_doc::ParaDirection::RightToLeft));
+    let start = drawn_at(latin)[0].1;
+    for (t, c, x) in [(word, '\u{5D0}', 0.0), (word, '\u{5D1}', 30.0), (word, '\u{5D2}', 70.0), (spaced, '\u{5D0}', 20.0)] {
+        let drawn = drawn_at(t);
+        let at = drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((at - start - x).abs() < 0.05, "{c} at {x}: {drawn:?}");
+    }
+    assert_eq!(latin.para.direction, None, "type without such letters keeps its paragraph as it was");
+}
+
+/// A file that shows Hebrew in reading order, moving back after each letter, keeps the letters' places.
+#[test]
+fn letters_shown_from_the_right_keep_their_places() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put";
+    let r = helvetica_with(names, "50 20 moveto (\\310\\311) [-15 -15] xshow");
+    let t = texts(&r);
+    let drawn: Vec<(char, f64)> = t.iter().flat_map(drawn_at).collect();
+    let [(first, x0), (second, x1)] = drawn.as_slice() else { panic!("{drawn:?}") };
+    assert_eq!((*first, *second), ('\u{5D0}', '\u{5D1}'));
+    assert!((x0 - x1 - 15.0).abs() < 0.05, "{drawn:?}");
+}
+
+/// A Latin letter, a Hebrew one and a number would be laid out in another order as one line: each is type of
+/// its own, in the place the file gives it.
+#[test]
+fn text_that_a_line_would_reorder_keeps_the_files_order() {
+    let r = helvetica_with("dup 200 /afii57664 put", "10 20 moveto (A\\3101) [20 20 20] xshow");
+    let drawn: Vec<(char, f64)> = texts(&r).iter().flat_map(drawn_at).collect();
+    assert_eq!(drawn.iter().map(|d| d.0).collect::<String>(), "A\u{5D0}1");
+    let steps: Vec<f64> = drawn.windows(2).map(|w| ((w[1].1 - w[0].1) * 10.0).round() / 10.0).collect();
+    assert_eq!(steps, [20.0, 20.0], "{drawn:?}");
+}
+
+/// Keep a Hebrew word together when another stretch uses separate objects.
+#[test]
+fn only_reordered_stretches_are_split() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put dup 202 /uni05D2 put";
+    let r = helvetica_with(names, "0.2 0.2 scale 10 20 moveto (A\\3101\\310\\311\\312) [20 20 300 20 20 20] xshow");
+    let shown: Vec<_> = texts(&r).iter().map(TextObject::plain_text).collect();
+    assert_eq!(shown, ["A", "א", "1", "גבא"]);
+}
+
+/// Keep a mark in its letter group when the text needs reordering.
+#[test]
+fn reordered_text_keeps_a_mark_with_its_letter() {
+    let names = "dup 200 /afii57664 put dup 201 /uni0301 put";
+    let r = helvetica_with(names, "10 20 moveto (A\\311\\3101) [20 0 20 20] xshow");
+    let shown: Vec<_> = texts(&r).iter().map(TextObject::plain_text).collect();
+    assert_eq!(shown, ["A\u{0301}", "\u{05D0}", "1"]);
+}
+
+/// Outline a reordered base and mark together.
+#[test]
+fn reordered_charpath_outlines_a_mark_with_its_letter() {
+    let names = "dup 200 /afii57664 put dup 201 /uni0301 put";
+    let outlines = |body| {
+        let r = helvetica_with(names, body);
+        all(&r.document)
+            .iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Path { path, .. } => Some(path.to_bezpath().elements().to_vec()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let grouped = outlines("newpath 10 20 moveto (A\\311) true charpath (\\310) true charpath (1) true charpath fill");
+    assert!(!grouped.is_empty());
+    assert_eq!(outlines("newpath 10 20 moveto (A\\311\\3101) true charpath fill"), grouped);
+}
+
+/// A name made of others sets the letters it is made of: a ligature's, and that of a name with a suffix.
+/// A name of a character that never shows sets nothing, not the letter at its code.
+#[test]
+fn named_fonts_set_the_letters_of_ligature_names() {
+    let names = "dup 200 /f_f_i put dup 201 /a.sc put dup 202 /uniFFFD put dup 65 /uni202E put";
+    let r = helvetica_with(names, "10 20 moveto (\\310\\311\\312A) show");
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "ffia");
 }
 
 /// A font whose encoding is a copy of `StandardEncoding` (a different array, so not known as the

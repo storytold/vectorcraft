@@ -256,6 +256,26 @@ fn the_fill_step_keeps_a_gradient_under_an_outline_too_complex_to_make() {
     refuses(&mut s, "object.expand", json!({"object": false, "stroke": false}), error, "outline effect");
 }
 
+/// `object.expand.info` reports no gradient for a gradient stroke that Outline Stroke with `onArt`
+/// can't outline in full, as the Fill step leaves the path as it is.
+#[test]
+fn expand_info_reports_no_gradient_of_an_outline_too_complex_to_make() {
+    let (mut s, id) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    edit(&mut s, id, |n| {
+        if let Some(stroke) = n.appearance.stroke_mut() {
+            stroke.paint = vectorcraft_color::Paint::Gradient(Box::new(gradient));
+        }
+    });
+    let outline = vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({"onArt": true})).unwrap();
+    add_effect(&mut s, id, outline);
+    select(&mut s, &[id]);
+    let info = s.execute("object.expand.info", &json!({})).unwrap();
+    assert_eq!((&info["fill"], &info["gradient"]), (&json!(false), &json!(false)));
+    let only_fill = s.execute("object.expand", &json!({"object": false, "stroke": false}));
+    assert!(only_fill.is_err(), "{only_fill:?}");
+}
+
 /// The Fill step has nothing to do on a path whose painted plug-in draws plain colors, so another
 /// effect of the path that can't be applied is not its reason to fail.
 #[test]
@@ -304,6 +324,21 @@ fn outline_stroke_refuses_an_incomplete_effect() {
         for command in ["object.path.outlineStroke", "object.expand"] {
             refuses(&mut s, command, json!({}), ERROR, if on_stroke { "stroke's effect" } else { "object's effect" });
         }
+    }
+}
+
+/// So do they for a compound shape with a stroke whose member has such an effect: the area would lack it.
+#[test]
+fn outline_stroke_refuses_an_incomplete_effect_of_a_compound_shapes_member() {
+    let mut s = session();
+    let members = [rect(&mut s, 20), rect(&mut s, 30)];
+    select(&mut s, &members);
+    let shape = id_of(&s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    add_effect(&mut s, members[0], missing_plugin());
+    select(&mut s, &[shape]);
+    for command in ["object.path.outlineStroke", "object.expand"] {
+        refuses(&mut s, command, json!({}), "Outline Stroke: a geometry effect could not be applied in full", "member's effect");
     }
 }
 
@@ -773,14 +808,17 @@ fn flatten_transparency_outlines_strokes_only_without_dropping_an_effect() {
             edit(&mut s, id, |n| n.visible = false);
         } else {
             edit(&mut s, group, |n| n.opacity = 0.0);
-            // A group around them that paints their shapes shows the effect.
+            // A fill of a group around them paints their shapes. A random effect on the fill keeps it from
+            // becoming paths, so it would paint the outlines.
             select(&mut s, &[group]);
             let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
-            let fill = vectorcraft_doc::Appearance::basic(
+            let mut fill = vectorcraft_doc::Appearance::basic(
                 vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
                 vectorcraft_color::Paint::None,
                 0.0,
             );
+            let random = Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "random": true}), visible: true };
+            fill.fill_mut().unwrap().effects.push(random);
             edit(&mut s, outer, |n| n.appearance = fill.into());
             refuses(&mut s, FLATTEN, json!({"ids": ids, "strokesToOutlines": true}), FLATTEN_ERROR, "in a painted group");
             edit(&mut s, outer, |n| n.opacity = 0.0);
@@ -790,6 +828,42 @@ fn flatten_transparency_outlines_strokes_only_without_dropping_an_effect() {
         assert_eq!(node(&s, id), before, "hidden: {hidden}");
         assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
     }
+}
+
+/// The fill of a group around a group at 0% opacity paints the shapes of the paths without their own
+/// effects. Convert All Strokes to Outlines makes paths of that fill first, so a path in the group at 0%
+/// opacity shows nowhere and keeps its strokes and its effect.
+#[test]
+fn flatten_transparency_makes_paths_of_a_group_fill_around_a_clear_path_with_an_incomplete_effect() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (id, other) = (rect(&mut s, 20), rect(&mut s, 120));
+    add_effect(&mut s, id, missing_plugin());
+    select(&mut s, &[id, other]);
+    let clear = id_of(&s.execute("object.group", &json!({})).unwrap());
+    edit(&mut s, clear, |n| n.opacity = 0.0);
+    select(&mut s, &[clear]);
+    let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    edit(&mut s, outer, |n| n.appearance = vectorcraft_doc::Appearance::basic(red.clone(), Paint::None, 0.0).into());
+    let before = node(&s, id);
+    let shapes = [id, other].map(|id| node(&s, id).path_data().unwrap().bounds());
+
+    let out = s.execute(FLATTEN, &json!({"ids": [id.0, other.0], "strokesToOutlines": true})).unwrap();
+
+    assert!(out["warning"].is_null(), "{out}");
+    assert_eq!(node(&s, id), before);
+    assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+    let outer = node(&s, outer);
+    assert!(outer.appearance.items.is_empty(), "the group's fill is on paths");
+    let mut painted = vec![];
+    outer.walk(&mut |n| {
+        if n.appearance.fill_paint() == red {
+            painted.push(n.path_data().unwrap().bounds());
+        }
+    });
+    assert_eq!(painted, shapes, "the fill has the shapes of the paths");
 }
 
 /// In a knockout group, a group at 0% opacity removes the art below it, so the effect of a path in it

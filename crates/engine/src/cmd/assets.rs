@@ -10,17 +10,19 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::{Document, ExportAsset, NodeId, cancel};
-use vectorcraft_render::effects::SolidMesh;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
+use vectorcraft_render::effects::{SolidMesh, exports_three_d};
 
-use super::edit::{refuse_symbol_part, roots_of, selected_roots};
+use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
     TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings,
-    textures, with_screen_export_preset,
+    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
+    store_screen_settings, textures, with_screen_export_preset,
 };
-use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
+};
 
 /// The longest asset name kept (characters).
 const MAX_NAME: usize = 255;
@@ -60,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it, in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, richBlack?: bool (as document.exportForScreens takes it), artboardSize?: bool (Use Artboard Size: each file has the size of the artboard its art is on, as document.exportForScreens takes it), acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it (or, with artboardSize, at the size of its artboard), in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -69,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Object",
             [],
             None,
-            "{ids?: [id…] (default: the selected objects), format?: usda|usdz|gltf|obj (default usda, or gltf for an object using a library surface)} collect each object with an Extrude & Bevel, Revolve, Inflate or Rotate effect as a 3D asset of Window › Asset Export, named after the object (else Asset 1, Asset 2…): assets.export3D writes it as a mesh file. An object already collected as a 3D asset keeps it; an object in ids without such an effect is refused. Without ids, the selected objects without one (on a group or layer, one on its fill or stroke draws nothing and does not count), and a selected object inside another selected object that has one, are left out; refused when none is left → {assets: [asset id…] (in order), added: n}",
+            "{ids?: [id…] (default: the selected objects), format?: usda|usdz|gltf|obj (default usda, or gltf for an object using a library surface)} collect each object with an Extrude & Bevel, Revolve, Inflate or Rotate effect as a 3D asset of Window › Asset Export, named after the object (else Asset 1, Asset 2…): assets.export3D writes it as a mesh file. An object already collected as a 3D asset keeps it; an object in ids without such an effect is refused. Without ids, the selected objects without one (on a group or layer, one on its fill or stroke draws nothing and does not count), and a selected object inside another selected object that has one, are left out. Also without ids, a selected member of a compound shape with a 3D effect that can be exported stands for the compound shape, unless the member is targeted by its circle in the Layers panel. A selected path inside a compound path stands for the compound path. An id in ids is taken as given, including the id of a path inside a compound path. Refused when none is left → {assets: [asset id…] (in order), added: n}",
             has_doc,
             add_3d
         ),
@@ -87,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export 3D Assets",
             [],
             None,
-            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each texture), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). A solid painted with a gradient or pattern has a PNG texture of that paint as it lies on the art before the 3D effect, flat and unlit, and every face shows the point of the art it is made from; a gradient follows a Transform, Free Distort or Warp effect before the 3D effect, and a pattern a Transform with Transform Patterns, each copy of the Transform with its own; a contour gradient and a gradient along or across a stroke follow the outline that the effects before the 3D effect leave, and on art that a clipping path cuts the outline of the whole art; one of these on art that an effect other than a move, a turn or an even scale reshapes after a clipping path cuts it, a contour gradient on the characters of stretched or sheared type or with an outline too complex to draw, a gradient that follows an outline past 262144 straight lines in one export (each texture of such a gradient counts as 64 more, and each subpath as another 64 and one for each point of the stroke's width profile), a freeform gradient moved by an effect before the 3D effect, on type that any effect reshapes before the 3D effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of stretched or sheared type, a gradient (and a pattern under Transform Patterns) on the copies of a Transform that makes more than 64 shapes, or for Extrude & Bevel and Inflate more faces than one object takes, takes the group past 4096 shapes, comes before a 3D (Classic) effect, or is on the object or on the fill or stroke when the 3D effect is on a fill or stroke, and the paint under a library surface without a base color of its own are the average of the gradient's stops or, for a pattern, gray. The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its paint with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the canvas lays them out, on a mesh of their triangles that shows them from both sides (in OBJ, which has no such setting, only in an app that draws both sides of a face), once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and the other solids stay plain. A gradient or pattern lies under a side's graphics or mapped art as it does without them. The Map Art of Extrude & Bevel (Classic) and Revolve (Classic) (threeD.mapArt) is a texture of each mapped surface laid out flat, the face's paint under the symbol, on a mesh of the surface's own (in glTF, a primitive of the object's one mesh): the opacity of the fill or stroke applies to both together, Shade Artwork is left out with the rest of the lighting, and with Invisible Geometry only the mapped surfaces are written, clear around the art (an object is refused when no map has art that overlaps its surface; art in a hole of a cap, or that draws nothing, does not). Library surfaces keep their PBR maps and UV transforms in every format, the pictures embedded, stored or beside the file as above, each with a -texture-N number of its own (an OBJ's opacity pictures too), at most 128 MiB for one asset, and outside glTF 536,870,912 pixels (a picture that materials share counts once), 2,147,483,648 drawn for them, and 128 MiB of maps prepared for them; what a format has no place for is drawn into a picture or left out, graphics mapped onto such a surface are left out, and warnings names some of those changes, not all; outside glTF, maps with no effect on the surface (all but base color and opacity on an unlit one, emissive when its color is black) are left out without a warning; a gradient or pattern that is averaged or gray as above gives a warning, except under a library surface. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or as glTF with a library surface of alpha mode Mask on art that is not opaque, or graphics that take the textures of one export past 67,108,864 pixels or 128 MiB (their opacity pictures count toward the bytes only), is refused; gradients and patterns, but not those under the graphics of a flat face, which count as graphics do, take at most half of each (the whole texture of a side with one under its graphics or mapped art counts toward that half of the bytes), and laying them out under the graphics or mapped art of sides at most 67,108,864 steps in one export, and past that, or when the rest of the export would otherwise be refused, they are written in one color with a warning → {files: [path…], warnings?: [text…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
+            "{assets?: [asset id…] (default every 3D asset), folder?, zip?, textureSize?: 128…4096 (default 1024: the pixels along the longer side of each texture), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written)} each 3D asset's object as a mesh file in its format (assets.set3DFormat), named after the asset: USDA or USDZ, glTF 2.0 (one .gltf, its buffer embedded) or OBJ with its .mtl (whitespace and # in an OBJ's name become _). Every solid of the object (the fill's, each stroke's, a group's members') is a mesh with a material in the color it is painted; faces turned away from the viewer are included, at the object's 3D rotation, y up, about the point it turns about, in points (glTF: meters). A solid painted with a gradient or pattern has a PNG texture of that paint as it lies on the art before the 3D effect, flat and unlit, and every face shows the point of the art it is made from; a gradient follows a Transform, Free Distort or Warp effect before the 3D effect, and a pattern a Transform with Transform Patterns, each copy of the Transform with its own; a contour gradient and a gradient along or across a stroke follow the outline that the effects before the 3D effect leave, and on art that a clipping path cuts the outline of the whole art; one of these on art that an effect other than a move, a turn or an even scale reshapes after a clipping path cuts it, a contour gradient on the characters of stretched or sheared type or with an outline too complex to draw, a gradient that follows an outline past 262144 straight lines in one export (each texture of such a gradient counts as 64 more, and each subpath as another 64 and one for each point of the stroke's width profile), a freeform gradient on copies that are one solid, on art that any effect reshapes after a clipping path cuts it, on type in perspective with a 3D effect of its own, on the characters of stretched or sheared type, on type that an effect reshapes when its type path is painted, or on characters of type in several styles when an effect reshapes the type or the type is in perspective in a group, a gradient (and a pattern under Transform Patterns) on the copies of a Transform that makes more than 64 shapes, or for Extrude & Bevel and Inflate more faces than one object takes, takes the group past 4096 shapes, comes before a 3D (Classic) effect, or is on the object or on the fill or stroke when the 3D effect is on a fill or stroke, and the paint under a library surface without a base color of its own are the average of the gradient's stops or, for a pattern, gray. The graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (threeD.mapGraphic) are a PNG texture of that face: its paint with the graphics drawn over it, flat and unlit, on a mesh of the face's own with texture coordinates; glTF embeds it, USDZ stores it after the layer, and OBJ and USDA write it beside them as <name>-texture-1.png… (whitespace, # and @ become _); a face that is not opaque keeps its opacity in the texture's alpha, and an OBJ also gets <name>-texture-1-opacity.png…, the alpha as gray levels for its map_d. Graphics on Revolve's side (in a group, the side of the member with the longest profile) are a texture of the side unrolled as the canvas lays it out, on a mesh of the side's triangles; its end caps and cut sides stay plain. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the canvas lays them out, on a mesh of their triangles that shows them from both sides (in OBJ, which has no such setting, only in an app that draws both sides of a face), once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and the other solids stay plain. A gradient or pattern lies under a side's graphics or mapped art as it does without them. The Map Art of Extrude & Bevel (Classic) and Revolve (Classic) (threeD.mapArt) is a texture of each mapped surface laid out flat, the face's paint under the symbol, on a mesh of the surface's own (in glTF, a primitive of the object's one mesh): the opacity of the fill or stroke applies to both together, Shade Artwork is left out with the rest of the lighting, and with Invisible Geometry only the mapped surfaces are written, clear around the art (an object is refused when no map has art that overlaps its surface; art in a hole of a cap, or that draws nothing, does not). Library surfaces keep their PBR maps and UV transforms in every format, the pictures embedded, stored or beside the file as above, each with a -texture-N number of its own (an OBJ's opacity pictures too), at most 128 MiB for one asset, and outside glTF 536,870,912 pixels (a picture that materials share counts once), 2,147,483,648 drawn for them, and 128 MiB of maps prepared for them; what a format has no place for is drawn into a picture or left out, graphics mapped onto such a surface are left out, and warnings names some of those changes, not all; outside glTF, maps with no effect on the surface (all but base color and opacity on an unlit one, emissive when its color is black) are left out without a warning; a gradient or pattern that is averaged or gray as above gives a warning, except under a library surface. Files that would share a name get -2, -3…; an object with a hole that crosses its face's outline or another hole, or with more than 2,000,000 triangles, or as glTF with a library surface of alpha mode Mask on art that is not opaque, or graphics that take the textures of one export past 67,108,864 pixels or 128 MiB (their opacity pictures count toward the bytes only), is refused; gradients and patterns, but not those under the graphics of a flat face, which count as graphics do, take at most half of each (the whole texture of a side with one under its graphics or mapped art counts toward that half of the bytes), and laying them out under the graphics or mapped art of sides at most 67,108,864 steps in one export, and past that, or when the rest of the export would otherwise be refused, they are written in one color with a warning → {files: [path…], warnings?: [text…]} (no folder: {files: [{name, dataBase64}]}, or with zip one zip as {name, dataBase64, files})",
             has_doc,
             export_3d
         ),
@@ -96,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Asset Export Settings",
             [],
             None,
-            "{exportPreset?: (a preset of document.exportPresets.list: its formats or preset, its format settings over the saved ones, its prefix (none when it has none), its folders (or subfolders: rows or none) with subfolders on for rows, and antiAlias; the other keys go over it), formats?, preset?: mobile|density|\"\" (none), settings?, prefix?, subfolders?: true|false (Create Sub-folders: true sorts the files into a folder per row; false puts assets.export's files in the folder itself and, given without exportPreset, sets a remembered folder per format or item to none as well), antiAlias?, openLocation?: true|false (Open Location after Export: remembered in document.exportSettings, not in presets or the reply; given alone to a document without settings, Create Sub-folders stays on)} change the export settings the Asset Export panel and Export for Screens share (document.exportSettings; the values of document.exportForScreens; null removes one): formats replace a preset, a preset replaces the formats → {settings}. Not an undo step",
+            "{exportPreset?: (a preset of document.exportPresets.list: its formats or preset, its format settings over the saved ones, its prefix (none when it has none), its folders (or subfolders: rows or none) with subfolders on for rows, antiAlias, and artboardSize; the other keys go over it), formats?, preset?: mobile|density|\"\" (none), settings?, prefix?, subfolders?: true|false (Create Sub-folders: true sorts the files into a folder per row; false puts assets.export's files in the folder itself and, given without exportPreset, sets a remembered folder per format or item to none as well), antiAlias?, artboardSize?: true|false (Use Artboard Size: the files of assets have the size of the artboard their art is on, as document.exportForScreens takes it; false by default), openLocation?: true|false (Open Location after Export: remembered in document.exportSettings, not in presets or the reply; given only artboardSize, openLocation or both, a document without settings keeps Create Sub-folders as the last export left it, else on)} change the export settings the Asset Export panel and Export for Screens share (document.exportSettings; the values of document.exportForScreens; null removes one): formats replace a preset, a preset replaces the formats → {settings}. Not an undo step",
             has_doc,
             settings_set
         ),
@@ -119,7 +121,7 @@ fn clean_name(name: &str) -> Option<String> {
 
 /// Ids of art under `id`: the id itself when it is not a layer, else every non-layer under it
 /// (sublayers unfolded). Layers alone have nothing to collect.
-pub(crate) fn art_under(doc: &vectorcraft_doc::Document, id: NodeId, out: &mut Vec<NodeId>) {
+fn art_under(doc: &vectorcraft_doc::Document, id: NodeId, out: &mut Vec<NodeId>) {
     let _ = visit_art(doc, id, &mut |art| {
         out.push(art);
         ControlFlow::Continue(())
@@ -154,15 +156,16 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             art_under(d, *id, &mut art);
         }
-        roots_of(d, d.paint_order(art))
+        roots_in_paint_order(d, &art)
     } else {
         selected_roots(s)?
     };
     if ids.is_empty() {
         return Err(bad(C, "select the art to collect (or give its ids)"));
     }
-    let name = str_param(p, "name").and_then(clean_name);
-    let sets: Vec<Vec<NodeId>> = if bool_or(p, "multiple", true) { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
+    let name = super::recorded_text(p, "name", C)?.and_then(clean_name);
+    let multiple = recorded_switch_or(p, "multiple", true, C)?;
+    let sets: Vec<Vec<NodeId>> = if multiple { ids.iter().map(|id| vec![*id]).collect() } else { vec![ids] };
     if name.is_some() && sets.len() > 1 {
         return Err(bad(C, "a name names one asset: give multiple: false, or one object"));
     }
@@ -227,20 +230,14 @@ fn three_d_asset_ids(d: &vectorcraft_doc::Document, p: &Value, key: &str, cmd: &
 }
 
 /// The selected objects `assets.add3D` collects without `ids`: those with a 3D effect it exports
-/// ([`vectorcraft_render::effects::exports_three_d`]; a path of a compound path counts as the
-/// compound path), layers included, in tree order, dropping
+/// ([`vectorcraft_render::effects::exports_three_d`]; a member of a compound path or
+/// compound shape can count as the compound: [`crate::DocState::three_d_subject`]), layers included, in tree order, dropping
 /// each one inside another of them (that one's asset holds it). Refused while an object of a
 /// dynamic symbol instance's art is selected, as [`selected_roots`] is.
 fn selected_3d_roots(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    // A path of a compound path stands for the compound path, which holds the paint and effects.
-    let found = st
-        .selection
-        .objects
-        .iter()
-        .map(|id| super::path::compound_or_self(&st.doc, *id))
-        .filter(|id| st.doc.node(*id).is_some_and(vectorcraft_render::effects::exports_three_d));
+    let found = st.selection.objects.iter().filter_map(|id| st.three_d_subject(*id)).filter(|n| exports_three_d(n)).map(|n| n.id);
     let mut paths: Vec<(Vec<usize>, NodeId)> = st.doc.index_paths(found).into_iter().map(|(id, path)| (path, id)).collect();
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut kept: Vec<(Vec<usize>, NodeId)> = Vec::with_capacity(paths.len());
@@ -694,12 +691,14 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     if d.assets.is_empty() {
         return Ok(json!({ "assets": [] }));
     }
     let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
-    let crops = OutputCrops::of(d, &nodes);
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let crops = OutputCrops::of(d, &nodes, super::links::LinkBase::of(st));
     let rows: Vec<Value> = d
         .assets
         .iter()
@@ -719,7 +718,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// The shared export settings of the document (the [`SCREEN_SETTINGS_KEYS`] it has).
 fn shared_settings(s: &Session) -> Result<Map<String, Value>> {
-    let saved = &s.doc()?.doc.export_settings;
+    let saved = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     Ok(SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect())
 }
 
@@ -790,16 +789,17 @@ fn settings_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = o.keys().find(|k| !SCREEN_SETTINGS_KEYS.contains(&k.as_str()) && !matches!(k.as_str(), "exportPreset" | "openLocation")) {
         return Err(bad(C, format!("`{k}` isn't an export setting: {}, openLocation", SCREEN_SETTINGS_KEYS.join(", "))));
     }
-    for k in ["subfolders", "openLocation"] {
+    for k in ["subfolders", "artboardSize", "openLocation"] {
         if o.get(k).is_some_and(|v| !v.is_boolean() && !v.is_null()) {
             return Err(bad(C, format!("`{k}` is true or false")));
         }
     }
-    let mut settings = s.doc()?.doc.export_settings.clone();
+    let mut settings = readable_screen_settings(s.doc()?.doc.export_settings.clone());
     let mut given = o.clone();
-    // Open Location after Export set on its own in a document without settings leaves Create
-    // Sub-folders as Export for Screens opens on it: as the last export left it, else on.
-    if settings.is_empty() && o.len() == 1 && o.get("openLocation").is_some_and(Value::is_boolean) {
+    // Use Artboard Size and Open Location after Export set without other settings in a document without settings
+    // leave Create Sub-folders as Export for Screens opens on it: as the last export left it, else on.
+    let leaves_folders = |(k, v): (&String, &Value)| matches!(k.as_str(), "artboardSize" | "openLocation") && v.is_boolean();
+    if settings.is_empty() && !o.is_empty() && o.iter().all(leaves_folders) {
         settings.extend(first_screen_folders(&s.prefs));
     }
     if let Some(name) = given.remove("exportPreset") {

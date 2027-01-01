@@ -84,12 +84,23 @@ impl Parts {
     }
 }
 
+/// Whether `p` is a diamond gradient that may be drawn as four linear ones ([`Exporter::diamond`]). One that is
+/// drawn as pixels counts too.
+pub(super) fn in_quadrants(p: &Paint) -> bool {
+    matches!(p, Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond) && opaque_paint(p)
+}
+
 impl Exporter<'_> {
     /// The group that `n` needs at full opacity. `masked`: an opacity mask is opened for it, which makes
-    /// it a group that does not isolate. `knockout`: its members knock each other out.
+    /// it a group that does not isolate. `knockout`: its members knock each other out. A PDF 1.3 file has
+    /// no transparency groups: a group or layer that isolates blending is written without one where
+    /// nothing in it blends with or overprints what is below it.
     #[inline(never)]
     pub(super) fn object_group(&self, n: &Node, masked: bool, knockout: bool) -> Whole {
         if draws_members(n) {
+            if self.pdf13 && n.isolate && n.blend == BlendMode::Normal && !self.mixes_below(&Node { isolate: false, ..n.clone() }) {
+                return Whole::No;
+            }
             return if n.isolate || n.blend != BlendMode::Normal || knockout { Whole::Isolated } else { Whole::No };
         }
         if self.isolates_paints(n) {
@@ -309,9 +320,8 @@ impl Exporter<'_> {
     fn paint_parts(&self, p: &Paint, opacity: f32, parts: &mut Parts) {
         if !parts.several && opacity >= 1.0 {
             parts.several = match p {
-                Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
                 Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf, parts),
-                _ => false,
+                _ => in_quadrants(p),
             };
         }
     }
@@ -320,13 +330,14 @@ impl Exporter<'_> {
     /// the blend mode of its stand-in paint ([`Self::one_paint_pattern`]).
     fn pattern_has_parts(&self, name: &str, xf: Affine, parts: &mut Parts) -> bool {
         let Some(def) = self.doc.pattern(name) else { return false };
-        if def.nests_too_deep(xf, self.pattern_depth) {
+        let tiling = writes_tiling(def, xf);
+        if def.nests_too_deep(xf, self.pattern_depth) || (tiling && self.may_be_one_paint(def)) {
             return !parts.spend(def.stand_in_work())
                 || def
                     .stand_in_paint(self.brush_plate.is_some(), &|st| self.brushes.stroke(self.doc, st).is_some())
                     .is_some_and(|found| !found.paint.is_none() && found.blend != BlendMode::Normal);
         }
-        !writes_tiling(def, xf)
+        !tiling
     }
 
     /// Adds what type object `n` (`t`) paints to `parts`: the type path, the fills and strokes of the
@@ -353,14 +364,14 @@ impl Exporter<'_> {
 
     /// Adds the fill and stroke of a run's characters or list marker.
     fn character_parts(&self, c: &vectorcraft_doc::CharStyle, barred: bool, parts: &mut Parts) {
-        if self.paint_shows(&c.fill, 1.0) {
+        if self.paint_shows(&c.fill, c.fill_opacity) {
             parts.paint();
             parts.several |= barred || self.character_darkens(c.overprint_fill, &c.fill, parts);
-            self.paint_parts(&c.fill, 1.0, parts);
+            self.paint_parts(&c.fill, c.fill_opacity, parts);
         }
         if c.has_stroke() {
             self.stroke_parts(&c.stroke_layer(), parts);
-            parts.several |= self.paint_shows(&c.stroke, 1.0) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
+            parts.several |= self.paint_shows(&c.stroke, c.stroke_opacity) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
         }
     }
 
@@ -383,7 +394,7 @@ impl Exporter<'_> {
     /// Counts color glyphs and overlapping text pieces in addition to the run paints.
     fn glyph_parts(&self, t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
         // An image glyph counts with its run's fill, or paints by itself when that fill shows nothing.
-        let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| !self.paint_shows(&r.style.fill, 1.0));
+        let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| !self.paint_shows(&r.style.fill, r.style.fill_opacity));
         if layout.glyphs.iter().any(|g| g.image.is_some() && unfilled(g.run)) {
             parts.paint();
         }
@@ -636,6 +647,27 @@ mod tests {
         assert_eq!(["Screen", "Normal"].map(group), [Whole::Open, Whole::No]);
     }
 
+    /// A pattern whose art crosses many of its tiles may be written as its stand-in, which keeps the
+    /// blend mode of the art.
+    #[test]
+    fn a_pattern_that_may_be_one_paint_keeps_its_own_blend() {
+        let mut d = Document::new(100.0, 100.0);
+        for (name, side, blend) in [("Wide", 0.1, BlendMode::Screen), ("Normal", 0.1, BlendMode::Normal), ("Near", 10.0, BlendMode::Screen)] {
+            let mut art = square();
+            art.appearance.fill_mut().unwrap().blend = blend;
+            let tile = Rect::new(0.0, 0.0, side, side);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]) });
+        }
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let group = |name: &str| {
+            let mut n = Node { blend: BlendMode::Multiply, ..square() };
+            n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+            ex.object_group(&n, false, false)
+        };
+        assert_eq!(["Wide", "Normal", "Near"].map(group), [Whole::Open, Whole::No, Whole::No]);
+    }
+
     #[test]
     fn a_marker_counts_the_paints_of_a_run_of_spaces() {
         let d = Document::new(100.0, 100.0);
@@ -825,7 +857,7 @@ mod tests {
     fn markers_and_break_hyphens_are_separate_text_pieces() {
         let d = Document::new(100.0, 100.0);
         let t = TextObject::point(Point::ORIGIN, "A-", CharStyle::default());
-        let (_, mut layout) = super::super::text_layout(&d, &t);
+        let mut layout = Arc::unwrap_or_clone(super::super::text_layout(&d, &t).1);
         assert_eq!(layout.glyphs.len(), 2);
         let letter = layout.glyphs[0].clone();
         assert!(!letter.outline.elements().is_empty());

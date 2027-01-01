@@ -114,6 +114,29 @@ fn layers_with_crop_marks_are_written_with_their_art_and_marks() {
     assert!(!warnings.iter().any(|w| w.contains("is written opaque")), "{warnings:?}");
 }
 
+/// A clip group taken apart keeps the strokes of its clipping pieces when the pieces overlap. Apart they
+/// clip to nothing, and their strokes are left out.
+#[test]
+fn a_released_clip_group_leaves_out_the_strokes_of_pieces_apart() {
+    for (second, overlap) in [(15.0, true), (40.0, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let parts = [10.0, second].map(|x| Arc::new(square(&mut d, x, 10.0, Appearance::basic(Paint::None, paint(BLUE), 1.0))));
+        let mut clip = Node::group(d.alloc_id(), parts.to_vec());
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let art = square(&mut d, 15.0, 10.0, filled(RED));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        let id = group.id;
+        d.layers = vec![Arc::new(layer(&mut d, "Art", vec![group]))];
+
+        separate_changed_clip(&mut d, id, &HashSet::new());
+        assert!(d.node(id).is_some_and(|n| !n.clips()));
+        let strokes = count(&d, |n| n.appearance.stroke_paint() == paint(BLUE));
+        assert_eq!(strokes, if overlap { 2 } else { 0 }, "second from {second}");
+    }
+}
+
 /// The art of a clipping layer with Crop Marks stays clipped, and the marks are outside the clipping.
 #[test]
 fn the_crop_marks_of_a_clipping_layer_are_not_clipped() {
@@ -145,6 +168,28 @@ fn a_transparent_layer_is_written_opaque_with_a_warning() {
         assert_eq!(places(&read, RED), [(30, 30)], "marked {marked}");
         assert!(warnings.iter().any(|w| w.contains("is written opaque")), "marked {marked}: {warnings:?}");
     }
+}
+
+/// The template layers in pattern tiles count as ordinary layers in the checks of a file's art, as those
+/// in layers and symbols do.
+#[test]
+fn template_layers_in_tiles_count_as_ordinary_layers() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = square(&mut d, 10.0, 10.0, filled(RED));
+    let mut notes = layer(&mut d, "Template", vec![art]);
+    if let NodeKind::Layer { template, .. } = &mut notes.kind {
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(group)]));
+    let plain = with_plain_templates(d);
+    let mut templates = vec![];
+    plain.patterns[0].art[0].walk(&mut |n| {
+        if n.is_layer() {
+            templates.push(n.is_template());
+        }
+    });
+    assert_eq!(templates, [false]);
 }
 
 /// The template sublayer of a layer with Crop Marks keeps its place in that layer, in its clipping
@@ -280,7 +325,7 @@ fn rendered(raster: &RasterBudget, limit: u32) -> u32 {
 fn place_within(d: &mut Document, limits: symbols::Limits) -> (RasterBudget, symbols::Placed) {
     let symbols = d.symbols.clone();
     let mut raster = RasterBudget::new();
-    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits);
+    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits, None);
     (raster, placed)
 }
 

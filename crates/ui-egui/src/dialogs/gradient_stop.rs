@@ -48,6 +48,7 @@ use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_color::{Color, FreeformPoint, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
@@ -55,7 +56,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_points, shown_proxy_points, try_edit_point};
+use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_proxy_points, try_edit_point};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -498,8 +499,8 @@ impl StackDialog for GradientStopPopover {
             }
             "color" => {
                 let hex = value.as_str().ok_or_else(|| rejects(field, &value))?;
-                // Hex digits only: `Color::from_hex` also takes a few colour names.
-                let color = Srgba::from_hex(hex).and_then(|_| Color::from_hex(hex));
+                // Hex digits without an alpha part: `Color::from_hex` also takes a few colour names, and drops the alpha.
+                let color = Srgba::from_hex(hex).filter(|_| !hex_with_alpha(hex)).and_then(|_| Color::from_hex(hex));
                 self.set.color = Some(color.ok_or_else(|| format!("bad colour `{hex}` (#rrggbb)"))?);
             }
             "opacity" => self.set.opacity = Some(number()?),
@@ -579,7 +580,7 @@ fn show_view(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelStat
         Row::new().show(ui, |ui, _| {
             let tabs = [
                 Entry::new(Tab::Color, tl!("Color").to_owned()).icon(IconId::new("palette")),
-                Entry::new(Tab::Swatches, tl!("Swatches").to_owned()).icon(IconId::new("swatch-book")),
+                Entry::new(Tab::Swatches, tl!("Swatches").to_owned()).icon(IconId::new("dc-swatches-panel")),
             ];
             Segmented::new("View", Bind::bound(&mut *tab), &tabs).show(ui);
             let tip = if feed.point {
@@ -771,17 +772,15 @@ fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) ->
         swatches,
         swatch_kinds,
         selected_swatch,
-        displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
-            !paints.all_paints_match(|paint| {
+        displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| !match target {
+            Target::Stop(shown, i) => paints.all_paints_match(|paint| {
                 let Paint::Gradient(paint) = paint else { return false };
-                match target {
-                    Target::Stop(shown, i) => paint.gradient.stops.get(*i).is_some_and(|stop| {
-                        let shown = &shown.gradient.stops[*i];
-                        stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
-                    }),
-                    Target::Point(_, shown, i) => shown_points(paint).points.get(*i).is_some_and(|point| point.color == shown.color),
-                }
-            })
+                paint.gradient.stops.get(*i).is_some_and(|stop| {
+                    let shown = &shown.gradient.stops[*i];
+                    stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
+                })
+            }),
+            Target::Point(_, shown, i) => paints.all_freeform_point_colors_match(*i, app.session.added_freeform_point_tag(*i), shown.color),
         }),
         values: crate::panels::color::shown_values(app, &shown, &target.color()),
         shown,
@@ -1122,6 +1121,7 @@ mod tests {
 
     use super::*;
     use crate::dialogs::host;
+    use crate::panels::gradient::shown_points;
 
     /// A rectangle with a three-stop gradient from (100, 150) to (200, 150), the Gradient tool
     /// and stop 1 selected, in an app with the window context that hosts the popover.
@@ -1148,6 +1148,19 @@ mod tests {
     fn open_popover(app: &mut VectorcraftApp) {
         open_at(app, 1, opener());
         assert!(is_open(app), "the popover opened");
+    }
+
+    #[test]
+    fn the_wide_freeform_gradient_opens_its_sixth_point() {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 120, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 5})).unwrap();
+        let fitted = app.session.proxy_freeform(false).unwrap().0;
+        let expected = *fitted.points.get(5).expect("the wide rectangle fits at least six points");
+        open_at(&mut app, 5, opener());
+        assert!(is_open(&app));
+        assert!(matches!(selected(&app), Some(Target::Point(_, point, 5)) if point == expected));
     }
 
     /// An app whose plug-in run holds the documents, with the swatch Ink and stop 1 selected on a rectangle's gradient,
@@ -2083,7 +2096,18 @@ mod tests {
         let s = stops(&app);
         assert_eq!((s[1].color.to_hex(), s[1].opacity, (s[1].offset * 100.0).round()), ("#ff0000".to_string(), 0.4, 80.0));
         assert!(!is_open(&app));
+        // Moving it onto the last stop's location keeps it before that stop.
+        open_popover(&mut app);
+        set(&app, "location", json!(100)).unwrap();
+        confirm(&mut app);
+        let s = stops(&app);
+        assert_eq!((app.session.selected_stop(), s[1].color.to_hex(), s[1].offset), (Some(1), "#ff0000".to_string(), 1.0));
+        assert_eq!((s[2].color.to_hex(), s[2].offset), ("#000000".to_string(), 1.0));
         // Moving it past the last stop keeps it selected at its new index.
+        open_popover(&mut app);
+        set(&app, "location", json!(80)).unwrap();
+        confirm(&mut app);
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "offset": 0.9}})).unwrap();
         open_popover(&mut app);
         set(&app, "location", json!(100)).unwrap();
         confirm(&mut app);
@@ -2091,6 +2115,7 @@ mod tests {
         // A colour that is not `#rrggbb` is refused when it is set.
         open_at(&mut app, 2, opener());
         assert!(set(&app, "color", json!("red")).is_err());
+        assert!(set(&app, "color", json!("#ff000080")).is_err());
     }
 
     /// The gradient stop popover's fields in docs/control-protocol.md.
@@ -2581,6 +2606,8 @@ mod tests {
     #[test]
     fn the_popover_keeps_editing_the_stop_after_moving_it() {
         let mut app = app();
+        // The last stop is before 100 percent, so the move takes the edited stop past it.
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "offset": 0.9}})).unwrap();
         open_popover(&mut app);
         app.dialogs().unwrap().with(|host| {
             host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.fields.location = Some(100.0);
