@@ -1922,9 +1922,10 @@ impl Shows<'_, '_> {
     }
 
     /// Do the effects of layer or group `n` draw a background under what it holds, also where that draws
-    /// nothing, as a white Rasterize does?
+    /// nothing, as a white Rasterize does? An image has it around hidden objects too, and not around guides.
     fn draws_background(&self, n: &Node) -> bool {
-        vectorcraft_effects::paints_without_input(&n.appearance.effects) && n.geometric_bounds_with(self.boxes).is_some()
+        vectorcraft_effects::paints_without_input(&n.appearance.effects)
+            && n.without_guides().as_ref().unwrap_or(n).visual_bounds_with(self.boxes).is_some()
     }
 
     /// Does layer or group `n` draw Crop Marks around what it holds?

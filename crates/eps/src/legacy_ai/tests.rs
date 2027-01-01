@@ -6628,51 +6628,72 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
     }
 }
 
-/// What the effects of a group in a blurred one draw where its members have no paint counts as shown: a hidden
-/// object after the group goes over the image. One in the group stays under its Crop Marks and over its white
-/// background. An effect that draws nothing there leaves it under, as all do in a group that holds no shapes.
+/// What the effects of a group or sublayer in a blurred one draw where its members have no paint counts as shown, as
+/// it does in the picture of the two (`draws`): a hidden object after it goes over the image. One in it stays under
+/// its Crop Marks and over its white background. An effect that draws nothing there leaves it under.
 #[test]
 fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
     let white = || effect("rasterize", serde_json::json!({"background": "white"}));
-    for (drawing, held, in_group, over) in [
-        (marks(true), "a path", false, true),
-        (marks(true), "a path", true, false),
-        (marks(true), "nothing", false, false),
-        (marks(true), "an empty white group", false, false),
-        (marks(false), "a path", false, false),
-        (white(), "a path", false, true),
-        (white(), "a path", true, true),
-        (white(), "nothing", false, false),
-        (effect("stylize.dropShadow", serde_json::json!({})), "a path", false, false),
-    ] {
-        let what = format!("{drawing:?} on a group with {held}, hidden in the group: {in_group}");
-        let mut doc = Document::new(100.0, 100.0);
-        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
-        let (mut inside, mut beside) = (vec![], vec![]);
-        match held {
-            "a path" => inside.push(Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None))),
-            "an empty white group" => {
-                let mut empty = Node::group(doc.alloc_id(), vec![]);
-                empty.appearance.effects.push(white());
-                inside.push(Arc::new(empty));
+    let dressed = |doc: &mut Document, layer: bool, members: Vec<Arc<Node>>, e: vectorcraft_doc::Effect| {
+        let id = doc.alloc_id();
+        let mut n = if layer { Node::layer(id, "Layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
+        *n.children_mut().unwrap() = members;
+        n.appearance.effects.push(e);
+        n
+    };
+    let options = vectorcraft_render::RenderOptions { background: None, skip_templates: true, ..Default::default() };
+    for layers in [false, true] {
+        for (drawing, held, within, draws, over) in [
+            (marks(true), "a path", false, true, true),
+            (marks(true), "a path", true, true, false),
+            (marks(true), "a guide", false, true, true),
+            (marks(true), "nothing", false, false, false),
+            (marks(true), "nothing", true, true, false),
+            (marks(true), "an empty white group", false, false, false),
+            (marks(false), "a path", false, false, false),
+            (white(), "a path", false, true, true),
+            (white(), "a path", true, true, true),
+            (white(), "a guide", false, false, false),
+            (white(), "nothing", false, false, false),
+            (white(), "nothing", true, true, true),
+            (effect("stylize.dropShadow", serde_json::json!({})), "a path", false, false, false),
+        ] {
+            let what = format!("{drawing:?} around {held}, a hidden object in it: {within}, layers: {layers}");
+            let mut doc = Document::new(100.0, 100.0);
+            let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+            let mut inside = match held {
+                "nothing" => vec![],
+                "an empty white group" => vec![Arc::new(dressed(&mut doc, false, vec![], white()))],
+                _ => {
+                    let mut path = shape(&mut doc, square.clone(), Paint::None, Paint::None);
+                    if let NodeKind::Path { guide, .. } = &mut path.kind {
+                        *guide = held == "a guide";
+                    }
+                    vec![Arc::new(path)]
+                }
+            };
+            let mut off = shape(&mut doc, square, red(), Paint::None);
+            off.visible = false;
+            let mut beside = vec![];
+            (if within { &mut inside } else { &mut beside }).push(Arc::new(off));
+            let inner = dressed(&mut doc, layers, inside, drawing);
+            beside.insert(0, Arc::new(inner));
+            let outer = dressed(&mut doc, layers, beside, effect("blur.gaussian", serde_json::json!({})));
+            let id = outer.id;
+            if layers {
+                doc.layers = vec![Arc::new(outer)];
+            } else {
+                doc.insert(doc.default_layer(), 0, outer).unwrap();
             }
-            _ => {}
-        }
-        let mut off = shape(&mut doc, square, red(), Paint::None);
-        off.visible = false;
-        (if in_group { &mut inside } else { &mut beside }).push(Arc::new(off));
-        let mut dressed = Node::group(doc.alloc_id(), inside);
-        dressed.appearance.effects.push(drawing);
-        beside.insert(0, Arc::new(dressed));
-        let mut group = Node::group(doc.alloc_id(), beside);
-        group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
-        let id = doc.insert(doc.default_layer(), 0, group).unwrap();
+            let picture = vectorcraft_render::Renderer::for_pictures().render_region_with(&doc, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &options);
+            assert_eq!(picture.pixels.iter().any(|&p| p != 0), draws, "{what}");
 
-        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
-        let holder = &doc.layers[0].children().unwrap()[0];
-        let image = holder.children().unwrap().iter().position(|c| c.id == id);
-        assert_eq!(image, Some(usize::from(!over)), "{what}");
+            assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+            let mut image = None;
+            doc.layers[0].walk(&mut |n| image = image.or(n.children().and_then(|members| members.iter().position(|c| c.id == id))));
+            assert_eq!(image, Some(usize::from(!over)), "{what}");
+        }
     }
 }
 
