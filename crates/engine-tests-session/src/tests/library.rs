@@ -417,6 +417,78 @@ fn a_gradient_from_rotated_art_keeps_its_direction() {
     assert!((angle - shown).abs() < 1e-6, "{angle} vs {shown}");
 }
 
+/// A radial gradient keeps its aspect ratio and focal point in a library, in the library's exported file and on an
+/// object of another size, also when it was placed on its art. Gradients that differ in these alone are two items.
+#[test]
+fn a_library_gradient_keeps_its_aspect_ratio_and_focal_point() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({"name": "Shapes"}))["id"].clone();
+    let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 20}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let round = json!({"kind": "radial", "stops": stops});
+    let oval = json!({"kind": "radial", "stops": stops, "aspect": 50, "focalOffset": [0.4, -0.2]});
+    for (name, gradient, existing) in [("Round", &round, false), ("Oval", &oval, false), ("Same", &oval, true)] {
+        run(&mut s, "paint.setFill", json!({"gradient": gradient, "ids": [a]}));
+        let added = run(&mut s, "library.add", json!({"library": lib, "kind": "fillGradient", "name": name}));
+        assert_eq!(added["existing"], existing, "{name}: {added}");
+    }
+    let shape = |s: &Session, id: &Value| gradient(&paint_of(s, id, false)).own_shape().expect("an aspect ratio and a focal point");
+    let fitted = shape(&s, &a);
+    run(&mut s, "object.scale", json!({"sx": 150, "sy": 250}));
+    assert!(gradient(&paint_of(&s, &a, false)).geom.is_some(), "the scaling places the gradient");
+    let placed = shape(&s, &a);
+    run(&mut s, "library.add", json!({"library": lib, "kind": "fillGradient", "name": "Placed"}));
+
+    let data = run(&mut s, "library.export", json!({"library": lib}))["data"].clone();
+    let copy = run(&mut s, "library.import", json!({"data": data}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let b = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 90}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [b]}));
+    for (library, what) in [(&lib, "the library"), (&copy, "its exported file")] {
+        for (item, want) in [("Oval", fitted), ("Placed", placed)] {
+            run(&mut s, "library.use", json!({"library": library, "kind": "fillGradient", "item": item}));
+            assert_eq!(gradient(&paint_of(&s, &b, false)).geom, None, "{item} from {what} fits the object");
+            let (got, focal, want_focal) = (shape(&s, &b), shape(&s, &b).focal.unwrap(), want.focal.unwrap());
+            assert!((got.aspect - want.aspect).abs() < 1e-6, "{item} from {what}: {} is not {}", got.aspect, want.aspect);
+            assert!(focal.distance(want_focal) < 1e-6, "{item} from {what}: {focal:?} is not {want_focal:?}");
+        }
+        run(&mut s, "library.use", json!({"library": library, "kind": "fillGradient", "item": "Round"}));
+        assert_eq!(gradient(&paint_of(&s, &b, false)).own_shape(), None, "a round gradient from {what}");
+    }
+}
+
+/// The shape of a gradient in a library's file is put in range: its aspect ratio, and a focal point that is not in the
+/// gradient.
+#[test]
+fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
+    use vectorcraft_color::{GradientGeom, GradientPaint};
+
+    let mut s = session();
+    let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 20}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]}, "ids": [a]}));
+    let good = gradient(&paint_of(&s, &a, false)).clone();
+    let shape = good.own_shape().expect("an aspect ratio and a focal point");
+    for (what, shape) in [
+        ("a huge aspect ratio", GradientGeom { aspect: 1e9, ..shape }),
+        ("a focal point far away", GradientGeom { focal: Some(craft_geom::Point::new(50.0, -40.0)), ..shape }),
+        ("a vector without a length", GradientGeom { end: shape.start, ..shape }),
+    ] {
+        let paint = GradientPaint { shape: Some(shape), geom: None, ..good.clone() };
+        let file = json!({"name": "Odd", "gradients": [{"name": "Odd", "gradient": paint}]});
+        let lib = run(&mut s, "library.import", json!({"data": file.to_string()}))["id"].clone();
+        run(&mut s, "library.use", json!({"library": lib, "kind": "fillGradient", "item": "Odd"}));
+        let used = gradient(&paint_of(&s, &a, false)).clone();
+        assert_eq!(used.gradient, good.gradient, "{what}");
+        let Some(got) = used.own_shape() else { continue };
+        assert!(GradientGeom::ASPECT_RANGE.contains(&got.aspect.abs()), "{what}: {}", got.aspect);
+        let Some(focal) = got.focal else { continue };
+        let from_center = got.unit_frame().map(|frame| (frame.inverse() * focal).to_vec2().hypot());
+        assert!(from_center.is_some_and(|d| d <= 1.0 + 1e-6), "{what}: the focal point is at {from_center:?} of the radius");
+    }
+}
+
 /// Type's fill is its characters' paint: a gradient or a color on selected type is what it adds,
 /// not the default for new art.
 #[test]
