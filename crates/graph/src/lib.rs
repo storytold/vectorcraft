@@ -53,7 +53,7 @@ pub use edit::{draw_new_lines, drop_default_stroke_overprint, edit_graph_art, gr
 pub use generate::{calculated_axes, column_designs_fit};
 pub use labels::{Defaults, Line, defaults_in_mode, each_kept_paint, kept_line_rows, line_slot};
 pub use markers::markers_fit;
-pub use refit::refit_designs;
+pub use refit::{refit_designs, reframed};
 pub use series::{
     Bands, LabelTextChange, RestoredMasks, RowWrites, SeriesBands, SeriesCounts, SeriesRef, both_kinds, capture_fold_angle, capture_label_anti_alias,
     capture_label_changes, capture_label_kind_rows, capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes,

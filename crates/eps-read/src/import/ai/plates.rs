@@ -101,6 +101,7 @@ fn repoint(n: &mut Node, keys: &HashMap<String, String>) {
 }
 
 /// [`show`] for the art of the layers, symbols, graph designs and patterns of `doc`.
+// test-lint: allow skipped-brush-art the reader keeps brush art apart, and `follow_names` shows its images
 pub(crate) fn show_in(doc: &mut Document, keys: &HashMap<String, String>) {
     if keys.is_empty() {
         return;

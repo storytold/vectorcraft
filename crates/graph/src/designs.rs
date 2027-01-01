@@ -127,10 +127,11 @@ pub fn redraw_in(d: &mut Document, n: &mut Node, names: &std::collections::BTree
     }
 }
 
-/// The designs no graph's series draw with (Select Unused): graphs in the layers, in opacity-mask
-/// art, in symbols' art and in pattern tiles count, and so do those in the tile that canceling pattern
-/// editing brings back.
-pub fn unused_designs(d: &Document) -> Vec<String> {
+/// The designs that no graph names for a column or marker of its series, whether it draws that one or
+/// not (Select Unused): graphs in the layers, in opacity-mask art, in symbols' art and in pattern tiles
+/// count, and so do those in the tile that canceling pattern editing brings back and in `brushes`, the
+/// art of the stored brushes.
+pub fn unused_designs<'a>(d: &Document, brushes: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<String> {
     let mut used = std::collections::HashSet::new();
     let mut note = |n: &Node| {
         if let Some(g) = n.extras().graph.as_deref() {
@@ -141,6 +142,9 @@ pub fn unused_designs(d: &Document) -> Vec<String> {
     let original = d.pattern_edit.as_ref().and_then(|e| e.original.as_ref());
     let tiles = d.patterns.iter().chain(original).flat_map(|p| p.art.iter());
     for art in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(tiles) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut note);
+    }
+    for art in brushes {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut note);
     }
     d.graph_designs.iter().map(|x| x.name.clone()).filter(|n| !used.contains(n)).collect()

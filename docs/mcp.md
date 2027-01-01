@@ -3330,7 +3330,9 @@ swatches and colour groups in one undo step (art using a deleted global or gradi
 with `unlink: false` it keeps its link to the deleted name too). When an
 opened file has several swatches of one name, art is linked to the first: it stays linked when a color group that is
 deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one, unless a row of
-`recolor.apply` changes the art's own color or links the art to another swatch.
+`recolor.apply` changes the art's own color or links the art to another swatch. `swatch.edit`, `swatch.setSpot`, `swatch.delete`,
+`swatch.merge` and `swatch.resetDefaults` refuse changes that introduce a process color on a grayscale image with
+transparency, including images in symbols, graph designs, pattern tiles and brush art.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -14596,9 +14598,13 @@ order whatever order `ids` lists them in; an id that names no object is an error
 `graph.design {library}` lists the library's designs. A design the document already has under the same name stays as it
 is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded libraries that hold
 designs as `libraries: [{library, name, designs}]`. Copying a graph and pasting it into another document brings the designs its series
-draw with in the same way; a pasted graph is drawn again with the document's design of that name when that design
-would draw it otherwise. The graphs already in the document that draw with a design the copy or paste adds, one a copied
-design's art uses included, are drawn again with it.
+draw with in the same way; a pasted graph, one in the art of a pasted symbol, pattern or brush included, is drawn again
+with the document's design of that name when that design would draw it otherwise. The graphs already in the document that
+draw with a design the copy or paste adds, one a copied design's art uses included, are drawn again with it. That and
+`graph.design {new}`, `{rename, to}` and `{delete}` change the graphs in opacity masks, symbols, pattern tiles and the art
+of brushes as they change those in the layers, and `unused` leaves out a design that only such a graph names. Area type in
+that art wraps around the graphs as they are now. When that is too much work, the type keeps the shapes it had and the
+reply has a warning: in `warning` of `graph.design`, and in `warnings` of a paste.
 `swatch.library.copyToUser {library}` copies a loaded library into the user library folder of the desktop
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User
@@ -31958,7 +31964,8 @@ doesn't match the hash its file gave). `object.expand` makes a generated art obj
 keeps each object's plug-in id, name, parameters, transforms and scales and a SHA-256 of its art (a generated art object
 inside another one's art is saved as plain art); `document.open` never runs a
 plug-in, and its `warnings` name the plug-in of each object whose plug-in is missing or of another kind or whose art
-changed, and say so once for objects with damaged fields. `plugin.run` of a generator is an error
+changed, and say so once for objects with damaged fields, those in symbols, graph designs, pattern tiles and the art of
+brushes included. `plugin.run` of a generator is an error
 that names `plugin.generate`. In the app, Object › Plug-ins lists the generators with the filters (`plugin.dialog {id}`
 opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-ins › Edit Generated Art…
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. When another version of the

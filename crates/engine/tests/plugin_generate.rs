@@ -441,6 +441,53 @@ fn a_missing_generator_in_a_symbol_definition_is_named_on_open() {
 }
 
 #[test]
+fn a_missing_generator_in_brush_art_is_named_on_open() {
+    let mut s = Session::new();
+    sizes(&mut s, "test.gen.brush.gone");
+    let id = generated(&mut s, "test.gen.brush.gone");
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Generated", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, true);
+    s.execute("plugin.remove", &json!({"id": "test.gen.brush.gone"})).unwrap();
+    let warnings = reopen_bytes(&mut s, &bytes);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("test.gen.brush.gone") && warnings[0].contains("isn't installed"), "{warnings:?}");
+}
+
+/// Opening a file says of generated art that only a brush holds whether its fields are damaged or its art was changed, and
+/// keeps the art.
+#[test]
+fn damaged_and_changed_generated_art_in_a_brush_are_distinguished_on_open() {
+    let mut s = Session::new();
+    let plugin = "test.gen.brush.tampered";
+    sizes(&mut s, plugin);
+    let id = generated(&mut s, plugin);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Generated", "ids": [id]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, true);
+    for (state, warning, name) in
+        [(State::Damaged, "plug-in id or parameters are damaged", "Small"), (State::Changed, "doesn't match the hash its file gave", "Edited")]
+    {
+        let file = tampered(&bytes, |n| {
+            if state == State::Damaged {
+                n["generated"]["plugin"] = json!(42);
+            } else {
+                n["kind"]["children"][0]["name"] = json!(name);
+            }
+        });
+        let warnings = reopen_bytes(&mut s, &file);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(warning), "{warnings:?}");
+        let d = &s.doc().unwrap().doc;
+        let brush = vectorcraft_brush::find(d, "Generated").unwrap();
+        let node = brush.art()[0];
+        assert_eq!(node.extras().generated.as_ref().map(|g| g.state), Some(state));
+        let names: Vec<_> = node.children().unwrap().iter().map(|c| c.name.as_deref().unwrap()).collect();
+        assert_eq!(names, [name]);
+    }
+}
+
+#[test]
 fn generated_art_inside_live_containers_can_be_drawn_again() {
     for (index, command) in ["object.blend.make", "object.repeat.grid", "object.envelope.makeWithWarp"].into_iter().enumerate() {
         let mut s = Session::new();

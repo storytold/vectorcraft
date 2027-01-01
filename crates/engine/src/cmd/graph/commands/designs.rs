@@ -1,23 +1,25 @@
 //! Object › Graph › Design…, and the graphs that follow their designs.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, GraphDesign, GraphSpec, Node, PatternDef, art_symbol_references};
+use vectorcraft_brush::stored_art::StoredArt;
+use vectorcraft_doc::{ClippingPathAt, Document, GraphDesign, GraphSpec, Node, PatternDef, art_symbol_references};
 use vectorcraft_graph::{
-    design_names, draws_with, holds, names_design, names_in, redraw_in, refit_designs, regenerate, rename_in, rename_series, unused_designs,
+    design_names, draws_with, holds, names_design, names_in, redraw_in, refit_designs, reframed, regenerate, rename_in, rename_series, unused_designs,
 };
 
 use crate::cmd::clipboard::resources::{Imported, import_graph_designs};
 use crate::cmd::inline::symbols_sized;
-use crate::cmd::repeater::refresh_stored_inline_wrap;
+use crate::cmd::repeater::{WrappedMasks, refresh_stored_inline_wrap};
 use crate::cmd::swatchlib::{concealed_library_id, shown_library_id};
-use crate::cmd::textwrap::{KEPT_SHAPES, WrapRefreshBudget};
+use crate::cmd::textwrap::WrapRefreshBudget;
 use crate::cmd::tile_fit::original_tile;
-use crate::cmd::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
-use crate::cmd::{bad, ok, str_param};
+use crate::cmd::typecmd::{refresh_bounds, refresh_bounds_for_first_frame, refresh_bounds_in};
+use crate::cmd::{bad, str_param};
 use crate::{NodeId, Result, Session};
 
 /// The library param `library` names: a document Other Library… loaded (`swatch.library.load`)
@@ -69,13 +71,12 @@ pub(super) fn from_library(s: &Session, p: &Value, cmd: &str) -> Result<Option<(
 }
 
 /// Add designs `names` of library `lib` to `d` with the resources their art uses, and redraw the
-/// graphs that already name a design the document lacked: one of `names`, or one their art uses.
-/// The graphs in the art of the symbols that came in are drawn with the designs the document kept.
+/// graphs that already name a design the document lacked: one of `names`, or one their art uses
+/// ([`Imported::redraw_own_graphs`]). The graphs in the art of the symbols that came in are drawn with
+/// the designs the document kept. → the warnings of both.
 pub(super) fn bring_in(d: &mut Document, lib: &Document, names: &[String]) -> Result<Vec<String>> {
-    let imported = import_graph_designs(lib, d, names)?;
-    if !imported.added_designs.is_empty() {
-        refresh_graphs(d, &imported.added_designs, &[], &BTreeSet::new(), &imported.added_patterns)?;
-    }
+    let mut imported = import_graph_designs(lib, d, names)?;
+    imported.redraw_own_graphs(d, &[])?;
     Ok(imported.warnings)
 }
 
@@ -90,26 +91,33 @@ pub(super) fn bring_in_for(d: &mut Document, lib: &Document, name: &str, id: Nod
     Ok(warnings)
 }
 
-/// Regenerate the graphs whose series use design `name` (it was added or removed), in the layers,
-/// in opacity-mask art, in symbols' art and in pattern tiles.
-fn refresh_graphs_using(d: &mut Document, name: &str) -> Result<()> {
-    refresh_graphs(d, &BTreeSet::from([name.to_string()]), &[], &BTreeSet::new(), &BTreeSet::new())
+/// Regenerate the graphs whose series use one of the designs `names` (they were added or removed), in the
+/// layers, in opacity-mask art, in symbols' art, in pattern tiles and in brush art. → the warnings about
+/// area type in stored art that does not wrap around the graphs as they are now.
+fn refresh_graphs_using(d: &mut Document, names: &BTreeSet<String>) -> Result<Vec<String>> {
+    let none = BTreeSet::new();
+    refresh_graphs(d, names, &[], [&none; 3])
 }
 
 /// Regenerate the graphs that draw a series with one of the designs `names`, in the layers, in
-/// opacity-mask art, in symbols' art and in pattern tiles, except those in the subtrees of `skip`,
-/// in the art of symbols `skip_symbols` and in the tiles of patterns `skip_patterns`. Area type in the
-/// masks, symbols and tiles wraps around the graphs drawn again there. The end of the edit wraps the
-/// type in the layers.
+/// opacity-mask art, in symbols' art, in pattern tiles and in brush art, except those in the subtrees of
+/// `skip` and in the art of the symbols, the patterns and the brushes that `skip_stored` names, in that
+/// order. Area type in the masks, symbols, tiles and brush art wraps around the graphs drawn again there.
+/// The end of the edit wraps the type in the layers. → the warnings about type in stored art that keeps
+/// its wrap shapes.
 pub(crate) fn refresh_graphs(
     d: &mut Document,
     names: &BTreeSet<String>,
     skip: &[NodeId],
-    skip_symbols: &BTreeSet<String>,
-    skip_patterns: &BTreeSet<String>,
-) -> Result<()> {
+    skip_stored: [&BTreeSet<String>; 3],
+) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let [skip_symbols, skip_patterns, skip_brushes] = skip_stored;
+    let mut wrap = WrapRefreshBudget::new();
     let before = d.clone();
-    let mut skipped = std::collections::HashSet::new();
+    let mut skipped = HashSet::new();
     for n in skip.iter().filter_map(|id| d.node(*id)) {
         n.walk(&mut |m| {
             skipped.insert(m.id);
@@ -152,22 +160,24 @@ pub(crate) fn refresh_graphs(
         put_original_tile(d, def);
         original_redrawn = true;
     }
-    if refresh_stored_inline_wrap(&before, d, &mut WrapRefreshBudget::new()).is_err() {
-        log::warn!("{KEPT_SHAPES}");
+    if refresh_stored_inline_wrap(&before, d, &mut wrap).is_err() {
+        wrap.keep_shapes();
     }
+    // The graphs in brush art are drawn once the symbols that their designs show have their art.
+    redraw_brushes_with_designs(d, names, |brush| !skip_brushes.contains(brush), &mut wrap);
     // The tiles that show the symbols drawn again. A pasted tile stays as it was copied.
     let (tiles, original_shows) = tiles_that_show(d, &shown);
     redrawn.extend(tiles.into_iter().filter(|p| !skip_patterns.contains(p)));
     fit_tiles(d, &redrawn, original_redrawn || original_shows);
-    Ok(())
+    Ok(wrap.stored_warnings().into_iter().flatten().map(str::to_string).collect())
 }
 
-/// Fit the columns and markers of the graphs of `d` to their designs again, once the type of `before` was measured
-/// again to give `d` and the type in the designs is wrapped ([`refit_designs`]). Area type in stored art wraps around
-/// the graphs that changed, and inline graphics take the sizes of the symbols that did, which can change another
-/// design. `wrap` wraps the type in the stored art of its second document that changed since its first and gives a
-/// warning when type keeps the shapes it had. The caller wraps the type in the layers and fits the tiles
-/// ([`crate::cmd::tile_fit::follow_measuring`]). → whether `d` changed, and the first warning.
+/// Fit the columns and markers of the graphs of `d` to their designs again, those in brush art included, once the type
+/// of `before` was measured again to give `d` and the type in the designs is wrapped ([`refit_designs`]). Area type in
+/// stored art wraps around the graphs that changed, and inline graphics take the sizes of the symbols that did, which
+/// can change another design. `wrap` wraps the type in the stored art of its second document that changed since its
+/// first, except in brush art, and gives a warning when type keeps the shapes it had. The caller wraps the type in the
+/// layers and fits the tiles ([`crate::cmd::tile_fit::follow_measuring`]). → whether `d` changed, and the first warning.
 pub(crate) fn refit_measured_designs(
     before: &Document,
     d: &mut Document,
@@ -178,10 +188,23 @@ pub(crate) fn refit_measured_designs(
         return (changed, warning);
     }
     let mut fitted: Option<Document> = None;
+    let mut in_brush_art = WrapRefreshBudget::after_measurement();
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let before = fitted.as_ref().unwrap_or(before);
+        let names = reframed(before, d);
+        if names.is_empty() {
+            break;
+        }
         let measured = d.clone();
-        let Some(symbols) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
+        let brushes = brushes_with_graphs(d);
+        // Measuring lays out all the type in a piece of art, so only the pieces with a graph to fit are measured.
+        let to_fit = |art: &Arc<Node>| if holds(art, &names) { measured_art(d, art) } else { Arc::clone(art) };
+        let stored: Vec<_> = brushes.roots().map(|(_, _, art)| to_fit(art)).collect();
+        let mut in_brushes = stored.clone();
+        let Some(symbols) = refit_designs(before, d, names, &mut in_brushes) else { break };
         changed = true;
+        let changes = stored.into_iter().zip(in_brushes).map(|(was, now)| (!Arc::ptr_eq(&was, &now)).then_some((was, now))).collect();
+        put_in_brushes(d, brushes, changes, &mut in_brush_art);
         for (name, old) in symbols {
             crate::cmd::symboledit::follow_art_change(d, &name, &old);
         }
@@ -190,7 +213,7 @@ pub(crate) fn refit_measured_designs(
         let kept = wrap(&measured, d);
         warning = warning.or(kept);
     }
-    (changed, warning)
+    (changed, warning.or_else(|| in_brush_art.stored_warnings().into_iter().flatten().next()))
 }
 
 /// The names of the patterns whose tile art shows one of `symbols`, in an instance or inline in type, directly or
@@ -311,6 +334,68 @@ pub(crate) fn redraw_symbols_with_designs(
     redrawn
 }
 
+/// The stored brushes of `d` with a graph in their art.
+fn brushes_with_graphs(d: &Document) -> StoredArt {
+    StoredArt::read_holding(d, "graph", |n| n.extras().graph.is_some())
+}
+
+/// Brush art `art` as the art of an open document is: with each clipping path on top, and its type measured in the fonts
+/// there are. A brush is stored without the bounds of its type, and the plot of a graph can be placed by them.
+pub(crate) fn measured_art(d: &Document, art: &Arc<Node>) -> Arc<Node> {
+    let mut art = Arc::clone(art);
+    Arc::make_mut(&mut art).put_clipping_paths(ClippingPathAt::Top);
+    refresh_bounds_in(d, &mut art);
+    art
+}
+
+/// Draw the graphs in the art of those stored brushes of `d` that `which` picks by name again that draw a series with
+/// one of the designs `names`, and wrap the area type in that art around them within `wrap`, as [`put_in_brushes`]
+/// does.
+pub(crate) fn redraw_brushes_with_designs(d: &mut Document, names: &BTreeSet<String>, which: impl Fn(&str) -> bool, wrap: &mut WrapRefreshBudget) {
+    if names.is_empty() {
+        return;
+    }
+    let brushes = brushes_with_graphs(d);
+    let mut changes = vec![];
+    for (brush, _, art) in brushes.roots() {
+        changes.push((which(brush) && holds(art, names)).then(|| {
+            let was = measured_art(d, art);
+            let mut now = Arc::clone(&was);
+            redraw_in(d, Arc::make_mut(&mut now), names);
+            (was, now)
+        }));
+    }
+    put_in_brushes(d, brushes, changes, wrap);
+}
+
+/// Write the art that changed into `brushes`, the stored brushes of `d` as they were read. `changes` has the art before
+/// the change and after it for each of the [`StoredArt::roots`], and `None` for art that stays. Area type wraps
+/// around the objects that changed, within `wrap`. Art that takes more than is left of it keeps its wrap shapes, which
+/// `wrap` records.
+fn put_in_brushes(d: &mut Document, brushes: StoredArt, changes: Vec<Option<(Arc<Node>, Arc<Node>)>>, wrap: &mut WrapRefreshBudget) {
+    let mut masks = WrappedMasks::default();
+    let mut changes = changes.into_iter();
+    let Ok(()) = brushes.edit(d, |_, _, art| {
+        if let Some((was, now)) = changes.next().flatten() {
+            *art = masks.resolved(&was, &now, wrap).unwrap_or_else(|_| {
+                wrap.keep_shapes();
+                now
+            });
+        }
+        Ok::<(), Infallible>(())
+    });
+}
+
+/// Rename design `old` to `new` in the graphs of the stored brushes' art, their art as it is.
+fn rename_in_brushes(d: &mut Document, old: &str, new: &str) {
+    let Ok(()) = brushes_with_graphs(d).edit(d, |_, _, art| {
+        if names_in(art, old) {
+            rename_in(Arc::make_mut(art), old, new);
+        }
+        Ok::<(), Infallible>(())
+    });
+}
+
 /// Design names from param `key`: one name or a list of names.
 fn names_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<String>>> {
     match p.get(key) {
@@ -353,12 +438,14 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         // A graph saved as a design is kept as the art it draws.
         let art = GraphDesign::plain_art(&art);
         let saved = name.clone();
-        s.edit("New Design", |d, _| {
+        let warnings = s.edit("New Design", |d, _| {
             let art = d.reid_with_connectors(&art);
             d.graph_designs.push(GraphDesign { name: saved.clone(), art: Arc::new(art) });
-            refresh_graphs_using(d, &saved)
+            refresh_graphs_using(d, &BTreeSet::from([saved]))
         })?;
-        return Ok(json!({ "name": name }));
+        let mut out = json!({ "name": name });
+        Imported::warn(&warnings, &mut out);
+        return Ok(out);
     }
     // Rename: the graphs drawing the design follow it to its new name.
     if let Some(old) = str_param(p, "rename") {
@@ -391,7 +478,8 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
                     rename_series(g, &old, &new);
                 }
             }
-            // The graphs in opacity-mask art, in symbols' art and in pattern tiles follow too, their art as it is.
+            // The graphs in opacity-mask art, in symbols' art, in pattern tiles and in brush art follow too, their art
+            // as it is.
             for id in masked {
                 if let Some(mask) = d.node_mut(id).and_then(|n| n.extras_if_any()).and_then(|e| e.mask.as_deref_mut()) {
                     rename_in(Arc::make_mut(&mut mask.art), &old, &new);
@@ -404,6 +492,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
             for n in d.patterns.iter_mut().chain(original).flat_map(|p| p.art.iter_mut()).filter(|n| names_in(n, &old)) {
                 rename_in(Arc::make_mut(n), &old, &new);
             }
+            rename_in_brushes(d, &old, &new);
             Ok(())
         })?;
         return Ok(json!({ "name": to }));
@@ -430,19 +519,17 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": id.0 }));
     }
     if let Some(names) = names_param(p, "delete", C)? {
-        // Each name once: a repeated one would regenerate the graphs using it again.
-        let names: std::collections::BTreeSet<String> = names.into_iter().collect();
+        let names: BTreeSet<String> = names.into_iter().collect();
         if let Some(n) = names.iter().find(|n| !taken(s, n)) {
             return Err(bad(C, format!("no design named `{n}`")));
         }
-        s.edit("Delete Design", |d, _| {
+        let warnings = s.edit("Delete Design", |d, _| {
             d.graph_designs.retain(|x| !names.contains(&x.name));
-            for name in &names {
-                refresh_graphs_using(d, name)?;
-            }
-            Ok(())
+            refresh_graphs_using(d, &names)
         })?;
-        return ok();
+        let mut out = Value::Null;
+        Imported::warn(&warnings, &mut out);
+        return Ok(out);
     }
     // Designs from a document loaded as a library: those the document has under the same name stay
     // as they are.
@@ -462,9 +549,10 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(lib) = library_param(s, p, C)? {
         return Ok(json!({ "designs": design_names(&lib) }));
     }
-    // The list, with the designs no graph draws with (Select Unused picks those).
+    // The list, with the designs that no graph names (Select Unused picks those).
     let d = &s.doc()?.doc;
-    let mut out = json!({ "designs": design_names(d), "unused": unused_designs(d) });
+    let unused = unused_designs(d, brushes_with_graphs(d).roots().map(|(_, _, art)| art));
+    let mut out = json!({ "designs": design_names(d), "unused": unused });
     if let Some(libs) = libraries_json(s) {
         out["libraries"] = libs;
     }

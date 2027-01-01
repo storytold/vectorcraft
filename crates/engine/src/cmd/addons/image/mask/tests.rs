@@ -1380,7 +1380,7 @@ fn new_gray_pixels_under_a_process_color_are_not_masked() {
     let d = doc(&s);
     let (im, m) = (image_of(d, id), mask_of(d, id).unwrap());
     assert_eq!((m.from.as_str(), m.key.as_str()), (im.key.as_str(), im.key.as_str()), "the mask hides nothing");
-    assert_eq!(crate::cmd::paint::check_colorized(d), Ok(()));
+    assert_eq!(crate::cmd::paint::RefusedColorizing::default().check(d), Ok(()));
     // Pixels put in place without an edit: Apply Color Mask makes the mask again and refuses it.
     let (mut s, id) = setup();
     let blob = swapped();

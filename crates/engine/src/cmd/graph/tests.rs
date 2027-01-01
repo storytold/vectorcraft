@@ -41,6 +41,67 @@ fn marks_fit_a_design_whose_type_is_laid_out_again() {
     assert_same_copies(&was, &copies(&s), "laid out again");
 }
 
+/// Area type in brush art wraps around a graph there as a new design draws it, and around its default columns once the
+/// design is deleted. When that is too much work, the graph is drawn again all the same, the type keeps the wrap shapes it
+/// had, and the reply of the command says so.
+#[test]
+fn a_graph_in_brush_art_is_drawn_again_when_wrapping_its_type_is_too_much_work() {
+    let shapes = |art: &vectorcraft_doc::Node| {
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type is at the back") };
+        t.wrap.clone()
+    };
+    let kept = json!(crate::cmd::textwrap::KEPT_SHAPES);
+    for (limit, follows, warning) in [(vectorcraft_doc::text::MAX_WRAP_WORK, true, json!(null)), (0, false, kept)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Coin");
+        let source = graph(&mut s, "column");
+        s.execute("graph.column", &json!({"id": source.0, "design": "Coin"})).unwrap();
+        s.execute("select.set", &json!({"ids": [source.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+        let text = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+        // A copy of a design of two objects is a group, and a default column is a path.
+        let square = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let round = s.execute("shape.ellipse", &json!({"x": 595, "y": 600, "width": 20, "height": 10})).unwrap()["id"].clone();
+        let (new, delete) = (json!({"new": "Coin", "ids": [square, round]}), json!({"delete": "Coin"}));
+        s.execute("graph.design", &new).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+        s.execute("graph.design", &delete).unwrap();
+        s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+        s.execute("brush.new", &json!({"type": "art", "name": "Chart", "ids": [text, id.0]})).unwrap();
+        s.execute("edit.clear", &json!({"ids": [text, id.0]})).unwrap();
+        let in_brush = |s: &Session| vectorcraft_brush::find(&s.doc().unwrap().doc, "Chart").unwrap().art()[0].clone();
+        let mut was = shapes(&in_brush(&s));
+        assert!(!was.is_empty(), "CONTROL: the type wraps around the graph");
+        for (change, copies) in [(&new, true), (&delete, false)] {
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("graph.design", change).unwrap()
+            };
+            assert_eq!(reply["warning"], warning, "{limit}, {change}");
+            let art = in_brush(&s);
+            let column = &series(&art.children().unwrap()[1], 0).children().unwrap()[0];
+            assert_eq!(matches!(column.kind, NodeKind::Group { .. }), copies, "{limit}, {change}: the column is a copy of the design");
+            let now = shapes(&art);
+            assert_eq!(now != was, follows, "{limit}, {change}");
+            was = now;
+        }
+        let reply = {
+            let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+            s.execute("edit.paste", &json!({})).unwrap()
+        };
+        let kept = reply["warnings"].as_array().unwrap().iter().filter(|w| **w == crate::cmd::textwrap::KEPT_SHAPES).count();
+        assert_eq!(kept, usize::from(limit == 0), "{limit}: {reply}");
+        let art = in_brush(&s);
+        let chart = &art.children().unwrap()[1];
+        assert!(matches!(series(chart, 0).children().unwrap()[0].kind, NodeKind::Group { .. }), "{limit}");
+        assert_eq!(shapes(&art) != was, follows, "{limit}");
+    }
+}
+
 #[test]
 fn tick_values_end_on_the_maximum_and_never_run_away() {
     // Counted, not accumulated: an offset range keeps its last tick.

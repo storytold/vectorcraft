@@ -2067,7 +2067,7 @@ fn set_spot(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if sw.spot != spot {
         let n = name.clone();
-        let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+        let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
         s.edit("Swatch Options", |d, _| {
             if let Some(w) = d.swatch_mut(&n) {
                 w.spot = spot;
@@ -2075,7 +2075,7 @@ fn set_spot(s: &mut Session, p: &Value) -> Result<Value> {
                     w.global = true;
                 }
             }
-            super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))
+            colorizing.check(d).map_err(|e| bad(C, e))
         })?;
     }
     Ok(json!({"name": name, "spot": spot}))

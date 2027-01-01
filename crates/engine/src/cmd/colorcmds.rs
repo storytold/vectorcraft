@@ -887,12 +887,12 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
             (roots, left)
         }
     };
-    let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
     let (n, not_changed) = edit_if_changed(s, label, |_, d| {
         let not_changed = NotChanged::of(pass.again().would_change(d, &left).into_iter().map(|(_, hidden)| hidden));
         let n = keeping_series_paint(d, &ids, |d| {
             let n = pass.run(d, &ids)?;
-            super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
+            colorizing.check(d).map_err(|e| bad(cmd, e))?;
             Ok(n)
         })?;
         Ok(((n, not_changed), n > 0))
@@ -1058,7 +1058,7 @@ fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
     let would = |b: &ImageBlob, _: bool| Ok((!b.indexed_png() && b.pixel_size().is_some()).then(|| ImageBlob::png(vec![])));
     let (ids, left) = pass_targets(s, p, C)?;
     let (n, not_changed) = edit_if_changed(s, "Convert to Indexed Color", |now, doc| {
-        let colorized_ok = super::paint::check_colorized(now).is_ok();
+        let colorizing = super::paint::RefusedColorizing::of(now);
         let not_changed = NotChanged::of(
             Recolor { remake: Some(&would), ..Recolor::new(images, &same) }.would_change(now, &left).into_iter().map(|(_, hidden)| hidden),
         );
@@ -1066,7 +1066,7 @@ fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((w, h)) = indexing.too_large.get() {
             return Err(bad(C, format!("an image of {w} × {h} pixels is too large to convert (at most {} pixels)", Indexing::MAX_PIXELS)));
         }
-        super::paint::check_colorized_kept(colorized_ok, doc).map_err(|e| bad(C, e))?;
+        colorizing.check(doc).map_err(|e| bad(C, e))?;
         Ok(((n, not_changed), n > 0))
     })?;
     let mut out = json!({ "changed": n });
@@ -1393,7 +1393,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
         BlendOrder::Vertical => "Blend Vertically",
     };
     let fills = Scope { fill: true, stroke: false, images: false, patterns: false };
-    let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
     let run = |d: &mut Document| -> Result<usize> {
         let mut changed = 0;
         for (i, id) in ids.iter().enumerate().take(n - 1).skip(1) {
@@ -1408,7 +1408,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
             };
             changed += Recolor::new(fills, &*f).run(d, &[*id])?;
         }
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(label, e))?;
+        colorizing.check(d).map_err(|e| bad(label, e))?;
         Ok(changed)
     };
     let changed = edit_if_changed(s, label, |_, d| keeping_series_paint(d, &ids, run).map(|n| (n, n > 0)))?;

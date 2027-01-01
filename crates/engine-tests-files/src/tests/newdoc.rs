@@ -1187,8 +1187,17 @@ fn a_legacy_profile_uses_process_defaults_and_keeps_custom_styles() {
         })
         .collect();
     profile.patterns.push(PatternDef::new("Profile Pattern", pattern_art));
+    let brushes = [("Linked", 0), ("Edited", 1)].map(|(name, i)| {
+        let art = vectorcraft_brush::ArtBrush { art: (*profile.symbols[i].art).clone(), ..Default::default() };
+        vectorcraft_brush::Brush { name: name.into(), kind: vectorcraft_brush::BrushKind::Art(art) }
+    });
+    vectorcraft_brush::append(&mut profile, &brushes);
+    let brush_art = |d: &Document, name: &str| vectorcraft_brush::find(d, name).unwrap().art()[0].clone();
     let base = settings.document_from_profile(profile.clone());
     let expected = Appearance::default_art_for_mode(ColorMode::Cmyk);
+    assert_eq!(*brush_art(&base, "Linked").appearance, expected);
+    assert_eq!(brush_art(&base, "Linked").extras().graphic_style, Some(base.graphic_styles[index].id));
+    assert_eq!(brush_art(&base, "Edited"), brush_art(&profile, "Edited"));
     assert_eq!(base.graphic_styles[index].appearance, expected);
     assert_eq!(*base.symbols[0].art.appearance, expected);
     assert_eq!(base.symbols[0].art.extras().graphic_style, Some(base.graphic_styles[index].id));
@@ -1202,6 +1211,7 @@ fn a_legacy_profile_uses_process_defaults_and_keeps_custom_styles() {
     let rgb_settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Rgb, ..Default::default() };
     let rgb = rgb_settings.document_from_profile(rgb_profile);
     assert_eq!(rgb.graphic_styles[index].appearance, Appearance::default_art());
+    assert_eq!(*brush_art(&rgb, "Linked").appearance, Appearance::default_art());
     profile.graphic_styles[index].appearance.stroke_mut().unwrap().width = 3.0;
     let expected = profile.graphic_styles[index].clone();
     let customized = settings.document_from_profile(profile);

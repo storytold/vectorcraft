@@ -68,6 +68,7 @@ impl Tree<'_> {
 }
 
 /// The art that each of [`Document::art_roots`] is, in the same order.
+// test-lint: allow skipped-brush-art the roots after the patterns are all `Tree::Other`
 fn trees(doc: &Document) -> impl Iterator<Item = Tree<'_>> {
     let layers = doc.layers.iter().map(|_| Tree::Layers);
     let symbols = doc.symbols.iter().map(|s| Tree::Symbol(&s.name));

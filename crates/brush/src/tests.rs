@@ -1107,6 +1107,26 @@ fn a_stored_brush_keeps_its_clipping_path() {
     }
 }
 
+#[test]
+fn editing_stored_brush_art_keeps_its_clipping_path() {
+    let mut d = Document::new(100.0, 100.0);
+    store(&mut d, &[art_brush(rect_art(10.0, 4.0), ArtScale::Stretch)]);
+    let mut shape = rect_art(10.0, 4.0);
+    shape.id = NodeId(1);
+    let mut mask = rect_art(5.0, 4.0);
+    mask.id = NodeId(2);
+    mask.set_clipping_path(true);
+    let mut group = Node::group(NodeId(3), vec![shape.into(), mask.into()]);
+    group.set_clips(true);
+    assert_eq!(group.clipping_path().map(|n| n.id), Some(NodeId(2)));
+    let Ok(()) = stored_art::StoredArt::read_all(&d).edit(&mut d, |_, _, art| {
+        *art = group.clone().into();
+        Ok::<(), std::convert::Infallible>(())
+    });
+    let read = library(&d);
+    assert_eq!(read[0].art()[0].clipping_path().map(|n| n.id), Some(NodeId(2)));
+}
+
 /// Where a curve meets a sharp corner, the corner tile reaches the side tiles on the curve: the
 /// middle of the band is filled all the way along the path.
 #[test]

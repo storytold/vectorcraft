@@ -805,7 +805,8 @@ pub(crate) fn track_rewrapped_designs<T>(
 /// Resolves Text Wrap in the art that one command adds to a document, within one [`MAX_WRAP_WORK`].
 /// A call that exceeds the limit restores all its art, and later calls keep their shapes.
 pub(crate) struct AddedWrap {
-    budget: WrapRefreshBudget,
+    /// The work left for the calls, and for art that the command adds outside the lists of the document.
+    pub(crate) budget: WrapRefreshBudget,
     /// The work for wrapping the added art around inline graphics once [`Self::warning`] is set, which the
     /// refreshes at the end of an edit have a [`MAX_WRAP_WORK`] of their own for.
     pub(crate) inline: WrapRefreshBudget,
@@ -819,9 +820,9 @@ impl AddedWrap {
     }
 
     /// What the reply of the command says of the calls so far: [`Self::warning`], or that type kept wrap
-    /// shapes that no longer fit ([`WrapRefreshBudget::warning`]).
+    /// shapes that no longer fit ([`WrapRefreshBudget::stored_warnings`]).
     pub(crate) fn note(&self) -> Option<&'static str> {
-        self.warning.or_else(|| self.budget.warning())
+        self.warning.or_else(|| self.budget.stored_warnings().into_iter().flatten().next())
     }
 
     /// Resolve Text Wrap in art added to `doc`'s symbols, graph designs or patterns, once its type is

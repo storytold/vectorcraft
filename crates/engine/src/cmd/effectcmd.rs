@@ -2761,7 +2761,7 @@ pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result
     let brushes = vectorcraft_brush::library(d);
     let mut raster = RasterBudget::new();
     let mut expanded = vec![];
-    let colorized_ok = super::paint::check_colorized(d).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(d);
     expand_brushed_art(d, names, &brushes, &mut expanded, &mut raster)?;
     let reason = if raster.strokes_left > 0 {
         "a stroke is too complex to outline"
@@ -2772,7 +2772,7 @@ pub(super) fn expand_brush_strokes(d: &mut Document, names: &[String]) -> Result
     } else if raster.left > 0 {
         "the images of raster effects would take too much memory"
     } else {
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Strokes", e))?;
+        colorizing.check(d).map_err(|e| bad("Expand Strokes", e))?;
         let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, expanded))?;
         return Ok(raster.wrap_dropped || fitted);
     };
@@ -4915,7 +4915,7 @@ fn expand_appearance_of(
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = rasterfx::contour_counts();
-    let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
+    let colorizing = super::paint::RefusedColorizing::of(&s.doc()?.doc);
     let held = held_by_faces(&s.doc()?.doc, &roots);
     let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
     let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
@@ -4964,7 +4964,7 @@ fn expand_appearance_of(
         if out.is_empty() || (kept && d.layers == before.layers) {
             return Err(nothing_expanded(&raster, !held.is_empty()));
         }
-        super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
+        colorizing.check(d).map_err(|e| bad("Expand Appearance", e))?;
         let ((), fitted) = with_dropped(|| fit_made_wraps(&before, d, out.iter().copied()))?;
         raster.wrap_dropped |= fitted;
         Ok((out, skip.sampled_copies))

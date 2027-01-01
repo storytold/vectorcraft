@@ -15,7 +15,8 @@ use crate::{Brush, BrushKind, DOC_KEY};
 
 /// A projection of the art in a document's stored brush library: the brushes whose art holds images
 /// or placed documents ([`StoredArt::read`]), or graphs too ([`StoredArt::read_with_graphs`]), those
-/// whose art holds type ([`StoredArt::read_with_type`]), or all of them ([`StoredArt::read_all`]).
+/// whose art holds type ([`StoredArt::read_with_type`]) or other objects that the caller looks for
+/// ([`StoredArt::read_holding`]), or all of them ([`StoredArt::read_all`]).
 #[derive(Default)]
 pub struct StoredArt {
     entries: Vec<Entry>,
@@ -81,6 +82,15 @@ fn writes_type(stored: &Value) -> bool {
     match stored {
         Value::Object(fields) => fields.get("type").and_then(Value::as_str) == Some("text") || fields.values().any(writes_type),
         Value::Array(items) => items.iter().any(writes_type),
+        _ => false,
+    }
+}
+
+/// Whether an object in `stored`, a stored brush library or a part of one, is written with `field`.
+fn writes_field(stored: &Value, field: &str) -> bool {
+    match stored {
+        Value::Object(fields) => fields.contains_key(field) || fields.values().any(|value| writes_field(value, field)),
+        Value::Array(items) => items.iter().any(|item| writes_field(item, field)),
         _ => false,
     }
 }
@@ -165,6 +175,20 @@ impl StoredArt {
             return Self::default();
         }
         Self::read_where(doc, holds_type)
+    }
+
+    /// [`Self::read`] for the brushes with an object in their art (opacity masks included) that `wanted`
+    /// holds for, such as a graph. Each such object is written with the field `field`, as a graph is with
+    /// `graph`: no brush is read from a library in which that field is nowhere.
+    pub fn read_holding(doc: &Document, field: &str, wanted: impl Fn(&Node) -> bool) -> Self {
+        if !doc.unknown.get(DOC_KEY).is_some_and(|stored| writes_field(stored, field)) {
+            return Self::default();
+        }
+        Self::read_where(doc, |root| {
+            let mut found = false;
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| found |= wanted(n));
+            found
+        })
     }
 
     /// The brushes of `doc`'s stored library with a root of art that `wanted` holds for.
@@ -287,7 +311,8 @@ impl StoredArt {
     }
 
     /// Merges `art`, the [`Self::roots`] in their order as they are now, into the library of `doc`, as
-    /// [`Self::write_back`] says. A brush that is stored the same as before keeps its entry: the measured
+    /// [`Self::write_back`] says. The clipping path of each clip in art that changed is stored first, as
+    /// [`crate::store`] stores it. A brush that is stored the same as before keeps its entry: the measured
     /// bounds of type are not stored. With `only_ids`, nothing but the ids of the objects has changed, and
     /// every object keeps the unread fields of the one at its place.
     fn write(self, doc: &mut Document, art: Vec<Arc<Node>>, only_ids: bool) {
@@ -299,8 +324,11 @@ impl StoredArt {
                 continue;
             }
             let mut brush = e.brush.clone();
-            for (slot, art) in brush.art_mut().into_iter().zip(now) {
-                *slot = Arc::unwrap_or_clone(art);
+            for ((slot, art), (was, _)) in brush.art_mut().into_iter().zip(now).zip(&e.art) {
+                if !Arc::ptr_eq(&art, was) {
+                    *slot = Arc::unwrap_or_clone(art);
+                    slot.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+                }
             }
             if let (Ok(base), Ok(new)) = (serde_json::to_value(&e.brush), serde_json::to_value(&brush))
                 && base != new
