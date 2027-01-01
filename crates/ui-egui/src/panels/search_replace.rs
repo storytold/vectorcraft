@@ -1147,8 +1147,41 @@ fn show_field_and_operator(ui: &mut Ui, row: &mut ConditionRow) -> Option<Condit
     let op_entries: Vec<Entry<ConditionOp>> = row.field.operators().iter().copied().map(|o| Entry::new(o, tl!(o.label()))).collect();
     let mut selected_field = row.field;
     Select::new(tl!("Field"), Bind::bound(&mut selected_field), &field_entries).look(SelectLook::Caption).id_salt(("sr-field", row.id)).show(ui);
-    Select::new(tl!("Operator"), Bind::bound(&mut row.op), &op_entries).look(SelectLook::Caption).id_salt(("sr-op", row.id)).show(ui);
+    show_operator_pill(ui, row, &op_entries);
     (selected_field != row.field).then_some(selected_field)
+}
+
+/// A compact operator dropdown in the style of the `and` / `or` pills: a `Mark`
+/// select with no minimum width, so it auto-sizes to its content with no blank
+/// space. `is` uses the `and` green, `isn't` the bad status red, and `near`
+/// the `or` amber; other operators keep the plain `Mark` face.
+fn show_operator_pill(ui: &mut Ui, row: &mut ConditionRow, op_entries: &[Entry<ConditionOp>]) {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let out = Select::new(tl!("Operator"), Bind::bound(&mut row.op), op_entries)
+        .look(SelectLook::Mark)
+        .id_salt(("sr-op", row.id))
+        .show(ui);
+    let rect = out.response.rect;
+    let env = Env::of(ui);
+    let tokens = env.tokens.tokens();
+    let styled = match row.op {
+        ConditionOp::Is => Some((and_green(), and_green(), 0.16)),
+        ConditionOp::IsNot => {
+            let red = token_color(tokens.color.status.bad.solid);
+            Some((red, red, 0.16))
+        }
+        ConditionOp::Near => {
+            let amber = token_color(tokens.color.status.warn.solid);
+            Some((amber, amber, 0.18))
+        }
+        _ => None,
+    };
+    if let Some((tint, border, amount)) = styled {
+        let radius = tokens.shape.radius.control;
+        let panel = token_color(tokens.color.surface.panel);
+        ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
+        ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
+    }
 }
 
 /// The value a condition compares with, and the button that removes the condition.
@@ -2139,14 +2172,19 @@ mod tests {
 
         let is_amber = |c: egui::Color32| c.r() > c.g().saturating_add(20) && c.g() > c.b().saturating_add(10);
         let (shapes, _) = panel.paint_at(1.0);
-        let (mut and_borders, mut or_border, mut bracket_rail) = (0, None, false);
+        let (mut and_borders, mut operator_green_borders, mut or_border, mut bracket_rail) = (0, 0, None, false);
         let mut bracket_arms = Vec::new();
         let mut divider_arms = Vec::new();
+        let gutter_left = operators.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
         for shape in &shapes {
             match shape {
                 egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
                     if rect.stroke.color == and_green() {
-                        and_borders += 1;
+                        if rect.rect.center().x < gutter_left {
+                            and_borders += 1;
+                        } else {
+                            operator_green_borders += 1;
+                        }
                     }
                     if is_amber(rect.stroke.color) {
                         or_border = Some(rect.stroke.color);
@@ -2175,6 +2213,7 @@ mod tests {
             }
         }
         assert_eq!(and_borders, 3, "each and pill has a #41a650 border");
+        assert_eq!(operator_green_borders, 3, "each `is` operator pill has a #41a650 border");
         let or_border = or_border.expect("the or pill has an amber border");
         assert!(bracket_rail, "the green bracket runs through the and pill's centre");
         assert_eq!(bracket_arms.len(), 2, "the bracket has only its top and bottom arms");
@@ -2186,6 +2225,64 @@ mod tests {
         );
         assert_eq!(divider_arms.len(), 2, "the divider runs on both sides of the or pill");
         assert!(divider_arms.iter().all(|color| *color == or_border), "the divider has the or pill's border color");
+    }
+
+    /// The operator pill matches the `and` / `or` pill style: `is` is green, `isn't`
+    /// is red, and `near` is the `or` amber, each auto-sized to its content.
+    #[test]
+    fn operator_pills_use_green_red_and_or_amber() {
+        use crate::tests::panel_harness::Panel;
+
+        assert_eq!(ConditionOp::IsNot.label(), "isn't", "the negated operator reads `isn't`");
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.add_condition();
+            for row in state.conditions.iter_mut() {
+                row.field = ConditionField::FillColor;
+            }
+            state.conditions[0].op = ConditionOp::Is;
+            state.conditions[1].op = ConditionOp::IsNot;
+            state.conditions[2].op = ConditionOp::Near;
+            state.joiners = vec![LogicOp::And, LogicOp::And];
+        }
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let mut operators = panel.rects("Operator");
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert!(operators.len() >= 3, "three condition rows: {operators:?}");
+        let rows = &operators[..3];
+        let widths: Vec<f32> = rows.iter().map(|r| r.width()).collect();
+        assert!(
+            widths.iter().any(|w| (*w - widths[0]).abs() > 1.0),
+            "the operator pill auto-sizes to its content instead of sharing one width: {widths:?}"
+        );
+
+        let is_amber = |c: egui::Color32| c.r() > c.g().saturating_add(20) && c.g() > c.b().saturating_add(10);
+        let is_red = |c: egui::Color32| {
+            c.r() > 200 && (c.g() as i16 - c.b() as i16).abs() < 40 && c.g() < c.r().saturating_sub(40)
+        };
+        let (shapes, _) = panel.paint_at(1.0);
+        let mut pills = Vec::new();
+        for shape in &shapes {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.stroke.width > 0.0
+                && rows.iter().any(|row| row.contains(rect.rect.center()))
+            {
+                pills.push(rect.clone());
+            }
+        }
+        assert_eq!(pills.len(), 3, "each operator pill has a border: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| p.stroke.color == and_green()).count(), 1, "`is` is green: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| is_red(p.stroke.color)).count(), 1, "`isn't` is red: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| is_amber(p.stroke.color)).count(), 1, "`near` is the `or` amber: {pills:?}");
     }
 
     /// In a right-to-left interface the gutter stands at the right edge, so every `and` pill
