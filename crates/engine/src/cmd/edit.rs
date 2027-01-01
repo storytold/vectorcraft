@@ -840,6 +840,13 @@ impl Unrecorded {
         }
     }
 
+    /// Whether this state differs between `a` and `b`.
+    pub(crate) fn differ(a: &Document, b: &Document) -> bool {
+        let stored = [vectorcraft_brush::CURRENT_KEY, super::brushsym::CURRENT_SYMBOL, vectorcraft_tools::distort::perspective::DOC_KEY];
+        let same = a.grid == b.grid && a.export_settings == b.export_settings && stored.iter().all(|key| a.unknown.get(*key) == b.unknown.get(*key));
+        !same && Self::of(a) != Self::of(b)
+    }
+
     /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
     /// and a part it changed is as in `back`.
     pub(crate) fn moved(&self, step: &Self, back: &Self) -> Self {

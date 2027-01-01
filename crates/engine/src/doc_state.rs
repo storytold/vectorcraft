@@ -1397,9 +1397,10 @@ impl DocState {
 
     /// Keep what the steps of a batch changed in interaction `it` (taken from this document and settled,
     /// [`DocState::settle_unchanged_interaction`]), as an undo step. What commands change without an undo step records
-    /// none in a batch either, and the bookmarks of the current state stay on it.
+    /// none in a batch either, unless an edit changed it ([`Interaction::edited_unrecorded`]), and the bookmarks of the
+    /// current state stay on it.
     pub(crate) fn keep_batch_edits(&mut self, it: Interaction) {
-        if Arc::ptr_eq(&it.doc, &self.doc) || self.changed_only_unrecorded(&it) {
+        if Arc::ptr_eq(&it.doc, &self.doc) || (!it.edited_unrecorded && self.changed_only_unrecorded(&it)) {
             it.note_not_kept();
             self.history.follow_current(&self.doc);
         } else {
@@ -1421,12 +1422,13 @@ impl DocState {
     /// Join the undo steps that a batch made in this document, those numbered after `since`
     /// ([`crate::history::next_serial`]), into one. The step of an undo group that the batch began and left open stays
     /// apart from those before it. Several steps take the name `label`. They leave no step when they take each other back
-    /// and are not the group's ([`DocState::drop_unchanged_step`]). With `began`, a joined step that goes back to the
-    /// document the batch began with also puts back the selection, the gradient marks and the Appearance row of then.
-    /// Changes that record no undo step, such as the choice of a brush or the dates of a save, can come before that step.
-    /// `paint_docs` lists the documents whose last step gets the paints of new art after the command: this one is added
-    /// when the joined step is the last one and changes them, and taken out when no step is left.
-    pub(crate) fn join_batch_steps(&mut self, since: u64, label: &str, began: Option<&crate::history::BatchBegan<'_>>, paint_docs: &mut Vec<u64>) {
+    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A
+    /// joined step that goes back to the document the batch `began` with also puts back the selection, the gradient marks
+    /// and the Appearance row of then. Changes that record no undo step, such as the choice of a brush or the dates of a
+    /// save, can come before that step. `paint_docs` lists the documents whose last step gets the paints of new art after
+    /// the command: this one is added when the joined step is the last one and changes them, and taken out when no step is
+    /// left.
+    pub(crate) fn join_batch_steps(&mut self, since: u64, label: &str, began: &crate::history::BatchBegan<'_>, paint_docs: &mut Vec<u64>) {
         let from = self.history.undo.iter().rposition(|e| e.origin() <= since).map_or(0, |below| below + 1);
         if from >= self.history.undo.len() {
             return;
@@ -1460,15 +1462,18 @@ impl DocState {
         for e in later {
             step.join(e);
         }
-        let start = began.and_then(|began| Some((began, began.docs.iter().find(|st| st.uid == uid)?)));
         let same_content = &self.unsaved_changes;
         let goes_back =
             |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
-        let start = start.filter(|(_, before)| goes_back(&before.doc));
-        let goes_back_to_start = start.is_some();
-        if let Some((began, before)) = start {
+        // The steps to redo that were set aside fit the document that the joined step goes back to. An enclosing batch
+        // that edited the document before this one set them aside at an older one.
+        let redo_fits = several && self.history.set_aside_from.as_ref().is_some_and(goes_back);
+        let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
+        if let Some(before) = start {
             let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
-            step.selection = Arc::new(before.selection.clone());
+            if *step.selection != before.selection || step.selection.pen_endpoint.0 != before.selection.pen_endpoint.0 {
+                step.selection = Arc::new(before.selection.clone());
+            }
             step.gradient_marks = Some(group.map_or(marks, |group| marks.with_group_defaults(group.gradient_marks)));
             step.appearance_item = Some(began.appearance_item.clone());
         }
@@ -1488,7 +1493,7 @@ impl DocState {
         }
         if several && !in_group && only_document && self.drop_unchanged_step(from, &next) && group_step.is_none() {
             paint_docs.retain(|doc| *doc != uid);
-            if goes_back_to_start {
+            if redo_fits {
                 self.history.put_back_redo();
             }
         }
@@ -1664,8 +1669,9 @@ impl DocState {
         e.subject = subject.filter(|_| e.effect.is_none());
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
+        let before = e.doc.clone();
         self.history.push_undo(e);
-        self.clear_redo();
+        self.clear_redo(Some(&before));
         self.trim_history();
     }
 
@@ -1748,14 +1754,14 @@ impl DocState {
     }
 
     /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
-    /// cancel.
-    pub(crate) fn clear_redo(&mut self) {
+    /// cancel. `from` is the document from before the undo step that clears them, if one does.
+    pub(crate) fn clear_redo(&mut self, from: Option<&Arc<Document>>) {
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
             &mut group.redo
         });
-        self.history.clear_redo(group_redo);
+        self.history.clear_redo(from, group_redo);
         if let Some(last) = &mut self.last_selection_cmd
             && let Some(target) = last.undone_target.take()
             && let Some(group) = &mut self.undo_group

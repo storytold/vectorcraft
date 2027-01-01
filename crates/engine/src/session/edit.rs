@@ -1157,6 +1157,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let in_batch = self.batch_stash.is_some() && !previewing;
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
@@ -1266,6 +1267,7 @@ impl Session {
                     || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
                         && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
                 if let Some(it) = &mut st.interaction {
+                    it.edited_unrecorded |= in_batch && cmd::Unrecorded::differ(&before, &st.doc);
                     // Affine gestures record their matrix edit as Transform, including drag copies.
                     let affine_preview =
                         label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");
@@ -2378,6 +2380,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            edited_unrecorded: false,
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,

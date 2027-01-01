@@ -467,9 +467,25 @@ fn moved_square() -> (Session, NodeId) {
     (s, square)
 }
 
+/// A document with two squares in an isolated group, and the one at x 10, which has the same ID each time.
+fn isolated_square() -> (Session, NodeId) {
+    let mut s = session();
+    let (square, other) = (rect(&mut s, 10.0), rect(&mut s, 50.0));
+    select(&mut s, &[square, other]);
+    let group = made(&mut s, "object.group", json!({}));
+    run(&mut s, "object.isolate", json!({"id": group.0}));
+    run(&mut s, "select.none", json!({}));
+    (s, square)
+}
+
 /// The batch step that moves the selected objects right by `dx`.
 fn move_by(dx: i32) -> Value {
     json!({"command": "object.move", "params": {"dx": dx, "dy": 0}})
+}
+
+/// The batch step that moves `object` right by `dx` and leaves the selection as it is.
+fn move_object(object: NodeId, dx: i32) -> Value {
+    json!({"command": "object.move", "params": {"ids": [object.0], "dx": dx, "dy": 0}})
 }
 
 /// The left edge of `object`.
@@ -702,24 +718,86 @@ fn undoing_a_batch_with_an_undo_step_brings_back_the_selection_from_before_it() 
 }
 
 /// A batch step that leaves isolation or makes a document from a state ends the edit in progress. What the steps before it
-/// changed is still in the batch's undo step.
+/// changed is still in the batch's undo step, which goes back to the document and the selection from before the batch, also
+/// when that step selected the group before the first edit.
 #[test]
 fn a_batch_step_that_ends_the_edit_in_progress_keeps_the_steps_before_it_on_undo() {
+    let square = isolated_square().1;
+    let by = |dx: i32| move_object(square, dx);
     let leave = json!({"command": "object.exitIsolation", "params": {}});
     let copy = json!({"command": "edit.newDocumentFromState", "params": {}});
-    for (commands, x) in [(json!([move_by(1), leave]), 11.0), (json!([move_by(1), leave, move_by(2)]), 13.0), (json!([move_by(1), copy]), 11.0)] {
-        let mut s = session();
-        let (square, other) = (rect(&mut s, 10.0), rect(&mut s, 50.0));
-        select(&mut s, &[square, other]);
-        let group = made(&mut s, "object.group", json!({}));
-        run(&mut s, "object.isolate", json!({"id": group.0}));
-        select(&mut s, &[square]);
+    for (commands, x) in
+        [(json!([by(1), leave]), 11.0), (json!([by(1), leave, by(2)]), 13.0), (json!([leave, by(2)]), 12.0), (json!([by(1), copy]), 11.0)]
+    {
+        let (mut s, _) = isolated_square();
         let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
         run(&mut s, "command.batch", json!({"commands": commands}));
         s.set_active(0);
         assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), (count.0 + 1, 0)), "{commands}");
         run(&mut s, "edit.undo", json!({}));
-        assert!(s.doc().unwrap().same_content(&before), "{commands}: Undo");
+        let st = s.doc().unwrap();
+        assert!(st.same_content(&before), "{commands}: Undo");
+        assert!(st.selection.is_empty(), "{commands}: Undo");
+    }
+}
+
+/// Moves of a batch that take each other back leave no undo step and keep the redo steps, also when a step between them
+/// ends the edit in progress. An Undo step before them leaves its own step to redo, and Clear History leaves none.
+#[test]
+fn a_batch_keeps_redo_when_a_step_that_ends_the_edit_is_between_moves_that_take_each_other_back() {
+    let square = isolated_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let clear = json!({"command": "edit.clearHistory", "params": {}});
+    // The steps before the moves, the square's left edge after the batch and after a Redo, and how many of the earlier
+    // steps the batch undoes, or none when it clears them all.
+    for (first, x, redone, undone) in
+        [(vec![], 12.0, 17.0, Some(0)), (vec![undo.clone()], 10.0, 12.0, Some(1)), (vec![by(1), undo, clear], 12.0, 12.0, None)]
+    {
+        let (mut s, _) = isolated_square();
+        for dx in [2, 5] {
+            run(&mut s, "object.move", json!({"ids": [square.0], "dx": dx, "dy": 0}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1);
+        let commands = [first, vec![by(1), leave.clone(), by(-1)]].concat();
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let left = undone.map_or((0, 0), |undone| (to_undo - undone, to_redo + undone));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), left), "{commands:?}");
+        if left.1 > 0 {
+            run(&mut s, "edit.redo", json!({}));
+        }
+        assert_eq!(left_edge(&s, square), Some(redone), "{commands:?}: Redo");
+    }
+}
+
+/// An action on data sets that runs as a step of a batch undoes the last of the steps before it. When its own steps take
+/// each other back, the steps to redo from before the batch stay cleared: they go on from a document without the batch's
+/// earlier move.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_action_in_a_batch_undoes_one_step_and_brings_no_older_steps_back_to_redo() {
+    let square = moved_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let undo = json!({"command": "edit.undo", "params": {}});
+    // The batch's steps before the action, the action's steps and how many steps to redo they leave.
+    for (mut batch, commands, to_redo) in [(vec![by(20)], json!([by(1), by(2), undo, by(-1)]), 0), (vec![by(20), by(3)], json!([undo]), 1)] {
+        let (mut s, _) = moved_square();
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 5, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        let action = batch.len();
+        batch.push(json!({"command": "action.batch", "params": {"source": "datasets", "commands": commands}}));
+        let reply = run(&mut s, "command.batch", json!({"commands": batch}));
+        assert_eq!(reply["results"][action]["failed"], 0, "{reply}");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(35.0), (count.0 + 1, to_redo)), "{commands}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(15.0), "{commands}: Undo");
     }
 }
 
@@ -821,6 +899,32 @@ fn a_batch_that_only_chooses_a_brush_adds_no_undo_step() {
     let undo = json!({"command": "edit.undo", "params": {}});
     run(&mut s, "command.batch", json!({"commands": [brush("Bristle Round"), undo]}));
     assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), (count.0 - 1, 1)));
+}
+
+/// `perspective.grid.show` hides the grid without an undo step, and `perspective.grid.set` with one. Both do so in a batch,
+/// too.
+#[test]
+fn a_batch_records_a_step_for_a_view_option_only_when_its_command_does() {
+    let hide = json!({"visible": false});
+    for (command, added) in [("perspective.grid.show", 0), ("perspective.grid.set", 1)] {
+        for in_batch in [false, true] {
+            let mut s = session();
+            run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+            let count = steps(&s);
+            if in_batch {
+                run(&mut s, "command.batch", json!({"commands": [{"command": command, "params": hide}]}));
+            } else {
+                run(&mut s, command, hide.clone());
+            }
+            assert_eq!(steps(&s), (count.0 + added, 0), "{command}, in a batch: {in_batch}");
+            let shown = |s: &mut Session| run(s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(shown(&mut s), json!(false), "{command}, in a batch: {in_batch}");
+            if added > 0 {
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(shown(&mut s), json!(true), "{command}, in a batch: {in_batch}: Undo");
+            }
+        }
+    }
 }
 
 /// An undo scope taken back leaves the document, the selection and the undo steps it began with. The document counts a

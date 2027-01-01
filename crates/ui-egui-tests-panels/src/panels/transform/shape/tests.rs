@@ -323,29 +323,34 @@ fn pies() -> (VectorcraftApp, Value, Value) {
 #[test]
 fn a_number_of_different_shapes_is_blank_and_one_typed_there_is_one_undo_step() {
     type Draw = fn(&mut VectorcraftApp, &mut Ui);
-    let polygons_of = |[a, b]: [(u32, u32); 2]| {
+    /// Makes an app with two shapes, when its row is tested.
+    type Make = fn() -> (VectorcraftApp, Value, Value);
+    fn polygons_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
         let polygon = |cx: u32, (sides, radius): (u32, u32)| json!({"cx": cx, "cy": 60, "radius": radius, "sides": sides});
         two("shape.polygon", polygon(60, a), polygon(200, b))
-    };
-    let stars_of = |[a, b]: [(u32, u32); 2]| {
+    }
+    fn stars_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
         let star = |cx: u32, (points, inner): (u32, u32)| json!({"cx": cx, "cy": 60, "radius1": 40, "radius2": inner, "points": points});
         two("shape.star", star(60, a), star(200, b))
-    };
-    let lines_of =
-        |x2: u32, y2: u32| two("shape.line", json!({"x1": 20, "y1": 20, "x2": 120, "y2": 20}), json!({"x1": 20, "y1": 200, "x2": x2, "y2": y2}));
+    }
+    fn lines_of(x2: u32, y2: u32) -> (VectorcraftApp, Value, Value) {
+        two("shape.line", json!({"x1": 20, "y1": 20, "x2": 120, "y2": 20}), json!({"x1": 20, "y1": 200, "x2": x2, "y2": y2}))
+    }
     let (transform, properties): (Draw, Draw) = (crate::panels::transform::show, crate::panels::properties::show);
-    for (draw, name, number, (mut app, a, b)) in [
-        (transform, "Sides", "11", polygons_of([(5, 40), (7, 40)])),
-        (properties, "Sides", "11", polygons_of([(5, 40), (7, 40)])),
-        (transform, "Radius", "11", polygons_of([(5, 40), (5, 60)])),
-        (transform, "Side Length", "11", polygons_of([(5, 40), (5, 60)])),
-        (transform, "Points", "11", stars_of([(5, 20), (7, 20)])),
-        (transform, "Ratio", "0.7", stars_of([(5, 20), (5, 10)])),
-        (transform, "Line Length", "11", lines_of(80, 200)),
-        (transform, "Line Angle", "11", lines_of(120, 260)),
-        (transform, "Pie Start Angle", "11", pies()),
-        (transform, "Pie End Angle", "11", pies()),
-    ] {
+    let rows: [(Draw, &str, &str, Make); _] = [
+        (transform, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (properties, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (transform, "Radius", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Side Length", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Points", "11", || stars_of([(5, 20), (7, 20)])),
+        (transform, "Ratio", "0.7", || stars_of([(5, 20), (5, 10)])),
+        (transform, "Line Length", "11", || lines_of(80, 200)),
+        (transform, "Line Angle", "11", || lines_of(120, 260)),
+        (transform, "Pie Start Angle", "11", pies),
+        (transform, "Pie End Angle", "11", pies),
+    ];
+    for (draw, name, number, make) in rows {
+        let (mut app, a, b) = make();
         app.run("select.set", json!({"ids": [a, b]})).unwrap();
         let own = app.session.active().unwrap().doc.clone();
         let count = app.session.active().unwrap().history.undo.len();

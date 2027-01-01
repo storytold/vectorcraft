@@ -61,12 +61,22 @@ fn note_continued_action(entry: &mut Value, continues: bool) {
     }
 }
 
-/// The index of the last Undo or Redo step in `cmds`. `None` in a preview, which records no undo step.
+/// The index of the last step in `cmds` that goes through the undo history ([`moves_history`]). `None` in a preview,
+/// which records no undo step.
 fn last_history_move(s: &Session, cmds: &[Value]) -> Option<usize> {
     if s.previewing {
         return None;
     }
-    cmds.iter().rposition(|step| matches!(step["command"].as_str(), Some("edit.undo" | "edit.redo")))
+    cmds.iter().rposition(moves_history)
+}
+
+/// Whether the batch step `step` is an Undo or Redo, or an `action.batch` that has one among its own steps.
+fn moves_history(step: &Value) -> bool {
+    match step["command"].as_str() {
+        Some("edit.undo" | "edit.redo") => true,
+        Some("action.batch") => step["params"]["commands"].as_array().is_some_and(|steps| steps.iter().any(moves_history)),
+        _ => false,
+    }
 }
 
 /// Before step `index` of a batch, as long as that is not after its last Undo or Redo step, `until`
@@ -95,9 +105,9 @@ fn hold_histories(s: &mut Session) {
 }
 
 /// Joins the undo steps that the batch named `label` made in each document, those numbered after `since`, into one
-/// ([`DocState::join_batch_steps`]), and applies the limits again to the histories it `held`. `began` is given when the
-/// batch kept its steps apart. The document `restored` gets its history from before the batch back.
-fn join_steps(s: &mut Session, label: &str, since: u64, held: &[u64], began: Option<&BatchBegan<'_>>, restored: Option<u64>) {
+/// ([`DocState::join_batch_steps`]), and applies the limits again to the histories it `held`. The document `restored`
+/// gets its history from before the batch back.
+fn join_steps(s: &mut Session, label: &str, since: u64, held: &[u64], began: &BatchBegan<'_>, restored: Option<u64>) {
     for st in &mut s.docs {
         if restored != Some(st.uid) {
             st.join_batch_steps(since, label, began, &mut s.batch_paint_docs);
@@ -487,8 +497,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 }
             }
         }
-        let began = last_history_move(s, &cmds).map(|_| BatchBegan { docs: &start, gradient_marks, appearance_item: &appearance_item });
-        join_steps(s, &label, since, &held, began.as_ref(), restored);
+        let began = BatchBegan { docs: &start, gradient_marks, appearance_item: &appearance_item };
+        join_steps(s, &label, since, &held, &began, restored);
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
         if !discarded && cmds.iter().any(|step| step["command"] == "select.none") {
             s.notify_deselection();

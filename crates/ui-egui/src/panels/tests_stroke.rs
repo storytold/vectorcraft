@@ -80,17 +80,22 @@ fn undo_steps(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
 }
 
+/// The number of a stroke that a field of the Stroke panel shows.
+type Read = fn(&vectorcraft_doc::StrokeLayer) -> Option<f64>;
+
+/// Number fields that the Stroke panel has for a stroke with a start arrowhead and dashes.
+const NUMBER_FIELDS: [(&str, Read); 4] = [
+    ("Scale 1", |st| Some(st.arrow_scale.0)),
+    ("Miter limit", |st| Some(st.miter_limit)),
+    ("Dash 1", |st| Some(st.dash.as_ref()?.pattern[0])),
+    ("Dash offset", |st| Some(st.dash.as_ref()?.offset)),
+];
+
 /// A number typed digit by digit shows on the line as it is typed. Escape puts the stroke back without an undo step, and
 /// Enter keeps the number as one step, which one Undo takes back.
 #[test]
 fn a_number_typed_in_a_stroke_field_is_one_undo_step() {
-    let fields: [(&str, fn(&vectorcraft_doc::StrokeLayer) -> Option<f64>); _] = [
-        ("Scale 1", |st| Some(st.arrow_scale.0)),
-        ("Miter limit", |st| Some(st.miter_limit)),
-        ("Dash 1", |st| Some(st.dash.as_ref()?.pattern[0])),
-        ("Dash offset", |st| Some(st.dash.as_ref()?.offset)),
-    ];
-    for (name, read) in fields {
+    for (name, read) in NUMBER_FIELDS {
         let (app, a, _) = two_lines();
         let (before, count) = (stroke_of(&app, a), undo_steps(&app));
         let mut p = Panel::new(app, stroke::show);
@@ -108,6 +113,29 @@ fn a_number_typed_in_a_stroke_field_is_one_undo_step() {
         }
         p.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(stroke_of(&p.app(), a), before, "{name}: Undo");
+    }
+}
+
+/// Escape in a number field takes the typed number back from new art's stroke. An option that a command sets on that
+/// stroke while the number is typed stays.
+#[test]
+fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
+    for (name, read) in NUMBER_FIELDS {
+        let (mut app, ..) = two_lines();
+        run(&mut app, "select.none", json!({}));
+        let head = serde_json::to_value(&vectorcraft_doc::Arrowhead::ALL[0]).unwrap();
+        run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
+        let before = app.session.new_art_stroke();
+        let mut p = Panel::new(app, stroke::show);
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("25");
+        assert_eq!(read(&p.app().session.new_art_stroke()), Some(25.0), "{name}: typed");
+        p.app().run("stroke.set", json!({"cap": "round"})).unwrap();
+        p.key(Key::Escape, Modifiers::NONE);
+        let after = p.app().session.new_art_stroke();
+        assert_eq!(read(&after), read(&before), "{name}: Escape");
+        assert_ne!(after.cap, before.cap, "{name}: the cap set while the number was typed");
     }
 }
 
