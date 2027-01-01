@@ -1081,6 +1081,78 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
     }
 }
 
+/// Put the frames in the objects `back`, which `d` has again as they are in `before`, back into their
+/// threads. `now` is `d` before it got those objects back. A frame that is type in `now` keeps the text
+/// that it holds there. A frame that is other art there takes its old place in its thread ([`rejoin`]).
+pub(crate) fn give_back_frames(d: &mut Document, now: &Document, before: &Document, back: &[NodeId]) {
+    let mut given = Ids::default();
+    for n in back.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |n| {
+            given.insert(n.id);
+        });
+    }
+    for (at, thread) in before.text_threads.iter().enumerate() {
+        let mut left = false;
+        for id in thread.iter().filter(|id| given.contains(id)) {
+            match text_of(now, *id) {
+                Some(t) => hold_text_of(d, *id, t),
+                None => left = true,
+            }
+        }
+        if left {
+            rejoin(d, now, before, (at, thread));
+        }
+    }
+}
+
+/// Make `thread`, number `at` of `before`, a thread of `d` again, which has frames of it back that are
+/// other art in `now`. The text that flowed between the frames that stayed type goes back to where it is
+/// in `before`, and the frames that are other art in `d` leave the thread with the text they show
+/// ([`leave_threads`]). When the frames that stayed do not hold just the text that they have in `before`,
+/// as some of it is in the art of a frame that left later, they keep the text they hold.
+fn rejoin(d: &mut Document, now: &Document, before: &Document, (at, thread): (usize, &[NodeId])) {
+    let frames: Vec<(NodeId, TextObject)> = thread.iter().filter_map(|id| Some((*id, text_of(before, *id)?.clone()))).collect();
+    let stayed: Vec<Option<NodeId>> = frames.iter().map(|(id, _)| kept_type(now, *id)).collect();
+    // The text that the frames that stayed hold, and the text that they have when only the breaks between
+    // them moved. A frame under a new id has other paint, so its text can't go back.
+    let (mut holds, mut flowed, mut same) = (String::new(), String::new(), true);
+    for ((id, was), kept) in frames.iter().zip(&stayed) {
+        if let Some(t) = kept.and_then(|kept| text_of(now, kept)) {
+            let (was, t) = (was.plain_text(), t.plain_text());
+            same &= *kept == Some(*id) || was == t;
+            flowed.push_str(&was);
+            holds.push_str(&t);
+        }
+    }
+    // A last frame that left passed on the text that it has no room for.
+    if let (Some((_, last)), Some(None)) = (frames.last(), stayed.last())
+        && !holds.is_empty()
+    {
+        let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), last);
+        flowed.push_str(last.plain_text().get(shown..).unwrap_or_default());
+    }
+    let ids: Ids = thread.iter().copied().chain(stayed.into_iter().flatten()).collect();
+    d.text_threads.retain(|t| !t.iter().any(|id| ids.contains(id)));
+    let at = at.min(d.text_threads.len());
+    if same && holds == flowed {
+        d.text_threads.insert(at, thread.to_vec());
+        for (id, was) in &frames {
+            hold_text_of(d, *id, was);
+        }
+        leave_threads(d, &frames);
+    } else {
+        let live = thread.iter().filter_map(|id| kept_type(d, *id)).collect();
+        d.text_threads.insert(at, live);
+    }
+}
+
+/// Give frame `id` the text of `t` when it holds another.
+fn hold_text_of(d: &mut Document, id: NodeId, t: &TextObject) {
+    if text_of(d, id).is_some_and(|held| held.plain_text() != t.plain_text()) {
+        hold_story(d, id, &[t], t.first_para_continues);
+    }
+}
+
 /// Cut each frame in `art`, a copy of objects of `d` under their ids, that is the last frame of a
 /// thread with frames outside `art`, to the text it shows. When such a frame leaves its thread,
 /// [`leave_threads`] puts the text it has no room for after the text of the last frame that stays.
