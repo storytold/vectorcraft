@@ -3635,6 +3635,8 @@ fn a_filter_run_made_elsewhere_keeps_its_document_data() {
 #[test]
 fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
     use cmd::plugin::{Ready, WaitingRun};
+    /// What a change is called, and what makes it.
+    type Change = (&'static str, fn(&mut Session));
     const ID: &str = "test.engine.waiting";
     fn install_filter(s: &mut Session) {
         install_wat(s, &tpl::returning(&tpl::manifest(ID, "filter", "{}"), r#"{"objects":[]}"#));
@@ -3644,7 +3646,7 @@ fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
     let a = rect(&mut s, 10.0, "#ff0000");
     run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Type"}));
     let p = json!({"id": ID});
-    let changes: [(&str, fn(&mut Session)); _] = [
+    let changes: [Change; _] = [
         ("an edit", |s| {
             run(s, "paint.setFill", json!({"color": "#00ff00"}));
         }),

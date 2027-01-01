@@ -320,6 +320,8 @@ fn a_filter_waits_while_its_type_cannot_be_laid_out() {
 /// plug-in does not run.
 #[test]
 fn a_filter_that_waits_ends_with_cancel_or_a_change() {
+    /// What a change is called, what makes it, and what the status bar shows after it.
+    type Change<'a> = (&'a str, fn(&mut VectorcraftApp), &'a str);
     /// Typing whose text is not in the document yet, which leaves the document as it was.
     fn type_ahead(app: &mut VectorcraftApp) {
         let before = app.session.doc().unwrap().revision_but_for_type();
@@ -333,7 +335,7 @@ fn a_filter_that_waits_ends_with_cancel_or_a_change() {
     let id = "test.ui.heavy.waitends";
     let changed = format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again");
     let canceled = vectorcraft_engine::EngineError::Cancelled.to_string();
-    let changes: [(&str, fn(&mut VectorcraftApp), &str); _] = [
+    let changes: [Change; _] = [
         ("Cancel", |app| assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1), &canceled),
         ("another selection", |app| app.session.select(|_, selection| selection.set(vec![])).unwrap(), &changed),
         ("typing", type_ahead, &changed),
