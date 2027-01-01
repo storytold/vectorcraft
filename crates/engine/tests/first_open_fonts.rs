@@ -18,7 +18,6 @@ use vectorcraft_doc::{
     placed_document,
 };
 use vectorcraft_engine::cmd::{clipboard, fileio};
-use vectorcraft_engine::script::UiEvent;
 use vectorcraft_engine::{DocState, EngineError, Session, waits_for_fonts};
 use vectorcraft_testkit::pdf::{PdfPage, pdf};
 use vectorcraft_testkit::wait_until;
@@ -236,7 +235,11 @@ fn a_file_opened_during_the_font_scan_is_laid_out_again_when_the_scan_ends() {
     // So does a click in a script's palette, which its handler can measure the type for.
     let (mut measuring, palette) = with_measuring_palette();
     let measured = open(&mut measuring, "type.vectorcraft", &type_file());
-    measuring.script_palette_event(palette, UiEvent::Click(1)).unwrap();
+    let canceled = CancelToken::new();
+    canceled.cancel();
+    let click = json!({"palette": palette, "event": "click", "control": 1});
+    let reply = cancel::scope(&canceled, None, || measuring.execute("script.palette.event", &click)).unwrap();
+    assert_eq!(reply["waiting"], true, "{reply}");
     assert!(!measuring.script_palette_can_start(), "the handler would read type laid out without its font");
     assert!(!db.installed_fonts_ready(), "nothing waited for the scan");
 

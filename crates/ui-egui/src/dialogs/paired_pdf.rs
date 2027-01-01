@@ -133,8 +133,8 @@ mod tests {
         assert_eq!(row.enabled, !cfg!(target_arch = "wasm32"));
     }
 
-    /// A canceled folder pick writes nothing, and neither does one that ends after an edit of the document. Type
-    /// laid out again in new fonts, while the dialog or the folder pick is open, does not stop the export.
+    /// A canceled folder pick writes nothing, and neither does one that ends after an edit of the document.
+    /// An edit while the form is open keeps it open with a message. Font layout alone allows the export.
     #[test]
     fn the_folder_pick_exports_the_document_the_dialog_showed() {
         use crate::testing::{lay_type_out_again, picks};
@@ -178,6 +178,19 @@ mod tests {
             picks::poll(&mut app, &ctx);
             assert!(dir.join(format!("{stem}_print.pdf")).is_file(), "{title}");
         }
+
+        open(&mut app).unwrap();
+        let id = picks::open_dialogs(&app).last().unwrap().id;
+        let requests = picker.requests().len();
+        edit(&mut app);
+        picks::answer_dialog(&mut app, id, &[], true);
+        assert_eq!(picker.requests().len(), requests, "no folder is requested");
+        assert_eq!(picks::open_dialogs(&app).last().unwrap().id, id);
+        let state = app.dialogs().unwrap().with(|host| host.held_state(id));
+        assert!(matches!(
+            state,
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str() == "The document changed. Reopen the export dialog."
+        ));
     }
 
     #[test]

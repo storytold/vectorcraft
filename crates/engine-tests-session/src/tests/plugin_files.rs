@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_plugins::picked::PickedFiles;
 use vectorcraft_plugins::{registry, wat as tpl};
 
-use crate::cmd::plugin::{FilterRun, WaitingRun, command_id};
+use crate::cmd::plugin::{FilterRun, Ready, WaitingRun, command_id};
 use crate::*;
 
 const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
@@ -177,11 +177,16 @@ fn a_run_that_waited_for_the_fonts_reads_its_files() {
     let id = "test.engine.files.waiting";
     let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
     let params = json!({"id": id});
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Type"})).unwrap();
     let files = picked(&s, id, &file);
     s.hand_plugin_files("plugin.run", files);
-    let waiting = WaitingRun::new(&s, FilterRun::prepare(&s, &params).unwrap(), params.clone()).unwrap();
+    let mut waiting = WaitingRun::new(&s, params.clone()).unwrap();
     s.clear_plugin_files();
-    let output = waiting.prepare(&mut s).unwrap().run().unwrap();
+    s.doc().unwrap().doc.type_measured.set(u64::MAX);
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now);
+    let run = waiting.into_run();
+    assert!(run.current(&s));
+    let output = run.run().unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap());
     assert!(!draws(&mut s, "plugin.run", &params), "the next run read the files too");
     registry::remove(id);

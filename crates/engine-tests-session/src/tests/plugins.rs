@@ -3634,7 +3634,7 @@ fn a_filter_run_made_elsewhere_keeps_its_document_data() {
 /// start after that, on the document as it then is. Any other change ends the wait.
 #[test]
 fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
-    use cmd::plugin::{FilterRun, WaitingRun};
+    use cmd::plugin::{Ready, WaitingRun};
     const ID: &str = "test.engine.waiting";
     fn install_filter(s: &mut Session) {
         install_wat(s, &tpl::returning(&tpl::manifest(ID, "filter", "{}"), r#"{"objects":[]}"#));
@@ -3659,16 +3659,18 @@ fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
     for (change, make) in changes {
         s.set_active(0);
         run(&mut s, "select.set", json!({"ids": [a.0]}));
-        let waiting = WaitingRun::new(&s, FilterRun::prepare(&s, &p).unwrap(), p.clone()).unwrap();
+        let mut waiting = WaitingRun::new(&s, p.clone()).unwrap();
         let st = s.doc().unwrap();
         let revision = st.revision;
         st.doc.type_measured.set(u64::MAX);
         s.poll_fonts();
         assert!(s.doc().unwrap().revision > revision, "{change}: the type was not laid out again before it");
         assert!(waiting.current(&s), "{change}: laying type out again ended the wait");
-        assert!(waiting.prepare(&mut s).unwrap().current(&s), "{change}: the run is not on the document as it is now");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{change}");
+        assert!(waiting.run().current(&s), "{change}: the run needs the new layout");
         make(&mut s);
         assert!(!waiting.current(&s), "{change}");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Never, "{change}");
     }
 }
 

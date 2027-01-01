@@ -234,10 +234,23 @@ fn a_filter_started_during_the_font_scan_applies_after_it() {
     assert_eq!(plugin_runs::shown(&early).unwrap().step, "Loading fonts…");
     assert_eq!(plugin_runs::inspect(&early)[0]["waitsForFonts"], true);
     assert!(!early.fonts_held(), "the run that waits for the fonts keeps them from the document");
-    let mut late = app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut late = crate::testing::windowed(app()).with_control(rx);
     let late_jobs = hold_jobs(&mut late);
     open_type(&mut late, FAMILY);
-    assert!(!FontDb::global().installed_fonts_ready(), "something waited for the scan");
+    plugin_runs::start(&mut late, json!({"id": id})).unwrap();
+    assert_eq!(plugin_runs::inspect(&late)[0]["waitsForFonts"], true);
+    assert!(late.session.awaits_fonts());
+    let ctx = late.ui_ctx.clone().unwrap();
+    let (request, reply) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "plugin.cancelRuns"}));
+    tx.send(request).unwrap();
+    late.menus.set_behind(false);
+    late.run_control(&ctx);
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["result"]["cancelled"], 1, "{answer}");
+    assert!(late.plugin_runs.running.is_empty());
+    assert_eq!(late_jobs.waiting(), 0);
+    assert!(!FontDb::global().installed_fonts_ready(), "the scan is still held");
 
     drop(held);
     FontDb::global().wait_for_installed();
@@ -258,15 +271,20 @@ fn waiting_filter(id: &str) -> (VectorcraftApp, Arc<ManualJobs>) {
     let jobs = hold_jobs(&mut app);
     install(&mut app, id, 1, "{}");
     app.run("text.create", json!({"x": 20, "y": 120, "text": "Type"})).unwrap();
-    app.select_tool("dimension");
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        point(&mut app, kind, 20.0);
-    }
-    assert!(app.session.tool_busy(), "the first point waits for the second");
-    app.session.doc().unwrap().doc.type_measured.set(u64::MAX);
+    hold_type_layout(&mut app);
     plugin_runs::start(&mut app, json!({"id": id, "ids": []})).unwrap();
     assert_still_waits(&mut app, &jobs, "started");
     (app, jobs)
+}
+
+/// Keeps type from being laid out while the Dimension tool waits for its second point.
+fn hold_type_layout(app: &mut VectorcraftApp) {
+    app.select_tool("dimension");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        point(app, kind, 20.0);
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    app.session.doc().unwrap().doc.type_measured.set(u64::MAX);
 }
 
 /// Checks that the filter of [`waiting_filter`] still waits after another frame, and that no window takes the
@@ -329,6 +347,130 @@ fn a_filter_that_waits_ends_with_cancel_or_a_change() {
         assert_eq!((jobs.waiting(), app.ui.status.as_str()), (0, status), "{change}");
         assert_eq!(app.session.doc().unwrap().doc, doc, "{change}: nothing else changed");
     }
+}
+
+/// A filter on the active layer does not start when laying type out in new fonts moves the Type tool's caret
+/// to another layer.
+#[test]
+fn a_filter_does_not_start_once_its_caret_moved_to_another_layer() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_text::{FontDb, test_fonts};
+    const FAMILY: &str = "Filter Caret Sans";
+    let id = "test.ui.heavy.caretlayer";
+    let mut app = app();
+    app.session.prefs.placeholder_text = false;
+    let jobs = hold_jobs(&mut app);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","budget":"heavy","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"activeLayer"}}"#
+    );
+    let wasm = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap());
+    app.run("plugin.install", json!({"dataBase64": wasm, "allowHeavy": true, "grant": ["doc.read", "doc.write"]})).unwrap();
+    let frame = |app: &mut VectorcraftApp, x: u32, height: u32, text: &str| {
+        let p = json!({"x": x, "y": 10, "text": text, "font": FAMILY, "size": 12, "area": {"width": 150, "height": height}});
+        NodeId(app.run("text.create", p).unwrap()["id"].as_u64().unwrap())
+    };
+    let first = frame(&mut app, 10, 60, &"word ".repeat(80));
+    app.run("layer.new", json!({"top": true})).unwrap();
+    let last = frame(&mut app, 300, 400, "");
+    app.run("text.thread.add", json!({"from": first.0, "to": last.0})).unwrap();
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.select_tool("type");
+    let NodeKind::Text(shown) = &app.session.doc().unwrap().doc.node(first).unwrap().kind else { panic!("text.create must make type") };
+    let end = shown.plain_text().len();
+    app.session.set_tool_option("textSelection", &json!({"editing": first.0, "start": end, "end": end}));
+
+    // The new font's glyphs are wider, so the end of the first frame's text flows to the next frame.
+    let names = (FAMILY, "Regular", "Version 1.000", "FilterCaretSans-Regular");
+    assert_eq!(FontDb::global().add_font(test_fonts::named_copy(true, names).unwrap()), 1);
+    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+    let refused = plugin_runs::start(&mut app, json!({"id": id})).unwrap_err();
+    assert_eq!(refused, format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again"));
+    assert_eq!(app.session.tool_options()["editing"], last.0);
+    assert_eq!((app.plugin_runs.running.len(), jobs.waiting()), (0, 0));
+    assert!(registry::remove(id));
+}
+
+/// If the measured input exceeds the memory budget, the waiting run reports the error without
+/// starting a job or editing the document.
+#[test]
+fn a_waiting_filter_reports_a_preparation_error_after_layout() {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+    use vectorcraft_plugins::permissions::{Grant, GrantToken};
+    use vectorcraft_plugins::{Limits, Plugin};
+
+    let id = "test.ui.heavy.layoutbudget";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","budget":"heavy","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"]}}"#
+    );
+    let module = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+    let plugin = Plugin::load(&module, Limits { max_memory_bytes: 1 << 16, ..Default::default() }).unwrap();
+    let capacity = plugin.max_input_bytes();
+    registry::grant(GrantToken::after_engine_approval(Grant {
+        id: id.into(),
+        hash: plugin.hash().to_string(),
+        permissions: plugin.manifest().permissions(),
+    }));
+    registry::install(plugin).unwrap();
+
+    let mut app = crate::testing::windowed(app());
+    let jobs = hold_jobs(&mut app);
+    let made = app.run("text.create", json!({"x": 20, "y": 120, "size": 13.7, "text": "Type"})).unwrap();
+    let text = NodeId(made["id"].as_u64().unwrap());
+    hold_type_layout(&mut app);
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let node = doc.node_mut(text).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("text.create must make type") };
+    t.cached_bounds = Some(craft_geom::Rect::new(20.0, 110.0, 40.0, 120.0));
+    node.name = Some(String::new());
+    let params = json!({"id": id, "ids": [text.0]});
+    let run = FilterRun::prepare(&app.session, &params).unwrap();
+    // The name fills the space left after the object omits its runs and paragraphs.
+    let mut input: serde_json::Value = serde_json::from_slice(run.input()).unwrap();
+    input["objects"][0]["text"]["runs"] = json!([]);
+    input["objects"][0]["text"]["paragraphs"] = json!([]);
+    input["objects"][0]["truncated"] = json!(true);
+    let padding = capacity - serde_json::to_vec(&input).unwrap().len() - run.params().len();
+    Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).node_mut(text).unwrap().name = Some("n".repeat(padding));
+    let run = FilterRun::prepare(&app.session, &params).unwrap();
+    assert_eq!(run.input().len() + run.params().len(), capacity);
+
+    plugin_runs::start(&mut app, params).unwrap();
+    assert_still_waits(&mut app, &jobs, "started");
+    let before = app.session.with_layout_now(|s| s.doc().unwrap().doc.clone());
+    let undo = app.session.doc().unwrap().history.undo.len();
+    app.select_tool("selection");
+    plugin_runs::poll(&mut app);
+
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(jobs.waiting(), 0);
+    assert!(app.ui.status.contains(&format!("“Test {id}” failed:")), "{}", app.ui.status);
+    assert!(app.ui.status.contains("memory budget"), "{}", app.ui.status);
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    assert!(registry::remove(id));
+}
+
+/// The worker is given type laid out in the fonts the next frame draws with.
+#[test]
+fn on_the_web_a_filter_started_before_font_layout_applies_after_it() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.fontlayout";
+    install_light(&mut app, id, false, "{}", "");
+    app.run("text.create", json!({"x": 20, "y": 120, "text": "Type"})).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    app.session.doc().unwrap().doc.type_measured.set(u64::MAX);
+
+    plugin_runs::start(&mut app, json!({"id": id})).unwrap();
+    app.session.poll_fonts();
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    plugin_runs::poll(&mut app);
+
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{}", app.ui.status);
+    assert!(registry::remove(id));
 }
 
 /// A filter started over typing whose text is in the document applies while the typing is still open,

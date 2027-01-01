@@ -2191,12 +2191,15 @@ The older names below remain listed because existing workflows use them.
 `ui_inspect` (and the control channel's `ui.inspect`) also returns `pluginRuns`,
 the filter runs still pending on the connected UI. Each entry has `plugin` (the
 module ID), `label`, `progress` (0–1, or null while unknown), `hidden`,
-`cancelRequested`, `holdsDocuments`, and `waitsForFonts` (true until it starts,
-which is once the document's type is laid out in the installed fonts). Reading
-the list does not poll workers or apply their output. Several runs of the same
-module have separate entries; the module ID is not a job handle. A cancellation request is not a terminal
-state, and retired runs leave the list. The existing global `plugin.cancelRuns`
-and `plugin.hideRuns` commands keep their behavior.
+`cancelRequested`, `holdsDocuments`, and `waitsForFonts`. While the app first reads
+the installed fonts and an open document has type, `ui.inspect` waits for the
+fonts like other requests. It reports `waitsForFonts: true` only when work in
+progress, such as typing, still holds the document's layout. Reading the list
+does not poll workers or apply their output. Several runs of the same module have
+separate entries; the module ID is not a job handle. A cancellation request is
+not a terminal state, and retired runs leave the list. The existing global
+`plugin.cancelRuns` and `plugin.hideRuns` commands keep their behavior.
+`plugin.cancelRuns` does not wait for the fonts.
 
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level

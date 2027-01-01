@@ -1,31 +1,53 @@
 //! A filter run that is asked for before its document is laid out in the fonts it is drawn with.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::NodeId;
 
 use super::FilterRun;
 use crate::cmd::Result;
 use crate::{DocState, Session};
 
+/// Whether a [`WaitingRun`] can start ([`WaitingRun::prepare`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ready {
+    /// Its document is laid out in the fonts it is drawn with, and the run is on it ([`WaitingRun::into_run`]).
+    Now,
+    /// The type of its document cannot be laid out yet.
+    NotYet,
+    /// Its document, the selection there or its plug-in is no longer as it was when it was asked for, or
+    /// an object it was asked for is gone since type was laid out.
+    Never,
+}
+
 /// A run of `plugin.run` that starts once [`Session::try_finish_fonts`] has laid its document out. The
 /// plug-in is then given the document as it is at that time ([`WaitingRun::prepare`]).
 pub struct WaitingRun {
-    /// The run as it was asked for, with the files that a person picked for it.
+    /// The run as last prepared, with the files that a person picked for it.
     run: FilterRun,
+    /// The params it was asked for with.
     params: Value,
+    /// The objects selected when it was asked for. Laying type out can select another frame of a thread.
+    selected: Vec<NodeId>,
     /// The document it was asked for on ([`asked_on`]).
     document: (u64, u64),
 }
 
-/// What tells whether `st` is the document that a run was asked for on, unchanged since but for type
-/// laid out again.
+/// Identifies document `st` and its changes other than type laid out again.
 fn asked_on(st: &DocState) -> (u64, u64) {
     (st.uid, st.revision_but_for_type())
 }
 
 impl WaitingRun {
-    /// Makes `run`, prepared on the active document from `plugin.run`'s params `params`, wait.
-    pub fn new(s: &Session, run: FilterRun, params: Value) -> Result<WaitingRun> {
-        Ok(WaitingRun { run, params, document: asked_on(s.doc()?) })
+    /// Prepares the run that `plugin.run`'s params `params` ask for on the active document.
+    pub fn new(s: &Session, params: Value) -> Result<WaitingRun> {
+        let run = FilterRun::prepare(s, &params)?;
+        let st = s.doc()?;
+        Ok(WaitingRun { run, params, selected: st.selection.objects.clone(), document: asked_on(st) })
+    }
+
+    /// The run as last prepared.
+    pub fn run(&self) -> &FilterRun {
+        &self.run
     }
 
     /// Can it still start: is the active document the one it was asked for on, its art and its
@@ -35,26 +57,41 @@ impl WaitingRun {
         self.run.installed() && s.active().is_some_and(|st| asked_on(st) == self.document && self.run.same_scope(st))
     }
 
-    /// The same run on the active document as it is laid out now, with the files that a person picked
-    /// for it. It is given the objects that it was asked for: laying type out again can move the
-    /// selection, when the characters selected with the Type tool flow to another frame of their thread.
-    pub fn prepare(&self, s: &mut Session) -> Result<FilterRun> {
+    /// Lays the document out in the fonts it is drawn with, unless work under way holds its type, and
+    /// prepares the run on it again when that changed the document. The run is given the files that a
+    /// person picked for it and, without `ids`, the objects that were selected when it was asked for.
+    pub fn prepare(&mut self, s: &mut Session) -> Result<Ready> {
+        if !self.current(s) {
+            return Ok(Ready::Never);
+        }
+        if !s.try_finish_fonts()? {
+            return Ok(Ready::NotYet);
+        }
+        // Layout can move the Type tool's caret to a frame outside the requested scope.
+        if !self.run.same_scope(s.doc()?) {
+            return Ok(Ready::Never);
+        }
+        if self.run.current(s) {
+            return Ok(Ready::Now);
+        }
+
         let mut params = self.params.clone();
-        if !self.run.has_scoped_input() {
-            params["ids"] = json!(self.run.inputs().iter().map(|id| id.0).collect::<Vec<_>>());
+        if !self.run.has_scoped_input() && params.get("ids").is_none_or(Value::is_null) {
+            params["ids"] = json!(self.selected.iter().map(|id| id.0).collect::<Vec<_>>());
         }
         self.run.hand_files(s);
         let run = FilterRun::prepare(s, &params);
         s.clear_plugin_files();
-        run
+        let run = run?;
+        if run.inputs().len() < self.run.inputs().len() {
+            return Ok(Ready::Never);
+        }
+        self.run = run;
+        Ok(Ready::Now)
     }
 
-    /// [`WaitingRun::prepare`] for a run that did not wait: the run as it was made, when the document
-    /// is still as it was given.
-    pub fn into_run(self, s: &mut Session) -> Result<FilterRun> {
-        if self.run.current(s) {
-            return Ok(self.run);
-        }
-        self.prepare(s)
+    /// Takes the run as last prepared.
+    pub fn into_run(self) -> FilterRun {
+        self.run
     }
 }

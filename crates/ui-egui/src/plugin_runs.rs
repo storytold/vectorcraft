@@ -36,12 +36,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio::progress::{self, Progress};
-use vectorcraft_engine::cmd::plugin::{self, FilterRun, WaitingRun};
+use vectorcraft_engine::cmd::plugin::{self, FilterRun, Ready, WaitingRun};
 use vectorcraft_plugins::worker::{FromWorker, PROTOCOL, ToWorker, unexpected};
 use vectorcraft_plugins::{permissions, registry};
 
@@ -258,9 +258,14 @@ impl Running {
         match why {
             _ if self.progress.cancelled() => EngineError::Cancelled.to_string(),
             Some(e) => format!("{} failed: {e}", self.who),
-            None => format!("{} stopped: the document or the plug-in changed meanwhile: run it again", self.who),
+            None => document_or_plugin_changed(&self.who),
         }
     }
+}
+
+/// The message for a run whose document or plug-in changed.
+fn document_or_plugin_changed(who: &str) -> String {
+    format!("{who} stopped: the document or the plug-in changed meanwhile: run it again")
 }
 
 /// An install a worker checks first ([`check_install`]).
@@ -320,31 +325,30 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
         return app.run("plugin.run", p);
     }
     // Bad parameters and a missing document fail here, before anything runs.
-    let run = FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?;
-    // Typing that isn't in the document yet is kept next, so the plug-in is given it.
-    let run = match plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
-        true => FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?,
-        false => run,
-    };
-    let (who, params) = named("plugin.run", &run, p.clone());
-    let plugin = run.plugin().id().to_string();
+    let mut waiting = WaitingRun::new(&app.session, p.clone()).map_err(|e| e.to_string())?;
+    // Keep typing that is still in progress so the plug-in is given it.
+    if plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
+        waiting = WaitingRun::new(&app.session, p.clone()).map_err(|e| e.to_string())?;
+    }
+    let ready = waiting.prepare(&mut app.session).map_err(|e| e.to_string())?;
+    let (who, params) = named("plugin.run", waiting.run(), p);
+    let plugin = waiting.run().plugin().id().to_string();
     let progress = Progress::new();
-    let waiting = WaitingRun::new(&app.session, run, p).map_err(|e| e.to_string())?;
-    // Type measured before the fonts changed is laid out again here, or else in a later frame.
-    let backend = match app.session.try_finish_fonts().map_err(|e| e.to_string())? {
-        true => {
-            let run = waiting.into_run(&mut app.session).map_err(|e| e.to_string())?;
-            Backend::Thread(spawn(app, run, &progress), None)
+    let backend = match ready {
+        Ready::Now => {
+            let (tx, done) = channel();
+            spawn(app, tx, waiting.into_run(), &progress);
+            Backend::Thread(done, None)
         }
-        false => Backend::Waiting(Box::new(waiting)),
+        Ready::NotYet => Backend::Waiting(Box::new(waiting)),
+        Ready::Never => return Err(document_or_plugin_changed(&who)),
     };
     Ok(push(app, Started { who, plugin, command: "plugin.run".into(), params, progress, backend }))
 }
 
-/// Runs `run` on a thread of its own, which reports to `shown` and stops at its Cancel → what the
-/// thread hands back.
-fn spawn(app: &VectorcraftApp, run: FilterRun, shown: &Arc<Progress>) -> Receiver<Done> {
-    let (tx, done) = channel();
+/// Runs `run` on a thread of its own, which reports to `shown`, stops at its Cancel and sends its
+/// result to `tx`.
+fn spawn(app: &VectorcraftApp, tx: Sender<Done>, run: FilterRun, shown: &Arc<Progress>) {
     let reporting = Arc::clone(shown);
     let job = move || {
         let output = vectorcraft_engine::guard::catch_panic(|| progress::scope(&reporting, || run.run()))
@@ -354,7 +358,6 @@ fn spawn(app: &VectorcraftApp, run: FilterRun, shown: &Arc<Progress>) -> Receive
         let _ = tx.send((run, output));
     };
     app.host.jobs().spawn("vectorcraft-plugin", Box::new(job));
-    done
 }
 
 /// The quoted name of `run`'s filter, and command params `p` that apply its output.
@@ -423,7 +426,9 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     // Bad parameters fail first; then the edit in progress is its own undo step, so the run applies
     // as one of its own, given the document with that edit.
     let run = FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?;
-    let run = match app.session.settle_for_plugin_run().map_err(|e| e.to_string())? {
+    let settled = app.session.settle_for_plugin_run().map_err(|e| e.to_string())?;
+    app.session.finish_fonts().map_err(|e| e.to_string())?;
+    let run = match settled || !run.current(&app.session) {
         true => FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?,
         false => run,
     };
@@ -574,8 +579,8 @@ enum Ended {
 /// thread is not in the document yet, so the run waits for that too.
 fn poll_waiting(app: &mut VectorcraftApp, i: usize) -> Option<Ended> {
     let held = crate::canvas::press_in_progress(app) || app.session.tool_waiting();
-    let r = app.plugin_runs.running.get(i)?;
-    let Backend::Waiting(waiting) = &r.backend else { return None };
+    let r = app.plugin_runs.running.get_mut(i)?;
+    let Backend::Waiting(waiting) = &mut r.backend else { return None };
     if r.progress.cancelled() {
         return Some(Ended::Waiting(Some(EngineError::Cancelled.to_string())));
     }
@@ -585,17 +590,17 @@ fn poll_waiting(app: &mut VectorcraftApp, i: usize) -> Option<Ended> {
     if held {
         return None;
     }
-    let prepared = match app.session.try_finish_fonts() {
-        Ok(false) => return None,
-        Ok(true) => waiting.prepare(&mut app.session),
-        Err(e) => Err(e),
-    };
-    let run = match prepared {
-        Ok(run) => run,
+    match waiting.prepare(&mut app.session) {
+        Ok(Ready::NotYet) => return None,
+        Ok(Ready::Never) => return Some(Ended::Waiting(None)),
         Err(e) => return Some(Ended::Waiting(Some(e.to_string()))),
-    };
-    let done = spawn(app, run, &r.progress);
-    app.plugin_runs.running.get_mut(i)?.backend = Backend::Thread(done, None);
+        Ok(Ready::Now) => {}
+    }
+    r.params = named("plugin.run", waiting.run(), std::mem::take(&mut r.params)).1;
+    let (tx, done) = channel();
+    let Backend::Waiting(waiting) = std::mem::replace(&mut r.backend, Backend::Thread(done, None)) else { return None };
+    let progress = Arc::clone(&r.progress);
+    spawn(app, tx, waiting.into_run(), &progress);
     None
 }
 

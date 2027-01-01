@@ -90,7 +90,7 @@ pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 pub(crate) use mapped_art::GeometryLimit;
 use mapped_art::GivenSymbols;
 pub(crate) use mapped_art::MappedArt;
-pub use waiting::WaitingRun;
+pub use waiting::{Ready, WaitingRun};
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {

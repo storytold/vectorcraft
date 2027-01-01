@@ -14,7 +14,7 @@ use vectorcraft_doc::{
     Document, FILE_FONT_MIME, FileFont, FileFonts, GraphDesign, ImageBlob, Node, NodeId, NodeKind, OpacityMask, Symbol, TextKind, TextObject,
     WrapShape,
 };
-use vectorcraft_engine::cmd::plugin::{FilterRun, WaitingRun};
+use vectorcraft_engine::cmd::plugin::{Ready, WaitingRun};
 use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
@@ -1579,9 +1579,11 @@ fn a_script_reads_the_selected_word_after_it_flows_to_the_next_frame() {
 }
 
 /// Installs the test filter `id`, which is given type and returns its input unchanged.
-fn install_type_filter(s: &mut Session, id: &str) {
+fn install_type_filter(s: &mut Session, id: &str, scope: &str) {
     use vectorcraft_plugins::wat as tpl;
-    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"]}}"#);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"{scope}"}}"#
+    );
     let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
     s.allow_plugin_grants_from_requests();
     s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"]})).unwrap();
@@ -1594,11 +1596,12 @@ fn install_type_filter(s: &mut Session, id: &str) {
 fn a_filter_that_waits_is_given_the_frame_it_was_asked_for_on() {
     let _serial = serial();
     const FILTER: &str = "test.engine.relayout.frame";
-    for (family, all_characters) in [("Relayout Filter Caret Sans", false), ("Relayout Filter Range Sans", true)] {
+    let cases: [(&str, bool); _] = [("Relayout Filter Caret Sans", false), ("Relayout Filter Range Sans", true)];
+    for (family, all_characters) in cases {
         let mut s = Session::new();
         s.prefs.placeholder_text = false;
         s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-        install_type_filter(&mut s, FILTER);
+        install_type_filter(&mut s, FILTER, "selection");
         let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60}});
         let a = id_of(&s.execute("text.create", &p).unwrap());
         let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
@@ -1609,14 +1612,14 @@ fn a_filter_that_waits_is_given_the_frame_it_was_asked_for_on() {
         let start = if all_characters { 0 } else { end };
         s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": end}));
         let asked = json!({"id": FILTER});
-        let waiting = WaitingRun::new(&s, FilterRun::prepare(&s, &asked).unwrap(), asked).unwrap();
+        let mut waiting = WaitingRun::new(&s, asked).unwrap();
 
         install(&mut Session::new(), family);
-        assert!(s.try_finish_fonts().unwrap());
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{family}");
         let selected = if all_characters { vec![] } else { vec![NodeId(c)] };
         assert_eq!(s.doc().unwrap().selection.objects, selected, "{family}");
         assert!(waiting.current(&s), "{family}: the new layout's selection counts as another one");
-        let run = waiting.prepare(&mut s).unwrap();
+        let run = waiting.into_run();
         assert!(run.current(&s));
         assert_eq!(run.inputs(), [NodeId(b)], "{family}");
         assert!(vectorcraft_plugins::registry::remove(FILTER));
@@ -1631,22 +1634,104 @@ fn a_filter_asked_for_while_typing_is_given_the_typing() {
     const FILTER: &str = "test.engine.relayout.typing";
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    install_type_filter(&mut s, FILTER);
+    install_type_filter(&mut s, FILTER, "selection");
     let id = point_type(&mut s, 40.0, FAMILY);
     let steps = s.doc().unwrap().history.undo.len();
     s.begin_interaction("Typing").unwrap();
     s.preview("text.setText", &json!({"id": id, "text": "Wider words"})).unwrap();
     let asked = json!({"id": FILTER, "ids": [id]});
-    let waiting = WaitingRun::new(&s, FilterRun::prepare(&s, &asked).unwrap(), asked).unwrap();
+    let mut waiting = WaitingRun::new(&s, asked).unwrap();
 
     install(&mut Session::new(), FAMILY);
-    assert!(s.try_finish_fonts().unwrap());
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now);
     assert!(!s.in_interaction() && measured_now(&text(&s, id)));
-    let run = waiting.into_run(&mut s).unwrap();
-    assert!(run.current(&s), "the run is of the document before the typing was kept");
+    let run = waiting.into_run();
+    assert!(run.current(&s));
     let given = String::from_utf8(run.run().unwrap()).unwrap();
     assert!(given.contains("Wider words"), "{given}");
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+}
+
+/// A filter on a selected graph takes the art drawn in the fonts now. A run asking for art that
+/// no longer exists cannot start.
+#[test]
+fn a_waiting_filter_on_a_graph_takes_its_redrawn_art() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Filter Graph Sans";
+    const FILTER: &str = "test.engine.relayout.graph";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    install_type_filter(&mut s, FILTER, "selection");
+    let tag = point_type(&mut s, 40.0, FAMILY);
+    // Type sets the design frame. The fitted text's link to its path makes the redrawn mark use new IDs.
+    let path = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 45, "width": 80, "height": 20})).unwrap());
+    let caption = id_of(&s.execute("text.create", &json!({"x": 10, "y": 55, "text": "Tag", "font": "Inter"})).unwrap());
+    let fitted = id_of(&s.execute("type.fitTextToPath", &json!({"id": caption, "path": path})).unwrap());
+    s.execute("select.set", &json!({"ids": [tag, fitted]})).unwrap();
+
+    s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let rows: [[u32; 1]; _] = [[3], [5]];
+    let graph = json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 200, "series": ["A"], "rows": rows});
+    let id = id_of(&s.execute("graph.create", &graph).unwrap());
+    s.execute("graph.column", &json!({"id": id, "design": "Tag", "columnType": "uniform"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let mut selected = WaitingRun::new(&s, json!({"id": FILTER})).unwrap();
+    let before = selected.run().inputs().to_vec();
+    assert!(!before.is_empty());
+    let ids = before.iter().map(|id| id.0).collect::<Vec<_>>();
+    let mut explicit = WaitingRun::new(&s, json!({"id": FILTER, "ids": ids})).unwrap();
+
+    install(&mut Session::new(), FAMILY);
+    assert!(s.try_finish_fonts().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    assert!(before.iter().any(|id| doc.node(*id).is_none()), "the graph uses new art IDs");
+    assert_eq!(selected.prepare(&mut s).unwrap(), Ready::Now);
+    let inputs = selected.run().inputs();
+    assert_eq!(inputs.len(), before.len());
+    assert!(inputs.iter().all(|id| s.doc().unwrap().doc.node(*id).is_some()));
+    assert_eq!(explicit.prepare(&mut s).unwrap(), Ready::Never);
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+}
+
+/// A scoped filter cannot start if layout moves its Type tool caret onto another layer.
+#[test]
+fn a_waiting_filter_stops_when_the_caret_moves_to_another_layer() {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Filter Layer Sans";
+    const FILTER: &str = "test.engine.relayout.layer";
+    let mut s = Session::new();
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    install_type_filter(&mut s, FILTER, "activeLayer");
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    s.execute("layer.new", &json!({"name": "Last frame", "top": true})).unwrap();
+    point_type(&mut s, 150.0, "Inter");
+    let p = json!({"x": 300, "y": 200, "text": "", "area": {"width": 150, "height": 400}});
+    let c = id_of(&s.execute("text.create", &p).unwrap());
+    let last_layer = s.doc().unwrap().current_layer();
+    s.execute("text.thread.add", &json!({"from": b, "to": c})).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    assert_ne!(s.doc().unwrap().current_layer(), last_layer);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let end = text(&s, b).plain_text().len();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": end, "end": end}));
+    let asked = json!({"id": FILTER});
+    let mut waiting = WaitingRun::new(&s, asked.clone()).unwrap();
+    assert!(waiting.run().has_scoped_input());
+    assert!(waiting.current(&s));
+
+    install(&mut Session::new(), FAMILY);
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Never);
+    assert_eq!(s.tool_options()["editing"], c);
+    assert_eq!(s.doc().unwrap().current_layer(), last_layer);
+    let on_new_layer = FilterRun::prepare(&s, &asked).unwrap();
+    assert!(on_new_layer.inputs().len() >= waiting.run().inputs().len());
     assert!(vectorcraft_plugins::registry::remove(FILTER));
 }
 
