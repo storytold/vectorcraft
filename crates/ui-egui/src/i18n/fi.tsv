@@ -3031,7 +3031,7 @@ page-box	Trim	Leikattu koko
 	Images: link to the file instead of only embedding it.	Kuvat: linkitä tiedostoon sen sijaan, että se vain upotetaan.
 	VectorCraft documents: one locked object, updated when the file changes.	VectorCraft-asiakirjat: yksi lukittu objekti, joka päivittyy tiedoston muuttuessa.
 	Alignment:	Tasaus:
-	Applies now, and again when the linked file is relinked or updated.	Otetaan käyttöön nyt ja aina, kun linkitetty tiedosto linkitetään uudelleen tai päivitetään.
+	Applies when the linked file is relinked or updated.	Koskee tilannetta, jossa linkitetty tiedosto linkitetään uudelleen tai päivitetään.
 	Bounds (Fill Proportionally)	Rajat (täytä suhteellisesti)
 	Bounds (Fit Proportionally)	Rajat (sovita suhteellisesti)
 	File Dimensions	Tiedoston mitat

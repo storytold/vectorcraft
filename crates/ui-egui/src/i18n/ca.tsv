@@ -323,7 +323,7 @@ antiAlias	Sharp	Nítid
 	Appearance panel	Panell Aparença
 	Applied Filters	Filtres aplicats
 	Applies the next time VectorCraft starts.	S’aplica la propera vegada que s’iniciï VectorCraft.
-	Applies now, and again when the linked file is relinked or updated.	S’aplica ara, i també quan el fitxer enllaçat es torna a enllaçar o s’actualitza.
+	Applies when the linked file is relinked or updated.	S’aplica quan el fitxer enllaçat es torna a enllaçar o s’actualitza.
 	Apply	Aplica
 	Apply Brush	Aplica el pinzell
 	Apply Bullets	Aplica les vinyetes

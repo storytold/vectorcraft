@@ -6139,7 +6139,7 @@ page-box	Trim	საბოლოო ზომა
 	Images: link to the file instead of only embedding it.	გამოსახულებები: ფაილის ბმული მხოლოდ ჩაშენების ნაცვლად.
 	VectorCraft documents: one locked object, updated when the file changes.	VectorCraft-ის დოკუმენტები: ერთი ჩაკეტილი ობიექტი, რომელიც ფაილის ცვლილებისას ახლდება.
 	Alignment:	სწორება:
-	Applies now, and again when the linked file is relinked or updated.	მოქმედებს ახლა და მაშინაც, როცა დაკავშირებული ფაილი ხელახლა უკავშირდება ან ახლდება.
+	Applies when the linked file is relinked or updated.	მოქმედებს, როცა დაკავშირებული ფაილი ხელახლა უკავშირდება ან ახლდება.
 	Bounds (Fill Proportionally)	საზღვრები (პროპორციული შევსება)
 	Bounds (Fit Proportionally)	საზღვრები (პროპორციული მორგება)
 	File Dimensions	ფაილის ზომები

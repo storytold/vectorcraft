@@ -852,7 +852,7 @@
 	Appearance of Black	ຮູບແບບການສະແດງສີດຳ
 	Appearance panel	ແຜງຮູບຮ່າງລັກສະນະ
 	Applies the next time VectorCraft starts.	ຈະມີຜົນໃນຄັ້ງຕໍ່ໄປທີ່ VectorCraft ເລີ່ມເຮັດວຽກ.
-	Applies now, and again when the linked file is relinked or updated.	ມີຜົນດຽວນີ້ ແລະ ເມື່ອໄຟລ໌ທີ່ເຊື່ອມໂຍງຖືກເຊື່ອມຕໍ່ໃໝ່ ຫຼື ອັບເດດ.
+	Applies when the linked file is relinked or updated.	ມີຜົນເມື່ອໄຟລ໌ທີ່ເຊື່ອມໂຍງຖືກເຊື່ອມຕໍ່ໃໝ່ ຫຼື ອັບເດດ.
 	Apply Brush	ນຳໃຊ້ແປງ
 	Apply Character Style	ນຳໃຊ້ຮູບແບບຕົວອັກສອນ
 	Apply Effect	ນຳໃຊ້ເອັບເຟັກ

@@ -223,7 +223,7 @@ font-technology	Variable	Variables
 	Appearance of Black	Aspect du noir
 	Appearance Panel	Panneau Aspect
 	Appearance panel	Panneau Aspect
-	Applies now, and again when the linked file is relinked or updated.	S’applique maintenant, puis lorsque le fichier lié est de nouveau lié ou mis à jour.
+	Applies when the linked file is relinked or updated.	S’applique lorsque le fichier lié est de nouveau lié ou mis à jour.
 	Applies the next time VectorCraft starts.	S’applique au prochain démarrage de VectorCraft.
 	Apply	Appliquer
 	Apply Brush	Appliquer la forme

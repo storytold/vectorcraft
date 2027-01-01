@@ -1818,7 +1818,7 @@ theme	Appearance	المظهر
 @msg	Application.printerList needs an open document	يتطلب Application.printerList مستندًا مفتوحًا
 file-filter	Applications	التطبيقات
 	Applies the next time VectorCraft starts.	يُطبَّق في المرة التالية التي يبدأ فيها VectorCraft.
-	Applies now, and again when the linked file is relinked or updated.	يُطبَّق الآن، وكذلك عند إعادة ربط الملف المرتبط أو تحديثه.
+	Applies when the linked file is relinked or updated.	يُطبَّق عند إعادة ربط الملف المرتبط أو تحديثه.
 	Apply	تطبيق
 	Apply a saved preset first	طبّق إعدادًا مسبقًا محفوظًا أولًا
 	Apply Alternate	تطبيق البديل

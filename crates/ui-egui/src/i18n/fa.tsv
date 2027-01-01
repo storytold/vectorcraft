@@ -452,7 +452,7 @@ theme	Appearance	ظاهر
 file-filter	Applications	برنامه‌ها
 	Applied Filters	پالایه‌های اعمال‌شده
 	Applies the next time VectorCraft starts.	دفعهٔ بعد که VectorCraft شروع شود اعمال می‌شود.
-	Applies now, and again when the linked file is relinked or updated.	اکنون و نیز وقتی فایل پیوندشده دوباره پیوند یا به‌روزرسانی شود اعمال می‌شود.
+	Applies when the linked file is relinked or updated.	وقتی فایل پیوندشده دوباره پیوند یا به‌روزرسانی شود اعمال می‌شود.
 	Apply	اعمال
 	Apply Brush	اعمال قلم‌مو
 	Apply Bullets	اعمال نشانه‌های فهرست

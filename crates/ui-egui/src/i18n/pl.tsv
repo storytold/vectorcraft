@@ -3000,7 +3000,7 @@ page-box	Trim	Format netto
 	Images: link to the file instead of only embedding it.	Obrazy: połącz z plikiem zamiast tylko go osadzać.
 	VectorCraft documents: one locked object, updated when the file changes.	Dokumenty VectorCraft: jeden zablokowany obiekt, aktualizowany przy zmianie pliku.
 	Alignment:	Wyrównanie:
-	Applies now, and again when the linked file is relinked or updated.	Ma zastosowanie teraz oraz gdy połączony plik zostanie ponownie połączony lub zaktualizowany.
+	Applies when the linked file is relinked or updated.	Ma zastosowanie, gdy połączony plik zostanie ponownie połączony lub zaktualizowany.
 	Bounds (Fill Proportionally)	Granice (wypełnij proporcjonalnie)
 	Bounds (Fit Proportionally)	Granice (dopasuj proporcjonalnie)
 	File Dimensions	Wymiary pliku

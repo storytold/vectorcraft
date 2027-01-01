@@ -207,7 +207,7 @@ font-technology	Variable	Değişken
 	Appearance of Black	Siyahın Görünümü
 	Appearance Panel	Görünüm Paneli
 	Appearance panel	Görünüm paneli
-	Applies now, and again when the linked file is relinked or updated.	Şimdi ve bağlantılı dosya yeniden bağlandığında veya güncellendiğinde geçerlidir.
+	Applies when the linked file is relinked or updated.	Bağlantılı dosya yeniden bağlandığında veya güncellendiğinde geçerlidir.
 	Applies the next time VectorCraft starts.	VectorCraft'ın bir sonraki başlatılışında uygulanır.
 	Apply	Uygula
 	Apply Brush	Fırça Uygula

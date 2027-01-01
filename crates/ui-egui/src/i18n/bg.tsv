@@ -208,7 +208,7 @@ font-technology	Variable	Променливи
 	Appearance of Black	Външен вид на черното
 	Appearance Panel	Панел „Външен вид“
 	Appearance panel	Панел „Външен вид“
-	Applies now, and again when the linked file is relinked or updated.	Прилага се сега, както и когато свързаният файл бъде пресвързан или актуализиран.
+	Applies when the linked file is relinked or updated.	Прилага се, когато свързаният файл бъде пресвързан или актуализиран.
 	Applies the next time VectorCraft starts.	Прилага се при следващото стартиране на VectorCraft.
 	Apply	Прилагане
 	Apply Brush	Прилагане на четка

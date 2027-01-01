@@ -5733,7 +5733,7 @@ page-box	Trim	Færdigt format
 	Images: link to the file instead of only embedding it.	Billeder: link til filen i stedet for kun at indlejre den.
 	VectorCraft documents: one locked object, updated when the file changes.	VectorCraft-dokumenter: ét låst objekt, som opdateres, når filen ændres.
 	Alignment:	Justering:
-	Applies now, and again when the linked file is relinked or updated.	Anvendes nu, og når linket til filen genoprettes eller filen opdateres.
+	Applies when the linked file is relinked or updated.	Anvendes, når linket til filen genoprettes eller filen opdateres.
 	Bounds (Fill Proportionally)	Grænser (udfyld proportionalt)
 	Bounds (Fit Proportionally)	Grænser (tilpas proportionalt)
 	File Dimensions	Fildimensioner

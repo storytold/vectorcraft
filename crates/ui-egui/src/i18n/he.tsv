@@ -1881,7 +1881,7 @@ theme	Appearance	מראה
 file-filter	Applications	יישומים
 	Applied Filters	מסננים שהוחלו
 	Applies the next time VectorCraft starts.	יחול בפעם הבאה ש-VectorCraft תופעל.
-	Applies now, and again when the linked file is relinked or updated.	חל עכשיו, וגם כאשר הקובץ המקושר מקושר מחדש או מתעדכן.
+	Applies when the linked file is relinked or updated.	חל כאשר הקובץ המקושר מקושר מחדש או מתעדכן.
 	Apply	החלה
 	Apply a saved preset first	יש להחיל תחילה ערכה קבועה מראש שמורה
 	Apply Alternate	החלת חלופה

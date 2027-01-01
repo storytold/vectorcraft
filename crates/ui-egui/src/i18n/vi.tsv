@@ -242,7 +242,7 @@ font-technology	Variable	Biến thiên
 	Appearance Panel	Bảng Diện mạo
 	Appearance panel	Bảng diện mạo
 	Applies the next time VectorCraft starts.	Áp dụng vào lần tiếp theo VectorCraft khởi động.
-	Applies now, and again when the linked file is relinked or updated.	Áp dụng ngay bây giờ và khi tệp liên kết được liên kết lại hoặc cập nhật.
+	Applies when the linked file is relinked or updated.	Áp dụng khi tệp liên kết được liên kết lại hoặc cập nhật.
 	Apply	Áp dụng
 	Apply Brush	Áp dụng cọ
 	Apply Character Style	Áp dụng kiểu ký tự

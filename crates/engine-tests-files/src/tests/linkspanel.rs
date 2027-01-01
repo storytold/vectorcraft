@@ -821,6 +821,7 @@ fn placement_options_on_a_rotated_image() {
     assert_eq!(b, [o(before.x0), o(before.y0), o(before.x0 + 600.0), o(before.y0 + 300.0)]);
     let i = run(&mut s, "links.info", json!({"id": id.0}));
     assert!(close(i["rotation"].as_f64().unwrap(), 0.0), "{i}");
+    assert!(close(box_angle(&s, id), 0.0), "the selection box is upright too: {}", box_angle(&s, id));
 
     let (mut s, id, _d) = squeezed("apply-rotated-fit");
     run(&mut s, "object.rotate", json!({"angle": 30}));
@@ -829,6 +830,43 @@ fn placement_options_on_a_rotated_image() {
     assert!(close(i["rotation"].as_f64().unwrap(), 30.0), "{i}");
     let [sx, sy] = scale_of(&mut s, id);
     assert!(close(sx, 50.0) && close(sy, 50.0), "{sx} {sy}");
+    assert!(close(box_angle(&s, id), 30.0), "the selection box stays turned with it: {}", box_angle(&s, id));
+}
+
+/// The angle of the selection box of object `id` of `s`.
+fn box_angle(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().doc.node(id).unwrap().bbox_angle
+}
+
+/// An update and a relink that put a rotated image upright turn its selection box with it, and the clip group a file's
+/// clipping path draws it through.
+#[test]
+fn a_file_read_at_file_dimensions_turns_the_selection_box() {
+    let (mut s, id, d) = squeezed("update-rotated");
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    s.edit("t", |d, _| {
+        if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+            im.placement.preserve = vectorcraft_doc::links::Preserve::FileDimensions;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(close(box_angle(&s, id), 30.0));
+    write(&d.file("photo.png"), &png(300, 300, BLUE));
+    run(&mut s, "links.update", json!({}));
+    assert!(close(box_angle(&s, id), 0.0), "{}", box_angle(&s, id));
+
+    let dir = Folder::new("rotated-dcs");
+    write(&dir.file("pic.eps"), &dcs_file());
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": dir.file("pic.eps"), "at": [200, 150]}))["ids"][0].clone();
+    let id = placed_image(&s, &placed);
+    let group = clip_group_of(&s, id);
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    assert!(close(box_angle(&s, group), 30.0));
+    apply(&mut s, id, json!({"preserve": "fileDimensions"}));
+    assert!(close(box_angle(&s, id), 0.0) && close(box_angle(&s, group), 0.0), "{} {}", box_angle(&s, id), box_angle(&s, group));
 }
 
 /// Bounds and Transforms move nothing: the file is the one shown, in the same bounds at the same
@@ -910,6 +948,7 @@ fn file_dimensions_waits_for_a_missing_file() {
     let xf = image(&s, id).xf;
     let (r, b) = apply(&mut s, id, json!({"preserve": "fileDimensions"}));
     assert_eq!((b, r["applied"].clone(), r["previewing"].clone()), ([164.0, 114.0, 236.0, 186.0], json!([]), json!([id.0])), "{r}");
+    assert_eq!(r["warning"], "File Dimensions needs the linked file. Relink or update it first.");
     assert_eq!(image(&s, id).xf, xf, "exactly where it was");
     assert_eq!(image(&s, id).placement.preserve.id(), "fileDimensions", "but the option is set");
     let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
@@ -933,6 +972,7 @@ fn an_embedded_image_keeps_its_place() {
     let before = corners(bounds(&s, id));
     let (r, b) = apply(&mut s, id, json!({"preserve": "fit"}));
     assert_eq!((b, r["applied"].clone(), r["embedded"].clone()), (before, json!([]), json!([id.0])));
+    assert_eq!(r["warning"], "Embedded images only keep their Placement Options for when they are relinked.");
     assert_eq!(image(&s, id).placement.preserve, vectorcraft_doc::links::Preserve::Fit);
 }
 
@@ -1704,4 +1744,48 @@ fn a_relink_lets_a_placed_document_in_a_symbol_out_of_a_clip_turned_off() {
     assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 1);
     run(&mut s, "links.relink", json!({"ids": [inner.0], "path": path}));
     assert_eq!(symbol_clips(&s, "Clipped", inner).len(), 0);
+}
+
+/// Turning Clip off also lets art out of its clip group once the two were sheared, in the layers and in a symbol. A
+/// shape that is no slanted rectangle is the user's.
+#[test]
+fn clip_off_lets_go_of_a_sheared_clip() {
+    for nested in [false, true] {
+        let (mut s, id, d) = squeezed("sheared-clip-off");
+        write(&d.file("wide.png"), &png(900, 300, BLUE));
+        apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+        let group = clip_group_of(&s, id);
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        run(&mut s, "object.shear", json!({"angle": 20}));
+        assert_eq!((clips_around(&s, id).1, clips_around(&s, id).2), (true, 1));
+        if nested {
+            run(&mut s, "symbol.new", json!({"name": "Sheared", "ids": [group.0]}));
+            let inner = linked_in_symbol(&s);
+            run(&mut s, "links.placementOptions", json!({"ids": [inner.0], "clip": false}));
+            run(&mut s, "links.relink", json!({"ids": [inner.0], "path": d.file("wide.png")}));
+            assert_eq!(symbol_clips(&s, "Sheared", inner).len(), 0);
+        } else {
+            let (r, _) = apply(&mut s, id, json!({"clip": false}));
+            assert_eq!(r["applied"], json!([id.0]));
+            let doc = &s.doc().unwrap().doc;
+            assert!(matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Layer { .. }), "unclipped");
+        }
+    }
+    let (mut s, id, _d) = squeezed("reshaped-clip-off");
+    apply(&mut s, id, json!({"preserve": "fill", "clip": true}));
+    let clip = {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(clip_group_of(&s, id)).unwrap().clipping_path().unwrap().id
+    };
+    s.edit("t", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(clip).unwrap().kind {
+            let a = &mut path.subpaths[0].anchors[0];
+            let to = a.p + craft_geom::Vec2::new(10.0, 15.0);
+            (a.p, a.h_in, a.h_out) = (to, to, to);
+        }
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, id, json!({"clip": false}));
+    assert_eq!(clips_around(&s, id).2, 1, "the user's shape stays");
 }

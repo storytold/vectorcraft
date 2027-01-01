@@ -305,7 +305,7 @@ font-technology	Variable	Változó
 	Appearance panel	Megjelenés panel
 	Appearance Panel	Megjelenés panel
 	Applies the next time VectorCraft starts.	A VectorCraft következő indításakor lép életbe.
-	Applies now, and again when the linked file is relinked or updated.	Most, valamint a csatolt fájl újracsatolásakor vagy frissítésekor is érvényes.
+	Applies when the linked file is relinked or updated.	A csatolt fájl újracsatolásakor vagy frissítésekor érvényes.
 	Apply	Alkalmaz
 	Apply Brush	Ecset alkalmazása
 	Apply Character Style	Karakterstílus alkalmazása

@@ -398,7 +398,7 @@ antiAlias	Sharp	கூர்மையான
 	Appearance Panel	தோற்றப் பலகம்
 	Applied Filters	பயன்படுத்திய வடிகட்டிகள்
 	Applies the next time VectorCraft starts.	VectorCraft அடுத்த முறை தொடங்கும்போது பொருந்தும்.
-	Applies now, and again when the linked file is relinked or updated.	இப்போதும், இணைக்கப்பட்ட கோப்பு மீண்டும் இணைக்கப்படும்போது அல்லது புதுப்பிக்கப்படும்போதும் பொருந்தும்.
+	Applies when the linked file is relinked or updated.	இணைக்கப்பட்ட கோப்பு மீண்டும் இணைக்கப்படும்போது அல்லது புதுப்பிக்கப்படும்போது பொருந்தும்.
 	Apply	பயன்படுத்து
 	Apply {name}	“{name}” பாணியைப் பயன்படுத்து
 	Apply as Filter	வடிகட்டியாகப் பயன்படுத்து

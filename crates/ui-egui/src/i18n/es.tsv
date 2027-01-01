@@ -222,7 +222,7 @@ font-technology	Variable	Variables
 	Appearance of Black	Apariencia del negro
 	Appearance Panel	Panel Apariencia
 	Appearance panel	Panel Apariencia
-	Applies now, and again when the linked file is relinked or updated.	Se aplica ahora y también al volver a vincular o actualizar el archivo vinculado.
+	Applies when the linked file is relinked or updated.	Se aplica al volver a vincular o actualizar el archivo vinculado.
 	Applies the next time VectorCraft starts.	Se aplica la próxima vez que se inicie VectorCraft.
 	Apply	Aplicar
 	Apply Brush	Aplicar pincel

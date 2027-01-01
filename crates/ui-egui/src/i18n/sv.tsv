@@ -210,7 +210,7 @@ font-technology	Variable	Variabla
 	Appearance of Black	Utseende för svart
 	Appearance Panel	Utseendepanel
 	Appearance panel	Utseendepanelen
-	Applies now, and again when the linked file is relinked or updated.	Gäller nu, och när den länkade filen länkas om eller uppdateras.
+	Applies when the linked file is relinked or updated.	Gäller när den länkade filen länkas om eller uppdateras.
 	Applies the next time VectorCraft starts.	Gäller nästa gång VectorCraft startas.
 	Apply	Använd
 	Apply Brush	Använd pensel

@@ -427,4 +427,33 @@ mod tests {
             assert!(app.session.close_document(0));
         }
     }
+
+    /// OK says in the status bar when File Dimensions waits for a file, and that an embedded image only keeps the
+    /// options.
+    #[test]
+    fn ok_says_what_waits_for_a_file() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-waits");
+        let path = dir.join("photo.png");
+        let image = Image::from_raw(600, 300, ChannelLayout::Rgba, SampleType::U8, vec![255; 720_000]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        // The linked one last: its file goes.
+        for link in [false, true] {
+            app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+            let id = app.run("file.place", json!({"path": path, "at": [400, 300], "link": link})).unwrap()["ids"][0].clone();
+            if link {
+                let saved = dir.join("card.vectorcraft");
+                app.run("document.save", json!({"path": saved})).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                app.run("document.open", json!({"path": saved})).unwrap();
+            }
+            open(&mut app, &json!({"ids": [id]})).unwrap();
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "fileDimensions"}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(crate::dialogs::tests::confirm(&mut app));
+            let want = if link { "File Dimensions needs the linked file" } else { "Embedded images only keep their Placement Options" };
+            let shown = app.status_parts();
+            assert!(shown.iter().any(|part| part.contains(want)), "link {link}: {shown:?}");
+        }
+    }
 }
