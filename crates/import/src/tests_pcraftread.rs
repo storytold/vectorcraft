@@ -148,7 +148,11 @@ fn the_image_carries_the_rgb_profile_the_document_names() {
 
     let tagged = craft_image_codecs::decode(&green()).unwrap().with_icc(Some(own.clone()));
     let tagged = craft_image_codecs::encode(&tagged, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let (_, profile) = super::ppi::png_chunks(&tagged).find(|(kind, _)| *kind == b"iCCP").unwrap();
+    let mut bad_crc = png_with(&green(), &[(b"iCCP", profile)]);
+    bad_crc[33 + 8 + profile.len()] ^= 1;
     assert!(read(full(tagged), &wide).3.as_ref() == Some(&own), "its own profile");
+    assert_eq!(read(full(bad_crc), &wide).3.as_ref(), Some(&wide), "a profile chunk with a wrong checksum");
 
     // An sRGB image that its Exif data turns by 180 degrees, so that the image stored has other chunks.
     let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0";

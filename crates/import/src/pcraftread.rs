@@ -20,7 +20,7 @@ use craft_doc::{Limits, Masks, PcraftBundle, PcraftLayers, RenditionKind, Sample
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space};
+use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space, png_embeds_profile};
 use vectorcraft_doc::source::{Chunks, Source, need_memory};
 
 use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, png_with_clip, raster_image};
@@ -197,7 +197,7 @@ fn tagged(img: RasterImage, png: &[u8], bundle: &PcraftBundle<'_>, canvas: &Canv
 
 /// Does PNG `png` say what space its colors are in, with an ICC profile or as a standard space?
 fn tells_its_colors(png: &[u8]) -> bool {
-    super::ppi::png_chunks(png).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"iCCP") || named_rgb_space(png).is_some()
+    png_embeds_profile(png) || named_rgb_space(png).is_some()
 }
 
 /// Does PNG `png` say without an ICC profile that its numbers are sRGB?

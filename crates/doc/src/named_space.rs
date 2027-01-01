@@ -41,8 +41,11 @@ const TOLERANCE: u32 = 100;
 /// A PNG names it in a chunk before its pixels: `cICP`, or else `sRGB`, or else `gAMA` and `cHRM`
 /// (<https://www.w3.org/TR/png-3/#4Concepts.ColourSpaces>). These two name sRGB when they hold its gamma
 /// and its chromaticities, and nothing with other numbers or beside an `iCCP` chunk. A `cICP` chunk that
-/// leaves the primaries or the transfer function unspecified counts as missing. So does a chunk with a
-/// wrong checksum, as in the decoder. The `eXIf` chunk is not read.
+/// leaves the primaries or the transfer function unspecified counts as missing. So do an invalid `cICP`
+/// chunk and a chunk with a wrong checksum. The `eXIf` chunk is not read.
+///
+/// The function looks for an ICC profile only in a PNG with `gAMA` and `cHRM` chunks. A caller that has to
+/// know whether the file embeds one checks that itself.
 ///
 /// The other files name sRGB with a ColorSpace tag of 1 in their EXIF data, which is the first EXIF block
 /// of a JPEG or a WebP, and the Exif directory of the image a TIFF is shown as. Another value, such as
@@ -59,11 +62,18 @@ pub fn named_rgb_space(bytes: &[u8]) -> Option<NamedSpace> {
     (color_space == Some(EXIF_COLOR_SPACE_SRGB)).then_some(NamedSpace::Srgb)
 }
 
+/// Whether `png` has an `iCCP` chunk with a valid checksum before its pixels.
+pub fn png_embeds_profile(png: &[u8]) -> bool {
+    png_blocks(png, b"iCCP", b"IDAT").next().is_some()
+}
+
 /// [`named_rgb_space`] for the PNG `png`.
 fn png_rgb_space(png: &[u8]) -> Option<NamedSpace> {
     let chunk = |name: &[u8; 4]| png.get(png_blocks(png, name, b"IDAT").next()?);
-    if let Some(code_points) = chunk(b"cICP").filter(|data| data.len() == 4 && !data[..2].contains(&UNSPECIFIED)) {
-        return Some(if code_points == SRGB_CODE_POINTS { NamedSpace::Srgb } else { NamedSpace::Other });
+    if let Some(&[primaries, transfer, 0, full_range @ (0 | 1)]) = chunk(b"cICP")
+        && ![primaries, transfer].contains(&UNSPECIFIED)
+    {
+        return Some(if [primaries, transfer, 0, full_range] == SRGB_CODE_POINTS { NamedSpace::Srgb } else { NamedSpace::Other });
     }
     if chunk(b"sRGB").is_some_and(|data| data.len() == 1) {
         return Some(NamedSpace::Srgb);
@@ -73,7 +83,7 @@ fn png_rgb_space(png: &[u8]) -> Option<NamedSpace> {
     let chromaticities = chunk(b"cHRM").filter(|data| data.len() == 32)?.as_chunks::<4>().0;
     (near(gamma, SRGB_GAMMA)
         && chromaticities.iter().copied().zip(SRGB_CHROMATICITIES).all(|(value, srgb)| near(value, srgb))
-        && chunk(b"iCCP").is_none())
+        && !png_embeds_profile(png))
     .then_some(NamedSpace::Srgb)
 }
 
@@ -184,6 +194,8 @@ mod tests {
         for (what, chunks, named) in [
             ("nothing", vec![], None),
             ("sRGB", vec![srgb.clone()], SRGB),
+            ("sRGB without an intent", vec![(b"sRGB", vec![])], None),
+            ("sRGB with two bytes", vec![(b"sRGB", vec![0, 0])], None),
             ("sRGB beside another gamma", vec![gamma(100_000), srgb.clone()], SRGB),
             ("sRGB beside a profile", vec![profile.clone(), srgb.clone()], SRGB),
             ("sRGB after the pixels", vec![pixels.clone(), srgb.clone()], None),
@@ -194,10 +206,17 @@ mod tests {
             ("unspecified primaries", vec![code_points(2, 1)], None),
             ("unspecified primaries beside sRGB", vec![code_points(2, 1), srgb.clone()], SRGB),
             ("unspecified transfer beside sRGB", vec![(b"cICP", vec![1, 2, 0, 1]), srgb.clone()], SRGB),
+            ("three code points beside sRGB", vec![(b"cICP", vec![9, 16, 0]), srgb.clone()], SRGB),
+            ("nonzero matrix coefficients beside sRGB", vec![(b"cICP", vec![9, 16, 9, 1]), srgb.clone()], SRGB),
+            ("invalid range beside sRGB", vec![code_points(9, 2), srgb.clone()], SRGB),
             ("code points after sRGB", vec![srgb, code_points(12, 1)], other),
             ("the numbers of sRGB", vec![g.clone(), c.clone()], SRGB),
             ("in the other order", vec![c.clone(), g.clone()], SRGB),
             ("rounded another way", vec![gamma(45_454), rounded], SRGB),
+            ("gamma at the limit", vec![gamma(45_555), c.clone()], SRGB),
+            ("gamma past the limit", vec![gamma(45_556), c.clone()], None),
+            ("chromaticity at the limit", vec![g.clone(), chromaticities(30_100, 6_000)], SRGB),
+            ("chromaticity past the limit", vec![g.clone(), chromaticities(30_101, 6_000)], None),
             ("no chromaticities", vec![g.clone()], None),
             ("no gamma", vec![c.clone()], None),
             ("beside a profile", vec![profile, g.clone(), c.clone()], None),
@@ -274,6 +293,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A JPEG or WebP with an incomplete EXIF segment or chunk names no space.
+    #[test]
+    fn exif_data_in_an_incomplete_segment_or_chunk_names_no_space() {
+        let block = tiff(&[(0, [COLOR_SPACE, SHORT, 1, 1])], true, false, LONG);
+        let mut jpeg = jpeg(&[&block]);
+        assert_eq!(named_rgb_space(&jpeg), SRGB);
+        assert_eq!(named_rgb_space(&jpeg[..jpeg.len() - 3]), None, "truncated APP1");
+        jpeg[22..24].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(named_rgb_space(&jpeg), None, "APP1 length of one");
+
+        let mut webp = webp(&[&block]);
+        assert_eq!(named_rgb_space(&webp), SRGB);
+        let shortened = (webp.len() - 9) as u32;
+        webp[4..8].copy_from_slice(&shortened.to_le_bytes());
+        assert_eq!(named_rgb_space(&webp), None, "RIFF ends inside EXIF");
     }
 
     /// A BigTIFF can point to its Exif directory with eight bytes.
