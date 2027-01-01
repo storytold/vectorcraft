@@ -74,12 +74,13 @@ fn package_is_written_in_the_background_as_it_is_at_once() {
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     package_dialog(&mut app, &out);
     let at_once = reply(&mut app).unwrap();
-    let want: Vec<(String, Vec<u8>)> = at_once["files"]
+    // The reply names each file with `/`, and the writer gets the path of the platform, so both are compared as paths.
+    let want: Vec<(std::path::PathBuf, Vec<u8>)> = at_once["files"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| root.join(f.as_str().unwrap()))
-        .map(|p| (p.to_string_lossy().into_owned(), std::fs::read(&p).unwrap()))
+        .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
         .collect();
     assert_eq!(want.len(), 3, "the document, its linked file and the report: {at_once}");
     let (status, detail) = (app.ui.status.clone(), confirm::open_question(&app).unwrap().1);
@@ -94,7 +95,8 @@ fn package_is_written_in_the_background_as_it_is_at_once() {
     assert!(written(&files).is_empty(), "nothing written yet");
     gate.open();
     background::wait_all(&mut app);
-    assert_eq!(*files.lock().unwrap(), want);
+    let later: Vec<(std::path::PathBuf, Vec<u8>)> = files.lock().unwrap().iter().map(|(p, bytes)| (p.into(), bytes.clone())).collect();
+    assert_eq!(later, want);
     assert_eq!(app.ui.status, status);
     let (_, later_detail, command) = confirm::open_question(&app).unwrap();
     assert_eq!((command.as_str(), later_detail), ("file.showPackage", detail));
