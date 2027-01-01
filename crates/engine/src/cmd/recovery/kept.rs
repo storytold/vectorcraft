@@ -565,7 +565,7 @@ mod tests {
         let (mut newer, _) = recovery::jobs(&mut s, &store).unwrap();
         let job = newer.remove(0);
         let copy = copies(&recovery);
-        assert_eq!(copy, [job.file.clone()], "the newer job writes over the kept copy");
+        assert_eq!(copy, [job.file.as_str()], "the newer job writes over the kept copy");
         job.write().unwrap();
         s.prefs.recovery_folder = next.to_str().unwrap().to_string();
         job.finish(&mut s);
