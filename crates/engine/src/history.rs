@@ -47,6 +47,9 @@ pub struct HistoryEntry {
     next: usize,
     /// Whether the next state was in symbol editing, even if its document has since changed.
     next_symbol_editing: bool,
+    /// Whether the step entered symbol editing and also holds an edit made after that which stays in the document
+    /// when the mode is left ([`crate::DocState::note_edit_after_entry`]). Leaving then keeps the step.
+    pub(crate) edited_after_entry: bool,
     /// The original serial of this step, preserved across Undo, Redo, and recosting.
     origin: u64,
     /// The template and name `label` was made from ([`Session::edit_named`]).
@@ -276,6 +279,7 @@ impl Clone for HistoryEntry {
             next_bytes: self.next_bytes,
             next: self.next,
             next_symbol_editing: self.next_symbol_editing,
+            edited_after_entry: self.edited_after_entry,
             origin: self.origin,
             named: self.named.clone(),
             effect: self.effect,
@@ -634,6 +638,7 @@ impl HistoryEntry {
             next_bytes,
             next: std::ptr::from_ref(next) as usize,
             next_symbol_editing: next.symbol_edit.is_some(),
+            edited_after_entry: false,
             origin: serial,
             named: None,
             effect: None,
@@ -714,6 +719,7 @@ impl HistoryEntry {
             next_bytes: costs.bytes,
             next: Arc::as_ptr(now) as usize,
             next_symbol_editing: now.symbol_edit.is_some(),
+            edited_after_entry: false,
             origin: costs.origin,
             named: None,
             effect: None,
@@ -1154,6 +1160,14 @@ impl History {
         self.rebind_seen_current(&entry.doc);
         self.undo.push(entry);
         self.seen_now = None;
+    }
+
+    /// The state that the undo step that entered symbol editing for the return now led to: the one the
+    /// next step starts from, or `now`, the document after the newest step. `None` without such a step,
+    /// or when that step also holds an edit made after entering ([`HistoryEntry::edited_after_entry`]).
+    pub(crate) fn state_after_entry(&self, now: &Arc<Document>) -> Option<Arc<Document>> {
+        let index = self.undo.iter().position(|e| self.symbol_edit_return.entered_by(e) && !e.edited_after_entry)?;
+        Some(self.undo.get(index + 1).map_or(now, |e| &e.doc).clone())
     }
 
     /// Records the state Undo left, including changes made without a step.

@@ -354,7 +354,7 @@ struct SymbolSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
-    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    /// What the thumbnails show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
