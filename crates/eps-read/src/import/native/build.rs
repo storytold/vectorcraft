@@ -1132,7 +1132,7 @@ pub(super) fn build_weighing(
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked, symbols_own_size, &mut notes).into();
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
-        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size, &mut notes).into();
+        doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, &character_scales, unlinked, symbols_own_size, &mut notes).into();
         tidy_scaled_styles(&mut doc, unlinked, &kept);
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
