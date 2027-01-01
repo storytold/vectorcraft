@@ -3737,8 +3737,8 @@ already has runs nothing, and the other model's profile stays as it is.
 
 SVG import keeps what the canvas edits live. `<pattern>` becomes a pattern swatch. A `<symbol>` with `<use>` becomes a
 symbol (named after its `data-name`, else its id) with an instance per `<use>`; a `<use>` that shows it differently
-(paint inherited from the `<use>`, a viewport that cuts the art) or that the canvas would draw otherwise (a scaled
-symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
+(paint inherited from the `<use>`, a viewport or a clip path that cuts the art or an effect in it) or that the canvas
+would draw otherwise (a scaled symbol with strokes) stays art. `feGaussianBlur`, `feDropShadow` and the usual shadow chains (offset, blur, flood or
 colour matrix, composite, merge) become Gaussian Blur, Drop Shadow, Outer Glow, Inner Glow and Feather effects; another
 filter, such as one with a primitive that cuts its result to an `x`, `y`, `width` or `height` of its own, one whose
 colour matrix multiplies partly transparent alpha by more than 1, one that moves a solid silhouette of partly transparent
