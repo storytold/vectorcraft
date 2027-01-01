@@ -2339,10 +2339,8 @@ fn presets_save(s: &mut Session, p: &Value) -> Result<Value> {
     let base = at.and_then(|i| s.prefs.web_export_presets.get(i)).map(|q| q.settings.clone()).unwrap_or_default();
     // Settings at the top level, or in `settings`.
     let mut keys = p.as_object().cloned().unwrap_or_default();
-    match keys.remove("settings") {
-        Some(Value::Object(inner)) => keys.extend(inner),
-        Some(v) if !v.is_null() && !super::is_reading_saved_step() => return Err(bad(S, "`settings` must be an object")),
-        _ => {}
+    if let Some(Value::Object(inner)) = keys.remove("settings") {
+        keys.extend(inner);
     }
     let keys = Value::Object(keys);
     let settings = s.web_settings_over(&base, &keys).map_err(|e| bad(S, e))?;

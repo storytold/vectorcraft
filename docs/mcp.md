@@ -23008,8 +23008,9 @@ name for a placed composite font"; or an error for an invalid definition as stor
 Placement does not trim composite font or character set names as `type.compositeFonts.set` does.
 
 `file.place.info` describes a file without placing it, read with the same import options as `file.place` (`page`,
-`crop`, `textAs`, `embeddedFonts`, `text`, `dxf`, `importer`, `params` and the others its params text names), and
-`image.info` reports a placed image's link, colour mode and
+`crop`, `textAs`, `embeddedFonts`, `text`, `dxf`, `importer`, `params` and the others its params text names). For an
+HP-GL plot, give it the `at`, `rect` or `replace` of the placement too: `file.place` leaves out the pages that would pass
+the canvas edge there. `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;

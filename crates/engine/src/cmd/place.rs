@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placed File Info",
             [],
             None,
-            "{path | name | dataBase64 (a file's path, or its name with its bytes), page?, crop?|cropTo?, password?, thumbnail?: px, link?: bool, text?: {…}, dxf?: {…}, importer?, params?: {…}, layers?, hiddenLayers?, layerComp?, importSlices?, textAs?, textAsDefault?, textAsDefaultForAi?, embeddedFonts?, editingData?, legacyNameEncoding? (all as file.place)} what file.place would place, without placing it → {name, format, width, height (pt at 100%), pixelWidth?, pixelHeight?, ppi?: [x, y], colorMode?: RGB|Grayscale|CMYK (raster images; opaque CMYK PSD/PSB merged images keep 8- or 16-bit inks within VectorCraft's native CMYK limit of 536,870,912 pixels (134,217,728 on the web) and allocation allowance; other CMYK composites use the RGB decoder's allocation limit), plates?: [ink names] (a DCS file), slices?: the user slices a PSD or PSB file would bring in, warnings, thumbnailBase64?: PNG of at most `thumbnail` (≤ 512) px on its longer side}",
+            "{path | name | dataBase64 (a file's path, or its name with its bytes), page?, crop?|cropTo?, password?, thumbnail?: px, link?: bool, text?: {…}, dxf?: {…}, importer?, params?: {…}, layers?, hiddenLayers?, layerComp?, importSlices?, textAs?, textAsDefault?, textAsDefaultForAi?, embeddedFonts?, editingData?, legacyNameEncoding?, replace?, at?, rect? (all as file.place)} what file.place would place, without placing it (of an HP-GL plot, every page with rect or replace: true, else the pages that fit on the canvas when it is centered on at) → {name, format, width, height (pt at 100%), pixelWidth?, pixelHeight?, ppi?: [x, y], colorMode?: RGB|Grayscale|CMYK (raster images; opaque CMYK PSD/PSB merged images keep 8- or 16-bit inks within VectorCraft's native CMYK limit of 536,870,912 pixels (134,217,728 on the web) and allocation allowance; other CMYK composites use the RGB decoder's allocation limit), plates?: [ink names] (a DCS file), slices?: the user slices a PSD or PSB file would bring in, warnings, thumbnailBase64?: PNG of at most `thumbnail` (≤ 512) px on its longer side}",
             always,
             info
         ),
@@ -318,10 +318,10 @@ fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&
 /// placement.
 fn hpgl_placed(p: &Value, board: Option<Rect>, cmd: &str) -> Result<Option<Affine>> {
     let replace = switch_or(p, "replace", false, cmd)?;
-    if rect_param(p)?.is_some() || replace {
+    if rect_param(p, cmd)?.is_some() || replace {
         return Ok(None);
     }
-    let c = at_param(p)?.or_else(|| board.map(|b| b.center())).unwrap_or_default();
+    let c = at_param(p, cmd)?.or_else(|| board.map(|b| b.center())).unwrap_or_default();
     Ok(Some(Affine::translate(c.to_vec2())))
 }
 
@@ -2062,21 +2062,21 @@ fn story_node(d: &mut Document, mut story: text::Story, frame: Rect) -> Result<(
 // ---------- file.place ----------
 
 /// `[x, y, width, height]` with a positive size.
-fn rect_param(p: &Value) -> Result<Option<Rect>> {
+fn rect_param(p: &Value, cmd: &str) -> Result<Option<Rect>> {
     let Some(v) = p.get("rect") else { return Ok(None) };
     // All four or nothing: a malformed entry dropped would shift the others ([0, "bad", 10, 40, 50]).
     match finite_numbers(v) {
         Some([x, y, w, h]) if w > 0.0 && h > 0.0 => Ok(Some(Rect::new(x, y, x + w, y + h))),
-        _ => Err(bad(PLACE, "rect must be [x, y, width, height] with a positive width and height")),
+        _ => Err(bad(cmd, "rect must be [x, y, width, height] with a positive width and height")),
     }
 }
 
 /// `at`, the `[x, y]` the art is centred on (absent or null: none); anything else fails rather than
 /// placing the art as if no point were given.
-fn at_param(p: &Value) -> Result<Option<Point>> {
+fn at_param(p: &Value, cmd: &str) -> Result<Option<Point>> {
     p.get("at")
         .filter(|v| !v.is_null())
-        .map(|v| finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(PLACE, "at must be [x, y]")))
+        .map(|v| finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(cmd, "at must be [x, y]")))
         .transpose()
 }
 
@@ -2765,8 +2765,8 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
     let replace = switch_or(p, "replace", false, PLACE)?;
     let template = switch_or(p, "template", false, PLACE)?;
     check_switches(p, &["link"], PLACE)?;
-    let at = at_param(p)?;
-    let rect = rect_param(p)?;
+    let at = at_param(p, PLACE)?;
+    let rect = rect_param(p, PLACE)?;
     if replace && (template || at.is_some() || rect.is_some()) {
         return Err(bad(PLACE, "replace keeps the replaced object's place and transform: drop template, at and rect"));
     }
@@ -2888,8 +2888,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
     let (p, old, read_for, read_limit) = (&job.params, job.old, job.target, job.limit);
     let template = bool_or(p, "template", false);
-    let at = at_param(p)?;
-    let rect = rect_param(p)?;
+    let at = at_param(p, PLACE)?;
+    let rect = rect_param(p, PLACE)?;
     let st = s.doc()?;
     let old_node = match old {
         Some(id) => Some(st.doc.node(id).ok_or_else(|| bad(PLACE, "replace: the object to replace was changed or deleted"))?),
@@ -3107,7 +3107,7 @@ fn place_center(d: &Document, at: Option<Point>) -> Point {
 
 /// The destination artboard's size and where centered art goes relative to its top-left corner.
 pub fn target_board(d: &Document, params: &Value) -> Option<(Size, Vec2)> {
-    let at = at_param(params).ok().flatten();
+    let at = at_param(params, PLACE).ok().flatten();
     let board = board_at(d, at)?;
     Some((board.size(), place_center(d, at) - board.origin()))
 }
@@ -3394,10 +3394,13 @@ pub fn read_info(p: &Value) -> Result<Value> {
 /// `file.place.info` for the destination canvas, without borrowing the session (the desktop
 /// Place dialog reads its files' lines this way off the UI thread).
 pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
-    check_switches(p, &["link"], "file.place.info")?;
-    check_numbers(p, &["thumbnail"], "file.place.info")?;
+    const CMD: &str = "file.place.info";
+    check_switches(p, &["link", "replace"], CMD)?;
+    check_numbers(p, &["thumbnail"], CMD)?;
+    at_param(p, CMD)?;
+    rect_param(p, CMD)?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, psd) = load_sliced(p, "file.place.info", None, false, None, limit, None)?;
+    let (mut l, psd) = load_sliced(p, CMD, None, false, None, limit, None)?;
     let slices = psd.slices;
     let natural = l.natural;
     let mut warnings = std::mem::take(&mut l.warnings);

@@ -885,6 +885,22 @@ fn a_batch_checks_its_steps() {
             other => panic!("{other:?}"),
         }
     }
+
+    for (command, key, value, expected) in [
+        ("webExport.presets.save", "settings", json!(5), "`settings` must be an object"),
+        ("object.flattenTransparency", "options", json!([]), "`options` must be an object"),
+    ] {
+        let batch = |value| {
+            let mut params = json!({});
+            params[key] = value;
+            json!({"commands": [{"command": "select.all"}, {"command": command, "params": params}]})
+        };
+        match check_params("command.batch", &batch(value)) {
+            Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, expected)),
+            other => panic!("{other:?}"),
+        }
+        assert!(check_params("command.batch", &batch(Value::Null)).is_ok(), "{command}");
+    }
 }
 
 /// A texture file named by anything but text is refused before a batch's first step runs. The file itself is not read

@@ -888,14 +888,19 @@ pub(super) fn check_option_keys(
 }
 
 /// The object in which command `id` takes settings that it also takes beside it (the `options` of the
-/// flattener commands, the `settings` of a web preset) has only the keys of those settings.
+/// flattener commands, the `settings` of a web preset) is an object with only the keys of those
+/// settings, or null.
 fn check_settings_object(id: &str, params: &Value) -> Result<()> {
     let (key, within) = match id {
         "object.flattenTransparency" | "flattener.preview" | "flattener.presets.save" => ("options", "options."),
         "webExport.presets.save" => ("settings", "settings."),
         _ => return Ok(()),
     };
-    let Some(Value::Object(given)) = params.get(key) else { return Ok(()) };
+    let given = match params.get(key) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Object(given)) => given,
+        Some(_) => return Err(bad(id, format!("`{key}` must be an object"))),
+    };
     let defaults = if key == "options" {
         serde_json::to_value(super::FlattenOptions::default())
     } else {

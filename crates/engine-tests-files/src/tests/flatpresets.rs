@@ -88,6 +88,10 @@ fn flattener_commands_check_nested_options() {
         let err = s.execute(command, &params).unwrap_err().to_string();
         assert!(err.contains("unknown parameter `options.preset`"), "{command}: {err}");
 
+        params["options"] = json!(5);
+        let err = s.execute(command, &params).unwrap_err().to_string();
+        assert!(err.contains("`options` must be an object"), "{command}: {err}");
+
         params["options"] = json!({"balance": 40});
         let r = run(&mut s, command, params);
         assert_eq!(r["options"]["balance"].as_f64(), Some(40.0), "{command}: {r}");
