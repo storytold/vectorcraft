@@ -20,7 +20,7 @@ use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
 use vectorcraft_doc::source_icc::source_profile;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ChangedMasks, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 use super::super::super::fileio::rgb_icc;
 use super::super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process};
@@ -353,12 +353,13 @@ pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMas
 pub(crate) fn refresh(before: Option<&Document>, doc: &mut Document) {
     let old: Vec<&Arc<Node>> = before.map(|b| b.art_roots().collect()).unwrap_or_default();
     let mut pass = Refresh { doc: &*doc, made: HashMap::new(), blobs: vec![] };
+    let mut masks = ChangedMasks::default();
     let mut fixed = vec![];
     for (i, root) in doc.art_roots().enumerate() {
         let counterpart = old.get(i).copied().filter(|o| o.id == root.id);
         if stale_in(doc, root, counterpart) {
             let mut root = root.clone();
-            pass.fix(Arc::make_mut(&mut root));
+            pass.fix(Arc::make_mut(&mut root), &mut masks);
             fixed.push((i, root));
         }
     }
@@ -389,19 +390,26 @@ struct Refresh<'a> {
 }
 
 impl Refresh<'_> {
-    /// Make the masks out of date in `n` (a copy of the document's art) again.
-    fn fix(&mut self, n: &mut Node) {
+    /// Make the masks out of date in `n` (a copy of the document's art) again. Objects that share an opacity
+    /// mask go on sharing it: `masks` has the opacity masks looked at so far.
+    fn fix(&mut self, n: &mut Node, masks: &mut ChangedMasks) {
         if let Some(mask) = self.made(n) {
             n.extras_mut().color_mask = Some(Box::new(mask));
         }
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-            && stale_in(self.doc, &m.art, None)
+            && let Some(art) = masks.changed(&m.art, |art, masks| {
+                stale_in(self.doc, art, None).then(|| {
+                    let mut art = Node::clone(art);
+                    self.fix(&mut art, masks);
+                    Arc::new(art)
+                })
+            })
         {
-            self.fix(Arc::make_mut(&mut m.art));
+            m.art = art;
         }
         for c in n.children_mut().into_iter().flatten() {
             if stale_in(self.doc, c, None) {
-                self.fix(Arc::make_mut(c));
+                self.fix(Arc::make_mut(c), masks);
             }
         }
     }

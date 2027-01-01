@@ -1405,7 +1405,8 @@ fn mask_of_settings() -> ColorMask {
 }
 
 /// Images outside the layers (a symbol's art, opacity-mask art) take their masks again too when
-/// their own pixels are replaced, as Update Link replaces them there.
+/// their own pixels are replaced, as Update Link replaces them there. Objects that share an opacity
+/// mask go on sharing it.
 #[test]
 fn masks_outside_the_layers_are_made_again() {
     let (mut s, id) = open(&framed());
@@ -1420,15 +1421,20 @@ fn masks_outside_the_layers_are_made_again() {
         im.key = key.clone();
     }
     d.symbols.push(vectorcraft_doc::Symbol { name: "Logo".into(), art: std::sync::Arc::new(moved.clone()), dynamic: false });
-    let holder_id = d.alloc_id();
-    let mut holder = vectorcraft_doc::Node::new(holder_id, NodeKind::Group { children: vec![], clip: false });
-    holder.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(moved, false)));
-    d.insert(d.default_layer(), 0, holder).unwrap();
+    let mask = vectorcraft_doc::OpacityMask::new(moved, false);
+    let holders = [0, 1].map(|i| {
+        let id = d.alloc_id();
+        let mut holder = vectorcraft_doc::Node::new(id, NodeKind::Group { children: vec![], clip: false });
+        holder.extras_mut().mask = Some(Box::new(mask.clone()));
+        d.insert(d.default_layer(), i, holder).unwrap();
+        id
+    });
     super::refresh(None, &mut d);
     let from = |n: &vectorcraft_doc::Node| Document::color_mask_of(n).unwrap().from.clone();
     assert_eq!(from(&d.symbols.last().unwrap().art), key, "in the symbol's art");
-    let art = &d.node(holder_id).unwrap().extras().mask.as_ref().unwrap().art;
+    let [art, other] = holders.map(|id| &d.node(id).unwrap().extras().mask.as_ref().unwrap().art);
     assert_eq!(from(art), key, "in the opacity mask's art");
+    assert!(std::sync::Arc::ptr_eq(art, other), "the two objects share the opacity mask");
     let m = Document::color_mask_of(art).unwrap();
     let px = craft_image_codecs::decode(&d.images[&m.key].bytes)
         .map(|__cimg| {

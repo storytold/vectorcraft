@@ -212,7 +212,8 @@ fn a_renamed_library_brush_keeps_its_random_variation() {
     assert_eq!((undo_len(&target), brush(&target, "Nib 3")), (steps, None));
 }
 
-/// Where several brushes of the document match a library brush, a style uses one with the same random variation.
+/// Where several brushes of the document match a library brush, a style uses one with the same random variation, also
+/// when the brush of the same name varies from another name.
 #[test]
 fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     let mut source = session();
@@ -220,15 +221,21 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
     brushed_style(&mut source, "Inked", "Nib");
     let data = saved(&mut source, &["Inked"]);
 
-    let mut target = session();
-    for name in ["Pen", "Quill", "Marker"] {
-        nib(&mut target, name, 28.0);
+    let names = |s: &Session| vectorcraft_brush::library(doc(s)).into_iter().map(|b| b.name).collect::<Vec<_>>();
+    for first in ["Pen", "Nib"] {
+        let mut target = session();
+        for name in [first, "Quill", "Marker"] {
+            nib(&mut target, name, 28.0);
+        }
+        let target_doc = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
+        vectorcraft_brush::set_seed_name(target_doc, first, "Pen");
+        vectorcraft_brush::set_seed_name(target_doc, "Quill", "Nib");
+        let had = names(&target);
+        let library = loaded(&mut target, &data);
+        run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+        assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Quill"), "beside {first}");
+        assert_eq!(names(&target), had, "no brush comes in beside {first}");
     }
-    vectorcraft_brush::set_seed_name(Arc::make_mut(&mut target.doc_mut().unwrap().doc), "Quill", "Nib");
-    let library = loaded(&mut target, &data);
-    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
-    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Quill"));
-    assert_eq!(brush(&target, "Nib"), None);
 }
 
 /// The number a library brush gets skips the names of missing brushes, so a style that uses one

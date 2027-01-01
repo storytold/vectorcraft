@@ -181,29 +181,44 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
     Some(Arc::make_mut(n))
 }
 
-/// `n` after `change` ran on the objects `id` in it, those in opacity masks too. `None` when it has none. Only the
-/// nodes on the way to one are copied. `masks` has the opacity masks changed so far.
-fn with_changed(n: &Arc<Node>, id: NodeId, masks: &mut ChangedMasks, change: &mut dyn FnMut(&mut Node)) -> Option<Arc<Node>> {
-    if n.id == id {
-        let mut new = Node::clone(n);
-        change(&mut new);
-        return Some(Arc::new(new));
-    }
+/// `n` with the art of each opacity mask in it as `change` makes it, once for the objects that share the art: `masks`
+/// has what was changed so far, and `change` gets it for the masks in that art. `None` when nothing changes. Only the
+/// nodes on the way to a change are copied.
+fn map_masks(
+    n: &Arc<Node>,
+    masks: &mut ChangedMasks,
+    change: &mut impl FnMut(&Arc<Node>, &mut ChangedMasks) -> Option<Arc<Node>>,
+) -> Option<Arc<Node>> {
     let mut new: Option<Node> = None;
     if let Some(mask) = &n.extras().mask
-        && let Some(art) = masks.changed(&mask.art, |art, masks| with_changed(art, id, masks, change))
+        && let Some(art) = masks.changed(&mask.art, &mut *change)
         && let Some(mask) = new.get_or_insert_with(|| Node::clone(n)).extras_mut().mask.as_mut()
     {
         mask.art = art;
     }
     for (i, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(changed) = with_changed(child, id, masks, change)
+        if let Some(changed) = map_masks(child, masks, change)
             && let Some(slot) = new.get_or_insert_with(|| Node::clone(n)).children_mut().and_then(|children| children.get_mut(i))
         {
             *slot = changed;
         }
     }
     new.map(Arc::new)
+}
+
+/// `n` with the opacity masks that `masks` has a change for changed, those in the art of other masks too.
+fn with_changed_masks(n: &Arc<Node>, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+    map_masks(n, masks, &mut with_changed_masks)
+}
+
+/// The ids that [`Document::make_ids_unique`] looks for in opacity masks, and what it found.
+struct RepeatedIds {
+    /// The ids to look for, those of objects outside the layer tree.
+    wanted: HashSet<NodeId>,
+    /// The ones found so far.
+    seen: HashSet<NodeId>,
+    /// The ids asked for and the new ones of the objects that had one of them.
+    ids: Vec<NodeId>,
 }
 
 /// Gives every node from `root` down that `fresh` names, by its place in [`visit`] order, a new id
@@ -1040,24 +1055,84 @@ impl Document {
     }
 
     /// Run `change` on stored object `id` ([`Self::stored_node`]). Objects that have it in an opacity mask they
-    /// share each get the changed one, and go on sharing the mask. Returns whether the object was found.
-    pub fn change_stored(&mut self, id: NodeId, mut change: impl FnMut(&mut Node)) -> bool {
-        if self.node(id).is_some() {
-            let Some(n) = self.stored_node_mut(id) else { return false };
+    /// share each get the changed one, and go on sharing the mask. An object with the same id in another mask stays
+    /// as it is: the masks of two objects that shared one have the same ids after one of the two moved
+    /// ([`Self::make_ids_unique`]). Returns whether the object was found.
+    pub fn change_stored(&mut self, id: NodeId, change: impl FnOnce(&mut Node)) -> bool {
+        let Some((place, steps)) = self.stored_path(id) else { return false };
+        let Some(root) = self.stored_root_mut(place.root) else { return false };
+        let Some(mask) = steps.iter().rposition(|step| *step == Step::Mask) else {
+            let Some(n) = at_mut(root, &steps) else { return false };
             change(n);
             return true;
-        }
-        let variants = VariantLookup::default();
-        let roots: Vec<StoredRoot> = self.stored_roots().map(|(_, r)| r).filter(|r| !variants.is_variant_art(self, *r)).collect();
-        let (mut masks, mut found) = (ChangedMasks::default(), false);
-        for r in roots {
-            let Some(root) = self.stored_root_mut(r) else { continue };
-            if let Some(changed) = with_changed(root, id, &mut masks, &mut change) {
-                *root = changed;
-                found = true;
+        };
+        let (to_art, in_art) = steps.split_at(mask + 1);
+        let Some(art) = at(root, to_art).cloned() else { return false };
+        let mut changed = Arc::clone(&art);
+        let Some(n) = at_mut(&mut changed, in_art) else { return false };
+        change(n);
+        let mut masks = ChangedMasks::default();
+        masks.changed(&art, |_, _| Some(changed));
+        for r in self.roots_with_ids() {
+            if let Some(root) = self.stored_root_mut(r)
+                && let Some(new) = with_changed_masks(root, &mut masks)
+            {
+                *root = new;
             }
         }
-        found
+        true
+    }
+
+    /// The roots of stored art whose objects are found by their ids: all but the art of symbol variants
+    /// ([`Self::is_variant_art`]).
+    fn roots_with_ids(&self) -> Vec<StoredRoot> {
+        let variants = VariantLookup::default();
+        self.stored_roots().map(|(_, r)| r).filter(|r| !variants.is_variant_art(self, *r)).collect()
+    }
+
+    /// Makes each of `ids` name one stored object. The masks of two objects that shared an opacity mask have the same
+    /// ids after one of the two moved. When such a mask holds one of `ids` that a mask before it holds too, its
+    /// objects get new ids and go on drawing as they did ([`Self::renumber_borrowed`]), and the symbol sets in it
+    /// keep their Symbol Set Density. Objects that share a mask go on sharing it. Returns `ids` and the new ids of the
+    /// objects that had one of them.
+    pub fn make_ids_unique(&mut self, ids: &[NodeId]) -> Vec<NodeId> {
+        let wanted: HashSet<NodeId> = ids.iter().copied().filter(|id| self.node(*id).is_none()).collect();
+        if wanted.is_empty() {
+            return ids.to_vec();
+        }
+        let mut repeated = RepeatedIds { wanted, seen: HashSet::new(), ids: ids.to_vec() };
+        let mut masks = ChangedMasks::default();
+        for r in self.roots_with_ids() {
+            let Some(root) = self.stored_root_mut(r).cloned() else { continue };
+            let new = map_masks(&root, &mut masks, &mut |art, masks| self.with_unique_ids(art, &mut repeated, masks));
+            if let (Some(new), Some(slot)) = (new, self.stored_root_mut(r)) {
+                *slot = new;
+            }
+        }
+        repeated.ids
+    }
+
+    /// The art `art` of an opacity mask for [`Self::make_ids_unique`], the masks in it included. `None` when no id
+    /// in them changes.
+    fn with_unique_ids(&mut self, art: &Arc<Node>, repeated: &mut RepeatedIds, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+        let (mut own, mut again) = (HashSet::new(), false);
+        art.walk(&mut |n| {
+            own.insert(n.id);
+            again |= repeated.wanted.contains(&n.id) && !repeated.seen.insert(n.id);
+        });
+        let new = map_masks(art, masks, &mut |art, masks| self.with_unique_ids(art, repeated, masks));
+        if !again {
+            return new;
+        }
+        let mut renumbered = Node::clone(new.as_ref().unwrap_or(art));
+        let densities = self.set_densities_in([&renumbered]);
+        let renamed = self.renumber_borrowed(&mut renumbered, |id| own.contains(&id));
+        if renamed.is_empty() {
+            return new;
+        }
+        self.add_set_densities(renamed.iter().filter_map(|(old, id)| Some((*id, densities.get(old)?.clone()))).collect());
+        repeated.ids.extend(renamed.into_iter().filter(|(old, _)| repeated.wanted.contains(old)).map(|(_, id)| id));
+        Some(Arc::new(renumbered))
     }
 
     /// Whether stored object `id` ([`Self::stored_node`]) is the clipping path of a clip group or
@@ -1379,6 +1454,20 @@ mod tests {
         rect(id).with_mask(Some(Box::new(OpacityMask::new(art, true))))
     }
 
+    /// `n` with the opacity mask art `art`, which other objects can have too.
+    fn sharing(n: Node, art: &Arc<Node>) -> Node {
+        n.with_mask(Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true })))
+    }
+
+    fn mask_of(n: &Node) -> Arc<Node> {
+        n.extras().mask.as_ref().unwrap().art.clone()
+    }
+
+    /// The mask art of each of the stored objects `ids`.
+    fn masks_of<const N: usize>(d: &Document, ids: [u64; N]) -> [Arc<Node>; N] {
+        ids.map(|id| mask_of(d.stored_node(NodeId(id)).unwrap().0))
+    }
+
     /// A document with object 10 in its layer, mask art 11 on it, and one object in a symbol,
     /// a graph design and a pattern (ids `defs`).
     fn doc(defs: [u64; 3]) -> Document {
@@ -1464,16 +1553,12 @@ mod tests {
     /// pattern, also one in a mask within that mask. They go on sharing the mask, and other art is not copied.
     #[test]
     fn an_object_in_a_shared_mask_changes_for_every_object_that_has_the_mask() {
-        let with_art = |id: u64, art: &Arc<Node>| {
-            rect(id).with_mask(Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true })))
-        };
-        let mask_of = |n: &Node| n.extras().mask.as_ref().unwrap().art.clone();
         let inner = Arc::new(rect(23));
-        let art = Arc::new(Node::group(NodeId(20), [21, 22].map(|id| Arc::new(with_art(id, &inner))).into()));
+        let art = Arc::new(Node::group(NodeId(20), [21, 22].map(|id| Arc::new(sharing(rect(id), &inner))).into()));
         let mut d = doc([12, 13, 14]);
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, with_art(15, &art)).unwrap();
-        d.patterns[0].art = [30, 31].map(|id| Arc::new(with_art(id, &art))).into();
+        d.insert(Some(layer), 0, sharing(rect(15), &art)).unwrap();
+        d.patterns[0].art = [30, 31].map(|id| Arc::new(sharing(rect(id), &art))).into();
         let before = d.clone();
         let mut runs = vec![];
         for id in [21, 23] {
@@ -1484,7 +1569,7 @@ mod tests {
             assert!(found, "object {id}");
         }
         assert_eq!(runs, [21, 23], "each changes once");
-        let masks = [15, 30, 31].map(|id| mask_of(d.stored_node(NodeId(id)).unwrap().0));
+        let masks = masks_of(&d, [15, 30, 31]);
         assert!(Arc::ptr_eq(&masks[0], &masks[1]) && Arc::ptr_eq(&masks[0], &masks[2]), "the three objects share one mask");
         let [first, second] = &masks[0].children().unwrap()[..] else { panic!("two objects in the mask") };
         assert_eq!([first, second].map(|n| n.name.as_deref()), [Some("changed"), None]);
@@ -1493,6 +1578,76 @@ mod tests {
         assert_eq!(nested[0].name.as_deref(), Some("changed"));
         assert_eq!((art.children().unwrap()[0].name.as_deref(), inner.name.as_deref()), (None, None), "the earlier document is unchanged");
         assert!(Arc::ptr_eq(&d.symbols[0].art, &before.symbols[0].art), "other art is not copied");
+    }
+
+    /// The mask of an object that moved alone has the ids of the mask that the other objects still share. A change by
+    /// one of those ids is for the objects that share the first mask with it, and leaves the moved mask as it is.
+    #[test]
+    fn a_change_by_id_leaves_the_mask_of_an_object_that_moved_alone() {
+        let art = Arc::new(Node::group(NodeId(20), vec![Arc::new(rect(21))]));
+        let mut moved = sharing(rect(16), &art);
+        moved.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
+        let alone = mask_of(&moved);
+        assert_eq!(alone.children().unwrap()[0].id, NodeId(21), "the moved mask has the same ids");
+        let mut d = doc([12, 13, 14]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, moved).unwrap();
+        d.insert(Some(layer), 0, sharing(rect(15), &art)).unwrap();
+        d.patterns[0].art = vec![Arc::new(sharing(rect(30), &art))];
+        assert!(d.change_stored(NodeId(21), |n| n.name = Some("changed".into())));
+        let masks = masks_of(&d, [15, 30, 16]);
+        let names = masks.each_ref().map(|mask| mask.children().unwrap()[0].name.as_deref());
+        assert_eq!(names, [Some("changed"), Some("changed"), None]);
+        assert!(Arc::ptr_eq(&masks[0], &masks[1]), "the other two still share one mask");
+        assert!(Arc::ptr_eq(&masks[2], &alone), "the moved mask is not copied");
+    }
+
+    /// Two objects that moved together have a mask with the ids of the one that two other objects share. Afterward an
+    /// id asked for names one object: the objects in the later mask that has it get new ids, a symbol set among them
+    /// keeps its density, and the objects that share a mask go on sharing it. An id in a mask within the mask gives
+    /// new ids to the objects in that one only. A second run has nothing to change.
+    #[test]
+    fn an_id_names_one_object_after_objects_that_share_a_mask_moved_apart() {
+        let ids_in = |art: &Node| {
+            let mut ids = vec![];
+            art.walk(&mut |n| ids.push(n.id));
+            ids
+        };
+        let inner = Arc::new(rect(23));
+        let mut set = sharing(Node::group(NodeId(22), vec![]), &inner);
+        set.name = Some(crate::SYMBOL_SET.into());
+        let art = Arc::new(Node::group(NodeId(20), vec![Arc::new(sharing(rect(21), &inner)), Arc::new(set)]));
+        let mut moved = sharing(rect(16), &art);
+        moved.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
+        let shifted = mask_of(&moved);
+        let mut start = doc([12, 13, 14]);
+        let layer = start.layers[0].id;
+        for (id, art) in [(16, &shifted), (15, &shifted), (18, &art), (17, &art)] {
+            start.insert(Some(layer), 0, sharing(rect(id), art)).unwrap();
+        }
+        start.raise_next_id(30);
+        start.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"22": 2.0}));
+        for (wanted, same_outside, same_inside) in [(21, 0, 1), (23, 3, 0)] {
+            let mut d = start.clone();
+            let ids = d.make_ids_unique(&[10, wanted].map(NodeId));
+            let [first, second, new] = ids[..] else { panic!("{wanted}: {ids:?}") };
+            assert_eq!([first, second], [10, wanted].map(NodeId), "{wanted}");
+            let masks = masks_of(&d, [17, 18, 15, 16]);
+            assert!(Arc::ptr_eq(&masks[0], &art) && Arc::ptr_eq(&masks[1], &art), "{wanted}: the first mask keeps its ids");
+            assert!(Arc::ptr_eq(&masks[2], &masks[3]), "{wanted}: the two that moved share one mask");
+            let nested = [0, 1].map(|i| mask_of(&masks[2].children().unwrap()[i]));
+            assert!(Arc::ptr_eq(&nested[0], &nested[1]), "{wanted}: so do the two objects in it");
+            let same = |was: &Node, now: &Node| ids_in(was).iter().zip(ids_in(now)).filter(|(was, now)| **was == *now).count();
+            assert_eq!((same(&art, &masks[2]), same(&inner, &nested[0])), (same_outside, same_inside), "{wanted}");
+            let left = |id: NodeId| d.stored_node(id).unwrap().0.geometric_bounds().unwrap().x0;
+            assert_eq!(left(new) - left(NodeId(wanted)), 40.0, "{wanted}: the id names the object that moved");
+            for mask in [&masks[0], &masks[2]] {
+                assert_eq!(d.set_densities_in([&**mask]).into_values().collect::<Vec<_>>(), [serde_json::json!(2.0)], "{wanted}");
+            }
+            assert_eq!(d.make_ids_unique(&ids), ids, "{wanted}");
+            let after = masks_of(&d, [17, 15]);
+            assert!(Arc::ptr_eq(&after[0], &masks[0]) && Arc::ptr_eq(&after[1], &masks[2]), "{wanted}: nothing is left to change");
+        }
     }
 
     /// An object in the layers, in the mask of one object and in a symbol changes by its id, and an id that the

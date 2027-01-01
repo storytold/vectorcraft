@@ -14735,8 +14735,10 @@ under `existing`, a name another look has gets a number, and
 the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
 use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
-document already has under any name is used as it is, with the random placement it has in the document. An incoming brush
-gets a number when its name belongs to a different brush or is referenced by a document stroke whose brush is missing.
+document already has under any name is used as it is, with the random placement it has in the document. When the document
+has the brush more than once, the style uses the one with the random placement of the library's brush, or the one of the
+same name when none has it. An incoming brush gets a number when its name belongs to a different brush or is referenced
+by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
 unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
 An incoming pattern gets a number when its name belongs to a different pattern or to a swatch, or when art, a swatch or a
@@ -23287,6 +23289,11 @@ that `object.repeat.expand` or `object.expand` makes of the objects in a repeat.
 same for all of them. Each object gets a mask of its own when the paste converts the colors, when another VectorCraft
 window made the copy, and when the copy holds type and the fonts changed after it.
 
+The link commands change an image or a placed document in a shared mask for every object that has the mask, and the
+objects still share it. An object that is moved or transformed without the others gets a copy of the mask, whose objects
+have the same ids. `links.list` lists an image in both masks once, and the link commands change it in both by its id.
+`links.embed` gives a placed document in the later mask an id of its own, and lists both ids in `embedded`.
+
 A file holds the mask once for each object, and so do a library, a brush and the clipboard formats for other apps. When
 the file is opened, each object has a mask of its own, whose objects have ids of their own. In the masks after the first
 one, random Transform effects keep the values that they had, with Random off, and symbol sets keep their density. The
@@ -25292,7 +25299,8 @@ graph designs, patterns and stored brushes, one row per stored object (never one
 brushed stroke): `{id, name, linked, status: ok|modified|missing|embedded, format, pixelWidth, pixelHeight, path?,
 found?, page?, preview?, note?, owner?}` (`owner`, for an object outside the layer tree:
 `{kind: layers|symbol|graphDesign|pattern|brush, name?, maskOf?, index?, tile?}`, `maskOf` naming the object whose
-opacity mask holds it (the first one when objects share the mask; the link commands change it for all of them),
+opacity mask holds it (the first one when objects share the mask or have copies of it with the same ids; the link
+commands change it for all of them),
 `index` a brush's place in the library as `brush.list` lists it and `tile` the pattern brush tile
 that holds it: `side`, `outerCorner`, `innerCorner`, `start` or `end`; `note`: the image takes more than the decode allowance (2 GiB,
 or a fifth of installed memory, on Linux of the process's cgroup memory limit where that is lower, when that is more and the file

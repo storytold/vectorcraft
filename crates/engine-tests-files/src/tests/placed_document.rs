@@ -5328,35 +5328,77 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
     }
 }
 
-/// Embed puts the art of a file placed in an opacity mask that two objects share into the mask of both.
+/// Puts the placed document `id`, `painted` in a group with a fill of its own, into an opacity mask that two new
+/// squares share → the squares, the lower one first.
+fn in_a_shared_mask(s: &mut Session, id: NodeId, painted: bool) -> [NodeId; 2] {
+    s.edit("Put it in a shared mask", |d, _| {
+        let mut art = Node::clone(&d.remove(id)?);
+        if painted {
+            art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+            art.appearance = look(BLUE).into();
+        }
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let mut squares = [NodeId(0); 2];
+        for (i, x) in [0.0, 100.0].into_iter().enumerate() {
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look(RED));
+            squares[i] = square.id;
+            d.insert(Some(d.layers[0].id), i, square.with_mask(Some(Box::new(mask.clone()))))?;
+        }
+        Ok(squares)
+    })
+    .unwrap()
+}
+
+/// Embed puts the art of a file placed in an opacity mask that two objects share into the mask of both, and they go
+/// on sharing it, also when a group in the mask has a fill that would paint the art.
 #[test]
 fn embedding_a_placed_document_in_a_shared_opacity_mask_changes_both_masks() {
     let dir = Folder::new("placed-in-shared-mask");
     let src = dir.file("badge.vectorcraft");
     star_source(&src, "placed-in-shared-mask");
+    for painted in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let squares = in_a_shared_mask(&mut s, id, painted);
+        let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["embedded"], json!([id.0]), "{r}");
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "painted {painted}: neither mask shows the file");
+        let [one, two] = squares.map(|id| doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.clone());
+        assert!(std::sync::Arc::ptr_eq(&one, &two), "painted {painted}: the squares share the mask");
+        // The file shows one symbol instance.
+        let mut instances = 0;
+        one.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(instances, 1, "painted {painted}");
+    }
+}
+
+/// The mask of an object that moved alone is a copy, whose placed document has the id of the one in the mask that
+/// the objects shared. Embed by that id makes both art, each where it was, gives the later one an id of its own and
+/// lists both.
+#[test]
+fn embedding_a_placed_document_takes_the_one_in_the_mask_of_an_object_that_moved_alone_too() {
+    let dir = Folder::new("placed-in-moved-mask");
+    let src = dir.file("bar.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.title = "placed-in-moved-mask".into();
+    d.insert(Some(d.layers[0].id), 0, rect(502, 40.0, 60.0, look(BLUE))).unwrap();
+    d.raise_next_id(1000);
+    write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
     let id = place(&mut s, &src);
-    s.edit("Put it in a shared mask", |d, _| {
-        let mask = vectorcraft_doc::OpacityMask::new(Node::clone(&d.remove(id)?), true);
-        for x in [0.0, 100.0] {
-            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look(RED));
-            d.insert(Some(d.layers[0].id), 0, square.with_mask(Some(Box::new(mask.clone()))))?;
-        }
-        Ok(())
-    })
-    .unwrap();
+    let [_, upper] = in_a_shared_mask(&mut s, id, false);
+    s.execute("object.move", &json!({"ids": [upper.0], "dx": 30, "dy": 0})).unwrap();
     let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
-    assert_eq!(r["embedded"], json!([id.0]), "{r}");
+    let embedded: Vec<NodeId> = r["embedded"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+    let [first, second] = embedded[..] else { panic!("two objects: {r}") };
+    assert_eq!(first, id, "{r}");
     let doc = &s.doc().unwrap().doc;
     assert!(!doc.has_placed(), "neither mask shows the file");
-    // The file shows one symbol instance.
-    let mut shown = vec![];
-    for mask in doc.layers[0].children().unwrap().iter().filter_map(|n| n.extras().mask.as_ref()) {
-        let mut instances = 0;
-        mask.art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
-        shown.push(instances);
-    }
-    assert_eq!(shown, [1, 1]);
+    let left = |id: NodeId| doc.stored_node(id).unwrap().0.geometric_bounds().unwrap().x0;
+    assert!((left(second) - left(first) - 30.0).abs() < 1e-6, "{} and {}", left(first), left(second));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.stored_node(second).is_none(), "one undo step takes the new id too");
 }
 
 /// New values for a Transform effect whose random results an expansion kept make it a plain one, also

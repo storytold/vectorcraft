@@ -215,14 +215,13 @@ impl Brushes {
     }
 
     /// The name of the document's brush that library brush `def` matches: the one of the same name
-    /// when that matches, else the first that does. Of these, one whose random variation starts from the
-    /// name of `def` comes before the others.
+    /// when that matches, else the first that does. For a brush whose strokes vary from its name,
+    /// those whose random variation starts from the name of `def` come before the others.
     fn ours_for(&self, def: &Brush) -> Option<String> {
-        if self.ours.iter().position(|b| b.name == def.name).is_some_and(|i| self.is_at(i, def)) {
-            return Some(def.name.clone());
-        }
+        let varies = def.varies_by_name();
         let matching = (0..self.ours.len()).filter(|&i| self.is_at(i, def));
-        matching.min_by_key(|&i| self.seeds[i] != def.name).map(|i| self.ours[i].name.clone())
+        let best = matching.min_by_key(|&i| (varies && self.seeds[i] != def.name, self.ours[i].name != def.name));
+        best.map(|i| self.ours[i].name.clone())
     }
 
     /// Restore the missing brushes the strokes of a reused style use, under the names they reference.
