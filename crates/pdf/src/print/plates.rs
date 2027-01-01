@@ -5,7 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_brush::serde_json::{Value, to_value};
@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
+use vectorcraft_doc::inks::{Link, StopPlates, inks_with, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, any_overprints, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole,
     image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, only_knocks_out, over_knockout_shape,
@@ -311,6 +311,15 @@ fn swatch_document(doc: &Document) -> Document {
 /// no corner has a plate of its own.
 type PatchInks = (Arc<[MeshCorner; 4]>, Option<[f32; 4]>);
 
+/// The most colors that [`PlateColors`] keeps the process inks of, which take a few megabytes.
+const MOST_SEPARATED: usize = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// How many colors this thread separated that [`PlateColors`] did not have the process inks of.
+    static SEPARATED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The color conversion shared by stored artwork and brush pieces generated while drawing.
 struct PlateColors {
     cms: Arc<Cms>,
@@ -318,6 +327,8 @@ struct PlateColors {
     preserve_numbers: bool,
     spots_to_process: bool,
     converted: HashSet<String>,
+    /// The process inks of the colors separated so far, by [`Color::key`]. Every plate asks for them again.
+    separated: Mutex<HashMap<[u32; 5], [f32; 4]>>,
 }
 
 impl PlateColors {
@@ -329,15 +340,40 @@ impl PlateColors {
     /// How much of ink `plate` colour `c` (with swatch link `link`) prints, 0..1.
     fn ink(&self, doc: &Document, plate: &str, c: &Color, link: Link) -> f32 {
         let link = link.filter(|(name, _)| !self.converts(name));
-        // Without Preserve Numbers, CMYK colours are separated again from their appearance.
-        let lab;
-        let c = if !self.preserve_numbers && matches!(c, Color::Cmyk { .. }) {
-            lab = self.cms.convert(c, Model::Lab, self.intent);
-            &lab
-        } else {
-            c
+        inks_with(doc, link, || self.process_inks(c)).on_plate(plate)
+    }
+
+    /// The process inks that color `c` prints by itself. Inks that come from a CMYK profile are kept for the
+    /// other plates.
+    fn process_inks(&self, c: &Color) -> [f32; 4] {
+        let cmyk = matches!(c, Color::Cmyk { .. });
+        let separate = || {
+            // Without Preserve Numbers, CMYK colors are separated again from their appearance.
+            let source = if cmyk && !self.preserve_numbers { self.cms.convert(c, Model::Lab, self.intent) } else { *c };
+            self.cms.to_cmyk(&source, self.intent)
         };
-        inks(doc, &self.cms, c, link, self.intent).on_plate(plate)
+        if matches!(c, Color::Gray { .. }) || (cmyk && self.preserve_numbers) || self.cms.cmyk_is_device() {
+            return separate();
+        }
+        let key = c.key();
+        let lock = || self.separated.lock().unwrap_or_else(PoisonError::into_inner);
+        let separated = lock();
+        if let Some(inks) = separated.get(&key) {
+            return *inks;
+        }
+        let has_room = separated.len() < MOST_SEPARATED;
+        drop(separated);
+
+        #[cfg(test)]
+        SEPARATED.set(SEPARATED.get() + 1);
+        let inks = separate();
+        if has_room {
+            let mut separated = lock();
+            if separated.len() < MOST_SEPARATED {
+                separated.insert(key, inks);
+            }
+        }
+        inks
     }
 
     /// The process plates `plates` of a spot stop as the job prints them: without Preserve Numbers
@@ -353,9 +389,11 @@ impl PlateColors {
     /// A stop can print a spot tint alongside its own process plates. Converting that spot to
     /// process layers its equivalent over the stop's process coverage.
     fn stop_ink(&self, doc: &Document, plate: &str, c: &Color, link: Link, plates: StopPlates) -> f32 {
-        let plates = self.stop_plates(doc, plates);
-        let own = stop_inks(doc, &self.cms, c, link, plates, self.intent);
-        let (Some(_), Some((name, tint))) = (plates, own.spot.as_ref()) else {
+        let Some(plates) = self.stop_plates(doc, plates) else {
+            return self.ink(doc, plate, c, link);
+        };
+        let own = stop_inks(doc, &self.cms, c, link, Some(plates), self.intent);
+        let Some((name, tint)) = own.spot.as_ref() else {
             return self.ink(doc, plate, c, link);
         };
         if !self.converts(name) {
@@ -1041,6 +1079,7 @@ impl<'a> Separator<'a> {
             preserve_numbers: set.color.preserve_numbers,
             spots_to_process: set.output.spots_to_process,
             converted: ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name.to_owned()).collect(),
+            separated: Mutex::default(),
         };
         let spots = plates(doc).into_iter().filter(|p| p.spot && !colors.converts(&p.name)).map(|p| p.name).collect();
         let separator = Self::with_colors(doc, Arc::new(colors), postscript);
@@ -2636,6 +2675,60 @@ mod mask_tests {
             let got = f32::from(made.coverage(plate, &|_| true)[0]) / 255.0;
             assert!((got - want).abs() < 0.02, "{plate}: {got}, not {want}");
         }
+    }
+
+    /// Every plate of a job asks for the inks of the same colors. One that is not in process inks is separated
+    /// once for all of them, and so is a CMYK color without Preserve CMYK Numbers. Colors past the most that
+    /// are kept still print their own inks.
+    #[test]
+    fn a_color_is_separated_once_for_all_plates() {
+        let doc = Document::new(10.0, 10.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        set.color.profile = cms::FOGRA51_CMYK.into();
+        let (rgb, lab) = (Color::rgb(0.8, 0.3, 0.1), Color::Lab { l: 40.0, a: 30.0, b: -20.0 });
+        let (gray, cmyk) = (Color::Gray { k: 0.3 }, Color::cmyk(0.2, 0.4, 0.6, 0.1));
+        for (preserve, times) in [(true, [1, 1, 0, 0]), (false, [1, 1, 0, 1])] {
+            set.color.preserve_numbers = preserve;
+            let colors = Separator::new(&doc, &set, false).colors;
+            let inks = |color: &Color| {
+                let before = SEPARATED.get();
+                let flat = cms::PROCESS_PLATES.map(|plate| colors.ink(&doc, plate, color, None));
+                let stop = cms::PROCESS_PLATES.map(|plate| colors.stop_ink(&doc, plate, color, None, None));
+                (flat, stop, SEPARATED.get() - before)
+            };
+            for (color, times) in [rgb, lab, gray, cmyk].into_iter().zip(times) {
+                let again = !preserve && matches!(color, Color::Cmyk { .. });
+                let from = if again { colors.cms.convert(&color, Model::Lab, colors.intent) } else { color };
+                let own = colors.cms.to_cmyk(&from, colors.intent);
+                assert_eq!(inks(&color), (own, own, times), "{color:?}, Preserve CMYK Numbers {preserve}");
+            }
+            colors.separated.lock().unwrap().extend((0..MOST_SEPARATED as u32).map(|i| ([u32::MAX, i, 0, 0, 0], [0.0; 4])));
+            let kept = colors.separated.lock().unwrap().len();
+            let late = Color::rgb(0.1, 0.7, 0.4);
+            let own = colors.cms.to_cmyk(&late, colors.intent);
+            assert_eq!(inks(&late), (own, own, 8), "{kept} are kept");
+            assert_eq!(colors.separated.lock().unwrap().len(), kept);
+        }
+    }
+
+    #[test]
+    fn device_cmyk_separates_colors_without_caching() {
+        let doc = Document::new(10.0, 10.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        set.color.profile = cms::DEVICE_CMYK.into();
+        set.color.preserve_numbers = false;
+        let colors = Separator::new(&doc, &set, false).colors;
+        let rgb = Color::rgb(0.8, 0.3, 0.1);
+        let lab = Color::Lab { l: 40.0, a: 30.0, b: -20.0 };
+        let cmyk = Color::cmyk(0.2, 0.4, 0.6, 0.1);
+        let cmyk_lab = colors.cms.convert(&cmyk, Model::Lab, colors.intent);
+        for (color, source) in [(rgb, rgb), (lab, lab), (cmyk, cmyk_lab)] {
+            let printed = cms::PROCESS_PLATES.map(|plate| colors.ink(&doc, plate, &color, None));
+            assert_eq!(printed, colors.cms.to_cmyk(&source, colors.intent), "{color:?}");
+        }
+        assert!(colors.separated.lock().unwrap().is_empty());
     }
 
     #[test]
