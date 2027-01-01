@@ -8,7 +8,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, ModalRule, Mods, Overrides, Scope, Trigger, TypingRule};
+use craft::keymap::{
+    Active, Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, Lookup, ModalRule, Mods, Overrides, Platform, Scope, Scopes, Trigger,
+    TypingRule,
+};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -709,8 +712,8 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// The user's shortcuts as the window's keymap takes them: all of them, except a key of Select All or Clear that plays an
-/// action while the command keeps another key ([`build_catalog`]).
+/// The user's shortcuts as the window's keymap takes them, with Select All and Clear showing the keys their framework
+/// copies win ([`build_catalog`]).
 pub(crate) fn window_overrides(app: &VectorcraftApp) -> Arc<Overrides> {
     match &app.menus.window_keys {
         Some((set, window_keys)) if Arc::ptr_eq(set, &app.shortcut_overrides) => window_keys.clone(),
@@ -1056,6 +1059,50 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
     (defs, known)
 }
 
+/// An action takes its application shortcut before either framework edit command.
+pub(crate) fn edit_keys_outside_actions(plays: &[(String, craft::keymap::Chord)], platform: Platform) -> impl Fn(&Binding) -> bool {
+    let action_keys: HashSet<_> = plays.iter().map(|(_, chord)| Trigger::single(*chord).effective(platform)).collect();
+    move |key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform))
+}
+
+/// The framework copies' winning bindings, in the linked edit set's dispatch order. Each binding
+/// is matched with its own scope active.
+pub(crate) fn shown_framework_edits(
+    copy_keys: &[(&'static str, Vec<Binding>)],
+    platform: Platform,
+    keep: impl Fn(&Binding) -> bool,
+) -> HashMap<&'static str, Vec<Binding>> {
+    let edits = EditCommands::defs().unwrap_or_default().into_iter().filter_map(|mut def| {
+        let (id, keys) = copy_keys.iter().find(|(id, _)| *id == def.command.id)?;
+        def.defaults = keys.iter().filter(|b| keep(b)).cloned().collect();
+        Some((*id, def))
+    });
+    let (ids, defs): (Vec<_>, Vec<_>) = edits.unzip();
+    let scopes = defs
+        .iter()
+        .flat_map(|def| def.defaults.iter().filter_map(|b| b.scope.as_ref()))
+        .fold(Scopes::new(), |scopes, scope| scopes.with_context(scope.as_str()));
+    let mut keymap = Keymap::new(defs, scopes, platform);
+    keymap.set_holds(true);
+    ids.into_iter()
+        .map(|id| {
+            let command = CommandRef::new(id);
+            let mut keys = keymap.bindings(&command);
+            keys.retain(|key| {
+                let Some(chord) = key.trigger.chord() else { return true };
+                let contexts = key.scope.as_ref().filter(|scope| !scope.is_app()).map(|scope| [scope.as_str()]);
+                let active = Active { contexts: contexts.as_ref().map_or(&[], |scope| &scope[..]), ..Active::NONE };
+                if key.trigger.is_hold() {
+                    keymap.hold_of(&chord, &active).as_ref() == Some(&command)
+                } else {
+                    matches!(keymap.lookup(&chord, key.trigger.is_double(), &active), Lookup::Run(winner) if winner == command)
+                }
+            });
+            (id, keys)
+        })
+        .collect()
+}
+
 /// The catalog made from `defs` and the shortcuts the window's keymap takes with it ([`window_overrides`]), or `None` when
 /// the catalog refuses them.
 fn build_catalog(
@@ -1065,24 +1112,24 @@ fn build_catalog(
     defs: Vec<CommandDef>,
 ) -> Option<(AppCatalog, Arc<Overrides>)> {
     let platform = crate::keymap::platform();
-    let action_keys: HashSet<_> = plays.iter().map(|(_, chord)| Trigger::single(*chord).effective(platform)).collect();
+    let outside_actions = edit_keys_outside_actions(plays, platform);
     let mut copy_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
+    let shown = shown_framework_edits(&copy_keys, platform, &outside_actions);
     let mut defs = defs;
     // The framework's Select All and Delete come before the actions in the keymap, so they get no key that plays an action.
-    // They run the other keys of their app command, which the keymap shows for the app command without matching them to it.
-    // It shows every key such a command has, so the window's shortcuts leave out the ones that play an action. A command
-    // whose keys all play actions stays the keymap's own, which shows no key that another command takes first.
+    // The app rows show the keys their framework copies win. When all keys play actions, the keymap hides them itself.
     let mut window_keys = None;
     for (id, keys) in &mut copy_keys {
         let Some(command) = crate::shortcuts::engine_id(id) else { continue };
         let given = keys.len();
-        keys.retain(|key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform)));
+        keys.retain(&outside_actions);
         if keys.is_empty() && given > 0 {
             continue;
         }
-        if keys.len() < given {
+        let display = shown.get(*id).map_or(keys.as_slice(), Vec::as_slice);
+        if display.len() < given {
             let window_keys = window_keys.get_or_insert_with(|| Overrides::clone(&app.shortcut_overrides));
-            window_keys.insert(command, keys.iter().map(Binding::to_string).collect());
+            window_keys.insert(command, display.iter().map(Binding::to_string).collect());
         }
         if let Some(def) = defs.iter_mut().find(|def| def.command.id == command) {
             def.dispatch = Dispatch::App;

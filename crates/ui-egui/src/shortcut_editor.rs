@@ -2210,7 +2210,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
     // Whether the app command has `b` only from a copy: a default that its entry left out counts for a framework edit.
     let adds = |id: &str, b: &Binding| !is_default(id, b) || (edits.contains(id) && replaced.contains(id));
     let mut moved: BTreeMap<&str, Vec<Binding>> = BTreeMap::new();
-    let mut seen: HashSet<(Option<Scope>, Trigger)> = HashSet::new();
+    let binding_key = |b: &Binding| (b.scope.clone(), b.trigger.effective(p));
     for (id, framework_edit, texts) in &copies {
         if given.contains(*id) && !*framework_edit {
             continue;
@@ -2221,11 +2221,7 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
                 binding.scope = None;
             }
         }
-        bindings
-            .retain(|b| (*framework_edit || !b.trigger.is_hold()) && !b.trigger.is_click() && seen.insert((b.scope.clone(), b.trigger.effective(p))));
-        if *framework_edit {
-            bindings.retain(|b| adds(id, b));
-        }
+        bindings.retain(|b| (*framework_edit || !b.trigger.is_hold()) && !b.trigger.is_click() && (!*framework_edit || adds(id, b)));
         if bindings.iter().any(|b| adds(id, b)) {
             moved.insert(*id, bindings);
         }
@@ -2240,16 +2236,6 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
             .filter(|(id, _)| !replaced.contains(*id) && !moved.contains_key(id.as_str()))
             .flat_map(|(_, own)| own.iter().map(|b| b.trigger.effective(p))),
     );
-    // A command left with none of its copy's shortcuts keeps its defaults, which can take one from another copy.
-    while let Some(id) = moved.iter_mut().find_map(|(id, bindings)| {
-        bindings.retain(|b| b.scope.is_some() || !taken.contains(&b.trigger.effective(p)));
-        bindings.iter().all(|b| !adds(id, b)).then_some(*id)
-    }) {
-        moved.remove(id);
-        if !replaced.contains(id) {
-            taken.extend(defaults.get(id).into_iter().flat_map(|own| own.iter().map(|b| b.trigger.effective(p))));
-        }
-    }
     // The entries of app commands, each as its shortcuts and the texts the keymap drops.
     let entries: HashMap<String, (Vec<String>, Vec<String>)> = read_entries(overrides)
         .filter(|(command, _)| replaced.contains(&command.key()))
@@ -2265,19 +2251,47 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
         let own = entries.get(id).map_or_else(|| own_defaults(id).len(), |(usable, _)| usable.len());
         craft::keymap::MAX_BINDINGS.saturating_sub(own)
     };
-    let reserved = moved.iter().flat_map(|(id, bindings)| bindings.iter().take(room(id)));
-    taken.extend(reserved.filter(|b| b.scope.is_none()).map(|b| b.trigger.effective(p)));
+    let (reserved, mut seen) = loop {
+        let mut seen = HashSet::new();
+        let reserved: BTreeMap<_, Vec<_>> = copies
+            .iter()
+            .filter_map(|(id, _, _)| Some((*id, moved.get(id)?)))
+            .map(|(id, bindings)| {
+                let own = entries.get(id).into_iter().flat_map(|(usable, _)| usable.iter().filter_map(|text| Binding::parse(text).ok()));
+                let own: HashSet<_> = own.collect();
+                let kept = bindings
+                    .iter()
+                    .filter(|b| (b.scope.is_some() || !taken.contains(&b.trigger.effective(p))) && !own.contains(*b))
+                    .filter(|b| seen.insert(binding_key(b)))
+                    .take(room(id))
+                    .cloned()
+                    .collect();
+                (id, kept)
+            })
+            .collect();
+        // A command left with none of its copy's shortcuts keeps its defaults, which can take one from another copy.
+        let Some(id) = reserved.iter().find_map(|(id, bindings)| bindings.iter().all(|b| !adds(id, b)).then_some(*id)) else {
+            break (reserved, seen);
+        };
+        moved.remove(id);
+        if !replaced.contains(id) {
+            taken.extend(defaults.get(id).into_iter().flat_map(|own| own.iter().map(|b| b.trigger.effective(p))));
+        }
+    };
+    taken.extend(seen.iter().filter(|(scope, _)| scope.is_none()).map(|(_, trigger)| *trigger));
     for (id, bindings) in moved {
         let (mut texts, dropped) = entries.get(id).cloned().unwrap_or_default();
         let own: HashSet<Binding> = texts.iter().filter_map(|text| Binding::parse(text).ok()).collect();
         texts.extend(own_defaults(id).iter().filter(|b| taken.insert(b.trigger.effective(p))).map(Binding::to_string));
-        for (i, b) in bindings.iter().enumerate() {
+        texts.extend(reserved[id].iter().map(Binding::to_string));
+        for b in &bindings {
             if texts.len() >= craft::keymap::MAX_BINDINGS {
                 break;
             }
             // A shortcut that is not reserved joins the others when no command has it.
-            let free = i < room(id) || b.scope.is_some() || taken.insert(b.trigger.effective(p));
-            if free && !own.contains(b) {
+            let key = binding_key(b);
+            if !own.contains(b) && (b.scope.is_some() || !taken.contains(&key.1)) && seen.insert(key) {
+                taken.extend(b.scope.is_none().then(|| b.trigger.effective(p)));
                 texts.push(b.to_string());
             }
         }
@@ -2372,6 +2386,10 @@ fn row_bindings(keymap: &Keymap, key: &str) -> (Option<String>, Option<String>) 
         Some(_) => keymap.bindings(&command),
         None => keymap.overrides().get(&stored_key(key)).unwrap_or_default().iter().filter_map(|text| Binding::parse(text).ok()).collect(),
     };
+    binding_texts(&bindings)
+}
+
+fn binding_texts(bindings: &[Binding]) -> (Option<String>, Option<String>) {
     let shortcut = bindings.iter().find(|b| !b.trigger.is_hold()).map(|b| b.trigger.to_string());
     let hold = bindings.iter().find(|b| b.trigger.is_hold()).and_then(|b| b.trigger.chord()).map(|chord| chord.to_string());
     (shortcut, hold)
@@ -2504,6 +2522,10 @@ fn give_back_function_keys(keymap: &mut Keymap) {
 fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let q = text_param(p, "query")?.unwrap_or_default().to_lowercase();
     let keymap = editing_keymap(app)?;
+    let plays = crate::panels::actions::function_keys(&app.ui.actions);
+    let platform = keymap.platform();
+    let copies = crate::type_editing::app_keys(keymap.catalog(), keymap.overrides());
+    let shown = menus::model::shown_framework_edits(&copies, platform, menus::model::edit_keys_outside_actions(&plays, platform));
     // The keymap reads another spelling of a command's key (`cut.export {}`) as the command too.
     let given: HashSet<String> =
         keymap.overrides().iter().filter_map(|(key, _)| craft::keymap::CommandRef::parse_key(key)).map(|command| command.key()).collect();
@@ -2514,7 +2536,9 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
         .filter(|e| listed(&keymap, e))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {
-            let (shortcut, hold) = row_bindings(&keymap, &e.key);
+            let (shortcut, hold) = framework_edit(&e.key)
+                .and_then(|id| shown.get(id))
+                .map_or_else(|| row_bindings(&keymap, &e.key), |keys| binding_texts(keys));
             let key = stored_key(&e.key);
             let overridden = keymap.overrides().get(&key).is_some() || given.contains(&key);
             json!({"id": e.key, "label": e.label, "group": e.group, "shortcut": shortcut, "hold": hold, "default": default_of(&e.key), "overridden": overridden})
@@ -3104,6 +3128,25 @@ mod tests {
         let set = moved(&[("edit.delete", &all[..1]), ("edit.select_all", &custom)]);
         assert_eq!(set.get("edit.clear"), Some(with_defaults("edit.clear", &all[..1]).as_slice()));
         assert_eq!(set.get("select.all"), Some([&all[1..], &custom[..=custom.len() - all.len()]].concat().as_slice()));
+    }
+
+    /// The first copy keeps a shared shortcut only when its app command has room.
+    #[test]
+    fn a_full_clear_entry_leaves_a_shared_copy_shortcut_for_select_all() {
+        let clear: Vec<String> = (1..=craft::keymap::MAX_BINDINGS).map(|i| spelled(&format!("Cmd+Alt+Shift+F{i}"))).collect();
+        let shared = [spelled("Cmd+Alt+Shift+F17")];
+        for room in [0, 1] {
+            let own = &clear[..clear.len() - room];
+            let mut set = Overrides::new();
+            assert!(set.insert("edit.clear", own.to_vec()));
+            assert!(set.insert("edit.delete", shared.to_vec()));
+            assert!(set.insert("edit.select_all", shared.to_vec()));
+            assert!(move_type_copies(&mut set, crate::keymap::platform()));
+            let clear_keys = [own, &shared[..room]].concat();
+            assert_eq!(set.get("edit.clear"), Some(clear_keys.as_slice()));
+            let all = with_defaults("select.all", &shared);
+            assert_eq!(set.get("select.all"), (room == 0).then_some(all.as_slice()));
+        }
     }
 
     /// A shortcut saved for the framework's Delete in one context goes to Clear for that context only, beside one for the
