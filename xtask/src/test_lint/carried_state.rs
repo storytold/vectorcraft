@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use super::counted_rows::impl_head;
+use super::counted_rows::{impl_head, leads_to};
 use super::flow::{Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
@@ -125,6 +125,8 @@ struct Static {
     note: Option<usize>,
     /// The module or the function that it is declared in, or the whole file.
     scope: Span,
+    /// Where a path with modules names it: `inner::FLAGS`.
+    by_path: Vec<usize>,
 }
 
 /// A function or a static: the index of its file and its index there.
@@ -159,21 +161,31 @@ impl<'a> Source<'a> {
                 let name = m[from..close].iter().take_while(|&&c| is_ident(c)).count();
                 let line = file.lines.of(at);
                 let note = note_above(&lines, &notes, line).or(above_block);
-                statics.push(Static { name: String::from_utf8_lossy(&m[from..from + name]).into_owned(), line, note, scope });
+                let name = String::from_utf8_lossy(&m[from..from + name]).into_owned();
+                let by_path = words(&m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| {
+                    let path = String::from_utf8_lossy(&m[path_start(&m, at)..at]);
+                    path.strip_suffix("::").is_some_and(|path| leads_to(&file, path, block, at))
+                });
+                let by_path = by_path.collect();
+                statics.push(Static { name, line, note, scope, by_path });
             }
         }
         Source { path, functions, statics, empty_notes: noted(false), notes, m }
     }
 
-    /// The statics that the function with the body `body` names. Of two with one name, it is the one that is
-    /// declared nearest to the function.
+    /// The statics that the function with the body `body` names. A path such as `inner::FLAGS` names the one of
+    /// the module `inner`. A name without a module is the static that is declared nearest to the function.
     fn named_in(&self, body: Span) -> impl Iterator<Item = usize> + '_ {
         let holds = |outer: Span, inner: Span| outer.0 <= inner.0 && inner.1 <= outer.1;
         let sees = move |own: &Static| holds(own.scope, body) || holds(body, own.scope);
         let nearer = move |other: &Static, own: &Static| other.name == own.name && other.scope != own.scope && holds(own.scope, other.scope);
-        let named =
-            self.statics.iter().enumerate().filter(move |(_, own)| sees(own) && !words(&self.m, own.name.as_bytes(), body.0, body.1).is_empty());
-        named.filter(move |(_, own)| !self.statics.iter().any(|other| sees(other) && nearer(other, own))).map(|(at, _)| at)
+        let nearest = move |own: &Static| sees(own) && !self.statics.iter().any(|other| sees(other) && nearer(other, own));
+        let alone = move |own: &Static| {
+            let mut uses = words(&self.m, own.name.as_bytes(), body.0, body.1).into_iter();
+            uses.any(|at| !self.m[..at].ends_with(b"::")) && nearest(own)
+        };
+        let named = move |own: &Static| own.by_path.iter().any(|&at| body.0 <= at && at < body.1) || alone(own);
+        self.statics.iter().enumerate().filter(move |(_, own)| named(own)).map(|(at, _)| at)
     }
 
     /// The module with the name `name`: the file `name.rs`, or one in the folder `name`.
@@ -438,6 +450,26 @@ mod tests {
         let line = LOST.lines().count() + 3;
         assert_eq!(all.len(), 2, "{all:?}");
         assert!(all[0].starts_with(&format!("crates/doc/src/lost.rs:{line}: [carried-state] `LOST` stays behind")), "{all:?}");
+    }
+
+    /// The path of a static names the module that it is declared in.
+    #[test]
+    fn a_path_names_the_static_of_its_module() {
+        let inner = "mod inner {\n    thread_local! {\n        pub static DEEP: Cell<u8> = const { Cell::new(0) };\n    }\n}\n";
+        let here = DEPTH.replace("fn here() -> Self {\n", "fn here() -> Self {\n        inner::DEEP.get();\n");
+        let depth = here.replace("fn set(&self) {\n", "fn set(&self) {\n        self::inner::DEEP.set(1);\n");
+        assert_eq!(found(&[("crates/doc/src/depth.rs", &format!("{depth}{inner}"))]), Vec::<String>::new());
+        // A static of the file with that name is another one.
+        let own = "thread_local!(static DEEP: Cell<u8> = const { Cell::new(0) });\n";
+        let all = found(&[("crates/doc/src/depth.rs", &format!("{own}{depth}{inner}"))]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[0].starts_with("crates/doc/src/depth.rs:1: [carried-state] `DEEP` stays behind"), "{all:?}");
+        // So is one in a module of that name in another module.
+        let left = depth.replace("inner::DEEP", "left::inner::DEEP").replace("self::left", "left");
+        let all = found(&[("crates/doc/src/depth.rs", &format!("{left}mod left {{\n{inner}}}\nmod right {{\n{inner}}}\n"))]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        let line = left.lines().count() + 1 + inner.lines().count() + 2 + 3;
+        assert!(all[0].starts_with(&format!("crates/doc/src/depth.rs:{line}: [carried-state] `DEEP` stays behind")), "{all:?}");
     }
 
     #[test]
