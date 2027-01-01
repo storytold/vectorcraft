@@ -459,9 +459,10 @@ fn a_library_gradient_keeps_its_aspect_ratio_and_focal_point() {
 }
 
 /// The shape of a gradient in a library's file is put in range: its aspect ratio, and a focal point that is not in the
-/// gradient.
+/// gradient. The focal point of a gradient whose aspect ratio is put in range keeps its place in the gradient.
 #[test]
 fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
+    use craft_geom::Point;
     use vectorcraft_color::{GradientGeom, GradientPaint};
 
     let mut s = session();
@@ -470,10 +471,15 @@ fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
     run(&mut s, "paint.setFill", json!({"gradient": {"kind": "radial", "aspect": 50, "focalOffset": [0.4, -0.2]}, "ids": [a]}));
     let good = gradient(&paint_of(&s, &a, false)).clone();
     let shape = good.own_shape().expect("an aspect ratio and a focal point");
-    for (what, shape) in [
-        ("a huge aspect ratio", GradientGeom { aspect: 1e9, ..shape }),
-        ("a focal point far away", GradientGeom { focal: Some(craft_geom::Point::new(50.0, -40.0)), ..shape }),
-        ("a vector without a length", GradientGeom { end: shape.start, ..shape }),
+    // Where the focal point is in the gradient, in radii along and across its vector.
+    let place = |shape: &GradientGeom| shape.unit_frame().zip(shape.focal).map(|(frame, focal)| frame.inverse() * focal);
+    let off_center = Point::new(0.3, 0.5);
+    let tall = GradientGeom { aspect: 1e4, focal: None, ..shape };
+    let tall = GradientGeom { focal: tall.unit_frame().map(|frame| frame * off_center), ..tall };
+    for (what, shape, want) in [
+        ("a huge aspect ratio", tall, Some(off_center)),
+        ("a focal point far away", GradientGeom { focal: Some(Point::new(50.0, -40.0)), ..shape }, None),
+        ("a vector without a length", GradientGeom { end: shape.start, ..shape }, None),
     ] {
         let paint = GradientPaint { shape: Some(shape), geom: None, ..good.clone() };
         let file = json!({"name": "Odd", "gradients": [{"name": "Odd", "gradient": paint}]});
@@ -481,11 +487,13 @@ fn a_library_gradient_with_a_shape_out_of_range_is_put_in_range() {
         run(&mut s, "library.use", json!({"library": lib, "kind": "fillGradient", "item": "Odd"}));
         let used = gradient(&paint_of(&s, &a, false)).clone();
         assert_eq!(used.gradient, good.gradient, "{what}");
-        let Some(got) = used.own_shape() else { continue };
+        let got = used.own_shape().unwrap_or_else(|| panic!("{what}: a round gradient"));
         assert!(GradientGeom::ASPECT_RANGE.contains(&got.aspect.abs()), "{what}: {}", got.aspect);
-        let Some(focal) = got.focal else { continue };
-        let from_center = got.unit_frame().map(|frame| (frame.inverse() * focal).to_vec2().hypot());
-        assert!(from_center.is_some_and(|d| d <= 1.0 + 1e-6), "{what}: the focal point is at {from_center:?} of the radius");
+        let place = place(&got);
+        assert!(place.is_none_or(|place| place.to_vec2().hypot() <= 1.0 + 1e-6), "{what}: the focal point is at {place:?}");
+        if let Some(want) = want {
+            assert!(place.is_some_and(|place| place.distance(want) < 1e-6), "{what}: the focal point is at {place:?}");
+        }
     }
 }
 

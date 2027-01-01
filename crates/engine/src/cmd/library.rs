@@ -1011,14 +1011,16 @@ fn same_colors(a: &LibraryTheme, b: &LibraryTheme) -> bool {
 
 /// The aspect ratio and focal point that library gradient `g` has on each object it paints ([`GradientPaint::shape`]):
 /// those it shows now, with the aspect ratio held to [`GradientGeom::ASPECT_RANGE`] and a focal point outside its
-/// ellipse pulled into it. A shape in range that is measured on the unit box stays exactly as it is.
+/// ellipse pulled into it. The focal point keeps its place in the ellipse when the aspect ratio changes. A shape in
+/// range that is measured on the unit box stays exactly as it is.
 fn library_shape(g: &GradientPaint) -> Option<GradientGeom> {
     let mut shape = g.own_shape().filter(|shape| shape.aspect.is_finite())?;
     let unit = GradientGeom::fit(g.gradient.kind, GraphicStyle::UNIT_BOX, 0.0);
     let inside = |focal: craft_geom::Point| shape.unit_frame().is_some_and(|frame| (frame.inverse() * focal).to_vec2().hypot() <= 1.0);
     let in_range = GradientGeom::ASPECT_RANGE.contains(&shape.aspect.abs()) && shape.focal.is_none_or(inside);
     if !in_range || (shape.start, shape.end) != (unit.start, unit.end) {
-        let placed = GradientGeom { aspect: GradientGeom::clamp_aspect(shape.aspect), ..shape };
+        let mut placed = GradientGeom { aspect: GradientGeom::clamp_aspect(shape.aspect), ..shape };
+        placed.keep_focal_from(&shape);
         shape = GradientPaint { geom: Some(placed), ..g.clone() }.own_shape()?;
     }
     shape.focal = shape.focal.filter(|focal| focal.is_finite());
