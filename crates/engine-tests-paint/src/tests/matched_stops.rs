@@ -2,7 +2,7 @@
 //! stops that an edit adds, copies, removes and recolors in each.
 
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, GradientKind, Paint};
+use vectorcraft_color::{Color, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
 use crate::*;
@@ -601,11 +601,17 @@ fn an_action_leaves_out_freeform_art_only_with_skip_freeform() {
     }
 }
 
-/// A recolor of a freeform point changes that point in each selected freeform gradient and leaves a solid color that is
-/// selected with them as it is. The first gradient that it changes becomes the last one used. An edit of the opacity is
-/// refused because of the solid color.
+/// The stored points of a freeform gradient.
+fn points_of(paint: &Paint) -> &[FreeformPoint] {
+    let Paint::Gradient(g) = paint else { panic!("not a gradient: {paint:?}") };
+    &g.freeform.as_ref().unwrap().points
+}
+
+/// An edit of a freeform point is refused when a solid color is selected with the freeform gradients. With `skipMissing`
+/// it changes that point in each gradient and leaves the solid color as it is, and the first gradient that it changes
+/// becomes the last one used.
 #[test]
-fn a_freeform_point_recolor_leaves_solid_colors_as_they_are() {
+fn a_freeform_point_edit_leaves_out_solid_colors_only_with_skip_missing() {
     for place in PLACES {
         let edit_point = |two: &mut Two, mut params: Value| {
             params["index"] = json!(0);
@@ -623,27 +629,84 @@ fn a_freeform_point_recolor_leaves_solid_colors_as_they_are() {
         two.s.last_solid = last_solid;
 
         let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
-        let error = edit_point(&mut two, json!({"opacity": 0.5})).unwrap_err();
-        assert!(error.contains("not a freeform gradient"), "{place:?}: {error}");
-        assert_eq!(two.s.doc().unwrap().doc, doc, "{place:?}: after the refused edit");
-        assert_eq!(two.steps(), steps, "{place:?}: after the refused edit");
+        for params in [json!({"opacity": 0.5}), json!({"color": "#ff0000"}), json!({"recolor": "invert", "skipMissing": false})] {
+            let what = format!("{place:?}, {params}");
+            let error = edit_point(&mut two, params).unwrap_err();
+            assert!(error.contains("not a freeform gradient"), "{what}: {error}");
+            assert_eq!(two.s.doc().unwrap().doc, doc, "{what}");
+            assert_eq!(two.steps(), steps, "{what}");
+        }
 
-        // A gray is its own complement, so only the second gradient changes at first.
-        for (recolor, want, changed) in [("complement", ["#808080", "#e0c0a0"], 1), ("invert", ["#7f7f7f", "#1f3f5f"], 0)] {
-            let what = format!("{place:?}, {recolor}");
+        // The color of the point in each gradient after the edit, and the first gradient that the edit changes. A gray is
+        // its own complement.
+        for (mut params, want, changed) in [
+            (json!({"recolor": "complement"}), ["#808080", "#e0c0a0"], 1),
+            (json!({"recolor": "invert"}), ["#7f7f7f", "#1f3f5f"], 0),
+            (json!({"color": "#1f3f5f"}), ["#1f3f5f", "#1f3f5f"], 0),
+        ] {
+            let what = format!("{place:?}, {params}");
+            params["skipMissing"] = json!(true);
             let undo = two.steps().0;
-            edit_point(&mut two, json!({"recolor": recolor})).unwrap();
+            edit_point(&mut two, params).unwrap();
             let gradients = two.gradients(true);
-            let color = |paint: &Paint| match paint {
-                Paint::Gradient(g) => g.freeform.as_ref().unwrap().points[0].color.to_hex(),
-                other => panic!("not a gradient: {other:?}"),
-            };
-            assert_eq!(gradients.iter().map(color).collect::<Vec<_>>(), want, "{what}");
+            assert_eq!(gradients.iter().map(|paint| points_of(paint)[0].color.to_hex()).collect::<Vec<_>>(), want, "{what}");
             assert_eq!(two.paints(two.ids[0])[0], solid, "{what}");
             assert_eq!(Paint::Gradient(Box::new(two.s.last_gradient.clone())), gradients[changed], "{what}: the last gradient used");
             assert_eq!(two.s.last_solid, last_solid, "{what}: the last color used");
             assert_eq!(two.steps().0, undo + 1, "{what}: one step");
         }
+    }
+}
+
+/// With `skipMissing` an edit of a freeform point also leaves out gradients with fewer points, as one undo step. Without
+/// it, the edit is refused. It is also refused for a point that none of the gradients has, and for a value of the option
+/// that is not a boolean.
+#[test]
+fn a_freeform_point_edit_leaves_out_gradients_with_fewer_points_only_with_skip_missing() {
+    for place in PLACES {
+        let stroke = place == Place::Strokes;
+        let mut two = Two::new(place, [grays(), colors()]);
+        two.edit(json!({"kind": "freeform"}));
+        for i in [0, 1] {
+            two.select(Some(i));
+            run(&mut two.s, "paint.freeform.setPoint", json!({"stroke": stroke, "index": 0, "color": "#808080"}));
+        }
+        // The second gradient, which is still selected, gets fewer points than the first.
+        let last = points_of(&two.gradients(true)[0]).len() - 1;
+        while points_of(&two.gradients(true)[1]).len() > last {
+            run(&mut two.s, "paint.freeform.deletePoint", json!({"stroke": stroke, "index": 0}));
+        }
+        two.select(None);
+
+        let (doc, steps, before) = (two.s.doc().unwrap().doc.clone(), two.steps(), two.gradients(true));
+        let edit = |index: usize| json!({"stroke": stroke, "index": index, "color": "#ff0000"});
+        let skipping = |index: usize, skip: Value| {
+            let mut params = edit(index);
+            params["skipMissing"] = skip;
+            params
+        };
+        for (params, want) in [
+            (edit(last), format!("no point {last} ")),
+            (skipping(last + 1, json!(true)), format!("no point {} ", last + 1)),
+            (skipping(last, json!("yes")), "`skipMissing` must be true or false".to_owned()),
+            (skipping(last, Value::Null), "`skipMissing` must be true or false".to_owned()),
+        ] {
+            let error = two.s.execute("paint.freeform.setPoint", &params).unwrap_err().to_string();
+            assert!(error.contains(&want), "{place:?}, {params}: {error}");
+            assert_eq!(two.s.doc().unwrap().doc, doc, "{place:?}, {params}");
+            assert_eq!(two.steps(), steps, "{place:?}, {params}");
+        }
+
+        run(&mut two.s, "paint.freeform.setPoint", skipping(last, json!(true)));
+        let after = two.gradients(true);
+        let mut want = points_of(&before[0]).to_vec();
+        want[last].color = Color::rgb8(255, 0, 0);
+        assert_eq!(points_of(&after[0]), want, "{place:?}: the gradient with the point");
+        assert_eq!(after[1], before[1], "{place:?}: the gradient without it");
+        assert_eq!(two.steps().0, steps.0 + 1, "{place:?}: one step");
+        assert_eq!(Paint::Gradient(Box::new(two.s.last_gradient.clone())), after[0], "{place:?}: the last gradient used");
+        run(&mut two.s, "edit.undo", json!({}));
+        assert_eq!(two.gradients(true), before, "{place:?}: undone");
     }
 }
 

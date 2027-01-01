@@ -1880,10 +1880,12 @@ pub(crate) fn point_edit_params(app: &VectorcraftApp, mut params: Value) -> Valu
 }
 
 /// Edit a freeform point with the `paint.freeform.setPoint` params `params` (live while dragging) and return the edit's
-/// error. The edit joins the open preview of the same point, where it replaces the last edit if that set the same
-/// fields. A recolor starts from the point's current color, so it adds a step to the preview.
+/// error. Selected art without the point stays as it is. The edit joins the open preview of the same point, where it
+/// replaces the last edit if that set the same fields. A recolor starts from the point's current color, so it adds a
+/// step to the preview.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
-    let params = point_edit_params(app, params);
+    let mut params = point_edit_params(app, params);
+    params["skipMissing"] = json!(true);
     let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
     let previous = previous.filter(|(command, previous)| {
         let stroke = !app.session.fill_active;

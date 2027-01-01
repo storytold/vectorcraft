@@ -2040,7 +2040,7 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
             ("paint.editGradient", params)
         }
         Target::FreeformPoint { stroke, owner, type_paths, index, added, .. } => {
-            let mut params = json!({ "color": color_json(&c), "stroke": stroke, "keepModel": true });
+            let mut params = json!({ "color": color_json(&c), "stroke": stroke, "keepModel": true, "skipMissing": true });
             if added.is_none() {
                 params["index"] = json!(index);
                 set_owner(&mut params, *owner, !type_paths.is_empty());

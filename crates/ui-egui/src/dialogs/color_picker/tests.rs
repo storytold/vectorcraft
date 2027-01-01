@@ -1321,6 +1321,36 @@ fn a_freeform_point_picker_on_whole_type_keeps_its_owner_after_selecting_charact
     assert!(target.paint_row_problem(&app).is_none());
 }
 
+/// A color picked for a freeform point of whole type goes to the runs whose gradient has the point. A run whose gradient
+/// has fewer points keeps its fill.
+#[test]
+fn a_freeform_point_picker_on_whole_type_leaves_out_a_run_without_the_point() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "freeform"}})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    app.run("paint.freeform.deletePoint", json!({"stroke": false, "index": 0})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let fills = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        text.runs.iter().map(|run| run.style.fill.clone()).collect::<Vec<_>>()
+    };
+    let before = fills(&app);
+    assert_eq!(before.len(), 2, "two runs with different gradients");
+    let index = app.session.proxy_freeform(false).unwrap().0.points.len() - 1;
+    app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let after = fills(&app);
+    let Paint::Gradient(g) = &after[0] else { panic!("the first run keeps a gradient") };
+    assert_eq!(g.freeform.as_ref().unwrap().points[index].color.to_hex(), "#008000");
+    assert_eq!(after[1..], before[1..], "the run without the point");
+}
+
 #[test]
 fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
     let (mut app, ctx) = app();
