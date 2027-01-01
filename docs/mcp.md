@@ -13436,7 +13436,8 @@ or with a blend mode, lets the overprinting paint in it keep the inks below the 
 (`isolate`) it does not, and the paint overprints only inside it. Brush art below 100% opacity on an overprinting stroke
 keeps the inks below too, or knocks out with a warning when the art isolates blending. Where opaque pieces of the brush
 art of one overprinting stroke overlap, each keeps the inks of the ones below it, so their inks add up. Fills and strokes
-at 0% opacity do not overprint. These are VectorCraft's own rules.
+that draw nothing, at 0% opacity or in a gradient whose stops are all clear, do not overprint, but brush art on such a
+gradient stroke does. These are VectorCraft's own rules.
 In a PDF/A file every image colored with a spot color or [Registration] is written in process
 colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
 art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has
