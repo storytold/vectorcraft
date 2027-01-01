@@ -56,12 +56,13 @@ pub(super) struct FileToUpdate {
 type UpdateOf = (FileOf, bool);
 
 impl FileToUpdate {
-    /// The files of the groups of `d` that `include` accepts (only those of objects `ids` when given),
-    /// the links told apart by `places`, with the color settings of `policies`, which are the document's.
-    /// No file is looked for.
+    /// The files of the groups of `d` that `include` accepts (only those of objects `ids` when given, and
+    /// without the objects `except`), the links told apart by `places`, with the color settings of
+    /// `policies`, which are the document's. No file is looked for.
     pub(super) fn all(
         d: &Document,
         ids: Option<&[NodeId]>,
+        except: &BTreeSet<u64>,
         places: &FilePlaces,
         policies: &fileio::ImagePolicies,
         include: &impl Fn(&Group) -> bool,
@@ -72,7 +73,7 @@ impl FileToUpdate {
             inks: ShownInks { through: Arc::clone(policies.color_settings()), own: group.own_profile && shows_own },
             group,
         };
-        groups_apart(d, ids, &places.places).into_iter().filter(include).map(of).collect()
+        groups_apart(d, ids, except, &places.places).into_iter().filter(include).map(of).collect()
     }
 
     fn of(&self) -> UpdateOf {
@@ -146,8 +147,8 @@ pub(super) enum Updated {
 /// command ([`Session::prepare_update`]).
 pub struct UpdateJob {
     ids: Option<Vec<NodeId>>,
-    /// The links of all the objects the first job was given. `None` until that job is read, and when it
-    /// was given none.
+    /// The links that the objects the first job was given had then, or all linked objects when it was given
+    /// none. `None` until that job is read.
     links: Option<EmbedLinks>,
     doc: Arc<Document>,
     paths: LinkPaths,
@@ -185,11 +186,14 @@ impl UpdateJob {
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
         let Self { ids, links, doc, paths, policies } = self;
-        let links = links.or_else(|| ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied())));
+        let links = links.unwrap_or_else(|| {
+            let art = with_brush_art(&doc);
+            ids.as_ref().map_or_else(|| EmbedLinks::all(&art), |ids| EmbedLinks::of(&art, ids.iter().copied()))
+        });
         let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {
             let include = |_: &Group| true;
             let places = FilePlaces::find(&doc, ids.as_deref(), paths.base(), &include);
-            let files = FileToUpdate::all(&doc, ids.as_deref(), &places, &policies, &include);
+            let files = FileToUpdate::all(&doc, ids.as_deref(), &lost(&links, &doc, ids.as_deref()), &places, &policies, &include);
             // The files are read without keeping the document as it was.
             drop(doc);
             let mut reads = ImageReads::new();
@@ -200,48 +204,67 @@ impl UpdateJob {
             let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
             Ok::<_, EngineError>((places, files))
         })?;
-        Ok(UpdateRead { links, places, files, paths, policies, left_out: Arc::default() })
+        Ok(UpdateRead { links, named: ids.is_some(), places, files, paths, policies, left_out: BTreeSet::new() })
     }
+}
+
+/// The objects of `links` that were deleted from `doc` or linked there to other files since. The objects
+/// `ids` that a call names now are left out.
+fn lost(links: &EmbedLinks, doc: &Document, ids: Option<&[NodeId]>) -> BTreeSet<u64> {
+    let mut lost = links.lost(&with_brush_art(doc));
+    for id in ids.unwrap_or_default() {
+        lost.remove(&id.0);
+    }
+    lost
 }
 
 /// What an [`UpdateJob`] read, for the `links.update` that follows ([`Session::hand_in_update`]).
 pub struct UpdateRead {
-    links: Option<EmbedLinks>,
+    /// The links that the objects of the call had when the first job was made.
+    links: EmbedLinks,
+    /// Whether the call names its objects. One that names none is for all linked objects.
+    named: bool,
     places: FilePlaces,
     files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
     /// See [`Self::leave_out`].
-    left_out: Arc<BTreeSet<u64>>,
+    left_out: BTreeSet<u64>,
 }
 
 impl UpdateRead {
     /// Keeps objects `ids` as they are where the call does not name them: those in symbols, patterns and
     /// opacity masks otherwise follow a named object that shows the same file.
     pub fn leave_out(&mut self, ids: BTreeSet<u64>) {
-        self.left_out = Arc::new(ids);
+        self.left_out = ids;
     }
 
     /// The objects of [`Self::leave_out`].
-    pub(super) fn left_out(&self) -> Arc<BTreeSet<u64>> {
-        Arc::clone(&self.left_out)
+    pub(super) fn left_out(&self) -> &BTreeSet<u64> {
+        &self.left_out
+    }
+
+    /// The objects of the call that were deleted from the document of `st` or linked there to other files
+    /// since the first job was made, without the objects `ids` that it names now. The call leaves them as
+    /// they are.
+    pub(super) fn lost(&self, st: &crate::DocState, ids: Option<&[NodeId]>) -> BTreeSet<u64> {
+        lost(&self.links, &st.doc, ids)
     }
 
     /// The links the objects named by the call had when the first job was made. `None` when it named none.
     pub fn links(&self) -> Option<&EmbedLinks> {
-        self.links.as_ref()
+        self.named.then_some(&self.links)
     }
 
-    /// Whether the call still updates something in `st`: it names no objects, or one of those it named
-    /// still has its link.
+    /// Whether the call still updates something in `st`: one of the objects it is for still has its link.
     pub fn has_targets(&self, st: &crate::DocState) -> bool {
-        self.links.as_ref().is_none_or(|links| !links.left_in(st).is_empty())
+        self.lost(st, None).len() < self.links.count()
     }
 
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
     /// does now, whose policies are `policies`.
     pub(super) fn follows(&self, st: &crate::DocState, policies: &fileio::ImagePolicies, ids: Option<&[NodeId]>) -> bool {
-        self.links.is_some() == ids.is_some() && self.paths == LinkPaths::of(st) && self.policies.same_as(policies) && self.places.cover(&st.doc, ids)
+        self.named == ids.is_some() && self.paths == LinkPaths::of(st) && self.policies.same_as(policies) && self.places.cover(&st.doc, ids)
     }
 
     /// The places the links lead to, for the one call that uses what was read.
@@ -261,23 +284,27 @@ impl UpdateRead {
         self.files.remove(&file.of()).map(|(_, updated)| updated)
     }
 
-    /// A job for reads that no longer match the document's links, color settings, or link base.
-    /// For explicit ids, it keeps only objects that still have their links. No file lookup runs here.
+    /// A job for reads that no longer match the document's links, color settings, or link base. It is not
+    /// for the objects that were linked to other files since the first job was made. No file lookup runs
+    /// here.
     pub fn again(&self, st: &crate::DocState) -> Option<UpdateJob> {
         self.again_except(st, &BTreeSet::new())
     }
 
     /// [`Self::again`] without the objects of `left_out`, when the call named its objects.
     pub fn again_except(&self, st: &crate::DocState, left_out: &BTreeSet<u64>) -> Option<UpdateJob> {
-        let left = |links: &EmbedLinks| links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
-        let ids = self.links.as_ref().map(left);
-        if ids.as_ref().is_some_and(Vec::is_empty) {
+        let left = || self.links.left_in(st).into_iter().filter(|id| !left_out.contains(&id.0)).collect::<Vec<_>>();
+        let ids = self.named.then(left);
+        if !self.has_targets(st) || ids.as_ref().is_some_and(Vec::is_empty) {
             return None;
         }
-        let now = UpdateJob::new(st, ids, self.links.clone());
+        let now = UpdateJob::new(st, ids, Some(self.links.clone()));
         let ids = now.ids.as_deref();
-        let read = self.follows(st, &now.policies, ids)
-            && FileToUpdate::all(&st.doc, ids, &self.places, &now.policies, &|_: &Group| true).iter().all(|file| self.holds(file));
+        let holds_all = || {
+            let files = FileToUpdate::all(&st.doc, ids, &self.lost(st, ids), &self.places, &now.policies, &|_: &Group| true);
+            files.iter().all(|file| self.holds(file))
+        };
+        let read = self.follows(st, &now.policies, ids) && holds_all();
         (!read).then_some(now)
     }
 }
@@ -292,8 +319,9 @@ impl Session {
         (!job.names().is_empty()).then_some(job)
     }
 
-    /// Gives the next `links.update` the files an [`UpdateJob`] read. It reads those itself whose
-    /// objects have another link by then. `None` drops what was given and not used.
+    /// Gives the next `links.update` the files an [`UpdateJob`] read. It reads those itself whose objects
+    /// have another link by then, when it names them. An object it does not name keeps what it shows when it
+    /// was linked to another file since the first job was made. `None` drops what was given and not used.
     pub fn hand_in_update(&mut self, read: Option<UpdateRead>) {
         self.update_hand_off = read;
     }

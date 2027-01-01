@@ -34,3 +34,11 @@
   when the gradient is dragged onto other art or made into a swatch. The edits of a gradient hold the ratio to
   0.5% to 32,767%. Test: `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` in
   `crates/engine-tests-paint/src/tests/focal.rs`.
+- Update Link for all modified links, as from a menu or a shortcut, leaves an image as it is that was linked to
+  another file while the files were read, also when that file changed after the relink. An update of named
+  images does the same for an image in a symbol, a pattern or an opacity mask whose new file another image of
+  the update shows. Tests: `an_update_leaves_an_image_that_was_relinked_while_its_files_were_read` and
+  `an_update_of_all_links_has_no_targets_once_every_image_lost_its_link` in
+  `crates/engine-tests-files/src/tests/links.rs`, and
+  `an_update_leaves_an_image_that_was_relinked_while_its_file_was_read` in
+  `crates/ui-egui/src/placing/tests.rs`.

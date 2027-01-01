@@ -4929,6 +4929,74 @@ fn an_update_read_retries_only_targets_that_keep_their_links() {
     assert!(retry.read().unwrap().again(s.doc().unwrap()).is_none());
 }
 
+/// An image that is linked to another file while the files of an update are read keeps what the relink gave it,
+/// although that file changed since. So does an image in a symbol, and one whose new file another image of the
+/// update shows. The files of the other images are read again. An update of all links does as one of named
+/// images.
+#[test]
+fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
+    let width = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.stored_node(id).unwrap().0.kind {
+        NodeKind::Image(im) => im.width,
+        kind => panic!("no image: {kind:?}"),
+    };
+    let cases = [(false, false, false), (false, false, true), (false, true, true), (true, false, true), (true, true, true)];
+    for (named, in_symbol, shared) in cases {
+        let case = format!("named: {named}, in a symbol: {in_symbol}, a file of another image: {shared}");
+        let dir = Folder::new("update-ahead-relinked");
+        let [first, kept, shown, apart] = ["first.png", "kept.png", "shown.png", "apart.png"].map(|name| dir.file(name));
+        for (path, width) in [(&first, 20), (&kept, 21), (&shown, 22), (&apart, 23)] {
+            write(path, &png(width, 20, RED));
+        }
+        let mut s = session();
+        let mut moved = place(&mut s, &first);
+        if in_symbol {
+            s.execute("symbol.new", &json!({"name": "Mark", "ids": [moved.0]})).unwrap();
+            moved = stored_image_in(&s, StoredRoot::Symbol(0));
+        }
+        let [kept_id, shown_id] = [&kept, &shown].map(|path| place(&mut s, path));
+        write(&first, &png(30, 20, RED));
+        write(&kept, &png(31, 20, RED));
+        let call = |ids: &[NodeId]| if named { json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}) } else { json!({}) };
+        let read = s.prepare_update(&call(&[moved, kept_id, shown_id])).unwrap().read().unwrap();
+
+        let target = if shared { &shown } else { &apart };
+        s.execute("links.relink", &json!({"ids": [moved.0], "path": target})).unwrap();
+        write(target, &png(50, 20, RED));
+        assert!(read.again(s.doc().unwrap()).is_none(), "{case}: no file is read for the relinked image");
+        // An update of another image meanwhile has the files read again.
+        s.execute("links.update", &json!({"ids": [kept_id.0]})).unwrap();
+        write(&kept, &png(41, 20, RED));
+        let read = read.again(s.doc().unwrap()).expect("the image shows a newer file").read().unwrap();
+        assert!(read.again(s.doc().unwrap()).is_none(), "{case}: the files are read again once");
+        let lost = read.links().map(|links| s.links_lost(links));
+        assert_eq!(lost, named.then(|| [moved.0].into()), "{case}");
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call(&[kept_id, shown_id])).unwrap();
+        let (relinked, other) = if shared { (22, 50) } else { (23, 22) };
+        assert_eq!([moved, kept_id, shown_id].map(|id| width(&s, id)), [relinked, 41, other], "{case}: {r}");
+    }
+}
+
+/// An update of all links ends without another read once no image keeps the link it had.
+#[test]
+fn an_update_of_all_links_has_no_targets_once_every_image_lost_its_link() {
+    let dir = Folder::new("update-ahead-none-left");
+    let [first, second, other] = ["first.png", "second.png", "other.png"].map(|name| dir.file(name));
+    for (path, width) in [(&first, 20), (&second, 21), (&other, 22)] {
+        write(path, &png(width, 20, RED));
+    }
+    let mut s = session();
+    let [a, b] = [&first, &second].map(|path| place(&mut s, path));
+    let read = s.prepare_update(&json!({})).unwrap().read().unwrap();
+    s.execute("links.relink", &json!({"ids": [a.0], "path": other})).unwrap();
+    assert!(read.has_targets(s.doc().unwrap()), "the second image keeps its link");
+    s.execute("edit.clear", &json!({"ids": [b.0]})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(!read.has_targets(st) && read.again(st).is_none(), "one image has another link, the other was deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(read.has_targets(s.doc().unwrap()), "the second image is back");
+}
+
 /// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also
 /// under color policies that change no image: the file is gone when the image is embedded.
 #[test]
