@@ -407,7 +407,8 @@ pub struct DocState {
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
-    /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
+    /// ([`cmd::fileio::gives_import_options`]), for a font drawing and once a save has written over
+    /// the file. Not saved.
     pub source_file: Option<SourceFile>,
     /// The version of the document's own file that the app last read or wrote ([`Self::own_file_at`]).
     /// Its writes in the background share the cell. Not saved.

@@ -529,6 +529,95 @@ fn a_restored_copy_keeps_the_format_of_an_opened_template() {
     }
 }
 
+/// The name of the one copy `file.recovery.save` writes now, `None` when the copies are current.
+fn copied(s: &mut Session) -> Option<String> {
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    let saved = r["saved"].as_array().unwrap();
+    assert!(saved.len() < 2, "{r}");
+    saved.first().map(|copy| copy["file"].as_str().unwrap().to_string())
+}
+
+/// Save a Copy can give the file of an opened template another format. The copy is then written again, so
+/// the restored document still refuses to replace that file through a link.
+#[test]
+fn a_restored_copy_protects_the_format_a_save_a_copy_gave_the_opened_template() {
+    use super::lossy_exports::REPLACES_DRAWING;
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-template-format");
+    let (drawing, link) = (dir.join("Card.vctemplate"), dir.join("alias.vctemplate"));
+    session().0.execute("file.saveAsTemplate", &json!({"path": drawing})).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let mut s = relaunch(&store);
+    s.execute("document.open", &json!({"path": drawing})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 5, "height": 5})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    s.execute("file.saveCopy", &json!({"path": drawing, "format": "svg"})).unwrap();
+    assert_eq!(copied(&mut s), copy, "the copy records the file's new format");
+    assert_eq!(copied(&mut s), None, "and is written for it once");
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(copied(&mut s), None, "the restored document has its copy");
+    std::fs::hard_link(&drawing, &link).unwrap();
+    let svg = std::fs::read(&drawing).unwrap();
+    let e = s.execute("file.saveAsTemplate", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), svg);
+}
+
+/// Save a Copy over the file an import left things out of ends the protection of that file, also for the
+/// restored document.
+#[test]
+fn a_restored_copy_does_not_protect_an_imported_file_that_was_written_over() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-import-replaced");
+    let file = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, b"the original").unwrap();
+    let (mut s, store) = session();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(file.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    let copy = copied(&mut s);
+    s.execute("file.saveCopy", &json!({"path": file, "acknowledgeLoss": true})).unwrap();
+    assert_eq!(s.doc().unwrap().imported_from, None);
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let st = s.doc().unwrap();
+    assert_eq!((st.imported_from.as_deref(), st.import_losses.len()), (None, 0));
+}
+
+/// A Save As that ends after newer edits were copied leaves those edits unsaved and gives the document
+/// another file: the restored document has that file.
+#[test]
+fn a_restored_copy_has_the_file_a_save_as_gave_the_document_after_it_was_copied() {
+    use crate::cmd::fileio::{SaveMode, save_job, save_plan};
+
+    let dir = vectorcraft_testkit::TempDir::new("recovery-save-as");
+    let [first, second] = ["first", "second"].map(|name| dir.join(format!("{name}.vectorcraft")).to_string_lossy().into_owned());
+    let (mut s, store) = session();
+    s.execute("document.save", &json!({"path": first})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": second})).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, _| Ok(())).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 130, "y": 10, "width": 20, "height": 20})).unwrap();
+    let copy = copied(&mut s);
+    assert!(copy.is_some());
+    job.complete(&mut s, uid);
+    assert!(s.doc().unwrap().is_dirty(), "the newer edit is not in the saved file");
+    assert_eq!(copied(&mut s), copy);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert_eq!(s.doc().unwrap().path, Some(second));
+}
+
 /// A file replaced between its read and its conversion has other contents than the document, so
 /// opening it again reads it.
 #[test]

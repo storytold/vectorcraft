@@ -25816,7 +25816,9 @@ others as outlines, and `none` or `complete` adds a note saying so.
 Modified documents get recovery copies (`file.recovery.save`; the app runs it every `autosaveInterval` minutes while
 `autosaveRecovery` is on, skipping documents of more than 20,000 objects while `recoveryOffForComplex` is on). While a
 dialog previews its values, the copy holds the document without the preview, and the preview does not count as a
-change. A copy goes when its document is saved, reverted or closed, so copies still there after the app quits were left
+change. A copy also records the document's own file and the files it was read from. When a save changes those while
+edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
+goes when its document is saved, reverted or closed, so copies still there after the app quits were left
 by a crash. The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a

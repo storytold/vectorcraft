@@ -117,7 +117,7 @@ fn saved_session(dir: &TempDir) -> (Session, PathBuf) {
     (s, drawing)
 }
 
-const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+pub(super) const REPLACES_DRAWING: &str = "would replace the drawing with another format";
 
 /// A writer that makes the target a link to the drawing as it receives the first bytes.
 struct LinkOnWrite<'a> {
@@ -452,6 +452,32 @@ fn an_export_protects_the_file_a_document_was_converted_from() {
         run(&mut s, "document.export", &json!({"path": path.to_string_lossy()}));
         assert!(std::fs::read_to_string(path).unwrap().contains("<svg"), "{}", path.display());
     }
+}
+
+/// Save a Copy can give the file a document was converted from another format. A link to that file is
+/// then protected from the format it had before, and may get the new one.
+#[test]
+fn an_export_protects_the_format_a_save_a_copy_gave_the_converted_file() {
+    let dir = TempDir::new("exports-converted-replaced");
+    let (drawing, link) = (dir.join("drawing.svg"), dir.join("alias.svg"));
+    let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#;
+    std::fs::write(&drawing, art).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "document.open", &json!({"path": drawing}));
+    assert_eq!(s.doc().unwrap().converted_from().map(|from| from.format.as_str()), Some("svg"));
+    run(&mut s, "file.saveCopy", &json!({"path": drawing, "format": "pdf"}));
+    std::fs::hard_link(&drawing, &link).unwrap();
+    let pdf = std::fs::read(&drawing).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"), "the file has the new format");
+
+    let e = s.execute("document.export", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), pdf);
+
+    let plain = dir.join("alias");
+    std::fs::hard_link(&drawing, &plain).unwrap();
+    run(&mut s, "document.export", &json!({"path": plain, "format": "pdf"}));
+    assert!(std::fs::read(&plain).unwrap().starts_with(b"%PDF-"));
 }
 
 /// An export in a different format is refused even when the link has the drawing's extension.
