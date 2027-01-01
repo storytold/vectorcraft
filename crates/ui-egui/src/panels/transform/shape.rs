@@ -20,7 +20,7 @@ use crate::VectorcraftApp;
 use crate::caches::ShapeNumbers;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_edits, apply_scoped_number};
-use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, corner_style};
+use crate::panels::{apply_corner_kind, corner_entries, corner_radius_field, corner_radius_row, shared_corner_kind};
 
 /// What a number row counts, which sets its unit, decimals and range.
 #[derive(Clone, Copy)]
@@ -38,7 +38,8 @@ const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
 /// A live rectangle's, polygon's, star's, ellipse's or line's properties (Transform and Properties panels, and for
 /// the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon and Star Properties headings; an
-/// ellipse's and a line's heading always show. A number is blank while the selected shapes of the kind differ in it.
+/// ellipse's and a line's heading always show. While the selected shapes of the kind differ in a number, it is blank,
+/// and while the corners that a Corner select sets differ in their kind, the select is mixed.
 /// Returns false, drawing nothing, for other live shapes, and for a line unless every selected object is one.
 pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, headed: bool) -> bool {
     match live {
@@ -57,7 +58,7 @@ pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, l
         }),
         LiveShape::Ellipse { .. } => under_heading(ui, Some(tl!("Ellipse Properties:")), |ui| {
             let target = shape_edit_target(app);
-            let (_, [start, end, _]) = shared_numbers(app, live);
+            let [start, end, _] = shared_numbers(app, live).rows;
             angle_row(app, ui, live, "ellipseAngle", target);
             pie_rows(app, ui, (start, end), target);
         }),
@@ -141,7 +142,7 @@ fn number_row(
 /// A live rectangle's, ellipse's or polygon's Angle row (counterclockwise). `key` is the `object.setLiveShape` param an
 /// edit sets, which turns each selected shape of its kind about its own center.
 fn angle_row(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, key: &'static str, target: IdSalt) {
-    let (angle, _) = shared_numbers(app, live);
+    let angle = shared_numbers(app, live).angle;
     number_row(app, ui, tl!("Angle"), angle, Quantity::Degrees, target, |a| json!({ key: a }));
 }
 
@@ -155,10 +156,10 @@ fn row_numbers(live: &LiveShape) -> ShapeNumbers {
         }
         LiveShape::Star { .. } => [live.star_points().map(f64::from), live.star_ratio(), None],
         LiveShape::Ellipse { pie, .. } => [Some(pie.0), Some(pie.1), None],
-        LiveShape::Line { .. } => return (Some(live.line_angle().unwrap_or(0.0)), [live.line_length(), None, None]),
+        LiveShape::Line { .. } => [live.line_length(), None, None],
         _ => [None; 3],
     };
-    (live.shape_angle(), rows)
+    ShapeNumbers { angle: live.shape_angle().or_else(|| live.line_angle()), rows, uneven: !live.polygon_sides_equal() }
 }
 
 /// A number of several shapes: the first one found, and whether another differs from it.
@@ -195,9 +196,10 @@ fn same_number(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
-/// The numbers every selected live shape of `live`'s kind shares, each `None` when they differ, and `live`'s own with no
-/// shape of its kind selected. Measured once per (document uid, revision) and kind: the panels read them every frame,
-/// and Select All can select hundreds of thousands of shapes.
+/// What the rows show of the selected live shapes of `live`'s kind: a number is `None` when they differ in it, and the
+/// sides are uneven when those of one of them are. With no shape of its kind selected, the values are `live`'s own.
+/// Measured once per (document uid, revision) and kind: the panels read them every frame, and Select All can select
+/// hundreds of thousands of shapes.
 fn shared_numbers(app: &mut VectorcraftApp, live: &LiveShape) -> ShapeNumbers {
     let Some(st) = app.session.active() else { return row_numbers(live) };
     let key = (st.uid, st.revision, std::mem::discriminant(live));
@@ -207,15 +209,16 @@ fn shared_numbers(app: &mut VectorcraftApp, live: &LiveShape) -> ShapeNumbers {
         return *numbers;
     }
     let shapes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)?.live_shape()).filter(|l| std::mem::discriminant(*l) == key.2);
-    let (mut found, mut angle, mut rows) = (false, Shared::default(), [Shared::default(); 3]);
-    for (turned, numbers) in shapes.map(row_numbers) {
+    let (mut found, mut uneven, mut angle, mut rows) = (false, false, Shared::default(), [Shared::default(); 3]);
+    for own in shapes.map(row_numbers) {
         found = true;
-        angle.add(turned, same_angle);
-        for (row, number) in rows.iter_mut().zip(numbers) {
+        uneven |= own.uneven;
+        angle.add(own.angle, same_angle);
+        for (row, number) in rows.iter_mut().zip(own.rows) {
             row.add(number, same_number);
         }
     }
-    let numbers = if found { (angle.value(), rows.map(Shared::value)) } else { row_numbers(live) };
+    let numbers = if found { ShapeNumbers { angle: angle.value(), rows: rows.map(Shared::value), uneven } } else { row_numbers(live) };
     app.canvas.shape_numbers = Some((key, numbers));
     numbers
 }
@@ -236,7 +239,7 @@ fn line_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape) -> bool {
         return false;
     }
     let target = shape_edit_target(app);
-    let (angle, [length, ..]) = shared_numbers(app, live);
+    let ShapeNumbers { angle, rows: [length, ..], .. } = shared_numbers(app, live);
     under_heading(ui, Some(tl!("Line Properties:")), |ui| {
         number_row(app, ui, tl!("Line Length"), length, Quantity::Length, target, |l| json!({ "lineLength": l }));
         number_row(app, ui, tl!("Line Angle"), angle, Quantity::Degrees, target, |a| json!({ "lineAngle": a }));
@@ -266,16 +269,18 @@ fn pie_rows(app: &mut VectorcraftApp, ui: &mut Ui, pie: (Option<f64>, Option<f64
 }
 
 /// A live polygon's Polygon Properties: its side count (a field and a slider), angle (counterclockwise), corner
-/// type and radius, radius (center to vertex) and side length, and Make Sides Equal, which an uneven scale enables.
+/// type and radius, radius (center to vertex) and side length, and Make Sides Equal, which a selected polygon with
+/// uneven sides enables.
 fn polygon_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, target: IdSalt) {
-    let (_, [sides, radius, side]) = shared_numbers(app, live);
+    let ShapeNumbers { rows: [sides, radius, side], uneven, .. } = shared_numbers(app, live);
     sides_row(app, ui, sides, target);
     angle_row(app, ui, live, "polygonAngle", target);
-    corner_kind_row(app, ui, corner_style(app, n).1);
+    let kind = shared_corner_kind(app, n);
+    corner_kind_row(app, ui, kind);
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| corner_radius_field(app, ui, n));
     number_row(app, ui, tl!("Radius"), radius, Quantity::Length, target, |r| json!({ "polygonRadius": r }));
     number_row(app, ui, tl!("Side Length"), side, Quantity::Length, target, |l| json!({ "sideLength": l }));
-    if Button::new(tl!("Make Sides Equal")).enabled(!live.polygon_sides_equal()).show(ui).clicked() {
+    if Button::new(tl!("Make Sides Equal")).enabled(uneven).show(ui).clicked() {
         set_live_shape(app, json!({"makeSidesEqual": true}));
     }
 }
@@ -328,13 +333,13 @@ fn star_rows(app: &mut VectorcraftApp, ui: &mut Ui, live: &LiveShape, target: Id
     if live.star_points().is_none() {
         return;
     }
-    let (_, [points, ratio, _]) = shared_numbers(app, live);
+    let [points, ratio, _] = shared_numbers(app, live).rows;
     count_row(app, ui, tl!("Points"), "points", points, 2.0, target);
     number_row(app, ui, tl!("Ratio"), ratio, Quantity::Ratio, target, |r| json!({ "ratio": r }));
 }
 
-/// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so
-/// each kind's name shows whole. The Corner Tool can take over the kind picked ([`apply_corner_kind`]).
+/// The polygon's Corner type select, mixed while `kind` is `None` (the corners it sets differ), as wide as its widest
+/// kind so each kind's name shows whole. The Corner Tool can take over the kind picked ([`apply_corner_kind`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKind>) {
     let entries = corner_entries();
     let mut edit = None;

@@ -113,6 +113,7 @@ use vectorcraft_engine::inspect::StrokeMixed;
 use vectorcraft_tools::addons::corner_tool;
 
 use crate::VectorcraftApp;
+use crate::caches::{SharedCorners, SharedRectangles};
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event, blank_commit, settle_other_preview};
 use crate::paint_preview::well_paint;
@@ -140,6 +141,13 @@ pub(crate) fn corner_style(app: &VectorcraftApp, n: &Node) -> (Option<f64>, Opti
     let mut radii = corners.iter().map(|k| corner_length(&c, *k));
     let radius = radii.next().filter(|first| radii.all(|r| (r - first).abs() < 1e-9));
     (radius, c.style(&corners).1)
+}
+
+/// The kind that a polygon's Corner select shows: that of the corners of `n` that [`corner_radius`] reads, and None while
+/// they or another corner of the selection that the select sets differ.
+pub(crate) fn shared_corner_kind(app: &mut VectorcraftApp, n: &Node) -> Option<CornerKind> {
+    let shared = radius_corners(app).kind;
+    corner_style(app, n).1.filter(|_| shared)
 }
 
 /// The radius asked for at corner `k`, as a document length, even where it draws smaller. A
@@ -202,13 +210,15 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. It is as
-/// wide as its widest kind, so each kind's name shows whole. A pick sets it on every corner of each
-/// selected live rectangle ([`set_rectangle_kinds`]).
+/// four corners, also while some of them are Direct-Selected, and mixed when they or the corners of
+/// another selected live rectangle differ. It is as wide as its widest kind, so each kind's name
+/// shows whole. A pick sets it on every corner of each selected live rectangle
+/// ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
-    let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
+    let shared = selected_rectangles(app).kinds == [true; 4];
+    let current = lc.style(&lc.all()).1.filter(|_| shared).map_or(Mixed::Mixed, Mixed::Same);
     let picked = Field::new(tl!("Corner"))
         .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner
@@ -218,7 +228,7 @@ fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     }
 }
 
-/// A select of the corner kinds named `name`, showing `current` (blank for None), as wide as its
+/// A select of the corner kinds named `name`, showing `current` (mixed for None), as wide as its
 /// widest kind, so it fits beside a corner's radius field. Returns the kind chosen, not one only
 /// highlighted in the open list.
 fn corner_select(ui: &mut Ui, name: &'static str, current: Option<CornerKind>, entries: &[Entry<CornerKind>]) -> Option<CornerKind> {
@@ -275,14 +285,15 @@ fn rectangle_corners() -> [(usize, &'static str, &'static str); 4] {
 
 /// One Corner Radius field and one Corner select per corner of a live rectangle, each pair on its
 /// own row after the corner's label, the labels in one column at its start; in a panel too narrow
-/// for that, each select wraps under its field. A radius is blank while the selected live
-/// rectangles differ in it. A value typed or a kind picked is set on that corner alone, of each of
-/// them ([`set_rectangle_corners`]).
+/// for that, each select wraps under its field. While the selected live rectangles differ in a
+/// corner's radius, its field is blank, and while they differ in its kind, its select is mixed. A
+/// value typed or a kind picked is set on that corner alone, of each of them
+/// ([`set_rectangle_corners`]).
 fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let lengths = general_lengths(app);
-    let (rectangles, shared) = selected_rectangles(app);
-    let target = corner_target(app, rectangles);
+    let shared = selected_rectangles(app);
+    let target = corner_target(app, shared.rectangles);
     let entries = corner_entries();
     let mut radii = Vec::new();
     let mut kinds = Vec::new();
@@ -298,10 +309,10 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
                 for (k, label, corner) in rectangle_corners() {
                     Field::new(label).show(ui, |ui, _| {
                         Row::new().wrap(true).show(ui, |ui, _| {
-                            let shown = shared[k].then(|| corner_length(&lc, k));
+                            let shown = shared.radii[k].then(|| corner_length(&lc, k));
                             let out = NumberField::length(label, Bind::given(shown), lengths).edit_target(target).show(ui);
                             radii.push((k, out.invalid, out.edit));
-                            if let Some(kind) = corner_select(ui, corner, Some(lc.kind(k)), &entries) {
+                            if let Some(kind) = corner_select(ui, corner, shared.kinds[k].then(|| lc.kind(k)), &entries) {
                                 kinds.push((k, kind));
                             }
                         });
@@ -322,9 +333,9 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
 /// [`corner_radius_row`]'s field: the [`corner_radius`] of `n`, blank while another corner of the
 /// selection that the field sets has a different one. A new value is set on all of those corners.
 pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
-    let (corners, shared) = radius_corners(app);
-    let target = corner_target(app, corners);
-    let shown = corner_radius(app, n).filter(|_| shared);
+    let shared = radius_corners(app);
+    let target = corner_target(app, shared.corners);
+    let shown = corner_radius(app, n).filter(|_| shared.radius);
     let out = NumberField::length(tl!("Corner Radius"), Bind::given(shown), general_lengths(app)).edit_target(target).show(ui);
     apply_radius_edits(app, &out.edit, |app, r| app.run("object.setLiveShape", json!({"radius": r})).is_ok());
     note_radius_draft(app, out.edit.response.id, out.invalid);
@@ -574,9 +585,10 @@ fn corner_places(n: &Node, lc: &LiveCorners, corners: &BTreeSet<usize>) -> Vec<C
 }
 
 /// The selected live rectangles, as one hash, and for each of their four corners whether they all
-/// have the same radius there. Measured once per (document uid, File › Revert count, revision).
-fn selected_rectangles(app: &mut VectorcraftApp) -> (u64, [bool; 4]) {
-    let Some(st) = app.session.active() else { return (0, [true; 4]) };
+/// have the same radius and the same kind there. Measured once per (document uid, File › Revert
+/// count, revision).
+fn selected_rectangles(app: &mut VectorcraftApp) -> SharedRectangles {
+    let Some(st) = app.session.active() else { return SharedRectangles { rectangles: 0, radii: [true; 4], kinds: [true; 4] } };
     let key = (st.uid, st.reverts, st.revision);
     if let Some((k, found)) = app.canvas.selected_rectangles
         && k == key
@@ -587,28 +599,30 @@ fn selected_rectangles(app: &mut VectorcraftApp) -> (u64, [bool; 4]) {
     let mut hasher = DefaultHasher::new();
     let mut objects = st.selection.objects.to_vec();
     objects.sort_unstable();
-    let (mut first, mut shared) = (None::<[f64; 4]>, [true; 4]);
+    let (mut first, mut radii, mut kinds) = (None::<[(f64, CornerKind); 4]>, [true; 4], [true; 4]);
     for id in objects {
         let Some(n) = st.doc.node(id).filter(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. }))) else { continue };
         id.hash(&mut hasher);
         let Some(lc) = LiveCorners::of(n) else { continue };
-        let radii = std::array::from_fn(|k| corner_length(&lc, k));
-        let start = first.get_or_insert(radii);
-        for (same, (radius, first)) in shared.iter_mut().zip(radii.iter().zip(start.iter())) {
-            *same &= (radius - first).abs() < 1e-9;
+        let corners = std::array::from_fn(|k| (corner_length(&lc, k), lc.kind(k)));
+        let start = first.get_or_insert(corners);
+        for (k, ((radius, kind), (first_radius, first_kind))) in corners.iter().zip(start.iter()).enumerate() {
+            radii[k] &= (radius - first_radius).abs() < 1e-9;
+            kinds[k] &= kind == first_kind;
         }
     }
-    let found = (hasher.finish(), shared);
+    let found = SharedRectangles { rectangles: hasher.finish(), radii, kinds };
     app.canvas.selected_rectangles = Some((key, found));
     found
 }
 
-/// The corners that `object.setLiveShape` with a `radius` and no `items` sets, as one hash: each
-/// selected object with Live Corners and its [`LiveCorners::picked`] corners. Also whether they all
-/// have the same radius. Measured once per (document uid, File › Revert count, revision): the panels
-/// read it every frame, and Select All can select hundreds of thousands of shapes.
-fn radius_corners(app: &mut VectorcraftApp) -> (u64, bool) {
-    let Some(st) = app.session.active() else { return (0, true) };
+/// The corners that `object.setLiveShape` with a `radius` or a `kind` and no `items` sets, as one
+/// hash: each selected object with Live Corners and its [`LiveCorners::picked`] corners. Also
+/// whether they all have the same radius, and whether they all have the same kind. Measured once per
+/// (document uid, File › Revert count, revision): the panels read it every frame, and Select All can
+/// select hundreds of thousands of shapes.
+fn radius_corners(app: &mut VectorcraftApp) -> SharedCorners {
+    let Some(st) = app.session.active() else { return SharedCorners { corners: 0, radius: true, kind: true } };
     let key = (st.uid, st.reverts, st.revision);
     if let Some((k, found)) = app.canvas.radius_corners
         && k == key
@@ -618,21 +632,23 @@ fn radius_corners(app: &mut VectorcraftApp) -> (u64, bool) {
     let mut hasher = DefaultHasher::new();
     let mut objects = st.selection.objects.to_vec();
     objects.sort_unstable();
-    let (mut first, mut shared) = (None::<f64>, true);
+    let (mut first_radius, mut first_kind) = (None::<f64>, None::<CornerKind>);
+    let (mut radius, mut kind) = (true, true);
     for id in objects {
         let Some(n) = st.doc.node(id) else { continue };
         let Some(lc) = LiveCorners::of(n) else { continue };
         let corners = lc.picked(st.selection.partial(id));
         if !corners.is_empty() {
             (id, corner_places(n, &lc, &corners)).hash(&mut hasher);
-            shared = shared
+            radius = radius
                 && corners.iter().all(|k| {
-                    let radius = corner_length(&lc, *k);
-                    (radius - *first.get_or_insert(radius)).abs() < 1e-9
+                    let length = corner_length(&lc, *k);
+                    (length - *first_radius.get_or_insert(length)).abs() < 1e-9
                 });
+            kind = kind && corners.iter().all(|k| lc.kind(*k) == *first_kind.get_or_insert(lc.kind(*k)));
         }
     }
-    let found = (hasher.finish(), shared);
+    let found = SharedCorners { corners: hasher.finish(), radius, kind };
     app.canvas.radius_corners = Some((key, found));
     found
 }
