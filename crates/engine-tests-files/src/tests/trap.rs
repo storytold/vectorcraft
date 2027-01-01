@@ -99,7 +99,8 @@ fn reverse_traps_spread_the_darker_colour_into_the_lighter() {
 }
 
 /// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
-/// yellow, also from a global swatch. The yellow of a spot swatch is another ink.
+/// yellow, also from a global swatch. The error does not say that the colors don't meet. The yellow of a spot
+/// swatch is another ink.
 #[test]
 fn a_trap_that_adds_no_ink_is_not_made() {
     let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
@@ -119,9 +120,25 @@ fn a_trap_that_adds_no_ink_is_not_made() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2}));
-        assert_eq!(r.is_ok(), made, "{what}: {r:?}");
+        let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), made, "{what}: {error:?}");
+        assert!(error.as_ref().is_none_or(|e| e.contains("a trap is not needed")), "{what}: {error:?}");
         assert_eq!(s.doc().unwrap().doc != before, made, "{what}");
+    }
+}
+
+/// At a Tint Reduction of 0%, a trap adds no ink to either of two colors that meet, and the error gives that
+/// reason. The document stays as it is. At 1%, there is a trap.
+#[test]
+fn a_tint_reduction_of_zero_is_the_reason_for_no_trap() {
+    for reverse in [false, true] {
+        let (mut s, _, _) = abutting();
+        let (before, undo_len) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.pathfinder.trap", &json!({"tintReduction": 0, "reverseTraps": reverse})).unwrap_err().to_string();
+        assert!(e.contains("Tint Reduction of 0%"), "{e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo_len));
+        let r = s.execute("object.pathfinder.trap", &json!({"tintReduction": 1, "reverseTraps": reverse})).unwrap();
+        assert_eq!(traps(&s, &r).len(), 1, "reversed: {reverse}");
     }
 }
 
@@ -233,8 +250,10 @@ fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let undo_len = s.doc().unwrap().history.undo.len();
-    let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("no edges of different colours meet"), "{e}");
+    for params in [json!({}), json!({"tintReduction": 0})] {
+        let e = s.execute("object.pathfinder.trap", &params).unwrap_err().to_string();
+        assert!(e.contains("no edges of different colours meet"), "{params}: {e}");
+    }
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
     // One object alone has nothing to trap with.

@@ -153,6 +153,28 @@ fn art_in_front_of_a_clip_group_leaves_the_traps_inside_it_whole() {
     assert_whole(&inner[0]);
 }
 
+/// Edges without a trap inside a clip group do not keep the traps outside it away, nor the other way round. The
+/// command fails only when there is no trap at all, and does not say then that the colors don't meet.
+#[test]
+fn edges_without_a_trap_on_one_side_of_a_clip_group_leave_the_traps_on_the_other() {
+    let paper = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+    for (what, below, beside, inside, outside) in
+        [("paper inside", BLUE, paper, 0, 1), ("paper outside", paper, BLUE, 1, 0), ("paper on both sides", paper, paper, 0, 0)]
+    {
+        let mut s = session();
+        let ground = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), below);
+        let yellow = rect(&mut s, Rect::new(20.0, 20.0, 50.0, 80.0), YELLOW);
+        let right = rect(&mut s, Rect::new(50.0, 20.0, 80.0, 80.0), beside);
+        let [_, group] = clipped(&mut s, &[yellow, right]);
+        select(&mut s, &[ground, group]);
+        let error = s.execute("object.pathfinder.trap", &json!({"thickness": REACH})).err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), inside + outside > 0, "{what}: {error:?}");
+        assert!(error.as_ref().is_none_or(|e| e.contains("a trap is not needed")), "{what}: {error:?}");
+        // The groups of traps next to the two rectangles and the clipping path, and next to the ground and the group.
+        assert_eq!((members(&s, group).len() - 3, top(&s).len() - 2), (inside, outside), "{what}");
+    }
+}
+
 /// Traps in a clip group inside another one are whole, and those between its members and other
 /// members of the outer one follow the inner clipping path only.
 #[test]

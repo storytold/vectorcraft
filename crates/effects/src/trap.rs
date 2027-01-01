@@ -74,7 +74,7 @@ use vectorcraft_doc::color::swatch::REGISTRATION;
 use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::inks::{ink_amount, process_plate, spot_color};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
-use vectorcraft_three_d::spend_boolean_work;
+use vectorcraft_three_d::{spend_boolean_work, within_geometry_work};
 
 use crate::util::{flag, num};
 
@@ -1174,9 +1174,9 @@ pub fn traps(sources: &[TrapSource], o: &TrapOptions) -> Vec<TrapPiece> {
 }
 
 /// [`traps`], but `None` for a [`TrapFailure`], as opposed to `Some` of an empty list when no edges
-/// meet.
+/// meet or those that do get no trap ([`TrapFailure::NoInk`]).
 pub fn try_traps(sources: &[TrapSource], o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    try_traps_between(sources, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
+    try_woven_traps(sources, &|_| vec![], o)
 }
 
 /// Why no traps could be made.
@@ -1191,33 +1191,39 @@ pub enum TrapFailure {
     /// A gradient that repeats needs more than [`MAX_SPREAD_STOPS`] stops to go on past its edge, or
     /// more than 10,000 rings.
     TooManyStops,
+    /// Where edges of different colors meet, a trap is not needed, is thinner than the precision or is not known to
+    /// add ink. Also when it takes too many steps to find out whether they meet.
+    NoInk,
 }
 
 /// [`try_traps`] of only the pairs of sources that `wanted` holds for. The other sources still hide
 /// the art below them. `around` tells how the groups that a source is in, but not the traps between the two
-/// given ones, nor the last source given, show the art below it.
+/// given ones, nor the last source given, show the art below it. The list is empty only when no edges of
+/// different colors meet: [`TrapFailure::NoInk`] stands for edges that meet and get no trap.
 pub fn try_traps_between(
     sources: &[TrapSource],
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
     around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
-    woven_traps_between(sources, &|_| vec![], o, wanted, around)
+    woven_traps_between(sources, &|_| vec![], o, wanted, around, true)
 }
 
 /// [`try_traps`] of sources that `weaves` raise over each other in some areas: the traps follow the edges
 /// that show there.
 pub(crate) fn try_woven_traps(sources: &[TrapSource], weaves: WeavesOf, o: &TrapOptions) -> Option<Vec<TrapPiece>> {
-    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque).ok()
+    woven_traps_between(sources, weaves, o, |_, _| true, |_, _, _| Cover::Opaque, false).ok()
 }
 
-/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas.
+/// [`try_traps_between`] of sources that `weaves` raise over each other in some areas. Without `explain`, it
+/// gives an empty list instead of [`TrapFailure::NoInk`].
 fn woven_traps_between(
     sources: &[TrapSource],
     weaves: WeavesOf,
     o: &TrapOptions,
     wanted: impl Fn(usize, usize) -> bool,
     around: impl Fn(usize, (usize, usize), Option<usize>) -> Cover,
+    explain: bool,
 ) -> Result<Vec<TrapPiece>, TrapFailure> {
     let fills: Vec<Option<Paint>> = sources.iter().map(placed_fill).collect();
     if fills.iter().flatten().count() < 2 {
@@ -1242,6 +1248,8 @@ fn woven_traps_between(
     let whole = |s: &TrapSource| s.path.bounds().filter(|_| !s.fill.is_none() && finite(&s.path));
     let stack = Stack { sources, boxes: sources.iter().map(whole).collect(), woven: &woven };
     let mut out = vec![];
+    // The pairs of sources whose colors differ where they meet, if they do.
+    let mut differ: Vec<(usize, usize)> = vec![];
     let pairs = near_pairs(&rects, w + hair, w * r + hair).ok_or(TrapFailure::TooManyPairs)?;
     for (i, j) in pairs {
         let (Some(fi), Some(fj)) = (&fills[i], &fills[j]) else { continue };
@@ -1253,6 +1261,8 @@ fn woven_traps_between(
         let reads_edge = [fi, fj].iter().any(|f| matches!(f, Paint::Gradient(_)));
         let (pi, pj) = if reads_edge { edge_points(&vis[i], &vis[j], o) } else { Default::default() };
         if reads_edge && pi.is_empty() {
+            // The edge can be too thin to read.
+            differ.push((i, j));
             continue;
         }
         let (held_i, held_j) = (held(fi, &vis[i], &pi), held(fj, &vis[j], &pj));
@@ -1273,6 +1283,7 @@ fn woven_traps_between(
             (None, None) => over.contains(&(i, j)) && !over.contains(&(j, i)),
             (_, None) => false,
         };
+        differ.push((i, j));
         let (mut from, mut into) = if back_spreads { (i, j) } else { (j, i) };
         let (dark, along) = if back_spreads { (fj, &pj) } else { (fi, &pi) };
         if o.reverse && !rich_black_at(&sources[into], dark, along) {
@@ -1280,7 +1291,8 @@ fn woven_traps_between(
         }
         let solid = |i: usize| matches!(sources[i].fill, Paint::Solid { .. });
         let paper = |i: usize| solid(i) && Inks::of(&sources[i].fill, sources[i].spot).none();
-        if paper(from) || paper(into) {
+        // At a tint of 0%, no fill has ink to add.
+        if o.tint <= 0.0 || paper(from) || paper(into) {
             continue;
         }
         let cover = |source: usize| sources[source].cover.max(around(source, (i, j), None));
@@ -1324,8 +1336,23 @@ fn woven_traps_between(
         }
         out.push(TrapPiece { path: band, paint, opacity, from, into });
     }
+    // Edges do not meet where the strips from both sides can be made and cover nothing. A sweep leaves out a strip
+    // thinner than its precision, so that is at most a tenth of the trap's reach.
+    let precision = po::DEFAULT_PRECISION.min(0.1 * w * r.min(1.0));
+    let apart = |a: usize, b: usize| {
+        spend_boolean_work([&vis[a], &vis[b]])
+            && po::try_trap_band(&vis[a], FillRule::NonZero, &vis[b], FillRule::NonZero, w, r, precision).is_ok_and(|strip| covers_nothing(&strip))
+    };
+    let meet = |&(i, j): &(usize, usize)| !(apart(i, j) && apart(j, i));
+    if explain && out.is_empty() && within_geometry_work(MAX_MEET_WORK, || differ.iter().any(meet)) {
+        return Err(TrapFailure::NoInk);
+    }
     Ok(out)
 }
+
+/// Most steps of geometry that one evaluation takes to find out whether edges without a trap meet, about 7,000
+/// pairs of rectangles.
+const MAX_MEET_WORK: u64 = 1 << 23;
 
 /// Whether the trap `band` is empty or has no area worth a trap. One too complex to measure is still drawn.
 fn covers_nothing(band: &PathData) -> bool {
@@ -1778,6 +1805,87 @@ mod tests {
         assert!(traps(&unfilled, &TrapOptions::default()).is_empty());
     }
 
+    /// The command tells edges that meet and get no trap from edges that do not meet. For the live effect,
+    /// neither is a failure.
+    #[test]
+    fn edges_that_meet_without_a_trap_are_told_from_edges_that_do_not_meet() {
+        let normal = TrapOptions { thickness: 2.0, ..Default::default() };
+        let (reverse, no_tint) = (TrapOptions { reverse: true, ..normal }, TrapOptions { tint: 0.0, ..normal });
+        let (left, right) = (src(LEFT, yellow()), src(RIGHT, blue()));
+        let (rgb_yellow, rgb_blue) = (Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let dots = vec![pattern(LEFT, "Dots"), right.clone()];
+        let paper = |r| src(r, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        let overprints = TrapSource { overprint: true, ..right.clone() };
+        let blurred = TrapSource { cover: Cover::Changed, ..right.clone() };
+        // A strip of 0.0025 pt along the lower edge of the left rectangle.
+        let (thin, below) = (TrapOptions { height_width: 0.01, ..Default::default() }, src(Rect::new(0.0, 40.0, 50.0, 80.0), blue()));
+        // Its box meets the left rectangle, and its two parts are 10 pt away from it.
+        let mut apart = src(Rect::new(60.0, 0.0, 100.0, 40.0), blue());
+        apart.path.subpaths.extend(rectangle(Rect::new(0.0, 50.0, 50.0, 80.0)).subpaths);
+        // Its box meets the left rectangle, and its lower part is 0.05 pt below it.
+        let mut beyond = src(Rect::new(60.0, 0.0, 100.0, 40.0), blue());
+        beyond.path.subpaths.extend(rectangle(Rect::new(0.0, 40.05, 50.0, 80.0)).subpaths);
+        let middle = 11.2 / std::f64::consts::SQRT_2;
+        let around = Rect::new(40.0 + middle, 30.0 + middle, 60.0 + middle, 50.0 + middle);
+        let mut disc = ramp_of(GradientKind::Linear, around, blue(), Color::cmyk(1.0, 0.8, 0.0, 0.2));
+        disc.path = craft_geom::shapes::ellipse(around);
+        let corner = TrapOptions { thickness: 1.0, ..no_tint };
+        let bars = PathData::new(
+            (0..2000)
+                .flat_map(|i| {
+                    let x = f64::from(i) * 0.5;
+                    rectangle(Rect::new(x, 0.0, x + 0.25, 550.0)).subpaths
+                })
+                .collect(),
+        );
+        let bars = TrapSource { path: bars, ..left.clone() };
+        let beside_bars = src(Rect::new(-10.0, 0.0, 0.0, 550.0), blue());
+        let wide = TrapOptions { thickness: 1000.0, ..no_tint };
+        let mut faded = ramp(yellow(), yellow());
+        gradient_mut(&mut faded.fill).gradient.stops[1].opacity = 0.0;
+        let no_ink = Err(TrapFailure::NoInk);
+        for (what, sources, o, want) in [
+            ("yellow and blue", vec![left.clone(), right.clone()], normal, Ok(1)),
+            ("both beside paper", vec![paper(Rect::new(0.0, 40.0, 100.0, 80.0)), left.clone(), right.clone()], normal, Ok(1)),
+            ("a tint of 0%", vec![left.clone(), right.clone()], no_tint, no_ink),
+            ("RGB colors at 0%", vec![src(LEFT, rgb_yellow), src(RIGHT, rgb_blue)], no_tint, no_ink),
+            ("a gradient at 0%", vec![ramp(yellow(), yellow()), right.clone()], no_tint, no_ink),
+            ("an RGB gradient", vec![ramp(rgb_yellow, rgb_yellow), right.clone()], normal, Ok(1)),
+            ("an RGB gradient at 0%", vec![ramp(rgb_yellow, rgb_yellow), right.clone()], no_tint, no_ink),
+            ("a pattern at 0%", dots.clone(), no_tint, no_ink),
+            ("a reverse trap on a pattern", dots.clone(), reverse, Ok(1)),
+            ("a reverse trap on a pattern at 0%", dots, TrapOptions { reverse: true, ..no_tint }, no_ink),
+            ("paper", vec![paper(LEFT), right.clone()], normal, no_ink),
+            ("a reverse trap on paper", vec![paper(LEFT), right.clone()], reverse, no_ink),
+            ("as much yellow", vec![left.clone(), src(RIGHT, Color::cmyk(0.0, 1.0, 1.0, 0.0))], normal, no_ink),
+            ("more yellow below an overprinting blue", vec![src(RIGHT, yellow()), left.clone(), overprints], normal, no_ink),
+            ("a raster effect", vec![left.clone(), blurred], normal, no_ink),
+            ("a trap thinner than the precision", vec![left.clone(), below.clone()], thin, no_ink),
+            ("a gradient beside it", vec![ramp(yellow(), yellow()), below.clone()], thin, no_ink),
+            ("a thin trap at 0%", vec![left.clone(), below], TrapOptions { tint: 0.0, ..thin }, no_ink),
+            ("a gap wider than a thin trap", vec![left.clone(), beyond], thin, Ok(0)),
+            ("a corner behind a disc at 0%", vec![left.clone(), disc.clone()], corner, no_ink),
+            ("a corner in front of a disc at 0%", vec![disc, left.clone()], corner, no_ink),
+            ("a refused strip at 0%", vec![bars, beside_bars], wide, no_ink),
+            ("apart", vec![left.clone(), apart.clone()], normal, Ok(0)),
+            ("apart at 0%", vec![left.clone(), apart.clone()], no_tint, Ok(0)),
+            ("one color at 0%", vec![left.clone(), src(RIGHT, yellow())], no_tint, Ok(0)),
+            ("a gradient beside the same color", vec![ramp(yellow(), yellow()), src(RIGHT, yellow())], normal, Ok(0)),
+            ("a gradient beside the same color at 0%", vec![ramp(yellow(), yellow()), src(RIGHT, yellow())], no_tint, Ok(0)),
+            ("a gradient faded out at the edge", vec![faded.clone(), right.clone()], normal, Ok(0)),
+            ("a gradient faded out at the edge at 0%", vec![faded, right.clone()], no_tint, Ok(0)),
+        ] {
+            let made = try_traps_between(&sources, &o, |_, _| true, |_, _, _| Cover::Opaque).map(|t| t.len());
+            assert_eq!(made, want, "{what}");
+            assert_eq!(try_traps(&sources, &o).map(|t| t.len()), Some(want.unwrap_or_default()), "{what}: the live effect");
+        }
+        let unwanted = try_traps_between(&[left.clone(), right], &no_tint, |_, _| false, |_, _, _| Cover::Opaque);
+        assert_eq!(unwanted.map(|t| t.len()), Ok(0), "a pair that is not wanted");
+        // Where no steps are left to find out whether the edges meet, they count as meeting.
+        let limited = within_geometry_work(0, || try_traps_between(&[left, apart], &no_tint, |_, _| true, |_, _, _| Cover::Opaque));
+        assert_eq!(limited.map(|t| t.len()), no_ink, "past the limit");
+    }
+
     fn cyan() -> Color {
         Color::cmyk(0.5, 0.0, 0.0, 0.0)
     }
@@ -2202,11 +2310,13 @@ mod tests {
         g.geom = Some(GradientGeom { start: Point::new(100.0, 20.0), end: Point::new(50.0, 20.0), aspect: 1.0, focal: None });
         g.gradient.spread = GradientSpread::Repeat;
         g.gradient.stops = (0..20_000_u16).map(|k| GradientStop::new(f32::from(k) / 19_999.0, blue())).collect();
-        let pieces = |left: TrapSource| try_traps_between(&[left, long.clone()], &TrapOptions::default(), |_, _| true, |_, _, _| Cover::Opaque);
-        let made = pieces(pattern(LEFT, "Dots")).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
+        let pieces = |left: TrapSource, o: TrapOptions| try_traps_between(&[left, long.clone()], &o, |_, _| true, |_, _, _| Cover::Opaque);
+        let made = pieces(pattern(LEFT, "Dots"), TrapOptions::default()).map(|t| t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>());
         assert_eq!(made, Ok(vec![(0, 1)]));
         let dark = src(LEFT, Color::cmyk(0.6, 0.4, 0.2, 1.0));
-        assert_eq!(pieces(dark).err(), Some(TrapFailure::TooManyStops), "it would have to spread itself");
+        assert_eq!(pieces(dark.clone(), TrapOptions::default()).err(), Some(TrapFailure::TooManyStops), "it would have to spread itself");
+        let no_tint = TrapOptions { tint: 0.0, ..Default::default() };
+        assert_eq!(pieces(dark, no_tint).err(), Some(TrapFailure::NoInk), "at 0% it has nothing to spread");
     }
 
     #[test]

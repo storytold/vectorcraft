@@ -2312,6 +2312,10 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
                 TrapFailure::NoAreas => "Trap: the visible areas of the shapes can't be found; trap fewer or simpler objects at a time".into(),
                 TrapFailure::TooManyStops => "Trap: a repeating gradient has too many color stops along the edge; use fewer stops or repeats".into(),
+                TrapFailure::NoInk if options.tint <= 0.0 => "Trap: at a Tint Reduction of 0%, a trap adds no ink".into(),
+                TrapFailure::NoInk => {
+                    "Trap: where the colors of the selected objects meet, a trap is not needed, is too thin or is not known to add ink".into()
+                }
             })
         })?;
         if made.is_empty() {
