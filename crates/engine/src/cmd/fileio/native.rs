@@ -424,10 +424,15 @@ pub(crate) fn preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
         .map_err(EngineError::Other)
 }
 
-/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for thumbnails kept
-/// inside other files (library graphics).
+/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for the thumbnails kept with
+/// library items (graphics, patterns and text). It shows pure CMYK black in the color of its ink, also
+/// when the canvas and the picture saved in a file show it as RGB black.
 pub(crate) fn small_preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
-    vectorcraft_render::encode::first_artboard_png(doc, vectorcraft_format::PREVIEW_MAX).map_err(EngineError::Other)
+    let opts = vectorcraft_render::RenderOptions { rich_black: false, ..vectorcraft_render::RenderOptions::for_region_preview(false) };
+    vectorcraft_render::encode::first_artboard_with(doc, vectorcraft_format::PREVIEW_MAX, opts)
+        .map(|img| img.to_png())
+        .transpose()
+        .map_err(EngineError::Other)
 }
 
 /// `p` with `compress` from the Use Compression preference when it doesn't say (saves only;

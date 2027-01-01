@@ -12,6 +12,9 @@
 //! Items can be copied or moved to another library. A graphic can also be placed linked to a file
 //! that follows it ([`linked`]).
 //!
+//! Another window of the app, or another program, can change a library's file too. Every change from here
+//! first takes over what the file has ([`outside`]).
+//!
 //! A gradient is kept without the placement it had on its art, and fits each object it paints. A
 //! pattern is kept as a native document holding one swatch's worth of the pattern (its
 //! definition and the resources its art uses) and a thumbnail; using it adds the pattern to the
@@ -26,6 +29,7 @@
 
 pub(super) mod layers;
 mod linked;
+mod outside;
 mod text;
 
 pub use linked::LinkedGraphic;
@@ -35,6 +39,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
@@ -47,6 +52,7 @@ use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, optional_point, str_param};
 use crate::history::Holds;
 use crate::{Clipboard, DocState};
+use outside::{EDITED_THERE, change, change_items, change_read, items_to_change, read_changes, read_to_change, read_to_save};
 
 /// The extension of a library file.
 pub const LIBRARY_EXT: &str = "vclibrary";
@@ -305,6 +311,9 @@ pub struct Libraries {
     saved_at: HashMap<EditedItem, u64>,
     /// What the library files of the folder claimed when a library with linked files was last compared with them.
     other_claims: linked::KnownClaims,
+    /// The hash of each library's file as it was last taken over or written here, by the library's id. A save
+    /// replaces no other file ([`outside`]).
+    known: HashMap<String, outside::FileHash>,
 }
 
 impl Libraries {
@@ -323,6 +332,7 @@ impl Libraries {
         self.dir = dir;
         self.libs.clear();
         self.other_claims.clear();
+        self.known.clear();
         if let Some(dir) = self.dir.clone() {
             let (paths, listed) = library_paths(&dir);
             if let Err(e) = listed {
@@ -362,51 +372,6 @@ impl Libraries {
     /// The name of item `at` and its native document, base64.
     fn stored(&self, at: &EditedItem) -> Option<(&str, &str)> {
         self.get(&at.library)?.stored(&at.item)
-    }
-
-    /// Reads the library again when its file, changed by another program, holds item `at` with
-    /// another name or other contents than here or no longer has it: a save would write over that
-    /// change → `at` and the other items opened for editing with other contents in the file or gone from
-    /// it, once for each document opened for them, closed ones included; none when `at` is the same
-    /// there. Its group, its place among the items, its thumbnail and a graphic's size are not
-    /// compared: a save makes the last two again from the art. A missing file is left to the write,
-    /// which makes it again. One that is there but can't be read is an error, since a save would write
-    /// over what another program put in it.
-    fn changed_in_file(&mut self, at: &EditedItem) -> Result<Vec<EditedItem>> {
-        self.take_from_file(at, false)
-    }
-
-    /// [`Self::changed_in_file`], which with `whole` also reads the library again when anything else in its
-    /// file is not as it is here.
-    fn take_from_file(&mut self, at: &EditedItem, whole: bool) -> Result<Vec<EditedItem>> {
-        if self.path(&at.library).is_none() {
-            return Ok(vec![]);
-        }
-        let Some(file) = self.read_again(&at.library) else {
-            if self.file_gone(&at.library) {
-                return Ok(vec![]);
-            }
-            let why = "the library's file can't be read, and saving would write over it: save the document to a file of its own to keep your changes";
-            return Err(EngineError::Other(why.into()));
-        };
-        let same = file.stored(&at.item) == self.stored(at);
-        if same && (!whole || self.get(&at.library) == Some(&file)) {
-            return Ok(vec![]);
-        }
-        Ok(self.replace(&at.library, file, (!same).then_some(at)))
-    }
-
-    /// Library `id` is `file` from now on, as its file was read → `changed` and the other items opened for
-    /// editing with other contents there or gone from it, once for each document opened for them.
-    fn replace(&mut self, id: &str, file: Library, changed: Option<&EditedItem>) -> Vec<EditedItem> {
-        // Another graphic with a new name only keeps its document: read again here, it has that name.
-        let differs = |e: &EditedItem| Some(e) == changed || file.stored(&e.item).map(|(_, data)| data) != self.stored(e).map(|(_, data)| data);
-        let differ = self.edits.values().flatten().filter(|e| e.library == id && differs(e)).cloned().collect();
-        if let Some((_, lib)) = self.libs.iter_mut().find(|(i, _)| i == id) {
-            *lib = file;
-        }
-        self.changed();
-        differ
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
@@ -486,12 +451,15 @@ impl Libraries {
     }
 
     /// `lib` as a new library, its file named after it, made the current one → its id.
-    fn insert(&mut self, lib: Library) -> Result<String> {
+    fn insert(&mut self, mut lib: Library) -> Result<String> {
+        clip(&mut lib.name);
         let base = file_stem_for(&lib.name);
         let taken = |id: &str| self.libs.iter().any(|(i, _)| i.eq_ignore_ascii_case(id)) || self.file_exists(id);
         let id = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|id| !taken(id)).unwrap_or_default();
         self.libs.push((id.clone(), lib));
         self.own_links(&id);
+        // A file that another window makes there meanwhile is not replaced.
+        self.known.remove(&id);
         if let Err(e) = self.save(&id) {
             self.libs.retain(|(i, _)| i != &id);
             return Err(e.error);
@@ -522,8 +490,9 @@ impl Libraries {
     /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). A file
     /// that is written whole is saved, also when flushing its folder fails afterwards: that error
     /// is logged and comes back as [`Unflushed`]. An error means that no file holds the library as it
-    /// is now.
-    fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
+    /// is now. A file other than the one that was taken over or written here last is an error too
+    /// ([`outside::still_known`]).
+    fn save(&mut self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
         let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
             let length = checked_file_len(lib).map_err(EngineError::Other)?;
@@ -533,12 +502,22 @@ impl Libraries {
             return Ok(None);
         };
         let text = file_text(lib).map_err(EngineError::Other)?;
+        let known = self.known.get(id).copied();
+        // Other windows wait until this one knows what its write left.
+        let turn = std::cell::OnceCell::new();
+        let still = |path: &str| outside::still_known(path, known, &turn);
         let written = crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file_leaving(&path, text.as_bytes())
+            super::fileio::write_file_leaving(&path, text.as_bytes(), Some(&still))
         });
+        let now: Option<outside::FileHash> = match written.as_ref().map_or_else(|e| e.left, |()| Left::Written) {
+            Left::Written => Some(Sha256::digest(&text).into()),
+            Left::Damaged => outside::damaged_hash(&path),
+            Left::Unchanged => None,
+        };
+        self.known.extend(now.map(|now| (id.to_string(), now)));
         match written {
             Ok(()) => Ok(None),
             Err(e) if e.left == Left::Written => {
@@ -556,7 +535,7 @@ impl Libraries {
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
-    /// undone. Its graphics first get the linked files that its file gives them ([`Libraries::refresh_links`]).
+    /// undone. What its file has is taken over before ([`Libraries::take_changes`]), or the save is an error.
     fn change<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
         self.change_noting(id, f).map(|(r, _)| r).map_err(|e| e.error)
     }
@@ -565,7 +544,6 @@ impl Libraries {
     /// the file.
     fn change_noting<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> std::result::Result<(T, Unflushed), WriteFailed> {
         let i = self.libs.iter().position(|(i, _)| i == id).ok_or_else(|| EngineError::Other(format!("no library `{id}`")))?;
-        self.refresh_links(id);
         let before = self.libs.get(i).map(|(_, l)| l.clone()).unwrap_or_default();
         let r = match self.libs.get_mut(i) {
             Some((_, lib)) => f(lib),
@@ -589,8 +567,6 @@ impl Libraries {
     /// deleted again. The link that a file of another library here has become stays → the warnings of
     /// [`Libraries::discard_linked`].
     fn delete(&mut self, id: &str) -> Result<Vec<String>> {
-        // Another window may have added graphics that only the file has.
-        let mut linked = self.read_again(id).map(|file| file.linked_files(None)).unwrap_or_default();
         if let Some(path) = self.path(id) {
             let mut files = links_to(&path);
             files.retain(|link| self.get(&stem_of(link)).is_none());
@@ -601,11 +577,9 @@ impl Libraries {
                 remove_file(file)?;
             }
         }
-        let here = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
-        linked.extend(here);
-        linked.sort();
-        linked.dedup();
+        let linked = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
         self.libs.retain(|(i, _)| i != id);
+        self.known.remove(id);
         let warnings = self.discard_linked(linked);
         self.changed();
         if self.current.as_deref() == Some(id) {
@@ -652,25 +626,30 @@ impl Library {
         found.map(|(kind, key, _)| ItemRef { kind, item: key.to_string() })
     }
 
-    /// The items `wanted` names, as [`Library::item_ref`] reads each, without repeats. One the
-    /// library lacks is an error of `cmd`.
-    fn item_refs(&self, wanted: &[(ItemKind, &str)], cmd: &str) -> Result<Vec<ItemRef>> {
-        let mut keys = HashSet::new();
-        let mut graphics: HashMap<&str, &str> = HashMap::new();
-        for (kind, key, name) in self.items() {
-            keys.insert((kind, key));
-            if kind == ItemKind::Graphic {
-                graphics.entry(name).or_insert(key);
+    /// The items `wanted` names, as [`Library::item_ref`] reads each in the first of `states`, states of one
+    /// library, that has it, without repeats. One that none of them has is an error of `cmd`.
+    fn item_refs(states: &[&Library], wanted: &[(ItemKind, &str)], cmd: &str) -> Result<Vec<ItemRef>> {
+        let mut named = vec![];
+        for lib in states {
+            let mut keys = HashSet::new();
+            let mut graphics: HashMap<&str, &str> = HashMap::new();
+            for (kind, key, name) in lib.items() {
+                keys.insert((kind, key));
+                if kind == ItemKind::Graphic {
+                    graphics.entry(name).or_insert(key);
+                }
             }
+            named.push((keys, graphics));
         }
         let mut seen = HashSet::new();
         let mut refs = vec![];
         for &(kind, item) in wanted {
-            let key = match graphics.get(item) {
-                _ if keys.contains(&(kind, item)) => item,
-                Some(&id) if kind == ItemKind::Graphic => id,
-                _ => return Err(bad(cmd, format!("the library has no item `{item}`"))),
-            };
+            let key = named.iter().find_map(|(keys, graphics)| match graphics.get(item) {
+                _ if keys.contains(&(kind, item)) => Some(item),
+                Some(&id) if kind == ItemKind::Graphic => Some(id),
+                _ => None,
+            });
+            let key = key.ok_or_else(|| bad(cmd, format!("the library has no item `{item}`")))?;
             if seen.insert((kind, key)) {
                 refs.push(ItemRef { kind, item: key.to_string() });
             }
@@ -1063,6 +1042,9 @@ thread_local! {
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
     /// How many times a library's text was built.
     pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// What another window does before the next turn on this thread: that of a save, which then looks at the file it
+    /// replaces ([`outside::still_known`]), or that of the linked files after it ([`Libraries::write_links_of`]).
+    pub(crate) static BEFORE_FILE_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The bytes one chunk of a library's file may have: [`MAX_FILE`], or fewer in a test.
@@ -1218,22 +1200,31 @@ fn thumbnail_ok(b64: &str) -> bool {
     head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(b"IHDR".as_slice()) && side(16) && side(20)
 }
 
-/// The library in file `path`, made safe ([`Library::sanitize`]); `None` when it can't be read. The
-/// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
+/// The library in file `path`; `None` when it can't be read.
 fn read_library(path: &str) -> Option<Library> {
-    let bytes = crate::file_access::unconfined(|| {
+    parse_library(path, &library_bytes(path)?)
+}
+
+/// The bytes of library file `path`; `None` when it can't be read. The file is the app's own: automation roots
+/// don't apply to it ([`crate::file_access`]).
+fn library_bytes(path: &str) -> Option<Vec<u8>> {
+    crate::file_access::unconfined(|| {
         let (len, _) = super::fileio::file_stamp(path)?;
         if !fits(len) {
             log::warn!("Skipping library `{path}`: {}", library_read_refusal());
             return None;
         }
         super::fileio::read_file(path).ok()
-    })?;
-    if !parses(&bytes) {
+    })
+}
+
+/// The library in `bytes`, those of file `path`, made safe ([`Library::sanitize`]); `None` when they hold none.
+fn parse_library(path: &str, bytes: &[u8]) -> Option<Library> {
+    if !parses(bytes) {
         log::warn!("Skipping library `{path}`: {}", library_read_refusal());
         return None;
     }
-    let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
+    let mut lib = serde_json::from_slice::<Library>(bytes).ok()?;
     lib.sanitize();
     Some(lib)
 }
@@ -1419,7 +1410,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Library",
             [],
             None,
-            "{name?: \"My Library\"} a new empty library (its file in the library folder), made the current one → {id, name}",
+            "{name?: string (default: \"My Library\"; trimmed; cut to 256 characters)} a new empty library (its file in the library folder), made the current one → {id, name}",
             always,
             create
         ),
@@ -1428,7 +1419,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Library",
             [],
             None,
-            "{library?, name} rename a library (default: the current one) → {id, name}",
+            "{library?, name: string (trimmed; 1 to 256 characters)} rename a library (default: the current one); when another window or program has renamed it in its file, this is an error that reads the library again, and the next try renames it → {id, name}",
             always,
             rename
         ),
@@ -1437,7 +1428,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library",
             [],
             None,
-            "{library?} delete a library (default: the current one) and its file; not undoable → null, or {warnings: [text]} when the files of graphics placed linked could not be deleted with it, whose links then still show the art",
+            "{library?} delete a library (default: the current one) and its file; when another window or program has changed the library in its file, this is an error that reads it again, and the next try deletes it; not undoable → null, or {warnings: [text]} when the files of graphics placed linked could not be deleted with it, whose links then still show the art",
             always,
             delete
         ),
@@ -1464,7 +1455,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group, place, size or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path), the graphic is moved to another library, or the graphic or its library is deleted; a move or deletion leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. A library file in which another program changed, renamed or deleted the graphic is an error: the library then has what its file has, and the document stays open as one that was never saved. A change there to the graphic's group or place, or to anything else in the library, is not an error and stays; `warnings` say when another item that is open for editing was changed or deleted there. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path), the graphic is moved to another library, or the graphic or its library is deleted; a move or deletion leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
         ),
@@ -1473,7 +1464,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Text",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group, place or thumbnail alone, or to another item, is not an error, and the save writes over it. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path), the item is moved to another library, or the item or its library is deleted; a move or deletion leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the text item's name} open the text item as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's text back into the library with its character and paragraph attributes and styles, in place of the item's text and thumbnail; the item keeps its name, group and place, and copies placed before stay as they are. The document must hold one text then: one type object, or the frames of one threaded text, whose whole text is saved in its first frame's shape (guides, empty type objects and groups around the text do not count); other art, a second text or no characters is an error that leaves the item as it was. `warnings` say what the item does not keep: effects, transparency, fills, strokes, perspective, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) of the type object or of its groups and layers, that the text is hidden or does not print, Page Isolated Blending and Page Knockout Group, changed Document Raster Effects Settings, variables and data sets. A library file in which another program changed, renamed or deleted the item is an error too: the library then has what its file has, and the document stays open as one that was never saved. A change there to the item's group or place, or to anything else in the library, is not an error and stays; `warnings` say when another item that is open for editing was changed or deleted there. A library file that is there but can't be read is an error that leaves the file, the library and the document as they are. The document follows the item when it is renamed. It stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path), the item is moved to another library, or the item or its library is deleted; a move or deletion leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the text item's name, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_text
         ),
@@ -1482,7 +1473,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too) → null, or {warnings: [text]} when the file of a graphic placed linked could not be deleted with it, whose links then still show the art",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`)} delete an item, or several (out of their groups too); an item that another window or program has changed or deleted in the library's file is an error that reads the library again and deletes nothing → null, or {warnings: [text]} when the file of a graphic placed linked could not be deleted with it, whose links then still show the art",
             always,
             remove_item
         ),
@@ -1500,7 +1491,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); a graphic that is placed linked can't be moved while the library folder is missing, or it or a library file in it can't be read; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); an item that another window or program has changed or deleted in the library's file is an error that reads the library again; a graphic that is placed linked can't be moved while the library folder is missing, or it or a library file in it can't be read; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1509,7 +1500,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), name: string (trimmed; 1 to 256 characters)} rename an item; it keeps its place and its group; another item of its kind with that name is an error, and its own name changes nothing; a document open to edit it (library.editGraphic, library.editText) keeps saving to it; not undoable → {library, kind, item: its key now (graphic: its id), name}",
+            "{library?, kind, item: name (graphic: id or name), name: string (trimmed; 1 to 256 characters)} rename an item; it keeps its place and its group; another item of its kind with that name is an error, and its own name changes nothing; an item that another window or program has changed or deleted in the library's file is an error that reads the library again; a document open to edit it (library.editGraphic, library.editText) keeps saving to it; not undoable → {library, kind, item: its key now (graphic: its id), name}",
             always,
             rename_item
         ),
@@ -1536,7 +1527,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Library Group",
             [],
             None,
-            "{library?, name?: \"Group\" (a name the library's groups have, ignoring case, gets a number), items?: [{kind, item}] (moved into it out of their groups)} a new group of items, after the others → {library, group: its name}",
+            "{library?, name?: \"Group\" (a name the library's groups have, ignoring case, gets a number), items?: [{kind, item}] (moved into it out of their groups)} a new group of items, after the others; an item that another window or program has changed or deleted in the library's file is an error that reads the library again → {library, group: its name}",
             always,
             create_group
         ),
@@ -1563,7 +1554,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Item to Group",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item, or several in the order given, in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does (`items` are then of one kind) → {library, kind, item, group: name or null}; for `items` {library, items: [{kind, item}], group}",
+            "{library?, kind, item: name (graphic: id or name) | items: [{kind, item}] (in place of `kind` and `item`), group?: name (null or none: out of its group), before?: item | after?: item (an item of the same kind, named as `item` is)} put an item, or several in the order given, in a group (out of the one it was in); with `before` or `after`, also move it just before or after that item in the order its kind is shown in, as dragging it in the Libraries panel does (`items` are then of one kind); an item that another window or program has changed or deleted in the library's file is an error that reads the library again → {library, kind, item, group: name or null}; for `items` {library, items: [{kind, item}], group}",
             always,
             move_item
         ),
@@ -1672,7 +1663,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = super::trimmed_param(p, "name", "library.create")?.unwrap_or(DEFAULT_NAME).to_string();
+    let name = name_param(p, "library.create")?.unwrap_or_else(|| DEFAULT_NAME.to_string());
     let id = s.libraries.create(&name)?;
     Ok(json!({ "id": id, "name": name }))
 }
@@ -1681,9 +1672,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.rename";
     let id = library_id(s, p, C)?;
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?.to_string();
-    let n = name.clone();
-    change(s, &id, |l| {
-        l.name = n;
+    check_name(&name, C)?;
+    let was = read_to_change(s, &id)?;
+    // As for an item: a name given in another window since stays.
+    if let Some((was, now)) = was.zip(s.libraries.get(&id))
+        && now.name != was.name
+        && now.name != name
+    {
+        let why = format!("the library was renamed `{}` outside this window and has been read again: try again to change that name", now.name);
+        return Err(EngineError::Other(why));
+    }
+    s.libraries.change(&id, |l| {
+        l.name.clone_from(&name);
         Ok(())
     })?;
     Ok(json!({ "id": id, "name": name }))
@@ -1691,6 +1691,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, "library.delete")?;
+    // No other window saves the library between the look at its file and the deletion.
+    let _turn = s.libraries.turn(&id)?;
+    // What another window put in the library since is not deleted unseen. A file that can't be read is deleted too.
+    if let Ok(Some(changes)) = read_changes(s, &id) {
+        let read = if changes.edited.is_empty() { "the library was changed outside this window and has been read again" } else { EDITED_THERE };
+        return Err(EngineError::Other(format!("{read}. Look at what the library has now, then delete it again")));
+    }
     let warnings = s.libraries.delete(&id)?;
     end_edits(s, &id, None);
     deleted(&warnings)
@@ -2118,23 +2125,8 @@ pub(crate) fn save_item(s: &mut Session, at: &EditedItem, doc: &Document, change
         } else {
             Item::Graphic(edited_graphic(&doc, name.clone(), &mut warnings, C)?)
         };
-        let differ = s.libraries.changed_in_file(at)?;
-        if !differ.is_empty() {
-            let others = differ.iter().any(|item| item != at && open_to_edit(s, item));
-            for item in &differ {
-                end_edits(s, &item.library, Some(&item.item));
-            }
-            return Err(if others {
-                bad(
-                    C,
-                    "the item was changed or deleted in the library's file: save the document to a file of its own to keep it. \
-                     Other items open for editing were changed or deleted there too",
-                )
-            } else {
-                bad(C, "the item was changed or deleted in the library's file: save the document to a file of its own to keep it")
-            });
-        }
-        change(s, &at.library, |lib| {
+        read_to_save(s, at, &mut warnings, C)?;
+        s.libraries.change(&at.library, |lib| {
             match new {
                 Item::Graphic(new) => {
                     let g = lib.graphics.iter_mut().find(|g| g.id == at.item.item).ok_or_else(gone)?;
@@ -2213,12 +2205,6 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
         notes.push(format!("the art of the layer “{}”, which does not print, prints in the graphic", layer.display_name()));
     }
     children.iter().for_each(|c| layer_notes(c, notes));
-}
-
-/// Change library `id` with `f` ([`Libraries::change`]), after [`linked::keep_links`].
-fn change<T>(s: &mut Session, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
-    linked::keep_links(s, id)?;
-    s.libraries.change(id, f)
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
@@ -2772,8 +2758,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.removeItem";
     let id = library_id(s, p, C)?;
     let wanted = item_or_items(p, C)?;
-    let (removed, linked) = change(s, &id, |lib| {
-        let refs = lib.item_refs(&wanted, C)?;
+    let (removed, linked) = change_items(s, &id, &wanted, C, |lib, refs| {
         let linked = lib.linked_files(Some(&refs));
         lib.remove_items(&refs);
         Ok((refs, linked))
@@ -2813,12 +2798,10 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     if wanted.is_empty() {
         return Err(bad(cmd, "missing `items`"));
     }
-    if leave {
-        linked::keep_links(s, &from)?;
-    }
-    linked::keep_links(s, &to)?;
+    let shown = if leave { Some(items_to_change(s, &from, &wanted, cmd)?.0) } else { None };
+    read_to_change(s, &to)?;
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
-    let refs = lib.item_refs(&wanted, cmd)?;
+    let refs = shown.map_or_else(|| Library::item_refs(&[lib], &wanted, cmd), Ok)?;
     let mut items = lib.picked(&refs);
     if !leave {
         items.forget_links();
@@ -2898,31 +2881,29 @@ fn rename_item(s: &mut Session, p: &Value) -> Result<Value> {
     if name.is_empty() {
         return Err(bad(C, "missing `name`"));
     }
-    if name.chars().count() > MAX_NAME {
-        let (label, max) = ("`name`", MAX_NAME);
-        return Err(bad(C, format!("{label} must be at most {max} characters")));
-    }
-    let lib = s.libraries.get(&id).ok_or_else(|| bad(C, format!("no library `{id}`")))?;
-    let r = lib.item_ref(kind.item_kind(), item).ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?;
-    // The item's name now, and whether another item of its kind has the new one.
-    let mut same = false;
-    let mut taken = false;
-    for (_, key, shown) in lib.items().filter(|(k, ..)| *k == r.kind) {
-        if key == r.item {
-            same = shown == name;
-        } else if shown == name {
-            taken = true;
+    check_name(&name, C)?;
+    let kind = kind.item_kind();
+    // Whether an item of the kind has the new name: item `r` itself, or another one.
+    let named =
+        |lib: &Library, r: &ItemRef, itself: bool| lib.items().any(|(k, key, shown)| k == r.kind && shown == name && (key == r.item) == itself);
+    let shown = s.libraries.get(&id).and_then(|lib| lib.item_ref(kind, item).filter(|r| named(lib, r, true)));
+    let (r, read) = match shown {
+        // Keeping the same name writes nothing, so the file can be unreadable.
+        Some(r) if s.libraries.file_of(&id).is_err() => (r, false),
+        _ => {
+            let (mut refs, read) = items_to_change(s, &id, &[(kind, item)], C)?;
+            (refs.pop().ok_or_else(|| bad(C, format!("the library has no item `{item}`")))?, read)
         }
-    }
+    };
     let key = if r.kind == ItemKind::Graphic { r.item.clone() } else { name.clone() };
     let out = json!({ "library": id, "kind": str_param(p, "kind"), "item": key, "name": name });
-    if same {
+    if s.libraries.get(&id).is_some_and(|lib| named(lib, &r, true)) {
         return Ok(out);
     }
-    if taken {
-        return Err(bad(C, format!("the library has another item of that kind named `{name}`")));
-    }
-    change(s, &id, |lib| {
+    change_read(s, &id, read, |lib| {
+        if named(lib, &r, false) {
+            return Err(bad(C, format!("the library has another item of that kind named `{name}`")));
+        }
         lib.rename_item(&r, &name);
         Ok(())
     })?;
@@ -3208,6 +3189,15 @@ fn name_param(p: &Value, cmd: &str) -> Result<Option<String>> {
     }))
 }
 
+/// An error of command `cmd` when `name`, the new name of a library or an item, has more than [`MAX_NAME`] characters.
+fn check_name(name: &str, cmd: &str) -> Result<()> {
+    if name.chars().count() > MAX_NAME {
+        let (label, max) = ("`name`", MAX_NAME);
+        return Err(bad(cmd, format!("{label} must be at most {max} characters")));
+    }
+    Ok(())
+}
+
 /// `p`'s `group`.
 fn group_param<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
     str_param(p, "group").ok_or_else(|| bad(cmd, "missing `group`"))
@@ -3250,11 +3240,10 @@ fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let base = name_param(p, C)?.unwrap_or_else(|| "Group".to_string());
     let wanted = items_param(p, C)?;
-    let name = change(s, &id, |lib| {
+    let name = change_items(s, &id, &wanted, C, |lib, items| {
         if lib.groups.len() >= MAX_GROUPS {
             return Err(bad(C, format!("the library holds {MAX_GROUPS} groups already")));
         }
-        let items = lib.item_refs(&wanted, C)?;
         let name = unique(&base, |n| lib.group_position(n).is_some());
         for r in &items {
             lib.ungroup(r);
@@ -3299,8 +3288,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let id = library_id(s, p, C)?;
     let wanted = item_or_items(p, C)?;
     let place = Placement::of(p, C)?;
-    let (refs, to) = change(s, &id, |lib| {
-        let refs = lib.item_refs(&wanted, C)?;
+    let (refs, to) = change_items(s, &id, &wanted, C, |lib, refs| {
         let to = place.apply_all(lib, &refs, C)?;
         Ok((refs, to))
     })?;
