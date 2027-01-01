@@ -27,7 +27,15 @@ pub fn menu() -> Vec<Node> {
         cp(
             "Remove Background…",
             REMOVE_BACKGROUND,
-            json!({"background": "edges", "colors": "#ffffff", "contiguous": true, "match": "distance", "tolerance": 10, "softness": 10}),
+            json!({
+                "background": "edges",
+                "colors": "#ffffff",
+                "colorSpace": "srgb",
+                "contiguous": true,
+                "match": "distance",
+                "tolerance": 10,
+                "softness": 10
+            }),
         ),
         cp("Color Mask…", COLOR_MASK, json!({})),
         cp("Remove Color Mask", REMOVE_COLOR_MASK, json!({})),

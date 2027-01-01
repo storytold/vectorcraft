@@ -172,7 +172,7 @@ fn open_with_spacing(
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
     };
-    let fixed = match params.remove("__params") {
+    let mut fixed = match params.remove("__params") {
         Some(_) if command == "object.repeat.options" => {
             return Err("Repeat Options edits the selected repeats and takes no `__params`".into());
         }
@@ -192,6 +192,10 @@ fn open_with_spacing(
         "object.repeat.options" => Some(repeat_targets(app).ok_or_else(|| tl!("Select a repeat to open Repeat Options.").to_owned())?),
         _ => None,
     };
+    check_color_space(command, &params)?;
+    check_color_space(command, &fixed)?;
+    move_fixed_color_space(command, &mut fixed, &mut params);
+    list_colors_as_text(command, &mut params)?;
     // Keep the current dialog in place until the new request passes validation.
     cancel_open_preview(app);
     app.command_dialog.open = None;
@@ -639,12 +643,13 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     form::paired(command_rows(command, opening, setting), pairs(command))
 }
 
-/// The rows of [`command_params`], one to a line.
+/// The rows of [`command_params`], one to a line. The space of the command's colors ([`color_space`]) has none.
 fn command_rows(command: &str, opening: &Map<String, Value>, setting: Setting) -> Vec<Param> {
     let order = order(command);
     let rank = |k: &str| order.iter().position(|o| *o == k).unwrap_or(order.len());
     let flow = |k: &str| command == "text.areaOptions" && k == "flow";
-    let mut keys: Vec<&String> = opening.keys().filter(|k| !k.starts_with("__") && takes(command, k)).collect();
+    let space = color_space(command).map(|(key, _)| key);
+    let mut keys: Vec<&String> = opening.keys().filter(|k| !k.starts_with("__") && Some(k.as_str()) != space && takes(command, k)).collect();
     keys.sort_by_key(|k| (flow(k), rank(k)));
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
@@ -1085,12 +1090,51 @@ fn row_values(app: &VectorcraftApp, open: &Open, fields: &DialogFields) -> Map<S
 }
 
 /// The form in which `command` takes the colors of its rows, which open on `#rrggbb` text. Remove Background and Color
-/// Mask compare them with the numbers of an image's pixels, which are sRGB in an image without a profile.
+/// Mask take them in display sRGB when they are told so ([`color_space`]).
 pub(super) fn color_form(command: &str) -> ColorForm {
     match command {
         crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK => ColorForm::DisplayText,
         _ => ColorForm::WorkingText,
     }
+}
+
+/// The parameter that tells `command` that the colors of its dialog are display sRGB, for a command that otherwise reads
+/// them as the numbers of an image's own pixels.
+pub(crate) fn color_space(command: &str) -> Option<(&'static str, &'static str)> {
+    (color_form(command) == ColorForm::DisplayText).then_some(("colorSpace", "srgb"))
+}
+
+/// Moves the space that `fixed` gives for the colors of `command`'s dialog ([`color_space`]) to `opening`, where it
+/// replaces one that is there. [`call`] then sends it with the colors that it was given for.
+fn move_fixed_color_space(command: &str, fixed: &mut Map<String, Value>, opening: &mut Map<String, Value>) {
+    if let Some((key, _)) = color_space(command)
+        && let Some(space) = fixed.remove(key)
+    {
+        opening.insert(key.to_owned(), space);
+    }
+}
+
+/// Refuses `params` that give the colors of `command`'s dialog in a space that the command does not take
+/// ([`color_space`]), which no row of the dialog shows.
+fn check_color_space(command: &str, params: &Map<String, Value>) -> Result<(), String> {
+    let Some((key, space)) = color_space(command) else { return Ok(()) };
+    let known = |given: &Value| given == space || given == "image";
+    if params.get(key).is_none_or(known) { Ok(()) } else { Err(format!("`{key}` must be image or {space}")) }
+}
+
+/// Writes the array of `colors` that `opening` gives a command with a [`color_space`] as the text that the command takes
+/// for the same list, which the dialog has a row for. An entry that the text would read as no color or as several is
+/// refused, as the command refuses it in an array.
+fn list_colors_as_text(command: &str, opening: &mut Map<String, Value>) -> Result<(), String> {
+    if color_space(command).is_some()
+        && let Some(Value::Array(colors)) = opening.get("colors")
+    {
+        let one = |text: &&str| !text.is_empty() && !text.contains([',', ' ', '\t', '\r', '\n']);
+        let texts: Option<Vec<&str>> = colors.iter().map(|color| color.as_str().map(str::trim).filter(one)).collect();
+        let text = texts.ok_or("`colors` must list each color as a text of its own")?.join(", ");
+        opening.insert("colors".to_owned(), text.into());
+    }
+    Ok(())
 }
 
 /// The parameters the command runs with: the dialog's values and the fixed ones.
@@ -1100,6 +1144,15 @@ fn call(open: &Open, mut params: Map<String, Value>) -> Value {
         && params.get("spacing").and_then(Value::as_f64) == Some(spacing)
     {
         params.remove("spacing");
+    }
+    // A color picked in a color row is display sRGB. Colors left as the dialog opened on them stay in the space that they
+    // were given in, and so do a list of several, whose row is text, and fixed colors, which replace the dialog's own.
+    if let Some((key, space)) = color_space(&open.command) {
+        let opened = open.opening.get("colors");
+        let color_row = opened.and_then(Value::as_str).is_some_and(is_hex_rgb);
+        let picked = color_row && !open.fixed.contains_key("colors") && params.get("colors") != opened;
+        let space = if picked { Some(space.into()) } else { open.opening.get(key).cloned() };
+        params.extend(space.map(|space| (key.to_owned(), space)));
     }
     params.extend(open.fixed.clone());
     // Area Type Options: a Row Gutter left as it opened, on rows without a gutter of their own,

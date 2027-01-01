@@ -27,7 +27,8 @@ pub(crate) use color::screen_marks::{
     managed_owners as screen_marks_owners, owned_by as screen_marks_of, release as release_screen_marks, retag as retag_screen_marks,
 };
 pub(crate) use image::{
-    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+    DecodedImages, MASK_NOT_MADE, MaskPixels, hides_its_colors, keep_color_mask, mask_colors_in_numbers_of, recolored_color_mask,
+    refresh_color_masks, set_hidden_colors,
 };
 pub use packaging::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub(crate) use packaging::{Role, RoleTable, role_swatch_edited, role_swatches_merged, stored_role_swatches};

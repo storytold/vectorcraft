@@ -5,8 +5,11 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
+use super::super::tests::linear_gray;
 use super::{APPLY_COLOR_MASK, COLOR_MASK, REMOVE_COLOR_MASK};
 use crate::Session;
+
+mod colors;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const RED: [u8; 4] = [200, 0, 0, 255];
@@ -565,11 +568,9 @@ fn a_crop_makes_masked_pixels_it_cannot_read_again() {
     }
 }
 
-/// An image whose file has an EXIF orientation is drawn as stored, so its mask hides the pixels as
-/// they are stored, before and after a recolor. Masked pixels made when the orientation still
-/// turned them are made again by a recolor and by Crop Image.
-#[test]
-fn an_exif_orientation_does_not_turn_the_mask() {
+/// A session with a JPEG opened whose EXIF orientation turns it by 180 degrees. Its stored pixels are
+/// red in the left half and green in the right half.
+fn open_turned_jpeg() -> (Session, NodeId) {
     let half = image::RgbImage::from_fn(32, 16, |x, _| image::Rgb(if x < 16 { [200, 0, 0] } else { [0, 255, 0] }));
     let mut bytes = Vec::new();
     half.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
@@ -590,6 +591,15 @@ fn an_exif_orientation_does_not_turn_the_mask() {
         Ok(())
     })
     .unwrap();
+    (s, id)
+}
+
+/// An image whose file has an EXIF orientation is drawn as stored, so its mask hides the pixels as
+/// they are stored, before and after a recolor. Masked pixels made when the orientation still
+/// turned them are made again by a recolor and by Crop Image.
+#[test]
+fn an_exif_orientation_does_not_turn_the_mask() {
+    let (mut s, id) = open_turned_jpeg();
     s.execute(COLOR_MASK, &hide_green()).unwrap();
     let shown = |s: &Session| [4, 28].map(|x| drawn(doc(s), id, x, 4)[3]);
     assert_eq!(shown(&s), [255, 0], "masked");
@@ -777,18 +787,9 @@ fn unembed_to_bmp_converts_the_key_color_with_the_image() {
 #[test]
 fn unembed_to_bmp_keeps_every_16_bit_gray_of_the_key_color_hidden() {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
-    use vectorcraft_color::cms;
-    // The built-in gray profile with a tone curve of one entry, a gamma of 1 in 8.8 fixed point.
-    let mut linear = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
-    let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
-    let entry = (0..be(&linear, 128)).map(|i| 132 + i * 12).find(|&i| &linear[i..i + 4] == b"kTRC").unwrap();
-    let start = be(&linear, entry + 4);
-    linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
-    linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
-
     // Columns of two grays that are 1 at 8 bits, and of a light one.
     let row = [131u16, 200, 40_000].map(|gray| [gray; 4]).concat();
-    let img = Image::from_u16(12, 10, ChannelLayout::Gray, &row.repeat(10)).unwrap().with_icc(Some(linear));
+    let img = Image::from_u16(12, 10, ChannelLayout::Gray, &row.repeat(10)).unwrap().with_icc(Some(linear_gray()));
     let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
     assert_ne!(shown[..4], shown[16..20], "the two grays show apart");
     let (mut s, id) = open(&craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap());
@@ -915,6 +916,7 @@ fn a_key_color_in_srgb_is_read_in_the_numbers_of_a_tagged_image() {
                 from,
                 background: MaskBackground::Colors,
                 colors: vec![SHOWN],
+                picked: vec![],
                 contiguous: true,
                 measure: Default::default(),
                 tolerance: 1.0,
@@ -1472,6 +1474,9 @@ fn what_cannot_be_masked_is_refused_and_nothing_changes() {
     let steps = undo_len(&s);
     let e = s.execute(COLOR_MASK, &json!({"tolerance": 101})).unwrap_err();
     assert!(e.to_string().contains("`tolerance` must be from 0 to 100"), "{e}");
+    // A space without settings reads the mask, and it is checked too.
+    let e = s.execute(COLOR_MASK, &json!({"colorSpace": "cmyk"})).unwrap_err();
+    assert!(e.to_string().contains("`colorSpace` must be image or srgb"), "{e}");
     let e = s
         .execute(COLOR_MASK, &json!({"background": "colors", "colors": "#fff, #c80000", "contiguous": false, "tolerance": 0, "softness": 0}))
         .unwrap_err();
@@ -1784,6 +1789,7 @@ fn a_pattern_tile_with_a_masked_image_counts_as_see_through() {
         from,
         background: MaskBackground::Colors,
         colors: vec![[255, 255, 255]],
+        picked: vec![],
         contiguous: false,
         measure: vectorcraft_doc::color_mask::MaskMatch::Distance,
         tolerance: 0.0,

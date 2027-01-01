@@ -5,12 +5,13 @@ mod tests;
 
 use std::sync::Arc;
 
-use vectorcraft_color::cms::{IccProfile, Intent, PROPHOTO_RGB, SRGB, icc};
+use vectorcraft_color::cms::{IccProfile, Intent, PROPHOTO_RGB, icc};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, changed_nodes};
 use vectorcraft_engine_base::Result;
+use vectorcraft_engine_base::params::bad;
 
-use crate::image::{Background, DecodedImages, MAX_COLORS, Match, Pixels, Settings, clear, decode, leveled};
+use crate::image::{Background, Cleared, DecodedImages, MAX_COLORS, Match, Settings, can_change, clear, decode, leveled, own_copy, too_large};
 
 /// Color Mask's command.
 pub const COLOR_MASK: &str = "addon.image.colorMask";
@@ -50,7 +51,17 @@ impl Settings {
             Match::Distance => MaskMatch::Distance,
             Match::Channels => MaskMatch::Channels,
         };
-        ColorMask { key, from, background, colors, contiguous: self.contiguous, measure, tolerance: self.tolerance, softness: self.softness }
+        ColorMask {
+            key,
+            from,
+            background,
+            colors,
+            picked: vec![],
+            contiguous: self.contiguous,
+            measure,
+            tolerance: self.tolerance,
+            softness: self.softness,
+        }
     }
 }
 
@@ -63,11 +74,11 @@ pub fn masked(blob: &ImageBlob, settings: &Settings, kept: Option<&mut DecodedIm
 /// The intent the colors of a mask are converted with, as the image's pixels are shown.
 pub const INTENT: Intent = Intent::RelativeColorimetric;
 
-/// The numbers of RGB profile `profile` that show nearest to the sRGB color `color`, for a profile
-/// that only converts to sRGB, as a scanner's can: the nearest of 17 levels a channel, then of the
-/// numbers around it at smaller and smaller steps, down to a quarter of an 8-bit level. `None` when
-/// the profile can't convert.
-pub fn nearest_numbers(profile: &IccProfile, color: [f32; 3]) -> Option<[f32; 3]> {
+/// The numbers of RGB profile `profile` that show nearest to the color that the numbers `color` of
+/// RGB profile `from` make, for a profile that nothing converts into, as a scanner's can be: the
+/// nearest of 17 levels a channel, then of the numbers around it at smaller and smaller steps, down
+/// to a quarter of an 8-bit level. `None` when a profile can't convert.
+pub fn nearest_numbers(profile: &IccProfile, from: &IccProfile, color: [f32; 3]) -> Option<[f32; 3]> {
     const LEVELS: u8 = 16;
     const LEAST_STEP: f32 = 1.0 / 1024.0;
     /// The search ends after this many moves and halvings. One that finds its place in the cell of
@@ -76,7 +87,7 @@ pub fn nearest_numbers(profile: &IccProfile, color: [f32; 3]) -> Option<[f32; 3]
     // Compared in ProPhoto RGB: many numbers of a wide space show as one color at the edge of sRGB,
     // where the search would stop away from the numbers that make that color.
     let wide = icc::builtin_rgb(PROPHOTO_RGB)?;
-    let target = icc::builtin_rgb(SRGB)?.to_rgb_of(&wide, &color, INTENT, false)?;
+    let target = from.to_rgb_of(&wide, &color, INTENT, false)?;
     let nearest = |numbers: &[[f32; 3]]| {
         let mut shown = vec![[0.0f32; 3]; numbers.len()];
         profile.to_rgb_pixels_of(&wide, numbers.as_flattened(), shown.as_flattened_mut(), INTENT, false)?;
@@ -119,6 +130,20 @@ pub fn hides_its_colors(m: &ColorMask) -> bool {
     Settings::of(m).is_some_and(|s| matches!(s.background, Background::Colors(_)))
 }
 
+/// The settings of mask `m` of the image pixels `own`, when the image's file has an EXIF
+/// orientation: what the mask hides is read from them then, as its masked pixels can come from a
+/// version that turned the pixels.
+fn oriented_settings(m: &ColorMask, own: &ImageBlob) -> Option<Settings> {
+    Settings::of(m).filter(|_| vectorcraft_doc::cmyk::exif_orientation(&own.bytes).is_some())
+}
+
+/// The size in pixels of the first image that [`recolored`] reads for the same arguments and that is
+/// too large to change.
+pub fn recolor_too_large(m: &ColorMask, [own, shown, new]: [&ImageBlob; 3]) -> Option<(u32, u32)> {
+    let shown = oriented_settings(m, own).is_none().then_some(shown);
+    [Some(own), shown, Some(new)].into_iter().flatten().find_map(too_large)
+}
+
 /// Color mask `m` for an image recolored pixel by pixel: `own` are the image's pixels, `shown` the
 /// masked ones and `new` the recolored ones. Gives the new masked pixels, `new` with as much of each
 /// pixel hidden as `shown` hides of `own`, and the mask's colors. When the mask hides the colors it
@@ -130,11 +155,9 @@ pub fn recolored(m: &ColorMask, recolor: &RecolorColors<'_>, [own, shown, new]: 
     let read = |blob: &ImageBlob| decode(blob, None, COLOR_MASK).ok();
     let (old, old_gray, old_icc) = read(own)?;
     let (w, h) = old.dimensions();
-    let levels: Vec<u8> = match Settings::of(m) {
-        Some(settings) if vectorcraft_doc::cmyk::exif_orientation(&own.bytes).is_some() => {
-            super::levels(w as usize, h as usize, &|i| old.rgba16(i), &settings)
-        }
-        _ => {
+    let levels: Vec<u8> = match oriented_settings(m, own) {
+        Some(settings) => super::levels(w as usize, h as usize, &|i| old.rgba16(i), &settings),
+        None => {
             let shown = read(shown)?.0;
             if shown.dimensions() != (w, h) {
                 return None;
@@ -147,20 +170,20 @@ pub fn recolored(m: &ColorMask, recolor: &RecolorColors<'_>, [own, shown, new]: 
         }
     };
     drop(old);
-    let (px, gray, icc) = read(new)?;
+    let (px, gray, icc) = own_copy(new, None, COLOR_MASK).ok()?;
     if px.dimensions() != (w, h) {
         return None;
     }
     let colors = if hides_its_colors(m) { recolor(&m.colors, old_icc.as_deref(), old_gray) } else { m.colors.clone() };
-    let blob = match leveled(new, Arc::try_unwrap(px).unwrap_or_else(|px| Pixels::clone(&px)), gray, icc, &levels, COLOR_MASK).ok()? {
+    let blob = match leveled(new, px, gray, icc, &Arc::new(levels), COLOR_MASK).ok()? {
         Some(out) => out.blob,
         None => new.clone(),
     };
     Some((colors, blob))
 }
 
-/// What an image's color mask shows of the image, for a command that cuts the image's own pixels
-/// (Crop Image) to cut in the same way.
+/// What an image's color mask shows of the image, for a command that changes the image's own pixels
+/// (Crop Image, Remove Background) to change in the same way.
 #[derive(Clone, Debug)]
 pub enum MaskPixels {
     /// The image's own pixels: the mask hides none.
@@ -174,7 +197,7 @@ impl MaskPixels {
     /// image whose file has an EXIF orientation are made again with the mask's settings, as a
     /// version that turned the pixels can have made them. `None` when `n` has no color mask, or one
     /// that the engine makes for the new pixels: its masked pixels are not of the image's own or
-    /// are missing, or the image is CMYK, where a mask hides nothing until the image is RGB.
+    /// are missing, or it hides nothing because the image can't be masked ([`can_change`]).
     pub fn of(doc: &Document, n: &Node) -> Option<Self> {
         let (NodeKind::Image(im), Some(m)) = (&n.kind, Document::color_mask_of(n)) else { return None };
         let own = doc.images.get(&im.key)?;
@@ -182,16 +205,41 @@ impl MaskPixels {
             return None;
         }
         if m.key == im.key {
-            return Some(Self::Own);
+            return can_change(own).then_some(Self::Own);
         }
-        match Settings::of(m) {
-            Some(settings) if vectorcraft_doc::cmyk::exif_orientation(&own.bytes).is_some() => {
-                Some(masked(own, &settings, None, COLOR_MASK).ok()?.map_or(Self::Own, |(_, blob, _)| Self::Masked(blob)))
-            }
-            _ => doc.images.get(&m.key).cloned().map(Self::Masked),
+        match oriented_settings(m, own) {
+            Some(settings) => Some(masked(own, &settings, None, COLOR_MASK).ok()?.map_or(Self::Own, |(_, blob, _)| Self::Masked(blob))),
+            None => doc.images.get(&m.key).cloned().map(Self::Masked),
+        }
+    }
+
+    /// What the mask shows of the image after its background was cleared as `own` says: as much of
+    /// each shown pixel is cleared as of the image's own, and the hidden ones stay hidden. `None`
+    /// when the masked pixels can't be read or are of another size than the image: the engine then
+    /// makes them again. An error when they are too large to change, or when none that is not clear
+    /// would be left, as when the mask hides them all already.
+    pub fn leveled(self, own: &Cleared, kept: Option<&mut DecodedImages>, cmd: &str) -> Result<Option<Self>> {
+        let Self::Masked(shown) = self else { return Ok(Some(self)) };
+        if let Some((w, h)) = too_large(&shown) {
+            return Err(bad(cmd, format!("an image of {w} × {h} pixels is too large to change")));
+        }
+        let Ok((px, gray, icc)) = own_copy(&shown, kept, cmd) else { return Ok(None) };
+        if px.dimensions() != (own.width, own.height) {
+            return Ok(None);
+        }
+        if !px.any_shown() {
+            return Err(bad(cmd, NOTHING_SHOWN));
+        }
+        match leveled(&shown, px, gray, icc, &own.levels, cmd)? {
+            Some(out) if !out.left => Err(bad(cmd, NOTHING_SHOWN)),
+            Some(out) => Ok(Some(Self::Masked(out.blob))),
+            None => Ok(Some(Self::Masked(shown))),
         }
     }
 }
+
+/// Why Remove Background refuses an image whose color mask shows nothing but background.
+pub const NOTHING_SHOWN: &str = "every pixel that the color mask shows matches the background: no image would be left";
 
 /// Whether `n`, or anything in it (opacity-mask art included), is an image whose mask is out of
 /// date ([`stale_mask`]). What is the same as in `old`, `n`'s counterpart before an edit, is not

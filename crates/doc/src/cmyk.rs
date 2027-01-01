@@ -1423,8 +1423,8 @@ fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
 }
 
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
-/// `None` without one.
-fn jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+/// `None` without one, and when the headers can't be read.
+pub fn jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     craft_image_codecs::jpeg_inks::jpeg_icc_profile(bytes)
 }
 

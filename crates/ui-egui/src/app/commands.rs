@@ -87,6 +87,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "links.embed"
             | "links.relink"
             | "links.replaceEmbedded"
+            | "links.unembed"
             | "links.update"
             | "prefs.import"
             | "swatch.library.save"
@@ -184,6 +185,7 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
         "links.embed",
         "links.relink",
         "links.replaceEmbedded",
+        "links.unembed",
         "links.update",
         "edit.paste",
         "edit.pasteInPlace",
