@@ -330,10 +330,19 @@ pub struct ConnectorDrag {
 impl ConnectorDrag {
     /// The drag a press at `p` begins on a handle or a leg of a selected connector.
     pub fn hit(cx: &ToolContext, p: Point, mods: Mods) -> Option<Self> {
+        Self::hit_with(cx, p, mods, false)
+    }
+
+    /// [`Self::hit`] for the Smart Connector tool when `ports_first`: an end that is attached is taken only with
+    /// Cmd, since a plain press there is on its port and starts another connector.
+    pub fn hit_with(cx: &ToolContext, p: Point, mods: Mods, ports_first: bool) -> Option<Self> {
+        let left_to_tool =
+            |handles: &Handles, part: Part| ports_first && !mods.cmd && matches!(part, Part::End(end) if handles.attached[usize::from(end)]);
         let mut found: Vec<_> = Handles::of(cx)
             .into_iter()
             .enumerate()
             .filter_map(|(ordinal, handles)| handles.part_at(cx, p).map(|found| (ordinal, handles, found)))
+            .filter(|(_, handles, (part, _))| !left_to_tool(handles, *part))
             .collect();
         // A handle of any selected connector comes before the line of another that passes under it, and an end, a
         // waypoint or a corner before the middle of another's leg, as the canvas ranks them. The line itself takes
@@ -956,6 +965,21 @@ mod tests {
         assert!(middle.is_some(), "the elbow's leg has its middle under the other connector's start");
         let drag = ConnectorDrag::hit(&ctx, Point::new(150.0, 50.0), Mods::default()).expect("the end under the pointer");
         assert_eq!((drag.id, drag.part), (straight, Part::End(false)));
+    }
+
+    /// With the Smart Connector tool a plain press on an attached end is the tool's, on the port: the handle takes it
+    /// only with Cmd. With another tool the handle takes it.
+    #[test]
+    fn an_attached_end_is_left_to_the_connector_tool_unless_cmd_is_held() {
+        let (doc, selection, id, _) = joined();
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let end = Handles::of(&ctx)[0].parts().into_iter().find(|(part, _)| *part == Part::End(true)).unwrap().1;
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        let taken = |drag: Option<ConnectorDrag>| drag.map(|drag| (drag.id, drag.part));
+        assert_eq!(taken(ConnectorDrag::hit_with(&ctx, end, Mods::default(), false)), Some((id, Part::End(true))));
+        assert_eq!(taken(ConnectorDrag::hit_with(&ctx, end, Mods::default(), true)), None);
+        assert_eq!(taken(ConnectorDrag::hit_with(&ctx, end, cmd, true)), Some((id, Part::End(true))));
     }
 
     /// An arrow key pressed again on an elbow's leg moves the same leg again: the first press gave it a lead out of

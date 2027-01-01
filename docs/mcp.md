@@ -35304,8 +35304,8 @@ field there. An arrowhead has the stroke's own scale and alignment; with Large A
 with their tips on its ends. A connector shows no
 corner widgets of the kind a shape's own corners have: a rounded elbow has its own, below.
 
-A connector's route is generated, so a selected connector shows its own handles in place of a bounding box and
-anchor points, with the Selection, Direct Selection and Smart Connector tools. Each end has a square: dragging it
+A connector's route is generated, so while only connectors are selected each shows its own handles in place of a bounding box and
+anchor points, with the Selection, Direct Selection and Smart Connector tools; with another object selected too, the ordinary bounding box shows. Each end has a square: dragging it
 attaches the end somewhere else, as when drawing; with Alt it stays a free point, and with Shift a free end keeps
 to 45° steps from its neighbour. An elbow whose end is attached somewhere else keeps its corners except the one to
 three nearest that end, more for a route with more corners: from the last corner kept, the route to the new place is
@@ -35315,7 +35315,7 @@ waypoint stays). With the Smart Connector tool, a press on an end that is attach
 another connector from it; the end is moved with Cmd (Ctrl) held, or with a selection tool. A plain press elsewhere on the line is the tool's own, so a connector with free
 ends can still be moved by it. Each drag is one undo step and Esc cancels it.
 
-An elbow, sharp or rounded, has a dot at the middle of each leg long enough to hold one. Dragging a dot moves that
+An elbow, sharp or rounded, has a dot at the middle of each leg long enough to hold one; an elbow with free ends that was turned by an angle that is not a quarter turn has legs that are neither level nor upright, and shows no dots and no corner widget (its radius is set in the Properties panel or with `connector.set {radius}`). Dragging a dot moves that
 leg across its length, up or down for a level leg and left or right for an upright one, and the legs on either side
 grow or shrink to follow. A leg that ends on an end of the connector cannot leave it: it keeps a lead out of the
 end, half its length, and a new leg joins the lead to the moved part. A dragged leg is drawn into line with the
@@ -35327,7 +35327,7 @@ connector that has its label has it selected). The label keeps its place along t
 length) and its distance from the line as the route changes; dragged, it takes the place on the route nearest to where
 it is put; turned, it stays turned. It is type like any other to edit and style, `connector.get` reports it as `label`,
 it is deleted with its connector, and a copy of it alone is plain type. Duplicate and Copy take a connector's label
-with it, and leave the connector's copy selected. A duplicated or pasted connector is a connector: attached to the
+with it; Duplicate, and Paste after a Copy, leave the connector's copy selected. A duplicated or pasted connector is a connector: attached to the
 copies of the objects it joined that were copied with it, and free at an end whose object was not.
 
 The legs a drag has placed are kept as the connector's waypoints, one at each
@@ -35336,7 +35336,7 @@ the route turns where it meets its own next leg, so no leg runs out and back. A 
 around a dot as on a shape with live corners: dragging it away from the corner or toward it sets the radius of all
 the connector's corners (`connector.set {radius}`), down to 0 at the corner itself.
 
-A straight or curved route has a ring at each waypoint and a dot at the middle of each piece. Dragging a dot adds a
+A straight or curved route has a ring at each waypoint and a dot at the middle of each piece; a piece too short to hold a dot between its stops has none, and a connector that already has 64 waypoints has no dots. Dragging a dot adds a
 waypoint that the route then passes through, and dragging a waypoint moves it, with Shift in 45° steps. A dragged
 waypoint is drawn into line with its neighbours when it comes close, and a waypoint the route passes through
 without it is removed; Alt turns both off. A press with Cmd (Ctrl) that does not move adds a waypoint on the line

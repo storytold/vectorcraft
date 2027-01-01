@@ -726,11 +726,21 @@ pub fn attach_each(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding
 /// ([`side_cost`]). An end with no place to choose from is free at its point of `at`, and gives `None`.
 fn cheapest([first, second]: [&[Attachment]; 2], at: [Point; 2]) -> [Option<Attachment>; 2] {
     let or_free = |found: &[Attachment], at: Point| if found.is_empty() { vec![Attachment::free(at)] } else { found.to_vec() };
+    // Of pairs that cost the same, the one whose places come first by their coordinates, whichever end each is
+    // of: the ends swapped (Reverse Path Direction) then take the same two places.
+    let order = |a: Attachment, b: Attachment| {
+        let (p, q) = ([a.at.x, a.at.y], [b.at.x, b.at.y]);
+        if (p[0], p[1]) <= (q[0], q[1]) { [p[0], p[1], q[0], q[1]] } else { [q[0], q[1], p[0], p[1]] }
+    };
     let mut best: Option<(f64, Attachment, Attachment)> = None;
     for a in or_free(first, at[0]) {
         for b in or_free(second, at[1]) {
             let cost = side_cost(a, b);
-            if best.is_none_or(|(least, ..)| cost < least) {
+            let better = best.is_none_or(|(least, c, d)| {
+                let tie = (cost - least).abs() <= 1e-9 * (1.0 + least.abs());
+                if tie { order(a, b) < order(c, d) } else { cost < least }
+            });
+            if better {
                 best = Some((cost, a, b));
             }
         }

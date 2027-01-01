@@ -789,9 +789,10 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
 /// The connector handles alone over the canvas view, with the keys run as the canvas runs them.
 fn connector_handles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let (view, info) = (view(app), app.view_info());
+    let own_tool = app.session.tool_id() == vectorcraft_tools::connector::ID;
     let layout = app.session.with_tool_context(info, |cx| {
         let mut layout = Layout::default();
-        layout.connectors(cx, &view, None, false);
+        layout.connectors(cx, &view, None, own_tool);
         layout
     });
     let mut widgets = SelectionWidgets::new(layout);
@@ -800,6 +801,28 @@ fn connector_handles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     for (index, key) in out.keys {
         handle_key(app, &view, index, key);
     }
+}
+
+/// With the Smart Connector tool a plain press on an attached end is the tool's, but the end is still a focus stop
+/// that the arrow keys move.
+#[test]
+fn an_attached_end_keeps_the_keyboard_with_the_connector_tool() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": "straight"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": vectorcraft_tools::connector::ID})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, connector_handles);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": id})).unwrap();
+    panel.focus("Smart Connector End");
+    assert!(panel.focused("Smart Connector End"), "{:?}", panel.read_out());
+    assert!(!info(&panel)["end"].is_null());
+    panel.key(Key::ArrowLeft, Modifiers::SHIFT);
+    assert!(info(&panel)["end"].is_null(), "the arrow key moves the end off its port: {}", info(&panel));
 }
 
 /// Each handle of a selected connector is a focus stop. On the focused handle the arrow keys move a waypoint and an

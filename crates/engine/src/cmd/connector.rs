@@ -257,17 +257,18 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 let node = doc.node(id).ok_or_else(|| bad(SET, "Unknown connector"))?;
                 let mut connector = node.extras().connector.ok_or_else(|| bad(SET, "The object is not a smart connector"))?;
                 let mut points = node.path_data().and_then(ends).ok_or_else(|| bad(SET, "The connector has no endpoints"))?;
-                // The corners the route has before an end moves, for the ones beside a moved end to be found again.
-                let was = {
+                // An elbow that was turned with both ends free is read from the line it is drawn with: the route from
+                // its ends would lay the legs out again.
+                let drawn_turned = node.path_data().and_then(|drawn| connector.turned_corners(drawn, &node.extras().connector_waypoints));
+                // The corners the route has before an end moves, for the ones beside a moved end to be found again:
+                // the ones it is drawn with, as the handles show them.
+                let was = drawn_turned.clone().unwrap_or_else(|| {
                     let [from, to] = route_ends(doc, &boxes, [(connector.start, points[0]), (connector.end, points[1])], true);
                     elbow_through(from, to, &node.extras().connector_waypoints)
-                };
+                });
                 let given = waypoints.is_some() || nudge.is_some();
-                // An elbow that was turned with both ends free keeps the legs it is drawn with when only its corners
-                // change: the route from its ends would lay the legs out again.
-                let turned = (!given && moved == [None, None])
-                    .then(|| node.path_data().and_then(|drawn| connector.turned_corners(drawn, &node.extras().connector_waypoints)))
-                    .flatten();
+                // It keeps those legs when only its corners change.
+                let turned = drawn_turned.filter(|_| !given && moved == [None, None]);
                 connector.route = route.unwrap_or(connector.route);
                 connector.radius = radius.unwrap_or(connector.radius);
                 let mut waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
@@ -298,12 +299,17 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                         waypoints_around(doc, &boxes, connector.route, from, to, ends.map(|(_, object)| object))
                     };
                 }
-                let path = match turned.filter(|_| matches!(connector.route, Route::Elbow | Route::Rounded)) {
+                let turned = turned.filter(|_| matches!(connector.route, Route::Elbow | Route::Rounded));
+                let extras = node.extras();
+                let same = extras.connector == Some(connector) && extras.connector_waypoints == waypoints;
+                // A turned elbow that is set to what it has keeps the path it has: the corners drawn again would be
+                // the same line with other numbers.
+                let path = match turned {
+                    Some(_) if same => continue,
                     Some(corners) => connector.route.along(&corners, connector.radius),
                     None => connector.route.path_through(from, to, &waypoints, connector.radius),
                 };
-                let extras = node.extras();
-                if extras.connector != Some(connector) || extras.connector_waypoints != waypoints || node.path_data() != Some(&path) {
+                if !same || node.path_data() != Some(&path) {
                     changes.push((id, RouteChange { connector: Some(connector), path: Some(path), waypoints: Some(waypoints) }));
                 }
             }
@@ -1988,6 +1994,11 @@ mod tests {
             // The first leg was level or upright, and is now the other.
             let level = |corners: &[Point]| (corners[0].y - corners[1].y).abs() < 1e-6;
             assert_ne!(level(&turned), level(&upright), "{waypoints}: the elbow is turned: {turned:?}");
+            // The route it has, set again, changes nothing.
+            let steps = |session: &Session| session.active().unwrap().history.undo.len();
+            let before = steps(&session);
+            session.execute("connector.set", &json!({"id": id, "route": "rounded"})).unwrap();
+            assert_eq!((steps(&session), corners(&session)), (before, turned.clone()), "{waypoints}");
 
             for change in [json!({"radius": 20}), json!({"radius": 3}), json!({"route": "elbow"}), json!({"route": "rounded", "radius": null})] {
                 let mut params = change.clone();
@@ -1999,6 +2010,32 @@ mod tests {
                     "{waypoints} {change}: {turned:?} became {now:?}"
                 );
             }
+            // An end moved a little further along its leg is found again from the legs it is drawn with, as the
+            // handles show them: the corner beside the end that stayed is where it was.
+            let [.., before, last] = turned[..] else { panic!("{turned:?}") };
+            let further = last + (last - before) / (last - before).hypot() * 10.0;
+            session.execute("connector.set", &json!({"id": id, "end": [further.x, further.y], "reroute": true})).unwrap();
+            let now = corners(&session);
+            assert!(now[1].distance(turned[1]) < 1e-6, "{waypoints}: {turned:?} became {now:?}");
+        }
+    }
+
+    /// Reverse Path Direction swaps the ends of a connector between automatic ports and moves neither, also where two
+    /// pairs of sides cost the same.
+    #[test]
+    fn a_reversed_connector_between_automatic_ports_keeps_its_ends_when_two_pairs_of_sides_tie() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let a = session.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let b = session.execute("shape.rectangle", &json!({"x": 180, "y": 180, "width": 60, "height": 60})).unwrap()["id"].clone();
+        for (start, end) in [(&a, &b), (&b, &a)] {
+            let ends = json!({"start": {"object": start, "port": "auto"}, "end": {"object": end, "port": "auto"}, "route": "elbow"});
+            let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+            let was = session.execute("connector.get", &json!({"id": id})).unwrap();
+            session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            session.execute("path.reverse", &json!({})).unwrap();
+            let now = session.execute("connector.get", &json!({"id": id})).unwrap();
+            assert_eq!((&now["points"][0], &now["points"][1]), (&was["points"][1], &was["points"][0]));
         }
     }
 

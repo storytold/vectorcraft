@@ -90,6 +90,10 @@ More ways to edit:
 - **Move the whole connector:** press elsewhere on the line and drag, when its ends are free.
 - **Re-attaching an elbow's end** keeps its corners except the one to three nearest that end, which are found again
   around the shapes in the way.
+- **A turned elbow:** an elbow with free ends that you rotate by an angle that is not a quarter turn has slanted
+  legs, and shows no leg dots and no corner radius widget. Set its radius in the Properties panel or the Contextual
+  Task Bar.
+- The handles show while only connectors are selected. With another object selected too, the bounding box shows.
 
 With a connector selected, the Contextual Task Bar changes its route, corner radius, arrowheads, weight, dashes and
 color. The Properties panel's **Smart Connector** section changes its route, corner radius and the port of each end,

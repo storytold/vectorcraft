@@ -580,7 +580,8 @@ impl Tool for ConnectorTool {
                     None => {
                         let waypoints =
                             if self.direct { Vec::new() } else { waypoints_around(cx.doc, &cx.doc.symbol_boxes(), route, from, to, ends) };
-                        (waypoints, self.like.and_then(|id| cx.doc.node(id)?.extras().connector?.radius))
+                        // The radius of the followed connector, when the release follows it (see the release).
+                        (waypoints, self.like.filter(|_| self.stroke_kept(cx)).and_then(|id| cx.doc.node(id)?.extras().connector?.radius))
                     }
                 };
                 overlays.push(Overlay::Path {

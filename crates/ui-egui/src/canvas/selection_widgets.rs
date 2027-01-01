@@ -526,9 +526,16 @@ impl Component for SelectionWidgets {
         let mods = craft::ui::runtime::pointer::frame(cx.ui.ctx()).mods;
         let modified = (mods.cmd || mods.ctrl || mods.alt) && !cx.gesture_running();
         let cmd = mods.cmd || mods.ctrl || cx.gesture_running();
-        for item in self.layout.items.iter().filter(|item| (item.widget.takes_modified() || !modified) && (!item.with_cmd || cmd)) {
+        // A handle that takes a press only with Cmd is still a focus stop without it: the keys reach it, the pointer
+        // does not.
+        let declared = |item: &&Item| (item.widget.takes_modified() || !modified) && (!item.with_cmd || cmd || item.stop.is_some());
+        for item in self.layout.items.iter().filter(declared) {
             // A connector's handle is a focus stop: a press gives it the keyboard, and the keys move it as a drag does.
-            let sense = if item.stop.is_some() { item.widget.sense() | Sense::TAKE_FOCUS } else { item.widget.sense() };
+            let sense = match item.stop {
+                Some(_) if item.with_cmd && !cmd => Sense::FOCUS,
+                Some(_) => item.widget.sense() | Sense::TAKE_FOCUS,
+                None => item.widget.sense(),
+            };
             let part = cx
                 .part(item.widget.key().at(item.index), item.hit.clone())
                 .sense(sense)
@@ -711,7 +718,8 @@ pub(super) enum Drag {
 impl Drag {
     /// The drag a press at `p` begins on `widget`, none where the module refuses it (modifiers, a bounding-box
     /// handle) or the widget is the Shaper's, which only clicks.
-    fn hit(widget: Widget, cx: &ToolContext, p: Point, mods: Mods) -> Option<Self> {
+    /// `own_tool`: the Smart Connector tool is chosen, which takes a plain press on an attached end itself.
+    fn hit(widget: Widget, cx: &ToolContext, p: Point, mods: Mods, own_tool: bool) -> Option<Self> {
         match widget {
             Widget::Mirror => mirror::MirrorDrag::hit(cx, p, mods).map(Drag::Mirror),
             Widget::Grid => repeat_grid::GridDrag::hit(cx, p, mods).map(Drag::Grid),
@@ -720,7 +728,7 @@ impl Drag {
             Widget::Trace => trace_split::SplitDrag::hit(cx, p, mods).map(Drag::Trace),
             Widget::Nine => vectorcraft_tools::nineslice::GuideDrag::hit(cx, &PointerEvent::new(PointerKind::Down, p.x, p.y)).map(Drag::Nine),
             Widget::Shaper => None,
-            Widget::Connector => connector_edit::ConnectorDrag::hit(cx, p, mods).map(Drag::Connector),
+            Widget::Connector => connector_edit::ConnectorDrag::hit_with(cx, p, mods, own_tool).map(Drag::Connector),
         }
     }
 
@@ -787,9 +795,10 @@ pub(super) enum Gesture {
 /// The actions `g` gives for the press on `widget` that `held` holds, which this updates.
 pub(super) fn plan(app: &mut VectorcraftApp, held: &mut Option<Held>, widget: Widget, g: Gesture, mods: Mods) -> Vec<Action> {
     let view = app.view_info();
+    let own_tool = app.session.tool_id() == vectorcraft_tools::connector::ID;
     app.session.with_tool_context(view, |cx| match g {
         Gesture::Press(p) => {
-            *held = Drag::hit(widget, cx, p, mods).map(|drag| Held { widget, drag, at: p });
+            *held = Drag::hit(widget, cx, p, mods, own_tool).map(|drag| Held { widget, drag, at: p });
             vec![]
         }
         Gesture::Move(p) => held

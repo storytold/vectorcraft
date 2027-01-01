@@ -23,3 +23,13 @@
 
 Not done: an elbow turned by an angle that is not a quarter cannot have its legs moved. Checked in unit tests of the
 doc, tools, engine and ui-egui crates, not in the running app.
+
+After that review's push:
+
+- An attached end is still a focus stop with the Smart Connector tool: the keys reach it, and the pointer takes it
+  with Cmd (Ctrl). A press that another connector's handle takes does not move an attached end under it either.
+- Dragging the end of a turned elbow commits the route the preview shows, from the legs it is drawn with, and
+  setting a turned elbow to the route it has records no undo step.
+- A new connector's preview uses the followed connector's radius only when the release will follow it.
+- Two pairs of automatic sides that cost the same give the same two places whichever end is first, so Reverse Path
+  Direction does not move the ends.
