@@ -10695,9 +10695,11 @@ fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize], m
 
 /// Whether a function runs only one of the places `a` and `b`: they are in two branches of an `if` or a `match`, or
 /// the block of the first one leaves before the second one. It leaves with a `return`, or with a `break` or a
-/// `continue` of a loop that has the second place in it too. With `may_repeat`, a loop around the two places can run
-/// both. The function's body opens at `open`, for a closure the `|` after its parameters.
-fn runs_instead(m: &[u8], open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
+/// `continue` of a loop that has the second place in it too. An exit that some builds with the first place do not
+/// have, as in `#[cfg(unix)] return;`, does not count. With `may_repeat`, a loop around the two places can run both.
+/// The function's body opens at `open`, for a closure the `|` after its parameters.
+fn runs_instead(file: &File, open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
+    let m = &file.m;
     let (first, second) = (a.min(b), a.max(b));
     if first <= open || first == second || second >= m.len() {
         return false;
@@ -10713,6 +10715,7 @@ fn runs_instead(m: &[u8], open: usize, a: usize, b: usize, may_repeat: bool) -> 
             words(m, word, block + 1, close).into_iter().any(|exit| {
                 enclosing_open(m, exit) == Some(block)
                     && !m[..exit].ends_with(b"r#")
+                    && counted_rows::is_there(file, exit, first)
                     && !exclusive_execution(m, body, &[first], &[exit], false)
                     && (word == b"return" || skips_second(exit))
             })

@@ -137,7 +137,7 @@ fn skips_checks(file: &File, all: &[Callable], at: usize, close: usize, end: usi
                         let (from, to) = all[callee].body;
                         checks_itself(m, from, to)
                     }))
-            && runs_instead(m, body, at, check, false)
+            && runs_instead(file, body, at, check, false)
     })
 }
 
@@ -162,17 +162,23 @@ fn named(text: &str) -> Vec<Run> {
     text.match_indices(XTASK).map(|(at, _)| command(&text[at + XTASK.len()..])).filter(|command| !command.is_empty()).collect()
 }
 
-/// Whether `run` is the command of a message with all of its flags. A flag that ends with a `=` can have any value.
+/// Whether `run` is the command of a message with all of its flags. `command` has the value after a `=` only up to the
+/// first punctuation in it ([`word`]). A flag that ends with the `=` can have any value.
 fn has(run: &[String], command: &[String]) -> bool {
-    run.first() == command.first()
-        && command.iter().skip(1).all(|flag| if flag.ends_with('=') { run.iter().any(|word| word.starts_with(flag)) } else { run.contains(flag) })
+    let is_flag = |own: &str, flag: &str| match flag.split_once('=') {
+        None => own == flag,
+        Some((_, "")) => own.starts_with(flag),
+        Some(_) => word(own) == flag,
+    };
+    run.first() == command.first() && command.iter().skip(1).all(|flag| run.iter().any(|own| is_flag(own, flag)))
 }
 
 /// The scripts in the workflow `text`, as YAML reads them: the lines of a `run: >-` are one line, and those of a
 /// `run: |` stay. They are the values of `run`, and of `command` and the keys that end in `-command`, with which a
 /// workflow gives a command to an action or to another workflow. Every other value is left out with the lines
-/// that it goes on in, such as a description or an `env` variable that has a command in it. A key without a
-/// value, such as `steps:`, has keys of its own in the lines under it. Only the value of `run:` can start there.
+/// that it goes on in, such as a description that has a command in it. A key without a value, such as `steps:`, has
+/// keys of its own in the lines under it. Only the value of `run:` can start there. The keys under `env` are
+/// variables, so they are left out whatever their names are.
 fn scripts(text: &str) -> Vec<String> {
     let (mut out, mut lines) = (vec![], text.lines().peekable());
     while let Some(line) = lines.next() {
@@ -182,7 +188,7 @@ fn scripts(text: &str) -> Vec<String> {
         let key = code.len() - start.len();
         let Some((name, value)) = key_value(start) else { continue };
         // `steps: &steps` names the keys under it.
-        if (value.is_empty() || value.starts_with('&')) && name != "run" {
+        if (value.is_empty() || value.starts_with('&')) && !matches!(name, "run" | "env") {
             continue;
         }
         let body = deeper_lines(&mut lines, key);
@@ -393,12 +399,8 @@ fn xtask_run(words: &[&str]) -> Option<Run> {
         }
         _ => return None,
     };
-    let run: Run = own
-        .iter()
-        .map(|part| word(part.trim_start_matches(|c: char| !is_word(c))))
-        .filter(|part| !matches!(*part, "" | "--"))
-        .map(str::to_owned)
-        .collect();
+    // The last argument in a subshell ends with its `)`.
+    let run: Run = own.iter().map(|part| unquoted(part.trim_end_matches(')'))).filter(|part| !matches!(part.as_str(), "" | "--")).collect();
     (!run.is_empty()).then_some(run)
 }
 
@@ -433,19 +435,19 @@ fn shell_script<'a>(words: &[&'a str]) -> Option<&'a str> {
     None
 }
 
-/// The text of a shell word without its outer quotes.
+/// The text that a program gets for a shell word: without its quotes, and without the `\` before a character.
 fn unquoted(word: &str) -> String {
-    if let Some(text) = word.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')) {
-        return text.to_owned();
-    }
-    let Some(text) = word.strip_prefix('"').and_then(|text| text.strip_suffix('"')) else { return word.to_owned() };
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
+    let (mut out, mut quote) = (String::new(), None);
+    let mut chars = word.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|&next| matches!(next, '"' | '\\' | '$' | '`')) {
-            out.extend(chars.next());
-        } else {
-            out.push(c);
+        match c {
+            _ if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            // Between two `"`, a `\` before any other character is text.
+            '\\' if quote.is_none() || quote == Some('"') && chars.peek().is_some_and(|next| matches!(next, '"' | '\\' | '$' | '`')) => {
+                out.extend(chars.next());
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -489,6 +491,8 @@ mod tests {
             "      lint-command: cargo xtask corpus --affinity",
             "        run:\n          cargo xtask corpus\n          --affinity\n",
             "    steps: &steps\n      - run: cargo xtask corpus --affinity\n",
+            "      - env:\n          SUITE: all\n        run: cargo xtask corpus --affinity",
+            "        run: cargo xtask 'corpus' --\"affinity\"",
             "        run: \"cargo xtask corpus --affinity\"",
             r#"        run: "set -e\ncargo xtask corpus --affinity""#,
             "        run: 'cargo xtask corpus\n          --affinity'",
@@ -546,7 +550,7 @@ mod tests {
         let runs = runs_of(release);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].get(..2), Some(["version".to_owned(), "release".to_owned()].as_slice()));
-        assert_eq!(ran("  - run: cargo xtask test262\n  - run: cargo xtask version check \"$FOLDER\"\n"), ["test262", "version check FOLDER"]);
+        assert_eq!(ran("  - run: cargo xtask test262\n  - run: cargo xtask version check \"$FOLDER\"\n"), ["test262", "version check $FOLDER"]);
         let blank =
             "  - run: >\n      cargo xtask test262\n\n      cargo xtask corpus\n  - run: |\n      cargo xtask corpus\n      echo --affinity\n";
         assert_eq!(ran(blank), ["test262", "corpus", "corpus"], "a blank line and the lines of a `|` block keep the commands apart");
@@ -567,6 +571,8 @@ mod tests {
             "        env:\n          FETCH_HINT: cargo xtask\n            test262\n",
             "        env:\n          FETCH_COMMAND: cargo xtask test262",
             "        env:\n          \"FETCH_HINT\": |\n            run: cargo xtask test262\n",
+            "        env:\n          run: cargo xtask test262",
+            "    env: &env\n      SUITE: all\n\n      fetch-command: cargo xtask test262\n",
             "      - \"run: cargo xtask test262\"",
             "      command:\n        description: What fetches the files, such as cargo xtask test262\n        required: true\n",
             "        run: echo \"::error::run cargo xtask test262 first\"",
@@ -674,11 +680,17 @@ mod tests {
             hits("crates/affinity/tests/support/corpus.rs", src, &runs_of(workflow)).into_iter().map(|hit| hit.note).collect::<Vec<_>>()
         };
         let matched = "run: cargo xtask corpus --suite=affinity";
-        assert_eq!(notes(&exact, matched), [""; 0]);
+        for workflow in [matched, "run: cargo xtask corpus --suite=\"affinity\""] {
+            assert_eq!(notes(&exact, workflow), [""; 0], "{workflow}");
+        }
         for workflow in ["run: cargo xtask corpus --suite=other", "run: cargo xtask corpus"] {
             assert_eq!(notes(&exact, workflow), ["skips without files, and no workflow runs `cargo xtask corpus --suite=affinity`"]);
         }
         assert_eq!(notes(&any, matched), [""; 0]);
+        let folder = helper.replace("--affinity", "--suite=affinity/all");
+        assert_eq!(notes(&folder, "run: cargo xtask corpus --suite=affinity/all"), [""; 0], "a value with punctuation");
+        let longer = notes(helper, "run: cargo xtask corpus --affinity.bak");
+        assert_eq!(longer, ["skips without files, and no workflow runs `cargo xtask corpus --affinity`"], "another flag");
     }
 
     #[test]

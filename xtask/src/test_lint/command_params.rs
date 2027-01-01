@@ -230,8 +230,8 @@ struct Run {
 
 impl Run {
     /// Whether the function makes only one of the two runs.
-    fn runs_instead_of(&self, other: &Self, m: &[u8], all: &[Callable]) -> bool {
-        runs_instead(m, all[self.callee].body.0, self.call.at, other.call.at, true)
+    fn runs_instead_of(&self, other: &Self, file: &File, all: &[Callable]) -> bool {
+        runs_instead(file, all[self.callee].body.0, self.call.at, other.call.at, true)
     }
 }
 
@@ -455,7 +455,7 @@ fn shared(path: &str, src: &str) -> Shared {
             Given::Param(keys) if fails != Fails::Caller => {
                 let others = runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys && other.of != Of::App);
                 let others = others.filter(|other| (other.of, other.command, &other.id) != (run.of, run.command, &run.id));
-                let others = others.filter(|other| fails != Fails::Dropped || run.runs_instead_of(other, m, &all));
+                let others = others.filter(|other| fails != Fails::Dropped || run.runs_instead_of(other, &file, &all));
                 // `None` when another run always takes the keys too: only the id counts then.
                 let rivals = others.map(|other| other.command).collect::<Option<Vec<usize>>>();
                 (rivals.is_some().then_some(keys), rivals.unwrap_or_default())
@@ -793,7 +793,7 @@ impl<'a> Walk<'a> {
             let run = &self.runs[step.run];
             let same = |other: &Run| matches!((&other.keys, &run.keys), (Given::Param(a), Given::Param(b)) if a == b);
             let others = self.runs.iter().enumerate().filter(|&(i, other)| i != step.run && other.callee == run.callee && same(other));
-            let others = others.filter(|(_, other)| !ready.call.drops || run.runs_instead_of(other, &self.file.m, self.all));
+            let others = others.filter(|(_, other)| !ready.call.drops || run.runs_instead_of(other, self.file, self.all));
             for (_, other) in others.filter(|(_, other)| other.of != Of::App) {
                 let command = other.command.and_then(|index| self.written(&ready.call.way[place..], index));
                 if command.is_some_and(|id| !adds_effect(&id)) {
@@ -1426,6 +1426,9 @@ pub fn specs() -> Vec<CommandSpec> {
                               let _ = s.execute(\"text.setFormat\", &p);";
         let closure_if = "    kinds().for_each(|kind| {\n        if kind == 0 {\n            let _ = s.execute(\"text.setStyle\", &p);\n            \
                           return;\n        }\n    });\n    let _ = s.execute(\"text.setFormat\", &p);";
+        // The other builds do not have the `return`.
+        let cfg_return = "    if s.has_type() {\n        let _ = s.execute(\"text.setStyle\", &p);\n        #[cfg(unix)]\n        return;\n    }\n    \
+                          let _ = s.execute(\"text.setFormat\", &p);";
         for body in [
             format!("let _ = {run};"),
             format!("{run}.ok();"),
@@ -1450,7 +1453,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ] {
             assert_eq!(notes(&body), [DROPPED], "{body}");
         }
-        for body in [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if] {
+        for body in [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if, cfg_return] {
             let src = format!("let both = |s: &mut Session, p: Value| {{\n{body}\n}};\nboth(&mut s, json!({{\"tracking\": 1}}));");
             assert_eq!(notes(&src), [DROPPED], "{src}");
         }
