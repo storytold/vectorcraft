@@ -1944,8 +1944,8 @@ fn a_transform_after_rasterize_turns_the_image_of_a_group_in_files_and_expand() 
 }
 
 /// A Transform effect turns the image that Rasterize makes of a symbol instance whose fill or stroke has a
-/// Rasterize effect too. Break Link to Symbol leaves out the effect of the fill or stroke, and the image of
-/// the group that it makes is turned the same way.
+/// Rasterize effect too. Break Link to Symbol gives the effect of the fill or stroke to those of the art, and
+/// the image of the group that it makes is turned the same way.
 #[test]
 fn breaking_the_link_of_an_instance_with_a_rasterized_fill_or_stroke_keeps_its_image_turned() {
     use vectorcraft_doc::{AppearanceItem, Effect, StrokeLayer};

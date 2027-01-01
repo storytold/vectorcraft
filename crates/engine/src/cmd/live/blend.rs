@@ -1277,7 +1277,7 @@ pub(super) fn can_replace_spine(s: &Session) -> std::result::Result<(), String> 
 pub(super) fn blend_replace_spine(s: &mut Session, _: &Value) -> Result<Value> {
     s.doc()?;
     let (b, path) = replace_spine_targets(s).map_err(|why| EngineError::Other(why.into()))?;
-    s.edit("Replace Spine", |d, sel| {
+    s.edit_keeping_template_sources("Replace Spine", &[path], |d, sel| {
         let spine = d.node(path).and_then(|n| n.path_data().cloned()).ok_or(EngineError::NoNode(path))?;
         d.remove(path)?;
         if let Some(NodeKind::Blend { children, spec }) = d.node_mut(b).map(|n| &mut n.kind) {

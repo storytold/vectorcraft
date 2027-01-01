@@ -16,6 +16,8 @@ use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
 
+mod break_link_effects;
+
 include!("../../../engine/src/tests/support/objexpand.rs");
 
 fn blue() -> Appearance {

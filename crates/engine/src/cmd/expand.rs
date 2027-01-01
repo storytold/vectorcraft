@@ -1497,6 +1497,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     let d = &s.doc()?.doc;
     brought.extend(arrivals.iter().flat_map(|a| a.still_refused(d)));
     super::intertwine::check_refused_under(&s.doc()?.doc, &selected_roots(s)?, &refused_before, &brought, C)?;
+    s.doc()?.doc.check_template_sources_kept(&before, &roots)?;
     squash(s, from, "Expand");
     let state = s.doc()?;
     let mut reply = json!({ "ids": state.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() });

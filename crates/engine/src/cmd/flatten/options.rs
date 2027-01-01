@@ -151,8 +151,10 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);
         Ok((out, changed))
     };
-    let ((ids, vector, rasterized, linked), wrap_dropped) =
-        with_dropped(|| s.edit_with_placed_backdrops_if_changed("Flatten Transparency", flatten))?;
+    // The flat art does not have the name that a Template Repeater places an object by.
+    let ((ids, vector, rasterized, linked), wrap_dropped) = with_dropped(|| {
+        s.edit_with_placed_backdrops_if_changed("Flatten Transparency", |d, sel, placed| d.keep_template_sources(&named, |d| flatten(d, sel, placed)))
+    })?;
     applied.wrap_dropped |= wrap_dropped;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {

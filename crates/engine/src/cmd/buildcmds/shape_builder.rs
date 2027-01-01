@@ -328,7 +328,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(new_ids.iter().copied());
         Ok((new_ids, merged_id, touched, None, parts.geometry.winding_limited))
     };
-    let ((ids, merged, touched, split, winding_limited), wrap_dropped) = with_dropped(|| s.edit(label, build))?;
+    // Erasing deletes, which can take a Template Repeater's last source.
+    let kept: &[NodeId] = if erase { &[] } else { &roots };
+    let ((ids, merged, touched, split, winding_limited), wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources(label, kept, build))?;
     let mut out = json!({
         "ids": ids_json(&ids),
         "merged": merged.map(|m| m.0),

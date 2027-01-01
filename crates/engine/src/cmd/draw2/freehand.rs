@@ -773,7 +773,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             let drawn = old.extended(old_len, &pen, drawn_len - old_len);
             if connect.is_some() { drawn.extended(drawn_len, &other, other_len) } else { drawn }
         });
-        let continue_path = |d: &mut Document, sel: &mut Selection| {
+        let continue_path = |d: &mut Document, sel: &mut Selection| -> Result<()> {
             let reverse = at_start && !sp.closed;
             // Resolve the key before removing the connected contour or resetting selection.
             let joined_key = sel.key_anchor.and_then(|(key, (sub, i))| {
@@ -843,6 +843,8 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             select_continuation(sel, id, target, keep_selected, joined_key);
             Ok(())
         };
+        let connected: Vec<NodeId> = connect.iter().flat_map(|(other, ..)| [id, *other]).collect();
+        let continue_path = |d: &mut Document, sel: &mut Selection| d.keep_template_sources(&connected, |d| continue_path(d, sel));
         s.edit_with_unselected_geometry(label, continue_path, |()| (!keep_selected).then_some(id))?;
         return Ok(json!({ "id": id.0 }));
     }

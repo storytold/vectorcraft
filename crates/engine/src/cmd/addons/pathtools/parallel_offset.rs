@@ -338,7 +338,8 @@ fn parallel_offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(COMMAND, "the offset left no curve"));
     }
 
-    let created = s.edit(LABEL, |d, sel| {
+    let replaced: Vec<NodeId> = if delete_original { plans.iter().map(|plan| plan.source_id).collect() } else { vec![] };
+    let created = s.edit_keeping_template_sources(LABEL, &replaced, |d, sel| {
         let mut all_created = Vec::new();
         for plan in plans {
             let anchor_id = plan.compound_parent.unwrap_or(plan.source_id);

@@ -42,6 +42,9 @@ use crate::type_combine::{CombinedLetters, combined_letters};
 use crate::type_paths::{LettersAlone, TypeOnOnePath, TypePaths, reads_sibling_rows, take_paths, takes_member_paths};
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_counted, is_geometry, merged_params, painted_run_needs_document, spend_painted_run};
 
+mod kept_rows;
+pub use kept_rows::{KeptRowEffects, keep_instance_row_effects};
+
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
 /// neither a path nor a container)?
 pub fn needs_outline(n: &Node) -> bool {
@@ -1254,11 +1257,20 @@ struct RowTransfer<'a> {
     level: usize,
     slice_levels: usize,
     clip_groups: Option<&'a HashSet<*const Node>>,
+    /// Set when a fill, a stroke or a symbol instance in the art takes some of the effects.
+    taken: Option<&'a Cell<bool>>,
 }
 
 impl<'a> RowTransfer<'a> {
     fn new(doc: Option<&'a Document>, live: bool) -> Self {
-        Self { doc, live, print: None, level: 0, slice_levels: 0, clip_groups: None }
+        Self { doc, live, print: None, level: 0, slice_levels: 0, clip_groups: None, taken: None }
+    }
+
+    /// Notes whether an object in the art took some of the effects ([`Self::taken`]).
+    fn note_taken(self, took: bool) {
+        if let Some(taken) = self.taken.filter(|_| took) {
+            taken.set(true);
+        }
     }
 
     fn enter(mut self, n: &Node) -> Self {
@@ -1293,15 +1305,20 @@ impl<'a> RowTransfer<'a> {
 
 /// [`add_instance_row_effects`], evaluating live objects in the art only with `live`.
 fn add_instance_rows(n: &Node, art: &mut Node, transfer: RowTransfer<'_>) -> Option<InstanceRowEffects> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(InstanceRowEffects::default()) };
+    let Some(rows) = instance_rows(n) else { return Some(InstanceRowEffects::default()) };
+    apply_rows(art, &rows, transfer).then_some(rows)
+}
+
+/// The effects that `n` passes on to its art. `None` when it passes none on ([`passes_row_effects`]).
+fn instance_rows(n: &Node) -> Option<InstanceRowEffects> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let fill = active_fill(n).map_or(vec![], |f| row_effects_of(&f.effects));
     let stroke = active_stroke(n).map_or(vec![], |s| row_effects_of(&s.effects));
     if fill.is_empty() && stroke.is_empty() {
-        return Some(InstanceRowEffects::default());
+        return None;
     }
     let around = n.extras().image_marks.as_ref().filter(|marks| marks.images > 0).cloned();
-    let rows = InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke, around };
-    apply_rows(art, &rows, transfer).then_some(rows)
+    Some(InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke, around })
 }
 
 /// Applies the instance's row effects. On the canvas, the live objects in its art share one limit on generated objects.
@@ -2236,12 +2253,13 @@ fn with_row_effects(item: &AppearanceItem, fx: &[Effect]) -> Option<AppearanceIt
 
 /// Add `fill` to the effects of the fills of `n` itself, and `stroke` to those of its strokes, that
 /// take them ([`takes_row_effects`]). The fills of a path that was a character's stroke take `stroke`.
-/// A path that takes some without image marks of an instance of its own takes `around`.
-fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<&ImageMarks>) {
+/// A path that takes some without image marks of an instance of its own takes `around`. Returns whether
+/// `n` takes some.
+fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<&ImageMarks>) -> bool {
     let outlined_stroke = n.extras().outlined_text_stroke;
     let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
     if !n.appearance.items.iter().any(|item| takes_row_effects(item, row(item))) {
-        return;
+        return false;
     }
     if let Some(around) = around
         && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
@@ -2255,6 +2273,7 @@ fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect], around: Option<
             item.effects_mut().extend_from_slice(fx);
         }
     }
+    true
 }
 
 /// [`add_instance_row_effects`] of `rows` to `n` and the art in it, the art of an
@@ -2281,6 +2300,7 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
             };
             if allowed {
                 add_to_instance(n, fill, stroke);
+                transfer.note_taken(true);
             }
             return true;
         }
@@ -2301,11 +2321,12 @@ fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfe
         }
         _ if n.extras().pattern_tiles => {
             let row = if n.extras().outlined_text_stroke { stroke } else { fill };
+            transfer.note_taken(!row.is_empty());
             return add_pattern_row_effects(transfer.doc, n, row, transfer.print.map(|(_, reserve, _)| reserve));
         }
         _ => {}
     }
-    add_to_rows(n, fill, stroke, rows.around.as_deref());
+    transfer.note_taken(add_to_rows(n, fill, stroke, rows.around.as_deref()));
     // A compound path paints its members with its own fills and strokes.
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
@@ -6687,11 +6708,18 @@ pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
 
 /// Do the own geometry effects of `n`, a symbol instance in a live object that carries them as `effects`
 /// says, run on its art before those of its active fill and stroke, as they do on an instance outside one?
-/// They do where an operation takes the shapes of its art ([`PathShapes`]), for an instance with both. A 3D
-/// effect builds from the art that carries them all, and an envelope bends the art before either.
+/// They do where an operation takes the shapes of its art ([`PathShapes`]), for an instance with both
+/// ([`own_effects_run_before_rows`]). An envelope bends the art before either.
 fn runs_before_rows(n: &Node, nodes: &SymbolNodes, effects: InstanceEffects<'_>) -> bool {
     let takes_shapes = matches!(effects, InstanceEffects::Carry) && PathShapes::on() && !nodes.in_envelope();
-    takes_shapes && has_item_geometry(n) && !geometry_effects(n).is_empty() && !crate::live::makes_solid(n)
+    takes_shapes && own_effects_run_before_rows(n)
+}
+
+/// Is `n` a symbol instance with geometry effects of its own that reshape its art before those of its
+/// active fill and stroke do? A group takes its effects after those of the fills and strokes in it, so it
+/// draws something else with the same effects. A 3D effect builds from the art that carries them all.
+pub fn own_effects_run_before_rows(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && has_item_geometry(n) && !geometry_effects(n).is_empty() && !crate::live::makes_solid(n)
 }
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the

@@ -549,7 +549,7 @@ fn holds_instance(n: &Node) -> bool {
 }
 
 /// `n`, an object of `d`, with the adjustments of its fills and strokes applied to their paints.
-pub(crate) fn with_adjusted_rows<'a>(d: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
+pub fn with_adjusted_rows<'a>(d: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
     rows_recolored(d, n).map_or(std::borrow::Cow::Borrowed(n), std::borrow::Cow::Owned)
 }
 

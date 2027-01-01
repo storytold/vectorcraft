@@ -1893,13 +1893,14 @@ fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     })
 }
 
-/// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
-/// ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
+/// [`instance_group`], except that an instance on a perspective plane, or with geometry effects that run
+/// before those of its fill and stroke ([`effects::own_effects_run_before_rows`]), gives the art drawn for
+/// it ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
 /// a member with a 3D effect in Rendered mode, as on the canvas, or its shaded faces with `faces`
 /// ([`draws_faces`]). Also whether the outline limit drops the text wrap options of `n`.
 pub fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    if n.projection().is_none() {
+    if n.projection().is_none() && !effects::own_effects_run_before_rows(n) {
         return with_three_d_art(faces, || instance_group_with_wrap(d, n));
     }
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
@@ -2014,8 +2015,8 @@ pub fn draws_faces(n: &Node) -> bool {
         || effects::reshapes_paths_only(&n.appearance.effects) && reaches()
 }
 
-/// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
-/// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
+/// The art drawn for type or a symbol instance `n` of `d` ([`effects::reshape`]): its geometry effects
+/// applied, then projected onto its perspective plane when it is on one, keeping
 /// its transparency, opacity mask, text wrap options and raster effects. `faces` is that of
 /// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
@@ -2026,7 +2027,7 @@ fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces
 fn drawn_in_perspective_with_wrap(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<(Node, bool)> {
     let drawn = with_three_d_art(faces, || {
         let mut art = effects::reshape(Some(d), n, symbol_art)?;
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some() {
             effects::draw_three_d_on_page(d, &mut art);
         }
         Some(art)

@@ -11472,8 +11472,8 @@ already walks Image Trace. Short agent entry points:
   undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
   `object.resetBoundingBox`; it keeps the effects on the whole instance except a visible Pathfinder effect, which an instance
-  does not draw, and leaves out the effects on the instance's own fill or stroke; a hidden or locked instance's
-  art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
+  does not draw; a hidden or locked instance's art stays hidden or locked and is not selected),
+  `symbol.replace` (instances that already show the symbol do not
   change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance
   of it in one undo step; every instance takes the size of the new art and keeps its own scale, rotation and shear, those
@@ -11497,6 +11497,20 @@ already walks Image Trace. Short agent entry points:
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
+- The art that `symbol.breakLink`, and `symbol.delete` when it expands the instances, put in the place of an instance
+  looks as the instance did. Its paths, compound paths, groups and nested instances take the effects on the instance's
+  own fill and stroke on theirs, and stay editable. Type and live objects such as blends and repeats become the art
+  drawn for them when they take some of these effects, and stay as they are otherwise. One that would take some but
+  shows a placed document or makes too many objects stays as it is, without them, and both commands warn about it. In
+  an envelope, and in the faces that a 3D effect builds, an instance draws without these effects, and its art does not
+  get them. A color adjustment on the instance's own fill is applied to the color that stains the art. An instance in
+  perspective, or with shape effects both on the whole instance and on its own fill or stroke, becomes the art drawn
+  for it, attached to the same plane. A Transform effect with Random on in the symbol's art gets the values that it
+  has in the instance, with Random off.
+  Both commands fail, and the document stays as it was, when a geometry effect in art that is drawn for an instance, or
+  for type or a live object in its art, can't be applied in full, for the reasons listed under Expand Appearance ("a
+  geometry effect of a symbol instance could not be applied in full"). They also fail when the art drawn for an
+  instance includes the art of a placed document in its symbol. Expand the placed document in the symbol first.
 - When the canvas outlines unevenly stretched type in a symbol instance, the instance's fill and stroke
   effects follow the corresponding character fills and strokes. This applies with or without a geometry
   effect on the instance itself, and to an instance that takes part in a Pathfinder operation or effect.
@@ -15984,10 +15998,20 @@ pasting inside that source. The last original shape of a Shaper Group that is th
 gives the reason in the reply's `warning`. A source has the name of one of the Repeater's areas, and positive width and height measured along the Repeater's own axes. A Repeater that keeps a source
 for any of its areas, or had none before the command, does not refuse it.
 Taking that source apart is refused in the same way when nothing left in its place is a source: `object.ungroup`,
-`addon.cleanup.deepUngroup`, `symbol.breakLink`, `symbol.delete` when it expands the instances,
-`addon.type.releasePath`, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and the release commands of
-compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace, Intertwine and Shaper
-Groups. So are `addon.arrange.replace` and `symbol.replace` when what takes the source's place is not a source.
+`addon.cleanup.deepUngroup`, `symbol.breakLink`, `symbol.delete` when it expands the instances, `object.expand`,
+`effect.expandAppearance`, `object.flattenTransparency`, `addon.type.releasePath`, `type.breakPathText`,
+`type.fitTextToPath` for the group that the text leaves, `livePaint.expand`, `imageTrace.expand`, `shaper.expand`, and
+the release commands of compound paths, clipping masks, compound shapes, repeats, envelopes, Live Paint, Image Trace,
+Intertwine and Shaper Groups. So are these commands when what takes the source's place is not a source:
+`addon.arrange.replace`, `symbol.replace`, `symbol.new`, `symbol.update`, `symbol.duplicateLinked`,
+`object.path.splitIntoGrid`, `object.path.divideObjectsBelow`, `imageTrace.make`, `imageTrace.makeAndExpand`,
+`object.createObjectMosaic` with `deleteRaster`, `artboard.convertToArtboards`, `file.place` with `replace`,
+`type.retype`, `shapeBuilder.merge` without `erase`, `addon.pathtools.centerline` without `keepOriginal`, and
+`addon.pathtools.parallelOffset` with `deleteOriginal`. Commands that make the source part of another object are
+refused too: `path.join`, `path.averageJoin`, `path.joinScrub`, `path.quickPen`, `path.freehand` and `brush.freehand`
+with `connect`, `object.blend.replaceSpine`, `addon.cleanup.rejoin`, `addon.cleanup.combineText` and
+`addon.cleanup.joinText`. So is a join that takes one subpath of the source, or that changes the source's own path, when
+what is left there is not a source.
 `addon.cleanup.check` and `addon.cleanup.fix` leave out a needless group, clip group or compound path in the Repeater
 when unwrapping it would change which shapes the Repeater can place, or the box it fits to an area. They always leave out
 a clip group that the Repeater places by name and whose art would be left, and a needless group or compound path with the

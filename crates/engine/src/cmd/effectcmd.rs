@@ -4729,11 +4729,13 @@ impl EffectObjects {
 
 /// Object Expand keeps sampled copies with projection or visible row effects linked. The effects take from
 /// `objects`, which gets the objects that stay as they are because they made too many or shape 3D faces.
+/// `in_expand` makes this a step of Object Expand: the paint of a clipping path among the objects is selected
+/// too, and Expand checks the sources of Template Repeaters itself after its last step.
 pub(super) fn expand_appearance_except(
     s: &mut Session,
     p: &Value,
     linked: &mut Vec<NodeId>,
-    select_paint: bool,
+    in_expand: bool,
     objects: &mut EffectObjects,
 ) -> Result<Value> {
     const C: &str = "effect.expandAppearance";
@@ -4765,7 +4767,7 @@ pub(super) fn expand_appearance_except(
         } else if s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, select_paint, objects));
+        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, in_expand, objects));
         let mut reply = reply?;
         for note in inks.warnings() {
             append_warning(&mut reply, note);
@@ -4867,13 +4869,13 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
 /// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
-/// adds nothing to the region expands as it does with any other symbol instance in it. `objects` is as for
-/// [`expand_appearance_except`].
+/// adds nothing to the region expands as it does with any other symbol instance in it. `in_expand` and
+/// `objects` are as for [`expand_appearance_except`].
 fn expand_appearance_of(
     s: &mut Session,
     roots: Vec<NodeId>,
     linked: &mut Vec<NodeId>,
-    select_paint: bool,
+    in_expand: bool,
     objects: &mut EffectObjects,
 ) -> Result<Value> {
     let doc = &s.doc()?.doc;
@@ -4941,7 +4943,7 @@ fn expand_appearance_of(
         let placed_brushes = vectorcraft_flatten::outline::PlacedBrushes::name();
         let drawn = DrawnFills::of(&before);
         for id in &roots {
-            let direct_clip = select_paint && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
+            let direct_clip = in_expand && matches!(clip_place(d, *id), Some(ClipPlace::Clips(_)));
             let from = out.len();
             expand_node_except(d, *id, &brushes, (Some(&drawn), &mut skip), &mut out, &mut raster);
             if direct_clip {
@@ -4970,7 +4972,10 @@ fn expand_appearance_of(
         Ok((out, skip.sampled_copies))
     };
     // The art can have other bounds than the object: effects reach past it, and an instance counts as a square.
-    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| d.keep_envelope_sources(&roots, |d| expand(d, sel));
+    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| {
+        if in_expand { expand(d, sel) } else { d.keep_template_sources(&roots, |d| expand(d, sel)) }
+    });
     objects.left = raster.objects_left;
     let d = &s.doc()?.doc;
     for n in raster.refused.iter().filter_map(|id| d.node(*id)) {
