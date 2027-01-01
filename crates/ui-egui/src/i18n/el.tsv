@@ -517,7 +517,7 @@ font-technology	Variable	Μεταβλητές
 	Close All	Κλείσιμο όλων
 	Close Library	Κλείσιμο βιβλιοθήκης
 	Close Path	Κλείσιμο διαδρομής
-	Close paths when ends are within:	Κλείσιμο διαδρομών όταν η απόσταση των άκρων είναι μικρότερη από:
+	Close paths when ends are within	Κλείσιμο διαδρομών όταν η απόσταση των άκρων είναι μικρότερη από
 	Cmd	Cmd
 	CMYK Color	Χρώμα CMYK
 	Collapse Panels to Icons	Σύμπτυξη πινάκων σε εικονίδια
@@ -1052,7 +1052,9 @@ page-box	Trim	Τελικό μέγεθος
 	Edit Pattern	Επεξεργασία μοτίβου
 	Edit PDF Preset	Επεξεργασία προεπιλογής PDF
 	Edit Print Preset	Επεξεργασία προεπιλογής εκτύπωσης
-	Edit selected paths within:	Επεξεργασία επιλεγμένων διαδρομών εντός:
+	Edit selected paths	Επεξεργασία επιλεγμένων διαδρομών
+	Edit selected paths within	Επεξεργασία επιλεγμένων διαδρομών εντός
+	Within:	Εντός:
 	Edit Selection	Επεξεργασία επιλογής
 	Edit Selection…	Επεξεργασία επιλογής…
 	Edit Symbol	Επεξεργασία συμβόλου
@@ -2095,10 +2097,10 @@ page-box	Trim	Τελικό μέγεθος
 	Join Tool	Ένωση (Join Tool)
 	Justification…	Πλήρης στοίχιση…
 	Justify all lines	Πλήρης στοίχιση όλων των γραμμών
-	Align Top	Στοίχιση επάνω
-	Align Center	Στοίχιση στη μέση
-	Align Bottom	Στοίχιση κάτω
-	Justify Vertically	Κατακόρυφη πλήρης στοίχιση
+	Align Text to Top	Στοίχιση επάνω
+	Center Text Vertically	Στοίχιση στη μέση
+	Align Text to Bottom	Στοίχιση κάτω
+	Justify Text Vertically	Κατακόρυφη πλήρης στοίχιση
 	Justify with last line aligned center	Πλήρης στοίχιση με τελευταία γραμμή στο κέντρο
 	Justify with last line aligned left	Πλήρης στοίχιση με τελευταία γραμμή αριστερά
 	Justify with last line aligned right	Πλήρης στοίχιση με τελευταία γραμμή δεξιά

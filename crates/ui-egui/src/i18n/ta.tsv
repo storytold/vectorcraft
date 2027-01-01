@@ -303,9 +303,9 @@
 	Advanced Options	மேம்பட்ட விருப்பங்கள்
 	After First:	முதலுக்குப் பிறகு:
 	Align	சீரமை
-	Align Bottom	கீழே சீரமை
+	Align Text to Bottom	கீழே சீரமை
 	Align center	நடுவில் சீரமை
-	Align Center	மையத்தில் சீரமை
+	Center Text Vertically	மையத்தில் சீரமை
 	Align left	இடதுபுறம் சீரமை
 	Align Objects:	பொருட்களை சீரமை:
 	Align On:	இதில் சீரமை:
@@ -323,7 +323,7 @@
 	Align to Path	பாதைக்கு ஏற்ப சீரமை
 	Align to Selection	தேர்வுக்கேற்பச் சீரமை
 	Align To:	இதற்கு ஏற்ப சீரமை:
-	Align Top	மேலே சீரமை
+	Align Text to Top	மேலே சீரமை
 	Align:	சீரமை:
 	Alignment Guides	சீரமைப்பு வழிகாட்டிகள்
 	Alignment:	சீரமைப்பு:
@@ -918,7 +918,7 @@ arrowhead	Feather	இறகு
 	Close Path	பாதையை மூடு
 	Close Path:	பாதையை மூடு:
 	Close Path…	பாதையை மூடு…
-	Close paths when ends are within:	முனைகள் இதற்குள் இருக்கும்போது பாதைகளை மூடு:
+	Close paths when ends are within	முனைகள் இதற்குள் இருக்கும்போது பாதைகளை மூடு
 	Closed	மூடியது
 	Closing bracket with no opening one	திறக்கும் அடைப்புக்குறி இல்லாத மூடும் அடைப்புக்குறி
 	Clumped	கொத்தாக
@@ -1753,7 +1753,9 @@ page-box	Trim	இறுதி அளவு
 	Edit PDF Preset	PDF முன்னமைவைத் திருத்து
 	Edit Perspective Grid	முன்னோக்குக் கட்டத்தைத் திருத்து
 	Edit Print Preset	அச்சு முன்னமைவைத் திருத்து
-	Edit selected paths within:	தேர்ந்த பாதைகளை இதற்குள் திருத்து:
+	Edit selected paths	தேர்ந்த பாதைகளைத் திருத்து
+	Edit selected paths within	தேர்ந்த பாதைகளை இதற்குள் திருத்து
+	Within:	இதற்குள்:
 	Edit Selection	தேர்வைத் திருத்து
 	Edit Selection…	தேர்வைத் திருத்து…
 	Edit Symbol	சின்னத்தைத் திருத்து
@@ -2900,7 +2902,7 @@ page-box	Trim	இறுதி அளவு
 	Justification…	நியாயப்படுத்தல்…
 	Justify	இருபுறமும் சீரமை
 	Justify all lines	அனைத்து வரிகளையும் நியாயப்படுத்து
-	Justify Vertically	செங்குத்தாக இருபுறமும் சீரமை
+	Justify Text Vertically	செங்குத்தாக இருபுறமும் சீரமை
 	Justify with last line aligned center	கடைசி வரி மையத்தில் இருக்கும்படி நியாயப்படுத்து
 	Justify with last line aligned left	கடைசி வரி இடதுபுறம் சீரமைக்கப்பட்டு நியாயப்படுத்து
 	Justify with last line aligned right	கடைசி வரி வலதுபுறம் சீரமைக்கப்பட்டு நியாயப்படுத்து
