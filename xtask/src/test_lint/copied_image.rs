@@ -579,6 +579,7 @@ mod tests {
             ("    keep(mine.to_rgba8())", vec![1]),
             ("    keep(shown.thumbnail(w, h).to_luma_alpha8())", vec![1]),
             ("    keep(shared.resize(w, h, filter).to_rgba8())", vec![1]),
+            ("    let img: Rc<DynamicImage> = page.into();\n    keep(img.resize(w, h, filter).to_rgba8(), img)", vec![2]),
             ("    keep(image::open(path).ok().map_or(mine, |img| img.rotate90()).to_rgba8())", vec![1]),
             ("    let view = &mine;\n    keep(view.resize(w, h, filter).to_rgba8(), view)", vec![2]),
             ("    match shown {\n        _ if small => None,\n        other => keep(other.thumbnail(w, h).to_rgba8()),\n    }", vec![3]),
@@ -683,6 +684,7 @@ mod tests {
             // Only a reference.
             "    keep(shown.to_rgba8())",
             "    keep(shared.to_rgba8())",
+            "    let img: Rc<DynamicImage> = page.into();\n    keep(img.to_rgba8())",
             "    let img = &mine;\n    keep(img.to_rgba8())",
             "    let Some(img) = &page.image else { return None };\n    keep(img.to_rgba8())",
             "    match &image::open(path) {\n        Ok(img) => keep(img.to_rgba8()),\n        _ => None,\n    }",
