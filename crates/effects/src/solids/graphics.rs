@@ -1590,7 +1590,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 let node =
                     |path: PathData, rule: FillRule, map: Affine| Arc::new(surface_piece(id, piece, (path, rule), (map, reaches), face, shade));
                 parts.push(node(path, rule, map));
-                let tints = tints.into_iter().filter(|_| spent.patches.copy(&piece.paint, *copies));
+                let tints = tints.into_iter().filter(|_| spent.patches.copy(&piece.paint));
                 parts.extend(tints.map(|tint| node(tint.path, tint.rule, tint.map)));
             }
         }

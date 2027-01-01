@@ -7,7 +7,7 @@
 //! next face is seen at another scale, where the face's map would put the art of the strip off its
 //! place, and around a face that was cut where it passes through another one.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ const MAX_PATCH_SWEEPS: usize = MAX_SURFACE_CUTS / 2;
 
 /// The most parts of one patch that take a copy of a gradient of their own ([`Tint`]).
 const MAX_TINTS: usize = 16;
-/// The separate allowance, in bytes, for tint paint copies on an object's surfaces.
+/// The allowance in bytes for tint paint copies, on top of [`MAX_PAINT_COPIES`].
 const MAX_PATCH_PAINTS: usize = MAX_PAINT_COPIES / 16;
 
 /// How far a patch goes, in points on the page.
@@ -102,7 +102,7 @@ pub(in super::super) struct PatchWork {
     cuts: usize,
     points: usize,
     sweeps: usize,
-    /// The bytes of the gradient copies for tints.
+    /// The bytes used by tints under [`MAX_PATCH_PAINTS`].
     paints: usize,
 }
 
@@ -146,11 +146,10 @@ impl PatchWork {
         Some(())
     }
 
-    /// Count a tint's copy of `paint` if it fits the tint allowance and the combined limit with
-    /// `copies`, the bytes of paint on faces so far. Return `false` without counting it otherwise.
-    pub(in super::super) fn copy(&mut self, paint: &Paint, copies: usize) -> bool {
+    /// Count a tint's copy of `paint` if it fits [`MAX_PATCH_PAINTS`]. Return `false` without counting it otherwise.
+    pub(in super::super) fn copy(&mut self, paint: &Paint) -> bool {
         let paints = self.paints.saturating_add(paint_bytes(paint));
-        if paints > MAX_PATCH_PAINTS || paints.saturating_add(copies) > MAX_PAINT_COPIES {
+        if paints > MAX_PATCH_PAINTS {
             return false;
         }
         self.paints = paints;
@@ -159,7 +158,7 @@ impl PatchWork {
 }
 
 /// A line on the page, and how far past it a patch may go.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Limit {
     at: Point,
     /// The way across the line, of length one.
@@ -191,7 +190,7 @@ impl Limit {
 }
 
 /// A face that another one was cut at, between the two pieces of that one.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 struct Wall {
     /// The line of the cut, which leaves the side of one of the pieces.
     line: Limit,
@@ -614,22 +613,22 @@ impl Edges {
     /// the face that the patch comes from there.
     fn walk(&self, (id, page): (usize, &[Point]), [near, between]: [TileReach<'_>; 2], tiles: &mut Vec<Tile>, work: &mut PatchWork) -> Option<()> {
         let surface = self.faces.get(id)?.surface;
-        let mut walls: Vec<Wall> = vec![];
-        let mut seen: Vec<usize> = vec![];
+        // Each piece of a cut face has the walls of all its cuts, so the same one may come more than once.
+        let (mut walls, mut known): (Vec<Wall>, HashSet<Option<Edge>>) = Default::default();
+        let mut seen = HashSet::new();
         let mut steps: VecDeque<(usize, Option<Place>)> = VecDeque::from([(id, None)]);
         let mut others = VecDeque::new();
         while let Some((at, place)) = steps.pop_front().or_else(|| others.pop_front()) {
-            if seen.contains(&at) {
+            if !seen.insert(at) {
                 continue;
             }
             work.look(1)?;
-            if seen.len() >= MAX_STEPS {
+            if seen.len() > MAX_STEPS {
                 return None;
             }
-            seen.push(at);
             let face = self.faces.get(at)?;
             for wall in face.walls.iter().filter_map(|wall| wall.beside(page)).filter(|wall| crosses(wall.part, near.limits)) {
-                if !walls.contains(&wall) {
+                if known.insert(edge_key(wall.part[0], wall.part[1])) {
                     walls.push(wall);
                 }
             }
@@ -816,7 +815,7 @@ pub(in super::super) struct Shown {
     pub(in super::super) path: PathData,
     pub(in super::super) rule: FillRule,
     /// For a gradient, the parts to draw over it on faces seen at another scale if their paint
-    /// copies fit the tint allowance ([`PatchWork::copy`]).
+    /// copies fit their separate allowance ([`MAX_PATCH_PAINTS`]).
     pub(in super::super) tints: Vec<Tint>,
 }
 

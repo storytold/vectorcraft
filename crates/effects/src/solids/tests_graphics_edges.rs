@@ -335,10 +335,13 @@ fn a_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     let mut tight = full - bytes;
     let limited = draw(&mut tight);
     assert_eq!(tight, full);
-    assert_eq!(limited.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(limited.len(), parts.len());
     for (on, expected) in limited.iter().zip(&parts) {
-        assert_eq!(on[0].path_data(), expected[0].path_data());
-        assert_eq!(on[0].appearance.fill().unwrap().paint, expected[0].appearance.fill().unwrap().paint);
+        assert_eq!(on.len(), expected.len());
+        for (part, expected) in on.iter().zip(expected) {
+            assert_eq!(part.path_data(), expected.path_data());
+            assert_eq!(part.appearance.fill().unwrap().paint, expected.appearance.fill().unwrap().paint);
+        }
     }
 }
 

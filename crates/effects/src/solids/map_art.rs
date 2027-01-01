@@ -1069,7 +1069,7 @@ fn cell_art(
             Arc::new(piece_node(id, piece.paint.clone(), (piece.opacity, piece.blend), (path, rule), map * piece.place, recolor))
         };
         out.push(node(path, rule, local));
-        let tints = tints.into_iter().filter(|_| budget.patches.copy(&piece.paint, *copies));
+        let tints = tints.into_iter().filter(|_| budget.patches.copy(&piece.paint));
         out.extend(tints.map(|tint| node(tint.path, tint.rule, tint.map)));
     }
     Some(out)

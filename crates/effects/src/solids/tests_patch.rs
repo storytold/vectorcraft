@@ -354,19 +354,14 @@ fn a_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     }
 }
 
-/// A tint fits only within its own allowance and the combined limit for paint copies.
+/// A tint uses its own paint allowance.
 #[test]
 fn a_copy_of_a_gradient_that_does_not_fit_is_left_out_and_not_counted() {
-    let (paint, bytes) = (gradient(), paint_bytes(&gradient()));
-    for (paints, others, fits) in [
-        (0, 100, true),
-        (MAX_PATCH_PAINTS - bytes, MAX_PAINT_COPIES - MAX_PATCH_PAINTS, true),
-        (MAX_PATCH_PAINTS - bytes, MAX_PAINT_COPIES - MAX_PATCH_PAINTS + 1, false),
-        (MAX_PATCH_PAINTS - bytes + 1, 0, false),
-        (0, MAX_PAINT_COPIES - bytes + 1, false),
-    ] {
+    let paint = gradient();
+    let bytes = paint_bytes(&paint);
+    for (paints, fits) in [(0, true), (MAX_PATCH_PAINTS - bytes, true), (MAX_PATCH_PAINTS - bytes + 1, false)] {
         let mut work = PatchWork { paints, ..PatchWork::default() };
-        assert_eq!(work.copy(&paint, others), fits, "{paints} for tints, {others} on faces");
+        assert_eq!(work.copy(&paint), fits, "{paints} for tints");
         let more = if fits { bytes } else { 0 };
         assert_eq!(work.paints, paints + more);
     }

@@ -1053,7 +1053,7 @@ fn a_mapped_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     let blend = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
     let bytes = crate::revolve::paint_bytes(&blend);
     let mark = Arc::make_mut(&mut d.symbols.iter_mut().find(|s| s.name == "Mark").unwrap().art);
-    mark.appearance = Appearance::basic(blend, Paint::None, 0.0);
+    mark.appearance = Appearance::basic(blend, Paint::None, 0.0).into();
     // The art goes from 3 to 13 on the wall, whose two parts meet at 10.
     let art = MapArt::of(Some(&d), CLASSIC_EXTRUDE, &json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": -7.0}]})).unwrap();
     let facet = |page: [(f64, f64); 4], (from, to): (f64, f64)| {
@@ -1077,10 +1077,13 @@ fn a_mapped_gradient_past_an_edge_is_placed_as_on_the_next_face() {
         let mut tight = full - 2 * bytes;
         let limited = draw(&mut tight);
         assert_eq!(tight, full);
-        assert_eq!(limited.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(limited.len(), parts.len());
         for (on, expected) in limited.iter().zip(&parts) {
-            assert_eq!(on[0].path_data(), expected[0].path_data());
-            assert_eq!(on[0].appearance.fill().unwrap().paint, expected[0].appearance.fill().unwrap().paint);
+            assert_eq!(on.len(), expected.len());
+            for (part, expected) in on.iter().zip(expected) {
+                assert_eq!(part.path_data(), expected.path_data());
+                assert_eq!(part.appearance.fill().unwrap().paint, expected.appearance.fill().unwrap().paint);
+            }
         }
         let placed = |on: &Vec<Arc<Node>>| -> Vec<GradientGeom> {
             let gradient = |n: &Arc<Node>| match &n.appearance.fill().unwrap().paint {
