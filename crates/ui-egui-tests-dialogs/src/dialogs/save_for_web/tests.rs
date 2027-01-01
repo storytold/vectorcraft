@@ -252,6 +252,93 @@ fn save_keeps_the_remembered_transparency_dither() {
     assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
 }
 
+/// In a drawing whose working space is wider than sRGB, the dialog shows the matte that the file gets. Save keeps the
+/// text of a matte that nobody edits. The file gets another matte as it was set, to the nearest of the 256 steps a
+/// channel that the setting's `#rrggbb` has.
+#[test]
+fn the_file_gets_the_matte_that_the_dialog_shows() {
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::save_for_web::tests::the_file_gets_the_matte_that_the_dialog_shows") {
+        return;
+    }
+    let dir = vectorcraft_testkit::temp_dir("sfw-matte-space");
+    let (mut app, _) = app(&dir, false);
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24", "transparency": false, "matte": "#2a7b9d"})).unwrap();
+    let mut saved = |matte: Option<[u8; 3]>| {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        let shown = fields(&app)["matte"].clone();
+        if let Some(matte) = matte {
+            set(&mut app, "matte", json!(matte));
+        }
+        frame(&mut app);
+        save(&mut app);
+        let path = dir.join("Untitled-1.png");
+        let [r, g, b, _] = pixels(&path).get_pixel(0, 0).0;
+        std::fs::remove_file(&path).unwrap();
+        (shown, [r, g, b], app.session.last_web_settings().matte)
+    };
+    let [r, g, b, _] = Color::from_hex("#2a7b9d").unwrap().to_rgba8(1.0);
+    assert_ne!([r, g, b], [0x2a, 0x7b, 0x9d], "the stored numbers are not the numbers of the color on screen");
+    assert_eq!(saved(None), (json!([r, g, b]), [r, g, b], "#2a7b9d".to_owned()));
+    let (_, [r, g, b], text) = saved(Some([0x33, 0x66, 0x99]));
+    let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+    assert!(apart <= 2, "the file has {r}, {g}, {b} for {text}");
+
+    app.run("webExport.settings", json!({"matte": "#2a7b9d"})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "optimizeOpen", json!(true));
+    settle(&mut app);
+    set(&mut app, "optimizeStart", json!("auto"));
+    set(&mut app, "optimizeK", json!(64));
+    set(&mut app, "optimizeGo", json!(true));
+    settle(&mut app);
+    let optimized = fields(&app);
+    assert!(optimized.get("optimizeK").is_none(), "the optimizer closed");
+    assert_ne!(optimized["format"], "png24", "the dialog took the settings found");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert_eq!(app.session.last_web_settings().matte, "#2a7b9d");
+
+    app.run("webExport.settings", json!({"format": "png24", "transparency": false})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    let shown = fields(&app)["matte"].clone();
+    assert_ne!(shown, json!([0x2a, 0x7b, 0x9d]));
+    save(&mut app);
+    let [r, g, b, _] = pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0;
+    assert_eq!(json!([r, g, b]), shown);
+}
+
+/// Done remembers the matte of the picked preset, also when the matte that the dialog had before looks the same on
+/// screen, as two greens outside sRGB do.
+#[test]
+fn a_picked_preset_brings_its_own_matte() {
+    use vectorcraft_color::{Color, cms};
+
+    const GREENS: [&str; 2] = ["#00ff00", "#00fc00"];
+    if !crate::testing::in_own_process("dialogs::save_for_web::tests::a_picked_preset_brings_its_own_matte") {
+        return;
+    }
+    let dir = vectorcraft_testkit::temp_dir("sfw-matte-presets");
+    let (mut app, _) = app(&dir, false);
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let [first, second] = GREENS.map(|green| Color::from_hex(green).unwrap().to_rgba8(1.0));
+    assert_eq!(first, second, "the same color on screen");
+    for green in GREENS {
+        app.run("webExport.presets.save", json!({"name": green, "format": "png24", "matte": green})).unwrap();
+    }
+    for green in GREENS {
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "preset", json!(green));
+        settle(&mut app);
+        set(&mut app, "choice", json!("done"));
+        confirm(&mut app);
+        assert_eq!(app.session.last_web_settings().matte, green);
+    }
+}
+
 /// Include Artboard Fill, under Clip to Artboard, opens on the remembered value and Done remembers
 /// the one it shows. It is disabled while Clip to Artboard is off, and keeps its value.
 #[test]

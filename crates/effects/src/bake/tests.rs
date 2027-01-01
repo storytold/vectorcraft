@@ -2759,6 +2759,57 @@ fn exporting_a_compound_clipping_path_gives_each_copy_its_own_gradient_and_keeps
     assert_eq!((names, ids, wraps), (vec!["Frame".to_string()], vec!["frame".to_string()], 1));
 }
 
+/// A black compound path, with id 50, of a 20 pt square at the origin and another 40 pt to its right, which
+/// `change` changes.
+fn two_squares(change: impl Fn(&mut Node)) -> Node {
+    let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art());
+    let mut second = square(52, 40.0);
+    change(&mut second);
+    let children = vec![Arc::new(square(51, 0.0)), Arc::new(second)];
+    let mut n = Node::new(NodeId(50), NodeKind::Compound { children, rule: FillRule::NonZero });
+    n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    n
+}
+
+/// A compound path draws the outlines of its paths as they are stored, whatever effects a path or its fill
+/// has. An export holds them all, also that of a path that the effect would make a group.
+#[test]
+fn a_compound_path_keeps_the_outlines_of_paths_that_have_effects() {
+    for (id, params) in [
+        (crate::CROP_MARKS, json!({})),
+        ("distort.transform", json!({"moveH": 30, "copies": 2})),
+        ("threeD.rotate", json!({"rotateX": 30})),
+        ("distort.zigZag", json!({"size": 5, "ridges": 4})),
+    ] {
+        for on_fill in [false, true] {
+            let n = two_squares(|path| {
+                let effects = if on_fill { path.appearance.items[0].effects_mut() } else { &mut path.appearance.effects };
+                effects.push(fx(id, params.clone()));
+            });
+            let stored = n.stroke_path();
+            let d = doc_with(n);
+            let exported = bake_document(&d).unwrap_or(d);
+            assert_eq!(exported.node(NodeId(50)).unwrap().stroke_path(), stored, "{id}, on a fill: {on_fill}");
+        }
+    }
+}
+
+/// The fill and stroke of a clipping compound path go around all its paths, one with Crop Marks included.
+#[test]
+fn a_clipping_compound_path_paints_the_outlines_of_paths_that_have_effects() {
+    let mut clip = two_squares(|path| path.appearance.effects.push(fx(crate::CROP_MARKS, json!({}))));
+    clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 2.0).into();
+    let stored = clip.stroke_path();
+    let art = Node::path(NodeId(53), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)), Appearance::default_art());
+    let d = doc_with(Node::new(NodeId(60), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true }));
+
+    let baked = bake_document(&d).unwrap();
+    let outer = baked.node(NodeId(60)).unwrap();
+    let [inner, stroke] = outer.children().unwrap().as_slice() else { panic!("a clip group under the stroke: {outer:?}") };
+    let [_, fill, _] = inner.children().unwrap().as_slice() else { panic!("the region, the fill and the art: {inner:?}") };
+    assert_eq!((fill.stroke_path(), stroke.stroke_path()), (stored.clone(), stored));
+}
+
 /// A 10 × 10 square at (10, 40), with id `id`, that a Transform effect moves 100 pt right.
 fn moved_square(id: u64) -> Node {
     let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());

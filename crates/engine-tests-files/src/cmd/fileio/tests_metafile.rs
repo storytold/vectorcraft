@@ -89,6 +89,23 @@ fn raster_effects_of_a_cmyk_document_keep_their_transparency() {
     assert!(emf_kinds(&b64(&r)).contains(&114), "the shadow is an image with transparency");
 }
 
+/// Metafiles hold no blending modes either, so a raster effect of art in a spot ink and process colors is
+/// one image of both there, not an image of the ink over one of the process colors.
+#[test]
+fn raster_effects_of_art_in_a_spot_ink_are_one_image() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 60, "height": 60})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 50, "ids": [id]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#00ff00", "ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.feather", "params": {"radius": 5}, "ids": [id]})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "emf"})).unwrap();
+    assert!(!r["warnings"].to_string().contains("blending modes"), "{r}");
+    let images = emf_kinds(&b64(&r)).into_iter().filter(|kind| *kind == 114).count();
+    assert_eq!(images, 1, "images with transparency");
+}
+
 #[test]
 fn cropped_pdf_and_emf_keep_overlapping_opaque_raster_padding() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
