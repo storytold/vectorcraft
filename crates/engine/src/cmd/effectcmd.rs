@@ -300,7 +300,7 @@ fn refresh_deferred(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Report the first rendered 3D effect that keeps its shaded faces after an edit.
-fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
+pub(super) fn with_render_warning(s: &Session, ids: &[NodeId], mut out: Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let nodes = || ids.iter().filter_map(|id| d.node(*id));
     let within = effects::three_d_document(d, nodes().filter(|n| holds_solids(d, n)));

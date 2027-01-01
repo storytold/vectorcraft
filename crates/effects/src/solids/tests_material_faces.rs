@@ -1,0 +1,288 @@
+//! The shaded faces that a 3D effect in rendered mode draws in place of its image, with a library material.
+
+use craft_geom::shapes;
+use craft_raster3d::linear_to_srgb;
+use serde_json::json;
+use vectorcraft_doc::color::{Gradient, GradientPaint};
+use vectorcraft_doc::{ImageBlob, Symbol};
+
+use super::*;
+
+const RED: Color = Color::Rgb { r: 0.8, g: 0.2, b: 0.1 };
+const BLUE: Color = Color::Rgb { r: 0.1, g: 0.2, b: 0.8 };
+
+/// The base color of the materials, in linear light.
+const BASE: [f32; 3] = [0.1, 0.6, 0.3];
+
+/// The 3D and Materials panel's effects, which take a material.
+const TAKES: [&str; 4] = [EXTRUDE, crate::REVOLVE, INFLATE, ROTATE];
+
+/// The color that shows `rgb`, which is in linear light.
+fn shown(rgb: [f32; 3]) -> Color {
+    Color::from_display_rgb(rgb.map(linear_to_srgb))
+}
+
+/// A document with the symbol "Mark", a yellow square, and the image "Red", one opaque red pixel.
+fn document() -> Document {
+    let mut doc = Document::new(400.0, 400.0);
+    let yellow = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.9, 0.2)), Paint::None, 0.0);
+    let mark = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), yellow);
+    doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    doc.images.insert("Red".into(), ImageBlob::png(png.into_inner()));
+    doc
+}
+
+/// A red square with a blue stroke, or with `grouped` a group of it and a blue square with a red stroke, in rendered
+/// mode with effect `id` and `params`. Every fill and stroke has the opacity `opacity` and, when it is given, `color`.
+fn object(id: &str, grouped: bool, color: Option<Color>, opacity: f32, params: &Value) -> Node {
+    let square = |at: u64, fill: Color, stroke: Color| {
+        let x = 150.0 * at as f64;
+        let paint = |own: Color| Paint::solid(color.unwrap_or(own));
+        let mut appearance = Appearance::basic(paint(fill), paint(stroke), 4.0);
+        for item in &mut appearance.items {
+            match item {
+                AppearanceItem::Fill(fill) => fill.opacity = opacity,
+                AppearanceItem::Stroke(stroke) => stroke.opacity = opacity,
+            }
+        }
+        Node::path(NodeId(at), shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), appearance)
+    };
+    let mut n = square(1, RED, BLUE);
+    if grouped {
+        n = Node::group(NodeId(3), vec![Arc::new(n), Arc::new(square(2, BLUE, RED))]);
+    }
+    let mut effect = crate::new_effect(id, params).unwrap();
+    effect.params["render"] = json!({"mode": "rendered", "quality": "low"});
+    n.appearance.effects.push(effect);
+    n
+}
+
+type Art = fn(&Document, &Node) -> Node;
+
+/// The art that is drawn and exported.
+fn drawn(doc: &Document, n: &Node) -> Node {
+    crate::revolve_art_drawn_in(Some(doc), n).or_else(|| solid_art_drawn_in(Some(doc), n)).unwrap()
+}
+
+/// The shaded faces that hit testing and snapping use, also for an object drawn as an image.
+fn faces_of(doc: &Document, n: &Node) -> Node {
+    crate::revolve_art_in(Some(doc), n).or_else(|| solid_art_in(Some(doc), n)).unwrap()
+}
+
+/// The shadows in the art of one object, which are paths filled black, and the surfaces in front of them.
+fn shadows_and_surfaces(art: &Node) -> [Vec<Arc<Node>>; 2] {
+    let (shadows, surfaces) = art.children().unwrap().iter().cloned().partition(|n| {
+        matches!(n.kind, NodeKind::Path { .. })
+            && matches!(n.appearance.items.as_slice(), [AppearanceItem::Fill(fill)] if fill.paint.color() == Some(Color::BLACK))
+    });
+    [shadows, surfaces]
+}
+
+/// A mapped graphic keeps an object from being drawn as an image. The faces drawn in its place are those of an
+/// object painted in the base color of the library material: with every effect, for an object and for each member of
+/// a group, and in the same way for the mapped graphic, which shares the material's transparency and is not
+/// shaded on an unlit one. The faces that stand for an image in hit testing have the same colors.
+#[test]
+fn shaded_faces_have_the_base_color_of_a_library_material() {
+    let doc = document();
+    let [r, g, b] = BASE;
+    let plain = json!({"roughness": 0.6, "metallic": 0.2});
+    let [mapped, bare] = [json!([{"symbol": "Mark"}]), json!([])];
+    for (library, alpha, shade) in [
+        (json!({"roughness": 0.6, "metallic": 0.2, "baseColor": [r, g, b, 1.0]}), 1.0, true),
+        (json!({"roughness": 0.6, "metallic": 0.2, "baseColor": [r, g, b, 0.5], "unlit": true}), 0.5, false),
+    ] {
+        for (id, grouped) in TAKES.into_iter().flat_map(|id| [(id, false), (id, true)]) {
+            let what = format!("{id}, grouped {grouped}, {library}");
+            let on_graphic = object(id, grouped, None, 0.8, &json!({"material": library, "graphics": mapped}));
+            assert_eq!(crate::rendered_warning(&doc, &on_graphic).as_deref(), Some(rendered::OPAQUE_ONLY), "{what}");
+            for (art, graphics) in [(drawn as Art, &mapped), (faces_of as Art, &bare)] {
+                let params = |material: &Value, shade: bool| json!({"material": material, "graphics": graphics, "shade": shade});
+                let own = art(&doc, &object(id, grouped, None, 0.8, &params(&plain, true)));
+                let painted = art(&doc, &object(id, grouped, Some(shown(BASE)), 0.8 * alpha, &params(&plain, shade)));
+                let faces = art(&doc, &object(id, grouped, None, 0.8, &params(&library, true)));
+                assert!(faces == painted, "{what}, {graphics}: the faces of an object in the base color");
+                assert!(faces != own, "{what}, {graphics}: not the faces without the base color");
+            }
+        }
+    }
+}
+
+/// The faces are those of an object painted in the color, at the opacity and with the Shading that the rest of a
+/// library material gives: its base color and emission with the average of their textures, the part of a mask that
+/// shows, and an unlit surface. A texture that can't be read counts as none. The object casts the shadow
+/// that it casts without the material.
+#[test]
+fn shaded_faces_follow_the_rest_of_a_library_material() {
+    let doc = document();
+    let [r, g, b] = BASE;
+    let base = Some(shown(BASE));
+    let texture = |key: &str| json!({"key": key, "linear": true});
+    for (library, color, opacity, shade) in [
+        (json!({"baseColor": [r, g, b, 1.0], "unlit": true}), base, 1.0, false),
+        (json!({"unlit": true}), None, 1.0, false),
+        (json!({"baseColor": [0.0, g, 0.0, 1.0], "emissive": [r, 0.0, b]}), base, 1.0, true),
+        (json!({"emissive": [1.0, 1.0, 1.0]}), Some(shown([1.0; 3])), 1.0, true),
+        (json!({"baseColor": [r, g, b, 1.0], "maps": {"baseColor": texture("Red")}}), Some(shown([r, 0.0, 0.0])), 1.0, true),
+        (
+            json!({"baseColor": [0.0, g, 0.0, 1.0], "emissive": [r, 1.0, 1.0], "maps": {"emissive": texture("Red")}}),
+            Some(shown([r, g, 0.0])),
+            1.0,
+            true,
+        ),
+        (json!({"baseColor": [r, g, b, 1.0], "maps": {"baseColor": texture("Missing")}}), base, 1.0, true),
+        (json!({"baseColor": [r, g, b, 0.5]}), base, 0.5, true),
+        (json!({"baseColor": [r, g, b, 0.25], "alpha": "blend"}), base, 0.25, true),
+        (json!({"baseColor": [r, g, b, 0.25], "alpha": "opaque"}), base, 1.0, true),
+        (json!({"baseColor": [r, g, b, 0.5], "alpha": "mask", "alphaCutoff": 0.5}), base, 1.0, true),
+        (json!({"baseColor": [r, g, b, 0.25], "alpha": "mask", "alphaCutoff": 0.5}), base, 0.0, true),
+    ] {
+        for id in TAKES {
+            let params = |material: &Value, shade: bool| json!({"material": material, "shade": shade, "shadow": true, "shadowDistance": 50});
+            let of = |color: Option<Color>, opacity: f32, params: Value| {
+                shadows_and_surfaces(&faces_of(&doc, &object(id, false, color, opacity, &params)))
+            };
+            let [shadows, own] = of(None, 0.8, params(&json!({}), true));
+            let [_, painted] = of(color, 0.8 * opacity, params(&json!({}), shade));
+            let [cast, faces] = of(None, 0.8, params(&library, true));
+            assert!(faces == painted, "{id} {library}: the faces of an object painted that way");
+            assert!(faces != own, "{id} {library}: not the faces without the material");
+            assert_eq!((cast.len(), cast == shadows), (1, true), "{id} {library}: the shadow");
+        }
+    }
+}
+
+/// The parameters of an effect whose material has the base color texture `key` and no other property.
+fn textured(key: &str, graphics: &Value) -> Value {
+    mapped_texture("baseColor", key, graphics)
+}
+
+/// The parameters of an effect with one texture in `role`.
+fn mapped_texture(role: &str, key: &str, graphics: &Value) -> Value {
+    json!({"material": {"maps": {(role): {"key": key, "linear": true}}}, "graphics": graphics})
+}
+
+/// [`document`] with the image "Cut" too: the file of "Red" without its last bytes, which still gives its size.
+fn document_with_a_cut_image() -> Document {
+    let mut doc = document();
+    let red = doc.images["Red"].bytes.clone();
+    doc.images.insert("Cut".into(), ImageBlob::png(red[..red.len() - 20].to_vec()));
+    doc
+}
+
+/// The faces leave out a texture that can't be read, and the warning tells of it in place of the reason for the
+/// faces: with every effect, for an object and for a group.
+#[test]
+fn a_texture_that_cannot_be_read_is_told_in_place_of_the_reason_for_the_faces() {
+    let doc = document_with_a_cut_image();
+    let [mapped, bare] = [json!([{"symbol": "Mark"}]), json!([])];
+    for (id, grouped) in TAKES.into_iter().flat_map(|id| [(id, false), (id, true)]) {
+        let what = format!("{id}, grouped {grouped}");
+        let warning = |key: &str, graphics: &Value| crate::rendered_warning(&doc, &object(id, grouped, None, 1.0, &textured(key, graphics)));
+        assert_eq!(warning("Red", &bare), None, "{what}: an image");
+        assert_eq!(warning("Red", &mapped).as_deref(), Some(rendered::OPAQUE_ONLY), "{what}: faces with the texture");
+        let told = warning("Missing", &bare).unwrap();
+        assert!(!rendered::shows_shaded_faces(&told), "{what}: {told}");
+        assert_eq!(warning("Missing", &mapped).as_ref(), Some(&told), "{what}: faces without the image");
+        for role in ["baseColor", "roughness", "normal"] {
+            for graphics in [&bare, &mapped] {
+                let good = object(id, grouped, None, 1.0, &mapped_texture(role, "Red", graphics));
+                let cut = object(id, grouped, None, 1.0, &mapped_texture(role, "Cut", graphics));
+                let want = (graphics == &mapped).then_some(rendered::OPAQUE_ONLY);
+                assert_eq!(crate::rendered_warning(&doc, &good).as_deref(), want, "{what}, {role}, {graphics}: readable");
+                assert_eq!(crate::rendered_warning(&doc, &cut).as_ref(), Some(&told), "{what}, {role}, {graphics}: cut");
+            }
+        }
+    }
+}
+
+/// An unread texture comes first, with a separate reason for the Offset Path that reshapes the faces.
+#[test]
+fn a_texture_that_cannot_be_read_is_told_for_the_faces_that_a_group_reshapes() {
+    let told = |key: &str| {
+        let mut doc = document_with_a_cut_image();
+        let mut solid = object(EXTRUDE, false, None, 1.0, &textured(key, &json!([])));
+        solid.id = NodeId(20);
+        let mut group = Node::group(NodeId(10), vec![Arc::new(solid)]);
+        group.appearance.effects.push(crate::new_effect("path.offsetPath", &json!({"offset": 2})).unwrap());
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group).unwrap();
+        let solid = doc.node(NodeId(20)).unwrap();
+        let warning = crate::rendered_warning(&doc, solid).unwrap();
+        let mut want = vec![warning.clone()];
+        if key != "Red" {
+            want.push(rendered::PATHS_ONLY.into());
+        }
+        assert_eq!(rendered::rendered_warnings(&doc, solid), want, "{key}: each once");
+        warning
+    };
+    assert_eq!(told("Red"), rendered::PATHS_ONLY);
+    let missing = told("Missing");
+    assert!(!rendered::shows_shaded_faces(&missing), "{missing}");
+    assert_eq!(told("Cut"), missing);
+}
+
+/// The image check reads no pixels, including after a warning remembers a failed decode.
+#[test]
+fn image_checks_skip_decoding_and_warnings_reuse_decode_results() {
+    let doc = document_with_a_cut_image();
+    let reads = || material_textures::TEXTURES_READ.with(std::cell::Cell::get);
+    for (key, good) in [("Red", true), ("Cut", false)] {
+        assert!(vectorcraft_doc::header_size(&doc.images[key].bytes).is_some(), "{key}");
+        let solid = object(EXTRUDE, false, None, 1.0, &mapped_texture("normal", key, &json!([])));
+        let before = reads();
+        assert!(rendered::makes_image(Some(&doc), &solid), "{key}: an unknown image with a readable header");
+        assert_eq!(reads(), before, "{key}: the check reads no pixels");
+        let warning = crate::rendered_warning(&doc, &solid);
+        assert_eq!(warning.is_none(), good, "{key}");
+        assert_eq!(reads(), before + 1, "{key}: the warning checks the pixels");
+        assert_eq!(crate::rendered_warning(&doc, &solid), warning, "{key}: the same warning");
+        assert_eq!(rendered::makes_image(Some(&doc), &solid), good, "{key}: the check uses the remembered result");
+        assert_eq!(reads(), before + 1, "{key}: neither check decodes the image again");
+    }
+}
+
+/// A gradient that Don't Fill Open Paths leaves out of the drawing is no reason for shaded faces: the object is drawn
+/// as the image of its stroke.
+#[test]
+fn a_fill_that_is_not_drawn_gives_no_warning() {
+    let mut doc = document();
+    let mut corner = BezPath::new();
+    corner.move_to((0.0, 0.0));
+    corner.line_to((100.0, 0.0));
+    corner.line_to((100.0, 100.0));
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    for id in TAKES {
+        let look = Appearance::basic(gradient.clone(), Paint::solid(BLUE), 4.0);
+        let mut open = Node::path(NodeId(1), PathData::from_bezpath(&corner), look);
+        open.appearance.effects = object(id, false, None, 1.0, &json!({})).appearance.effects.clone();
+        for (hidden, want) in [(false, Some(rendered::OPAQUE_ONLY)), (true, None)] {
+            doc.setup.dont_fill_open_paths = hidden;
+            assert_eq!(crate::rendered_warning(&doc, &open).as_deref(), want, "{id}, the fill is hidden: {hidden}");
+        }
+    }
+}
+
+/// A gradient keeps an object from being drawn as an image too. The faces show the base color of a library material
+/// in place of the gradient, and keep the gradient as it is under a material without one, also when it emits light.
+#[test]
+fn a_gradient_stays_only_under_a_material_without_a_base_color() {
+    let doc = document();
+    let [r, g, b] = BASE;
+    let [base, emission] = [json!({"baseColor": [r, g, b, 1.0]}), json!({"emissive": [r, g, b]})];
+    for id in TAKES {
+        let gradient = |material: &Value| {
+            let mut n = object(id, false, None, 1.0, &json!({"material": material}));
+            n.appearance.items.iter_mut().for_each(|item| *item.paint_mut() = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+            n
+        };
+        let own = drawn(&doc, &gradient(&json!({})));
+        assert!(drawn(&doc, &gradient(&emission)) == own, "{id}: the gradient with emission");
+        let colored = gradient(&base);
+        assert_eq!(crate::rendered_warning(&doc, &colored).as_deref(), Some(rendered::OPAQUE_ONLY), "{id}");
+        let (faces, solid) = (drawn(&doc, &colored), faces_of(&doc, &object(id, false, None, 1.0, &json!({"material": base}))));
+        assert!(faces == solid && faces != own, "{id}: the base color");
+    }
+}

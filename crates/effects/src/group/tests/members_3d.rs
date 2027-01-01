@@ -694,6 +694,50 @@ fn the_warning_for_masks_follows_what_the_group_draws() {
     }
 }
 
+/// The warning of a group counts the rendered 3D object in the symbol of an instance, also in a symbol nested in
+/// that one, and in a linked opacity mask there, which a file without masks leaves out. An instance with a
+/// geometry effect of its own keeps the image, and a Transform moves an instance as one object. Each symbol is
+/// looked through once: here 40 symbols show the next one twice each.
+#[test]
+fn a_rendered_object_in_the_symbol_of_an_instance_gives_its_group_the_warning() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let rendered = |id: u64| square_with(id, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+    let holding = |members: Vec<Node>| Node::group(NodeId(21), members.into_iter().map(Arc::new).collect());
+    let chain: Vec<String> = (0..=40).map(|i| format!("twice {i}")).collect();
+    let mut symbols = vec![
+        ("solid", rendered(1)),
+        ("nested", holding(vec![instance_of(7, "solid")])),
+        ("masked", masked_by(square_with(1, vec![]), rendered(4), true)),
+        ("hidden", holding(vec![Node { visible: false, ..rendered(1) }])),
+        (chain[40].as_str(), square_with(1, vec![])),
+    ];
+    symbols.extend(chain.iter().zip(&chain[1..]).map(|(name, next)| (name.as_str(), holding(vec![instance_of(7, next), instance_of(8, next)]))));
+    let d = doc_with_symbols(symbols);
+    for (symbol, own, with_masks, without) in [
+        ("solid", vec![], true, true),
+        ("nested", vec![], true, true),
+        ("masked", vec![], true, false),
+        ("hidden", vec![], false, false),
+        ("solid", vec![offset_10()], false, false),
+        ("twice 0", vec![], false, false),
+    ] {
+        for (around, reaches) in [(offset_10(), true), (scaled(50.0), false)] {
+            let mut d = d.clone();
+            let layer = d.layers[0].id;
+            let mut instance = instance_of(6, symbol);
+            instance.appearance.effects = own.clone();
+            d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(instance)]), around.clone())).unwrap();
+            let group = d.node(NodeId(10)).unwrap();
+            for (masks, shows) in [(true, with_masks), (false, without)] {
+                let want = (shows && reaches).then_some(crate::rendered::PATHS_ONLY);
+                let warning = crate::rendered::members_rendered_warning_in(&d, group, masks);
+                assert_eq!(warning.as_deref(), want, "{symbol}, {} of its own, {} around, masks: {masks}", own.len(), around.id);
+            }
+        }
+    }
+}
+
 /// A rendered 3D effect on a hidden fill draws nothing, so neither the member nor the group around it has a
 /// warning for it.
 #[test]

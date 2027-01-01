@@ -70,6 +70,83 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
 }
 
+/// A graphic keeps the object it is mapped on from being drawn as an image. The faces have the average color of the
+/// texture of its material, whether the graphic or the material is added last, and the reply of that command
+/// says why there is no image. Clearing the material brings the color of the object back.
+#[test]
+fn an_object_with_a_mapped_graphic_has_the_color_of_its_material() {
+    let mut colors = vec![];
+    for material_last in [false, true] {
+        let mut s = set_up();
+        let name = import(&mut s);
+        let mark = command(&mut s, "path.create", json!({"d":"M0 0 L8 0 L8 8 L0 8 Z"}))["id"].clone();
+        command(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark]}));
+        let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].clone();
+        command(
+            &mut s,
+            "effect.apply",
+            json!({"effect":"threeD.rotate","item":null,"params":{"rotationX":0,"rotationY":0,"rotationZ":0,"shade":false}}),
+        );
+        let own = painted(&s.doc().unwrap().doc);
+        let mut steps = [("material.apply", json!({"name": name, "ids": [id]})), ("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [id]}))];
+        if material_last {
+            steps.reverse();
+        }
+        let replies = steps.map(|(step, params)| {
+            let before = s.doc().unwrap().history.undo.len();
+            let warning = command(&mut s, step, params)["warning"].clone();
+            (warning, s.doc().unwrap().history.undo.len() - before)
+        });
+        let why = json!(vectorcraft_render::effects::rendered::OPAQUE_ONLY);
+        assert_eq!(replies, [(Value::Null, 1), (why, 1)], "material last: {material_last}");
+        // One half of the texture is red and the other blue, with little green in both.
+        let (left, right) = painted(&s.doc().unwrap().doc);
+        let [red, green, blue, alpha] = left;
+        assert!(left == right && red.abs_diff(blue) <= 1 && green < red / 2 && alpha == 255, "material last: {material_last}, {left:?}, {right:?}");
+        colors.push(left);
+        command(&mut s, "material.clear", json!({"ids": [id]}));
+        assert_eq!(painted(&s.doc().unwrap().doc), own, "material last: {material_last}");
+    }
+    assert_eq!(colors[0], colors[1]);
+}
+
+/// A texture that can't be read stops its material, also on an object that has its shaded faces for another reason.
+/// The object stays as it is.
+#[test]
+fn a_material_with_a_texture_that_is_no_image_is_refused() {
+    let mut s = set_up();
+    let name = import(&mut s);
+    let mark = command(&mut s, "path.create", json!({"d":"M0 0 L8 0 L8 8 L0 8 Z"}))["id"].clone();
+    command(&mut s, "threeD.addGraphic", json!({"name": "Mark", "ids": [mark]}));
+    let id = command(&mut s, "path.create", json!({"d":"M10 10 L90 10 L90 90 L10 90 Z"}))["id"].clone();
+    let key = s.doc().unwrap().doc.material(&name).unwrap().surface.maps[&Role::BaseColor].key.clone();
+    let mut cut = png();
+    cut.truncate(cut.len() - 20);
+    assert_eq!(vectorcraft_doc::header_size(&cut), Some((8, 4)));
+    for (state, step) in [
+        ("a shape", None),
+        ("an image", Some(("effect.apply", json!({"effect":"threeD.rotate","item":null,"params":{"shade":false}})))),
+        ("a mapped graphic", Some(("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [id]})))),
+        ("a later effect too", Some(("effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}})))),
+    ] {
+        if let Some((step, params)) = step {
+            command(&mut s, step, params);
+        }
+        for (kind, bytes) in [("no image", b"no image".as_slice()), ("cut", cut.as_slice())] {
+            s.edit("Set Up", |d, _| {
+                d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::png(bytes.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            let (original, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let error = s.execute("material.apply", &json!({"name": name, "ids": [id]})).unwrap_err().to_string();
+            assert!(error.contains("texture"), "{state}, {kind}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original), "{state}, {kind}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{state}, {kind}");
+        }
+    }
+}
+
 #[test]
 fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
     let mut s = set_up();

@@ -2448,11 +2448,23 @@ fn art_for(
             return Some((plane, vec![image]));
         }
     }
-    let cast = casts_shadow(&fx.id, &p);
-    let (art, built) = surfaces_for(doc, n, fx, shapes, cast)?;
+    shaded_art(doc, n, fx, &p, shapes)
+}
+
+/// The shaded faces of [`art_for`] and the shadow behind them, for effect `fx` with the merged
+/// parameters `p`. The faces show the color of a library material ([`material::faces`]); the shadow is
+/// cast as the effect and its shapes say, as it is in the rendered image.
+fn shaded_art(doc: Option<&Document>, n: &Node, fx: &Effect, p: &Value, shapes: &[Profile]) -> Option<ShadowAndSurfaces> {
+    let cast = casts_shadow(&fx.id, p);
+    let faces = material::faces(doc, fx, p, shapes);
+    let (art, built) = surfaces_for(doc, n, &faces.fx, &faces.shapes, cast && !faces.unlit)?;
     // A shadow past the limits draws the source path, as a solid past them does; commands report
     // the error ([`validate_solid_in`]).
-    let shadow = if cast { cast_built(&fx.id, &p, shapes, built) } else { Ok(None) };
+    let shadow = match (cast, faces.unlit) {
+        (false, _) => Ok(None),
+        (true, false) => cast_built(&fx.id, p, shapes, built),
+        (true, true) => cast_shadow(&fx.id, p, shapes),
+    };
     let shadow = match shadow.ok()? {
         Some((caster, settings, cast)) => shadow::scoped_art(n.id, &caster, settings, cast, has_masks(shapes)),
         None => vec![],
@@ -4653,3 +4665,6 @@ mod tests_revolve_order;
 
 #[cfg(test)]
 mod tests_material;
+
+#[cfg(test)]
+mod tests_material_faces;

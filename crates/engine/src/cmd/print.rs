@@ -1248,6 +1248,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
+        super::fileio::note_shaded_faces(warning_art, Some(&printed_areas), super::fileio::HeldArt::default(), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
         warnings.extend(r.setting_notes);
@@ -1348,6 +1349,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         }
     }
     super::rasterfx::note_left_out(printed_left_out(warning_art, &areas, left_out, bitmap), &mut warnings);
+    super::fileio::note_shaded_faces(warning_art, Some(&areas), super::fileio::HeldArt::default(), &mut warnings);
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
     for w in plan.setting_notes.iter().chain(&out.setting_notes) {

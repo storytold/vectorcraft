@@ -8,10 +8,12 @@ use crate::Session;
 
 include!("../../tests/support/cmd/materials/tests.rs");
 
-/// An Offset Path on the object after its 3D effect refuses a rendered material. One on the group around
-/// it does not: the object takes the material and has the warning that it draws shaded faces.
+/// An Offset Path reshapes the faces of a 3D object and not its image, on the object after its 3D effect
+/// and on the group around it. The object takes a material with a texture in both places, and the reply
+/// says that it draws shaded faces. So does the reply when the material is taken off again.
 #[test]
-fn an_effect_of_a_group_does_not_stop_a_material() {
+fn a_later_path_effect_does_not_stop_a_material() {
+    let warning = vectorcraft_render::effects::rendered::PATHS_ONLY;
     for grouped in [false, true] {
         let mut s = set_up();
         let name = import(&mut s);
@@ -21,11 +23,15 @@ fn an_effect_of_a_group_does_not_stop_a_material() {
             command(&mut s, "object.group", json!({}));
         }
         command(&mut s, "effect.apply", json!({"effect":"path.offsetPath","item":null,"params":{"offset":5}}));
-        let applied = s.execute("material.apply", &json!({"name": name, "ids":[id.0]}));
-        assert_eq!(applied.is_ok(), grouped, "{applied:?}");
+        let applied = command(&mut s, "material.apply", json!({"name": name, "ids":[id.0]}));
+        assert_eq!(applied, json!({"ids":[id.0], "warning": warning}), "in a group: {grouped}");
         let doc = &s.doc().unwrap().doc;
-        let node = doc.node(id).unwrap();
-        assert_eq!(vectorcraft_render::effects::rendered_warning(doc, node).is_some(), grouped);
+        let texture = &doc.material(&name).unwrap().surface.maps[&Role::BaseColor].key;
+        let material = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().appearance.effects[0].params["material"].clone();
+        assert_eq!(material(&s)["maps"]["baseColor"]["key"], json!(texture), "in a group: {grouped}");
+        let cleared = command(&mut s, "material.clear", json!({"ids":[id.0]}));
+        assert_eq!(cleared, json!({"ids":[id.0], "warning": warning}), "in a group: {grouped}");
+        assert!(material(&s)["maps"].is_null(), "in a group: {grouped}");
     }
 }
 

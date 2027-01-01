@@ -1,0 +1,470 @@
+//! A file and a print job tell why a 3D object in Rendered mode has its shaded faces in them and not its image.
+
+use std::sync::Arc;
+
+use craft_geom::Affine;
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::symbol_overrides::SymbolOverride;
+use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, OpacityMask, PatternDef, Symbol};
+use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
+use vectorcraft_render::effects;
+use vectorcraft_render::effects::rendered::{OPAQUE_ONLY, PATHS_ONLY, TOO_LARGE};
+
+use crate::{NodeId, Session};
+
+/// Extrude & Bevel in Rendered mode with the mapped graphics `graphics`.
+fn solid(graphics: Value) -> Effect {
+    let params = json!({"depth": 5, "render": {"mode": "rendered", "quality": "low"}, "graphics": graphics});
+    effects::new_effect(effects::EXTRUDE, &params).unwrap()
+}
+
+/// The effects of an object that an image shows.
+fn image() -> Vec<Effect> {
+    vec![solid(json!([]))]
+}
+
+/// The effects of an object whose mapped graphic keeps it from being drawn as an image.
+fn with_graphic() -> Vec<Effect> {
+    vec![solid(json!([{"symbol": "Mark"}]))]
+}
+
+/// The effects of an object whose later effect reshapes faces and not images.
+fn reshaped() -> Vec<Effect> {
+    vec![solid(json!([])), offset()]
+}
+
+fn offset() -> Effect {
+    effects::new_effect("path.offsetPath", &json!({"offset": 2})).unwrap()
+}
+
+/// A document of 200 by 100 pt with the symbol "Mark" and three squares, the third off the artboard.
+fn squares() -> (Session, [NodeId; 3]) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let ids = [10, 100, 400].map(|x| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 20, "height": 20})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    });
+    s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [ids[0].0]})).unwrap();
+    (s, ids)
+}
+
+/// How often the warnings of `reply` say `reason`.
+fn told(reply: &Value, reason: &str) -> usize {
+    let warnings = ["warnings", "warningDetails"].into_iter().filter_map(|key| reply[key].as_array()).flatten();
+    warnings.filter(|w| **w == reason).count()
+}
+
+/// How often the warnings of `reply` say that solid colors only are drawn, and that a later effect reshapes paths.
+fn reasons(reply: &Value) -> [usize; 2] {
+    [OPAQUE_ONLY, PATHS_ONLY].map(|reason| told(reply, reason))
+}
+
+/// Each reason is one warning of every file and print job that holds the faces, however many objects have it. An
+/// object that an image shows gives none. A hidden one and one off the artboard count only for a file with an
+/// editing copy, which holds all of the art. A native file, which keeps the effect, gives none, and neither does a
+/// text file, which holds no art.
+#[test]
+fn an_export_tells_once_why_3d_objects_have_their_shaded_faces() {
+    let (mut s, ids) = squares();
+    let mut wrong = vec![];
+    for (state, looks, visible, shown, all) in [
+        ("images", [image(), image(), image()], true, [0, 0], [0, 0]),
+        ("a graphic", [with_graphic(), image(), vec![]], true, [1, 0], [1, 0]),
+        ("two graphics", [with_graphic(), with_graphic(), vec![]], true, [1, 0], [1, 0]),
+        ("both reasons", [with_graphic(), reshaped(), vec![]], true, [1, 1], [1, 1]),
+        ("hidden", [with_graphic(), vec![], vec![]], false, [0, 0], [1, 0]),
+        ("off the artboard", [vec![], image(), with_graphic()], true, [0, 0], [1, 0]),
+    ] {
+        s.edit("Set Up", |d, _| {
+            for (id, look) in ids.into_iter().zip(looks) {
+                let n = d.node_mut(id).unwrap();
+                n.visible = visible || id != ids[0];
+                n.appearance.effects = look;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (command, params, want) in [
+            ("document.export", json!({"format": "svg", "artboard": 0}), shown),
+            ("document.export", json!({"format": "png", "artboard": 0}), shown),
+            ("document.export", json!({"format": "eps", "useArtboards": true}), shown),
+            ("document.export", json!({"format": "eps", "editableEps": true}), all),
+            ("document.export", json!({"format": "dxf", "useArtboards": true}), shown),
+            ("document.export", json!({"format": "emf"}), shown),
+            ("document.export", json!({"format": "wmf"}), shown),
+            ("document.export", json!({"format": "hpgl"}), shown),
+            ("document.export", json!({"format": "cmx"}), shown),
+            ("document.export", json!({"format": "txt"}), [0, 0]),
+            ("document.export", json!({"format": "ai"}), all),
+            ("document.export", json!({"format": "ai", "editingData": false}), shown),
+            ("document.export", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"}), shown),
+            ("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false}), shown),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false}), shown),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": true}), all),
+            ("file.print", json!({"format": "pdf"}), shown),
+            ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}}), shown),
+            ("file.print", json!({"format": "postscript"}), shown),
+            ("document.save", json!({"format": "vectorcraft"}), [0, 0]),
+        ] {
+            let got = reasons(&s.execute(command, &params).unwrap());
+            if got != want {
+                wrong.push(format!("{state}, {command} {params}: {got:?}"));
+            }
+        }
+        let (_, warnings) = with_png_export_warnings(&s.doc().unwrap().doc, Default::default(), 0, None, |_| ());
+        let got = reasons(&json!({"warnings": warnings}));
+        if got != shown {
+            wrong.push(format!("{state}, a PNG of the artboard: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A fill and a stroke with a 3D effect of their own each give their reason, and the Offset Path of the group around
+/// their object gives one more.
+#[test]
+fn an_export_tells_the_reasons_of_a_fill_of_a_stroke_and_of_the_group_around_them() {
+    let (mut s, [first, ..]) = squares();
+    let svg = |s: &mut Session| reasons(&s.execute("document.export", &json!({"format": "svg"})).unwrap());
+    for (state, looks, want) in [
+        ("images", [image(), image()], [0, 0]),
+        ("a graphic on the fill and a later effect on the stroke", [with_graphic(), reshaped()], [1, 1]),
+        ("a later effect on the fill and a graphic on the stroke", [reshaped(), with_graphic()], [1, 1]),
+        ("a graphic on the fill", [with_graphic(), image()], [1, 0]),
+    ] {
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(first).unwrap();
+            n.appearance = Appearance::default_art().into();
+            for (item, look) in n.appearance.items.iter_mut().zip(looks) {
+                *item.effects_mut() = look;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(svg(&mut s), want, "{state}");
+    }
+    s.execute("select.set", &json!({"ids": [first.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": null, "params": {"offset": 2}})).unwrap();
+    assert_eq!(svg(&mut s), [1, 1], "in a group with an Offset Path");
+}
+
+/// A texture of a library material that can't be read is told in place of the reason for the faces, which leave it out.
+#[test]
+fn an_export_tells_of_a_texture_that_its_shaded_faces_leave_out() {
+    let (mut s, [first, ..]) = squares();
+    s.edit("Set Up", |d, _| {
+        let mut look = with_graphic();
+        look[0].params["material"] = json!({"maps": {"baseColor": {"key": "Missing", "linear": true}}});
+        d.node_mut(first).unwrap().appearance.effects = look;
+        Ok(())
+    })
+    .unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let reason = effects::rendered_warning(doc, doc.node(first).unwrap()).unwrap();
+    for (command, params) in [
+        ("document.export", json!({"format": "svg"})),
+        ("document.export", json!({"format": "png", "artboard": 0})),
+        ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+        ("file.print", json!({"format": "pdf"})),
+    ] {
+        let reply = s.execute(command, &params).unwrap();
+        assert_eq!((told(&reply, &reason), reasons(&reply)), (1, [0, 0]), "{command} {params}");
+    }
+}
+
+/// A gradient that Don't Fill Open Paths leaves out of a file is no reason for shaded faces: the file has the image of
+/// the stroke.
+#[test]
+fn an_export_does_not_tell_of_an_open_fill_that_it_leaves_out() {
+    let (mut s, _) = squares();
+    let open = s.execute("path.create", &json!({"d": "M50 20 H70 V40"})).unwrap();
+    let open = NodeId(open["id"].as_u64().unwrap());
+    for (hidden, want) in [(false, [1, 0]), (true, [0, 0])] {
+        s.edit("Set Up", |d, _| {
+            d.setup.dont_fill_open_paths = hidden;
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let n = d.node_mut(open).unwrap();
+            n.appearance = Appearance::basic(gradient, Paint::solid(Color::BLACK), 2.0).into();
+            n.appearance.effects = image();
+            Ok(())
+        })
+        .unwrap();
+        for (command, params) in [
+            ("document.export", json!({"format": "svg"})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "emf"})),
+            ("document.export", json!({"format": "eps", "editableEps": true})),
+            ("document.export", json!({"format": "ai"})),
+            ("document.export", json!({"format": "ai", "aiVersion": "7"})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+            ("file.print", json!({"format": "pdf"})),
+        ] {
+            assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{command} {params}, hidden: {hidden}");
+        }
+    }
+}
+
+/// A 3D object in a symbol counts while an object of the file shows the symbol, and not for the layer on which the
+/// symbol is edited. One in an opacity mask counts too, also in the mask of an object in a mask, unless the mask is
+/// disabled.
+#[test]
+fn an_export_looks_for_shaded_faces_in_the_symbols_and_masks_it_shows() {
+    let (mut s, [first, second, _]) = squares();
+    let svg = |s: &mut Session| reasons(&s.execute("document.export", &json!({"format": "svg", "artboard": 0})).unwrap());
+    s.edit("Set Up", |d, _| {
+        d.node_mut(first).unwrap().appearance.effects = with_graphic();
+        Ok(())
+    })
+    .unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Raised Square", "ids": [first.0]})).unwrap();
+    let instance = NodeId(instance["id"].as_u64().unwrap());
+    assert_eq!(svg(&mut s), [1, 0], "a symbol with an instance");
+    s.edit("Set Up", |d, _| {
+        d.remove(instance).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(svg(&mut s), [0, 0], "a symbol without an instance");
+    s.execute("symbol.edit", &json!({"name": "Raised Square"})).unwrap();
+    assert_eq!(svg(&mut s), [0, 0], "the layer on which the symbol is edited");
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    s.edit("Set Up", |d, _| {
+        let id = d.alloc_id();
+        let n = d.node_mut(second).unwrap();
+        let mut art = n.clone();
+        art.id = id;
+        art.appearance.effects = with_graphic();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(svg(&mut s), [1, 0], "an opacity mask");
+    for (disabled, want) in [(false, [1, 0]), (true, [0, 0])] {
+        s.edit("Set Up", |d, _| {
+            let id = d.alloc_id();
+            let n = d.node_mut(second).unwrap();
+            let mut art = n.clone();
+            art.id = id;
+            art.extras_mut().mask.as_mut().unwrap().disabled = disabled;
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(svg(&mut s), want, "the mask of an object in a mask, disabled: {disabled}");
+    }
+}
+
+/// The fill of an object in a symbol counts as an instance draws it, with the instance's own fill for the object or
+/// the color that a Repeater gives its copies. So it does for an instance inside another symbol.
+#[test]
+fn an_export_checks_the_fill_drawn_by_a_symbol_instance() {
+    let solid = Paint::solid(Color::BLACK);
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    for (case, fill, override_fill, repeater_color, want) in [
+        ("solid fill", &solid, None, None, 0),
+        ("gradient fill", &gradient, None, None, 1),
+        ("gradient over solid", &solid, Some(&gradient), None, 1),
+        ("solid over gradient", &gradient, Some(&solid), None, 0),
+        ("the color of a Repeater over gradient", &gradient, None, Some(&solid), 0),
+    ] {
+        for nested in [false, true] {
+            let (mut s, [first, ..]) = squares();
+            s.edit("Set Up", |d, _| {
+                let mut art = d.remove(first).unwrap();
+                let n = Arc::make_mut(&mut art);
+                n.appearance.set_fill(fill.clone());
+                n.appearance.effects = image();
+                d.symbols.push(Symbol { name: "Raised Square".into(), art, dynamic: true });
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::IDENTITY });
+                if let Some(fill) = override_fill {
+                    instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(fill.clone()), ..Default::default() });
+                }
+                instance.extras_mut().repeater_color = repeater_color.map(|color| Box::new(color.clone()));
+                if nested {
+                    d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(instance), dynamic: false });
+                    instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+                }
+                d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+            assert_eq!(told(&reply, OPAQUE_ONLY), want, "{case}, nested: {nested}");
+        }
+    }
+}
+
+/// An image has room for about 120 pt at 2400 ppi. An object in a symbol counts at the size that an instance gives
+/// it, with its stroke of 1 pt at the instance's factor for stroke weights.
+#[test]
+fn an_export_checks_the_size_drawn_by_a_symbol_instance() {
+    for (side, scale, strokes, want) in [(20, 1.0, 1.0, 0), (20, 20.0, 1.0, 1), (20, 1.0, 400.0, 1), (400, 1.0, 1.0, 1), (400, 0.05, 1.0, 0)] {
+        let (mut s, _) = squares();
+        let made = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            let mut art = d.remove(id).unwrap();
+            let n = Arc::make_mut(&mut art);
+            n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0).into();
+            n.appearance.effects = image();
+            n.appearance.effects[0].params["render"]["resolution"] = json!(2400);
+            d.symbols.push(Symbol { name: "Raised Square".into(), art, dynamic: false });
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf: Affine::scale(scale) });
+            instance.extras_mut().art_stroke_scale = Some(strokes);
+            d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(told(&reply, TOO_LARGE), want, "{side} pt at {scale} scale, strokes at {strokes}");
+    }
+}
+
+/// A symbol that only an opacity mask or only a pattern tile shows counts when the file holds that art.
+#[test]
+fn an_export_checks_symbols_used_by_the_masks_and_tiles_it_holds() {
+    for (resource, omitted) in [("mask", json!({"format": "svg", "profile": "tiny12"})), ("tile", json!({"format": "hpgl"}))] {
+        for (params, want) in [(json!({"format": "svg"}), 1), (omitted, 0)] {
+            let (mut s, [first, second, ..]) = squares();
+            s.edit("Set Up", |d, _| {
+                let mut art = d.remove(first).unwrap();
+                Arc::make_mut(&mut art).appearance.effects = with_graphic();
+                d.symbols.push(Symbol { name: "Raised Square".into(), art, dynamic: false });
+                let xf = if resource == "mask" { Affine::translate((90.0, 0.0)) } else { Affine::IDENTITY };
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Raised Square".into(), xf });
+                if resource == "mask" {
+                    d.node_mut(second).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(instance, true)));
+                } else {
+                    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(instance)]));
+                    d.node_mut(second).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+                }
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &params).unwrap();
+            assert_eq!(told(&reply, OPAQUE_ONLY), want, "{resource} in {params}");
+        }
+    }
+}
+
+/// The groups inside symbols, opacity masks and pattern tiles reshape the faces of their own members.
+#[test]
+fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
+    for resource in ["symbol", "mask", "tile"] {
+        let (mut s, [first, second, ..]) = squares();
+        if resource == "symbol" {
+            s.execute("symbol.new", &json!({"name": "Raised Square", "ids": [first.0]})).unwrap();
+        }
+        for reshapes in [false, true] {
+            s.edit("Set Up", |d, _| {
+                // The layer also holds this id, with no 3D effect or group around it.
+                let mut solid = d.node(second).unwrap().clone();
+                solid.appearance.effects = image();
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
+                group.appearance.effects = reshapes.then(offset).into_iter().collect();
+                match resource {
+                    "symbol" => d.symbols.iter_mut().find(|sym| sym.name == "Raised Square").unwrap().art = Arc::new(group),
+                    "mask" => d.node_mut(first).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(group, true))),
+                    _ => {
+                        d.patterns.clear();
+                        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(group)]));
+                        d.node_mut(first).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+            assert_eq!(reasons(&reply), [0, usize::from(reshapes)], "{resource}, Offset Path: {reshapes}");
+        }
+    }
+}
+
+/// An Offset Path on a group or layer reaches the 3D faces in the art of a plain symbol instance.
+#[test]
+fn an_export_tells_when_an_offset_around_a_symbol_instance_reshapes_faces() {
+    for container in ["group", "layer"] {
+        let (mut s, [first, ..]) = squares();
+        s.edit("Set Up", |d, _| {
+            d.node_mut(first).unwrap().appearance.effects = image();
+            Ok(())
+        })
+        .unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Raised Square", "ids": [first.0]})).unwrap();
+        let instance = NodeId(instance["id"].as_u64().unwrap());
+        let parent = s
+            .edit("Set Up", |d, _| {
+                let layer = d.layers[0].id;
+                if container == "layer" {
+                    return Ok(layer);
+                }
+                let art = d.remove(instance).unwrap();
+                let id = d.alloc_id();
+                d.insert(Some(layer), 0, Node::group(id, vec![art])).unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        for reshapes in [false, true] {
+            s.edit("Set Up", |d, _| {
+                d.node_mut(parent).unwrap().appearance.effects = reshapes.then(offset).into_iter().collect();
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+            assert_eq!(reasons(&reply), [0, usize::from(reshapes)], "{container}, Offset Path: {reshapes}");
+            let bytes = vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(svg.contains("<image"), !reshapes, "{container}, Offset Path: {reshapes}");
+        }
+    }
+}
+
+/// A 3D object on a template layer counts only for a file that keeps the layer: one with an editing copy and one of
+/// version 7.
+#[test]
+fn an_export_tells_of_the_shaded_faces_on_the_template_layers_it_keeps() {
+    let (mut s, [first, ..]) = squares();
+    let template = s.doc().unwrap().doc.layers[0].id.0;
+    s.edit("Set Up", |d, _| {
+        d.node_mut(first).unwrap().appearance.effects = with_graphic();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 20, "width": 20, "height": 20})).unwrap();
+    s.execute("layer.setProps", &json!({"id": template, "template": true})).unwrap();
+    for (params, want) in [
+        (json!({"format": "svg"}), [0, 0]),
+        (json!({"format": "ai", "editingData": false}), [0, 0]),
+        (json!({"format": "ai"}), [1, 0]),
+        (json!({"format": "ai", "aiVersion": "7"}), [1, 0]),
+        (json!({"format": "eps"}), [0, 0]),
+        (json!({"format": "eps", "editableEps": true}), [1, 0]),
+    ] {
+        assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
+    }
+}
+
+/// A hidden object counts when the options of the export keep it in the file.
+#[test]
+fn an_export_tells_of_the_shaded_faces_of_the_hidden_objects_it_keeps() {
+    let (mut s, [first, ..]) = squares();
+    s.edit("Set Up", |d, _| {
+        let n = d.node_mut(first).unwrap();
+        n.visible = false;
+        n.appearance.effects = with_graphic();
+        Ok(())
+    })
+    .unwrap();
+    for (params, want) in [
+        (json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "layer"}), [1, 0]),
+        (json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"}), [0, 0]),
+        (json!({"format": "svg", "hiddenLayers": true}), [1, 0]),
+        (json!({"format": "svg", "hiddenLayers": false}), [0, 0]),
+    ] {
+        assert_eq!(reasons(&s.execute("document.export", &params).unwrap()), want, "{params}");
+    }
+}

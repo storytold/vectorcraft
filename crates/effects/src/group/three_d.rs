@@ -1,9 +1,10 @@
 //! The 3D art of the members of a group or layer, drawn before the geometry effects of that group or
 //! layer reshape it ([`with_three_d_members_drawn`]).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 
 use super::{DRAWN, DRAWN_IMAGES, DRAWN_PLACED, has_own_paint, has_pathfinder, is_container};
 use crate::solids::Build;
@@ -588,6 +589,50 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
 /// in `doc`, which reshape paths and leave images unchanged?
 pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
     reshaped_around(doc, n, |p| crate::rendered::reshapes_paths_only(&p.appearance.effects))
+}
+
+/// Does an effect of a group or layer around the symbol instance `n` in `doc`, one that reshapes paths and leaves
+/// images unchanged, have the art that `n` places show the shaded faces of an object that `renders`
+/// ([`places_faces`])?
+pub(crate) fn instance_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
+    let reshapes = |effects: &[Effect]| crate::rendered::reshapes_paths_only(effects) && super::reaches_instances(effects);
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && reshaped_around(doc, n, |p| reshapes(&p.appearance.effects))
+        && places_faces(doc, n, renders, masks)
+}
+
+/// Do the geometry effects around `n`, as if it were visible, have it drawn with the shaded faces of an object
+/// that `renders`: `n` itself, a member, one in the art that a symbol instance without geometry effects of its
+/// own places ([`draw_placed_three_d`]), or with `masks` one in a linked opacity mask of these? Each symbol is
+/// looked through once, without the overrides of its instances, which change paints and not effects.
+pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, masks: bool) -> bool {
+    let (mut symbols, mut left) = (HashSet::new(), vec![n]);
+    while let Some(n) = left.pop() {
+        if stays_shown(n) {
+            continue;
+        }
+        let masked = || masks && mask_draws_faces(doc, n, renders);
+        if has_three_d(n) {
+            if (renders(n) || masked()) && draws_as_member(doc, n) {
+                return true;
+            }
+        } else if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            if !crate::reshape::has_own_effects_art(n)
+                && !super::has_placed_mask(n)
+                && symbols.insert(symbol)
+                && let Some(symbol) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && !super::keeps_plain_instances(doc, symbol)
+                && !crate::reshape::holds_placed_mask(&symbol.art)
+            {
+                left.push(&symbol.art);
+            }
+        } else if masked() {
+            return true;
+        } else if reshapes_three_d_members(n) {
+            left.extend(art_members(n).filter(|c| c.visible).map(|c| &**c));
+        }
+    }
+    false
 }
 
 /// Does the linked opacity mask of `n`, a visible member in `doc`, hold an object that `renders`, with a 3D

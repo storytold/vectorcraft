@@ -93,7 +93,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Apply Material",
             [],
             None,
-            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Textured surfaces use Rendered mode → {ids}",
+            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image}",
             has_doc,
             apply
         ),
@@ -102,7 +102,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Clear Material",
             [],
             None,
-            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects → {ids}",
+            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects → {ids, warning?: why an object shows its shaded faces in place of the image}",
             has_doc,
             clear
         ),
@@ -452,7 +452,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
     let within = effects::three_d_document(doc, ids.iter().filter_map(|id| doc.node(*id)));
-    for id in ids {
+    for &id in &ids {
         let node = doc.node(id).ok_or(EngineError::NoNode(id))?;
         let found = effect_at(node);
         let (item, index, mut effect, replace) = if let Some((item, index, effect)) = found {
@@ -485,8 +485,12 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        // The effects of a group around the object do not stop its material: the object has it outside them.
-        if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
+        // The shaded faces show the material too, so only a texture that can't be read or a solid that can't
+        // be built stops it. The effects of a group around the object do not: it has its material outside them.
+        if rendered
+            && let Some(warning) = effects::own_rendered_warning(&within, &candidate)
+            && !effects::rendered::shows_shaded_faces(&warning)
+        {
             return Err(bad(C, warning));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {
@@ -509,7 +513,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             Ok(())
         })?;
     }
-    Ok(json!({"ids": changed}))
+    super::effectcmd::with_render_warning(s, &ids, json!({"ids": changed}))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
+use vectorcraft_render::effects::rendered::{members_rendered_warning_in, places_rendered_members, rendered_warnings, renders};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
@@ -758,24 +759,27 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
+    without_unused_resources_in(doc, HeldArt::with_hidden(hidden))
+}
+
+/// [`without_unused_resources`] for a file that holds `held`. A name in an opacity mask or in a pattern tile
+/// counts only when the file holds that art. The masks stay in the document.
+fn without_unused_resources_in(doc: &Document, held: HeldArt) -> Option<Document> {
     if doc.symbols.is_empty() && doc.patterns.is_empty() {
         return None;
     }
-    // Compact JSON puts a colon straight after the name of a field, and never after a value.
-    let names = |text: &str, name: &str| {
-        let quoted = serde_json::to_string(name).unwrap_or_default();
-        text.match_indices(&quoted).any(|(at, found)| text.get(at + found.len()..).is_none_or(|rest| !rest.starts_with(':')))
-    };
     let mut rest = doc.clone();
     rest.symbols = vec![];
     rest.patterns = vec![];
-    // The references are looked for without the disabled masks, which draw nothing.
-    let mut references = without_disabled_masks(doc).unwrap_or_else(|| doc.clone());
+    let mut references = without_masks(doc, !held.masks).unwrap_or_else(|| doc.clone());
     let mut symbols: Vec<_> = std::mem::take(&mut references.symbols);
     let mut patterns: Vec<_> = std::mem::take(&mut references.patterns);
+    if !held.tiles {
+        patterns.iter_mut().for_each(|p| p.art.clear());
+    }
     // Pixels name no symbol or pattern.
     references.images.clear();
-    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
+    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, held.hidden)).collect();
     let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
     references.swatches.retain(is_not_pattern);
     for group in references.swatch_groups.iter_mut() {
@@ -785,8 +789,11 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     let mut kept = HashSet::new();
     // Each round looks for the names left in what the previous round kept.
     loop {
-        let (named_symbols, other_symbols): (Vec<_>, Vec<_>) = symbols.into_iter().partition(|s| names(&text, &s.name));
-        let (named_patterns, other_patterns): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|p| names(&text, &p.name));
+        let ((named_symbols, other_symbols), (named_patterns, other_patterns)): ((Vec<_>, Vec<_>), (Vec<_>, Vec<_>)) = {
+            let values = string_values(&text);
+            let named = |name: &str| serde_json::to_string(name).is_ok_and(|quoted| values.contains(quoted.as_str()));
+            (symbols.into_iter().partition(|s| named(&s.name)), patterns.into_iter().partition(|p| named(&p.name)))
+        };
         (symbols, patterns) = (other_symbols, other_patterns);
         if named_symbols.is_empty() && named_patterns.is_empty() {
             break;
@@ -800,6 +807,24 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
     rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
     Some(rest)
+}
+
+/// The string values in `json`, compact JSON, with the quotes and escapes that they have there. A string with a
+/// colon straight after it is the name of a field.
+fn string_values(json: &str) -> HashSet<&str> {
+    let mut values: HashSet<&str> = HashSet::new();
+    let (mut start, mut escaped) = (None, false);
+    for (at, byte) in json.bytes().enumerate() {
+        if byte == b'"' && !escaped {
+            match start.take() {
+                None => start = Some(at),
+                Some(start) if json.as_bytes().get(at + 1) != Some(&b':') => values.extend(json.get(start..=at)),
+                Some(_) => {}
+            }
+        }
+        escaped = byte == b'\\' && !escaped;
+    }
+    values
 }
 
 /// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
@@ -823,31 +848,37 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
 /// `doc` without the disabled opacity masks in its layers, symbols and patterns, which draw nothing.
 /// `None` when it has none.
 fn without_disabled_masks(doc: &Document) -> Option<Document> {
-    fn has_any(n: &Node) -> bool {
-        n.extras().mask.as_ref().is_some_and(|m| m.disabled || has_any(&m.art)) || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c)))
+    without_masks(doc, false)
+}
+
+/// [`without_disabled_masks`], or with `all` without any opacity mask.
+fn without_masks(doc: &Document, all: bool) -> Option<Document> {
+    fn has_any(n: &Node, all: bool) -> bool {
+        n.extras().mask.as_ref().is_some_and(|m| all || m.disabled || has_any(&m.art, all))
+            || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c, all)))
     }
-    fn strip(n: &mut Arc<Node>) {
-        if !has_any(n) {
+    fn strip(n: &mut Arc<Node>, all: bool) {
+        if !has_any(n, all) {
             return;
         }
         let n = Arc::make_mut(n);
         if n.extras().mask.is_some() {
             let mask = &mut n.extras_mut().mask;
-            mask.take_if(|m| m.disabled);
+            mask.take_if(|m| all || m.disabled);
             if let Some(m) = mask {
-                strip(&mut m.art);
+                strip(&mut m.art, all);
             }
         }
-        n.children_mut().into_iter().flatten().for_each(strip);
+        n.children_mut().into_iter().flatten().for_each(|c| strip(c, all));
     }
     let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
-    if !parts.into_iter().any(|n| has_any(n)) {
+    if !parts.into_iter().any(|n| has_any(n, all)) {
         return None;
     }
     let mut drawn = doc.clone();
-    drawn.layers.iter_mut().for_each(strip);
-    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art));
-    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(strip);
+    drawn.layers.iter_mut().for_each(|n| strip(n, all));
+    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art, all));
+    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(|n| strip(n, all));
     Some(drawn)
 }
 
@@ -1115,6 +1146,97 @@ fn is_plain_container(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && n.appearance.items.is_empty() && n.appearance.effects.is_empty()
 }
 
+/// Why 3D effects in Rendered mode draw their shaded faces and not their image in the art of `doc` over
+/// `areas` that `held` lets the file hold ([`vectorcraft_render::effects::rendered::rendered_warnings`]), each
+/// reason once. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]). The art of a
+/// symbol counts as each instance draws it ([`with_art_of_instances`]). Template layers give no reason, and
+/// neither do symbols and patterns that nothing in the file names ([`without_unused_resources_in`]), the fills
+/// that Don't Fill Open Paths leaves out and the art of placed files.
+pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
+    let regions = areas.unwrap_or_default();
+    // Finding the art over the regions measures every object, so a document without such an effect skips it.
+    if (areas.is_some() && regions.is_empty()) || !doc.any_node(renders) {
+        return vec![];
+    }
+    let mut shown = shown_art(doc, regions, held.hidden);
+    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
+        shown.layers = layers;
+    }
+    shaded_faces_warnings_in(&shown, held)
+}
+
+/// [`shaded_faces_warnings`] of all the art of `shown`, template layers included.
+fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
+    use vectorcraft_render::effects::three_d_document;
+
+    let drawn = with_art_of_instances(&shown.with_open_fills_hidden(), renders);
+    let used = without_unused_resources_in(&drawn, held);
+    let shown = used.as_ref().unwrap_or(&drawn);
+    let symbols = shown.symbols.iter().map(|s| std::slice::from_ref(&s.art));
+    let tiles = shown.patterns.iter().filter(|_| held.tiles).map(|p| p.art.as_slice());
+    let mut trees: Vec<_> = symbols.chain(tiles).collect();
+    trees.push(&shown.layers);
+    let (mut warnings, mut masks) = (vec![], HashSet::new());
+    let mut tree = shown.clone();
+    while let Some(roots) = trees.pop() {
+        let mut found = vec![];
+        let mut placed = vec![];
+        let mut left: Vec<&Node> = roots.iter().map(Arc::as_ref).collect();
+        while let Some(n) = left.pop() {
+            if renders(n) {
+                found.push(n);
+            }
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) || held.masks && n.extras().mask.is_some() {
+                placed.push(n);
+            }
+            left.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+            // Objects can share a mask.
+            if held.masks
+                && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+                && masks.insert(Arc::as_ptr(&mask.art))
+            {
+                trees.push(std::slice::from_ref(&mask.art));
+            }
+        }
+        if !std::ptr::eq(roots, shown.layers.as_slice())
+            && found.is_empty()
+            && !placed.into_iter().any(|n| places_rendered_members(shown, n, held.masks))
+        {
+            continue;
+        }
+        // Ids are local to the tree. Start its lookups with an index of its own.
+        tree.layers = roots.to_vec();
+        tree.drop_lookup_cache();
+        let within = three_d_document(&tree, found.iter().copied());
+        let members = roots.iter().filter_map(|root| members_rendered_warning_in(&within, root, held.masks));
+        add_each(&mut warnings, found.iter().flat_map(|n| rendered_warnings(&within, n)).chain(members));
+    }
+    warnings
+}
+
+/// Add to `warnings` those of `more` that are not in it already.
+fn add_each(warnings: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    for warning in more {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+}
+
+/// Add to `warnings` those of [`shaded_faces_warnings`] that are not in it already.
+pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
+    add_each(warnings, shaded_faces_warnings(doc, areas, held));
+}
+
+/// [`note_shaded_faces`] for a file that holds all of the art of `doc`, also its hidden objects and
+/// template layers, as an editing copy for other apps does.
+pub(super) fn note_all_shaded_faces(doc: &Document, warnings: &mut Vec<String>) {
+    let held = HeldArt::with_hidden(HiddenArtwork::Included);
+    if doc.any_node(renders) {
+        add_each(warnings, shaded_faces_warnings_in(&shown_art(doc, &[], held.hidden), held));
+    }
+}
+
 /// Whether an effect that baking all of `doc` left incomplete
 /// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
 /// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
@@ -1331,6 +1453,78 @@ impl<'a> PlacedInstances<'a> {
         let placed = self.doc.place_symbol_art_with(&self.symbols, symbol, &art, xf, reserve)?;
         Some(Node::group(n.id, vec![Arc::new(placed)]).with_mask(n.extras().mask.clone()))
     }
+}
+
+/// `doc` with the art that each instance draws of a symbol in which `wants` holds for an object, or of one that
+/// shows such a symbol. An instance that changes the paints, stroke weights, opacity, size or angle of that art
+/// becomes an instance of a symbol made of the art as it draws it, which it only moves. Instances that draw the
+/// same art share that symbol. An instance past the limits of [`PlacedInstances`] keeps its symbol, and so does an
+/// inline graphic of type, whatever its size.
+fn with_art_of_instances(doc: &Document, wants: impl Fn(&Node) -> bool) -> Document {
+    use craft_geom::Affine;
+
+    let holds = |art: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= wants(n));
+        found
+    };
+    let users = ArtUsers::of(doc, holds);
+    let wanted = |art: &Node| holds(art) || users.includes(art);
+    let symbols: HashSet<&str> = doc.symbols.iter().filter(|s| wanted(&s.art)).map(|s| s.name.as_str()).collect();
+    let mut drawn = doc.clone();
+    if symbols.is_empty() {
+        return drawn;
+    }
+    let changed = |n: &Node| {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return false };
+        let repaints = !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some();
+        symbols.contains(symbol.as_str()) && (repaints || n.art_stroke_scale() != 1.0 || xf.as_coeffs()[..4] != [1.0, 0.0, 0.0, 1.0])
+    };
+    // In art placed from the symbols of `doc`, each instance has the changes of the instances around it too.
+    let mut instances = PlacedInstances::new(doc, &wanted);
+    let existing: HashSet<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+    let mut shared: HashMap<String, String> = HashMap::new();
+    for depth in 0..vectorcraft_doc::depth::MAX_DEPTH {
+        let mut made = vec![];
+        drawn.edit_nodes_where(changed, |n| {
+            let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return };
+            let [a, b, c, d, x, y] = xf.as_coeffs();
+            let linear = Affine::new([a, b, c, d, 0.0, 0.0]);
+            // An instance with what changes the art. The fill of `n`, which stains solid paints and leaves them
+            // solid, stays on `n`.
+            let mut look = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.clone(), xf: linear });
+            let (own, mut extras) = (n.extras(), look.extras_mut());
+            extras.symbol_overrides = own.symbol_overrides.clone();
+            extras.repeater_color = own.repeater_color.clone();
+            extras.art_stroke_scale = own.art_stroke_scale;
+            drop(extras);
+            let Ok(key) = serde_json::to_string(&look) else { return };
+            let name = if let Some(name) = shared.get(&key) {
+                name.clone()
+            } else {
+                let Some(art) = instances.place(&look, symbol, linear, depth).and_then(|group| group.children()?.first().cloned()) else {
+                    return;
+                };
+                let mut name = format!("\0{}", shared.len());
+                while existing.contains(name.as_str()) {
+                    name.insert(0, '\0');
+                }
+                shared.insert(key, name.clone());
+                made.push(Symbol { name: name.clone(), art, dynamic: false });
+                name
+            };
+            n.kind = NodeKind::SymbolInstance { symbol: name, xf: Affine::translate((x, y)) };
+            let mut extras = n.extras_mut();
+            extras.symbol_overrides.clear();
+            extras.repeater_color = None;
+            extras.art_stroke_scale = None;
+        });
+        if made.is_empty() {
+            break;
+        }
+        drawn.symbols.extend(made);
+    }
+    drawn
 }
 
 /// Counts each visit to an object, including ruler guides and each use of shared opacity mask art.
@@ -2926,9 +3120,10 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{PlacedInstances, placement_count};
+    use super::{PlacedInstances, placement_count, with_art_of_instances};
+    use craft_geom::{Affine, Rect, shapes};
     use std::sync::Arc;
-    use vectorcraft_doc::{Node, NodeId, OpacityMask};
+    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, Symbol};
 
     #[test]
     fn placement_count_stops_at_the_limit_for_nested_shared_masks() {
@@ -2947,6 +3142,36 @@ mod placement_tests {
             art = with_shared_mask(art);
         }
         assert_eq!(placement_count(&art, PlacedInstances::MOST), None);
+    }
+
+    /// Instances that draw the same art share one symbol of it, and each keeps its place. An instance that only
+    /// moves its symbol keeps it, and so does one of a symbol without an object that is looked for.
+    #[test]
+    fn instances_that_draw_the_same_art_share_a_symbol_of_it() {
+        let mut doc = Document::new(100.0, 100.0);
+        for name in ["Marked", "Plain"] {
+            let mut art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+            art.name = Some(name.into());
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let layer = doc.layers[0].id;
+        let instances = [("Marked", 2.0, 5.0), ("Marked", 2.0, 40.0), ("Marked", 1.0, 70.0), ("Plain", 2.0, 0.0)];
+        for (at, (symbol, scale, x)) in instances.into_iter().enumerate() {
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(scale);
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+            doc.insert(Some(layer), at, instance).unwrap();
+        }
+
+        let drawn = with_art_of_instances(&doc, |n| n.name.as_deref() == Some("Marked"));
+        let [_, _, made] = drawn.symbols.as_slice() else { panic!("{} symbols", drawn.symbols.len()) };
+        assert_eq!(made.art.geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 20.0)), "the art at the size of the instances");
+        let placed = drawn.layers[0].children().unwrap().iter().map(|n| match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => (symbol.as_str(), xf.as_coeffs()),
+            kind => panic!("{kind:?}"),
+        });
+        let (made, moved) = (made.name.as_str(), |x: f64| [1.0, 0.0, 0.0, 1.0, x, 0.0]);
+        let plain = ("Plain", [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(placed.collect::<Vec<_>>(), [(made, moved(5.0)), (made, moved(40.0)), ("Marked", moved(70.0)), plain]);
     }
 }
 
@@ -3006,6 +3231,15 @@ mod tests {
             assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
             assert_eq!(used.layers, doc.layers, "the artwork stays");
         }
+    }
+
+    /// A string value counts whole and as it is written. The name of a field does not count, and neither does what
+    /// stands between two strings.
+    #[test]
+    fn string_values_are_whole_and_leave_out_the_names_of_fields() {
+        let mut values: Vec<&str> = string_values(r#"{"names":["title:","\u00001"],"title":"a \"b\" \\"}"#).into_iter().collect();
+        values.sort_unstable();
+        assert_eq!(values, [r#""\u00001""#, r#""a \"b\" \\""#, r#""title:""#]);
     }
 
     /// A prepared selection may not be written after all, so preparing it lets no earlier journal
