@@ -746,7 +746,7 @@ pub(super) struct Writer<'a> {
     /// other object has.
     pub(super) placed_strokes: HashSet<NodeId>,
     /// The containers whose hidden members are kept without the geometry effects of the others, or
-    /// left out of a definition ([`super::moved_from_hidden`]).
+    /// left out of a definition, as baking left them ([`super::note_moved_from_hidden`]).
     pub(super) hidden_moved: HashSet<NodeId>,
     /// Area type with wrap shapes was written as type.
     wrapped_typed: bool,

@@ -684,7 +684,6 @@ fn export_held_inner(
     let unbaked_blends = writer::unbaked_blends(doc);
     let symbol_cuts = crate::symbol_guides::cuts(doc);
     let unbaked_on_path = writer::unbaked_on_path(doc);
-    let hidden_moved = moved_from_hidden(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
     let before_bake = (styled, symbol_styled, pattern_styled, unbaked_type);
@@ -693,16 +692,18 @@ fn export_held_inner(
     let ((art, objects), incomplete) = vectorcraft_effects::noting_incomplete_effects_as_drawn(move || {
         // Each bake starts with fresh copies of the maps.
         let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = before_bake.clone();
+        let mut hidden_moved = HashSet::new();
         let art = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
             let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
             let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
             let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
-            (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
+            let objects = styled.values_mut().chain(in_symbols).chain(in_patterns);
+            (bake_styled_masks(doc, objects, &mut hidden_moved), baked(doc, &mut hidden_moved))
         });
-        (art, (styled, symbol_styled, pattern_styled, unbaked_type))
+        (art, (styled, symbol_styled, pattern_styled, unbaked_type, hidden_moved))
     });
     let ((mask_images, mut baked), copies) = art;
-    let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = objects;
+    let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type, hidden_moved) = objects;
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     // The type in the art baking made of the instances on the layers. A large canvas has them as their
     // outlines.
@@ -1010,20 +1011,40 @@ fn export_held_inner(
 /// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
 /// other art, and those in a blend, envelope or repeat that stays live, are left out. The template
 /// sublayers of symbols are put back by the places of the symbols, so `doc` has the copies of symbols
-/// that the pages show ([`Document::with_read_symbols_apart`]).
-fn baked(doc: &Document) -> Option<Document> {
-    let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
-    let mut full = baked_whole(doc)?;
+/// that the pages show ([`Document::with_read_symbols_apart`]). `moved` gets the containers in the result
+/// that [`note_moved_from_hidden`] finds.
+fn baked(doc: &Document, moved: &mut HashSet<NodeId>) -> Option<Document> {
+    let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc, moved) };
+    let mut in_full = HashSet::new();
+    let mut full = baked_whole(doc, &mut in_full)?;
     // Each copy holds the template sublayers that the one before it leaves out.
     let mut copies = vec![printed];
     while let Some(next) = copies.last().and_then(|copy| with_outer_template_sublayers(copy, doc)) {
         copies.push(next);
     }
     for copy in copies.into_iter().rev() {
-        let copy = baked_whole(&copy).unwrap_or(copy);
+        let mut in_copy = HashSet::new();
+        let copy = baked_whole(&copy, &mut in_copy).unwrap_or(copy);
+        // The objects of the copy take the place of those of `full`.
+        copy.art_roots().for_each(|n| forget_objects(n, &mut in_full));
+        in_full.extend(in_copy);
         full = with_template_sublayers(full, copy, doc);
     }
+    moved.extend(in_full);
     Some(full)
+}
+
+/// Take the ids of the objects in `n`, those in opacity masks included, out of `ids`, but for its emptied
+/// template layers ([`Templates::emptied`]), whose art comes from elsewhere.
+fn forget_objects(n: &Node, ids: &mut HashSet<NodeId>) {
+    if ids.is_empty() || Templates::emptied(n) {
+        return;
+    }
+    ids.remove(&n.id);
+    if let Some(mask) = n.extras().mask.as_ref() {
+        forget_objects(&mask.art, ids);
+    }
+    n.children().into_iter().flatten().for_each(|c| forget_objects(c, ids));
 }
 
 /// `copy`, which is `doc` with some of its template sublayers emptied, with the art of these layers
@@ -1063,10 +1084,10 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
 }
 
 /// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
-fn baked_whole(doc: &Document) -> Option<Document> {
+fn baked_whole(doc: &Document, moved: &mut HashSet<NodeId>) -> Option<Document> {
     vectorcraft_effects::bake_copies_again();
-    let art = baked_art(doc);
-    baked_masks(art.as_ref().unwrap_or(doc), true).or(art)
+    let art = baked_art(doc, moved);
+    baked_masks(art.as_ref().unwrap_or(doc), true, moved).or(art)
 }
 
 /// The template layers of an art tree before and after its baking, to put back into the tree baked
@@ -1341,48 +1362,76 @@ fn hidden_members(n: &Node, doc: &mut Document, room: Option<Rect>, lost: &mut V
     }
 }
 
-/// Has `n` a visible effect that moves or reshapes the art of its members when it is baked: a geometry
-/// effect, a 3D effect, Vector Halftone or Vector Bevel?
-fn moves_members(n: &Node) -> bool {
+/// How many visible effects of `n` move or reshape the art of its members when it is baked: geometry
+/// effects, 3D effects, Vector Halftones and Vector Bevels.
+fn moving_effects(n: &Node) -> usize {
     use vectorcraft_effects::{VECTOR_BEVEL, addons::halftone::HALFTONE, is_geometry, is_three_d};
-    n.appearance.effects.iter().any(|e| e.visible && (is_geometry(&e.id) || is_three_d(&e.id) || e.id == HALFTONE || e.id == VECTOR_BEVEL))
+    let moves = |id: &str| is_geometry(id) || is_three_d(id) || id == HALFTONE || id == VECTOR_BEVEL;
+    n.appearance.effects.iter().filter(|e| e.visible && moves(&e.id)).count()
 }
 
-/// The containers of `doc`'s art, by id, whose hidden members [`with_hidden_members`] keeps without an
-/// effect that moves or reshapes their other members ([`moves_members`]: one of the container, of a
-/// group or layer around it, or of one in it around the hidden member), or that [`hidden_in`] leaves
-/// out of a symbol's or a pattern's art.
-fn moved_from_hidden(doc: &Document) -> HashSet<NodeId> {
-    /// `moved`: an object around `n` has such an effect, or keeps its hidden members out of a
-    /// definition. `cut`: the container that draws other art in place of `n`, a member of it. `room`:
-    /// [`hidden_in`]'s.
-    fn walk(doc: &Document, n: &Node, mut moved: bool, mut cut: Option<NodeId>, room: Option<Rect>, out: &mut HashSet<NodeId>) {
-        if let Some(m) = n.extras().mask.as_ref() {
-            walk(doc, &m.art, false, None, room.map(|_| ANYWHERE), out);
-        }
-        if n.is_ruler_guide() || n.is_template() {
+/// Add to `moved` the containers in `n`, by id, whose hidden members [`with_hidden_members`] keeps without
+/// an effect that moved or reshaped their other members ([`moving_effects`]: one of the container, of a
+/// group or layer around it, or of one in it around the hidden member), or that [`hidden_in`] leaves out
+/// of a symbol's or a pattern's art. `made` is what baking made of `n`, before the hidden members are put
+/// back. An effect that it left on its container moved nothing: a 3D effect stays on art that it can't
+/// take, and on art past its limits. `doc` has the symbols. `room`: [`hidden_in`]'s. Opacity masks are not
+/// looked into, as their art is baked on its own.
+fn note_moved_from_hidden(n: &Node, made: &Node, doc: &Document, room: Option<Rect>, moved: &mut HashSet<NodeId>) {
+    // Most art has no hidden objects.
+    let mut hidden = false;
+    n.walk(&mut |c| hidden |= !c.visible);
+    if !hidden {
+        return;
+    }
+    let mut left = HashMap::new();
+    made.walk(&mut |c| {
+        left.insert(c.id, moving_effects(c));
+    });
+    MovedFromHidden { doc, room, left, moved }.look_in(n, false, None);
+}
+
+/// What [`note_moved_from_hidden`] looks for the containers with.
+struct MovedFromHidden<'a> {
+    doc: &'a Document,
+    room: Option<Rect>,
+    /// The objects in the baked tree, each with the number of its [`moving_effects`].
+    left: HashMap<NodeId, usize>,
+    /// The containers found.
+    moved: &'a mut HashSet<NodeId>,
+}
+
+impl MovedFromHidden<'_> {
+    /// `apart`: a hidden member here is without an effect that moved the other art, or is left out of a
+    /// definition. `cut`: the container that draws other art in place of `n`, a member of it.
+    fn look_in(&mut self, n: &Node, mut apart: bool, mut cut: Option<NodeId>) {
+        // The template layers in such a container have rules of their own.
+        if n.is_ruler_guide() || (cut.is_some() && n.is_template()) {
             return;
         }
         if !n.visible
-            && let Some(id) = cut.take()
-            && (moved || room.is_some_and(|r| !fits_definition(n, r)))
+            && let Some(container) = cut.take()
         {
-            out.insert(id);
+            if !self.left.contains_key(&n.id) {
+                if apart || self.room.is_some_and(|r| !fits_definition(n, r)) {
+                    self.moved.insert(container);
+                }
+                // It is baked on its own.
+                return;
+            }
+            // It is still in its place, where the hidden members that effects in it leave out are not put back.
+            apart = true;
         }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return };
-        moved |= moves_members(n) || (room.is_some() && (n.clips() || (cut.is_some() && n.extras().mask.is_some())));
-        if cut.is_none() && vectorcraft_effects::remakes_members(Some(doc), n) {
+        // The hidden copy of a group in the container has none of the group's effects.
+        let still = if cut.is_some() { 0 } else { self.left.get(&n.id).copied().unwrap_or(0) };
+        apart |= moving_effects(n) > still;
+        apart |= self.room.is_some() && (n.clips() || (cut.is_some() && n.extras().mask.is_some()));
+        if cut.is_none() && vectorcraft_effects::remakes_members(Some(self.doc), n) {
             cut = Some(n.id);
         }
-        children.iter().for_each(|c| walk(doc, c, moved, cut, room, out));
+        children.iter().for_each(|c| self.look_in(c, apart, cut));
     }
-    let mut out = HashSet::new();
-    doc.layers.iter().for_each(|n| walk(doc, n, false, None, None, &mut out));
-    doc.symbols.iter().for_each(|s| walk(doc, &s.art, false, None, Some(ANYWHERE), &mut out));
-    for p in &doc.patterns {
-        p.art.iter().for_each(|n| walk(doc, n, false, None, Some(p.tile), &mut out));
-    }
-    out
 }
 
 /// `n`, one of the hidden members that [`hidden_in`] gives, without those in `kept`, the ids that
@@ -1479,9 +1528,13 @@ fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost
 /// art it draws in place of its members ([`with_hidden_members`]). They are baked too, all of them
 /// together as the layers of a copy of the document, and then the hidden members left out of those, at
 /// most `rounds` rounds. Those nested deeper are kept as they are. `rooms`: for each layer that holds
-/// a symbol's or a pattern's art, the room for it ([`hidden_in`]); empty when none does.
-fn bake_keeping_hidden(doc: &Document, rooms: &[Option<Rect>], rounds: u32) -> Option<Document> {
+/// a symbol's or a pattern's art, the room for it ([`hidden_in`]); empty when none does. `moved` gets the
+/// containers that [`note_moved_from_hidden`] finds.
+fn bake_keeping_hidden(doc: &Document, rooms: &[Option<Rect>], rounds: u32, moved: &mut HashSet<NodeId>) -> Option<Document> {
     let mut baked = vectorcraft_effects::bake_document(doc)?;
+    for (i, (layer, made)) in doc.layers.iter().zip(&baked.layers).enumerate() {
+        note_moved_from_hidden(layer, made, &baked, rooms.get(i).copied().flatten(), moved);
+    }
     let mut lost = vec![];
     let mut lost_rooms = vec![];
     let mut held: Vec<HashMap<NodeId, HiddenMembers>> = vec![];
@@ -1500,7 +1553,7 @@ fn bake_keeping_hidden(doc: &Document, rooms: &[Option<Rect>], rounds: u32) -> O
         copy.layers = std::mem::take(&mut lost);
         let next = {
             let _reads = copy.use_prepared_placed_reads();
-            bake_keeping_hidden(&copy, &lost_rooms, rounds - 1)
+            bake_keeping_hidden(&copy, &lost_rooms, rounds - 1, moved)
         };
         lost = match next {
             // The copy keeps what baking adds to the document, and the ids it gave.
@@ -1574,17 +1627,19 @@ impl ExpandedLive {
 
 /// Bakes `n` as in [`bake_keeping_hidden`]. The document holds `n` as its sole layer while it is baked.
 /// `rounds` is the maximum number of additional rounds for baking the hidden members that it leaves out.
-fn bake_art_keeping_hidden(doc: &mut Document, n: &Arc<Node>, rounds: u32) -> Option<Arc<Node>> {
+/// `moved` gets the containers that [`note_moved_from_hidden`] finds.
+fn bake_art_keeping_hidden(doc: &mut Document, n: &Arc<Node>, rounds: u32, moved: &mut HashSet<NodeId>) -> Option<Arc<Node>> {
     let layers = std::mem::replace(&mut doc.layers, vec![n.clone()]);
     let baked = vectorcraft_effects::bake_art(doc, n);
     doc.layers = layers;
     let baked = baked?;
+    note_moved_from_hidden(n, &baked, doc, None, moved);
     let mut lost = vec![];
     let mut held = HashMap::new();
     hidden_members(n, doc, None, &mut lost, &mut held);
     if rounds > 0 && !lost.is_empty() {
         let group = Arc::new(Node::group(NodeId(0), lost.clone()));
-        if let Some(baked) = bake_art_keeping_hidden(doc, &group, rounds - 1)
+        if let Some(baked) = bake_art_keeping_hidden(doc, &group, rounds - 1, moved)
             && let Some(children) = baked.children()
             && children.len() == lost.len()
         {
@@ -1595,8 +1650,8 @@ fn bake_art_keeping_hidden(doc: &mut Document, n: &Arc<Node>, rounds: u32) -> Op
 }
 
 /// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
-fn baked_art(doc: &Document) -> Option<Document> {
-    let baked = bake_keeping_hidden(doc, &[], writer::MAX_NEST);
+fn baked_art(doc: &Document, moved: &mut HashSet<NodeId>) -> Option<Document> {
+    let baked = bake_keeping_hidden(doc, &[], writer::MAX_NEST, moved);
     let d = baked.as_ref().unwrap_or(doc);
     let needs = vectorcraft_effects::needs_bake;
     if !d.symbols.iter().any(|s| needs(&s.art)) && !d.patterns.iter().any(|p| p.art.iter().any(|a| needs(a))) {
@@ -1611,7 +1666,7 @@ fn baked_art(doc: &Document) -> Option<Document> {
     // The copy keeps what baking adds to the document (the images color adjustments make).
     let Some(mut out) = ({
         let _reads = art.use_prepared_placed_reads();
-        bake_keeping_hidden(&art, &rooms, writer::MAX_NEST)
+        bake_keeping_hidden(&art, &rooms, writer::MAX_NEST, moved)
     }) else {
         return baked;
     };
@@ -1638,7 +1693,7 @@ fn baked_art(doc: &Document) -> Option<Document> {
 /// [`writer::MAX_NEST`] rounds (the writer leaves masks nested deeper out). Baked art keeps its id,
 /// by which the writer finds the art as it was before baking ([`writer::styled_objects`]). `None`
 /// when no mask's art needs baking.
-fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
+fn baked_masks(doc: &Document, definitions: bool, moved: &mut HashSet<NodeId>) -> Option<Document> {
     let mut out: Option<Document> = None;
     // The masks' art baked so far, by id: it isn't baked again.
     let mut done = HashSet::new();
@@ -1660,7 +1715,7 @@ fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
         copy.layers = arts.iter().map(|a| Arc::new(Node::group(vectorcraft_doc::NodeId(0), vec![a.clone()]))).collect();
         let Some(mut next) = ({
             let _reads = copy.use_prepared_placed_reads();
-            bake_keeping_hidden(&copy, &rooms, writer::MAX_NEST)
+            bake_keeping_hidden(&copy, &rooms, writer::MAX_NEST, moved)
         }) else {
             break;
         };
@@ -1695,8 +1750,12 @@ fn baked_masks(doc: &Document, definitions: bool) -> Option<Document> {
 /// effects, which can move a linked mask, and that mask draws its art's effects even when no art
 /// style holds them. Returns the images that color adjustments make for the masks and `doc` doesn't
 /// hold, by key: a group's Pathfinder effect removes its members' masks from the baked document,
-/// which then lacks their images.
-fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut Arc<Node>>) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
+/// which then lacks their images. `moved` gets the containers that [`note_moved_from_hidden`] finds.
+fn bake_styled_masks<'a>(
+    doc: &Document,
+    styled: impl Iterator<Item = &'a mut Arc<Node>>,
+    moved: &mut HashSet<NodeId>,
+) -> BTreeMap<String, vectorcraft_doc::ImageBlob> {
     /// Adds to `out` the masks of `n` and of its members, each on an empty group in the place of
     /// its object. `seen` holds the objects looked at, and `arts` the masks' art: a group's member
     /// can be in `styled` itself too, and so can a mask's art.
@@ -1763,7 +1822,7 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut Ar
         copy.layers = round;
         // A mask in another's art was baked in it before, and is baked with the document again.
         vectorcraft_effects::bake_copies_again();
-        if let Some(new) = baked_masks(&copy, false) {
+        if let Some(new) = baked_masks(&copy, false, moved) {
             for (was, new) in copy.layers.iter().zip(&new.layers) {
                 if let (Some(was), Some(new)) = (was.extras().mask.as_ref(), new.extras().mask.as_ref()) {
                     baked.insert(Arc::as_ptr(&was.art), new.art.clone());

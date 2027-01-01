@@ -27,6 +27,11 @@ fn opts() -> AiEditingOptions {
     AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
 }
 
+/// [`super::baked`] without the containers that it notes.
+fn baked(doc: &Document) -> Option<Document> {
+    super::baked(doc, &mut HashSet::new())
+}
+
 /// The program written from `doc`, as text with its CR LF line ends read as LF.
 fn program(doc: &Document) -> String {
     String::from_utf8(export_ai_editing(doc, &opts()).unwrap().program).unwrap().replace("\r\n", "\n")
@@ -2959,7 +2964,7 @@ fn inline_graphics_keep_their_size_when_symbol_art_is_baked() {
     let live = Rect::new(0.0, 0.0, 10.0, 10.0);
     assert_eq!(doc.inline_art_bounds("Moved"), Some(live));
 
-    let baked = baked_art(&doc).unwrap();
+    let baked = baked_art(&doc, &mut HashSet::new()).unwrap();
     let moved = baked.symbol_art_bounds("Moved").unwrap();
     assert!((moved.x0 - 30.0).abs() < 1e-6, "{moved:?}");
     assert_eq!(baked.inline_art_bounds("Moved"), Some(live));
@@ -3063,7 +3068,7 @@ fn a_template_layer_keeps_only_the_original_nested_template_after_transform_copi
     art.children_mut().unwrap().push(Arc::new(outer));
     doc.layers = vec![Arc::new(art)];
 
-    let baked = baked_art(&doc).unwrap();
+    let baked = baked_art(&doc, &mut HashSet::new()).unwrap();
     assert_eq!(baked.node(notes_id).unwrap().children().unwrap()[0].id, child_id);
 
     let mut count = 0;
@@ -28539,6 +28544,103 @@ fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
     }
 }
 
+/// The warning about hidden members follows the art that is written, in which the effects and the fill of a
+/// layer leave out its template sublayers. An instance of a missing symbol keeps a 3D effect from the art of
+/// its layer on an ordinary sublayer, and not on a template sublayer, whose art alone gives the effect nothing
+/// to draw. Art on a template sublayer that loses an effect of its own gives the warning too.
+#[test]
+fn the_warning_about_hidden_members_follows_the_art_without_template_sublayers() {
+    use serde_json::json;
+    let cut = || vec![fx("pathfinder.trim", json!({})), fx("distort.transform", json!({"moveH": 40.0}))];
+    for (template, held, around, warns) in [
+        (true, "a missing symbol", "a 3D effect", true),
+        (false, "a missing symbol", "a 3D effect", false),
+        (true, "a square", "a 3D effect alone", false),
+        (true, "a cut group", "nothing", true),
+        (true, "a cut group", "a fill", true),
+        (true, "the members of a cut layer", "a fill", true),
+    ] {
+        let what = format!("{held} on a sublayer, a template: {template}, in a layer with {around}");
+        let (n, warnings, _) = read_one(|doc| {
+            let mut sublayer = layer_of(doc, "Sublayer", vec![]);
+            if let NodeKind::Layer { template: on, .. } = &mut sublayer.kind {
+                *on = template;
+            }
+            let member = match held {
+                "a missing symbol" => Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY }),
+                "a square" => square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK),
+                _ => {
+                    let g = stroked_with(doc, true, cut());
+                    with_hidden(doc, g, "Unseen", false)
+                }
+            };
+            if held == "the members of a cut layer" {
+                sublayer.appearance = member.appearance.clone();
+                *sublayer.children_mut().unwrap() = member.children().unwrap().clone();
+            } else {
+                sublayer.children_mut().unwrap().push(Arc::new(member));
+            }
+            let mut layer = layer_of(doc, "Art", vec![sublayer]);
+            if around != "a 3D effect alone" {
+                let below = square(doc, Rect::new(60.0, 10.0, 90.0, 40.0), Color::BLACK);
+                layer.children_mut().unwrap().insert(0, Arc::new(below));
+            }
+            match around {
+                "nothing" => {}
+                "a fill" => layer.appearance.set_fill(solid(Color::rgb(0.0, 0.0, 1.0))),
+                _ => {
+                    layer.appearance.effects.push(fx("threeD.extrude", json!({})));
+                    layer = with_hidden(doc, layer, "Unseen", false);
+                }
+            }
+            layer
+        });
+        assert_eq!(warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{what}: {warnings:?}");
+        assert_eq!(hidden_named([&n], "Unseen"), 1, "{what}");
+    }
+}
+
+/// A 3D effect past its limits stays on its group, whose hidden member stays in it and has the effect too. A
+/// Pathfinder effect past its limits leaves the hidden member among the others, which a Transform effect then
+/// moves together. Neither gives the warning. A hidden group that stays in its place does when a Pathfinder
+/// effect in it leaves out a hidden member of its own.
+#[test]
+fn a_hidden_member_that_an_effect_past_its_limits_leaves_in_its_group_is_not_warned_about() {
+    use serde_json::json;
+    let extrude = || vec![fx("threeD.extrude", json!({}))];
+    let trim = || fx("pathfinder.trim", json!({}));
+    let cut = || vec![trim(), fx("distort.transform", json!({"moveH": 40.0}))];
+    for (effects, corners, hidden_group, warns) in [
+        (extrude(), 4, false, true),
+        (extrude(), 70_000, false, false),
+        (extrude(), 70_000, true, true),
+        (cut(), 4, false, true),
+        (cut(), 70_000, false, false),
+    ] {
+        let what = format!("{effects:?}, {corners} corners, in a hidden group: {hidden_group}");
+        let mut doc = Document::new(200.0, 100.0);
+        let corner = |i: usize| {
+            let (s, c) = (i as f64 * std::f64::consts::TAU / corners as f64).sin_cos();
+            craft_geom::Point::new(100.0 + 10_000.0 * c, 50.0 + 10_000.0 * s)
+        };
+        let outline = craft_geom::SubPath::polyline(&(0..corners).map(corner).collect::<Vec<_>>(), true);
+        let shown = Node::path(doc.alloc_id(), PathData::single(outline), Appearance::basic(black_fill(), Paint::None, 0.0));
+        let mut g = group(&mut doc, vec![shown], false);
+        g.appearance = Appearance { effects, ..Appearance::default() }.into();
+        if hidden_group {
+            let mut inner = stroked_with(&mut doc, true, vec![trim()]);
+            inner.visible = false;
+            inner = with_hidden(&mut doc, inner, "Unseen", false);
+            g.children_mut().unwrap().push(Arc::new(inner));
+        } else {
+            g = with_hidden(&mut doc, g, "Unseen", false);
+        }
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{what}: {:?}", out.warnings);
+    }
+}
+
 /// A live Pathfinder effect's group keeps its hidden member in its place, and the group's drawn look
 /// leaves it out. A Trap, which keeps the group's members, keeps the hidden one once, and so it does
 /// with a shadow, whose drawn look leaves it out too.
@@ -28637,7 +28739,7 @@ fn a_symbol_keeps_only_plain_hidden_members_of_a_pathfinder_group() {
         doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
         let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::scale(0.5) });
         put(&mut doc, placed);
-        let baked = super::baked(&doc).unwrap();
+        let baked = baked(&doc).unwrap();
         let art = |name: &str| hidden_named(baked.symbols.iter().filter(|s| s.name == "S").map(|s| &s.art), name);
         assert_eq!((art("Unseen"), art("Label")), (1, 0), "{plain}");
         let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -28669,7 +28771,7 @@ fn baking_past_the_pathfinder_budget_keeps_each_hidden_member_once() {
         outer.appearance = Appearance { effects: vec![trim()], ..Appearance::default() }.into();
         let outer = with_hidden(&mut doc, outer, "Beside", own_first);
         put(&mut doc, outer);
-        let out = super::baked(&doc).unwrap();
+        let out = baked(&doc).unwrap();
         assert_eq!(hidden_named(&out.layers, "Beside"), 1, "{own_first}");
         assert_eq!(hidden_named(&out.layers, "Inside"), 1, "{own_first}");
     }
@@ -28709,7 +28811,7 @@ fn baking_keeps_hidden_members_wherever_a_pathfinder_effect_is() {
         doc.patterns.push(def);
     }
 
-    let out = super::baked(&doc).unwrap();
+    let out = baked(&doc).unwrap();
     for name in ["With marks", "In a shape", "In a layer"] {
         assert_eq!(hidden_named(&out.layers, name), 1, "{name}");
     }
@@ -28743,7 +28845,7 @@ fn baking_keeps_a_hidden_member_beside_copies_that_carry_crop_marks() {
     let cut = with_hidden(&mut doc, cut, "Unseen", false);
     let id = cut.id;
     put(&mut doc, cut);
-    let out = super::baked(&doc).unwrap();
+    let out = baked(&doc).unwrap();
     assert_eq!(hidden_named(&out.layers, "Unseen"), 1);
     let group = out.layers[0].children().unwrap().iter().find(|n| n.id == id).unwrap();
     let hidden = group.children().unwrap().iter().filter(|c| !c.visible).count();

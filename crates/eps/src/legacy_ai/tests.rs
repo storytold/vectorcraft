@@ -6628,6 +6628,46 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
     }
 }
 
+/// What the effects of a group in a blurred one draw where its members have no paint counts as shown: a hidden
+/// object after the group goes over the image. One in the group stays under its Crop Marks and over its white
+/// background. An effect that draws nothing there, and a background of a group without members, leave it under.
+#[test]
+fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
+    let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
+    let white = || effect("rasterize", serde_json::json!({"background": "white"}));
+    for (drawing, member, in_group, over) in [
+        (marks(true), true, false, true),
+        (marks(true), true, true, false),
+        (marks(false), true, false, false),
+        (white(), true, false, true),
+        (white(), true, true, true),
+        (white(), false, false, false),
+        (effect("stylize.dropShadow", serde_json::json!({})), true, false, false),
+    ] {
+        let what = format!("{drawing:?}, a member: {member}, hidden in the group: {in_group}");
+        let mut doc = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let (mut inside, mut beside) = (vec![], vec![]);
+        if member {
+            inside.push(Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None)));
+        }
+        let mut off = shape(&mut doc, square, red(), Paint::None);
+        off.visible = false;
+        (if in_group { &mut inside } else { &mut beside }).push(Arc::new(off));
+        let mut dressed = Node::group(doc.alloc_id(), inside);
+        dressed.appearance.effects.push(drawing);
+        beside.insert(0, Arc::new(dressed));
+        let mut group = Node::group(doc.alloc_id(), beside);
+        group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
+        let id = doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+        let holder = &doc.layers[0].children().unwrap()[0];
+        let image = holder.children().unwrap().iter().position(|c| c.id == id);
+        assert_eq!(image, Some(usize::from(!over)), "{what}");
+    }
+}
+
 /// One limit holds for all that a file looks at to find what its blurred groups show. What is past it counts as
 /// shown, so a hidden object after it goes over the image.
 #[test]

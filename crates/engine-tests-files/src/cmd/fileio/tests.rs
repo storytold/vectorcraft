@@ -2161,7 +2161,12 @@ fn vector_files_hold_the_outlines_of_compound_paths_whose_paths_have_effects() {
         s.execute("effect.apply", &json!({"effect": effect, "ids": [squares[1]]})).unwrap();
         for name in ["t.svg", "t.pdf", "t.eps", "t.ai", "t.dxf", "t.emf", "t.wmf", "t.plt"] {
             let format = format_for_name(name).unwrap().id;
-            let options = if format == "ai" { json!({"format": format, "aiVersion": "7"}) } else { json!({"format": format}) };
+            let options = match format {
+                "ai" => json!({"format": format, "aiVersion": "7"}),
+                // With the native document in it, the file would open as that and not as what its page draws.
+                "pdf" => json!({"format": format, "preserveEditing": false}),
+                _ => json!({"format": format}),
+            };
             let r = s.execute("document.export", &options).unwrap();
             let bytes = r["text"].as_str().map_or_else(|| b64(&r), |text| text.as_bytes().to_vec());
             let read = if matches!(format, "eps" | "ai") {

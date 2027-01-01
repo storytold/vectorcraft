@@ -1920,15 +1920,27 @@ impl Shows<'_, '_> {
             && art_children(n).any(|c| gives_shape(c))
             && rows.iter().any(|row| vectorcraft_effects::item_draws(self.doc, n, row, self.left, &mut |_, _, _| None))
     }
+
+    /// Do the effects of layer or group `n` draw a background under what it holds, also where that draws
+    /// nothing, as a white Rasterize does?
+    fn draws_background(&self, n: &Node) -> bool {
+        vectorcraft_effects::paints_without_input(&n.appearance.effects) && n.geometric_bounds_with(self.boxes).is_some()
+    }
+
+    /// Does layer or group `n`, in which nothing else is shown, draw Crop Marks around what it holds?
+    fn draws_marks(&mut self, n: &Node) -> bool {
+        vectorcraft_effects::has_crop_marks(n) && self.takes_in(n, false)
+    }
 }
 
 /// Keep the hidden objects in each layer or group in `n` that draws other art in place of its members
-/// ([`Applied::remakes`]) as hidden art beside it: below it those before its first shown object, and above
-/// it the others. Those above it also go above its fills and strokes. They keep their own effects, without
-/// those of the objects around them. A hidden unpainted rectangle takes the place of each in the operation,
-/// whose effects can be measured by all of its objects. `templates` as in [`clear_templates`]: an object
-/// that is one of them has a holder that is one then. Before an expansion of `applied`, a container with
-/// another template layer in it keeps its structure, and its template layers are prepared separately.
+/// ([`Applied::remakes`]) as hidden art beside it: below it those before the first thing it shows
+/// ([`split_hidden`]), and above it the others. Those above it also go above its fills and strokes. They keep
+/// their own effects, without those of the objects around them. A hidden unpainted rectangle takes the place
+/// of each in the operation, whose effects can be measured by all of its objects. `templates` as in
+/// [`clear_templates`]: an object that is one of them has a holder that is one then. Before an expansion of
+/// `applied`, a container with another template layer in it keeps its structure, and its template layers are
+/// prepared separately.
 /// Returns whether hidden art is lost, in live objects included, whose own art stays as it is
 /// ([`replaces_hidden_members`]).
 fn keep_hidden(
@@ -2081,9 +2093,10 @@ fn gives_shape(n: &Node) -> bool {
 /// Collect the hidden objects in layer or group `n` in `below` until an object that the art in place of them
 /// takes in ([`Shows::takes_in`]) is `shown`, and in `above` after it. A clipping path counts when it paints,
 /// as without paint it has no place in the paint order. So do the fills and strokes of a layer or group, which
-/// paint the shapes of its members, unpainted ones too, below its contents or above them. A Pathfinder
-/// operation (`cuts`) takes those shapes themselves. Returns whether hidden art is lost. That in live objects
-/// always is, as it stays in them.
+/// paint the shapes of its members, unpainted ones too, below its contents or above them, and what its effects
+/// draw without paint: a background below its contents, and Crop Marks above them. A Pathfinder operation
+/// (`cuts`) takes the shapes themselves. Returns whether hidden art is lost. That in live objects always is, as
+/// it stays in them.
 fn split_hidden(
     shows: &mut Shows<'_, '_>,
     n: &Node,
@@ -2099,6 +2112,7 @@ fn split_hidden(
     let mut lost = false;
     let clip = n.clipping_path().filter(|c| c.opacity > 0.0).map(|c| vectorcraft_effects::shown_clip_paint(c));
     let (under, over) = n.appearance.split_contents();
+    *shown = *shown || (!cuts && shows.draws_background(n));
     *shown = *shown || clip.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some()) || (!cuts && shows.paints(n, under));
     for c in art_children(n) {
         if is_hidden_art(c) {
@@ -2115,7 +2129,7 @@ fn split_hidden(
             }
         }
     }
-    *shown = *shown || clip.is_some_and(|p| p.stroke.is_some()) || (!cuts && shows.paints(n, over));
+    *shown = *shown || clip.is_some_and(|p| p.stroke.is_some()) || (!cuts && (shows.paints(n, over) || shows.draws_marks(n)));
     lost
 }
 

@@ -4794,11 +4794,12 @@ its color with its white pixels clear),
 effect draws other art in place of its members (Pathfinder, 3D, Vector Halftone, or a raster effect that makes it an
 image, such as a blur) are written the same way, without that effect, also in a symbol's art. The file leaves out
 those that such an effect removes in a blend, repeat or other live object, in a symbol instance that an effect on it
-or around it expands or replaces, and beside a template sublayer in such a group or layer, with a warning. A layer's
-or group's own fills, strokes and effects are written without the art of the template sublayers inside it, and that
-art is written on its own. The effects of a symbol instance are written without the template sublayers of its symbol,
-which are left out there. A layer stays a layer when its own effects are expanded: Crop Marks become a group above its
-art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending mode or an opacity
+or around it expands or replaces, in a clipping group whose clipping path has no outline to copy (painted type without
+characters that has an effect, for example), and beside a template sublayer in such a group or layer, with a warning.
+A layer's or group's own fills, strokes and effects are written without the art of the template sublayers inside it,
+and that art is written on its own. The effects of a symbol instance are written without the template sublayers of
+its symbol, which are left out there. A layer stays a layer when its own effects are expanded: Crop Marks become a
+group above its art, outside its clipping. The format has no layer transparency, so a layer with opacity, a blending mode or an opacity
 mask is written opaque, with a warning. A layer at 0% opacity is written without its art, and neither it nor a
 transparent layer without art to write gives that warning. The fills, strokes and effects in a symbol's art are
 expanded for each of its instances, those in nested symbols too.

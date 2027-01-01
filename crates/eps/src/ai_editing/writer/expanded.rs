@@ -668,7 +668,8 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// `art` baked with live and mounted symbols, keeping hidden members.
+    /// `art` baked with live and mounted symbols, keeping hidden members. The containers whose hidden members
+    /// are without the effects of the others then are added to [`Self::hidden_moved`].
     /// Returns `None` when baking doesn't change the art. If baking leaves out copies at the anchor
     /// limit, the whole room counts as made and the writer warns. Blend steps that were made and then
     /// dropped for the copies in their keys count as made too ([`BakedCopies::steps_refused`]). It warns too
@@ -679,10 +680,15 @@ impl<'a> Writer<'a> {
         let doc = self.scratch_doc();
         let group = Arc::new(Node::group(NodeId(0), vec![art.clone()]));
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
-        let bake = || with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST));
-        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
+        let bake = || {
+            let mut moved = HashSet::new();
+            let art = with_copied_anchor_limit(room, || bake_art_keeping_hidden(doc, &group, MAX_NEST, &mut moved));
+            (art, moved)
+        };
+        let (((baked, copies), moved), incomplete) = noting_incomplete_effects_as_drawn(bake);
         std::mem::swap(&mut doc.symbols, &mut live_symbols);
         self.live_symbols = Some(live_symbols);
+        self.hidden_moved.extend(moved);
         if incomplete {
             self.warn(INCOMPLETE_EFFECTS);
         }
@@ -1162,7 +1168,8 @@ mod tests {
     }
 
     /// The hidden member that a Pathfinder or 3D effect or a Vector Halftone leaves out of the art it makes is
-    /// kept beside it in an instance's art baked where it is placed.
+    /// kept beside it in an instance's art baked where it is placed. Its group is noted for the warning when the
+    /// effect reshapes the other members.
     #[test]
     fn a_hidden_member_of_a_group_drawn_as_other_art_stays_in_an_instances_baked_art() {
         use vectorcraft_effects::addons::halftone;
@@ -1179,7 +1186,9 @@ mod tests {
             hidden.visible = false;
             Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(hidden));
             let art = (*doc.symbols[0].art).clone();
-            let baked = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0)).baked_where_placed(art, true);
+            let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+            let baked = w.baked_where_placed(art, true);
+            assert_eq!(w.hidden_moved.contains(&doc.symbols[0].art.id), effect != "pathfinder.add", "{effect}");
             assert!(!vectorcraft_effects::needs_bake(&baked), "{effect}: {baked:?}");
             let mut unseen = vec![];
             baked.walk(&mut |n| {
