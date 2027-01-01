@@ -9309,7 +9309,9 @@ waitingLimit: 64}`. `script.palette.event {palette, event, control?, value?}` gi
 `change` or a `close`, with `control` and `value` as in a `window` answer's step (`control` can also be a control's
 index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the handler's report is later in
 `ui.inspect`'s `scriptReport`. While the app reads the installed fonts for the first time and an open document has
-type, the events wait in line, so a handler reads that type laid out in them. When a waiting event's run cannot
+type, the events of a click or a change in the window wait in line, so a handler reads that type laid out in them. A
+`script.palette.event` request waits for the fonts before its event joins that line, like other requests. If it times
+out first, it ends with an error and the palette is not given the event. When a waiting event's run cannot
 begin in the app, the status bar shows the error, and the events still in line wait until the next input in the
 window, another `script.palette.event`, or a change to a document's unsaved state, drag or undo group, to the active document, or to the `recoveryFolder` or `recoveryOffForComplex` preference. With nobody to ask, it runs the waiting events in order and returns the report of
 the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event

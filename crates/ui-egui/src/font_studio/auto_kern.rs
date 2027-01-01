@@ -162,9 +162,10 @@ fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, result: Result<A
     }
 }
 
-/// Whether `state` still has the drawing that the job reads. [`vectorcraft_engine::DocState::same_content`]
-/// treats laying type out in other fonts and updating dates on save as unchanged. Kerning reads only paths.
-/// Type on a glyph artboard causes an error or leaves the glyph out, regardless of its layout.
+/// Whether `state` still has the drawing that the job reads. [`vectorcraft_engine::DocState::same_content`] treats
+/// laying type out in other fonts and updating dates on save as unchanged. The job kerns the paths on the glyph
+/// artboards, which neither changes. Type that a new layout moves onto one of them leaves its kerning as it is, and the
+/// export of the font reports it, like any type there.
 fn same_drawing(state: &vectorcraft_engine::DocState, running: &Running) -> bool {
     state.revision == running.revision || state.same_content(&running.doc)
 }

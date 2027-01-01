@@ -19,12 +19,13 @@ pub enum Ready {
     Never,
 }
 
-/// A run of `plugin.run` that starts once [`Session::try_finish_fonts`] has laid its document out. The
-/// plug-in is then given the requested objects or scope in the new layout ([`WaitingRun::prepare`]).
+/// A filter run that starts once [`Session::try_finish_fonts`] has laid its document out. The plug-in
+/// is then given the requested objects or scope in the new layout ([`WaitingRun::prepare`]).
 pub struct WaitingRun {
     /// The run as last prepared, with the files that a person picked for it.
     run: FilterRun,
-    /// The params it was asked for with.
+    /// The command it was asked for with, and its params.
+    command: String,
     params: Value,
     /// The objects it was asked for that the document had: those that `ids` names, or else the
     /// selected ones.
@@ -41,12 +42,18 @@ fn asked_on(st: &DocState) -> (u64, u64) {
 impl WaitingRun {
     /// Prepares the run that `plugin.run`'s params `params` ask for on the active document.
     pub fn new(s: &Session, params: Value) -> Result<WaitingRun> {
-        let run = FilterRun::prepare(s, &params)?;
+        WaitingRun::new_for(s, "plugin.run", params)
+    }
+
+    /// Prepares the run that the params `params` of command `c` (`plugin.run`, or a plug-in command) ask
+    /// for on the active document.
+    pub fn new_for(s: &Session, c: &str, params: Value) -> Result<WaitingRun> {
+        let run = FilterRun::prepare_for(s, c, &params)?;
         let st = s.doc()?;
-        let mut asked = ids_param(&params, "ids", "plugin.run")?.unwrap_or_else(|| st.selection.objects.clone());
+        let mut asked = ids_param(&params, "ids", c)?.unwrap_or_else(|| st.selection.objects.clone());
         // An ID that names nothing now could name an object added when type is laid out.
         asked.retain(|id| st.doc.node(*id).is_some());
-        Ok(WaitingRun { run, params, asked, document: asked_on(st) })
+        Ok(WaitingRun { run, command: c.into(), params, asked, document: asked_on(st) })
     }
 
     /// The run as last prepared.
@@ -88,7 +95,7 @@ impl WaitingRun {
             params["ids"] = json!(self.asked.iter().map(|id| id.0).collect::<Vec<_>>());
         }
         self.run.hand_files(s);
-        let run = FilterRun::prepare(s, &params);
+        let run = FilterRun::prepare_for(s, &self.command, &params);
         s.clear_plugin_files();
         self.run = run?;
         Ok(Ready::Now)

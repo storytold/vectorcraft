@@ -1582,7 +1582,7 @@ fn a_script_reads_the_selected_word_after_it_flows_to_the_next_frame() {
 fn install_type_filter(s: &mut Session, id: &str, scope: &str) {
     use vectorcraft_plugins::wat as tpl;
     let manifest = format!(
-        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"{scope}"}}"#
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":7,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"{scope}"}}"#
     );
     let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
     s.allow_plugin_grants_from_requests();

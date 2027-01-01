@@ -425,15 +425,18 @@ fn start_in_worker(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value,
     vectorcraft_plugins::safe_mode::check().map_err(|e| e.to_string())?;
     // Bad parameters fail first; then the edit in progress is its own undo step, so the run applies
     // as one of its own, given the document with that edit.
-    let run = FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?;
-    let settled = app.session.settle_for_plugin_run().map_err(|e| e.to_string())?;
-    app.session.finish_fonts().map_err(|e| e.to_string())?;
-    let run = match settled || !run.current(&app.session) {
-        true => FilterRun::prepare_for(&app.session, c, &p).map_err(|e| e.to_string())?,
-        false => run,
-    };
+    let mut waiting = WaitingRun::new_for(&app.session, c, p.clone()).map_err(|e| e.to_string())?;
+    if app.session.settle_for_plugin_run().map_err(|e| e.to_string())? || !waiting.current(&app.session) {
+        waiting = WaitingRun::new_for(&app.session, c, p.clone()).map_err(|e| e.to_string())?;
+    }
+    // Type whose layout a tool holds is given as it is drawn now.
+    let ready = waiting.prepare(&mut app.session).map_err(|e| e.to_string())?;
+    let (who, params) = named(c, waiting.run(), p);
+    if ready == Ready::Never {
+        return Err(document_or_plugin_changed(&who));
+    }
+    let run = waiting.into_run();
     let calls = run.calls();
-    let (who, params) = named(c, &run, p);
     let (job, run) = match calls {
         true => (FilterRun::begin_calls(&mut app.session, c, &params).map_err(|e| e.to_string())?, None),
         false => (run.job(), Some(run)),

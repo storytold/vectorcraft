@@ -6,6 +6,8 @@ on as they are laid out, and its output applies. An edit, another selection or C
 no type, no placed documents that can hold type, and no font names still to look up, the filter starts at once and the
 document keeps its revision when fonts change.
 
+In the browser, a filter starts at once on the objects it was started on, as the current fonts lay them out.
+
 The events of script palettes wait in line until the fonts are read when an open document has type, so their handlers read
 the final bounds of that type.
 
