@@ -196,6 +196,17 @@ impl Drop for OneBrushLimit {
     }
 }
 
+/// Count an effect left incomplete in `art`, what [`outlined_stroke`] made of a brushed stroke, for the
+/// warnings of an export when `shows` says that the output shows the stroke. On a print plate the effects
+/// were applied and counted as the art was made. An evaluation that requires whole effects fails instead.
+pub(crate) fn note_incomplete_brush_art(d: &Document, art: &Node, shows: impl FnOnce() -> bool) {
+    if d.brush_plate.is_some() || vectorcraft_render::effects::requires_whole_effects() {
+        return;
+    }
+    let baker = BRUSH_EFFECTS.with_borrow(Clone::clone).unwrap_or_default();
+    baker.note_incomplete(d, art, shows);
+}
+
 thread_local! {
     /// The brushes of placed files read while [`KeptBrushes`] is alive on this thread.
     static FILE_BRUSHES: RefCell<Option<FileBrushes>> = const { RefCell::new(None) };

@@ -131,6 +131,15 @@ impl BrushArtBaker {
         })
     }
 
+    /// Count a stroke whose brush art `art` has an effect left incomplete in [`crate::incomplete_brush_art`],
+    /// for a caller that takes the art apart and doesn't [`Self::bake`] it. It counts only when `shows` says
+    /// that the output shows the stroke. This takes nothing from the limits.
+    pub fn note_incomplete(&self, doc: &Document, art: &Node, shows: impl FnOnce() -> bool) {
+        if may_need_baking(art) && crate::geometry::probe_incomplete_effects(|| drop(self.measure(doc, vec![art.clone()]))) && shows() {
+            crate::geometry::note_incomplete_brush_art();
+        }
+    }
+
     /// The box of what the brush of `stroke` draws along `path` ([`BrushLookup::box_along`]), with the live
     /// effects in its art and the room of the raster effects among them. The pieces come off `left`.
     pub fn box_along(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Rect> {
