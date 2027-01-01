@@ -778,7 +778,7 @@ fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale):
         rich_black,
         ..Default::default()
     };
-    vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts)
+    vectorcraft_render::Renderer::for_pictures().render_region_with(doc, region, scale, &opts)
 }
 
 /// One entry of a palette format's colour table.
@@ -1289,6 +1289,8 @@ pub struct WebFile {
     pub whole: bool,
     pub name: String,
     pub bytes: Vec<u8>,
+    /// The written format id, or `"background"` for bytes copied without checking their format.
+    format: &'static str,
 }
 
 /// The files of an export ([`export_files`]).
@@ -1309,14 +1311,15 @@ pub struct WebFiles {
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image and
 /// a copied background file in `images/`). [`WebSettings::output_settings`] gives the image names
 /// (`when` is the date and time their patterns write) and the folder. The page comes first. Without a page, slices
-/// that are all No Image or HTML Text are an error.
+/// that are all No Image or HTML Text are an error. `name` is the document's name in those patterns
+/// and in the names of unnamed slices ([`crate::DocState::title_file_stem`]).
 /// `rich_black` is [`render`]'s.
 pub fn export_files(
     doc: &Document,
     selected: &[NodeId],
     s: &WebSettings,
     rich_black: bool,
-    stem: &str,
+    (name, stem): (&str, &str),
     when: [i64; 6],
 ) -> std::result::Result<WebFiles, String> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
@@ -1330,14 +1333,15 @@ pub fn export_files(
     let r = render(doc, s, rich_black)?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
-    let mut names = Names::new(doc, s, when);
+    let mut names = Names::new(name, s, when);
     let mut images = vec![];
     let mut written = vec![];
     // (cell, image file name) for the page.
     let mut placed: Vec<(Option<&Cell>, Option<String>)> = vec![];
+    let format = s.format.ext();
     if cells.is_empty() {
         let name = if html { names.image(stem) } else { format!("{stem}.{}", s.format.ext()) };
-        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
+        images.push(WebFile { whole: true, name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes, format });
         written.push(r.region);
         placed.push((None, Some(name)));
     } else {
@@ -1352,7 +1356,7 @@ pub fn export_files(
             }
             let name = names.slice(doc, c);
             let [x0, y0, x1, y1] = c.px;
-            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes, format });
             written.push(c.area.rect.intersect(r.region));
             placed.push((Some(c), Some(name)));
         }
@@ -1366,11 +1370,11 @@ pub fn export_files(
     if html {
         let copied = background.map(|(name, bytes)| {
             let name = names.background(&name);
-            images.push(WebFile { whole: false, name: name.clone(), bytes });
+            images.push(WebFile { whole: false, name: name.clone(), bytes, format: "background" });
             name
         });
-        let page = Page { stem, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
-        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings) });
+        let page = Page { stem, document: name, size: (r.width, r.height), placed: &placed, background: copied.as_deref() };
+        files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s, &mut warnings), format: "html" });
     }
     files.extend(images);
     Ok(WebFiles { files, size: (r.width, r.height), drawn: (r.region, r.scale), shown: written, warnings })
@@ -1380,7 +1384,10 @@ pub fn export_files(
 
 /// Encoded output retained by a caller that checks replacement consent at commit time.
 pub struct WebExportFiles {
-    pub files: Vec<(String, Vec<u8>)>,
+    /// Each output path, its bytes and its written format id. Unchecked background bytes use
+    /// `"background"`, which is outside the format registry.
+    pub files: Vec<(String, Vec<u8>, &'static str)>,
+    /// The reply of `document.exportForWeb` once `files` are written.
     pub reply: Value,
 }
 
@@ -1435,10 +1442,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
+    let name = st.title_file_stem();
     let stem = match path {
         Some(p) => super::fileio::file_stem(p),
         // Without a path the files are named after the title, following Windows' file-naming rules.
-        None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
+        None => super::fileio::safe_file_name(&name),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
     // Siblings keep the path's own separators.
@@ -1450,7 +1458,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let contours = super::rasterfx::contour_counts();
     let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
-        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
+        render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, (&name, &stem), when)).map_err(|e| bad(C, e))?;
     warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
@@ -1469,7 +1477,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(slot) = &mut s.web_hand_off {
         let reply = json!({"path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings});
-        *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes)).collect(), reply });
+        *slot = Some(WebExportFiles { files: files.into_iter().zip(targets).map(|(f, path)| (path, f.bytes, f.format)).collect(), reply });
         return Ok(Value::Null);
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
@@ -1478,14 +1486,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(super::fileio::replaces_reply(&replaced));
     }
     let lossy = super::fileio::lossy_source(s.doc()?, p);
-    if let Some(source) = &lossy {
-        super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
-    }
+    let source_for = |f: &WebFile| lossy.clone().map(|source| source.writing(Some(f.format)));
+    files.iter().zip(&targets).try_for_each(|(f, target)| {
+        source_for(f).map_or(Ok(()), |source| super::fileio::check_files_not_lossy_overwrite(&source, [target.as_str()], C))
+    })?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
-        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
+        let source = source_for(f);
+        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), source.as_ref().map(|source| (source, C)))? {
             return Ok(super::fileio::replaces_reply(&[target]));
         }
         written.push(target);
@@ -1762,7 +1772,7 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     });
     match path {
         Some(path) => {
-            super::fileio::write_file(&path, &bytes)?;
+            super::fileio::write_data_file(s, &path, &bytes, P)?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),

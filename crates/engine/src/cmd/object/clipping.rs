@@ -84,7 +84,8 @@ struct Changes {
 /// - One whose clipping path the edit deleted, or moved out (into another layer or group, or into
 ///   a group or another object made of it and art inside the clip), is released as Release Clipping Mask releases it
 ///   ([`release_clip`]), so no other member becomes its clipping path. The clipping path the edit
-///   moved loses the mark, unless it is the clipping path of the clip it went into.
+///   moved loses the mark, unless it is the clipping path of the clip it went into (Group makes one of the
+///   clipping path and all the art it clips).
 /// - When a conversion explicitly records the identity of the art it made of the clipping path
 ///   (such as type's outlines), that art is the clipping path. When it made members of the
 ///   clipping path's parts (a compound path released), the explicitly recorded bottom one is. When it

@@ -2017,6 +2017,63 @@ fn a_live_effect_in_a_tile_is_written_as_it_draws() {
     assert!(emf(&live) == emf(&plain), "the tiles hold the zigzag");
 }
 
+/// The live effect in the art of each kind of brush with art is written in EMF, WMF and PICT as what it
+/// draws in each copy the brush makes: as in the document that holds those copies as objects.
+#[test]
+fn a_live_effect_in_a_brush_is_written_as_it_draws() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+    let kinds = |effect: &str| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: Default::default(), visible: true });
+        let none = Colorization::None;
+        [
+            BrushKind::Scatter(Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), colorization: none, ..Default::default() }),
+            BrushKind::Pattern(PatternBrush { side: art, scale: 50.0, colorization: none, ..Default::default() }),
+        ]
+    };
+    let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
+    let mut line = path(craft_geom::PathData::from_bezpath(&bez), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
+    let cases = ["distort.zigZag", "path.offsetPath"].into_iter().flat_map(|effect| kinds(effect).map(|kind| (effect, kind)));
+    for (effect, brush) in cases.map(|(effect, kind)| (effect, Brush { name: "Zig".into(), kind })) {
+        let label = format!("{effect} in a {}", brush.kind.label());
+        let pieces = vectorcraft_brush::stroke_pieces(&Document::new(100.0, 100.0), &brush, &bez, line.appearance.stroke().unwrap());
+        assert!(!pieces.is_empty(), "{label}");
+        let mut live = doc_with(100.0, 100.0, vec![line.clone()]);
+        vectorcraft_brush::store(&mut live, &[brush]);
+        let plain = doc_with(100.0, 100.0, pieces);
+        for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+            let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+            assert!(bytes(&live) == bytes(&plain), "{label} brush in {kind:?}");
+        }
+    }
+}
+
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+    let params = r#"{"offset": 70}"#.parse().unwrap();
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+    let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let along = shapes::line(Point::new(-60.0, 20.0), Point::new(-60.0, 80.0));
+    let mut line = path(along.clone(), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let none = Document::new(100.0, 100.0);
+    let pieces = vectorcraft_brush::stroke_pieces(&none, &brush, &along.to_bezpath(), line.appearance.stroke().unwrap());
+    let mut live = doc_with(100.0, 100.0, vec![line]);
+    vectorcraft_brush::store(&mut live, &[brush]);
+    let plain = doc_with(100.0, 100.0, pieces);
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+        assert!(bytes(&live) == bytes(&plain), "{kind:?}");
+        assert!(bytes(&live) != bytes(&none), "{kind:?} holds the art");
+    }
+}
+
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
 /// and a gradient-filled one, and every second one an instance of a symbol whose art has a Zig
 /// Zag too; `boards` regions, one over each square.
@@ -2524,6 +2581,30 @@ fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
     }
 }
 
+/// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+#[test]
+fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let warned = |copies: usize| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), red(), Paint::None, 0.0);
+        let params = format!(r#"{{"moveH": 0.1, "copies": {copies}}}"#).parse().unwrap();
+        art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        let mut line = path(shapes::line(Point::new(2.0, 5.0), Point::new(7.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+        let xf = Affine::IDENTITY;
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), Paint::Pattern { pattern: "tile".into(), xf }, Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line)]) };
+        // Room in each tile for a few squares of one object and four points, not for fifty.
+        let room = def.offsets_placed(xf, page).len() * 60;
+        d.patterns.push(def);
+        let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(room).run();
+        warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    assert_eq!([0, 50].map(warned), [false, true]);
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
@@ -2563,6 +2644,31 @@ fn fills(ops: &[crate::scene::Op]) -> Vec<(&craft_geom::BezPath, [u8; 3])> {
 
 fn clips(ops: &[crate::scene::Op]) -> usize {
     ops.iter().filter(|op| matches!(op, crate::scene::Op::Clip { .. })).count()
+}
+
+/// Brush art that leaves its tile, by its live effects or by its size, lies on the tiles written before it, so
+/// those tiles aren't merged. Brush art that stays in its tile is one shape for each part.
+#[test]
+fn pattern_tiles_with_brush_art_past_them_are_not_merged() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (size, moved, merged) in [(1.0, 0, true), (1.0, -10, false), (14.0, 0, false)] {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, size, size)), red(), Paint::None, 0.0);
+        if moved != 0 {
+            let params = format!(r#"{{"moveH": {moved}}}"#).parse().unwrap();
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        }
+        let mut line = path(shapes::line(Point::new(3.0, 5.0), Point::new(6.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let over = path(shapes::rectangle(Rect::new(4.0, 4.0, 6.0, 6.0)), blue(), Paint::None, 0.0);
+        let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let mut d = doc_with(40.0, 40.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line), Arc::new(over)]) });
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let blues = fills(&ops).iter().filter(|(_, rgb)| *rgb == [0, 0, 255]).count();
+        assert_eq!(blues == 1, merged, "{size} pt stamps moved by {moved}: {blues} blue shapes, {warnings:?}");
+        assert!(fills(&ops).iter().any(|(_, rgb)| *rgb == [255, 0, 0]), "the stamps are drawn");
+    }
 }
 
 /// #3911: a pattern whose tiles stay apart is written as one shape for each part of its tile,

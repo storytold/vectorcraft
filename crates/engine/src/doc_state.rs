@@ -236,6 +236,10 @@ pub struct DocState {
     /// value or when a transform updates the live value without a history edit. `None` uses the
     /// live value ([`crate::history::TransformAgain::at`]).
     pub(crate) history_transform_again: Option<TransformAgain>,
+    /// What Transform Again repeats as a later step of the running batch, or of the next batch of the same action:
+    /// the last transform its steps made. `None` until a step transforms something. The next batch that
+    /// starts on its own clears it.
+    pub(crate) batch_transform_again: Option<TransformAgain>,
     /// The last captured live repeat, shared by consecutive history entries.
     cached_transform_again: TransformAgain,
     /// What Select → Reselect repeats, including the selection modes used by the reference.
@@ -342,6 +346,8 @@ pub struct DocState {
     /// Restored by Data Recovery: the title says "[Recovered]" and Save asks where to save it
     /// (suggesting `path`, the file it was copied from) instead of overwriting that file.
     pub recovered: bool,
+    /// The title Data Recovery gave the document ([`Self::mark_recovered`]).
+    recovered_title: Option<String>,
     /// The document's Data Recovery copy, once one was written ([`cmd::recovery`]).
     pub recovery: Option<cmd::recovery::RecoveryCopy>,
     /// View → Show Print Tiling, per document (view state: not saved, not undoable).
@@ -364,6 +370,10 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The id of the format of the file [`Self::links_from`], also for a template, which has no
+    /// [`Self::source_file`]. `None` when it isn't known, and for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]). Not saved.
+    pub links_format: Option<&'static str>,
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
@@ -933,6 +943,7 @@ impl DocState {
             effect_step: None,
             last_transform: None,
             history_transform_again: None,
+            batch_transform_again: None,
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
@@ -969,6 +980,7 @@ impl DocState {
             view,
             active_artboard: None,
             recovered: false,
+            recovered_title: None,
             recovery: None,
             print_tiling: false,
             layers_open,
@@ -977,6 +989,7 @@ impl DocState {
             import_losses: vec![],
             other_losses: Default::default(),
             links_from: None,
+            links_format: None,
             source_file: None,
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
@@ -1386,6 +1399,15 @@ impl DocState {
     pub(crate) fn live_transform_again(&mut self) -> TransformAgain {
         self.cached_transform_again = self.cached_transform_again.capture(&self.last_transform, &self.last_perspective);
         self.cached_transform_again.clone()
+    }
+
+    /// The transform and the perspective transform that Transform Again repeats now: with `in_batch`, those the steps of
+    /// the batch made, if any.
+    pub(crate) fn transform_to_repeat(&self, in_batch: bool) -> (Option<&LastTransform>, Option<&Value>) {
+        match &self.batch_transform_again {
+            Some(made) if in_batch => made.parts(),
+            _ => (self.last_transform.as_ref(), self.last_perspective.as_ref()),
+        }
     }
 
     /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot
@@ -1812,24 +1834,49 @@ impl DocState {
 
     /// The document's name without a file extension: its file's, else its own title's. Only a file
     /// extension the app knows is taken off a title ([`cmd::fileio::title_stem`]), and none off the
-    /// title of a recovered document, which Data Recovery already named without one.
+    /// title Data Recovery gave a document, which has none.
     pub fn name_stem(&self) -> String {
         match self.file_name() {
             Some(name) => cmd::fileio::file_stem(&name),
-            None if self.recovered => self.doc.title.clone(),
+            None if self.has_recovered_title() => self.doc.title.clone(),
             None => cmd::fileio::title_stem(&self.doc.title),
         }
     }
 
-    /// The name a save suggests: the file's stem or, without a file, the last component of the
-    /// title. For a title, removes a known file extension unless the document was recovered.
+    /// Marks the document as restored by Data Recovery ([`Self::recovered`]) under the title it has now.
+    pub fn mark_recovered(&mut self) {
+        self.recovered = true;
+        self.recovered_title = Some(self.doc.title.clone());
+    }
+
+    /// Whether the title is still the one Data Recovery gave the document. A title entered since then
+    /// can end in a file extension, as any other title can.
+    fn has_recovered_title(&self) -> bool {
+        self.recovered && self.recovered_title.as_ref() == Some(&self.doc.title)
+    }
+
+    /// The name a save suggests: the file's stem or, without a file, [`Self::title_file_stem`].
     pub fn save_stem(&self) -> String {
-        if let Some(name) = self.file_name() {
-            return cmd::fileio::file_stem(&name);
+        self.file_name().map_or_else(|| self.title_file_stem(), |name| cmd::fileio::file_stem(&name))
+    }
+
+    /// The name for a file that is written without asking for one: the stem of the document's file as
+    /// it is or, without a file, [`Self::title_file_stem`] made a valid file name
+    /// ([`cmd::fileio::written_stem`]).
+    pub fn written_stem(&self) -> String {
+        self.file_name().map_or_else(|| cmd::fileio::written_stem(&self.title_file_stem()), |name| cmd::fileio::file_stem(&name))
+    }
+
+    /// The name a file made from the document's title takes, whether or not the document has a file
+    /// ([`cmd::fileio::title_file_stem`]). A title that is the name of the document's file loses
+    /// whatever extension the file has. Data Recovery names a document without its file, and that
+    /// name has no extension until the title is changed; one that keeps its file keeps the title it
+    /// was stored with.
+    pub fn title_file_stem(&self) -> String {
+        match self.file_name() {
+            Some(name) if name == self.doc.title => cmd::fileio::file_stem(&name),
+            file => cmd::fileio::title_file_stem(&self.doc.title, self.has_recovered_title() && file.is_none()),
         }
-        let title = self.doc.title.as_str();
-        let name = std::path::Path::new(title).file_name().and_then(|name| name.to_str()).unwrap_or(title);
-        if self.recovered { name.to_string() } else { cmd::fileio::title_stem(name) }
     }
 
     /// The name of the document's file, if it has one.

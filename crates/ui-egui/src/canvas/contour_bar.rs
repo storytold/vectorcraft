@@ -19,6 +19,7 @@ use craft::ui::text::NumberField;
 use craft_geom::Rect;
 use egui::{Ui, vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::random_transform::num;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::VectorcraftApp;
@@ -40,7 +41,8 @@ struct Standing {
 
 fn standing(n: &Node) -> Option<Standing> {
     let e = n.appearance.effects.iter().rev().find(|e| e.id == EFFECT)?;
-    let offset = e.params.get("offset").and_then(Value::as_f64).unwrap_or(0.0);
+    // An effect that stores no distance draws at 10.
+    let offset = num(&e.params, "offset", 10.0);
     let corners = match e.params.get("joins").and_then(Value::as_str) {
         Some("round") => ROUND,
         Some("bevel") => SQUARE,
@@ -174,5 +176,25 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
         && let Err(e) = app.run(cmd, params)
     {
         app.status(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    use super::*;
+
+    /// The bar shows the distance that the effect draws with, also when a file stores it as text or not at
+    /// all.
+    #[test]
+    fn the_bar_shows_the_distance_its_effect_draws() {
+        let mut n = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        assert!(standing(&n).is_none());
+        for (params, offset) in [(json!({"offset": -3}), -3.0), (json!({"offset": "12 pt"}), 12.0), (json!({}), 10.0)] {
+            n.appearance.effects = vec![Effect { id: EFFECT.into(), params, visible: true }];
+            assert_eq!(standing(&n).map(|s| (s.offset, s.corners)), Some((offset, SHARP)));
+        }
     }
 }

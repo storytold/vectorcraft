@@ -278,6 +278,12 @@ impl Drop for InUse {
     }
 }
 
+/// Runs `io` on another thread and waits for it at most [`WRITE_TIMEOUT`], as opening a file destination does: for a
+/// check of the destination before [`Connection::open`], which can block on a mount that does not answer.
+pub fn within_write_timeout<T: Send + 'static>(io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    bounded(WRITE_TIMEOUT, io)
+}
+
 fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     wait_for_io(limit, "the file or device did not take the job in time", "writing to the file or device stopped", io)
 }

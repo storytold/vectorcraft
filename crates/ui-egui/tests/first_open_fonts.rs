@@ -144,6 +144,20 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
         assert!(!opening::any_shown(&app));
         assert!(!placing::can_cancel(&app));
     }
+    // A canceled Place that waits for the fonts keeps no later one waiting.
+    let mut placer = VectorcraftApp::new(Session::new(), Default::default());
+    placer.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    placing::start(&mut placer, &json!({"name": "waits.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())}), false).unwrap();
+    vectorcraft_testkit::wait_until("Place waits for the font scan", || placing::waiting_for_fonts(&placer));
+    assert_eq!(placing::cancel_all(&mut placer)["cancelled"], json!(1));
+    assert!(!placer.session.doc().unwrap().is_dirty());
+    let plain = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="20" height="20" fill="#f00"/></svg>"##;
+    placing::start(&mut placer, &json!({"name": "plain.svg", "dataBase64": vectorcraft_format::base64_encode(plain)}), false).unwrap();
+    vectorcraft_testkit::wait_until("the picture without type", || {
+        placing::poll(&mut placer);
+        !placing::can_cancel(&placer)
+    });
+    assert!(placer.session.doc().unwrap().is_dirty(), "nothing was placed: {}", placer.ui.status);
     let (inspect, inspected) = craft::automation::ControlRequest::new("document.inspect", json!({}));
     requests.send(inspect).unwrap();
     for _ in 0..4 {

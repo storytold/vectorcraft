@@ -28,6 +28,11 @@ fn drag(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, from: Pos2, to
     settle(app, ctx, time + 0.45)
 }
 
+/// Turns Add Tool… Menu in Submenus off, so the menu lists every tool under its heading.
+fn single_list(app: &mut VectorcraftApp) {
+    app.run("prefs.set", json!({"key": "addToolSubmenus", "value": false})).unwrap();
+}
+
 /// The tools of the toolbar made with New Toolbar called `name`.
 fn held(app: &VectorcraftApp, name: &str) -> Vec<Vec<String>> {
     crate::custom_toolbars::find(&app.ui, name).unwrap().slots.clone()
@@ -396,6 +401,7 @@ fn a_new_toolbar_fills_from_the_drawer_beside_it() {
 #[test]
 fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     let mut app = app();
+    single_list(&mut app);
     let ctx = ctx();
     let shipped = slots(&app);
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
@@ -441,10 +447,22 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
 }
 
 /// The + menu of a toolbar made with New Toolbar opens beside the toolbar, level with the + button, without covering the
-/// toolbar. Escape closes it, and a tool picked there is added at the end.
+/// toolbar. Escape closes it, and a tool picked there is added at the end. With the tools in submenus, as they are by
+/// default, it opens and closes the same way.
 #[test]
 fn the_add_tool_menu_opens_beside_the_toolbar() {
+    opens_beside_the_toolbar(true);
+    opens_beside_the_toolbar(false);
+}
+
+/// Checks [`the_add_tool_menu_opens_beside_the_toolbar`] with Add Tool… Menu in Submenus on or off.
+fn opens_beside_the_toolbar(submenus: bool) {
     let mut app = app();
+    if submenus {
+        assert!(app.session.prefs.add_tool_submenus, "submenus are the default");
+    } else {
+        single_list(&mut app);
+    }
     let ctx = ctx();
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     // The menu opened with a click on the + button at `time`, checked to be beside the toolbar: what is drawn, and the
@@ -469,6 +487,9 @@ fn the_add_tool_menu_opens_beside_the_toolbar() {
     // The closing animation may leave a named menu node. Check the framework's open popup state.
     settle(&mut app, &ctx, 1.5);
     assert!(craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "Escape closes the Add Tool menu");
+    if submenus {
+        return;
+    }
 
     let (nodes, menu) = open(&mut app, 2.0);
     let lasso = named(&nodes, "Lasso Tool").into_iter().find(|r| menu.contains(r.center())).expect("Lasso Tool in the menu");
@@ -1042,6 +1063,7 @@ fn command_buttons_are_looked_up_together() {
 #[test]
 fn the_add_tool_menu_adds_and_removes_commands() {
     let mut app = app();
+    single_list(&mut app);
     let ctx = ctx();
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();

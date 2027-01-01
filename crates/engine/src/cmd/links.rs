@@ -45,13 +45,13 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
     Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox,
-    PlacedDocument, PlacementOptions, StoredPlace, StoredRoot,
+    PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
 
-use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
+use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_data_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
@@ -5643,7 +5643,7 @@ fn update_where(
     }
     vectorcraft_doc::cancel::check()?;
     if !reads.is_empty() {
-        s.edit("Update Links", |d, _| {
+        let update = |d: &mut Document, _: &mut Selection| {
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
                 for (g, read) in reads {
@@ -5660,7 +5660,9 @@ fn update_where(
                 note_given(d, before, |_, _| true);
                 Ok(())
             })
-        })?;
+        };
+        // The objects that show the files are often not selected.
+        s.edit_with_unselected_geometry("Update Links", update, |()| updated.iter().copied().map(NodeId))?;
     }
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
@@ -6080,14 +6082,15 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
     warnings.extend(unpreserved);
     warnings.extend(refused_colors);
     if !reads.is_empty() {
-        s.edit("Relink", |d, _| {
+        let install = |d: &mut Document, _: &mut Selection| {
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
                 reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None).map(|_| ()))?;
                 note_given(d, before, |_, _| false);
                 Ok(())
             })
-        })?;
+        };
+        s.edit_with_unselected_geometry("Relink", install, |()| relinked.iter().copied().map(NodeId)).inspect_err(|_| remove_copies(&copied))?;
     }
     not_found.sort();
     not_found.dedup();
@@ -6161,11 +6164,14 @@ fn missing_in_folder(
 /// [`copy_into_folder`]; when it fails, the copies `copied` (`{from, to}`) the same call made
 /// before are removed, since nothing is relinked.
 fn copy_or_remove(from: &str, bytes: &[u8], dir: &Path, copied: &[Value]) -> Result<(String, bool)> {
-    copy_into_folder(from, bytes, dir).inspect_err(|_| {
-        for to in copied.iter().filter_map(|pair| pair.get("to").and_then(Value::as_str)) {
-            let _ = std::fs::remove_file(to);
-        }
-    })
+    copy_into_folder(from, bytes, dir).inspect_err(|_| remove_copies(copied))
+}
+
+/// Removes the copies `copied` (`{from, to}`) that a `links.relink {copy}` made and then failed.
+fn remove_copies(copied: &[Value]) {
+    for to in copied.iter().filter_map(|pair| pair.get("to").and_then(Value::as_str)) {
+        let _ = std::fs::remove_file(to);
+    }
 }
 
 /// `links.relink {copy}`: put the file at `from` (`bytes`, as just read) into the folder `dir`,
@@ -7453,7 +7459,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     // Read before writing: pixels that can't be read leave no file behind.
     let inks = ShownInks::in_document(&st.doc, n.extras().embedded_profile);
     let img = linked_image(&bytes, Some(&path), Some(&inks))?;
-    write_file(&path, &bytes)?;
+    write_data_file(s, &path, &bytes, C)?;
     let link = link_info(&path, &bytes);
     // The colors the image's mask hides, in the numbers of the file's pixels. A colorized image
     // keeps its numbers.

@@ -164,7 +164,7 @@ pub(super) struct Extras {
 /// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
 pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
-    super::wait_for_native_type_fonts(&doc);
+    super::wait_for_native_type_fonts(&doc)?;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
     let native = Native {
         pdf_compatible: info.pdf_compatible,
@@ -253,6 +253,7 @@ fn document_for<'a>(doc: &'a Document, f: &Format) -> Cow<'a, Document> {
 /// writer) → its warnings.
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<String>> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let doc = &*document_for(doc, f);
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a

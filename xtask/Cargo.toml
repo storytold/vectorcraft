@@ -10,10 +10,9 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-# The interface faces the web site serves under fonts/ui/, written as crates/text/build.rs serves them.
+# Builds the desktop font folder. The text build script generates the web interface table.
 craft-fonts-build = { workspace = true }
-# The private scratch folder web-fonts writes the served-faces table to. Already in Cargo.lock
-# (the apps use it), so this adds no new crate.
+# Temporary staging for font-folder generation and test fixtures.
 tempfile = "3"
 # `cargo xtask icons` renders the app's icons to measure them. Already in Cargo.lock (craft-svg uses it).
 resvg = { version = "0.48", default-features = false }

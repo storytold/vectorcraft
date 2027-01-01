@@ -339,6 +339,8 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::incomplete_brush_art`].
+    incomplete_brush_art: u64,
 }
 
 impl LeftOut {
@@ -349,10 +351,11 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            incomplete_brush_art: effects::incomplete_brush_art(),
         }
     }
 
-    /// Whether baking has left an effect incomplete since then.
+    /// Whether [`effects::incomplete_bakes`] has changed since then.
     pub(crate) fn left_incomplete(self) -> bool {
         effects::incomplete_bakes() != self.incomplete
     }
@@ -372,7 +375,8 @@ impl LeftOut {
         self.without_incomplete_effects()
     }
 
-    /// `self`, with the effects left incomplete so far forgotten.
+    /// Forget incomplete effects so far while keeping the brush art count. A writer bakes only
+    /// the brush art it writes.
     pub(crate) fn without_incomplete_effects(self) -> Self {
         Self { incomplete: effects::incomplete_bakes(), ..self }
     }
@@ -409,7 +413,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
-    let mut incomplete = now.incomplete != before.incomplete;
+    let mut incomplete = now.incomplete != before.incomplete || now.incomplete_brush_art != before.incomplete_brush_art;
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
@@ -498,6 +502,7 @@ pub fn with_png_export_warnings<R>(
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -1793,20 +1798,18 @@ fn own_below(n: &Node) -> bool {
 /// Do the fills and strokes of `n`, a path, a compound path or type, become objects of their own so
 /// that they keep the blend modes that one image of them all loses ([`loses_blend`])? A path needs
 /// something to take apart: several fills and strokes, or one under a shadow of the object or with a
-/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). Not for an object with a
-/// stroke of no weight whose raster effects draw, which an export can still take apart
-/// ([`splits_items`]), for one whose own effects draw its content as pixels, or for one with a fill or
-/// stroke whose image would mix blend modes ([`mixes_blends`]).
+/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). A stroke of no weight whose
+/// raster effects draw ([`effects::draws`]) counts as any other stroke. Not for an object whose own
+/// effects draw its content as pixels, or for one with a fill or stroke whose image would mix blend modes
+/// ([`mixes_blends`]).
 pub(crate) fn splits_for_blends(n: &Node) -> bool {
     let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
-    let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
+    let items = || n.appearance.items.iter().filter(|i| effects::draws(i));
     let goes_on_object = |i: &AppearanceItem| i.blend() != BlendMode::Normal && effects::hoists_blend(i);
     let apart = || items().count() > 1 || items().any(goes_on_object) || !effects::raster_effects(&n.appearance.effects).is_empty();
-    let unpainted = || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && !effects::paints(i) && raster(i));
     loses_row_or_shadow_blend(n)
         && own_below(n)
         && items().any(raster)
-        && !unpainted()
         && !mixes_blends(n)
         && match n.kind {
             NodeKind::Text(_) => !image_needs_frame(n),
@@ -1825,7 +1828,7 @@ fn mixes_blends(n: &Node) -> bool {
 
 /// [`mixes_blends`] for fill or stroke `item`, painted with `blend`.
 fn item_mixes_blends(item: &AppearanceItem, blend: BlendMode) -> bool {
-    if !effects::paints(item) {
+    if !effects::draws(item) {
         return false;
     }
     let mut fx = effects::raster_effects(item.effects());
@@ -1854,7 +1857,7 @@ fn note_split_losses(n: &Node, split: &Node, report: &mut FlattenReport) {
 /// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
 /// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
 /// object change its shadows too, and the group has none, so an object with such effects casts from
-/// itself when its lowest fill or stroke that paints has a shadow of its own ([`shadows_hold_row`]).
+/// itself when its lowest fill or stroke that draws has a shadow of its own ([`shadows_hold_row`]).
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
     effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
@@ -1874,9 +1877,9 @@ pub(crate) fn casting_group(d: &mut Document, n: &Node) -> Node {
 }
 
 /// Does the pass that draws the shadows of `n` alone ([`Holds::Shadows`]) draw those of a fill or
-/// stroke from `row` up too, the lowest one that paints?
+/// stroke from `row` up too, the lowest one that draws?
 pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
-    let Some(lowest) = n.appearance.items.iter().position(effects::paints) else { return false };
+    let Some(lowest) = n.appearance.items.iter().position(effects::draws) else { return false };
     let drawn = match n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => lowest < n.appearance.contents_at() && !effects::has_painted_type_frame(n),
@@ -4132,6 +4135,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);
@@ -4151,8 +4155,8 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller tells of blends and incomplete effects, as it knows which of them the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), incomplete: effects::incomplete_bakes(), ..left_out };
+    // The caller checks which blends and document effects the pages show.
+    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }

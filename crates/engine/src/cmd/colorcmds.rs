@@ -2536,7 +2536,7 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
     let failed = vectorcraft_render::decode_failures();
-    let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
+    let img = vectorcraft_render::Renderer::for_pictures().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
     super::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {

@@ -53,6 +53,25 @@ fn outline_stroke_on_art_keeps_the_fill_and_fills_the_strokes_area() {
     assert_eq!(stroke_paint, &[(true, Some(RED))]);
 }
 
+/// A switch stored as a number is on unless it is 0, as the other switches of an effect are.
+#[test]
+fn on_art_stored_as_a_number_draws_as_the_switch() {
+    for (stored, on) in [(1, true), (0, false)] {
+        assert_eq!(has_painted_effects(&square("path.outlineStroke", json!({"onArt": stored}))), on, "{stored}");
+    }
+    assert_eq!(drawn(&square("path.outlineStroke", json!({"onArt": 1}))).len(), 2, "the fill and the stroke's area");
+}
+
+/// The effect's own width counts in place of the stroke's 10 pt, stored as a number or as text.
+#[test]
+fn outline_stroke_on_art_takes_its_width_from_text() {
+    for width in [json!(30.0), json!("30 pt")] {
+        let art = drawn(&square("path.outlineStroke", json!({"onArt": true, "width": width})));
+        assert_eq!(art.len(), 2, "{width}");
+        assert!(near(art[1].0, Rect::new(-15.0, -15.0, 115.0, 115.0)), "{width}: {:?}", art[1].0);
+    }
+}
+
 /// Copies that a Transform effect makes after Outline Stroke each keep their fill under their own
 /// stroke, above the whole copy below.
 #[test]

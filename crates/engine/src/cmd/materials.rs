@@ -524,7 +524,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad(C, e))?;
     let mut result = json!({"bytes": exported.bytes.len(), "warnings": exported.warnings});
     if let Some(path) = text_param(p, "path", C)? {
-        fileio::write_file(path, &exported.bytes)?;
+        fileio::write_data_file(s, path, &exported.bytes, C)?;
         result["path"] = json!(path);
     } else {
         result["dataBase64"] = json!(vectorcraft_format::base64_encode(&exported.bytes));

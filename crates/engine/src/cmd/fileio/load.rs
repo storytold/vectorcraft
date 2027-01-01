@@ -472,6 +472,22 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
     reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
+/// Gives the type of `doc`, read from pages of `opened`, the font sizes and character scales that the
+/// editor's own copy of its art sets it in ([`vectorcraft_eps::recover_ai_page_sizes`]), when `opts` read
+/// layers and the editing data. → the copy, decoded, when `doc` holds type and the copy can be read.
+pub(crate) fn recover_type_sizes(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions, doc: &mut Document) -> Result<Option<Vec<u8>>> {
+    let pages = opts.pages.as_deref().map(|range| parse_range(range, opened.page_count())).transpose().map_err(|e| err(format!("pages: {e}")))?;
+    if !opts.layers || !opts.editing_data || !vectorcraft_eps::holds_sized_type(doc) {
+        return Ok(None);
+    }
+    let data = vectorcraft_eps::AiLayers::read_data(opened).and_then(std::result::Result::ok);
+    if let Some(data) = &data {
+        vectorcraft_eps::recover_ai_page_sizes(doc, data, &opened.user_units(pages.as_deref()));
+    }
+    vectorcraft_doc::cancel::check()?;
+    Ok(data)
+}
+
 /// The artboard that `doc`, restored from the document that `opened` carries, opens on: the one
 /// `named` by the carried document's description ([`vectorcraft_pdf::Editing::active_artboard`]). The
 /// editing copy beside it is unpacked only for a file without that note, written before there was
@@ -841,7 +857,7 @@ fn glyph_needs_by_font<'a>(texts: &[&'a TextObject], fonts: &[ThreadFont]) -> Ha
     let carried: HashSet<_> = fonts.iter().map(|f| (f.reference.family.as_str(), f.reference.style.as_str())).collect();
     let mut by_font = HashMap::<_, GlyphNeeds>::new();
     for &t in texts {
-        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))) {
+        for (st, needs) in GlyphNeeds::by_style(t, |st| carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))) {
             by_font.entry((st.font_family.as_str(), st.font_style.as_str())).or_default().extend(needs);
         }
     }
@@ -855,7 +871,7 @@ fn file_font_covers(font: &FileFont, face: &FontFace, t: &TextObject) -> bool {
         return false;
     }
     let mut needs = GlyphNeeds::default();
-    for (_, more) in GlyphNeeds::by_style(&t.runs, set_in) {
+    for (_, more) in GlyphNeeds::by_style(t, set_in) {
         needs.extend(more);
     }
     needs.drawn_by(face, &font.family, &font.style, &[t])
@@ -1468,13 +1484,15 @@ pub(super) fn own_fonts_only() -> vectorcraft_text::LentCompositeFonts<'static> 
 
 /// Wait for the installed fonts when opening native document `d` settles something by them that
 /// laying its type out again would not: the text each frame of a thread holds, which fonts the file
-/// carries draw, and the note about composite fonts named like installed ones.
-pub(crate) fn wait_for_native_type_fonts(d: &Document) {
+/// carries draw, and the note about composite fonts named like installed ones. An error when the work
+/// around it is canceled while it waits.
+pub(crate) fn wait_for_native_type_fonts(d: &Document) -> Result<()> {
     let mut carried = false;
     vectorcraft_text::for_each_text(d, |t| carried |= t.file_fonts.is_some());
     if carried || !d.text_threads.is_empty() || !d.composite_fonts.is_empty() {
-        FontDb::global().wait_for_installed();
+        FontDb::global().wait_for_installed_or_cancel()?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1524,16 +1542,21 @@ pub(crate) fn load_shared_with(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOpti
     load_source_with(name, FileSource::Shared(bytes), opts)
 }
 
+/// Reads a shared file using the result of its PDF parse.
+pub(crate) fn load_shared_with_pdf(name: &str, bytes: &Arc<Vec<u8>>, opts: &LoadOptions, opened: &PdfRead) -> Result<Loaded> {
+    load_through(name, FileSource::Shared(bytes), opts, None, Some(opened))
+}
+
 /// [`load_with`] of a file that is on disk or that the caller shares: read without a copy of the whole
 /// file ([`FileBytes::Shared`]), and one on disk in parts when its format's reader takes them.
 pub(crate) fn load_source_with(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, file, opts, None)
+    load_through(name, file, opts, None, None)
 }
 
 /// [`load_with`] for a file that opens as a document of its own: the inks it can't keep go through the
 /// working color settings, whatever profiles the document in front is assigned.
 fn load_to_open(name: &str, file: FileSource<'_>, opts: &LoadOptions) -> Result<Loaded> {
-    load_through(name, file, opts, Some(&vectorcraft_color::cms::working()))
+    load_through(name, file, opts, Some(&vectorcraft_color::cms::working()), None)
 }
 
 /// Whether `bytes`, a whole file, has spare room of more than an eighth of the file.
@@ -2031,6 +2054,7 @@ fn load_through(
     source: FileSource<'_>,
     opts: &LoadOptions,
     through: Option<&std::sync::Arc<vectorcraft_color::cms::Cms>>,
+    opened: Option<&PdfRead>,
 ) -> Result<Loaded> {
     let (format, source) = readable(name, source, opts)?;
     let [left_out, unread] = [false; 2].map(std::cell::Cell::new);
@@ -2056,10 +2080,20 @@ fn load_through(
         }
         _ => None,
     };
+    let pdf = PdfSource { original_len, opened };
     if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
-        return loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len);
+        return loaded(format, source, &reading, read, &raster_inks, fonts_generation, pdf);
     }
-    loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, original_len)
+    loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, pdf)
+}
+
+/// The result of parsing a file as PDF.
+pub(crate) type PdfRead = std::result::Result<vectorcraft_pdf::Opened, vectorcraft_pdf::PdfError>;
+
+/// The original length of an excerpted PDF and the parse result when available.
+struct PdfSource<'a> {
+    original_len: Option<u64>,
+    opened: Option<&'a PdfRead>,
 }
 
 /// [`loaded`] for a PDF or `.ai` file, with the inks of its art noted ([`importing_drawing`]). It is apart
@@ -2072,11 +2106,10 @@ fn loaded_noting_inks(
     reading: &Reading<'_>,
     raster_inks: &std::sync::Arc<Cms>,
     fonts_generation: u64,
-    original_len: Option<u64>,
+    pdf: PdfSource<'_>,
 ) -> Result<Loaded> {
     let mut noted = None;
-    let mut read =
-        importing_drawing(&mut noted, reading.through, || loaded(format, source, reading, None, raster_inks, fonts_generation, original_len));
+    let mut read = importing_drawing(&mut noted, reading.through, || loaded(format, source, reading, None, raster_inks, fonts_generation, pdf));
     if let Ok(loaded) = &mut read {
         loaded.inks = noted;
     }
@@ -2098,7 +2131,7 @@ fn loaded(
     read: Option<SourceRead>,
     raster_inks: &std::sync::Arc<Cms>,
     fonts_generation: u64,
-    original_len: Option<u64>,
+    pdf: PdfSource<'_>,
 ) -> Result<Loaded> {
     let opts = reading.options;
     let file = FileBytes::at_hand(source);
@@ -2142,7 +2175,15 @@ fn loaded(
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             vectorcraft_doc::cancel::check()?;
-            let opened = file.open_pdf(opts.password.as_deref());
+            let parsed;
+            let opened = match pdf.opened {
+                Some(opened) => opened,
+                None => {
+                    parsed = file.open_pdf(opts.password.as_deref());
+                    &parsed
+                }
+            };
+            let original_len = pdf.original_len;
             vectorcraft_doc::cancel::check()?;
             editor_copy = opened.as_ref().is_ok_and(super::carries_copy);
             let recovery_opts = opts;
@@ -2169,7 +2210,7 @@ fn loaded(
                 .map(|(intact, data)| (intact, move || data));
             let imported_placeholder = std::cell::Cell::new(None);
             let imported = || {
-                let result = match &opened {
+                let result = match opened {
                     Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf", original_len),
                     Err(e) => Err(err(e)),
                 };
@@ -2234,7 +2275,7 @@ fn loaded(
                 // have without it. A placeholder is no loss to note.
                 if let Err(e) = &page
                     && !matches!(e, EngineError::Cancelled)
-                    && let Ok(o) = &opened
+                    && let Ok(o) = opened
                     && let Some((mut doc, mut warnings)) = layers.take().and_then(|l| l.open_alone(None))
                 {
                     with_page_setup(&mut doc, &mut warnings, o, o.trim_pages().bleed);
@@ -2246,13 +2287,13 @@ fn loaded(
                     return Ok((doc, warnings));
                 }
                 match page {
-                    Ok(r) => {
+                    Ok(mut r) => {
                         vectorcraft_doc::cancel::check()?;
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         // Layers that only waited on a page that has nothing for them (below) open as
                         // they would have without it, in the fonts it carries.
                         if (r.only_text || empty)
-                            && let Ok(o) = &opened
+                            && let Ok(o) = opened
                             && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(|l| l.open_alone(None))
                         {
                             let pages = o.trim_pages();
@@ -2307,11 +2348,20 @@ fn loaded(
                                 (doc, warnings, true, false)
                             }
                             None => {
+                                // Picked pages don't take the layers of the editor's copy, which
+                                // still says what size their type is.
+                                if opts.pages.is_some()
+                                    && let Ok(o) = opened
+                                {
+                                    recover_type_sizes(o, opts, &mut r.document)?;
+                                }
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
-                                        let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
+                                        let pdf = opened.as_ref().ok();
+                                        let sizes = pdf.map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
                                         layers
+                                            .with_page_units(pdf.map_or_else(Vec::new, |o| o.user_units(None)))
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
@@ -2362,7 +2412,7 @@ fn loaded(
                 && !editing_data
                 && !read.2
                 && fallback_text != text_as
-                && let Ok(o) = &opened
+                && let Ok(o) = opened
             {
                 let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
                 let imported = super::pdfimport::import(bytes, o, &fallback, true, original_len)?;
@@ -2373,7 +2423,8 @@ fn loaded(
                         read.1.push(warning);
                     }
                 }
-                let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
+                let sized_by = recover_type_sizes(o, &fallback, &mut read.0)?;
+                let copy = || sized_by.filter(|_| reads_editing_copy(&fallback)).or_else(|| editing_copy(o, &fallback)?.ok());
                 vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
@@ -2400,7 +2451,7 @@ fn loaded(
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
-                && let Ok(o) = &opened
+                && let Ok(o) = opened
             {
                 read.0.opened_artboard = restored_artboard(&read.0, named_artboard, o);
             }
@@ -3250,7 +3301,7 @@ fn text_or_load(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions,
     } else {
         None
     };
-    let Some((reader::Read { doc, warnings, .. }, format)) = text else { return load_through(name, file, opts, Some(through)) };
+    let Some((reader::Read { doc, warnings, .. }, format)) = text else { return load_through(name, file, opts, Some(through), None) };
     Ok(Loaded {
         visual_mismatch: false,
         doc,
@@ -3761,7 +3812,7 @@ impl ReadFile {
                 let read = || linked_pages(&source.name, FileBytes::whole(file)?, self.path.as_deref(), &opts, &through, source.stamp);
                 FontWait::current().waiting().run(read)
             } else if self.as_template {
-                load_through(&source.name, file, &opts, Some(&through))
+                load_through(&source.name, file, &opts, Some(&through), None)
             } else {
                 text_or_load(&source.name, file, &Value::Null, &opts, &through)
             }
@@ -4176,9 +4227,12 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && !file.loaded.is_template()
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    // Import options leave no source file: the document may hold only a part of the file.
+    let links_format = (file.as_template || file.source_file.is_some()).then_some(file.loaded.format.id);
     let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
@@ -4669,17 +4723,15 @@ fn is_loss(note: &str) -> bool {
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
-/// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
-/// content the import left out or changed. SVG import tells which of its warnings do.
+/// source they could not fully read, and so must those of a `.ai` file. Every warning of a `.cdr`
+/// drawing or a `.cmx` file names content the import left out or changed. SVG import tells which of
+/// its warnings do.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
+    let program_cut = || note.starts_with("this file's PostScript couldn't be read") || note.starts_with("the file was read up to an error");
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
-            "eps" => {
-                matches!(note, EDITING_DAMAGED | EDITING_STALE)
-                    || note.starts_with("this file's PostScript couldn't be read")
-                    || note.starts_with("the file was read up to an error")
-            }
+            "eps" | "ai" | "ait" => matches!(note, EDITING_DAMAGED | EDITING_STALE) || program_cut(),
             "svg" | "svgz" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }
@@ -4691,8 +4743,7 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
 /// it left something out (hidden text, art or layers), unless `p` has `acknowledgeLoss: true`.
 /// Another name keeps the original file, with all it has.
 pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &Value, cmd: &str) -> Result<()> {
-    let Some(losses) = overwrite_losses(st, target, p) else { return Ok(()) };
-    Err(lossy_overwrite(target, losses, cmd))
+    lossy_source(st, p).map_or(Ok(()), |source| check_losses_kept(&source, [target], cmd))
 }
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
@@ -4713,10 +4764,11 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
     }
 }
 
-/// The files the document was read from and what reading each left out, when a write to one of them
-/// needs `acknowledgeLoss` and `p` does not have it as `true` ([`overwrite_losses`]).
+/// The document's own file ([`LossySource::check_drawing`]) and any source losses that still need
+/// acknowledgment under `p` ([`overwrite_losses`]).
 pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<LossySource> {
-    if bool_or(p, "acknowledgeLoss", false) { None } else { LossySource::of(st, p) }
+    // test-lint: allow ignored-type the command checked it with `check_acknowledge_loss`
+    LossySource::of(st, p, bool_or(p, "acknowledgeLoss", false))
 }
 
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: the
@@ -4726,13 +4778,34 @@ pub fn source_overwrite_losses<'a>(source: &'a LossySource, target: &str) -> Opt
     source.losses(target)
 }
 
-/// None of the files `targets` (every file a save writes, before any is written) is one of the
-/// `source` files that reading left something out of ([`lossy_source`]).
+/// None of the files `targets` (every file an export writes, before any is written) is one of the
+/// `source` files that reading left something out of ([`lossy_source`]), or replaces the document's
+/// own file with another format ([`check_drawing_kept`]).
 pub(crate) fn check_files_not_lossy_overwrite<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        check_losses_kept(source, [target], cmd)?;
+        check_drawing_kept(source, [target], cmd)
+    })
+}
+
+/// The part of [`check_files_not_lossy_overwrite`] about the files that reading left something out of.
+pub(super) fn check_losses_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
     match targets.into_iter().find_map(|t| Some((t, source.losses(t)?))) {
         Some((target, losses)) => Err(lossy_overwrite(target, losses, cmd)),
         None => Ok(()),
     }
+}
+
+/// None of the files `targets` is a link to the document's own file under a name of another format
+/// ([`LossySource::check_drawing`]). A target the file access in force does not let the command write
+/// gets that refusal.
+pub(super) fn check_drawing_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    targets.into_iter().try_for_each(|target| {
+        let Err(refusal) = source.check_drawing(target) else { return Ok(()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        super::may_write(target)?;
+        Err(bad(cmd, refusal))
+    })
 }
 
 /// What writing the file `target` for document `st` would lose for good: the notes of what reading
@@ -4949,7 +5022,7 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// The [`file_id`] of the file at `path` and how many names it has.
-fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

@@ -1307,9 +1307,29 @@ fn save_as_suggests_every_part_of_a_name_with_a_dot() {
         let (mut app, picker, _) = saving_app();
         let st = app.session.doc_mut().unwrap();
         Arc::make_mut(&mut st.doc).title = title.into();
-        st.recovered = recovered;
+        if recovered {
+            st.mark_recovered();
+        }
         let _ = app.run("file.saveAs", json!({}));
         assert_eq!(suggested_name(&picker), Some(format!("{name}.vectorcraft")), "{title}, recovered: {recovered}");
+    }
+}
+
+/// Export As, Save for Web and Document Info suggest the same name for a document without a file as
+/// Save As does.
+#[test]
+fn exports_suggest_every_part_of_a_name_with_a_dot() {
+    for (title, stem) in [("project.v2", "project.v2"), ("art.png", "art")] {
+        for (cmd, params, end) in [
+            ("file.exportAs", json!({"format": "jpg"}), ".jpg"),
+            ("file.saveForWeb", json!({"format": "png24"}), ".png"),
+            ("docInfo.save", json!({}), " Info.txt"),
+        ] {
+            let (mut app, picker, _) = saving_app();
+            Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+            let _ = if cmd == "file.exportAs" { export_as(&mut app, params) } else { app.run(cmd, params) };
+            assert_eq!(suggested_name(&picker), Some(format!("{stem}{end}")), "{cmd} of {title}");
+        }
     }
 }
 

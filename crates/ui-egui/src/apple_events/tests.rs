@@ -299,6 +299,131 @@ fn files_outside_the_automation_folders_are_not_opened_written_or_named() {
     assert_eq!(w.uids().len(), 1);
 }
 
+/// The person's setting for any file counts for events, which name no folder, in a window that has the saved folders and in
+/// one started with `--control` alone. Folders given with `--control` stay the limit. Off ends it at once.
+#[test]
+fn events_use_any_file_only_while_the_person_allows_it() {
+    /// Where the window's folders come from.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Folders {
+        Saved,
+        Launch,
+        LaunchWithout,
+    }
+    for folders in [Folders::Saved, Folders::Launch, Folders::LaunchWithout] {
+        let mut w = Window::new();
+        let agents = allowed_agents(None);
+        w.app.agents = Some(Box::new(if folders == Folders::Saved { agents } else { agents.launched_with_control(Some(1)) }));
+        if folders == Folders::LaunchWithout {
+            let any = w.app.any_file_roots();
+            w.app = w.app.with_automation_roots(Some(any));
+        }
+        std::fs::write(w.folder.path().join("outside/s.js"), "vc.log('ran')").unwrap();
+        let (outside, script) = (w.file("outside/c.svg"), w.file("outside/s.js"));
+        let refusal = match folders {
+            Folders::Saved => SAVED_FOLDERS,
+            Folders::Launch => LAUNCH_FOLDERS,
+            Folders::LaunchWithout => file_access::ANY_FILE_TURNED_OFF,
+        };
+        let refused = |w: &mut Window, event, params| {
+            let error = w.ask(event, params).unwrap_err();
+            assert!(error.number == -10000 && error.message.contains(refusal), "{folders:?}: {error:?}");
+        };
+        refused(&mut w, OPEN, vec![(codes::DIRECT, outside.clone())]);
+
+        crate::agents::set_files_outside_folders(&mut w.app, true).unwrap();
+        if folders == Folders::Launch {
+            refused(&mut w, OPEN, vec![(codes::DIRECT, outside)]);
+            continue;
+        }
+        w.open("outside/c.svg");
+        assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(outside.clone())), "{folders:?}");
+        let export = w.file("outside/d.svg");
+        assert_eq!(w.ask(EXPORT, vec![(codes::DIRECT, nth(1)), (codes::FILE_PARAM, export)]), Ok(None), "{folders:?}");
+        assert!(w.folder.path().join("outside/d.svg").is_file(), "{folders:?}");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script.clone())], Desc::Missing);
+        assert_eq!(finish(&mut w, &answer), Ok(Some(text("ran"))), "{folders:?}");
+        // The error names the included file in full, as the event may see it.
+        let failing = failing_script(&w, "outside");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, failing)], Desc::Missing);
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(names_the_folder(&w, &error), "{folders:?}: {error:?}");
+
+        crate::agents::set_files_outside_folders(&mut w.app, false).unwrap();
+        assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(Desc::Missing)), "{folders:?}");
+        let export = w.file("outside/e.svg");
+        refused(&mut w, OPEN, vec![(codes::DIRECT, outside)]);
+        refused(&mut w, EXPORT, vec![(codes::DIRECT, nth(1)), (codes::FILE_PARAM, export)]);
+        refused(&mut w, SAVE, vec![(codes::DIRECT, nth(1))]);
+        refused(&mut w, DO_SCRIPT, vec![(codes::DIRECT, script)]);
+        assert!(!w.folder.path().join("outside/e.svg").exists());
+        assert_eq!(w.get(property(codes::NAME, nth(1))), Ok(Some(text("c.svg"))), "a command without a file still works");
+    }
+}
+
+/// In a window whose folders can't be used, a command on a file says where a person sets them, and one without a file works.
+#[test]
+fn events_without_folders_say_where_a_person_sets_them() {
+    let mut w = Window::new();
+    w.app.agents = Some(Box::new(allowed_agents(None)));
+    w.app = w.app.with_automation_roots(Some(AutomationRoots::none()));
+    w.drawn();
+    let (read, write) = (w.file("in/a.svg"), w.file("out/a.svg"));
+    let document = (codes::DIRECT, nth(1));
+    for (event, params) in [
+        (OPEN, vec![(codes::DIRECT, read)]),
+        (SAVE, vec![document.clone(), (codes::FILE_PARAM, write.clone())]),
+        (EXPORT, vec![document.clone(), (codes::FILE_PARAM, write.clone())]),
+        (CLOSE, vec![document, (codes::FILE_PARAM, write)]),
+    ] {
+        let error = w.ask(event, params).unwrap_err();
+        assert!(error.message.contains("not granted") && error.message.contains(SAVED_FOLDERS), "{error:?}");
+    }
+    let every_document = vec![(codes::DIRECT, every())];
+    assert_eq!(w.ask(COUNT, every_document), Ok(Some(Desc::Int(1))));
+}
+
+/// The error of a save to the document's own file outside the folders does not name that file.
+#[test]
+fn a_save_to_a_file_outside_the_folders_does_not_name_it() {
+    let mut w = Window::new();
+    let path = w.folder.path().join("outside/c.svg");
+    w.app.run("file.open", json!({"path": path})).unwrap();
+    w.draw();
+    let yes = (codes::SAVING_PARAM, Desc::Code(codes::YES));
+    for (event, params) in [(SAVE, vec![]), (CLOSE, vec![yes])] {
+        let error = w.ask(event, [vec![(codes::DIRECT, nth(1))], params].concat()).unwrap_err();
+        assert!(error.message.contains(LAUNCH_FOLDERS) && !error.message.contains("c.svg"), "{error:?}");
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), SVG);
+}
+
+#[test]
+fn an_event_does_not_leave_the_folders_through_a_link_or_a_parent_folder() {
+    let mut w = Window::new();
+    #[cfg(unix)]
+    for (target, link) in [("outside/c.svg", "in/link.svg"), ("outside", "out/link")] {
+        std::os::unix::fs::symlink(w.folder.path().join(target), w.folder.path().join(link)).unwrap();
+    }
+    w.drawn();
+    for (event, name, other_params) in [
+        (OPEN, "in/../outside/c.svg", vec![]),
+        (OPEN, "in/link.svg", vec![]),
+        (SAVE, "out/../outside/new.svg", vec![(codes::DIRECT, nth(1))]),
+        (EXPORT, "out/link/new.svg", vec![(codes::DIRECT, nth(1))]),
+    ] {
+        if cfg!(not(unix)) && name.contains("link") {
+            continue;
+        }
+        let key = if event == OPEN { codes::DIRECT } else { codes::FILE_PARAM };
+        let file = w.file(name);
+        let error = w.ask(event, [other_params, vec![(key, file)]].concat()).unwrap_err();
+        assert!(error.message.contains("automation path rejected: outside the"), "{name}: {error:?}");
+    }
+    assert!(!w.folder.path().join("outside/new.svg").exists());
+    assert_eq!(w.uids().len(), 1);
+}
+
 /// `file "…"` with a name the system did not turn into a file.
 fn file_named(name: &str) -> Desc {
     object(codes::FILE, codes::BY_NAME, text(name), Desc::Missing)
@@ -863,6 +988,36 @@ fn a_script_that_fails_or_cannot_be_read_gives_its_error() {
     assert_eq!(number(w.ask(DO_SCRIPT, vec![(codes::DIRECT, outside)])), -10000);
     assert_eq!(number(w.ask(DO_SCRIPT, vec![(codes::DIRECT, Desc::Int(1))])), -1700);
     assert_eq!(number(w.ask(DO_SCRIPT, vec![])), -1715);
+}
+
+/// A script in `folder` of the window's folder that includes a file whose error holds that file's path.
+fn failing_script(w: &Window, folder: &str) -> Desc {
+    let folder = w.folder.path().join(folder);
+    std::fs::write(folder.join("fails.jsxinc"), "throw new Error($.fileName);").unwrap();
+    std::fs::write(folder.join("fails.js"), "#include \"fails.jsxinc\"").unwrap();
+    Desc::File(folder.join("fails.js"))
+}
+
+/// Whether `error` holds the full path of a file in the window's folder.
+fn names_the_folder(w: &Window, error: &EventError) -> bool {
+    error.message.contains(w.folder.path().file_name().unwrap().to_str().unwrap())
+}
+
+/// The error of a script names its files in full only while they are still in a read folder when the script ends.
+#[test]
+fn a_script_error_follows_a_change_of_the_folders() {
+    for narrowed in [false, true] {
+        let mut w = Window::new();
+        let script = failing_script(&w, "in");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script)], Desc::Missing);
+        poll(&mut w.app, &w.ctx);
+        if narrowed {
+            let out = w.folder.path().join("out");
+            w.app.set_automation_roots(AutomationRoots::new(&[&out], &[&out]).unwrap());
+        }
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(error.message.contains("fails.jsxinc") && names_the_folder(&w, &error) != narrowed, "{error:?}");
+    }
 }
 
 #[test]

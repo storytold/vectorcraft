@@ -52,6 +52,15 @@ fn map_art_sets_edits_and_removes_a_surfaces_map_one_undo_step_each() {
     // Shade Artwork and Invisible Geometry are the effect's own flags.
     s.execute("threeD.mapArt", &json!({"shade": true, "invisible": true})).unwrap();
     assert_eq!((params(&s, id)["mapShade"].clone(), params(&s, id)["mapInvisible"].clone()), (json!(true), json!(true)));
+    // Turning them on again changes nothing, also when a file stores them as numbers.
+    let unchanged_history = undo_len(&s);
+    for stored in [json!(1), json!(true)] {
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        node.appearance.effects[0].params["mapShade"] = stored.clone();
+        node.appearance.effects[0].params["mapInvisible"] = stored.clone();
+        let again = s.execute("threeD.mapArt", &json!({"shade": true, "invisible": true})).unwrap();
+        assert_eq!((again["ids"].clone(), undo_len(&s)), (json!([]), unchanged_history), "{stored}");
+    }
     // A null symbol clears one surface, and clearAll every surface.
     s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": null})).unwrap();
     assert_eq!(params(&s, id)["mapArt"].as_array().unwrap().len(), 2);

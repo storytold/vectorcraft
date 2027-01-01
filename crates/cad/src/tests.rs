@@ -3591,6 +3591,72 @@ fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
     }
 }
 
+/// The live effect in the art of each kind of brush with art is written as what it draws in each copy the
+/// brush makes: as in the document that holds those copies as objects.
+#[test]
+fn a_live_effect_in_a_brush_is_written_as_it_draws() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+    let kinds = |effect: &str| {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let mut art = Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: Default::default(), visible: true });
+        let none = Colorization::None;
+        [
+            BrushKind::Scatter(Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), colorization: none, ..Default::default() }),
+            BrushKind::Pattern(PatternBrush { side: art, scale: 50.0, colorization: none, ..Default::default() }),
+        ]
+    };
+    let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
+    let points = |d: &Document| -> Vec<(i32, String)> {
+        let out = export_baking_alone(d, &DxfOptions::default());
+        entities(&out).into_iter().flatten().filter(|(code, _)| matches!(code, 10 | 20 | 11 | 21 | 42)).collect()
+    };
+    let cases = ["distort.zigZag", "path.offsetPath"].into_iter().flat_map(|effect| kinds(effect).map(|kind| (effect, kind)));
+    for (effect, brush) in cases.map(|(effect, kind)| (effect, Brush { name: "Zig".into(), kind })) {
+        let label = format!("{effect} in a {}", brush.kind.label());
+        let mut live = doc_with(|d| {
+            let mut n = path(d, PathData::from_bezpath(&bez), Paint::None, Paint::solid(Color::BLACK), 1.0);
+            n.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
+            vec![n]
+        });
+        let stroke = live.layers[0].children().unwrap()[0].appearance.stroke().unwrap().clone();
+        let pieces = vectorcraft_brush::stroke_pieces(&live, &brush, &bez, &stroke);
+        let plain = doc_with(|d| {
+            let with_id = |mut n: Node| {
+                n.id = d.alloc_id();
+                n
+            };
+            pieces.into_iter().map(with_id).collect()
+        });
+        vectorcraft_brush::store(&mut live, &[brush]);
+        let want = points(&plain);
+        assert!(!want.is_empty(), "{label}");
+        assert_eq!(points(&live), want, "{label}");
+    }
+}
+
+/// A drawing cropped to its region holds brush art that reaches the region only by its live effects.
+#[test]
+fn live_effects_bring_brush_art_into_a_cropped_drawing() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let entities_with = |offset: f64| {
+        let d = doc_with(|d| {
+            let mut art = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let params = serde_json::json!({"offset": offset});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            vectorcraft_brush::store(d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let line = shapes::line(Point::new(-60.0, 20.0), Point::new(-60.0, 80.0));
+            let mut n = path(d, line, Paint::None, Paint::solid(Color::BLACK), 1.0);
+            n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+            vec![n]
+        });
+        kinds(&export_baking_alone(&d, &DxfOptions { crop: true, preserve: Preserve::Appearance, ..opts(&d) })).len()
+    };
+    assert_eq!(entities_with(5.0), 0, "the art ends off the region");
+    assert!(entities_with(70.0) > 0);
+}
+
 /// One drawing written by applying the live effects for it alone and walking the result, as each
 /// drawing of a multi-drawing export was written before [`export_drawings`].
 fn export_baking_alone(doc: &Document, opts: &DxfOptions) -> DxfOutput {

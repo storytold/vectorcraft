@@ -646,7 +646,8 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
 /// The type of the values in `params` of effect `effect`, as command `id` was given them: a key
 /// the effect has a dialog default for takes a value of its default's type, a key only the
 /// effect's params description names takes the type the effect reads ([`undefaulted_type`]), and
-/// an installed effect plug-in's take the types its manifest gives them. The `style` of Crop Marks
+/// an installed effect plug-in's take the types its manifest gives them. A key with a list of choices
+/// takes one of its words ([`vectorcraft_render::effects::choice_words`]), and the `style` of Crop Marks
 /// is `roman` or `japanese`. A number given as text (`"10 pt"`), `true` for a number, `1` for a
 /// switch and `null` for either are refused, except the null defaults for Halftone screening.
 fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
@@ -671,6 +672,11 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
             // (A colour is also taken as `[r, g, b]` or as a colour object.)
             Some(Value::String(_)) if v.is_number() || v.is_boolean() => return Err(bad(id, format!("`{key}` must be a string"))),
             _ => {}
+        }
+        if let Some(choice) = vectorcraft_render::effects::choice_words(effect, key)
+            && !choice.takes(v)
+        {
+            return Err(bad(id, format!("`{key}` must be one of {}", choice.words.join(", "))));
         }
     }
     // Crop Marks draw one of two styles.
@@ -1376,6 +1382,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             // The batch reads an action's references to art itself.
             let without_references = crate::action_art::without_references(step_params);
             let step_params = without_references.as_ref().unwrap_or(step_params);
+            let documented = without_restored_new_art(step_id, step_params, step[super::fileio::RESTORED_SELECTION] == true)?;
+            let step_params = documented.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>
@@ -1392,6 +1400,26 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `params` of a batch step that puts the selection back (`restores`), without the new art it names, which only such
+/// a step takes and the description of command `id` leaves out, or the parameter error for a list that does not hold
+/// object ids. `None` when there is nothing to leave out, as for a `select.typePath` that adds to the selection.
+fn without_restored_new_art(id: &str, params: &Value, restores: bool) -> Result<Option<Value>> {
+    let replaces = match id {
+        "select.set" => true,
+        "select.typePath" => params.get("mode").is_none_or(|mode| mode.is_null() || mode == "set"),
+        _ => false,
+    };
+    if !restores || !replaces || params.get(super::select::RESTORED_NEW_ART).is_none() {
+        return Ok(None);
+    }
+    super::ids_param(params, super::select::RESTORED_NEW_ART, id)?;
+    let mut documented = params.clone();
+    if let Some(given) = documented.as_object_mut() {
+        given.remove(super::select::RESTORED_NEW_ART);
+    }
+    Ok(Some(documented))
 }
 
 /// The command id a misspelled `id`, which names no command, most likely meant: the nearest one,
@@ -1412,9 +1440,10 @@ pub(crate) fn unknown_command(id: &str) -> crate::EngineError {
 impl crate::Session {
     /// [`check_params`], and [`check_effect_params`] for the effects `effect.setParams` edits in
     /// this session's document (not as a step of a `command.batch`: what it edits is only there
-    /// once the steps before it ran).
+    /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
-        check_params(id, params)?;
+        let documented = without_restored_new_art(id, params, self.restoring_selection)?;
+        check_params(id, documented.as_ref().unwrap_or(params))?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             for effect in super::effectcmd::set_params_effects(self, params) {
                 check_effect_params(id, &effect, given)?;

@@ -685,6 +685,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     // own, so a rename open in a row does not move into a tile.
     let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid, reverts, in_place));
     let list = PresetBrowser::<StyleKey>::list_id(browser_id);
+    crate::graphics::note_drawing(ui.ctx(), list);
     let takes_object = move |drag: &PanelDrag, _: &DropAt<StyleKey>| dropped_object(drag, uid, reverts).is_some();
     // A style dragged from this panel's list.
     let ours = move |drag: &ListDrag<StyleKey>| drag.list == list;
@@ -1025,7 +1026,9 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<Butto
         Some(name) => chip.description(name),
         None => chip,
     };
-    Some(chip.show(ui))
+    let chip = chip.show(ui);
+    crate::graphics::note_drawing(ui.ctx(), chip.response.id);
+    Some(chip)
 }
 
 /// A new style from the selection, first asking for its name (`ask`) in Graphic Style Options.
