@@ -571,7 +571,7 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
 /// the color picked for it, to the nearest of the 256 steps a channel that the setting's `#rrggbb` has. Both hold where
 /// the working space is wider than sRGB. There, the color picker's OK keeps a color outside sRGB that it did not change,
 /// also when the document got another RGB profile while the picker was open. On every page `ui.dialog.set` takes
-/// `#rrggbb` text of the working space and a display color, and refuses other numbers.
+/// `#rrggbb` text of the working space, a display color and `null` for the default, and refuses other numbers.
 #[test]
 fn the_custom_shading_color_swatch_takes_the_picked_color() {
     use craft::ui::dialog::StackDialog as _;
@@ -628,6 +628,9 @@ fn the_custom_shading_color_swatch_takes_the_picked_color() {
     let expected = row_color::stored_text([0.2, 0.4, 0.6]);
     for page in ["lighting", "object"] {
         h.set("__page", json!(page));
+        h.set("shadingCustom", Value::Null);
+        let reset = h.json("shadingCustom");
+        assert!(reset.is_null() || reset == "#000000", "{page}: {reset}");
         h.set("shadingCustom", json!("#3366AA"));
         assert_eq!(h.json("shadingCustom"), "#3366AA", "{page}");
         h.set("shadingCustom", json!([0.2, 0.4, 0.6]));

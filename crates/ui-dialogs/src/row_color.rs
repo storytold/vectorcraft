@@ -12,6 +12,7 @@ use vectorcraft_color::css::hex_of;
 use vectorcraft_color::value::{color_value, stored_color_value};
 
 use super::revolve::parse_rgb_hex;
+use super::three_d_classic::parse_shading_color;
 
 /// The form in which parameters hold the colors of a dialog's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,9 @@ pub enum ColorForm {
     Command,
     /// `#rrggbb` text in the working RGB space, for a command that may take no other form.
     WorkingText,
+    /// The custom shading color of a 3D (Classic) effect: `#rrggbb` text in the working RGB space. The effect shades with
+    /// black for any other value.
+    Shading,
     /// `#rrggbb` text in display sRGB, or a color object: the parameters of a plug-in, and the light of a 3D effect.
     DisplayText,
 }
@@ -39,16 +43,18 @@ impl ColorForm {
     pub fn of_param(self, key: &str) -> Self {
         match (self, key) {
             (Self::Working, "lightColor") => Self::DisplayText,
-            (Self::Working, "shadingCustom") => Self::WorkingText,
+            (Self::Working, "shadingCustom") => Self::Shading,
             _ => self,
         }
     }
 
-    /// The display color that a row shows for the parameter `value`; `None` when it holds no color.
+    /// The display color that a row shows for the parameter `value`. When it holds no color, that is black for
+    /// [`Shading`](Self::Shading) and `None` for the other forms.
     pub fn shown(self, value: &Value) -> Option<[f32; 3]> {
         match (self, value) {
             (Self::Working, _) => shown_value(value, stored_color_value),
             (Self::Command | Self::WorkingText, _) => shown_value(value, color_value),
+            (Self::Shading, _) => Some(shown(&parse_shading_color(value.as_str()))),
             // test-lint: allow hex-alpha installed manifests, stored effects and recorded steps can hold one
             (Self::DisplayText, Value::String(hex)) => Color::from_hex(hex).map(|color| color.to_rgb_uncalibrated()),
             (Self::DisplayText, _) => vectorcraft_plugins::manifest::color_value(value).as_ref().map(shown),
@@ -59,7 +65,7 @@ impl ColorForm {
     pub fn stored(self, rgb: [f32; 3]) -> Value {
         match self {
             Self::Working | Self::Command => stored(rgb),
-            Self::WorkingText => json!(stored_text(rgb)),
+            Self::WorkingText | Self::Shading => json!(stored_text(rgb)),
             Self::DisplayText => json!(hex_of(rgb)),
         }
     }
@@ -70,12 +76,14 @@ impl ColorForm {
         if self.shown(value).is_some_and(|shown| same_color(shown, rgb)) { value.clone() } else { self.stored(rgb) }
     }
 
-    /// The parameter for `color`. An RGB color keeps its numbers in the working RGB space, in 256 steps a channel as
-    /// text, and a color of another model becomes the RGB color that shows as it.
+    /// The parameter for `color`. An RGB color keeps its numbers in the working RGB space: `Working` and `Command` hold
+    /// them as `#rrggbb` text when that shows as the same color, else as `[r, g, b]`, and `WorkingText` and `Shading` as
+    /// text in 256 steps a channel. `DisplayText` holds the display color as text. A color of another model becomes the
+    /// RGB color that shows as it.
     pub fn of_color(self, color: &Color) -> Value {
         match (self, color) {
             (Self::Working | Self::Command, Color::Rgb { .. }) => working_value(color.to_rgb_uncalibrated()),
-            (Self::WorkingText, Color::Rgb { .. }) => json!(hex_of(color.to_rgb_uncalibrated())),
+            (Self::WorkingText | Self::Shading, Color::Rgb { .. }) => json!(hex_of(color.to_rgb_uncalibrated())),
             _ => self.stored(shown(color)),
         }
     }

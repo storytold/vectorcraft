@@ -2574,14 +2574,18 @@ the gradient stop options, Layer Options and the tones of Duotone cannot be a he
 
 A color row in the dialog of a command, an effect or a plug-in shows and takes `[r, g, b]` from 0 to 1 in display sRGB.
 The dialog gives the command, the effect or the plug-in the same color in the numbers that it takes, which for a command
-or an effect are those of the document's RGB space. These color fields hold another form:
+or an effect are those of the document's RGB space. Where a parameter holds `#rrggbb` text, it gets the nearest color that
+256 steps a channel of that space give, which can differ from the picked color by a step or two. These color fields hold
+another form:
 
 - `background` and `matte` in the raster export options: the export command's own value, such as `"#336699"` in the
   document's RGB space.
 - `shadingCustom` of the 3D (Classic) effects: `#rrggbb` in the document's RGB space. `ui.dialog.set` also takes
-  `[r, g, b]` from 0 to 1 in display sRGB.
+  `[r, g, b]` from 0 to 1 in display sRGB, and `null` for the default.
 - `lightColor` of the 3D effects: `#rrggbb` in display sRGB.
 - `matte` in Save for Web (Legacy): `[red, green, blue]` from 0 to 255 in display sRGB.
+- `backgroundColor` in the Output Settings of Save for Web (Legacy): `none`, `matte`, `white`, `black`, or `#rrggbb` in
+  the document's RGB space.
 
 In Preferences, for preferences with one value, `ui.dialog.set` takes the values that `prefs.set` takes and refuses
 the others. A menu preference takes the ID of a choice or its label in any case, and `ui.dialog.fields` shows the ID.

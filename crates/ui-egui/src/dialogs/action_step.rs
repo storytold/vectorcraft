@@ -117,7 +117,7 @@ impl Rows {
             Self::Command { .. } => {
                 for (key, written) in &mut changed {
                     if let (Some(recorded), Some(picked)) = (params.get(key), fields.color(key))
-                        && let Some(color) = command::in_recorded_model(recorded, picked)
+                        && let Some(color) = command::picked_components(key, recorded, picked)
                     {
                         *written = color;
                     }

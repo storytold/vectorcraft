@@ -699,7 +699,7 @@ fn is_color_param(command: &str, key: &str) -> bool {
     }
     key == "color"
         || key.ends_with("Color")
-        || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "matte" | "against" | "source" | "from" | "to" | "value")
 }
 
 /// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
@@ -708,11 +708,13 @@ fn is_step_text(command: &str, key: &str) -> bool {
     STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
 }
 
-/// The display color `picked` in the color model of the color `recorded` as its components; `None` for one that was
-/// recorded as text.
-pub(super) fn in_recorded_model(recorded: &Value, picked: [f32; 3]) -> Option<Value> {
+/// The components of the display color `picked` for the param `key`, which holds the color `recorded` as its components.
+/// A `color` keeps the recorded color model. An export's background or matte becomes RGB in the working space. `None` for
+/// a color that was recorded as text.
+pub(super) fn picked_components(key: &str, recorded: &Value, picked: [f32; 3]) -> Option<Value> {
     let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
-    Some(crate::panels::color_json(&vectorcraft_color::Color::from_display_rgb_in(picked, recorded.model())))
+    let color = if key == "color" { recorded.changed_to(picked) } else { vectorcraft_color::Color::from_display_rgb(picked) };
+    Some(crate::panels::color_json(&color))
 }
 
 /// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
@@ -1010,7 +1012,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
         Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
         Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
         // A color as its components.
-        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background") => {
+        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
             Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
         }
         _ => return None,

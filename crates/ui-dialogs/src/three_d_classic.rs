@@ -228,9 +228,13 @@ fn shading_custom() -> Param {
     .on_set(set_shading_custom)
 }
 
-/// Sets the custom shading color from outside its swatch, on every page: `#rrggbb` text in the working RGB space, or a
-/// display color as three numbers from 0 to 1.
+/// Sets the custom shading color from outside its swatch on every page. It takes `#rrggbb` text in the working RGB
+/// space or a display color as three numbers from 0 to 1. A `null` value removes the field and restores the default.
 pub(crate) fn set_shading_custom(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if value.is_null() {
+        fields.remove(key);
+        return Ok(());
+    }
     if let Some(text) = value.as_str().filter(|text| parse_rgb_hex(text).is_some()) {
         fields.set(key, text);
         return Ok(());

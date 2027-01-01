@@ -79,12 +79,14 @@ fn each_form_stores_a_color_as_its_reader_takes_it() {
     in_space(cms::DISPLAY_P3, || {
         assert_eq!(ColorForm::DisplayText.stored(picked), json!(hex));
         assert_eq!(ColorForm::DisplayText.shown(&json!(hex)), Some(picked));
-        assert_eq!(ColorForm::WorkingText.stored(picked), json!(stored_text(picked)));
+        for form in [ColorForm::WorkingText, ColorForm::Shading] {
+            assert_eq!(form.stored(picked), json!(stored_text(picked)), "{form:?}");
+        }
         for form in [ColorForm::Working, ColorForm::Command] {
             assert_eq!(form.shown(&form.stored(picked)), Some(picked), "{form:?}");
         }
         let raw = Color::from_hex(hex).unwrap();
-        for form in [ColorForm::Working, ColorForm::Command, ColorForm::WorkingText] {
+        for form in [ColorForm::Working, ColorForm::Command, ColorForm::WorkingText, ColorForm::Shading] {
             assert_eq!(form.of_color(&raw), json!(hex), "{form:?}");
         }
         assert_eq!(ColorForm::DisplayText.of_color(&raw), json!(hex_of(shown(&raw))));
@@ -124,8 +126,19 @@ fn the_params_of_a_plug_in_effect_hold_display_colors() {
     let forms = ["stylize.dropShadow", "plugin.gone"].map(ColorForm::of_effect);
     assert_eq!(forms, [ColorForm::Working, ColorForm::DisplayText]);
     let keys = ["color", "lightColor", "shadingCustom"];
-    assert_eq!(keys.map(|key| forms[0].of_param(key)), [ColorForm::Working, ColorForm::DisplayText, ColorForm::WorkingText]);
+    assert_eq!(keys.map(|key| forms[0].of_param(key)), [ColorForm::Working, ColorForm::DisplayText, ColorForm::Shading]);
     assert_eq!(keys.map(|key| forms[1].of_param(key)), [ColorForm::DisplayText; 3]);
+}
+
+/// The custom shading color shows white for `#ffffff` and black for short hex, named colors, and null.
+#[test]
+fn the_custom_shading_color_shows_black_for_values_the_effect_does_not_read() {
+    in_space(cms::SRGB, || {
+        for value in [json!("#fff"), json!("red"), Value::Null] {
+            assert_eq!(ColorForm::Shading.shown(&value), Some([0.0; 3]), "{value}");
+        }
+        assert_eq!(ColorForm::Shading.shown(&json!("#ffffff")), Some([1.0; 3]));
+    });
 }
 
 /// A row that draws itself takes the answer to its own request once, and keeps its value when the answer is the color
