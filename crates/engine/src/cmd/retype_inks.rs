@@ -694,11 +694,9 @@ pub(super) struct OtherInk {
     pub(super) found: Vec<Vec<Vec<GlyphMatch>>>,
     /// The glyphs of every font compared that each piece matches, `None` for one that matches none.
     pub(super) matches: Vec<Option<Vec<GlyphMatch>>>,
-    /// The pieces matched in the faces of the pieces beside them, by number.
-    pub(super) rescued: HashSet<usize>,
     /// The ids of the letters read from one part.
     pub(super) split_letters: HashSet<NodeId>,
-    /// How many pieces each face fits ([`face_votes`]).
+    /// How many letters each face fits ([`face_votes`]).
     pub(super) votes: Vec<(u32, usize, f64)>,
     pub(super) indexes: Vec<RetypeIndex>,
     /// The shapes in the first ink that are the inside of one of these letters, by number.
@@ -797,8 +795,7 @@ fn read_in(
         let keys: Vec<_> = keys.iter().copied().filter(|key| admitted.contains(key)).collect();
         RetypeIndex::build_near_in(s.db, set, &BTreeSet::new(), &keys, s.script).with_near_work(share)
     };
-    let (mut rescued, remaining) = shared_face_matches(&others, &mut found, build, s.tolerance, s.tolerance);
-    if let Some(remaining) = remaining {
+    if let Some(remaining) = shared_face_matches(&others, &mut found, build, s.tolerance, s.tolerance) {
         near.work -= share - remaining;
         limited |= !admitted.is_empty() && remaining == 0;
     }
@@ -810,7 +807,7 @@ fn read_in(
     let separated = touching::separated(others, apart, None);
     // The letters cut from a part keep the glyphs of one font for the type, and of every font for the list.
     let (from, every) = (separated.from.clone(), separated.matches.clone());
-    let (pieces, split_letters) = separated.renumbered(&mut found, &mut rescued);
+    let (pieces, split_letters) = separated.renumbered(&mut found);
     let votes = if votes.is_empty() { face_votes(&found) } else { votes };
     // A letter is listed when its own middle lies in the area, wherever that of the part it was cut from lies.
     // The letters around those only tell whether the group is lettering ([`in_area`]).
@@ -830,9 +827,6 @@ fn read_in(
         let group = (pc.image, pc.other);
         pc.after_barrier = barrier || last != Some(group);
         (last, barrier) = (Some(group), false);
-        if rescued.contains(&i) {
-            out.rescued.insert(out.pieces.len());
-        }
         out.pieces.push(pc);
         out.from.push(source.get(from).copied().unwrap_or(from));
         out.matches.push(every.or_else(|| parts.first().cloned()));

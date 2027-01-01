@@ -288,14 +288,14 @@ fn each_letter_must_agree_with_the_first_even_with_a_beside_anchor() {
     };
     let pc = piece(0, glyph('n', 36.0));
     let second = GlyphMatch { origin: Point::new(20.0, 0.0), ..anchor.clone() };
-    let line = super::super::new_line(&pc, std::slice::from_ref(&anchor), TOLERANCE).unwrap();
+    let line = super::super::new_line(&pc, &anchor, vec![], TOLERANCE);
     assert!(line.continues(&pc, &second));
     assert!(reading(anchor.clone(), second.clone()).is_some());
     for (size, turn, baseline) in [(0.02, 0.0, 0.0), (0.0, 0.02, 0.0), (0.0, 0.0, 1.2)] {
         let first = GlyphMatch { scale: anchor.scale * (1.0 - size), angle: -turn, origin: Point::new(0.0, -baseline), ..anchor.clone() };
         let next = GlyphMatch { scale: anchor.scale * (1.0 + size), angle: turn, origin: Point::new(20.0, baseline), ..second.clone() };
         assert!(on_one_line(&anchor, &first, TOLERANCE) && on_one_line(&anchor, &next, TOLERANCE));
-        let line = super::super::new_line(&pc, std::slice::from_ref(&first), TOLERANCE).unwrap();
+        let line = super::super::new_line(&pc, &first, vec![], TOLERANCE);
         assert!(!line.continues(&pc, &next));
         assert!(reading(first, next).is_none());
     }
@@ -428,15 +428,14 @@ fn conversion_uses_one_face_for_all_letters_of_a_part() {
         assert_eq!(separated.matches.len(), 2);
         assert!(separated.matches.iter().flatten().all(|ms| ms.len() == 2));
         let mut found = vec![vec![]];
-        let mut rescued = Default::default();
-        let _ = separated.renumbered(&mut found, &mut rescued);
+        let _ = separated.renumbered(&mut found);
         let faces: Vec<_> = found.iter().flatten().flatten().map(|m| m.face.id()).collect();
         assert_eq!(faces, [expected, expected]);
         part.faces.clear();
     }
 }
 
-/// The split markers follow the new piece numbers and leave whole glyphs eligible for line matching.
+/// The matches follow the new piece numbers, and only the letters cut from a part are marked as split.
 #[test]
 fn renumbering_marks_only_letters_cut_from_a_part() {
     let ink = glyph('n', 36.0);
@@ -447,12 +446,13 @@ fn renumbering_marks_only_letters_cut_from_a_part() {
         Touching { piece: 1, letters: vec![letter(), letter()], conversion_face: face.id() },
         Touching { piece: 2, letters: vec![letter()], conversion_face: face.id() },
     ];
-    let mut found = vec![vec![vec![n_match(face.clone())]]; 4];
-    let mut rescued = [3].into_iter().collect();
-    let (pieces, split_letters) = separated(pieces, read, None).renumbered(&mut found, &mut rescued);
+    // Each piece matches one glyph, whose id is the piece's number.
+    let mut found: Vec<_> = (0..4).map(|gid| vec![vec![GlyphMatch { gid, ..n_match(face.clone()) }]]).collect();
+    let (pieces, split_letters) = separated(pieces, read, None).renumbered(&mut found);
     assert_eq!(pieces.len(), 5);
     assert_eq!(split_letters, HashSet::from([pieces[1].id, pieces[2].id]));
-    assert_eq!(rescued, HashSet::from([1, 2, 3, 4]));
+    let n = n_match(face).gid;
+    assert_eq!(found.iter().map(|parts| parts[0][0].gid).collect::<Vec<_>>(), [0, n, n, n, 3]);
 }
 
 #[test]

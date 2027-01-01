@@ -1231,7 +1231,7 @@ pub(super) fn upright(found: &[GlyphMatch], turn: f64) -> impl Iterator<Item = G
         .map(|m| GlyphMatch { alts: vec![], alt_residuals: vec![], ..m })
 }
 
-fn angle_apart(a: f64, b: f64) -> f64 {
+pub(super) fn angle_apart(a: f64, b: f64) -> f64 {
     ((a - b + PI).rem_euclid(TAU) - PI).abs()
 }
 
@@ -1418,14 +1418,11 @@ pub(super) struct Separated {
 }
 
 impl Separated {
-    /// Returns the pieces and the IDs of the split letters. Updates `found` and `rescued` to use
-    /// the new piece numbers. Each part read as letters uses one conversion face.
-    pub(super) fn renumbered(self, found: &mut Vec<Vec<Vec<GlyphMatch>>>, rescued: &mut HashSet<usize>) -> (Vec<Piece>, HashSet<NodeId>) {
-        let (mut parts, mut again) = (Vec::with_capacity(self.pieces.len()), HashSet::new());
-        for (k, (from, matches)) in self.from.into_iter().zip(self.matches).enumerate() {
-            if matches.is_some() || rescued.contains(&from) {
-                again.insert(k);
-            }
+    /// Returns the pieces and the IDs of the split letters. Updates `found` to use the new piece
+    /// numbers. Each part read as letters uses one conversion face.
+    pub(super) fn renumbered(self, found: &mut Vec<Vec<Vec<GlyphMatch>>>) -> (Vec<Piece>, HashSet<NodeId>) {
+        let mut parts = Vec::with_capacity(self.pieces.len());
+        for (from, matches) in self.from.into_iter().zip(self.matches) {
             parts.push(match matches {
                 Some(mut ms) => {
                     let face = self.conversion_faces.get(&from).copied();
@@ -1435,7 +1432,7 @@ impl Separated {
                 None => found.get_mut(from).map(std::mem::take).unwrap_or_default(),
             });
         }
-        (*found, *rescued) = (parts, again);
+        *found = parts;
         (self.pieces, self.split_letters)
     }
 }

@@ -2500,6 +2500,69 @@ fn the_rows_of_an_image_stay_one_point_type_object_each() {
 }
 
 #[test]
+fn the_bars_and_round_letters_of_an_image_are_those_of_the_font_beside_them() {
+    // Traced, an I and an l are bars that fit glyphs of many fonts, and an o fits a Greek one a little closer.
+    let rows: [(&str, &str, &str); _] = [
+        ("IVORY", "Source Sans 3", "Bold"),
+        ("I AM", "Source Sans 3", "Bold"),
+        ("III ONLY", "Source Sans 3", "Bold"),
+        ("Illness", "Inter", "Regular"),
+        ("over the dog", "Source Sans 3", "Regular"),
+    ];
+    for (text, font, style) in rows {
+        let mut s = session();
+        lettering(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 36, "font": font, "style": style}), 4.0);
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"], json!([text]), "{r}");
+        assert_eq!([&r["fonts"][0]["family"], &r["fonts"][0]["style"]], [font, style], "{text}: {r}");
+    }
+}
+
+#[test]
+fn bars_alone_in_an_image_become_upright_letters() {
+    for text in ["I", "II"] {
+        let mut s = session();
+        lettering(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 36, "font": "Source Sans 3", "style": "Bold"}), 4.0);
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"], json!([text]), "{r}");
+    }
+}
+
+#[test]
+fn a_bold_heading_in_an_image_keeps_its_style_above_rows_of_a_lighter_one() {
+    // The lighter style, which most letters fit, has bars of the heading's proportions too: a macron and a stress mark.
+    for heading in ["IVORY", "HILL", "III"] {
+        let mut s = session();
+        let rows = [(heading, "Bold"), ("quick brown", "Regular"), ("over the dog", "Regular")];
+        let mut all = kurbo::BezPath::new();
+        let mut ids = vec![];
+        for (k, (text, style)) in rows.iter().enumerate() {
+            let y = 100.0 + 60.0 * k as f64;
+            let id = outlined(&mut s, json!({"x": 40, "y": y, "text": text, "size": 36, "font": "Source Sans 3", "style": style}));
+            all.extend(outline_of(&s, id).iter());
+            ids.push(id);
+        }
+        let (png, _) = drawn(&all, 4.0, 12.0);
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.hide", &json!({})).unwrap();
+        placed_image(&mut s, &png);
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"], json!(rows.map(|(text, _)| text)), "{r}");
+        let styles: Vec<_> = r["fonts"].as_array().unwrap().iter().map(|f| f["style"].clone()).collect();
+        assert_eq!(styles, rows.map(|(_, style)| style), "{r}");
+    }
+}
+
+#[test]
+fn a_font_list_counts_the_bar_of_a_word_for_the_font_of_the_word() {
+    let mut s = session();
+    lettering(&mut s, json!({"x": 40, "y": 100, "text": "IVORY", "size": 36, "font": "Source Sans 3", "style": "Bold"}), 4.0);
+    let r = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    let bold = r["fonts"].as_array().unwrap().iter().find(|f| f["family"] == "Source Sans 3" && f["style"] == "Bold");
+    assert_eq!((&r["shapes"], &bold.unwrap()["matched"]), (&json!(5), &json!(5)), "{r}");
+}
+
+#[test]
 fn a_color_masked_image_is_read_as_it_shows() {
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
