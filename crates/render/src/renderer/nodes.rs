@@ -565,7 +565,8 @@ impl Renderer {
     /// the last check ([`vectorcraft_doc::placed_document::reads_state`]), along with kept live expansions
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
-    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. A symbol in an opacity mask
+    /// counts where a Repeat measures it ([`measures_symbol_art`]). The same rules
     /// apply to bounds kept for a pass over artboards, except that [`Self::let_go_of_pass_brush_art`]
     /// drops all of those that hold brush art. The places of the Rasterize images of type
     /// ([`crate::fx::rasterize_stage`]) and the regions that clipping paths of type clip to
@@ -575,32 +576,32 @@ impl Renderer {
         let reads = vectorcraft_doc::placed_document::reads_state();
         if reads != self.placed_reads {
             self.placed_reads = reads;
-            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_named_art(n));
-            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             // The Transform effects of a symbol instance turn about the box of its art, and those of a group
             // about the box of the placed documents and the instances in it.
-            self.fx_stages.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.fx_stages.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.painted_clips.clear();
         }
         let fonts = vectorcraft_text::layout_inputs();
         if fonts != self.layout_fonts {
             self.layout_fonts = fonts;
-            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_named_art(n));
             // The region that a clipping path of type clips to is the outlines of its glyphs.
-            self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !holds_instance(node));
+            self.clips.retain(|(node, _, _, text, _)| !text && !crate::holds_placed_document(node) && !measures_symbol_art(node));
             self.snapped_clips.clear();
             self.painted_clips.clear();
             // The places of the Rasterize image of type follow the outlines of its glyphs, and symbol
             // art and placed documents can hold type.
-            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.fx_stages.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
         }
     }
 
@@ -644,7 +645,7 @@ impl Renderer {
             // The copies of a repeat are placed by the size of the symbol art in them, and the outline of
             // placed images holds the inline graphics of the type in them.
             self.clips.retain(|(node, ..)| !measures_symbol_art(node));
-            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_instance(&n)));
+            self.snapped_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !measures_symbol_art(&n)));
             // An image on white is as large as the brush art in it.
             self.painted_clips.retain(|(node, ..)| node.upgrade().is_some_and(|n| !holds_named_art(&n)));
             // Between frames, `doc` may be the document of the last frame, edited in place: what 3D art
@@ -765,9 +766,9 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
-            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // The members of a group, symbol art and placed documents can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
@@ -1478,6 +1479,7 @@ impl Renderer {
         // doesn't dim it: it is no object around the isolated one.
         let shared_masks = std::mem::take(&mut self.shared_masks);
         let settled = std::mem::replace(&mut self.isolation_settled, true);
+        let brush = std::mem::take(&mut self.brush_overprints);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -1540,6 +1542,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
         self.isolation_settled = settled;
+        self.brush_overprints = brush;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1555,8 +1558,17 @@ impl Renderer {
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let outer = self.isolation_settled;
         self.isolation_settled = outer || f.opts.isolated == Some(a.id);
-        self.draw_arc_now(ctx, f, a);
+        self.in_blend_of(a, |r| r.draw_arc_now(ctx, f, a));
         self.isolation_settled = outer;
+    }
+
+    /// `draw`s `n`. In the art of a brush that blends as one picture, the inline graphics of type cover what is
+    /// below them in it, so [`Self::brush_overprints`] is off there.
+    fn in_blend_of(&mut self, n: &Node, draw: impl FnOnce(&mut Self)) {
+        let outer = self.brush_overprints;
+        self.brush_overprints &= n.blend == vectorcraft_color::BlendMode::Normal;
+        draw(self);
+        self.brush_overprints = outer;
     }
 
     /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
@@ -1730,6 +1742,11 @@ impl Renderer {
 
     /// [`Self::draw_node`] after culling and Layer Options.
     fn draw_layer_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
+        self.in_blend_of(n, |r| r.draw_layer_node_in_brush(ctx, f, n));
+    }
+
+    /// [`Self::draw_layer_node`] with [`Self::brush_overprints`] as `n` has it.
+    fn draw_layer_node_in_brush(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
         // Isolation mode: the art around the isolated container draws dimmed (#833).
         if let Some((isolated, path)) = self.isolation_path(f) {
             // A container on the way down to it draws as usual: its members decide.
@@ -1995,8 +2012,8 @@ impl Renderer {
             let mut used = self.symbol_nodes;
             let repainted = self.repaints_three_d(f, n, symbol);
             let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
-            let placed = match f.doc.symbol_slice_map(symbol, xf) {
-                Some(m) => self.sliced_art(f.doc, art, &m, xf, n, &mut used),
+            let placed = match f.symbols.slice_map(symbol, xf) {
+                Some(m) => self.sliced_art(f.symbols, art, &m, xf, n, &mut used),
                 None => {
                     let count = art.count() as u64;
                     let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, xf, None, Some(n)), count));
@@ -2232,11 +2249,14 @@ impl Renderer {
     /// copy of the art of a placed file (`kept`: kept between frames, see [`Self::draw_kept_node`]).
     pub(crate) fn draw_placed_art(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, kept: bool) {
         let outer = std::mem::replace(&mut self.made_again, !kept);
+        // The type in a symbol is part of that symbol's picture, not of a brush's art.
+        let brush = std::mem::take(&mut self.brush_overprints);
         if kept {
             self.draw_kept_node(ctx, f, art);
         } else {
             self.draw_forced_arc(ctx, f, art);
         }
+        self.brush_overprints = brush;
         self.made_again = outer;
     }
 

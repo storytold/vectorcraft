@@ -226,13 +226,13 @@ pub(crate) use legacy_text::{FONT_NAMES_CUT, NESTED_MASK_LEFT_OUT, PATHS_MASK_LE
 pub(crate) use masks::PER_LAYER;
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
-#[cfg(test)]
-pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(any(test, feature = "work-count"))]
 pub use ops::MAX_OUTLINE_LINES;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(super) use ops::same_place;
+#[cfg(test)]
+pub(crate) use ops::{LOOKS_LIMIT, STYLE_LIMIT};
 pub use ops::{
     MAX_FILE_LOOK_PAIRS, ParsedStyle, measure_with_strokes, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient,
     parsed_type_pattern, puckers_outline, read_panel_style, read_parsed_style, read_style_list, reshapes_whole,
@@ -245,7 +245,7 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::MAX_PLACED_ELSEWHERE;
 pub use types::MAX_SIDE as MAX_AI_ART_COORD;
 pub(crate) use types::default_black;
-pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
+pub(crate) use types::{APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, STYLES_PAST_LIMIT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
     BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
@@ -362,9 +362,9 @@ pub struct Structure {
     /// gradient, placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
     pub text_paints: HashMap<String, Arc<TypePaint>>,
-    /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
-    /// of a font apart for type whose font record keeps no version (see
-    /// `ate::Texts::with_page_widths`): none until the importer sets them.
+    /// The widths a `.ai`'s PDF part gives the characters of its fonts. They tell copies apart and
+    /// can pick the only matching face of a given version when the search is complete (see
+    /// `ate::Texts::with_page_widths`). The importer sets them.
     pub page_widths: vectorcraft_pdf::PageWidths,
     /// The file's `%AI24_LargeCanvasScale` (1 when it declares none), applied or not.
     pub canvas_scale: f64,
@@ -1191,12 +1191,16 @@ struct Reader<'a> {
     brush_art_looks: HashMap<String, usize>,
     /// The brush art sections with appearance left out, by name.
     brush_art_appearance_left_out: HashSet<String>,
+    /// The brush art sections with objects past the limit of [`Self::style_room`], by name.
+    brush_art_styles_past_limit: HashSet<String>,
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
     /// The patterns kept whose tiles lost appearance, by the name the document has the pattern by: a
     /// pattern defined again counts only its last definition.
     pattern_appearance_left_out: HashSet<String>,
+    /// The patterns kept with objects past the limit of [`Self::style_room`], by the same names.
+    pattern_styles_past_limit: HashSet<String>,
     /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
     /// what those hold, apart from its text slots ([`Self::kept_type`]).
     hidden_ids: HashSet<NodeId>,
@@ -1220,8 +1224,13 @@ struct Reader<'a> {
     step_copies: Vec<(NodeId, NodeId)>,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,
+    /// The document's names of the symbols read, each with the notes on its art, until the symbols are
+    /// checked ([`Reader::note_kept_symbols`]).
+    symbol_notes: Vec<(String, Vec<String>)>,
     /// The symbol names whose artwork lost appearance.
     symbol_appearance_left_out: HashSet<String>,
+    /// The names of the symbols with objects past the limit of [`Self::style_room`].
+    symbol_styles_past_limit: HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1272,6 +1281,8 @@ struct Reader<'a> {
     member_looks: member_looks::MemberLooks,
     /// What the placed PDFs in symbols may still take in this read.
     symbol_pdfs: art::SymbolPdfs,
+    /// The images of the placed PDFs outside symbols in this read.
+    placed_images: art::PlacedPdfImages,
     /// The patterns and spot inks of the placed PDFs read. `None` for a reader that doesn't keep
     /// them: what a placed PDF paints with a pattern is unpainted, and the colors of its spot inks
     /// aren't linked.
@@ -1313,6 +1324,8 @@ struct Reader<'a> {
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
     /// objects read ([`types::NodeRoom`]).
     looks_room: usize,
+    /// The room for the graphic styles that the objects take, those of definitions included.
+    style_room: types::StyleRoom,
     /// The drawn looks of parts that came in with their appearance, by the parts' ids, except for those
     /// kept in [`Reader::masked_looks`]. Used when the compound path ends ([`Reader::take_parts_look`],
     /// [`Reader::parts_beside_drawn`]).
@@ -1887,8 +1900,10 @@ impl<'a> Reader<'a> {
             inner_looks: HashSet::new(),
             brush_art_looks: HashMap::new(),
             brush_art_appearance_left_out: HashSet::new(),
+            brush_art_styles_past_limit: HashSet::new(),
             pattern_looks: HashMap::new(),
             pattern_appearance_left_out: HashSet::new(),
+            pattern_styles_past_limit: HashSet::new(),
             hidden_ids: HashSet::new(),
             blend_roles: HashMap::new(),
             blend_record: None,
@@ -1899,7 +1914,9 @@ impl<'a> Reader<'a> {
             barred_steps: Default::default(),
             step_copies: vec![],
             symbol_blends_drawn: Default::default(),
+            symbol_notes: vec![],
             symbol_appearance_left_out: HashSet::new(),
+            symbol_styles_past_limit: HashSet::new(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
@@ -1919,6 +1936,7 @@ impl<'a> Reader<'a> {
             reshaped_points: containers::MAX_RESHAPED_POINTS,
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::in_chunks(node_room.chunks),
+            placed_images: art::PlacedPdfImages::default(),
             placed_parts: Some(placed_pdf::PlacedParts::default()),
             copy_checks: super::CopyChecks::ALL,
             move_checks: super::MAX_MOVE_CHECKS,
@@ -1935,6 +1953,10 @@ impl<'a> Reader<'a> {
             looks_room: node_room.most,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
+            #[cfg(not(test))]
+            style_room: types::StyleRoom::of(node_room.most),
+            #[cfg(test)]
+            style_room: types::StyleRoom::of(ops::STYLE_LIMIT.get().unwrap_or(node_room.most)),
             part_looks: BTreeMap::new(),
             drawn_parts: HashSet::new(),
             replaced_compound: None,

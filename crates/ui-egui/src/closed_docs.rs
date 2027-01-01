@@ -178,7 +178,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
         return Ok(r);
     }
     if io::being_opened(app, &path) {
-        app.status(crate::i18n::fmt(tl!("“{name}” is being opened."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” is being opened.", &[("name", &name)]));
         return Ok(Value::Null);
     }
     let changed = app.saves.changed_on_disk(uid, std::path::Path::new(&path));
@@ -188,7 +188,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     if changed {
         let Some(dialogs) = app.dialogs() else {
             let r = bring_back(app, uid)?;
-            app.status(crate::i18n::fmt(tl!("“{name}” is open as you closed it. Its file has changed on disk."), &[("name", &name)]));
+            app.status(crate::i18n::fmt("“{name}” is open as you closed it. Its file has changed on disk.", &[("name", &name)]));
             return Ok(r);
         };
         let prompt = StandardPrompt::custom(crate::i18n::fmt(tl!("The file of “{name}” has changed on disk."), &[("name", &name)]))
@@ -203,7 +203,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
     let missing = !io::is_web(app) && !std::path::Path::new(&path).exists();
     let r = bring_back(app, uid)?;
     if missing {
-        app.status(crate::i18n::fmt(tl!("“{name}” is open as you closed it. Its file is no longer there."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” is open as you closed it. Its file is no longer there.", &[("name", &name)]));
     }
     Ok(r)
 }
@@ -304,7 +304,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
     app.sync_views();
     restore_view(app, uid, index);
     if changed && let Some(name) = app.session.documents().get(index).map(|d| d.title()) {
-        app.status(crate::i18n::fmt(tl!("“{name}” has changed on disk since you closed it. It is open as the file is now."), &[("name", &name)]));
+        app.status(crate::i18n::fmt("“{name}” has changed on disk since you closed it. It is open as the file is now.", &[("name", &name)]));
     }
 }
 

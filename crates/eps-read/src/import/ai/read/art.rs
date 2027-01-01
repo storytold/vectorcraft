@@ -11,14 +11,16 @@ use super::types::{
     PlacedEps, PlacedPage, PlacedTail, UNSET_BLACK,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
-    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob,
+    ImageObject, Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect,
+    StrokeLayer, V, ps,
 };
 use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
+use crate::import::ai::no_memory;
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
-use vectorcraft_doc::source::{Chunks, Room};
+use vectorcraft_doc::source::{Chunks, Room, SPARE_MEMORY, free_memory};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, Scaling, cancel};
 use vectorcraft_pdf::is_postscript;
@@ -65,6 +67,28 @@ const MAX_SYMBOL_PDF_BYTES: usize = 256 << 20;
 /// are colors that lose a mix of inks, which the page's art keeps where it can.
 fn keeps_art(note: &str) -> bool {
     vectorcraft_pdf::is_outlines_note(note) || note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_text::UnavailableFonts::is_note(note)
+}
+
+/// The box of `art`, a placed PDF's, that is fitted to `bounds`, the box the file measures of it: that
+/// of its paths. An object that reaches past the PDF's page comes in clipped to it, and its clip
+/// measures as the page. With `page`, the box of a page that clips some, the box is that of the objects
+/// in those clips where that one is as large as `bounds` and that of the clips isn't, as a file can
+/// measure either.
+fn placed_box(art: &[Node], bounds: Rect, page: Option<Rect>) -> Option<Rect> {
+    let sized = |b: &Rect| {
+        let same = |a: f64, b: f64| (a - b).abs() <= 0.01 + 0.001 * b;
+        b.width() > 0.0 && b.height() > 0.0 && same(b.width(), bounds.width()) && same(b.height(), bounds.height())
+    };
+    let shown = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
+    let Some(page) = page.filter(|_| !shown.as_ref().is_some_and(sized)) else { return shown };
+    // A clip of the art's own measures as the file measures it.
+    let clips_as_page =
+        |clip: &Node| clip.geometric_bounds().is_some_and(|b| page.inflate(0.01, 0.01).contains_rect(b) && b.inflate(0.01, 0.01).contains_rect(page));
+    let inside = |n: &Node| match (&n.kind, n.children().map(Vec::as_slice)) {
+        (NodeKind::Group { clip: true, .. }, Some([clip, object])) if clips_as_page(clip) => object.geometric_bounds(),
+        _ => n.geometric_bounds(),
+    };
+    art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, inside(n))).filter(sized).or(shown)
 }
 
 /// What the placed PDFs in symbols may still take in this read of the editing data.
@@ -144,6 +168,72 @@ impl SymbolPdfs {
         }
         (self.objects, self.bytes) = (objects, bytes);
         !typed
+    }
+}
+
+/// The images of the placed PDFs outside symbols that the document keeps so far. There is no limit on
+/// them where the free memory isn't known. Where it is, those past `free_of_checks` bytes are kept only
+/// while [`SPARE_MEMORY`] is free.
+#[derive(Debug)]
+pub(super) struct PlacedPdfImages {
+    pub(super) bytes: usize,
+    /// The bytes that are kept without a look at the free memory.
+    pub(super) free_of_checks: usize,
+    /// The keys of the images counted, which the document has once, each with `bytes` before it.
+    images: BTreeMap<String, usize>,
+    /// While the reader of a definition has this count, the images of the document that each reader
+    /// around it reads, those of its symbols included. The outermost is first.
+    around: Vec<BTreeMap<String, ImageBlob>>,
+}
+
+impl Default for PlacedPdfImages {
+    fn default() -> Self {
+        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeMap::new(), around: vec![] }
+    }
+}
+
+impl PlacedPdfImages {
+    /// Counts the images `read` from a placed PDF that are neither counted yet nor among the document's
+    /// images `kept` or those of the readers around this one. Returns whether the document can keep them;
+    /// it counts none of them when it can't. They are in memory already, so only the memory to spare must
+    /// be free.
+    fn takes(&mut self, read: &BTreeMap<String, ImageBlob>, kept: &BTreeMap<String, ImageBlob>) -> bool {
+        let has = |key: &str| self.images.contains_key(key) || self.around.iter().chain([kept]).any(|images| images.contains_key(key));
+        let new: Vec<_> = read.iter().filter(|(key, _)| !has(key)).collect();
+        let bytes = new.iter().fold(self.bytes, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
+        if bytes > self.bytes && bytes > self.free_of_checks && free_memory().is_some_and(|free| free < SPARE_MEMORY) {
+            return false;
+        }
+        for (key, blob) in new {
+            self.images.insert(key.clone(), self.bytes);
+            self.bytes = self.bytes.saturating_add(blob.bytes.len());
+        }
+        true
+    }
+
+    /// Holds `images`, those of the document of a reader that lends this count to the reader of a
+    /// definition, until [`Self::give_back`].
+    pub(super) fn hold(&mut self, images: BTreeMap<String, ImageBlob>) {
+        self.around.push(images);
+    }
+
+    /// The image `key` of a reader around this one, which shares its bytes with that one.
+    fn held(&self, key: &str) -> Option<ImageBlob> {
+        self.around.iter().find_map(|images| images.get(key)).cloned()
+    }
+
+    /// The images held last ([`Self::hold`]).
+    pub(super) fn give_back(&mut self) -> BTreeMap<String, ImageBlob> {
+        self.around.pop().unwrap_or_default()
+    }
+
+    /// Takes the images counted since `bytes` were counted off the count: those of a definition that
+    /// isn't kept.
+    pub(super) fn forget_since(&mut self, bytes: usize) {
+        if self.bytes > bytes {
+            self.images.retain(|_, before| *before < bytes);
+            self.bytes = bytes;
+        }
     }
 }
 
@@ -363,9 +453,11 @@ impl<'a> Reader<'a> {
     /// `/Bounds` the art's box in a space measured from `/Origin` with y down, and `/RTransform`
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
-    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Without data,
-    /// or with a PDF that can't be read or that takes the objects read past their room, nothing is
-    /// drawn. What a pattern past [`MAX_PATTERNS`] paints isn't drawn either.
+    /// group, with the patterns and spot inks it paints with ([`super::placed_pdf`]). Art that the
+    /// PDF's page clips is measured without the page where the box is its size ([`placed_box`]). Without data,
+    /// or with a PDF that can't be read, that takes the objects read past their room or whose images
+    /// there is no memory for ([`PlacedPdfImages`]), nothing is drawn. What a pattern past
+    /// [`MAX_PATTERNS`] paints isn't drawn either.
     ///
     /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
     /// The symbol is left out when its PDF can't be read whole or placed, has more than one page,
@@ -455,7 +547,8 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         let mut art: Vec<Node> = shown.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
-        let bbox = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
+        let clipped = read.warnings.iter().any(|w| w == vectorcraft_pdf::PAST_PAGE_NOTE);
+        let bbox = placed_box(&art, bounds, shown.artboards.first().filter(|_| clipped).map(|a| a.rect));
         // Nothing is drawn.
         let Some(bbox) = bbox.filter(|b| b.width() > 0.0 || b.height() > 0.0) else {
             self.left_out_of_symbol();
@@ -497,6 +590,10 @@ impl<'a> Reader<'a> {
             self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({why} with the placed PDF)"));
             return Ok(());
         }
+        if !in_symbol && !self.placed_images.takes(&read.document.images, &self.doc.images) {
+            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({})", no_memory()));
+            return Ok(());
+        }
         self.node_room = room;
         self.nodes = nodes;
         // The art's own box onto the object's box (its measure of the same art), then its placement,
@@ -520,6 +617,7 @@ impl<'a> Reader<'a> {
         }
         self.reid_imported(&mut art);
         for (key, blob) in read.document.images {
+            let blob = self.placed_images.held(&key).unwrap_or(blob);
             self.doc.images.entry(key).or_insert(blob);
         }
         let gs = self.gs.clone();
@@ -2108,6 +2206,53 @@ mod tests {
             assert_eq!(with_free(Some(SPARE_MEMORY + free), None, || pdfs.takes(&pdf)), kept);
             assert_eq!(pdfs.has_room(), kept);
         }
+    }
+
+    /// The images of placed PDFs outside symbols are kept past the bytes that need no look at the free
+    /// memory only while there is memory to spare, or where the free memory isn't known. An image counts
+    /// once, one that the document has already does not count, and neither does one that is refused.
+    #[test]
+    fn placed_pdfs_need_memory_for_more_images() {
+        use vectorcraft_doc::source::with_free;
+
+        let pdf = |name: &str, bytes: usize| BTreeMap::from([(name.to_owned(), ImageBlob::new("image/png", vec![0; bytes]))]);
+        let (first, second, third) = (pdf("first", 2), pdf("second", 1), pdf("third", 1));
+        let none = BTreeMap::new();
+        let mut images = PlacedPdfImages { free_of_checks: 2, ..PlacedPdfImages::default() };
+        let low = Some(SPARE_MEMORY - 1);
+        let mut takes = |read, kept, free| with_free(free, None, || images.takes(read, kept));
+        assert!(takes(&first, &none, low), "the first bytes need no check");
+        assert!(takes(&first, &none, low), "an image counts once");
+        assert!(!takes(&second, &none, low), "no memory to spare");
+        assert!(takes(&first, &none, low), "a refused image does not count");
+        assert!(takes(&second, &second, low), "the document has the image already");
+        assert!(takes(&second, &none, Some(SPARE_MEMORY)), "memory to spare");
+        assert!(takes(&second, &none, low), "an image counts once past the first bytes");
+        assert!(!takes(&third, &none, low), "no memory to spare for another");
+        assert!(takes(&third, &none, None), "the free memory isn't known");
+    }
+
+    /// The images that the readers around the one of a definition hold need no memory there, and the
+    /// definition shares their bytes. They count as before once they are given back.
+    #[test]
+    fn a_definition_shares_the_images_held_around_it() {
+        use vectorcraft_doc::source::with_free;
+
+        let pdf = |name: &str| BTreeMap::from([(name.to_owned(), ImageBlob::new("image/png", vec![0; 2]))]);
+        let (outer, inner, none) = (pdf("outer"), pdf("inner"), BTreeMap::new());
+        let bytes = Arc::clone(&outer["outer"].bytes);
+        let mut images = PlacedPdfImages { free_of_checks: 0, ..PlacedPdfImages::default() };
+        images.hold(outer);
+        images.hold(inner);
+        for (name, takes) in [("outer", true), ("inner", true), ("other", false)] {
+            assert_eq!(with_free(Some(SPARE_MEMORY - 1), None, || images.takes(&pdf(name), &none)), takes, "{name}");
+        }
+        assert_eq!(images.bytes, 0);
+        assert!(images.held("outer").is_some_and(|b| Arc::ptr_eq(&b.bytes, &bytes)));
+        assert!(images.give_back().contains_key("inner"));
+        assert!(images.held("inner").is_none());
+        assert!(!with_free(Some(SPARE_MEMORY - 1), None, || images.takes(&pdf("inner"), &none)));
+        assert!(images.give_back().contains_key("outer"));
     }
 
     /// The objects in the tiles of a placed PDF's patterns count as the art's do, and a symbol keeps

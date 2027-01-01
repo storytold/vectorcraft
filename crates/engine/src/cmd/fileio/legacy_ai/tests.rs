@@ -170,6 +170,28 @@ fn a_transparent_layer_is_written_opaque_with_a_warning() {
     }
 }
 
+/// The template layers in pattern tiles count as ordinary layers in the checks of a file's art, as those
+/// in layers and symbols do.
+#[test]
+fn template_layers_in_tiles_count_as_ordinary_layers() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = square(&mut d, 10.0, 10.0, filled(RED));
+    let mut notes = layer(&mut d, "Template", vec![art]);
+    if let NodeKind::Layer { template, .. } = &mut notes.kind {
+        *template = true;
+    }
+    let group = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(group)]));
+    let plain = with_plain_templates(d);
+    let mut templates = vec![];
+    plain.patterns[0].art[0].walk(&mut |n| {
+        if n.is_layer() {
+            templates.push(n.is_template());
+        }
+    });
+    assert_eq!(templates, [false]);
+}
+
 /// The template sublayer of a layer with Crop Marks keeps its place in that layer, in its clipping
 /// too, and its state, name and settings stay the layer's.
 #[test]
@@ -303,7 +325,7 @@ fn rendered(raster: &RasterBudget, limit: u32) -> u32 {
 fn place_within(d: &mut Document, limits: symbols::Limits) -> (RasterBudget, symbols::Placed) {
     let symbols = d.symbols.clone();
     let mut raster = RasterBudget::new();
-    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits);
+    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits, None);
     (raster, placed)
 }
 

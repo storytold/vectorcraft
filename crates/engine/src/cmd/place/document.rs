@@ -27,7 +27,7 @@ use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{
     MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
-    read, read_cached_file, reads_revision, saved_preview, unread_links,
+    read, read_cached_same_file, reads_revision, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -44,6 +44,7 @@ use super::super::fileio;
 use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
+use super::PdfArtUse;
 use crate::file_access::ScopeHandle;
 
 /// The largest file placed without a look at the free memory, and the largest in the web app (bytes)
@@ -153,6 +154,8 @@ pub(crate) struct DocumentArt {
     /// Whether a PDF or `.ai` page was read from the file's editing data (its page only a
     /// placeholder, or its PDF part unreadable) instead of from the page.
     pub editing_data: bool,
+    /// Whether the editing copy was read for text size recovery.
+    pub(super) recovered_type_sizes: bool,
     /// Uncropped layers used as alternate link sources during output recovery.
     pub source_layers: Vec<Arc<Node>>,
     /// Whether, once the art is on one layer, its type can flow around a wrap object that was on another
@@ -184,16 +187,15 @@ pub(crate) fn document_art<'a>(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes.into(), None, false), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes.into(), None, PdfArtUse::Preview), Some(LinkBase::file(path)), page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `source` and, for a PDF already read, `opened`: the PDF `source` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again. `linked_pages` means the linked-pages command already checked the file's editing
-/// attachment once, before reading its pages.
+/// the file again. `usage` controls editing data checks and text size recovery for PDF pages.
 fn opened_document_art(
     name: &str,
-    (source, opened, linked_pages): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, bool),
+    (source, opened, usage): (fileio::FileBytes<'_>, Option<&vectorcraft_pdf::Opened>, PdfArtUse),
     base: Option<LinkBase<'_>>,
     page: u32,
     bounding: bool,
@@ -212,7 +214,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (source, opened, !linked_pages), base, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (source, opened, usage), base, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -342,7 +344,17 @@ fn loaded_art(
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };
     let clip = (!bounding).then_some(board);
-    Ok(DocumentArt { doc: l.doc, nodes, clip, frame, warnings: l.warnings, editing_data: false, source_layers, flows_between_layers })
+    Ok(DocumentArt {
+        doc: l.doc,
+        nodes,
+        clip,
+        frame,
+        warnings: l.warnings,
+        editing_data: false,
+        recovered_type_sizes: false,
+        source_layers,
+        flows_between_layers,
+    })
 }
 
 /// The most placed documents read inside one another while their links are resolved.
@@ -746,7 +758,8 @@ fn read_source(
     let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
         // Primed reads are the same as reads through the loader.
         let (art, inks) = watch_inks(|| -> Result<_> {
-            let mut a = opened_document_art(name, (file, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let usage = if shared.is_some() { PdfArtUse::LinkedPages } else { PdfArtUse::Preview };
+            let mut a = opened_document_art(name, (file, opened, usage), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
             let warnings = a.take_warnings();
             let spots = a.doc.images.values().any(ImageBlob::is_psd_separated);
             let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
@@ -1331,7 +1344,10 @@ fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeMap<(String, Stri
             return true;
         }
         seen.insert(file, depth);
-        let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
+        let inner = || {
+            let bytes = full_bytes(&p, read.doc.images.get(&p.key)?)?;
+            read_cached_same_file(&p, &bytes).or_else(|| self::read(&p, &bytes))
+        };
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }
@@ -1369,7 +1385,7 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     // Kept for when the file can't be read again whole.
     let mut last = None;
     if let Some((read, placed_reads, preview)) = remembered {
-        let kept = cms::with_active(cms.clone(), || read_cached_file(p, bytes.as_ref()?));
+        let kept = cms::with_active(cms.clone(), || read_cached_same_file(p, bytes.as_ref()?));
         if placed_reads == reads_revision() && kept.as_ref().is_some_and(|kept| read.ptr_eq(&Arc::downgrade(kept))) {
             note_preview_colors(&p.key, &preview, cms);
             return Some(preview);
@@ -1380,7 +1396,9 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     }
     let made_again = bytes.and_then(|bytes| {
         cms::with_active(cms.clone(), || {
-            let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeMap::new()))?;
+            let whole = |read: &Arc<ReadDocument>| is_whole(read, 0, &mut BTreeMap::new());
+            // The read kept for another buffer of the same bytes is the one that the canvas draws.
+            let read = read_cached_same_file(p, &bytes).filter(whole).or_else(|| read(p, &bytes).filter(whole))?;
             // The files placed in it are read now.
             let placed_reads = reads_revision();
             let failed = vectorcraft_render::decode_failures();
@@ -1453,9 +1471,14 @@ pub(in crate::cmd) fn included_documents<'a>(d: &'a Document, base: LinkBase<'_>
     (full, warnings)
 }
 
-/// The warnings that count linked images and placed documents output as their previews.
-pub(in crate::cmd) const PREVIEW_COUNTS: [fn(usize, &mut Vec<String>); 4] =
-    [super::super::links::warn_image_previews, super::super::links::warn_image_preview_limit, warn_placed_previews, warn_placed_preview_limit];
+/// The warnings that count linked images and placed documents output as their previews, or as nothing.
+pub(in crate::cmd) const PREVIEW_COUNTS: [fn(usize, &mut Vec<String>); 5] = [
+    super::super::links::warn_image_previews,
+    super::super::links::warn_image_preview_limit,
+    warn_placed_previews,
+    warn_placed_preview_limit,
+    warn_placed_without_file,
+];
 
 /// How many previews `warning` counts, if it is one that `tell` gives.
 pub(in crate::cmd) fn previews_counted(tell: fn(usize, &mut Vec<String>), warning: &str) -> Option<usize> {
@@ -1566,7 +1589,7 @@ fn lacks_linked_files(p: &PlacedDocument, blob: &ImageBlob, left: &mut usize) ->
     }
     let _drawing = Drawing::enter()?;
     // The stored bytes alone, with no linked file read.
-    let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw");
+    let opened = opened_document_art(p.link.name(), ((&blob.bytes).into(), None, PdfArtUse::Preview), None, p.page(), p.bounding, p.page_box, "draw");
     let mut opened = opened.ok()?;
     // The art of a read has no template sublayers of its layers, only those of its groups.
     let mut nodes = std::mem::take(&mut opened.nodes);
@@ -1843,16 +1866,18 @@ fn recover_placed(
     let in_files = art.in_placed_files();
     let mut previews = BTreeSet::new();
     let mut recoverable = BTreeSet::new();
+    let mut without_file = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
         |n, _| {
-            if let NodeKind::PlacedDocument(p) = &n.kind
-                && let Some(blob) = out.images.get(&p.key)
-            {
-                recoverable.insert(p.key.clone());
-                if blob.is_proxy() {
-                    previews.insert(p.key.clone());
-                }
+            let NodeKind::PlacedDocument(p) = &n.kind else { return };
+            let Some(blob) = out.images.get(&p.key) else {
+                without_file.insert(p.key.clone());
+                return;
+            };
+            recoverable.insert(p.key.clone());
+            if blob.is_proxy() {
+                previews.insert(p.key.clone());
             }
         },
     );
@@ -1937,10 +1962,14 @@ fn recover_placed(
     if !recovered.is_empty() {
         use_placed_sources(out.to_mut(), &recovered);
     }
+    let warns = matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. });
+    if warns {
+        warn_placed_without_file(without_file.len(), warnings);
+    }
     if !previews.is_empty() {
         let mut limited = staged.limited;
         limited.retain(|key| previews.contains(key));
-        if matches!(art, super::super::links::OutputArt::All | super::super::links::OutputArt::Editable { .. }) {
+        if warns {
             warn_placed_previews(previews.len() - limited.len(), warnings);
             warn_placed_preview_limit(limited.len(), warnings);
         }
@@ -1970,6 +1999,16 @@ pub(in crate::cmd) fn warn_placed_preview_limit(count: usize, warnings: &mut Vec
         n => warnings.push(format!(
             "{n} placed documents output as their previews: the source search reached its read limit. Documents without a preview are left out"
         )),
+    }
+}
+
+/// Warns that `count` placed documents show nothing, because the document they are in does not hold their
+/// files.
+pub(in crate::cmd) fn warn_placed_without_file(count: usize, warnings: &mut Vec<String>) {
+    match count {
+        0 => {}
+        1 => warnings.push("1 placed document shows nothing: neither its file nor a preview of it is in the document (relink it)".into()),
+        n => warnings.push(format!("{n} placed documents show nothing: neither their files nor previews of them are in the document (relink them)")),
     }
 }
 
@@ -2057,10 +2096,12 @@ fn load_placed_file(
     #[cfg(test)]
     OUTPUT_LOADS.with_borrow_mut(|keys| keys.push(p.key.clone()));
     // Inspect the saved bytes directly. The canvas loader may have already followed other files.
-    let mut opened = opened_document_art(name, ((&bytes).into(), None, false), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let editable = matches!(art, super::super::links::OutputArt::Editable { .. });
+    let usage = if editable { PdfArtUse::Editable } else { PdfArtUse::Preview };
+    let mut opened = opened_document_art(name, ((&bytes).into(), None, usage), None, p.page(), p.bounding, p.page_box, "draw").ok()?;
     opened.doc.layers.push(Arc::new(group(std::mem::take(&mut opened.nodes), opened.clip)));
     // Files linked only in the template sublayers that drawing leaves out are not looked for.
-    if !matches!(art, super::super::links::OutputArt::Editable { .. }) {
+    if !editable {
         opened.doc = match opened.doc.without_template_sublayers() {
             Cow::Borrowed(_) => opened.doc,
             Cow::Owned(drawn) => drawn,
@@ -2070,7 +2111,7 @@ fn load_placed_file(
         opened.doc.images.values().any(|blob| {
             blob.is_proxy() || (matches!(art, super::super::links::OutputArt::AllWithReadableLinks(_)) && !blob.plate_files().is_empty())
         });
-    if !preview.is_proxy() && !needs_images {
+    if !preview.is_proxy() && !needs_images && !opened.recovered_type_sizes {
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
@@ -2342,8 +2383,15 @@ fn expand_copies(
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", first.0)))?;
     let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } =
-        document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
+    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } = opened_document_art(
+        p.link.name(),
+        ((&bytes).into(), None, PdfArtUse::Editable),
+        Some(LinkBase::file(Some(&p.link.path))),
+        p.page(),
+        p.bounding,
+        p.page_box,
+        cmd,
+    )?;
     drop(bytes);
     if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
         passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
@@ -2378,7 +2426,7 @@ fn expand_copies(
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
         vectorcraft_doc::cancel::check()?;
-        let (children, threads) = super::copies(d, &nodes, &src.text_threads);
+        let (children, threads) = super::copies(d, &src, &nodes, &src.text_threads);
         let mut art: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
         fitted.show(at, &mut art);
         let mut children: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();
@@ -2652,6 +2700,20 @@ mod tests {
         let blue = now();
         assert_ne!(blue, red, "the preview shows the new art of the placed file");
         assert_eq!(now(), blue);
+    }
+
+    /// Two buffers of the same file produce identical preview bytes from its held read.
+    #[test]
+    fn a_file_in_a_second_buffer_has_the_preview_of_its_read() {
+        let (first, second) = (file("preview-two-buffers"), file("preview-two-buffers"));
+        assert!(!Arc::ptr_eq(&first.1.bytes, &second.1.bytes));
+        let _kept = prime_file(&first, &[], Color::rgb(1.0, 0.0, 0.0));
+        let cms = vectorcraft_color::cms::active();
+        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms);
+        let made = of(&second.1).expect("a preview of the read");
+        for blob in [&first.1, &second.1] {
+            assert_eq!(of(blob).as_deref(), Some(made.as_ref()), "both buffers show the same preview");
+        }
     }
 
     /// A search for a file among more equal files than it looks through says that it reached its limit.

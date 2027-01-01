@@ -9102,6 +9102,36 @@ fn glyph_names_that_say_no_letter_are_noted_where_type_uses_them() {
     assert!(crate::is_loss(UNREAD_NAMES), "writing over the file would keep the wrong letters");
 }
 
+/// Glyph names after a number that is no code are left out, and type at a code that has no other name is noted,
+/// as the name can be its own. A number past the last code gives no note.
+#[test]
+fn glyph_names_after_a_number_that_is_no_code_are_noted() {
+    use crate::import::text::UNREAD_NAMES;
+    let te = |pairs: &str| format!("[{pairs}\nTE\n");
+    let tz = "%AI3_BeginEncoding: _Helvetica Helvetica\n[ 65.5/B\n/_Helvetica/Helvetica 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    let cases = [
+        (te("65.5/B"), "A", 1),
+        (te("-1/B"), "A", 1),
+        (te("65.5/B 65/C"), "A", 0),
+        (te("65.5/B 65/C"), "B", 1),
+        // A pair says that the code shows nothing.
+        (te("65.5/B 65/.notdef"), "A", 0),
+        (te("65/.notdef 65.5/B"), "A", 0),
+        (format!("{}{}", te("65/.notdef"), te("65.5/B")), "A", 0),
+        (te("65.5 66/C"), "A", 0),
+        (te("256/B"), "A", 0),
+        (tz.to_string(), "A", 1),
+        // The encoding of a font that the type is not in, and a code that `TE` names.
+        (tz.replace("Helvetica", "Courier"), "A", 0),
+        (format!("{}{tz}", te("65/C")), "A", 0),
+    ];
+    for (setup, chars, notes) in cases {
+        let data = type_stream7(&point_type("", chars)).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
+        let r = read(data.as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{setup} {chars}: {:?}", r.warnings);
+    }
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]
@@ -16301,6 +16331,33 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// Non-native art that reaches past its PDF's page is drawn at its size, clipped to the page, whether
+/// `/Bounds` measures the art or the page. A 10 × 6 point rectangle starts 5 points left of a 10-point
+/// page: its box is at 5..15 across and 63..69 down in the document, and the page's at 10..20 and 60..70.
+/// Larger art in a clip of its own on the page counts as its clip does.
+#[test]
+fn non_native_art_past_its_page_is_drawn_at_its_size() {
+    let data = ascii85_comment_lines(&tiny_pdf(10.0, "1 0 0 rg -5 1 10 6 re f q 1 2 m 4 2 l 2 5 l h W n 0 0 1 rg 0 0 9 9 re f Q"));
+    for bounds in ["-5 1 5 7", "0 0 10 10"] {
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n1 0 0 -1 0 50  /RTransform ,\n10 20  /Origin ,\n{bounds}  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{bounds}: {:?}", s.warnings);
+        let objects = art(&s.doc);
+        let [group] = &objects[..] else { panic!("{bounds}: {objects:?}") };
+        assert_eq!(group.name.as_deref(), Some(read::NON_NATIVE_ART), "{bounds}");
+        let clipped = &group.children().unwrap()[0];
+        let NodeKind::Group { children, clip: true } = &clipped.kind else { panic!("{bounds}: {clipped:?}") };
+        let boxes: Vec<Rect> = children.iter().filter_map(|c| c.geometric_bounds()).collect();
+        let [page, path] = boxes[..] else { panic!("{bounds}: {children:?}") };
+        for (got, want) in [(page, Rect::new(10.0, 60.0, 20.0, 70.0)), (path, Rect::new(5.0, 63.0, 15.0, 69.0))] {
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+            assert!(off.into_iter().fold(0.0, f64::max) < 1e-6, "{bounds}: {got:?} for {want:?}");
+        }
+    }
+}
+
 /// The strokes of non-native art are kept within the range a document takes at the size the art is
 /// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
 /// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past
@@ -17431,6 +17488,157 @@ fn a_pattern_defined_again_notes_only_its_last_tile() {
         let r = read_ok(&format!("{defs}{painted}"));
         assert_eq!(r.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile"]);
         assert_eq!(r.warnings.iter().filter(|w| *w == APPEARANCE_LEFT_OUT).count(), notes, "{defs}: {:?}", r.warnings);
+    }
+}
+
+/// What `read` gives while the objects of a reader have room for `parts` fills, strokes and effects of their styles.
+fn with_style_limit<T>(parts: usize, read: impl FnOnce() -> T) -> T {
+    let was = read::STYLE_LIMIT.replace(Some(parts));
+    let given = read();
+    read::STYLE_LIMIT.set(was);
+    given
+}
+
+/// How many of `notes` say that objects came in without their styles for the limit.
+fn past_style_limit(notes: &[String]) -> usize {
+    notes.iter().filter(|w| *w == read::STYLES_PAST_LIMIT).count()
+}
+
+/// A pattern of a 10-point tile whose art is `art`.
+fn tile_of(name: &str, art: &str) -> String {
+    format!("%AI3_BeginPattern: ({name})\n({name}) 0 0 10 10\n0 A\n0 Xw\n{art}E\n%AI3_EndPattern\n")
+}
+
+/// The style limit is noted for the last definition of a pattern and for the art that a brush uses, not
+/// for a replaced pattern or art without a brush. A graph's design keeps the note of the tile it was made from.
+#[test]
+fn the_style_limit_is_noted_only_for_definitions_that_stay() {
+    let plain = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let styled = styled_square("Blue");
+    let (past, whole) = (tile_of("Tile", &styled), tile_of("Tile", &plain));
+    let section = |art: &str| format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{art}%AI8_EndBrushPattern\n");
+    let spray = plugin_object(SCATTER, "Spray", SPRAY);
+    for (what, defs, notes) in [
+        ("a pattern", past.clone(), 1),
+        ("a replaced pattern", format!("{past}{whole}"), 0),
+        ("a pattern that replaces another", format!("{whole}{past}"), 1),
+        ("brush art without a brush", section(&styled), 0),
+        ("a brush's art", format!("{}{spray}", section(&styled)), 1),
+        ("a brush's art defined again", format!("{}{}{spray}", section(&styled), section(&plain)), 0),
+    ] {
+        let r = with_style_limit(0, || read_ok(&format!("{ART_STYLES}{defs}{}", layer(""))));
+        assert_eq!(past_style_limit(&r.warnings), notes, "{what}: {:?}", r.warnings);
+    }
+
+    let graph = layer7("Graph", &designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    let (past, whole) = (tile_of("Bars", &styled), pattern7("Bars", DESIGN_LAYERS));
+    for (setup, after, notes) in [(past.clone(), whole.as_str(), 1), (format!("{past}{whole}"), "", 0)] {
+        let s = with_style_limit(0, || pattern_read7(&format!("{ART_STYLES}{setup}"), &format!("{graph}{after}{}", layer7("Top", ""))));
+        assert_eq!((s.doc.graph_designs.len(), past_style_limit(&s.warnings)), (1, notes), "{:?}", s.warnings);
+    }
+}
+
+/// A palette, brushes, graphic styles and symbols read without the layers note the style limit only for the
+/// patterns, brush art and symbols they bring.
+#[test]
+fn libraries_note_the_style_limit_only_for_what_they_bring() {
+    let tile = tile_of("Tile", &styled_square("Blue"));
+    let pattern = "(Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let page = [PatternDef::new("Tile", vec![])];
+    let names = &mut Names::default();
+    for (paint, notes) in [(pattern, 1), (RED, 0)] {
+        // The page's pattern of the same name makes the file's take another.
+        let swatch = format!("%AI5_BeginPalette\n0 0 Pb\n{paint}(Tile)\nPc\nPB\n%AI5_EndPalette\n");
+        let data = stream(&format!("{ART_STYLES}{tile}{swatch}"));
+        let read = with_style_limit(0, || super::palette(data.as_bytes(), &page, ColorMode::Rgb, names)).expect("the palette");
+        assert_eq!((read.patterns.len(), past_style_limit(&read.notes)), (notes, notes), "{:?}", read.notes);
+
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{paint}{square}f\n%AI8_EndBrushPattern\n");
+        let unused = format!("%AI8_BeginBrushPattern\n(Unused)\n0 A\n{}%AI8_EndBrushPattern\n", styled_square("Blue"));
+        let data = stream(&format!("{ART_STYLES}{tile}{section}{unused}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = with_style_limit(0, || super::brushes(data.as_bytes(), &page, ColorMode::Rgb, names)).expect("the brushes");
+        let sprays = read.brushes.iter().filter(|b| b.name == "Spray").count();
+        assert_eq!((sprays, read.patterns.len(), past_style_limit(&read.notes)), (1, notes, notes), "{:?}", read.notes);
+
+        let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"), fill_style("Painted", paint)], &["Painted"]);
+        let data = stream(&format!("{styles}{tile}"));
+        let read = with_style_limit(0, || super::graphic_styles(data.as_bytes(), false, &page, ColorMode::Rgb, None, true, names));
+        assert_eq!((read.styles.len(), read.patterns.len(), past_style_limit(&read.notes)), (1, notes, notes), "{:?}", read.notes);
+    }
+
+    // Brush art past the limit itself, with no pattern.
+    let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{}%AI8_EndBrushPattern\n", styled_square("Blue"));
+    let data = stream(&format!("{ART_STYLES}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+    let read = with_style_limit(0, || super::brushes(data.as_bytes(), &[], ColorMode::Rgb, names)).expect("the brushes");
+    let sprays = read.brushes.iter().filter(|b| b.name == "Spray").count();
+    assert_eq!((sprays, past_style_limit(&read.notes)), (1, 1), "{:?}", read.notes);
+
+    // The symbol past the limit is a style's arrowhead, or only in the list of symbols.
+    for (wedge, other, notes) in [("0 (Blue) XW\n", "", 1), ("", "0 (Blue) XW\n", 0)] {
+        let styles = styles_and_list(&[fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"), arrow_style("Arrowed", END_WEDGE, 2.0)], &["Arrowed"]);
+        let defs = [symbol("Wedge", &format!("{WEDGE_ART}{wedge}"), 5), symbol("Other", &format!("{RED}{square}f\n{other}"), 5)];
+        let data = stream(&format!("{styles}{}", symbols(&defs.concat())));
+        let read = with_style_limit(0, || super::graphic_styles(data.as_bytes(), false, &[], ColorMode::Rgb, None, true, names));
+        let head = read.styles.iter().filter_map(|s| s.appearance.stroke()?.end_arrow.as_ref()).count();
+        assert_eq!((head, past_style_limit(&read.notes)), (1, notes), "{:?}", read.notes);
+        let read = with_style_limit(0, || super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), names, |_| None)).expect("the symbols");
+        assert_eq!((read.symbols.len(), read.text_notes), (2, vec![read::STYLES_PAST_LIMIT]));
+    }
+
+    // A symbol past the limit is an arrowhead in a tile or a brush's art, which have room for the one part of
+    // their own style. The styles come again after the symbol, so that its head is read before them.
+    // "Blue" is a fill and a shadow here.
+    let blue = ART_STYLES.trim_start_matches("%AI9_BeginArtStyles\n").trim_end_matches("%AI9_EndArtStyles\n").to_string();
+    let styles = styles_and_list(&[blue, arrow_style("Arrowed", END_WEDGE, 2.0), fill_style("Painted", pattern)], &["Painted"]);
+    let line = "2 5 m\n8 5 L\nn\n0 (Arrowed) XW\n";
+    for (wedge, notes) in [("0 (Blue) XW\n", 1), ("", 0)] {
+        let setup = format!("{styles}{}{styles}", symbols(&symbol("Wedge", &format!("{WEDGE_ART}{wedge}"), 5)));
+        let data = stream(&format!("{setup}{}", tile_of("Tile", line)));
+        let read = with_style_limit(1, || super::graphic_styles(data.as_bytes(), false, &[], ColorMode::Rgb, None, true, names));
+        let head = |n: &Node| usize::from(n.appearance.stroke().is_some_and(|s| s.end_arrow.is_some()));
+        let mut heads = 0;
+        read.patterns.iter().flat_map(|p| &p.art).for_each(|n| n.walk(&mut |n| heads += head(n)));
+        assert_eq!((heads, past_style_limit(&read.notes)), (1, notes), "a tile: {:?}", read.notes);
+
+        let section = format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\n{line}%AI8_EndBrushPattern\n");
+        let data = stream(&format!("{setup}{section}{}", plugin_object(SCATTER, "Spray", SPRAY)));
+        let read = with_style_limit(1, || super::brushes(data.as_bytes(), &[], ColorMode::Rgb, names)).expect("the brushes");
+        let mut heads = 0;
+        read.brushes.iter().flat_map(|b| b.art()).for_each(|n| n.walk(&mut |n| heads += head(n)));
+        assert_eq!((heads, past_style_limit(&read.notes)), (1, notes), "a brush: {:?}", read.notes);
+    }
+
+    // A symbol that holds an instance of a missing one isn't brought. The template box places the instance.
+    let lost = format!("{}{}", styled_square("Blue"), instance("Missing", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+    let defs = [symbol("Lost", &lost, 5), symbol("Kept", &format!("{RED}{square}f\n"), 5)];
+    let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{ART_STYLES}{}", symbols(&defs.concat())));
+    let read = with_style_limit(0, || super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), names, |_| None)).expect("the symbol");
+    let kept: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
+    assert_eq!((kept, read.text_notes), (vec!["Kept"], vec![]));
+}
+
+/// A file read with its layers notes what the art of its symbols lost only for the symbols that stay: one
+/// that holds an instance of a missing symbol goes, and so does one that holds an instance of that one.
+#[test]
+fn a_read_file_notes_losses_only_for_the_symbols_that_stay() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let whole = format!("{RED}{square}f\n");
+    let use_of = |name: &str| instance(name, [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+    for (art, note) in [(styled_square("Blue"), read::STYLES_PAST_LIMIT), (format!("{whole}{square}n\n0 (Undefined) XW\n"), APPEARANCE_LEFT_OUT)] {
+        for (inner, used, kept, notes) in [
+            (whole.clone(), "Inner", vec!["Kept", "Inner", "Outer"], 1),
+            (whole.clone(), "Missing", vec!["Kept", "Inner"], 0),
+            (use_of("Missing"), "Inner", vec!["Kept"], 0),
+        ] {
+            let defs = [symbol("Kept", &whole, 5), symbol("Inner", &inner, 5), symbol("Outer", &format!("{art}{}", use_of(used)), 5)];
+            let body = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{ART_STYLES}{}{}", symbols(&defs.concat()), layer(""));
+            let r = with_style_limit(0, || read_ok(&body));
+            let mut names: Vec<&str> = r.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+            names.sort_by_key(|name| ["Kept", "Inner", "Outer"].iter().position(|n| n == name));
+            assert_eq!(names, kept, "{note}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == note).count(), notes, "{kept:?}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -31302,6 +31510,23 @@ fn a_version_8_brushed_path_opens_with_its_brush() {
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
 }
 
+/// The fill and the stroke of a version 8 brushed path both count toward the style limit: without room for
+/// both, the path keeps its drawn look.
+#[test]
+fn a_version_8_brushed_path_counts_its_fill_and_stroke() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_S\n", "%_B\n").replace("%_u\n", "%_u\n%_1 0 0 0 0 1 1 Xa\n");
+    for (parts, brush, notes) in [(1, None, 1), (2, Some("Six D"), 0)] {
+        let r = with_style_limit(parts, || read_ok(&format!("{def}{}", layer(&path))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!(object.appearance.stroke().and_then(|s| s.brush.as_deref()), brush, "room for {parts}: {object:#?}");
+        assert_eq!(past_style_limit(&r.warnings), notes, "room for {parts}: {:?}", r.warnings);
+    }
+}
+
 /// A version 8 layer holds a live path and the drawn look of a path with an unreadable record.
 #[test]
 fn version_8_layers_keep_live_brushed_paths_and_fallbacks() {
@@ -32407,6 +32632,98 @@ fn a_calligraphic_brushed_path_opens_with_zig_zag_where_the_brush_draws_its_look
     };
     assert_eq!([live(ONE_RIDGE, &RIDGED), live(ONE_RIDGE, &LEVEL)], [true, false]);
     assert_eq!([live(&hidden, &RIDGED), live(&hidden, &LEVEL)], [false, true], "a hidden Zig Zag");
+}
+
+/// The filter of a Transform on the whole object that makes `copies` copies, each `step` pt to the right
+/// of the last.
+fn copying(copies: usize, step: f64) -> String {
+    let name = "Adobe Transform"; // brand-ok: the filter's name in the files
+    format!("/BasicFilter :\n({name}) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{}; /Dict ;\n /Part ,\n", copied(copies, step))
+}
+
+/// How often the Transform of the one object `n` copies it, when it opened as a path with a brush.
+fn brushed_copies(n: &Node) -> Option<f64> {
+    n.appearance.stroke().filter(|s| matches!(n.kind, NodeKind::Path { .. }) && s.brush.is_some())?;
+    let [transform] = n.appearance.effects.as_slice() else { return None };
+    transform.params["copies"].as_f64()
+}
+
+/// A path with a Calligraphic or an Art brush opens with a Transform that makes copies where its drawn
+/// look holds each copy. A look without the last copy, or with it at another place, stays, also where
+/// the last of many copies is a small part of the look.
+#[test]
+fn a_brushed_path_opens_with_the_copies_its_drawn_look_holds() {
+    let calligraphic = (plugin_object(CALLIGRAPHIC, "Six D", SIX_D), brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0));
+    for (brush, (def, style)) in [("Six D", calligraphic), ("Ribbon", ribbon_with(&[]))] {
+        let copies = |copies: usize, places: &[f64]| {
+            let along = |by: &f64| drawn_along(&lines_through(&LEVEL.map(|(x, y)| (x + by, y))), &def, brush, &serde_json::json!({}), None);
+            let look: String = places.iter().rev().map(along).collect();
+            let r = read_ok(&format!("{def}{}{}", with_effects(&style, &copying(copies, 90.0)), layer(&level_line_as(&look))));
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{brush}: {a:#?}");
+            brushed_copies(&a[0])
+        };
+        assert_eq!(copies(2, &[0.0, 90.0, 180.0]), Some(2.0), "{brush}: every copy");
+        assert_eq!(copies(2, &[0.0, 90.0]), None, "{brush}: no last copy");
+        assert_eq!(copies(2, &[0.0, 90.0, -90.0]), None, "{brush}: the last copy on the other side");
+        if brush == "Six D" {
+            let places: Vec<f64> = (0..=12).map(|n| 90.0 * f64::from(n)).collect();
+            assert_eq!([copies(12, &places), copies(12, &places[..12])], [Some(12.0), None], "every one of twelve copies, and eleven");
+        }
+    }
+}
+
+/// In an opacity mask, a brushed path whose Transform makes a copy keeps its drawn look, also where the
+/// look holds the copy and the same path outside a mask opens with its brush and the Transform.
+#[test]
+fn a_brushed_path_with_a_copy_in_an_opacity_mask_keeps_its_look() {
+    use crate::import::tests_native::{masked_by, private};
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let along = |by: f64| drawn_along(&lines_through(&LEVEL.map(|(x, y)| (x + by, y))), &def, "Six D", &serde_json::json!({}), None);
+    let object = level_line_as(&(along(90.0) + &along(0.0)));
+    let setup = format!("{def}{}", with_effects(&brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), &copying(1, 90.0)));
+    let outside = read_ok(&format!("{setup}{}", layer(&object)));
+    assert_eq!(art(&outside.doc).iter().map(|n| brushed_copies(n)).collect::<Vec<_>>(), [Some(1.0)], "outside a mask");
+    // Everything in a mask is on `%_` lines, which `masked_by` writes.
+    let file = stream(&(setup + &layer(&masked_by(&object.replace("%_", "")))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    let objects = art(&d);
+    let [owner] = objects.as_slice() else { panic!("{objects:#?}") };
+    let mask = &owner.extras().mask.as_ref().unwrap_or_else(|| panic!("{owner:#?}")).art;
+    assert!(matches!(mask.kind, NodeKind::Group { .. }), "{mask:#?} {notes:?}");
+    assert_eq!((brushed_copies(mask), mask.appearance.effects.len()), (None, 0), "{mask:#?}");
+}
+
+/// The copies of a brushed path with a fill lie one below another, the path on top: a look with them in
+/// that order opens as the path with its Transform. One with them the other way round stays, and so does
+/// one of twelve copies whose last has only its fill.
+#[test]
+fn a_filled_brushed_path_opens_with_copies_below_it() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let blue = "0 0 0 0 0 0 1 Xa\n";
+    let style = brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0).replace("0 0 0 0 k\n0 0 Xd", &format!("{blue}0 1 Xd"));
+    let filled = |by: f64| {
+        let (left, right) = (20.0 + by, 60.0 + by);
+        format!("{blue}{left} 20 m\n{left} 60 L\n{right} 60 L\n{right} 20 L\nf\n")
+    };
+    let whole = |by: f64| {
+        let (left, right) = (20.0 + by, 60.0 + by);
+        let outline = lines_through(&[(left, 80.0), (left, 40.0), (right, 40.0), (right, 80.0)]);
+        filled(by) + &drawn_along(&outline, &def, "Six D", &serde_json::json!({}), None)
+    };
+    let opened = |copies: usize, look: &str| {
+        let style = with_effects(&style, &copying(copies, 25.0));
+        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n%_20 60 L\n%_60 60 L\n%_60 20 L\n%_N\n1 (Inked) XW\n");
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        brushed_copies(&a[0])
+    };
+    assert_eq!(opened(2, &[50.0, 25.0, 0.0].map(whole).concat()), Some(2.0), "the path on top");
+    assert_eq!(opened(2, &[0.0, 25.0, 50.0].map(whole).concat()), None, "the path at the bottom");
+    let above: String = (0..12).rev().map(|n| whole(25.0 * f64::from(n))).collect();
+    assert_eq!(opened(12, &(whole(300.0) + &above)), Some(12.0), "every copy whole");
+    assert_eq!(opened(12, &(filled(300.0) + &above)), None, "the last copy without its stroke");
 }
 
 /// Each path with an Art brush and effects takes one of the checks an import has for brushed paths, and

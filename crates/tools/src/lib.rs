@@ -123,8 +123,7 @@ pub enum Overlay {
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
-    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
-    /// share one place and differ only there.
+    /// `at` is the caret's byte offset in the text, which can change while the caret keeps its place.
     TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
@@ -184,6 +183,17 @@ impl HoverTarget {
     pub(crate) fn object(id: NodeId) -> Self {
         Self { id, arrow: None }
     }
+}
+
+/// An open subpath that a tool is drawing on from one of its ends ([`Tool::continued_end`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContinuedEnd {
+    /// The path.
+    pub path: NodeId,
+    /// The subpath's index in the document shown on the canvas.
+    pub subpath: usize,
+    /// Where the subpath's other end is.
+    pub other: Point,
 }
 
 /// A tool state machine.
@@ -295,6 +305,11 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Whether a drag that turns the selection (the Rotate tool's) turns only its bounding box. `None` while no such
+    /// drag runs, or when the selection has no box that can turn on its own (a ruler guide).
+    fn rotating_box_only(&self) -> Option<bool> {
+        None
+    }
     /// Is the pointer loaded with text from a port, with no press placing it? The tool is
     /// [`Self::busy`] then, and commands still run.
     fn holds_loaded_text(&self) -> bool {
@@ -351,6 +366,12 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The end of an open path that the tool is drawing on from. The tools that reverse a path to go
+    /// on from its first anchor (the Pen, Smart Pen and Quick Pen) return none: they always go on
+    /// from the last anchor of the selected path.
+    fn continued_end(&self, _cx: &ToolContext) -> Option<ContinuedEnd> {
         None
     }
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
@@ -1200,8 +1221,11 @@ pub(crate) mod testutil {
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
+            freeform_point_added: false,
+            freeform_point_removed: false,
             raster_sample: 1,
             preview_bounds: false,
+            transform_key_object_each: false,
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,

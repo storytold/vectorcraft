@@ -582,6 +582,22 @@ impl ActualText {
         self.waiting.glyphs.len()
     }
 
+    /// Set the waiting glyphs in the font of `look` in the face it names ([`Look::take_face`]).
+    pub(super) fn take_face(&mut self, look: &Look) {
+        // The last look that the glyphs shared, and what it became.
+        let mut taken: Option<(Arc<Look>, Arc<Look>)> = None;
+        for g in self.waiting.glyphs.iter_mut().filter(|g| g.look.font == look.font) {
+            let shared = taken.take().filter(|(old, _)| Arc::ptr_eq(old, &g.look));
+            let (old, new) = shared.unwrap_or_else(|| {
+                let mut new = Look::clone(&g.look);
+                new.take_face(look);
+                (g.look.clone(), Arc::new(new))
+            });
+            g.look = new.clone();
+            taken = Some((old, new));
+        }
+    }
+
     /// Take what waits aside while a nested reading runs ([`Builder::take_type`]), so that it doesn't
     /// place it in its own art.
     pub(super) fn take_waiting(&mut self) -> Waiting {
@@ -727,7 +743,7 @@ pub(super) struct ActualLetter {
     pub(super) over: Option<Affine>,
     /// Its art may show what is below it.
     pub(super) see_through: bool,
-    /// How many of the import's objects the art takes.
+    /// How many of the import's objects the art takes, without the cells of patterns read for it.
     pub(super) objects: usize,
 }
 
@@ -759,6 +775,8 @@ pub(super) struct SpanGlyph {
     letter: Option<Box<SpanLetter>>,
     /// It is drawn over glyphs of the span at the same place ([`Again::Over`]).
     over: bool,
+    /// It is a mark of the letter drawn before it ([`note_marks`]).
+    of_letter: bool,
 }
 
 /// A glyph of a span in a Type 3 font (see [`ActualLetter`]).
@@ -891,6 +909,32 @@ impl SpanGlyph {
             || self.outline.as_ref().is_some_and(|o| (self.paint().is_some() || self.own.is_empty()) && o.glyph.outline().elements().is_empty())
     }
 
+    /// It shows something and takes no room along its line, as the marks of a letter do.
+    fn mark(&self) -> bool {
+        self.top.is_none() && !self.over && self.advance.abs() <= self.at.size * 1e-3 && !self.blank()
+    }
+
+    /// Whether this [mark](Self::mark) is one of `letter`: near it, set the same way, and of a character that
+    /// can be a part of it. That is a combining mark, or a letter of a script whose letters join where
+    /// `letter` has no other kind of character: a font that draws the dots of its letters apart has the
+    /// letter's character on either glyph, or on neither. A glyph that the file names U+0000 has no character.
+    fn marks(&self, letter: &Self) -> bool {
+        let (off, size) = (self.at.origin - letter.at.origin, letter.at.size);
+        let combining = !self.own.is_empty() && self.own.chars().all(vectorcraft_text::is_mark);
+        let part = |c: char| c == '\0' || vectorcraft_text::joins_letters(c) || vectorcraft_text::is_mark(c);
+        let joining = |own: &str| own.chars().all(part);
+        (combining || (joining(&self.own) && joining(&letter.own)))
+            && same_opacity(self.opacity, letter.opacity)
+            && self.at.dir.dot(letter.at.dir) > 1.0 - 1e-9
+            && off.dot(letter.at.dir).abs() < size * 3.0
+            && off.cross(letter.at.dir).abs() < size
+    }
+
+    /// Whether its fill and stroke are those of `other`.
+    fn painted_as(&self, other: &Self) -> bool {
+        (&self.look.fill, &self.look.stroke) == (&other.look.fill, &other.look.stroke)
+    }
+
     /// The characters it draws: a blank one that takes up room draws a space, whatever it stands for.
     fn draws(&self, blank: bool) -> &str {
         match blank && !self.space() {
@@ -971,6 +1015,9 @@ impl SpanGlyph {
 
     /// Add it to `line`, if it continues the line.
     fn push(&self, line: &mut TextLine, content: TextContent<'_>) -> bool {
+        if self.of_letter && matches!(content, TextContent::Pen) && line.push_mark(&self.look, self.at, self.opacity) {
+            return true;
+        }
         match self.top {
             Some(top) => line.push_upright_content(&self.look, self.at, self.opacity, top, content),
             None => line.push_content(&self.look, self.at, self.opacity, self.advance, content),
@@ -1069,6 +1116,59 @@ fn count_left(changes: &mut [(usize, Change)], kept: impl Iterator<Item = bool>)
     }
     for (before, _) in changes {
         *before = left;
+    }
+}
+
+/// Puts the letter that the first marks of a span belong to ([`SpanGlyph::mark`]) before them, with the
+/// strokes over it, where none of the `changes` is among them. Right-to-left text is drawn from its end,
+/// each mark before its letter. The first glyph with ink places the text, so skip leading blanks
+/// and put the letter's baseline first.
+fn letter_before_marks(waiting: &mut [SpanGlyph], changes: &[(usize, Change)]) {
+    let first = waiting.iter().take_while(|g| g.blank()).count();
+    let Some(waiting) = waiting.get_mut(first..) else { return };
+    let marks = waiting.iter().take_while(|g| g.mark()).count();
+    let Some(letter) = waiting.get(marks).filter(|g| marks > 0 && g.top.is_none() && !g.over && !g.blank()) else { return };
+    let place = letter.place();
+    let end = marks + waiting.iter().skip(marks).take_while(|g| g.place() == place).count();
+    if changes.iter().any(|(before, _)| (first + 1..first + end).contains(before)) {
+        return;
+    }
+    // Glyphs in one paint look the same in any order, as do those clear of each other.
+    let clear = |mark: &SpanGlyph| {
+        let mut letter = waiting.iter().take(end).skip(marks);
+        letter.all(|g| g.painted_as(mark) || !g.drawing().zip(mark.drawing()).is_some_and(|((_, a), (_, b))| a.overlaps(b)))
+    };
+    if !waiting.iter().take(marks).all(|mark| mark.marks(letter) && clear(mark)) {
+        return;
+    }
+    if let Some(first) = waiting.get_mut(..end) {
+        first.rotate_left(marks);
+    }
+}
+
+/// Notes which of the glyphs `waiting` are marks of a letter before them, painted as it is and under the
+/// same stroke, if any, with no change between that can end the line.
+fn note_marks(waiting: &mut [SpanGlyph]) {
+    if !waiting.iter().any(SpanGlyph::mark) {
+        return;
+    }
+    let strokes = strokes_over(waiting);
+    let mut letter: Option<usize> = None;
+    for i in 0..waiting.len() {
+        let Some(g) = waiting.get(i) else { return };
+        if !g.mark() {
+            if !g.blank() {
+                letter = Some(i);
+            }
+            continue;
+        }
+        let stroke = |at: usize| strokes.get(at).copied().flatten().and_then(|over| waiting.get(over));
+        let of_letter = letter
+            .and_then(|at| Some((waiting.get(at)?, stroke(at))))
+            .is_some_and(|(letter, over)| g.stretch == letter.stretch && g.marks(letter) && g.painted_as(letter) && stroked_alike(over, stroke(i)));
+        if let Some(g) = waiting.get_mut(i) {
+            g.of_letter = of_letter;
+        }
     }
 }
 
@@ -1229,6 +1329,14 @@ fn strokes_over(waiting: &[SpanGlyph]) -> Vec<Option<usize>> {
     over
 }
 
+/// Whether two glyphs are under like strokes, those of the glyphs `a` and `b`, or both under none.
+fn stroked_alike(a: Option<&SpanGlyph>, b: Option<&SpanGlyph>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.strokes_like(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// The stroke over the glyphs of a span in one style.
 #[derive(Default)]
 struct Stroked<'a> {
@@ -1242,10 +1350,7 @@ impl<'a> Stroked<'a> {
     /// Where a glyph is next to the one before it, which `start` tells without the `stroke` over it:
     /// one that `shows` something under another stroke starts another style.
     fn start(&mut self, start: Start, shows: bool, stroke: Option<&'a SpanGlyph>) -> Start {
-        let unlike = self.stroke.is_some_and(|before| match (before, stroke) {
-            (Some(before), Some(stroke)) => !before.strokes_like(stroke),
-            (before, stroke) => before.is_some() || stroke.is_some(),
-        });
+        let unlike = self.stroke.is_some_and(|before| !stroked_alike(before, stroke));
         let start = if start == Start::No && unlike && shows { Start::Along } else { start };
         if start != Start::No {
             self.shown = false;
@@ -1310,9 +1415,25 @@ impl Builder<'_> {
         let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, text, width, vx };
         let glyph = Some(o.glyph_id().to_u32());
         let (look, outline) = (Arc::new(look), Some(Box::new(outline)));
-        let (stretch, blended, over) = (0, false, false);
+        let (stretch, blended, over, of_letter) = (0, false, false, false);
         let (placement, letter) = (None, None);
-        self.span_glyph(SpanGlyph { stretch, blended, font, glyph, at, placement, look, opacity, advance, top, own, outline, letter, over });
+        self.span_glyph(SpanGlyph {
+            stretch,
+            blended,
+            font,
+            glyph,
+            at,
+            placement,
+            look,
+            opacity,
+            advance,
+            top,
+            own,
+            outline,
+            letter,
+            over,
+            of_letter,
+        });
     }
 
     /// A glyph of a Type 3 font in a span with replacement text.
@@ -1323,8 +1444,24 @@ impl Builder<'_> {
         let text = GlyphText { spanned: true, ..self.glyph_text() };
         let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, objects, text }));
         let (glyph, placement, top, outline, look) = (None, None, None, None, Arc::new(look));
-        let (stretch, blended, over) = (0, false, false);
-        self.span_glyph(SpanGlyph { stretch, blended, font, glyph, at, placement, look, opacity, advance, top, own, outline, letter, over });
+        let (stretch, blended, over, of_letter) = (0, false, false, false);
+        self.span_glyph(SpanGlyph {
+            stretch,
+            blended,
+            font,
+            glyph,
+            at,
+            placement,
+            look,
+            opacity,
+            advance,
+            top,
+            own,
+            outline,
+            letter,
+            over,
+            of_letter,
+        });
     }
 
     /// Read the art of `letter`, which Type 3 glyph `t3` draws in `paint` at `at`, if the span may need it
@@ -1350,11 +1487,15 @@ impl Builder<'_> {
             return false;
         }
         // Reading the art draws nothing over the glyphs of the span.
-        let (pass, objects_left) = (self.actual.pass, self.objects_left);
+        let (pass, objects_left, apart) = (self.actual.pass, self.objects_left, self.objects_apart);
         letter.art = self.type3_art(t3, transforms, paint).unwrap_or_default();
         letter.see_through = !self.opaque_art(&letter.art);
         self.actual.pass = pass;
-        letter.objects = objects_left.saturating_sub(self.objects_left);
+        // The cells of patterns read for it stay counted, whether it is placed or not.
+        let cells = self.objects_apart.saturating_sub(apart);
+        letter.objects = objects_left.saturating_sub(self.objects_left).saturating_sub(cells);
+        // The frame open now can end before the letter is placed.
+        self.objects_apart = self.objects_apart.saturating_add(letter.objects);
         let reach = letter.art.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b));
         letter.reach = Some(reach.unwrap_or(Rect::ZERO));
         true
@@ -1366,7 +1507,8 @@ impl Builder<'_> {
         let objects = g.letter.as_ref().map_or(0, |letter| letter.objects);
         let g = g.drawn_again(again);
         if !g.as_ref().is_some_and(|g| g.over) {
-            self.objects_left = self.objects_left.saturating_add(objects);
+            self.give_back(objects);
+            self.objects_apart = self.objects_apart.saturating_sub(objects);
         }
         g
     }
@@ -1572,7 +1714,11 @@ impl Builder<'_> {
         let Waiting { glyphs: waiting, mut changes, .. } = std::mem::take(&mut self.actual.waiting);
         let starts = std::mem::take(&mut self.actual.gathering);
         let waiting = if starts { self.text_for_seen(waiting, &mut changes) } else { waiting };
-        let waiting = self.waiting_drawn(waiting, &mut changes);
+        let mut waiting = self.waiting_drawn(waiting, &mut changes);
+        if starts {
+            letter_before_marks(&mut waiting, &changes);
+        }
+        note_marks(&mut waiting);
         let mut parts = if starts { self.start_span(&waiting) } else { vec![] }.into_iter().peekable();
         let mut parted: VecDeque<(SpanGlyph, Option<Range<usize>>)> = VecDeque::with_capacity(waiting.len());
         for (i, g) in waiting.into_iter().enumerate() {
@@ -1837,6 +1983,12 @@ impl Builder<'_> {
             if new_stretch {
                 line = None;
             }
+            // The marks of a letter stay on its line, though they are above or below it.
+            if g.of_letter && line.as_ref().is_some_and(|line| line.takes_mark(g.at, g.opacity)) {
+                starts.push(Some(Start::No));
+                shown |= shows;
+                continue;
+            }
             // A line of spaces takes the first glyph that shows something wherever it is.
             let moves = line.as_ref().is_some_and(|line| !line.has_text()) && row.as_ref().is_some_and(|row| row.start(g) == Start::Line);
             let start = match line.as_mut().and_then(|line| probe(line, g, blank)) {
@@ -1874,6 +2026,8 @@ impl Builder<'_> {
             self.place_span_outline(&g, *outline, spaces);
         } else if let Some(letter) = g.letter.take_if(|_| g.over) {
             self.actual.past_over = true;
+            // From now on the art is that of the open frame.
+            self.objects_apart = self.objects_apart.saturating_sub(letter.objects);
             self.note_type3_over(letter.text, g.opacity, letter.see_through);
             self.place_type3_art(letter.art);
         } else {
@@ -2201,6 +2355,7 @@ mod tests {
             outline: None,
             letter: None,
             over: false,
+            of_letter: false,
         }
     }
 

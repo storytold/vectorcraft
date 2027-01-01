@@ -1206,15 +1206,27 @@ pub fn remove_stop(stops: &[GradientStop], i: usize) -> Option<Vec<GradientStop>
     Some(v)
 }
 
-/// Move stop `i` to `offset`, keeping the list sorted. Returns the stops and the stop's new index.
+/// Move stop `i` to `offset`, keeping the list sorted. It keeps to the side it came from among the stops at its new
+/// offset, so a stop that only reaches a neighbor's offset does not swap with it. Returns the stops and the stop's new
+/// index.
 pub fn move_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<GradientStop>, usize) {
     let mut v = stops.to_vec();
     if i >= v.len() {
         return (v, i);
     }
     let mut s = v.remove(i);
+    let from = s.offset;
     s.offset = offset.clamp(0.0, 1.0);
-    let ni = place_stop(&mut v, s);
+    let ni = if s.offset > from {
+        let to = v.iter().position(|o| o.offset >= s.offset).unwrap_or(v.len());
+        v.insert(to, s);
+        to
+    } else if s.offset < from {
+        place_stop(&mut v, s)
+    } else {
+        v.insert(i, s);
+        i
+    };
     (v, ni)
 }
 
@@ -1227,17 +1239,8 @@ pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gra
 }
 
 /// The range a midpoint edit keeps a stop's [`GradientStop::midpoint`] in, as a fraction of the span to the next stop:
-/// [`set_midpoint`], [`midpoint_from_pos`] and the Gradient panel hold edits to it.
+/// [`midpoint_from_pos`] and the Gradient panel hold edits to it.
 pub const MIDPOINT_RANGE: std::ops::RangeInclusive<f32> = 0.13..=0.87;
-
-/// Set the midpoint between stop `i` and `i + 1` (clamped to [`MIDPOINT_RANGE`]).
-pub fn set_midpoint(stops: &[GradientStop], i: usize, m: f32) -> Vec<GradientStop> {
-    let mut v = stops.to_vec();
-    if let Some(s) = v.get_mut(i) {
-        s.midpoint = m.clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end());
-    }
-    v
-}
 
 /// Absolute position (0..1) of the midpoint diamond after stop `i`.
 pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {

@@ -44,8 +44,10 @@ use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
 pub mod mojikumi;
 mod names;
 mod open_type;
+mod page_size;
 
 pub use open_type::{OpenType, held_features};
+pub use page_size::{holds_sized_type, recover_ai_page_sizes};
 
 /// Unique sheet names. The first sheet is the built-in Normal.
 fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {
@@ -928,8 +930,8 @@ struct DocFont {
     /// copies of one font apart.
     version: Option<String>,
     /// The widths the file's page gives the font's characters, when it has them
-    /// ([`Texts::with_page_widths`]): without a version, they tell the copies apart. Every record
-    /// of the font shares them.
+    /// ([`Texts::with_page_widths`]). They tell copies apart and can pick the only matching face
+    /// of a given version when the search is complete. Every record of the font shares them.
     widths: Option<Arc<vectorcraft_pdf::FontWidths>>,
     /// [`Self::font`]'s answer, found once for every run that names the record, and shared by the
     /// records of the same name and version, which give the same answer.
@@ -1105,9 +1107,9 @@ impl Texts {
     }
 
     /// The text document with the widths `page` (the file's page, [`vectorcraft_pdf::PageWidths`])
-    /// gives the characters of its fonts, by each record's PostScript name: a record that keeps no
-    /// version is set in the installed copy of its font that sets them at those widths
-    /// ([`super::text::postscript_face`]).
+    /// gives the characters of its fonts, by each record's PostScript name. When a record gives a
+    /// version, the widths can select the only matching face of that version in a complete search.
+    /// Without a version, the first face matching the widths can be used ([`super::text::postscript_face`]).
     pub(super) fn with_page_widths(mut self, page: &vectorcraft_pdf::PageWidths) -> Texts {
         for f in &mut self.fonts {
             f.widths = page.widths(super::text::bare_name(&f.name)).cloned();

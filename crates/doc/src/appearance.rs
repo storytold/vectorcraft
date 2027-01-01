@@ -466,10 +466,23 @@ impl Appearance {
     pub fn paints_members(&self) -> bool {
         self.has_drawn_fill() || self.has_drawn_stroke() || self.items.iter().any(AppearanceItem::paints_without_input)
     }
+    /// Whether a fill or stroke with which a group or layer paints its members' shapes draws in a blend
+    /// mode other than Normal. A stroke without a weight does only when it paints without input
+    /// ([`AppearanceItem::paints_without_input`]).
+    pub(crate) fn blends_on_members(&self) -> bool {
+        let weightless = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        let draws = |i: &AppearanceItem| i.visible() && !i.paint().is_none() && i.opacity() > 0.0 && (!weightless(i) || i.paints_without_input());
+        self.items.iter().any(|i| i.blend() != BlendMode::Normal && draws(i))
+    }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
     pub fn outset(&self) -> f64 {
         self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
+    }
+    /// [`Self::outset`], without the miter spikes of the brushed strokes, for a measure to which their
+    /// brush art is added ([`crate::SymbolBoxes::beside_brush_art`]).
+    pub(crate) fn outset_beside_brush_art(&self) -> f64 {
+        self.painted_strokes().map(StrokeLayer::reach_beside_brush_art).fold(self.fill_outset(), f64::max)
     }
     /// How far a visible contour fill grows past the path's own bounds.
     pub(crate) fn fill_outset(&self) -> f64 {

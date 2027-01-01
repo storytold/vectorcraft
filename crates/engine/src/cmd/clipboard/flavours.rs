@@ -440,9 +440,10 @@ fn png_scale(b: Rect) -> Option<f64> {
 /// pixels per point.
 fn png_of(doc: &Document, base: links::LinkBase<'_>, b: Rect, scale: f64) -> Result<Png> {
     const C: &str = "clipboard.exportPng";
-    let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
+    vectorcraft_render::raster_size(b, scale.max(MIN_COPY_PNG_SCALE)).map_err(|e| bad(C, e))?;
     let options = json!({ "scale": scale, "background": "transparent" });
     let (png, warnings) = fileio::encode_with_warnings_and_base(doc, "png", &options, base)?;
+    let (w, h) = fileio::png_dimensions(&png);
     Ok((png, w, h, warnings))
 }
 
@@ -1400,10 +1401,14 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let password = crate::cmd::recorded_text(p, "password", C)?.map(str::to_string);
     let opts = fileio::LoadOptions { password, ..Default::default() };
     let fonts = super::super::fonts::generation();
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_shared_pdf(&bytes, opts.password.as_deref());
+    vectorcraft_doc::cancel::check()?;
+    let load_editing = || fileio::load_shared_with_pdf("Clipboard.ai", &bytes, &opts, &opened);
     // A copied .ai file pastes every object of its editing data, as document.open reads the file.
     // When document.open would not use that copy, the file pastes its page, as a PDF does.
     if editing {
-        match vectorcraft_doc::cancel::quiet(|| fileio::load_shared_with("Clipboard.ai", &bytes, &opts)) {
+        match vectorcraft_doc::cancel::quiet(load_editing) {
             Ok(loaded) if loaded.editing_data || loaded.restored => return import_loaded(s, p, C, loaded, fonts),
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             _ => {}
@@ -1413,15 +1418,23 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Cancelled => e,
         _ => bad(C, e.to_string()),
     };
-    let (mut doc, warnings) = match fileio::shared_page_document(&bytes, page - 1, &opts) {
+    let pdf = opened.as_ref().map_err(|e| match e {
+        vectorcraft_pdf::PdfError::Cancelled => EngineError::Cancelled,
+        _ => bad(C, e.to_string()),
+    })?;
+    let (mut doc, warnings) = match fileio::opened_page_document(&bytes, pdf, page - 1, &opts) {
         // For a .ai saved without PDF compatibility, the clipboard takes every object of its
         // editing data, as document.open reads it.
         Err(e) if fileio::is_placeholder(&e) => {
-            let loaded = fileio::load_shared_with("Clipboard.ai", &bytes, &opts).map_err(import_error)?;
+            let loaded = load_editing().map_err(import_error)?;
             return import_loaded(s, p, C, loaded, fonts);
         }
         read => read.map_err(import_error)?,
     };
+    if editing {
+        let picked = fileio::LoadOptions { pages: Some(page.to_string()), ..opts };
+        fileio::recover_type_sizes(pdf, &picked, &mut doc).map_err(import_error)?;
+    }
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
     let mut clip = Clipboard::from_document(&doc);

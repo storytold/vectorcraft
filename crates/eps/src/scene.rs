@@ -96,6 +96,13 @@ pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fil
 const PATTERN_OFF_PLATE: &str =
     "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
+/// The warning for inline graphics whose art is past a limit, on a page and in older `.ai` files.
+pub(crate) const TYPE_GRAPHICS: &str = "the symbols in some type are left out because their art has too many objects or is nested too deep";
+/// The warning for symbol instances past [`vectorcraft_doc::MAX_SYMBOL_NODES`], in legacy `.ai` files too.
+pub(crate) const SYMBOLS_LEFT_OUT: &str =
+    "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed
@@ -707,6 +714,8 @@ pub(crate) struct Scene<'a> {
     cut_short: bool,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    symbol_nodes: u64,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
@@ -801,6 +810,7 @@ impl<'a> Scene<'a> {
             left_out: 0,
             cut_short: false,
             nest: 0,
+            symbol_nodes: 0,
             pattern_depth: 0,
             painted: 0,
             undistorted_groups: false,
@@ -847,6 +857,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tile_work(mut self, limit: usize) -> Self {
         self.tile_work = TileWork::with_limit(limit);
+        self
+    }
+
+    /// This scene with `used` objects of symbol instances written already.
+    #[cfg(test)]
+    pub fn with_symbol_nodes(mut self, used: u64) -> Self {
+        self.symbol_nodes = used;
         self
     }
 
@@ -1305,10 +1322,7 @@ impl<'a> Scene<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let Some(art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
-                {
+                if let Some(art) = self.symbol_art(n, symbol, *xf) {
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -1354,6 +1368,36 @@ impl<'a> Scene<'a> {
             self.forget_paint_warnings(warnings);
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the page may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with a
+    /// warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left. One whose PostScript is taken back at the page limit stays counted:
+    /// the count also bounds how many instances are tried. The symbols in cut tiles
+    /// ([`Self::tile_cuts`]) are bounded by the search for the cuts and by [`Self::tile_work`].
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let doc = self.doc;
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.warn(SYMBOLS_LEFT_OUT);
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(NESTED);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = doc.symbol_slice_map(symbol, xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = doc.place_symbol_art(symbol, &art, xf);
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.warn(SYMBOLS_LEFT_OUT);
+        }
+        placed.flatten()
     }
 
     /// The art that live object or distorted image `n` is written as, with the fills and strokes of
@@ -1673,6 +1717,7 @@ impl<'a> Scene<'a> {
             gradients_by_ink: by_ink,
             solids_by_ink: by_ink && self.o.level != Level::Three,
             overprinting: by_ink && self.overprinting,
+            inline_depth: vectorcraft_doc::MAX_INLINE_DEPTH,
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
@@ -2004,11 +2049,14 @@ impl<'a> Scene<'a> {
     // ---------- type ----------
 
     /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
-    /// and strokes below and above the characters, each run's fill and stroke in text space.
+    /// and strokes below and above the characters, each run's fill and stroke in text space, and the
+    /// inline graphics over the characters ([`Self::inline_graphics`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !self.draws_through(t.xf) {
             return;
         }
+        let resolved = self.doc.inline_resolved(t);
+        let t = &*resolved;
         // The type path's own fills and strokes paint behind the characters.
         if let Some(shape) = n.type_path_shape()
             && let NodeKind::Path { path, rule, .. } = &shape.kind
@@ -2078,26 +2126,44 @@ impl<'a> Scene<'a> {
             if outlined.is_empty() {
                 continue;
             }
-            let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
-            if fonts.is_none() {
-                if !run.style.fill.is_none() {
+            // A fill or stroke at opacity 0 draws nothing and is left out.
+            if run.style.fill_opacity > 0.0 && !run.style.fill.is_none() {
+                self.note_item(run.style.fill_opacity, BlendMode::Normal);
+                let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
+                if fonts.is_none() {
                     self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
-                }
-            } else {
-                self.show(&shown, &run.style.fill, overprint);
-                if !art.elements().is_empty() {
-                    self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                } else {
+                    self.show(&shown, &run.style.fill, overprint);
+                    if !art.elements().is_empty() {
+                        self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                    }
                 }
             }
-            if run.style.has_stroke() {
+            if run.style.stroke_opacity > 0.0 && run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 self.char_stroke(outlined.stroke(), &run.style.stroke_layer(), layout.bounds);
             }
         }
         (self.region, self.placed) = (region, placed);
         self.line("Q");
+        self.inline_graphics(n);
         if let Some(all) = &all {
             self.text_items(above, all, tb);
+        }
+    }
+
+    /// The art of the symbols that type `n` shows as inline graphics, where the type places it
+    /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
+    /// graphics of `n` are written, with a warning.
+    fn inline_graphics(&mut self, n: &Node) {
+        if vectorcraft_effects::inline_symbols(n).next().is_none() {
+            return;
+        }
+        let doc = self.doc;
+        let art = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::inline_graphics_art(doc, n));
+        match art {
+            Some(graphics) => graphics.iter().for_each(|graphic| self.node(graphic, false)),
+            None => self.warn(TYPE_GRAPHICS),
         }
     }
 

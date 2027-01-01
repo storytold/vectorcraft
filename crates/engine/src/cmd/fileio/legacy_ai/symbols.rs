@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PlacedDocument, Symbol, symbol_overrides};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, PlacedDocument, Symbol, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
 use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
@@ -76,7 +76,8 @@ struct Full;
 /// Replace the instances in the layers of `d` whose symbols hold appearances to expand with their
 /// art, those appearances expanded. `symbols`: the symbols with the art that the file writes for
 /// them. The image limits of `raster` are shared with the layers' own appearances, and its
-/// [`RasterBudget::renders`] is what is left of `limits.renders` afterwards.
+/// [`RasterBudget::renders`] is what is left of `limits.renders` afterwards. Collects source ids in
+/// `sources` when the file keeps type live.
 pub(super) fn place(
     d: &mut Document,
     symbols: &[Symbol],
@@ -84,6 +85,7 @@ pub(super) fn place(
     brushes: &[vectorcraft_brush::Brush],
     raster: &mut RasterBudget,
     limits: Limits,
+    sources: Option<&mut HashMap<NodeId, Vec<NodeId>>>,
 ) -> Placed {
     raster.renders = Some(limits.renders);
     let mut looked = Looked::new(limits.names);
@@ -109,6 +111,7 @@ pub(super) fn place(
         brushes,
         raster,
         placed: Placed::default(),
+        sources,
     };
     let mut layers = std::mem::take(&mut d.layers);
     d.drop_lookup_cache();
@@ -299,6 +302,8 @@ struct Placer<'a> {
     brushes: &'a [vectorcraft_brush::Brush],
     raster: &'a mut RasterBudget,
     placed: Placed,
+    /// Source ids by fresh id. Discarded art leaves only ids that the file never uses.
+    sources: Option<&'a mut HashMap<NodeId, Vec<NodeId>>>,
 }
 
 impl Placer<'_> {
@@ -393,8 +398,24 @@ impl Placer<'_> {
         if fallback {
             note_lobe_fallback();
         }
-        let art = d.reid(&art);
-        Ok(Some(standing_for(d, inst, art, own, wrap)))
+        Ok(Some(self.copy_art(d, inst, &art, (own, wrap), nest)))
+    }
+
+    /// Copies the expanded art into the instance's place and records its source ids for live type.
+    fn copy_art(&mut self, d: &mut Document, inst: &Node, art: &Node, (own, wrap): (bool, bool), nest: u32) -> Node {
+        let copy = d.reid(art);
+        let Some(sources) = self.sources.as_deref_mut() else { return standing_for(d, inst, copy, own, wrap) };
+        record_sources(art, &copy, sources);
+        let fresh = copy.id;
+        let mut placed = standing_for(d, inst, copy, own, wrap);
+        if nest > 0 {
+            // A nested root can be copied again or discarded. Its id belongs to this expansion.
+            placed.id = if wrap { d.alloc_id() } else { fresh };
+            sources.entry(placed.id).or_default().push(inst.id);
+        } else if !wrap && let Some(ids) = sources.remove(&fresh) {
+            sources.insert(placed.id, ids);
+        }
+        placed
     }
 
     /// The art of `symbol` as instance `inst` places it by `xf`, with its appearances and the
@@ -494,6 +515,18 @@ impl Placer<'_> {
     }
 }
 
+/// Records the source of each fresh id in `copy`, following ids from earlier nested expansions.
+fn record_sources(art: &Node, copy: &Node, sources: &mut HashMap<NodeId, Vec<NodeId>>) {
+    let ids = sources.get(&art.id).cloned().unwrap_or_else(|| vec![art.id]);
+    sources.insert(copy.id, ids);
+    if let (Some(old), Some(new)) = (&art.extras().mask, &copy.extras().mask) {
+        record_sources(&old.art, &new.art, sources);
+    }
+    for (old, new) in art.children().into_iter().flatten().zip(copy.children().into_iter().flatten()) {
+        record_sources(old, new, sources);
+    }
+}
+
 /// `art` in the place of instance `inst`: with its id, name, visibility, lock, transparency and
 /// text wrap options, in a group when the art has transparency of its own.
 fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool) -> Node {
@@ -517,8 +550,8 @@ fn standing_for(d: &mut Document, inst: &Node, art: Node, own: bool, wrap: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::LinkInfo;
     use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-    use vectorcraft_doc::{LinkInfo, NodeId};
 
     fn placed(key: &str) -> PlacedDocument {
         PlacedDocument {
@@ -627,7 +660,7 @@ mod tests {
         let mut d = Document::new(100.0, 100.0);
         let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Plain".into(), xf: Affine::IDENTITY });
         let symbols = vec![Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false }];
-        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, ..Limits::FILE });
+        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, ..Limits::FILE }, None);
         assert!(!result.any);
         assert!(!result.left);
         assert!(result.unchecked);
@@ -683,7 +716,8 @@ mod tests {
         let children = ["Plain", "Unknown", "Dressed"]
             .map(|symbol| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })));
         d.layers = vec![Arc::new(Node::group(d.alloc_id(), children.into()))];
-        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, placed: 1, ..Limits::FILE });
+        let result =
+            place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 0, placed: 1, ..Limits::FILE }, None);
         assert!(result.any);
         assert!(!result.left);
         assert!(result.unchecked);
@@ -731,7 +765,7 @@ mod tests {
         let mut looked = Looked::new(3);
         assert!(dressed_symbols(&d, &symbols, &mut looked).contains("Outer"));
         d.layers = vec![Arc::new(Node::group(NodeId(32), vec![Arc::new(node)]))];
-        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 3, ..Limits::FILE });
+        let result = place(&mut d, &symbols, HiddenObjects::Layer, &[], &mut RasterBudget::new(), Limits { names: 3, ..Limits::FILE }, None);
         assert!(!result.left);
         assert!(result.unchecked);
     }

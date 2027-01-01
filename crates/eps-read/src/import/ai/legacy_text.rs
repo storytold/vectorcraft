@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::is_format_control;
 
-use super::super::super::glyph_list::{letter_named, names_control};
+use super::super::super::glyph_list::{letter_named, names_nothing};
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::super::text::UNREAD_NAMES;
 use super::super::obj::V;
@@ -846,13 +846,17 @@ fn each_paragraph(runs: Vec<ParaRun>, copied: &mut usize, left_out: &mut bool) -
 /// What the encoding of a font says of one code.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum NamedCode {
-    /// It gives the code no name, or that of a code that shows nothing (`.notdef`, `controlHT`).
+    /// It gives the code no name.
     #[default]
     Unnamed,
+    /// Its glyph name stands for a code that shows nothing (such as `.notdef` or `controlHT`).
+    Empty,
     /// The letter its glyph name says.
     Letter(char),
     /// Its glyph name says no letter ([`letter_named`]).
     Unread,
+    /// It gives the code no name, but has names after a number that is no code, one of which can be its own.
+    LeftOut,
 }
 
 impl NamedCode {
@@ -860,8 +864,7 @@ impl NamedCode {
     fn of(code: u8, name: &str) -> Self {
         match latin::glyph(code, name).or_else(|| letter_named(code, name)) {
             Some(c) => Self::Letter(c),
-            // Names of codes that show nothing.
-            None if [".notdef", ".null", "nonmarkingreturn"].contains(&name) || names_control(name) => Self::Unnamed,
+            None if names_nothing(name) => Self::Empty,
             None => Self::Unread,
         }
     }
@@ -872,9 +875,11 @@ impl NamedCode {
     }
 }
 
-/// What `encodings` say of code `b`: the first of them that names it, also when its name says no letter.
+/// What `encodings` say of code `b`: the first letter or unread name, skipping names like `.notdef`.
 fn named_code(encodings: &[&[NamedCode]], b: u8) -> NamedCode {
-    encodings.iter().filter_map(|names| names.get(usize::from(b)).copied()).find(|n| *n != NamedCode::Unnamed).unwrap_or_default()
+    let said = |b: u8| encodings.iter().filter_map(move |names| names.get(usize::from(b)).copied());
+    let named = said(b).find(|n| matches!(n, NamedCode::Letter(_) | NamedCode::Unread));
+    named.or_else(|| said(b).find(|n| *n == NamedCode::LeftOut)).unwrap_or_default()
 }
 
 /// The modal type attributes of the legacy format, which last from one text object to the next.
@@ -1067,14 +1072,17 @@ impl TypeState {
         }
     }
 
-    /// Does string `bytes`, in the current font, show a code whose glyph name says no letter
-    /// ([`Self::decode`] gives another letter for it)?
+    /// Does string `bytes`, in the current font, show a code whose glyph name says no letter, or one that may
+    /// have a name that was left out ([`Self::decode`] gives another letter for it)?
     fn has_unread_name(&self, bytes: &[u8]) -> bool {
         if self.cmap.is_some() || self.multibyte.is_some() {
             return false;
         }
         let encodings = self.encodings();
-        bytes.iter().any(|&b| b != b'\r' && named_code(&encodings, b) == NamedCode::Unread)
+        bytes.iter().filter(|b| **b != b'\r').any(|&b| match named_code(&encodings, b) {
+            NamedCode::Unread | NamedCode::LeftOut => true,
+            NamedCode::Unnamed | NamedCode::Empty | NamedCode::Letter(_) => false,
+        })
     }
 
     /// How strings in a font with predefined CMap `cmap` decode; `None` when the CMap can't be read.
@@ -1167,19 +1175,26 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
 }
 
 /// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`
-/// ([`NamedCode::of`]). Names after a number that is no code are
-/// left out. Did they give any code a name?
+/// ([`NamedCode::of`]). Names after a number that is no code are left out: the codes that no pair names are
+/// then [`NamedCode::LeftOut`], unless the number is a whole one past the last code. Did they give any code
+/// a name?
 fn encoding_pairs(table: &mut [NamedCode], vals: &[V]) -> bool {
     let mut code: Option<usize> = None;
-    let mut paired = false;
+    let (mut no_code, mut left_out) = (false, false);
+    let mut named = false;
     for v in vals {
         match v {
-            V::Num(n) => code = ((0.0..256.0).contains(n) && n.fract() == 0.0).then_some(*n as usize),
+            V::Num(n) => {
+                let whole = *n >= 0.0 && n.fract() == 0.0;
+                code = (whole && *n < 256.0).then_some(*n as usize);
+                no_code = !whole;
+            }
             V::Name(name) => {
+                left_out |= no_code;
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
                         *slot = NamedCode::of(b, name);
-                        paired = true;
+                        named = true;
                     }
                     code = Some(c + 1);
                 }
@@ -1187,7 +1202,11 @@ fn encoding_pairs(table: &mut [NamedCode], vals: &[V]) -> bool {
             _ => {}
         }
     }
-    paired
+    if left_out {
+        let unnamed = table.iter_mut().filter(|slot| **slot == NamedCode::Unnamed);
+        unnamed.for_each(|slot| *slot = NamedCode::LeftOut);
+    }
+    named
 }
 
 /// An operator's `N` operands, the last `N` values before it, when each is a finite number.

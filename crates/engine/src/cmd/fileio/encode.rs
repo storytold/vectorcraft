@@ -356,6 +356,17 @@ pub(super) fn clamped_ppi(ppi: f64) -> f64 {
     (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 
+/// How a note names the limit that `scale` pixels per point is past; `None` within 0.01–64.
+fn passed_limit(scale: f64) -> Option<&'static str> {
+    if scale > 64.0 {
+        Some("more than 64")
+    } else if scale < 0.01 {
+        Some("less than 0.01")
+    } else {
+        None
+    }
+}
+
 impl RasterOptions {
     /// `quality` as given: `None` when absent or null, else a whole number 0–255 (JPEG caps it at
     /// 100; WebP refuses more than 100), or an error naming it.
@@ -2152,15 +2163,17 @@ pub fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkB
 /// `doc` written in `format`: they count the previews its files draw.
 fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>) -> Vec<String> {
     use super::export::HiddenArtwork;
+    use crate::cmd::fonts::EffectImages;
 
     // An exporter plug-in is given the whole document.
     if all.is_empty() || vectorcraft_plugins::export::by_format(format).is_some() {
         return all;
     }
     let hidden = match format {
+        "txt" => return vec![],
         // These files hold no images.
-        "txt" | "hpgl" | "cmx" => return vec![],
-        "dxf" | "dwg" if enc.linked.is_empty() => return vec![],
+        "hpgl" | "cmx" => return placed_without_file(enc, doc, &all, HiddenArtwork::Omitted),
+        "dxf" | "dwg" if enc.linked.is_empty() => return placed_without_file(enc, doc, &all, HiddenArtwork::Layers),
         // Hidden layers are written, switched off, also those in symbols. The art of a placed file is
         // read without its hidden layers.
         "dxf" | "dwg" => HiddenArtwork::Layers,
@@ -2169,7 +2182,23 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
     if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
         return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
     }
-    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)
+    // DXF and DWG write art without its raster effects.
+    let images = if matches!(format, "dxf" | "dwg") { EffectImages::Never } else { EffectImages::RasterEffects };
+    let held = (super::HeldArt { hidden, ..enc.held }, images);
+    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held)
+}
+
+/// [`drawn_previews`] of files that hold no images: only the warning about the placed documents whose files
+/// are not in the document. These files hold the art of the others as vectors.
+fn placed_without_file(enc: &Encoded, doc: &Document, all: &[String], hidden: super::export::HiddenArtwork) -> Vec<String> {
+    use crate::cmd::place::document::{previews_counted, warn_placed_without_file};
+
+    let tells = |w: &String| previews_counted(warn_placed_without_file, w).is_some();
+    let all: Vec<String> = all.iter().filter(|w| tells(w)).cloned().collect();
+    let held = (super::HeldArt { hidden, ..enc.held }, crate::cmd::fonts::EffectImages::Never);
+    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), held);
+    drawn.retain(tells);
+    drawn
 }
 
 /// [`encode_all`] of `doc` as it is.
@@ -2299,7 +2328,9 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
-    let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
+    let unnamed = || super::default_name(&super::title_file_stem(&doc.title, false), extension);
+    let file_name = path.or_else(|| p.get("_fileName").and_then(Value::as_str)).map_or_else(unnamed, str::to_string);
+    let name = super::file_stem(&file_name);
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
     let input = vectorcraft_format::json_part(&file);
@@ -2490,10 +2521,10 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             // An image map leaves out an object because of its URL.
             let mut links_left_out = false;
             let total = chosen.len() as u64;
-            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
-            let over_limit = match (size, o.ppi, o.scale) {
-                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
-                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+            // `ppi`, else `scale`, past a limit, with that limit (`width` and `height` win over both).
+            let past_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) => passed_limit(ppi / 72.0).map(|limit| ("ppi", ppi, limit)),
+                (None, None, Some(scale)) => passed_limit(scale).map(|limit| ("scale", scale, limit)),
                 _ => None,
             };
             // Every size is checked before the first artboard is drawn. The files before an image, and
@@ -2520,7 +2551,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 settings.ppi = ppi;
                 let scale = settings.scale();
-                if let Some(requested_scale) = requested_scale.filter(|scale| !(0.01..=64.0).contains(scale)) {
+                if let Some(limit) = requested_scale.and_then(passed_limit) {
                     let dimension = match size {
                         Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
                         Some(ScreenSize::Height(requested)) => Some(("height", requested, height, "high")),
@@ -2529,16 +2560,15 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                     if let Some((axis, requested, written, direction)) = dimension
                         && f64::from(written) != requested
                     {
-                        let limit = if requested_scale > 64.0 { "more than 64" } else { "less than 0.01" };
                         enc.add_setting_notes([format!(
                             "{axis} {requested} px needs {limit} pixels per point: artboard {} was written {written} px {direction}",
                             b + 1
                         )]);
                     }
                 }
-                if let Some((key, requested)) = over_limit {
+                if let Some((key, requested, limit)) = past_limit {
                     enc.add_setting_notes([format!(
-                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        "{key} {requested} needs {limit} pixels per point: artboard {} was written {width} × {height} px",
                         b + 1
                     )]);
                 }

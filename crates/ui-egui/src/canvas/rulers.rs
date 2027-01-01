@@ -233,8 +233,10 @@ pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput, snapp
         // The button went up with no release or cancel reported (the canvas it began on is gone).
         zero_cancel(app, ui);
     }
-    if let Some(unit) = out.unit_picked.and_then(unit_of) {
-        run(app, "document.setUnits", json!({ "units": unit.label() }));
+    if let Some(unit) = out.unit_picked.and_then(unit_of)
+        && let Err(e) = crate::workspaces::options::pick_general_unit(app, unit)
+    {
+        app.status(e);
     }
 }
 

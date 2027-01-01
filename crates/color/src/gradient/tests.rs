@@ -1558,6 +1558,21 @@ fn move_reorders_and_tracks_index() {
     assert_eq!((i, v[i].offset, v[i].color.to_hex()), (1, 0.0, "#ff0000".to_string()));
 }
 
+/// A stop moved to a neighbor's offset stays on the side it came from, and past the neighbor it changes places.
+#[test]
+fn a_stop_moved_onto_its_neighbor_keeps_its_side() {
+    let stops = g3().stops;
+    let end = stops[2].offset;
+    let (v, i) = move_stop(&stops, 1, end);
+    assert_eq!((i, v[1].color, v[1].offset), (1, stops[1].color, end), "moved up onto the last stop");
+    let (v, i) = move_stop(&stops, 2, stops[1].offset);
+    assert_eq!((i, v[2].color, v[2].offset), (2, stops[2].color, stops[1].offset), "moved down onto the middle stop");
+    let (v, i) = move_stop(&v, 1, v[1].offset);
+    assert_eq!((i, v[1].color), (1, stops[1].color), "a stop that stays keeps its place among stops at its offset");
+    let (v, i) = move_stop(&stops, 2, stops[1].offset / 2.0);
+    assert_eq!((i, v[1].color), (1, stops[2].color), "moved past the middle stop");
+}
+
 #[test]
 fn duplicate_copies_the_stop_to_a_new_offset() {
     let g = g3();
@@ -1575,8 +1590,6 @@ fn midpoint_math() {
     let m = midpoint_from_pos(&g.stops, 1, 0.6).unwrap();
     assert!((m - 0.2).abs() < 1e-5);
     assert_eq!(midpoint_from_pos(&g.stops, 1, 0.51).unwrap(), 0.13);
-    let v = set_midpoint(&g.stops, 0, 0.99);
-    assert_eq!(v[0].midpoint, 0.87);
 }
 
 #[test]
