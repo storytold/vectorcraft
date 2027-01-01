@@ -183,10 +183,11 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.file_dialog_open().hash(&mut h);
     crate::place::selection_can_edit_original(app).hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
-    // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
-    // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
+    // Space), the panels shown (Tab, Shift+Tab), the open panel flyout and what the menus read from the dock (panels
+    // shown, hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
     // selection tool's press on one), and a dialog opened or closed (Escape, Enter).
-    (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
+    let panels = (crate::panel_docking::panels_shown(app), crate::panel_docking::bars_alone(app));
+    (s.tool_id(), panels, crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
     // A drawing tool's value box opened or closed by a click or Escape, which Select All, Copy, Cut and Paste act on.

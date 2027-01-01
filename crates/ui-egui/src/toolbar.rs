@@ -965,7 +965,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         vectorcraft_tools::select_by_path::ID => crate::dialogs::select_by_path_options::open(app),
         // The Gradient and Magic Wand tools: their panels.
-        "gradient" | "magicWand" => crate::panel_docking::reveal_tool_panel(app, tool),
+        "gradient" | "magicWand" => crate::panel_docking::reveal_panel(app, tool),
         WIDTH => show_width_options(app),
         "artboard" => crate::dialogs::artboard_options::open(app),
         "eyedropper" => {

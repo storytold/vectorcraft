@@ -276,7 +276,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 set_query(app, query);
             }
             app.ui.discover.focus = true;
-            crate::panel_docking::reveal_tool_panel(app, ID).map(|_| results(app))
+            crate::panel_docking::reveal_panel(app, ID).map(|_| results(app))
         }
         "help.discover.choose" => {
             let hit = p
@@ -293,13 +293,13 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                 _ => Ok(json!({"command": hit.id, "path": hit.path, "shortcut": hit.shortcut})),
             };
             outcome.and_then(|outcome| {
-                crate::panel_docking::reveal_tool_panel(app, ID)?;
+                crate::panel_docking::reveal_panel(app, ID)?;
                 app.ui.discover.selected = Some(index);
                 app.ui.discover.focus = true;
                 Ok(json!({"result": hit, "location": outcome}))
             })
         }
-        "help.discover.back" => crate::panel_docking::reveal_tool_panel(app, ID).map(|_| {
+        "help.discover.back" => crate::panel_docking::reveal_panel(app, ID).map(|_| {
             app.ui.discover.selected = None;
             app.ui.discover.focus = true;
             results(app)

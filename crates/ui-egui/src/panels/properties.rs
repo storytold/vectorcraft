@@ -114,11 +114,7 @@ pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String>
     if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
         return Err("select artwork with editable transform properties first".into());
     }
-    if !crate::panel_docking::visible(app, "properties") {
-        crate::panel_docking::reveal_panel(app, "properties")?;
-    }
-    // Activate the requested tab even when another icon opened its group.
-    app.run("window.panel.activate", json!({"panel": "properties"}))?;
+    crate::panel_docking::reveal_panel(app, "properties")?;
     app.ui.properties_panel.focus_selection = Some(SelectionFocus {
         content: content_key(app),
         selection: app.session.active().map(|st| st.selection.clone()).unwrap_or_default(),
@@ -127,10 +123,12 @@ pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String>
     Ok(json!({"field": "rotate"}))
 }
 
-/// Discard a request after the shell has applied this pass's panel visibility.
+/// Discard a request after the shell has applied this pass's panel visibility, when Properties is out of view. At a
+/// revealed window edge it is in view while the other panels are hidden. A command of the pass that shows hidden panels
+/// takes effect in the next pass, and the request waits for that.
 pub(crate) fn cancel_hidden_focus(app: &mut VectorcraftApp) {
     cancel_inactive_focus(app);
-    if !crate::panel_docking::panels_shown(app) {
+    if app.ui.properties_panel.focus_selection.is_some() && !crate::panel_docking::panel_body_expected(app, "properties") {
         app.ui.properties_panel.focus_selection = None;
     }
 }

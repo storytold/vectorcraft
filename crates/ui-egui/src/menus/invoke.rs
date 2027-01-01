@@ -242,8 +242,10 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
         if id != "file.newProfiles.applyDefaults" {
             app.status(e);
         }
-    } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
-        app.ui.open_panel = Some("patternOptions".into());
+    } else if matches!(id, "object.pattern.make" | "object.pattern.edit")
+        && let Err(e) = crate::panel_docking::reveal_panel(app, "patternOptions")
+    {
+        app.status(e);
     }
 }
 
