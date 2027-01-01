@@ -17,8 +17,8 @@ use std::path::Path;
 
 use super::moved_code::{attribute_end, declared};
 use super::{
-    File, MAX_FILE, Target, TestFn, cfg_value, cfgs_at, changed_in, git, in_regions, is_ident, is_scanned, line_diff, mask_parts, name_at,
-    read_git_blob_verbatim, read_small, skip_ws, words,
+    File, MAX_FILE, Target, TestFn, cfg_value, cfgs_at, changed_in, git, in_regions, is_ident, is_scanned, line_diff, lines_in_literals, mask_parts,
+    name_at, read_git_blob_verbatim, read_small, skip_ws, words,
 };
 
 /// The system that the tests run on.
@@ -53,7 +53,9 @@ fn in_file(path: &str, src: &str, lines: Option<&BTreeSet<usize>>) -> Vec<String
     let file = File::new(path, src);
     let code = mask_parts(src, true, false);
     let code: Vec<&[u8]> = code.split(|&c| c == b'\n').collect();
-    let has_code = |line: usize| code.get(line - 1).is_some_and(|text| !text.trim_ascii().is_empty());
+    // A blank line in a literal is part of its value.
+    let literals = lines_in_literals(src);
+    let has_code = |line: usize| literals.contains(&line) || code.get(line - 1).is_some_and(|text| !text.trim_ascii().is_empty());
     let is_changed = |from: usize, to: usize| {
         let range = file.lines.of(from)..=file.lines.of(to);
         lines.is_none_or(|lines| lines.range(range).any(|&line| has_code(line)))
@@ -250,6 +252,25 @@ mod tests {
         ] {
             assert_eq!(for_line(line), tests, "{line}");
         }
+    }
+
+    #[test]
+    fn a_blank_line_counts_in_a_literal_and_not_between_statements() {
+        let src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn has_three_lines() {
+        let text = \"one
+
+three\";
+
+        assert_eq!(text.lines().count(), 3);
+    }
+}
+";
+        let of = |line: usize| in_file("crates/a/src/lib.rs", src, Some(&BTreeSet::from([line])));
+        assert_eq!([6, 8].map(of), [vec!["has_three_lines"], vec![]]);
     }
 
     #[test]
