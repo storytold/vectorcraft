@@ -11869,7 +11869,8 @@ already walks Image Trace. Short agent entry points:
   a later version adds, is not listed. It stays in the document at its place among the brushes when a command changes
   them, and its name is taken: a brush of that name that is made, pasted, added from a library or placed with a file
   gets the next free number, and `brush.options` refuses the name as `newName`. A listed brush keeps the fields that
-  this version can't read. `brush.new`,
+  this version can't read. Art that `brush.replaceArt` puts in does not get those of the art it replaces, and the
+  matched points of a blend can lose theirs when the objects of the art get new ids. `brush.new`,
   `brush.duplicate` and `brush.options` trim the white space around the name they are given. A blank `name` gives
   the type's default name ("New Calligraphic Brush" for a calligraphic brush), and a blank `newName` gives
   "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. The Brushes panel's Duplicate Brush and a
