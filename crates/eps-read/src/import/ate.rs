@@ -3091,16 +3091,16 @@ impl Story {
         self.outlined(own_data, |s| s.stroke.is_some() && s.stroke_width > 0.0)
     }
 
-    /// Has the page outlines of a character of the story whose run's style `paints` accepts? White space
-    /// that editing data VectorCraft wrote (`own_data`) has as type draws at most underlines and
-    /// strikethroughs, as type with a tab leader is written as its outlines. Vertical type and type on a
-    /// path have neither.
+    /// Has the page outlines of a character of the story whose run's style `paints` accepts? The page of a
+    /// file whose editing data VectorCraft wrote (`own_data`) has no underlines or strikethroughs in
+    /// vertical type or type on a path. It has no tab leaders in type on a path, nor in a story of white
+    /// space alone, as VectorCraft writes such a story with a leader as outlines.
     fn outlined(&self, own_data: bool, paints: impl Fn(&Style) -> bool) -> bool {
-        if !own_data || !self.is_blank() {
+        if !own_data {
             return self.draws(paints);
         }
-        let takes_lines = !self.vertical && self.frames.iter().any(|f| !matches!(f, FrameKind::OnPath { .. }));
-        takes_lines && self.styled().any(|(c, style)| Self::is_lined(c, style) && paints(style))
+        let off_path = self.frames.iter().any(|f| !matches!(f, FrameKind::OnPath { .. }));
+        self.draws_with(off_path && !self.vertical, off_path && !self.is_blank(), paints)
     }
 
     fn draws_character(c: char) -> bool {
@@ -3125,8 +3125,14 @@ impl Story {
     /// draws something, and so do a space or a tab with an underline or a strikethrough ([`takes_line`])
     /// and a tab in a paragraph that has a tab stop with a leader.
     fn draws(&self, paints: impl Fn(&Style) -> bool) -> bool {
-        self.styled().any(|(c, style)| (Self::draws_character(c) || Self::is_lined(c, style)) && paints(style))
-            || (self.text.contains('\t') && self.led_tabs().any(&paints))
+        self.draws_with(true, true, paints)
+    }
+
+    /// [`Self::draws`], with the underlines and strikethroughs of spaces and tabs counted only for `lines`,
+    /// and the leaders of tabs only for `leaders`.
+    fn draws_with(&self, lines: bool, leaders: bool, paints: impl Fn(&Style) -> bool) -> bool {
+        self.styled().any(|(c, style)| (Self::draws_character(c) || (lines && Self::is_lined(c, style))) && paints(style))
+            || (leaders && self.text.contains('\t') && self.led_tabs().any(&paints))
     }
 
     /// The style of each tab in a paragraph that has a tab stop with a leader.
@@ -4168,10 +4174,21 @@ mod tests {
     }
 
     /// Where type comes in as outlines, VectorCraft's own white space has some on the page only for the
-    /// underlines and strikethroughs of horizontal type that isn't on a path, and other white space
-    /// wherever it draws something. Only the paints of that white space count.
+    /// underlines and strikethroughs of horizontal type that isn't on a path, and, beside letters, for the
+    /// tab leaders of type that isn't on a path. Other white space has some wherever it draws something.
+    /// Only the paints of the letters and of that white space count.
     #[test]
     fn white_space_has_outlines_on_the_page_where_it_draws_something() {
+        let made = |text: &str, led: bool, vertical: bool, on_path: bool| {
+            let stop = TabStop { position: 50.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' };
+            let mut s = story(text, &[0.0], &Para { tabs: led.then_some(stop).into_iter().collect(), ..Para::default() });
+            s.vertical = vertical;
+            if on_path {
+                let segments = vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]];
+                s.frames = vec![FrameKind::OnPath { segments, start: 0.0, end: 1.0, options: PathFrame::default(), matrix: NO_MATRIX }];
+            }
+            s
+        };
         for (what, text, underline, led, vertical, on_path, outlines) in [
             ("words in vertical type", "a\r", false, false, true, false, [true, true]),
             ("spaces", "  \r", false, false, false, false, [false, false]),
@@ -4180,15 +4197,31 @@ mod tests {
             ("underlined spaces on a path", "  \r", true, false, false, true, [false, true]),
             ("a tab with a leader", "\t\r", false, true, false, false, [false, true]),
         ] {
-            let stop = TabStop { position: 50.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' };
-            let mut s = story(text, &[0.0], &Para { tabs: led.then_some(stop).into_iter().collect(), ..Para::default() });
+            let mut s = made(text, led, vertical, on_path);
             s.runs[0].1.underline = underline;
-            s.vertical = vertical;
-            if on_path {
-                let segments = vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]];
-                s.frames = vec![FrameKind::OnPath { segments, start: 0.0, end: 1.0, options: PathFrame::default(), matrix: NO_MATRIX }];
-            }
             assert_eq!([true, false].map(|own_data| s.has_outlines(own_data)), outlines, "{what}, in VectorCraft's own data and in other data");
+        }
+
+        // White space with a fill and a stroke after a letter that has neither.
+        for (what, text, vertical, on_path, painted) in [
+            ("an underlined space", "A \r", false, false, [true, true]),
+            ("an underlined space in vertical type", "A \r", true, false, [false, true]),
+            ("an underlined space on a path", "A \r", false, true, [false, true]),
+            ("a tab with a leader", "A\t\r", false, false, [true, true]),
+            ("a tab with a leader in vertical type", "A\t\r", true, false, [true, true]),
+            ("a tab with a leader on a path", "A\t\r", false, true, [false, true]),
+        ] {
+            let led = text.contains('\t');
+            let mut s = made(text, led, vertical, on_path);
+            let filled = s.runs[0].1.clone();
+            let letter = Style { fill: None, ..filled.clone() };
+            let space = Style { underline: !led, stroke: Some(Color::BLACK), stroke_width: 1.0, ..filled };
+            s.runs = vec![(1, letter), (2, space)];
+            let answers = [true, false].map(|own_data| (s.has_outlines(own_data), s.is_filled(own_data), s.is_stroked(own_data)));
+            assert_eq!(answers, painted.map(|p| (true, p, p)), "{what}, in VectorCraft's own data and in other data");
+            // The fill is on the letter instead.
+            s.runs[0].1.fill = s.runs[1].1.fill.take();
+            assert_eq!([true, false].map(|own_data| s.is_filled(own_data)), [true, true], "a letter with a fill beside {what}");
         }
 
         // An underlined space without a fill, and a tab with one in a paragraph that has a leader.
