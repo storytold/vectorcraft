@@ -801,30 +801,36 @@ fn an_action_in_a_batch_undoes_one_step_and_brings_no_older_steps_back_to_redo()
     }
 }
 
-/// A batch that replaces a saved selection with the same objects leaves nothing to redo, also when the moves of an action
-/// after that take each other back: the steps to redo go on with the saved selection that the batch deleted.
+/// A batch that replaces a saved selection with the same objects, or that edits the perspective grid to hide it, leaves
+/// nothing to redo, also when the moves of an action after that take each other back: its own step cleared the steps to
+/// redo. They stay when the command before the action records no undo step.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_batch_that_replaces_a_saved_selection_leaves_nothing_to_redo() {
-    let (mut s, square) = moved_square();
-    run(&mut s, "dataset.new", json!({"name": "One"}));
-    run(&mut s, "dataset.select", json!({"name": "One"}));
-    select(&mut s, &[square]);
-    run(&mut s, "select.save", json!({"name": "Saved"}));
-    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
-    run(&mut s, "edit.undo", json!({}));
-    let count = steps(&s);
-    assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
-    let by = |dx: i32| move_object(square, dx);
-    let undo = json!({"command": "edit.undo", "params": {}});
-    let batch = json!({"commands": [
-        {"command": "select.editSaved", "params": {"name": "Saved", "delete": true}},
-        {"command": "select.save", "params": {"name": "Saved"}},
-        {"command": "action.batch", "params": {"source": "datasets", "commands": [by(1), by(2), undo, by(-1)]}},
-    ]});
-    let reply = run(&mut s, "command.batch", batch);
-    assert_eq!(reply["results"][2]["failed"], 0, "{reply}");
-    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + 1, 0)));
+fn an_action_that_changes_nothing_keeps_redo_only_without_a_step_before_it() {
+    let hide = |command: &str| json!({"command": command, "params": {"visible": false}});
+    let replace = vec![
+        json!({"command": "select.editSaved", "params": {"name": "Saved", "delete": true}}),
+        json!({"command": "select.save", "params": {"name": "Saved"}}),
+    ];
+    for (before, added) in [(replace, 1), (vec![hide("perspective.grid.set")], 1), (vec![hide("perspective.grid.show")], 0)] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        select(&mut s, &[square]);
+        run(&mut s, "select.save", json!({"name": "Saved"}));
+        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        let by = |dx: i32| move_object(square, dx);
+        let undo = json!({"command": "edit.undo", "params": {}});
+        let mut batch = before.clone();
+        batch.push(json!({"command": "action.batch", "params": {"source": "datasets", "commands": [by(1), by(2), undo, by(-1)]}}));
+        let reply = run(&mut s, "command.batch", json!({ "commands": batch }));
+        assert_eq!(reply["results"][before.len()]["failed"], 0, "{before:?}: {reply}");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + added, 1 - added)), "{before:?}");
+    }
 }
 
 /// A batch that steps the stroke weight and then converts the colors of new art gives new art both back on Undo, and the
@@ -948,13 +954,17 @@ fn a_batch_that_only_chooses_a_brush_adds_no_undo_step() {
 }
 
 /// `perspective.grid.show` hides the grid without an undo step, and `perspective.grid.set` with one. Both do so in a batch,
-/// too, alone and between moves that take each other back.
+/// too, alone and between moves that take each other back. The step stays one after an Undo and a Redo in the batch.
 #[test]
 fn a_batch_records_a_step_for_a_view_option_only_when_its_command_does() {
     for (command, added) in [("perspective.grid.show", 0), ("perspective.grid.set", 1)] {
         let hide = json!({"command": command, "params": {"visible": false}});
-        let undo = json!({"command": "edit.undo", "params": {}});
-        for batch in [None, Some(json!([hide])), Some(json!([move_by(1), hide, move_by(2), undo, move_by(-1)]))] {
+        let (undo, redo) = (json!({"command": "edit.undo", "params": {}}), json!({"command": "edit.redo", "params": {}}));
+        let mut batches = vec![None, Some(json!([hide])), Some(json!([move_by(1), hide, move_by(2), undo, move_by(-1)]))];
+        if added > 0 {
+            batches.push(Some(json!([hide, undo, redo, move_by(1), move_by(2), undo, move_by(-1)])));
+        }
+        for batch in batches {
             let (mut s, square) = moved_square();
             run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
             let count = steps(&s);
