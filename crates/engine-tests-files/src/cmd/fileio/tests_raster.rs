@@ -41,6 +41,26 @@ fn png_chunk<'a>(file: &'a [u8], ty: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
+/// The warnings of an export, the bounds and the drawing need the geometry of an object's live effects. They
+/// share one cleaned outline of its scribble, and of its stroke outlined by the effect.
+#[test]
+fn an_export_cleans_up_the_outlines_of_live_effects_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for effects in [vec!["stylize.scribble"], vec!["distort.puckerBloat", "path.outlineStroke"]] {
+        let mut s = session(120.0, 90.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let before = regions_made();
+        s.execute("shape.ellipse", &json!({"x": 15.3, "y": 9.7, "width": 90, "height": 70})).unwrap();
+        for effect in &effects {
+            s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap();
+        }
+        for format in ["png", "jpg"] {
+            s.execute("document.export", &json!({"format": format})).unwrap();
+            assert_eq!(regions_made() - before, 1, "{effects:?} as {format}");
+        }
+    }
+}
+
 #[test]
 fn png_options_resolution_background_interlace_and_anti_aliasing() {
     let mut s = session(40.0, 30.0, 1);
