@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject, random_transform,
 };
 
 use super::blends::LiveBlend;
@@ -1898,9 +1898,9 @@ fn blur_deviation(radius: f64, ppi: f64) -> f64 {
     if radius <= longest && written * (2.0 * 72.0 / ppi) > longest { written - 1.0 / scale } else { written }
 }
 
-/// `p`'s entry `key` as a number.
+/// `p`'s entry `key` as the number that the effect draws with, stored as a number or as text.
 fn num(p: &Value, key: &str) -> Option<f64> {
-    p.get(key)?.as_f64().filter(|v| v.is_finite())
+    random_transform::number(p, key)
 }
 
 /// `p`'s entry `key` as text, for comparing: lower case, letters and digits only.
@@ -1908,9 +1908,9 @@ fn word(p: &Value, key: &str) -> Option<String> {
     Some(p.get(key)?.as_str()?.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase())
 }
 
-/// `p`'s entry `key` as a switch.
+/// `p`'s entry `key` as the switch that the effect draws with, stored as a boolean or as a number.
 fn flag(p: &Value, key: &str) -> Option<bool> {
-    p.get(key)?.as_bool()
+    p.get(key).and_then(random_transform::read_switch)
 }
 
 impl Writer<'_> {
@@ -2400,7 +2400,7 @@ impl Writer<'_> {
                 d.bool("ConvertCustom", true);
                 // The reader takes one after the stack without this text for one that an earlier version
                 // wrote there, which applies to the members.
-                if flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT) == Some(true) && vectorcraft_effects::after_paint_matters(id) {
+                if random_transform::flag(p, vectorcraft_effects::PATHFINDER_AFTER_PAINT, false) && vectorcraft_effects::after_paint_matters(id) {
                     let (_, label, _) = vectorcraft_effects::PATHFINDER_EFFECTS.iter().find(|(listed, ..)| *listed == id)?;
                     d.text("DisplayString", label);
                 }
@@ -4023,7 +4023,8 @@ impl Writer<'_> {
     /// its style behind.
     fn dashed_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(AppearanceItem::effects));
-        let outlined = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+        let outlined =
+            |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && random_transform::number(&e.params, "amount") != Some(0.0));
         let unread = |e: &Effect| outlined(e) || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
         if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
             return None;
@@ -6230,7 +6231,7 @@ fn own_style_holds(n: &Node) -> bool {
     let panel_only = |e: &Effect| match e.id.as_str() {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
-        "blur.gaussian" if path => e.params["linear"].as_bool() == Some(true),
+        "blur.gaussian" if path => random_transform::flag(&e.params, "linear", false),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -6364,7 +6365,7 @@ fn object_reads(
             }
         } else {
             // The pattern preflight checks only the style text.
-            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && e.params[key].as_bool() == Some(true)) {
+            for e in expected.to_mut().effects.iter_mut().filter(|e| measured(e) && random_transform::flag(&e.params, key, false)) {
                 e.params[key] = false.into();
             }
         }
@@ -6615,8 +6616,9 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
 /// settings, and the reader gives every one it reads the newest map, so a warp saved before the
 /// version existed is written with its settings as before. An object whose Free Distort would draw
-/// another way is told apart by [`distorts_apart`]. A Warp's or Twist's `strokeBounds` counts only when
-/// it is on: the reader infers it from the drawn look. A Feather's `wide` is left out too: the file holds
+/// another way is told apart by [`distorts_apart`]. A switch that the defaults leave out
+/// ([`vectorcraft_effects::is_optional_switch`]) counts only when it is on; the reader infers a Warp's or
+/// Twist's `strokeBounds` from the drawn look. A Feather's `wide` is left out too: the file holds
 /// its radius alone, and the reader gives every one it reads the wide fade. A Pathfinder effect's Pathfinder Options are the
 /// ones it draws with, the defaults where it holds none, and no Divide and Outline Will Remove
 /// Unpainted Artwork for an operation that doesn't use it. Its precision is the text of the number
@@ -6624,8 +6626,13 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 /// different settings, and one scaled and scaled back is the same.
 /// An explicit Transform `stackOrder: "below"` is left out when no brushed stroke is painted,
 /// since the reader omits it and only brushed strokes paint differently with it set; `"above"` stays.
+/// A number stored as text and a switch stored as a number are the ones that the effect draws with
+/// ([`vectorcraft_effects::drawn_params`]).
 fn normalized_params(e: &Effect, brushed: bool) -> Value {
-    let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
+    let mut p = vectorcraft_effects::drawn_params(&e.id, &e.params);
+    if let Value::Object(m) = &mut p {
+        m.retain(|key, v| !vectorcraft_effects::is_optional_switch(&e.id, key) || *v == Value::Bool(true));
+    }
     if vectorcraft_effects::takes_pathfinder_options(&e.id) {
         let mut options = vectorcraft_effects::PathfinderEffectOptions::from_params(&p);
         options.remove_unpainted &= crate::import::pathfinder_removes_unpainted(&e.id);
@@ -6639,12 +6646,6 @@ fn normalized_params(e: &Effect, brushed: bool) -> Value {
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
-    }
-    if vectorcraft_effects::takes_stroke_bounds(&e.id)
-        && let Value::Object(m) = &mut p
-        && m.get(vectorcraft_effects::STROKE_BOUNDS) != Some(&Value::Bool(true))
-    {
-        m.remove(vectorcraft_effects::STROKE_BOUNDS);
     }
     if e.id == "stylize.feather"
         && let Value::Object(m) = &mut p
@@ -7158,6 +7159,58 @@ mod tests {
         }
     }
 
+    /// A switch that the defaults of an effect leave out is compared as on when it is stored as `1`, and is
+    /// left out when it is off.
+    #[test]
+    fn a_switch_without_a_default_counts_only_when_it_is_on() {
+        use serde_json::json;
+        for (id, key) in [("warp.arc", vectorcraft_effects::STROKE_BOUNDS), ("blur.gaussian", "linear"), ("path.outlineStroke", "onArt")] {
+            for (stored, compared) in [(json!(1), Some(true)), (json!(true), Some(true)), (json!(0), None), (json!(false), None)] {
+                let effect = Effect { id: id.into(), params: json!({ key: stored }), visible: true };
+                assert_eq!(normalized_params(&effect, false).get(key).and_then(Value::as_bool), compared, "{id}: {stored}");
+            }
+        }
+    }
+
+    /// A number stored as text and a switch stored as a number are written as the ones that the effect
+    /// draws with, and compared with what is read back as those.
+    #[test]
+    fn text_and_numbers_for_switches_are_written_as_the_effect_draws_them() {
+        use serde_json::json;
+        let doc = Document::new(200.0, 200.0);
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        for (id, key, stored, entry, compared) in [
+            ("stylize.feather", "radius", json!("8 pt"), "\n8 /Real (Radius) ,", json!(8.0)),
+            ("distort.transform", "copies", json!("2"), "\n2 /Int (numCopies) ,", json!(2.0)),
+            ("distort.transform", "reflectX", json!(1), "\n1 /Bool (reflectX) ,", json!(true)),
+            ("distort.transform", "objects", json!(0), "\n0 /Bool (transformObjects) ,", json!(false)),
+            ("convertToShape.ellipse", "relative", json!(1), "\n0 /Real (Absolute) ,", json!(true)),
+            ("pathfinder.softMix", "mixingRate", json!("100 %"), "\n1 /Real (Mix) ,", json!(100.0)),
+        ] {
+            let effect = Effect { id: id.into(), params: json!({ key: stored }), visible: true };
+            let filter = writer.effect_filter(&effect).unwrap();
+            assert!(filter.contains(entry), "{id} {key}: {filter}");
+            assert_eq!(normalized_params(&effect, false)[key], compared, "{id} {key}");
+        }
+        // A Pathfinder effect takes no precision from text.
+        let precision =
+            |params: Value| normalized_params(&Effect { id: "pathfinder.divide".into(), params, visible: true }, false)["precision"].clone();
+        let (text, default) = (precision(json!({"precision": "5 pt"})), precision(json!({})));
+        assert_eq!(text, default);
+        assert_ne!(precision(json!({"precision": 5.0})), default);
+    }
+
+    /// A blur in linear light has no style of its own, whichever way the switch is stored.
+    #[test]
+    fn a_blur_in_linear_light_stored_as_a_number_has_no_style_of_its_own() {
+        for (linear, holds) in [(0, true), (1, false)] {
+            let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0);
+            ap.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0, "linear": linear}), visible: true });
+            let path = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), ap);
+            assert_eq!(own_style_holds(&path), holds, "{linear}");
+        }
+    }
+
     #[test]
     fn a_warp_style_requires_the_drawn_look_to_show_stroke_bounds() {
         let doc = Document::new(200.0, 200.0);
@@ -7171,6 +7224,16 @@ mod tests {
         let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
         assert!(writer.object_style(&plain, &path).is_none());
         assert!(writer.object_style(&stroked, &path).is_some());
+        // The same Warp with its bend as text and the switch as a number draws the same look.
+        let params = &mut path.appearance.effects[0].params;
+        params["bend"] = "50 %".into();
+        params[vectorcraft_effects::STROKE_BOUNDS] = 1.into();
+        assert!(writer.object_style(&stroked, &path).is_some());
+        assert!(writer.object_style(&plain, &path).is_none());
+        // Without a drawn look, as before a pattern is defined, the style reads whether or not the switch is on.
+        let (appearance, outline) = placed_appearance(&stroked, &path, &writer.gradients, &doc).unwrap();
+        let on = PaintOn::Object(outline.as_ref().map(|p| (p, object_rule(&path))));
+        assert!(writer.reads_without_patterns(&path, &appearance, on));
     }
 
     /// A path with a Warp that the object limit leaves out gives back what it took of the page: the

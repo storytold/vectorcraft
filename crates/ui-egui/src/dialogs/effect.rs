@@ -475,14 +475,15 @@ pub(super) fn step_values(app: &VectorcraftApp, id: &str, recorded: Map<String, 
     normalized(app, id, values.as_object().cloned().unwrap_or_default(), true)
 }
 
-/// `values` as the dialog's rows show them: in the effect's current form, a Pathfinder effect's
-/// options filled in, Duotone's tones padded, Radial Blur's centre within its bounds and Rasterize's
-/// resolution as its preset.
+/// `values` as the dialog's rows show them: in the effect's current form, with the numbers and switches that
+/// it draws with ([`vectorcraft_effects::type_params`]), a Pathfinder effect's options filled in, Duotone's
+/// tones padded, Radial Blur's centre within its bounds and Rasterize's resolution as its preset.
 fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh: bool) -> Map<String, Value> {
     let mut values = match vectorcraft_effects::upgrade_params(id, &Value::Object(values)) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    vectorcraft_effects::type_params(id, &mut values);
     fill_pathfinder_options(app, id, &mut values, fresh);
     if id == vectorcraft_effects::addons::duotone::DUOTONE {
         super::duotone::pad_tones(&mut values);
@@ -1097,7 +1098,7 @@ pub(super) fn texture_fields(bytes: &[u8]) -> Result<[(&'static str, FieldValue)
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_params::{DROP_SHADOW, GLASS, RADIAL_BLUR, ROUGH_PASTELS, TEXTURIZER, choices, own_choices};
+    use super::super::effect_params::{DROP_SHADOW, GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, TEXTURIZER, choices, own_choices};
     use super::*;
 
     include!("../tests/support/dialogs/effect/tests.rs");
@@ -1171,6 +1172,38 @@ mod tests {
             stored.get("effect").is_none() && stored.get("ids").is_none() && stored.get("params").is_none() && stored.get("sliders").is_none(),
             "no step or UI-only keys leak into effect params: {stored}"
         );
+    }
+
+    /// The rows show the numbers and switches that the effect draws with, whichever way a file stores them.
+    /// Opening the dialog and its OK without an edit keep the stored values and record no undo step.
+    #[test]
+    fn the_rows_show_text_and_numbers_for_switches_as_the_effect_draws_them() {
+        use vectorcraft_effects::RASTERIZE;
+
+        let shown = |effect: &str, stored: &Value, row: &str| {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null})).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            doc.node_mut(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params = stored.clone();
+            let before = steps(&app);
+            app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            let values = form::json_of(&[], &fields(&app, id(&app)));
+            ok(&mut app);
+            assert_eq!((&params(&app, node), steps(&app)), (stored, before), "{effect}");
+            values[row].clone()
+        };
+        let radii = [json!({"radius": "8 pt"}), json!({"radius": 8.0})].map(|stored| shown(GAUSSIAN_BLUR, &stored, "radius"));
+        assert_eq!(radii, [json!(8), json!(8)]);
+        let presets = [
+            json!({"useDocumentResolution": 1}),
+            json!({"useDocumentResolution": true}),
+            json!({"useDocumentResolution": 0, "resolution": "300 ppi"}),
+            json!({"useDocumentResolution": false, "resolution": 300}),
+        ]
+        .map(|stored| shown(RASTERIZE, &stored, "resolutionPreset"));
+        assert_eq!(presets, ["document", "document", "300", "300"].map(Value::from));
     }
 
     #[test]

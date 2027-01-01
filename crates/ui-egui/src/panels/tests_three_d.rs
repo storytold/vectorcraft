@@ -645,6 +645,25 @@ fn a_custom_bevel_sends_its_name_and_points() {
     assert_eq!((&p[vectorcraft_effects::BEVEL_NAME], &p[vectorcraft_effects::BEVEL_PROFILE]), (&json!("Steps"), &steps));
 }
 
+/// The rows show a depth stored as text and a switch stored as a number as the effect draws them, and two
+/// effects that draw the same are not marked as different.
+#[test]
+fn rows_show_stored_text_and_numbers_as_the_effect_draws_them() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"depth": 30.0, "cap": false}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let stored = &mut doc.node_mut(vectorcraft_doc::NodeId(a)).unwrap().appearance.effects[0].params;
+    stored["depth"] = json!("30 pt");
+    stored["cap"] = json!(0);
+    let (rows, fields) = super::rows(&app, &target(&app).unwrap());
+    let shown = form::json_of(&rows, &fields);
+    assert_eq!((&shown["depth"], &shown["cap"]), (&json!(30), &json!(false)));
+    assert!(!fields.is_mixed("depth") && !fields.is_mixed("cap"));
+}
+
 /// With one Extrude & Bevel on a custom bevel and one without, picking that custom bevel sends its
 /// name and points too, though the form already held them, so both effects take it.
 #[test]
