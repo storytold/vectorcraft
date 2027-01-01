@@ -69,8 +69,8 @@ pub(crate) type Content<'d> = dyn FnMut(&mut Renderer, &mut RenderContext, &Fram
 /// A clip path pushed on a context: path, rule and transform.
 pub(crate) type ClipPath = (BezPath, FillRule, Affine);
 
-/// The clip paths that [`Renderer::push_clipped_layer`] took off its context, which
-/// [`Renderer::pop_clipped_layer`] pushes again.
+/// The clip paths that [`Renderer::push_clipped_layer`] or [`Renderer::push_blur_layer`] takes off its context.
+/// [`Renderer::pop_clipped_layer`] pushes them again.
 #[must_use]
 pub(crate) struct TakenClips(Vec<ClipPath>);
 
@@ -469,6 +469,15 @@ impl Renderer {
         push_clips(ctx, &self.clip_paths);
     }
 
+    /// Take the clip paths of the drawing point from number `first` on off `ctx`.
+    fn take_clips_from(&mut self, ctx: &mut RenderContext, first: usize) -> TakenClips {
+        let taken = self.clip_paths.split_off(first);
+        for _ in &taken {
+            ctx.pop_clip_path();
+        }
+        TakenClips(taken)
+    }
+
     /// Open a layer composited with `mode` and `opacity` that shows its content inside `clip`, a path in the space of
     /// `ctx`'s transform, or everywhere without one. [`Self::pop_clipped_layer`] closes it.
     ///
@@ -488,7 +497,6 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(rule));
         }
         ctx.push_layer(clip.map(|(path, _)| path), Some(mode), Some(opacity), None, None);
-        let mut taken = TakenClips(vec![]);
         if let Some((path, _)) = clip
             && !self.clip_paths.is_empty()
         {
@@ -498,13 +506,26 @@ impl Renderer {
                 area = area.intersect(Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height())));
             }
             if let Some(first) = self.first_clip_near(area) {
-                taken.0 = self.clip_paths.split_off(first);
-                for _ in &taken.0 {
-                    ctx.pop_clip_path();
-                }
+                return self.take_clips_from(ctx, first);
             }
         }
-        taken
+        TakenClips(vec![])
+    }
+
+    /// Open a layer composited with `mode` and `opacity` for a filter layer that reads and paints pixels in `area` (in
+    /// pixels of `ctx`), when a clip path of the drawing point may have an edge there. [`Self::pop_clipped_layer`]
+    /// closes it. `None` when no clip path has one and when `area` is not finite: no layer is open then.
+    ///
+    /// A clip path cuts the source of a filter layer and leaves the filtered result whole. The clip paths cut the layer
+    /// that this function opens instead. The first one that may have an edge in `area` and those pushed after it are off
+    /// `ctx` for its content, also when the edge lies beside `ctx`, because the filter reads pixels there.
+    pub(crate) fn push_blur_layer(&mut self, ctx: &mut RenderContext, area: Rect, mode: BlendMode, opacity: f32) -> Option<TakenClips> {
+        let first = self.first_clip_near(area)?;
+        let pixels = pixels_around(area)?;
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.set_fill_rule(fill_rule(FillRule::NonZero));
+        ctx.push_layer(Some(&pixels), Some(mode), Some(opacity), None, None);
+        Some(self.take_clips_from(ctx, first))
     }
 
     /// The index of the first clip path of the drawing point that may have an edge in a pixel that `area` (in pixels)
@@ -514,13 +535,8 @@ impl Renderer {
         self.clip_paths.iter().position(|(path, _, xf)| crate::geometry::edge_may_meet(path, xf.inverse().transform_rect_bbox(pixels)))
     }
 
-    /// Whether an edge of a clip path of the drawing point may lie in a pixel that `area` (in pixels) touches.
-    pub(crate) fn clip_edge_near(&self, area: Rect) -> bool {
-        self.first_clip_near(area).is_some()
-    }
-
-    /// Close the layer that [`Self::push_clipped_layer`] opened and push the clip paths it took again. `ctx` keeps its
-    /// transform and its fill rule.
+    /// Close the layer that [`Self::push_clipped_layer`] or [`Self::push_blur_layer`] opened and push the clip paths it
+    /// took again. `ctx` keeps its transform and its fill rule.
     pub(crate) fn pop_clipped_layer(&mut self, ctx: &mut RenderContext, mut taken: TakenClips) {
         ctx.pop_layer();
         if taken.0.is_empty() {
@@ -730,11 +746,14 @@ impl Renderer {
 
     /// The pixels that `area` (document space) covers, as the clip of a layer ([`Self::push_clipped_layer`]) whose
     /// drawings erase parts of each other: the clip paths of the drawing point then cut what the layer shows, once.
-    /// `None` without clip paths, when `area` is off the context, and in an open filter layer, which no edge of a clip
-    /// path is near.
+    /// In an open filter layer these are also pixels beside the context, because the filter reads them. `None` without
+    /// clip paths, when `area` is off the context, and in a filter layer when `area` is not finite.
     pub(crate) fn pixels_to_clip(&self, ctx: &RenderContext, f: &Frame, area: impl FnOnce() -> Rect) -> Option<BezPath> {
-        if self.held.filter_layer || self.clip_paths.is_empty() {
+        if self.clip_paths.is_empty() {
             return None;
+        }
+        if self.held.filter_layer {
+            return pixels_around(f.view.transform_rect_bbox(area()).inflate(2.0, 2.0));
         }
         pixels_of(ctx, f, area())
     }
@@ -1016,6 +1035,12 @@ fn pixels_of(ctx: &RenderContext, f: &Frame, bounds: Rect) -> Option<BezPath> {
     let r = region(ctx, f, Some(bounds))?;
     let (x, y) = (f64::from(r.x), f64::from(r.y));
     Some(Rect::new(x, y, x + f64::from(r.w), y + f64::from(r.h)).to_path(0.1))
+}
+
+/// The outline of the pixels that `area` (in pixels) touches, also those beside a context. `None` when `area` is not
+/// finite.
+fn pixels_around(area: Rect) -> Option<BezPath> {
+    area.is_finite().then(|| area.expand().to_path(0.1))
 }
 
 /// Does the outline `o` of a mesh-warped image's piece paint nothing outside its area: is it a path

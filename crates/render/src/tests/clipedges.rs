@@ -115,6 +115,13 @@ fn glowing(n: Node) -> Node {
     with_effect(n, "stylize.innerGlow", json!({"source": "center", "blur": 4, "opacity": 100, "color": "#000000", "mode": "normal"}))
 }
 
+/// An instance of a new symbol `name` that shows `art`. Its black shadow lies `x` to the right of it and is blurred by `blur`.
+fn shadowed_instance(d: &mut Document, name: &str, art: Node, (x, blur): (f64, f64)) -> Node {
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    with_effect(n, "stylize.dropShadow", json!({"x": x, "y": 0, "blur": blur, "opacity": 100, "color": "#000000", "mode": "normal"}))
+}
+
 /// Each kind of object that is drawn in clipped layers or blurred fades once along the edge of a clip, whether the
 /// clip is a clip path of the object or cuts the finished art, also in a turned view and with worker threads.
 #[test]
@@ -156,11 +163,8 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
         ("an inner glow of an image", |d, _| glowing(image(d, png_of(32, [255; 4]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5)))),
         ("a shadow of a symbol instance", |d, _| {
             // The shadow lies on the edge of the circle, and the instance lies inside the circle.
-            let art = Arc::new(filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK));
-            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
-            let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
-            let shadow = json!({"x": -30, "y": 0, "blur": 2.5, "opacity": 100, "color": "#000000", "mode": "normal"});
-            with_effect(n, "stylize.dropShadow", shadow)
+            let art = filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK);
+            shadowed_instance(d, "Square", art, (-30.0, 2.5))
         }),
         ("the mark of an image that can't be decoded", |d, _| {
             // The lines from corner to corner cross in the pixel (25, 49).
@@ -224,6 +228,50 @@ fn a_glow_is_whole_beside_the_edge_of_a_clip() {
     assert!(side < 150, "the glow darkens the side of the object: {side}");
     let (most, at) = most_apart(&each, &finished);
     assert!(most <= 6, "{most} levels apart at {at:?}");
+}
+
+/// The clip of a group in a symbol cuts each object of the group once in the shadow of an instance as well. The blur of
+/// that shadow also reads the objects beside the page.
+#[test]
+fn art_in_the_source_of_a_shadow_is_cut_once_by_a_clip() {
+    // Each row names a pixel in the shadow and the lightest that it can be.
+    let rows: [(&str, Art, (u32, u32), u8); _] = [
+        (
+            "a shadow beside the page",
+            |d, blend| {
+                // The inner shadow lies left of the page, from -30 to -1. The blur of the outer one spreads it onto the page.
+                let square = filled(d, Rect::new(60.0, 10.0, 89.0, 90.0), Color::BLACK);
+                let art = vec![small_square(d, blend), shadowed_instance(d, "Square", square, (-90.0, 2.5))];
+                let group = clip_group(d, shapes::rectangle(Rect::new(-40.0, 14.5, 95.0, 85.5)), art);
+                shadowed_instance(d, "Group", group, (0.0, 20.0))
+            },
+            (2, 50),
+            190,
+        ),
+        (
+            "a stroke outside its path",
+            |d, blend| {
+                // The stroke crosses the left side of the circle. The rest of the circle lies inside the path.
+                let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+                st.align = StrokeAlign::Outside;
+                let path = shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0));
+                let art = vec![small_square(d, blend), stroked(d, path, st)];
+                let group = clip_group(d, shapes::ellipse(CIRCLE), art);
+                shadowed_instance(d, "Group", group, (12.0, 1.0))
+            },
+            (39, 50),
+            30,
+        ),
+    ];
+    for (what, art, (x, y), lightest) in rows {
+        for threads in [0, 2] {
+            let [each, finished] = [BlendMode::Multiply, BlendMode::Normal].map(|blend| render(&page(art, blend, AROUND), Affine::IDENTITY, threads));
+            let shown = finished.pixel(x, y)[0];
+            assert!(shown < lightest, "{what}, {threads} threads: the shadow is {shown} at ({x}, {y})");
+            let (most, at) = most_apart(&each, &finished);
+            assert!(most <= 6, "{what}, {threads} threads: {most} levels apart at {at:?}");
+        }
+    }
 }
 
 /// Once a layer with a clip is closed, the clip paths of its context cut what is drawn next, in the transform and with
