@@ -421,14 +421,14 @@ mod tests {
             std::fs::hard_link(&own, &link).unwrap();
             let target = crate::file_asks::as_automated(&mut app, automated, |app| {
                 if agreed {
-                    return approving(app, &path, |app| {
+                    queue_for(app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
+                    let target = approving(app, &path, |app| {
                         replace();
-                        queue_for(app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
                         let reached = before_export(app, Some(uid), Some(&path));
-                        let target = for_export(app, Some(uid), &path, reached.as_ref()).map(drop);
-                        assert!(app.background.writes_for(uid), "the other write still waits, automated: {automated}");
-                        target
+                        for_export(app, Some(uid), &path, reached.as_ref()).map(drop)
                     });
+                    assert!(app.background.writes_for(uid), "the other write still waits, automated: {automated}");
+                    return target;
                 }
                 let reached = before_export(app, Some(uid), Some(&path));
                 replace();
@@ -621,6 +621,7 @@ mod tests {
             let uid = app.session.active().unwrap().uid;
             let began = FileMoment::now();
             std::fs::write(&own, OTHER).unwrap();
+            app.run("shape.rectangle", json!({"x": 5, "y": 5, "width": 20, "height": 20})).unwrap();
             app.run("file.revert", json!({"confirmed": true})).unwrap();
             std::fs::write(&own, saved).unwrap();
             let wrote = OwnFile::just_written(&path, craft::platform::watch::content_digest(saved.as_bytes())).unwrap();
