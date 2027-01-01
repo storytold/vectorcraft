@@ -283,10 +283,38 @@ thread_local! {
 const MAX_LOST_BLENDS: usize = 1 << 16;
 
 /// How many blends were baked key by key, and the ids of the last [`MAX_LOST_BLENDS`] of them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LostBlends {
     count: u64,
     latest: VecDeque<NodeId>,
+}
+
+/// What the bakes on this thread have left out so far, as [`group_effects_left_out`], [`art_left_out`]
+/// and [`blends_left_out_since`] count it, for [`crate::carry`].
+#[derive(Clone)]
+pub(crate) struct LeftOutCounts {
+    group_effects: u64,
+    group_effects_kept: u64,
+    art: u64,
+    blends: LostBlends,
+}
+
+/// This thread's [`LeftOutCounts`].
+pub(crate) fn left_out_counts() -> LeftOutCounts {
+    LeftOutCounts {
+        group_effects: GROUP_EFFECTS_LOST.get(),
+        group_effects_kept: GROUP_EFFECTS_KEPT.get(),
+        art: ART_LOST.get(),
+        blends: BLEND_STEPS_LOST.with_borrow(|lost| lost.clone()),
+    }
+}
+
+/// Puts `counts` on this thread.
+pub(crate) fn set_left_out_counts(counts: &LeftOutCounts) {
+    GROUP_EFFECTS_LOST.set(counts.group_effects);
+    GROUP_EFFECTS_KEPT.set(counts.group_effects_kept);
+    ART_LOST.set(counts.art);
+    BLEND_STEPS_LOST.replace(counts.blends.clone());
 }
 
 /// Keeps losses from a blend attempt separate so discarded steps cannot evict earlier reports.
@@ -6444,7 +6472,50 @@ pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
 /// Is `n` a blend between different spot colors, or a live object with one in it, that
 /// [`keeping_spot_blends`] leaves live here?
 pub fn keeps_spot_blends(d: &Document, n: &Node) -> bool {
-    KEEP_SPOT_BLENDS.with(std::cell::Cell::get) && blends_spots(d, n)
+    keeps_spot_blends_in_scope() && blends_spots(d, n)
+}
+
+/// Whether [`keeping_spot_blends`] is in effect on this thread.
+pub fn keeps_spot_blends_in_scope() -> bool {
+    KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
+}
+
+/// The scopes of a thread that an operation carries to another thread that does part of its work
+/// ([`crate::carry`]): the ones its callers set around it, such as [`keeping_spot_blends`], and the limit
+/// that a test lowers.
+#[derive(Clone, Copy)]
+pub(crate) struct Scopes {
+    for_export: bool,
+    keep_failed_outlines: bool,
+    keys_alone: bool,
+    keep_spot_blends: bool,
+    keep_inline_graphics: bool,
+    #[cfg(test)]
+    made_limit: usize,
+}
+
+/// The scopes of this thread ([`Scopes`]).
+pub(crate) fn scopes() -> Scopes {
+    Scopes {
+        for_export: FOR_EXPORT.get(),
+        keep_failed_outlines: KEEP_FAILED_OUTLINES.get(),
+        keys_alone: KEYS_ALONE.get(),
+        keep_spot_blends: KEEP_SPOT_BLENDS.get(),
+        keep_inline_graphics: graphics::keeps_inline_graphics(),
+        #[cfg(test)]
+        made_limit: made::lower_limit(),
+    }
+}
+
+/// Puts `scopes` on this thread ([`scopes`]).
+pub(crate) fn set_scopes(scopes: Scopes) {
+    FOR_EXPORT.set(scopes.for_export);
+    KEEP_FAILED_OUTLINES.set(scopes.keep_failed_outlines);
+    KEYS_ALONE.set(scopes.keys_alone);
+    KEEP_SPOT_BLENDS.set(scopes.keep_spot_blends);
+    graphics::set_keeps_inline_graphics(scopes.keep_inline_graphics);
+    #[cfg(test)]
+    made::set_lower_limit(scopes.made_limit);
 }
 
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a

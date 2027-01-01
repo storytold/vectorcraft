@@ -2103,6 +2103,27 @@ pub fn restore_strokes_cut(count: u64) {
     STROKES_CUT.set(count);
 }
 
+/// The brush counts and scale of a thread, carried to another thread that draws part of an operation's art
+/// ([`vectorcraft_doc::depth::with_deep_stack`]): read with [`carried`], put with [`Carried::set`].
+#[derive(Clone, Copy)]
+pub struct Carried {
+    placement_scale: f64,
+    strokes_cut: u64,
+}
+
+/// The brush counts and scale of this thread.
+pub fn carried() -> Carried {
+    Carried { placement_scale: PLACEMENT_SCALE.get(), strokes_cut: STROKES_CUT.get() }
+}
+
+impl Carried {
+    /// Puts these counts and scale on the calling thread.
+    pub fn set(&self) {
+        PLACEMENT_SCALE.set(self.placement_scale);
+        STROKES_CUT.set(self.strokes_cut);
+    }
+}
+
 /// What `make` returns, with [`strokes_cut`] left as it was: for brush art that is measured or searched
 /// and may not be shown. Drawing the art counts its cuts.
 pub fn without_counting_cuts<R>(make: impl FnOnce() -> R) -> R {

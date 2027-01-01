@@ -57,6 +57,59 @@ pub fn symbols_note() -> String {
     SYMBOLS_NOTE.replace("{depth}", &MAX_DRAWN_DEPTH.to_string())
 }
 
+/// The per-operation state that this crate keeps on a thread and that [`with_deep_stack`] carries to
+/// the thread that runs the work: read here before it starts, set there, and read back there when the
+/// work ends and set here again, so what the work counts or notes is what this thread sees after it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct Carried {
+    outline: crate::stroke_geometry::OutlineState,
+    lost: Option<crate::lost::Lost>,
+    marked_frames_left_out: bool,
+    output: Option<crate::placed_document::OutputTries>,
+    coord_limit: f64,
+    reads: crate::placed_document::ReadScopes,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Carried {
+    /// The state of this thread.
+    fn here() -> Self {
+        Self {
+            outline: crate::stroke_geometry::outline_state(),
+            lost: crate::lost::counted(),
+            marked_frames_left_out: crate::marks::marked_frames_left_out(),
+            output: crate::placed_document::output_tries(),
+            coord_limit: crate::canvas::coord_limit(),
+            reads: crate::placed_document::read_scopes(),
+        }
+    }
+
+    /// Puts this state on this thread.
+    fn set(&self) {
+        crate::stroke_geometry::set_outline_state(&self.outline);
+        crate::lost::set_counted(self.lost);
+        crate::marks::set_marked_frames_left_out(self.marked_frames_left_out);
+        crate::placed_document::set_output_tries(self.output.clone());
+        crate::canvas::set_coord_limit(self.coord_limit);
+        crate::placed_document::set_read_scopes(&self.reads);
+    }
+}
+
+/// Does `doc` draw deeper than [`MAX_DEPTH`] anywhere: in its layers, in its graph designs or in the
+/// original of the pattern being edited, or through the symbols and patterns those use? Such a document
+/// recurses as deep as [`MAX_DRAWN_DEPTH`] allows, which a small stack may not hold, so its exports run on
+/// [`with_deep_stack`]. Any other document stays on the thread that asks, as it did before.
+pub fn draws_past_max_depth(doc: &Document) -> bool {
+    let heights = DrawnHeights::of(doc);
+    let past = |h: &usize| *h > MAX_DEPTH;
+    heights.symbols.values().any(past)
+        || heights.patterns.values().any(past)
+        || doc.layers.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH)
+        || doc.graph_designs.iter().any(|g| heights.deepest(&g.art, 1) > MAX_DEPTH)
+        || doc.pattern_edit.as_ref().and_then(|e| e.original.as_ref()).is_some_and(|p| p.art.iter().any(|n| heights.deepest(n, 1) > MAX_DEPTH))
+}
+
 /// Run `f` where recursion has room: on a thread of its own with a 16 MB stack (the main thread
 /// has 1 MB on Windows), or here where there are no threads (the web) or none can be started. For
 /// readers whose recursion is capped but heavy; a panic in `f` goes on to the caller. The cancel
@@ -64,7 +117,10 @@ pub fn symbols_note() -> String {
 /// the sink in effect here ([`crate::cancel::scope`]). So are the color settings in effect here
 /// ([`vectorcraft_color::cms::with_active`]), and the inks `f` turns into RGB there are noted here
 /// ([`crate::source_icc::watch_inks`]). The files `f` may read there are those that may be read here
-/// ([`crate::placed_document::capture_scope`]).
+/// ([`crate::placed_document::capture_scope`]). The outlining, counting, output and read state of this
+/// crate in effect here is too (what `f` counts or notes there is counted or noted here when it ends; the
+/// prepared reads and the kept reads come back the same way). State of the crates above this one is carried
+/// by the callers that own it.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     // The memory a test leaves for images on this thread is left on that one too.
     #[cfg(any(test, feature = "image-room"))]
@@ -77,12 +133,16 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
         let carried = crate::cancel::carried();
         let colors = Handed::over();
         let scoped = crate::placed_document::capture_scope();
+        let inherited = Carried::here();
         let threaded = std::thread::scope(|s| {
             let (relay, handover) = crate::cancel::relay();
             let f = &f;
             let run = move || {
                 let mut done = None;
-                scoped(&mut || done = Some(f()));
+                scoped(&mut || {
+                    inherited.set();
+                    done = Some((f(), Carried::here()));
+                });
                 done
             };
             let work = move || crate::cancel::run_carried(carried, relay, || colors.run(run));
@@ -93,7 +153,8 @@ pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
             Handed::take_back(inks);
             done
         });
-        if let Some(done) = threaded {
+        if let Some((done, ended)) = threaded {
+            ended.set();
             return done;
         }
     }
@@ -745,6 +806,42 @@ mod tests {
         let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
         assert_ne!(here, usual);
         assert_eq!(there, here);
+    }
+
+    /// What the work of a deep stack counts on its thread is counted by the scope that asked for it, and
+    /// that scope's own counts are there for the work.
+    #[test]
+    fn what_a_deep_stack_thread_counts_comes_back_to_the_scope() {
+        let ((), lost) = crate::lost::counting(|| {
+            crate::lost::count(|l| l.blends += 1);
+            with_deep_stack(|| crate::lost::count(|l| l.mockups += 1));
+        });
+        assert_eq!((lost.mockups, lost.blends), (1, 1));
+    }
+
+    /// The placed reads that an output prepares are in scope on a deep stack, as they are on the thread that
+    /// prepared them.
+    #[test]
+    fn prepared_placed_reads_are_in_scope_on_a_deep_stack() {
+        let d = doc(nested(0));
+        let _reads = d.use_prepared_placed_reads();
+        assert!(crate::placed_document::prepared_placed_reads_in_scope());
+        assert!(with_deep_stack(crate::placed_document::prepared_placed_reads_in_scope));
+    }
+
+    /// Only a document that draws past [`MAX_DEPTH`] is deep, so that the exports of the others stay where
+    /// they are asked.
+    #[test]
+    fn only_a_document_drawing_past_max_depth_is_deep() {
+        assert!(!draws_past_max_depth(&doc(nested(MAX_DEPTH - 2))));
+        assert!(draws_past_max_depth(&doc(nested(MAX_DEPTH))));
+    }
+
+    /// A fallback that the work of a deep stack reports is reported to the outline scope that asked for it.
+    #[test]
+    fn a_lobe_fallback_the_work_of_a_deep_stack_reports_is_reported_to_its_scope() {
+        let ((), fallback) = crate::stroke_geometry::with_lobe_fallback(|| with_deep_stack(crate::stroke_geometry::note_lobe_fallback));
+        assert!(fallback);
     }
 
     /// A clip merged at the depth cap loses its first member when read from a file, where a mark

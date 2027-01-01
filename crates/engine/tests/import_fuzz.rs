@@ -9984,8 +9984,11 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
     });
 }
 
-/// The PDF writer draws art as deep as it may be on a 640 KB stack. The 1 MB of a Windows main
-/// thread then has room for larger frames there and for what called the writer.
+/// Art as deep as it may be is exported from a thread with a 640 KB stack. A document that draws deeper
+/// than a small stack is sized for is exported on a thread of its own with room for its recursion (the
+/// engine's `on_deep_stack`), so this test guards that hop: exporting such a document on the caller's
+/// stack overflows here. It does not measure the frames of the PDF writer, which run on that 16 MB thread
+/// for these documents.
 #[test]
 fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     use vectorcraft_color::{Color, Paint};
