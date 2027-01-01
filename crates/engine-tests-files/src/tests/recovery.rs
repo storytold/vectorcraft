@@ -2236,6 +2236,33 @@ fn a_dialog_preview_on_a_saved_document_writes_no_copy() {
     assert!(copies(store.as_ref()).is_empty());
 }
 
+/// A title that a dialog previews is not the document's yet: no copy is written for it, and one that other
+/// changes need has the title from before.
+#[test]
+fn a_recovery_copy_has_no_title_that_a_dialog_previews() {
+    fn preview_a_title(s: &mut Session) {
+        s.begin_interaction("File Info").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("file.info", &json!({"title": "Previewed"})).unwrap();
+        assert_eq!(s.doc().unwrap().title(), "Previewed", "the preview is on show");
+    }
+
+    let (mut s, store) = session();
+    let title = s.doc().unwrap().title();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    preview_a_title(&mut s);
+    let unchanged = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert!(unchanged["saved"].as_array().unwrap().is_empty(), "{unchanged}");
+    s.cancel_interaction().unwrap();
+
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    preview_a_title(&mut s);
+    let moved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(moved["saved"].as_array().unwrap().len(), 1, "{moved}");
+    drop(s);
+    assert_eq!(offered(&mut relaunch(&store)), [title]);
+}
+
 /// A save written in the background, or a recovery copy, that finishes while a dialog previews its
 /// values on the saved document leaves no copy behind.
 #[test]

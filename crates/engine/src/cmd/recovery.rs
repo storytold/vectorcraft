@@ -1303,9 +1303,11 @@ struct Meta {
 fn details_of(st: &DocState) -> Meta {
     let native = matches!(st.format, "vectorcraft" | "template");
     let native_choice = |key: &str| st.save_options.get(key).and_then(Value::as_bool).filter(|_| native);
+    // The title that a dialog only previews is not the document's.
+    let confirmed = st.confirmed_doc();
     Meta {
-        title: st.title(),
-        name: Some(st.name_stem()),
+        title: st.title_with(confirmed),
+        name: Some(st.name_stem_with(confirmed)),
         path: st.path.clone(),
         format: st.format.to_string(),
         native_pdf_compatible: native_choice("pdfCompatible"),
