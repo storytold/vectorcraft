@@ -583,9 +583,11 @@ pub(crate) struct Settled {
 
 /// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
 /// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
-/// result too deep or off the canvas, or a pattern being edited whose tile art comes to paint the
-/// pattern itself. For [`Session::edit`], and for `document.patch` beneath an interaction, which
-/// edits the interaction's documents itself.
+/// result too deep or off the canvas, a pattern being edited whose tile art comes to paint the
+/// pattern itself, art that the opacity mask being edited can't hold or that would go with its
+/// editing layer, and a member of the Global Edit moved off the drawing area. For
+/// [`Session::edit`], and for `document.patch` beneath an interaction, which edits the
+/// interaction's documents itself.
 pub(crate) fn settle(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
@@ -613,6 +615,8 @@ pub(crate) fn settle(
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
+    // Before the refresh, which deletes the editing layer once the masked object or its mask is gone.
+    cmd::maskedit::check_edited_mask(before, doc)?;
     let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
@@ -632,6 +636,7 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
+    cmd::globaledit::check_members_on_drawing_area(before, doc, &spread.edited)?;
     Ok(Settled { spread, snapped, wrap_warnings, inline })
 }
 

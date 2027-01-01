@@ -3,8 +3,9 @@
 
 use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, Justify, LineCap, Node, NodeKind};
+use vectorcraft_engine::cmd::CHARACTER_BLEND_WARNING;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -1420,6 +1421,81 @@ fn eyedropper_styles_only_highlighted_characters() {
     s.select_tool("type", view).unwrap();
     assert_eq!(s.tool_options()["editing"], dst.0);
     assert_eq!((s.tool_options()["start"].as_u64(), s.tool_options()["end"].as_u64()), (Some(0), Some(4)));
+}
+
+/// A rectangle with a red fill at 50% that multiplies and a blue stroke that screens.
+fn blending_rect(s: &mut Session) -> NodeId {
+    let id = rect(s, 300.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 0, "opacity": 50, "blend": "multiply"})).unwrap();
+    s.execute("appearance.setItem", &json!({"index": 1, "blend": "screen"})).unwrap();
+    id
+}
+
+/// Characters have no blend mode. Those that take the fill and the stroke of art that blends get their paint and
+/// opacity, and the reply names the blend modes that were not applied.
+#[test]
+fn a_pick_onto_characters_names_the_blend_modes_that_were_not_applied() {
+    let mut s = session();
+    s.prefs.placeholder_text = false;
+    let src = blending_rect(&mut s);
+    let whole = id_of(s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Whole"})).unwrap());
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 20.0, 300.0), view).unwrap();
+    }
+    let edited = s.doc().unwrap().selection.objects[0];
+    s.tool_text("MAMA NA KAZI", view).unwrap();
+    s.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    s.select_tool("eyedropper", view).unwrap();
+    for (target, params, text) in [(edited, json!({"source": src.0}), "MAMA"), (whole, json!({"source": src.0, "ids": [whole.0]}), "Whole")] {
+        let reply = s.execute("appearance.copyFrom", &params).unwrap();
+        assert_eq!(reply["warning"], format!("{CHARACTER_BLEND_WARNING} Multiply, Screen"), "{text}");
+        let type_object = sampled_type(&s, target);
+        let run = &type_object.runs[0];
+        assert_eq!(run.text, text);
+        assert_eq!((run.style.fill.color().unwrap().to_hex(), run.style.fill_opacity), ("#ff0000".into(), 0.5), "{text}");
+        assert_eq!(run.style.stroke.color().unwrap().to_hex(), "#0000ff", "{text}");
+    }
+    let fill_only = json!({"source": src.0, "ids": [whole.0], "apply": {"appearance": {"stroke": {"transparency": false}}}});
+    let reply = s.execute("appearance.copyFrom", &fill_only).unwrap();
+    assert_eq!(reply["warning"], format!("{CHARACTER_BLEND_WARNING} Multiply"));
+
+    // Characters that keep their own paint lose the blend mode of a fill without one, and none of a stroke they lack.
+    s.execute("appearance.setItem", &json!({"ids": [src.0], "index": 0, "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [whole.0], "none": true})).unwrap();
+    let own_paint = json!({"appearance": {"fill": {"color": false}, "stroke": {"color": false}}});
+    let reply = s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [whole.0], "apply": own_paint})).unwrap();
+    assert_eq!(reply["warning"], format!("{CHARACTER_BLEND_WARNING} Multiply"));
+    let style = &sampled_type(&s, whole).runs[0].style;
+    assert_eq!(style.fill.color().unwrap().to_hex(), "#ff0000");
+    assert!(style.stroke.is_none());
+}
+
+/// A pick gives no warning when the rows it writes keep their blend modes, or when it leaves transparency out.
+#[test]
+fn a_pick_that_loses_no_blend_mode_gives_no_warning() {
+    let mut s = session();
+    let src = blending_rect(&mut s);
+    let path = rect(&mut s, 10.0);
+    let plain = id_of(s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Plain"})).unwrap());
+    let with_rows = type_with_rows(&mut s, 200.0, "#000000", &[("#00ff00", None)], &[("#00ff00", Some(2.0))]);
+    let opaque = json!({"appearance": {"fill": {"transparency": false}, "stroke": {"transparency": false}}});
+    for (what, params) in [
+        ("a path", json!({"source": src.0, "ids": [path.0]})),
+        ("type whose rows are replaced", json!({"source": src.0, "ids": [with_rows.0]})),
+        ("characters without the transparency", json!({"source": src.0, "ids": [plain.0], "apply": opaque})),
+        ("rows added to type", json!({"source": src.0, "ids": [plain.0], "append": true})),
+        ("rows from type to type", json!({"source": with_rows.0, "ids": [plain.0]})),
+    ] {
+        assert_eq!(s.execute("appearance.copyFrom", &params).unwrap().get("warning"), None, "{what}");
+    }
+    for id in [path, with_rows, plain] {
+        let n = node(&s, id);
+        assert_eq!((n.appearance.fill().unwrap().blend, n.appearance.stroke().unwrap().blend), (BlendMode::Multiply, BlendMode::Screen), "{id:?}");
+    }
 }
 
 /// Color-only sampling preserves multibyte ranges and clears stale targets on deselection.

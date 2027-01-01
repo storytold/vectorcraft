@@ -865,6 +865,43 @@ fn a_continued_frame_in_an_envelope_is_centered_with_the_indent_its_copy_has() {
     assert!((center - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{center:?}");
 }
 
+/// A thread copied whole, but without the object it wraps around, flows again as it is pasted: the first frame takes
+/// back the words that the wrap object sent on to the second, and an envelope around the second frame is measured by
+/// the letters left in it. Paste centers the frames as they are then, in one undo step.
+#[test]
+fn a_thread_copied_without_its_wrap_object_is_centered_as_it_flows_alone() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"width": 200, "height": 22});
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Alphabet ".repeat(5), "size": 12, "area": area})).unwrap());
+    let b = new_id(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 150, "height": 40})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let words = |s: &Session| [a, b].map(|id| text(s, id).split_whitespace().count());
+    let [alone, _] = words(&s);
+    let wrap = new_id(s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 150, "height": 50})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [wrap], "offset": 0})).unwrap();
+    assert!(words(&s)[0] < alone, "setup: the wrap object sends words on to the second frame");
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let made = new_id(s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, made]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let paste = |s: &mut Session, params: Value| -> craft_geom::Rect {
+        let ids = s.execute("edit.paste", &params).unwrap()["ids"].clone();
+        let ids: Vec<NodeId> = ids.as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        assert_eq!(ids.len(), 2);
+        s.doc().unwrap().doc.bounds_of(&ids, true).unwrap()
+    };
+    let source = s.doc().unwrap().doc.bounds_of(&[NodeId(a), NodeId(made)], true).unwrap();
+    let copied = paste(&mut s, json!({"dx": 0, "dy": 0}));
+    assert_eq!(threads(&s).len(), 2, "setup: the copies are a thread");
+    assert!((copied.center() - source.center()).hypot() > 1.0, "CONTROL: the copies have another box: {copied:?} from {source:?}");
+    let steps = s.doc().unwrap().history.undo.len();
+    let centered = paste(&mut s, json!({"center": [300, 200]}));
+    assert!((centered.center() - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{centered:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 /// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
 /// in no thread starts its paragraph with the first-line indent; a frame after one that ends
 /// inside the paragraph still continues it. The frames that stay hold each character they held

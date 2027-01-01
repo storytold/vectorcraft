@@ -604,6 +604,42 @@ pub(crate) fn aligned_symbols(d: &Document) -> HashMap<String, Affine> {
     d.pixel_aligned_symbols().into_iter().map(|name| (name, Affine::IDENTITY)).collect()
 }
 
+/// Tells whether the pixel grid can move the object at a path in `d`'s tree after an edit of it: one that
+/// [`snaps_after_edit`], a path of a pixel-aligned compound path, and the art of a pixel-aligned symbol that is being
+/// edited, which snaps when it is written back to the symbol.
+pub(crate) fn snaps_in(d: &Document) -> impl Fn(&[usize]) -> bool + '_ {
+    snaps_in_with(d, false)
+}
+
+/// Tells whether the pixel grid can move all of the object at a path in `d`'s tree, every member of a group or layer
+/// included, where [`snaps_in`] looks for one.
+pub(crate) fn all_snap_in(d: &Document) -> impl Fn(&[usize]) -> bool + '_ {
+    snaps_in_with(d, true)
+}
+
+/// [`all_snap_in`] when `whole`, else [`snaps_in`].
+fn snaps_in_with(d: &Document, whole: bool) -> impl Fn(&[usize]) -> bool + '_ {
+    let symbols = aligned_symbols(d);
+    let editing = d.symbol_edit.as_ref().filter(|edit| d.symbol_pixel_aligned(&edit.symbol)).and_then(|edit| d.index_path(edit.layer));
+    move |path| {
+        d.node_at(path).is_some_and(|n| if whole { wholly_aligned(n, &symbols) } else { snaps_after_edit(n, &symbols) })
+            || in_aligned_compound(d, path)
+            || editing.as_ref().is_some_and(|layer| path.starts_with(layer))
+    }
+}
+
+/// Whether `n` is pixel-aligned or an instance of one of the pixel-aligned `symbols`, or a group or layer of such objects
+/// alone.
+fn wholly_aligned(n: &Node, symbols: &HashMap<String, Affine>) -> bool {
+    match &n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            !children.is_empty() && children.iter().all(|c| wholly_aligned(c, symbols))
+        }
+        NodeKind::SymbolInstance { symbol, .. } => symbols.contains_key(symbol),
+        _ => n.extras().pixel_aligned,
+    }
+}
+
 /// Whether `n` or an object in it, or in the art of a linked opacity mask in it, is pixel-aligned.
 /// It goes only where a transform of `n` goes: not into unlinked masks.
 fn holds_aligned(n: &Node) -> bool {

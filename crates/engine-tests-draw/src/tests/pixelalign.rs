@@ -2161,6 +2161,20 @@ fn turning_it_on_in_symbol_editing_mode_snaps_the_editing_layer() {
     assert!(whole(&pts), "{pts:?}");
 }
 
+/// Paste puts pixel-aligned art on the pixel grid next to the point it is centered on, in one undo step.
+#[test]
+fn a_centered_paste_keeps_pixel_aligned_art_on_the_grid_beside_the_point() {
+    let mut s = new_doc();
+    path(&mut s, "M10 20 L40 20 L40 31 L10 31 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let steps = undo_len(&s);
+    let copy = s.execute("edit.paste", &json!({"center": [200.3, 150.2]})).unwrap()["ids"][0].as_u64().unwrap();
+    assert!(aligned(&s, copy));
+    assert_eq!(points(&s, copy), [(185.0, 145.0), (215.0, 145.0), (215.0, 156.0), (185.0, 156.0)]);
+    assert_eq!(undo_len(&s), steps + 1);
+}
+
 /// An instance of a pixel-aligned symbol on the editing layer of another symbol is part of that
 /// symbol's art, so turning it on leaves the instance and the other symbol's art where they are.
 #[test]
