@@ -18,4 +18,4 @@ eframe = { workspace = true, features = ["wayland", "wgpu", "x11"] }
 egui_kittest = { workspace = true, features = ["wgpu"] }
 # wgpu's noop backend, for the test of the pipeline under WebGL2's limits. MIT OR Apache-2.0, already in the build
 # through eframe.
-wgpu = { version = "30", default-features = false, features = ["noop"] }
+wgpu = { version = "31", default-features = false, features = ["noop"] }
