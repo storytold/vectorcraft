@@ -1692,13 +1692,14 @@ fn nearer_sample(
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
 /// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
-/// of a level line, gives no proportion to follow. A side that has the length given, within
-/// [`size_tolerance`], gets its exact length, so the size it already has scales nothing. With
+/// of a level line, gives no proportion to follow. A side longer than [`FLAT`] that has the length given,
+/// within [`size_tolerance`], gets its exact length, so the size it already has scales nothing. With
 /// `proportional` the tolerance is that of the side given, whose change scales a longer side by more.
 /// A size of 0 or below is always the one given: it flattens the side or turns it over.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
     let (w, h) = (f64_or(p, "width", b.width()), f64_or(p, "height", b.height()));
-    let or_now = |size: f64, now: f64, longest: f64| if size > 0.0 && (size - now).abs() <= size_tolerance(longest) { now } else { size };
+    let or_now =
+        |size: f64, now: f64, longest: f64| if size > 0.0 && now > FLAT && (size - now).abs() <= size_tolerance(longest) { now } else { size };
     if bool_or(p, "proportional", false) {
         if given(p, "width") && b.width() > 1e-9 {
             let w = or_now(w, b.width(), w);
@@ -1991,13 +1992,17 @@ mod tests {
         ] {
             assert_eq!(wanted_size(&p, b), want, "{p}");
         }
-        // A long side hides no change of the short one, and a size of 0 or below always counts.
+        // A long side hides no change of the short one. A size of 0 or below always counts, and so does any size for a
+        // flat side.
         let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.015625), Rect::new(0.0, 0.0, 1e5, 4e-5));
+        let flat = Rect::new(0.0, 0.0, 1e4, 0.0);
         for (b, p, want) in [
             (thin, json!({"height": 0.016}), [1e6, 0.016]),
             (thin, json!({"height": 0.0156402587890625, "proportional": true}), [1_000_976.5625, 0.0156402587890625]),
             (thinner, json!({"height": 0}), [1e5, 0.0]),
             (thinner, json!({"height": -4e-5}), [1e5, -4e-5]),
+            (flat, json!({"height": 1e-5}), [1e4, 1e-5]),
+            (flat, json!({"width": 1e4 + 1e-6, "height": 0}), [1e4, 0.0]),
         ] {
             assert_eq!(wanted_size(&p, b), want, "{p}");
         }
