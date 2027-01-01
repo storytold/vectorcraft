@@ -1246,6 +1246,44 @@ fn r12_omits_a_thin_subpath_inside_the_united_fill() {
     assert_eq!(all(line, 11), [90.0]);
 }
 
+/// R12 cuts a thin subpath at the outline of the fill and writes the parts of it that lie outside.
+#[test]
+fn r12_cuts_a_thin_subpath_where_it_crosses_the_united_fill() {
+    let square = || shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)).to_bezpath();
+    // The ends of the lines beside the outline of the square, in x.
+    let lines = |bp: &craft_geom::BezPath| -> Vec<(f64, f64)> {
+        let d = filled_doc(bp, craft_geom::FillRule::NonZero);
+        let out = export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap();
+        let e = entities(&out);
+        let lines: Vec<_> = e.iter().filter(|entity| kind(entity) == "LINE").map(|line| (all(line, 10)[0], all(line, 11)[0])).collect();
+        assert_eq!(e.len(), 6 + lines.len(), "the outline of the square and the lines: {:?}", kinds(&out));
+        lines
+    };
+    for (case, from, to, outside) in [
+        ("through the square", 0.0, 100.0, vec![(0.0, 10.0), (60.0, 100.0)]),
+        ("from inside", 30.0, 100.0, vec![(60.0, 100.0)]),
+        ("to inside", 0.0, 30.0, vec![(0.0, 10.0)]),
+        ("backward", 100.0, 0.0, vec![(100.0, 60.0), (10.0, 0.0)]),
+        ("up to the square", 0.0, 10.0, vec![(0.0, 10.0)]),
+    ] {
+        let mut bp = square();
+        bp.move_to((from, 30.0));
+        bp.line_to((to, 30.0));
+        assert_eq!(lines(&bp), outside, "{case}");
+    }
+
+    // A line out and back is a closed subpath: each part of it outside goes out and back as one.
+    let mut bp = square();
+    bp.move_to((30.0, 30.0));
+    bp.line_to((100.0, 30.0));
+    bp.close_path();
+    let d = filled_doc(&bp, craft_geom::FillRule::NonZero);
+    let e = entities(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap());
+    let vertices: Vec<f64> = e.iter().filter(|entity| kind(entity) == "VERTEX").map(|v| all(v, 10)[0]).collect();
+    assert_eq!(vertices.len(), 7, "{vertices:?}");
+    assert_eq!(vertices[4..], [60.0, 100.0, 60.0]);
+}
+
 /// R12 keeps the line in the hole and omits the line in the filled ring.
 #[test]
 fn r12_keeps_a_thin_subpath_in_a_hole() {

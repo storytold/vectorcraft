@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
+use craft_pathops::addons::pathtools;
 use kurbo::{ParamCurveArclen, PathEl};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
@@ -453,12 +454,34 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
     craft_pathops::try_area(&PathData::from_bezpath(bp), FillRule::NonZero)
 }
 
-/// Keeps subpaths with no area or an area too thin to survive cleanup, using the midpoint of
-/// the first nonzero segment to check whether each lies outside the united outline.
+/// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
+/// united `outline`. Each is cut where it crosses the outline, and the midpoint of the first nonzero
+/// segment of a piece tells whether the piece lies outside. A subpath with too many crossings to find is
+/// one piece.
 fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
-    let contours: Vec<_> = outline.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).map(|c| (c, c.bounding_box())).collect();
+    let contours: Vec<(&[PathEl], PathData, Rect)> = outline
+        .elements()
+        .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
+        .map(|c| (c, PathData::from_bezpath(&c.iter().copied().collect()), c.bounding_box()))
+        .collect();
     let winding = |p: Point| {
-        contours.iter().filter(|(_, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).map(|(contour, _)| contour.winding(p)).sum::<i32>()
+        let around = contours.iter().filter(|(_, _, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1);
+        around.map(|(contour, ..)| contour.winding(p)).sum::<i32>()
+    };
+    let is_outside = |piece: SubPath| {
+        let piece = PathData::single(piece).to_bezpath();
+        piece.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0)
+    };
+    let mut work = pathtools::Work::default();
+    let mut outside = |path: BezPath| {
+        let (b, data) = (path.bounding_box(), PathData::from_bezpath(&path));
+        let Some(sp) = data.subpaths.first().filter(|sp| sp.segment_count() > 0) else { return BezPath::new() };
+        let near = |c: &Rect| c.x0 <= b.x1 && b.x0 <= c.x1 && c.y0 <= b.y1 && b.y0 <= c.y1;
+        let edges: Vec<&PathData> = contours.iter().filter(|(_, _, c)| near(c)).map(|(_, edge, _)| edge).collect();
+        let places = pathtools::crossings_on_within(&data, &edges, &mut work).unwrap_or_default();
+        let stretches = pathtools::spans(sp, &places.into_iter().map(|(_, segment, t)| (segment, t)).collect::<Vec<_>>());
+        let inside: Vec<bool> = stretches.iter().map(|&stretch| !is_outside(pathtools::slice(sp, stretch))).collect();
+        pathtools::without_spans(sp, &stretches, &inside).map_or(path, |pieces| PathData::new(pieces).to_bezpath())
     };
     let mut out = BezPath::new();
     for sub in subpaths(bp) {
@@ -469,8 +492,8 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
         let path = if sub.closed { closed.clone() } else { path };
         let wide = 2.0 * closed.area().abs() >= craft_pathops::DEFAULT_PRECISION * closed.perimeter(1e-3);
         let thin = || craft_pathops::try_normalize(&PathData::from_bezpath(&closed), FillRule::NonZero).is_ok_and(|area| area.is_empty());
-        if !wide && thin() && path.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0) {
-            out.extend(path);
+        if !wide && thin() {
+            out.extend(outside(path));
         }
     }
     out
