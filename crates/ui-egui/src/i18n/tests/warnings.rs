@@ -888,8 +888,11 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("svg", "SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
+    // The warnings of each crate by its name, read from its sources once.
+    let mut warnings: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (krate, warning) in listed {
-        assert!(warning_literals_in(&[krate]).contains(warning), "{krate}: {warning}");
+        let own = warnings.entry(krate).or_insert_with(|| warning_literals_in(&[krate]));
+        assert!(own.contains(warning), "{krate}: {warning}");
         assert!(reported.contains(warning), "the report skips {krate}: {warning}");
     }
 }

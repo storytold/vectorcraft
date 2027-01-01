@@ -174,6 +174,29 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
         && !super::labels::lists_plugin(id, p)
 }
 
+/// The command of the step that stands for `item` in an action: `assets.add` for Collect for Export, else the item's own.
+fn step_command(item: &craft::menu::Item) -> &str {
+    match item.command.id.as_str() {
+        "ui.collectForExport" => "assets.add",
+        id => id,
+    }
+}
+
+/// Whether one of the [`insertable_items`] of `app`'s menus runs `command` with `params`. It reads the items from the
+/// menu tree the app keeps while that tree is current. Before the first rebuild of the menus, and after a change to
+/// something the tree is built from, each call builds the items anew and leaves the kept tree as it is.
+pub fn can_insert(app: &VectorcraftApp, command: &str, params: &Value) -> bool {
+    let Some(mut items) = super::model::kept_items(app) else {
+        let items = insertable_items(app.session.prefs.font_names_in_english, &Listed::of(app));
+        return items.iter().any(|item| item.command == command && item.params == *params);
+    };
+    items.any(|(title, item)| {
+        let own = &item.command.params;
+        let same = if own.is_null() { params.as_object().is_some_and(serde_json::Map::is_empty) } else { own == params };
+        same && step_command(item) == command && insertable(title, &item.label, command, own)
+    })
+}
+
 /// Every menu item that can be a step of an action ([`insertable`]), in menu order. An item that
 /// shows in two places is listed in both. `english_names` and `listed` are as [`menu_tree_named`]
 /// takes them. Collect for Export inserts `assets.add` with the item's params; ordinary clicks
@@ -183,10 +206,7 @@ pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableI
         for node in nodes {
             match node {
                 Node::Item(it) => {
-                    let id = match it.command.id.as_str() {
-                        "ui.collectForExport" => "assets.add",
-                        id => id,
-                    };
+                    let id = step_command(it);
                     if insertable(title, &it.label, id, &it.command.params) {
                         out.push(InsertableItem {
                             path: path.clone(),

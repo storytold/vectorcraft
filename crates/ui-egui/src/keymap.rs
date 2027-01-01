@@ -268,12 +268,20 @@ fn bindings_where(keymap: Option<&craft::keymap::Keymap>, platform: Platform, wa
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread made the commands of [`catalog_defs`].
+    pub(crate) static DEFS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every listed entry as the crate sees it, in dispatch priority: commands (engine, then UI),
 /// panels, tools, then the scripts of the Scripts folder, so that no script takes the place of a
 /// command of the app in a full keymap. Each tool is its own group: tools never cycle. The names of
 /// plug-ins, scripts and script folders are marked as the user's own, so Keyboard Shortcuts shows
 /// them as written ([`shortcut_editor::menu_path`]).
 pub(crate) fn catalog_defs(platform: Platform, snapshot: &Snapshot) -> Vec<CommandDef> {
+    #[cfg(test)]
+    DEFS_BUILDS.set(DEFS_BUILDS.get() + 1);
     let rank = |e: &Entry| {
         if e.key.starts_with(crate::scripts_menu::COMMAND) {
             3

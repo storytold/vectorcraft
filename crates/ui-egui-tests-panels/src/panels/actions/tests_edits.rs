@@ -453,12 +453,22 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
 fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
     // The View menu's proof items change the whole process's proof view.
     let _view = crate::testing::DefaultProofView::new();
-    // A new app for each item, all in one window.
+    // One app, which drew the window's first frame, takes each item as a step of the same action, and a new app with the
+    // same document runs the item, all in one window.
     let window = crate::testing::window_context();
+    let (mut inserts, _) = three_moves_in(new_app_in(&window));
+    let actions = inserts.ui.actions.clone();
+    // An item listed in two menus runs the same command with the same params from both.
+    let mut checked = BTreeSet::new();
+    let mut compared = 0;
     for item in crate::menus::insertable_items(false, &crate::menus::Listed::default()) {
-        let (mut app, _) = three_moves_in(new_app_in(&window));
-        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
-        let held = steps(&app, 0, 0)[3].1.clone();
+        if !checked.insert((item.command.clone(), item.params.to_string())) {
+            continue;
+        }
+        inserts.ui.actions = actions.clone();
+        inserts.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
+        let held = steps(&inserts, 0, 0)[3].1.clone();
+        let (mut app, _) = three_moves_in(undrawn_app_in(&window));
         let start = app.session.journal.len();
         crate::menus::invoke(&mut app, &item.command, item.params.clone());
         assert!(app.dialogs().is_some_and(|d| d.with(|h| h.is_empty())), "{item:?} opens a dialog");
@@ -471,7 +481,9 @@ fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
             p
         };
         assert!(ran.iter().all(|(c, p)| *c != item.command || without_artboard(p) == held), "{item:?} ran {ran:?}, its step holds {held}");
+        compared += ran.iter().filter(|(c, _)| *c == item.command).count();
     }
+    assert!(compared > 0, "some items journal their command");
 }
 
 /// Object › Align items can be inserted, and the step keeps the Align To that the click sends at
