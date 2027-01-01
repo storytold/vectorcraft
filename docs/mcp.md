@@ -5457,12 +5457,12 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
   of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
   that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
-  names it with an `sRGB` chunk, with a `cICP` chunk that specifies its primaries and transfer function, or with `gAMA`
-  and `cHRM` chunks that hold the values of sRGB, each within 0.001, and no `iCCP` chunk. A BMP file names it with
-  `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the V4 or V5 header's color-space field. A JPEG, TIFF or WebP file names it with
-  1 (sRGB) in the ColorSpace tag of its EXIF data. Another value, such as 0xFFFF (uncalibrated), and damaged EXIF data
-  name nothing. The image of a `.pcraft` document without a profile keeps its colors when the PNG it is read from names
-  sRGB. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
+  names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
+  with `gAMA` and `cHRM` chunks that hold the values of sRGB, each within 0.001, and no `iCCP` chunk. A PNG chunk with a
+  wrong checksum counts as missing. A BMP file names it with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the V4 or V5
+  header's color-space field. A JPEG, TIFF or WebP file names it with 1 (sRGB) in the ColorSpace tag of its EXIF data.
+  Another value, such as 0xFFFF (uncalibrated), and damaged EXIF data name nothing. The image of a `.pcraft` document
+  without a profile keeps its colors when the PNG it is read from names sRGB. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
   place, with a warning. Linked images that share a saved preview each recover the colors their link specifies.

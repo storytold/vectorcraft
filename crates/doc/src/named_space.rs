@@ -19,10 +19,6 @@ pub enum NamedSpace {
 /// RGB samples and their full range.
 const SRGB_CODE_POINTS: [u8; 4] = [1, 13, 0, 1];
 
-/// The first or the second byte of a `cICP` chunk that leaves the primaries or the transfer function
-/// unspecified (ITU-T H.273).
-const UNSPECIFIED: u8 = 2;
-
 /// The number in the `gAMA` chunk of an sRGB PNG (<https://www.w3.org/TR/png-3/#sRGB-gAMA-cHRM>).
 const SRGB_GAMMA: u32 = 45_455;
 
@@ -40,9 +36,10 @@ const TOLERANCE: u32 = 100;
 ///
 /// A PNG names it in a chunk before its pixels: `cICP`, or else `sRGB`, or else `gAMA` and `cHRM`
 /// (<https://www.w3.org/TR/png-3/#4Concepts.ColourSpaces>). These two name sRGB when they hold its gamma
-/// and its chromaticities, and nothing with other numbers or beside an `iCCP` chunk. A `cICP` chunk that
-/// leaves the primaries or the transfer function unspecified counts as missing. So do an invalid `cICP`
-/// chunk and a chunk with a wrong checksum. The `eXIf` chunk is not read.
+/// and its chromaticities, and nothing with other numbers or beside an `iCCP` chunk. A `cICP` chunk counts
+/// as missing when it is invalid, and when its code for the primaries or the transfer function is
+/// unspecified or reserved in ITU-T H.273. So does a chunk with a wrong checksum. The `eXIf` chunk is not
+/// read.
 ///
 /// The function looks for an ICC profile only in a PNG with `gAMA` and `cHRM` chunks. A caller that has to
 /// know whether the file embeds one checks that itself.
@@ -70,10 +67,12 @@ pub fn png_embeds_profile(png: &[u8]) -> bool {
 /// [`named_rgb_space`] for the PNG `png`.
 fn png_rgb_space(png: &[u8]) -> Option<NamedSpace> {
     let chunk = |name: &[u8; 4]| png.get(png_blocks(png, name, b"IDAT").next()?);
-    if let Some(&[primaries, transfer, 0, full_range @ (0 | 1)]) = chunk(b"cICP")
-        && ![primaries, transfer].contains(&UNSPECIFIED)
-    {
-        return Some(if [primaries, transfer, 0, full_range] == SRGB_CODE_POINTS { NamedSpace::Srgb } else { NamedSpace::Other });
+    match chunk(b"cICP") {
+        Some(code_points) if code_points == SRGB_CODE_POINTS => return Some(NamedSpace::Srgb),
+        // The codes that H.273 assigns to primaries and to transfer functions. 2 leaves them unspecified,
+        // and the others are reserved.
+        Some([1 | 4..=12 | 22, 1 | 4..=18, 0, 0 | 1]) => return Some(NamedSpace::Other),
+        _ => {}
     }
     if chunk(b"sRGB").is_some_and(|data| data.len() == 1) {
         return Some(NamedSpace::Srgb);
@@ -236,6 +235,32 @@ mod tests {
         let whole = png(&[g, c]);
         for len in [whole.len() - 1, whole.len() - 5, whole.len() - 30, 40, 8] {
             assert_eq!(named_rgb_space(&whole[..len]), None, "cut to {len} bytes");
+        }
+    }
+
+    /// A `cICP` chunk with a code that H.273 reserves counts as missing, so the `sRGB` chunk beside it names
+    /// the space. One with an assigned code names another space.
+    #[test]
+    fn a_cicp_chunk_with_a_reserved_code_counts_as_missing() {
+        let (other, srgb) = (Some(NamedSpace::Other), SRGB);
+        for (primaries, transfer, named) in [
+            (0, 13, srgb),
+            (3, 13, srgb),
+            (4, 13, other),
+            (12, 13, other),
+            (13, 13, srgb),
+            (21, 13, srgb),
+            (22, 13, other),
+            (23, 13, srgb),
+            (1, 0, srgb),
+            (1, 3, srgb),
+            (1, 4, other),
+            (1, 18, other),
+            (1, 19, srgb),
+            (1, 255, srgb),
+        ] {
+            let file = png(&[(b"cICP", vec![primaries, transfer, 0, 1]), (b"sRGB", vec![0])]);
+            assert_eq!(named_rgb_space(&file), named, "primaries {primaries}, transfer function {transfer}");
         }
     }
 
