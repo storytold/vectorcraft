@@ -1386,7 +1386,7 @@ fn note_moved_from_hidden(n: &Node, made: &Node, doc: &Document, room: Option<Re
     }
     let mut left = HashMap::new();
     made.walk(&mut |c| {
-        left.insert(c.id, moving_effects(c));
+        left.insert(c.id, c);
     });
     MovedFromHidden { doc, room, left, moved }.look_in(n, false, None);
 }
@@ -1395,13 +1395,21 @@ fn note_moved_from_hidden(n: &Node, made: &Node, doc: &Document, room: Option<Re
 struct MovedFromHidden<'a> {
     doc: &'a Document,
     room: Option<Rect>,
-    /// The objects in the baked tree, each with the number of its [`moving_effects`].
-    left: HashMap<NodeId, usize>,
+    /// The objects in the baked tree, by id.
+    left: HashMap<NodeId, &'a Node>,
     /// The containers found.
     moved: &'a mut HashSet<NodeId>,
 }
 
 impl MovedFromHidden<'_> {
+    /// How many of its [`moving_effects`] container `n` still has in the baked tree: on the object beside its
+    /// Crop Marks where they are drawn.
+    fn still_on(&self, n: &Node) -> usize {
+        let Some(&made) = self.left.get(&n.id) else { return 0 };
+        let marked = object_and_marks(made, vectorcraft_effects::has_outer_crop_marks(n));
+        moving_effects(marked.map_or(made, |[object, _]| object))
+    }
+
     /// `apart`: a hidden member here is without an effect that moved the other art, or is left out of a
     /// definition. `cut`: the container that draws other art in place of `n`, a member of it.
     fn look_in(&mut self, n: &Node, mut apart: bool, mut cut: Option<NodeId>) {
@@ -1424,7 +1432,7 @@ impl MovedFromHidden<'_> {
         }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return };
         // The hidden copy of a group in the container has none of the group's effects.
-        let still = if cut.is_some() { 0 } else { self.left.get(&n.id).copied().unwrap_or(0) };
+        let still = if cut.is_some() { 0 } else { self.still_on(n) };
         apart |= moving_effects(n) > still;
         apart |= self.room.is_some() && (n.clips() || (cut.is_some() && n.extras().mask.is_some()));
         if cut.is_none() && vectorcraft_effects::remakes_members(Some(self.doc), n) {
@@ -1472,6 +1480,13 @@ fn hidden_sublayer_as_group(mut n: Arc<Node>) -> Arc<Node> {
     n
 }
 
+/// The object and its marks in `made`, which baking made of an object. `marked`: its Crop Marks go around its
+/// whole art ([`vectorcraft_effects::has_outer_crop_marks`]), so that they are beside it there.
+fn object_and_marks(made: &Node, marked: bool) -> Option<[&Arc<Node>; 2]> {
+    let [object, marks] = made.children().filter(|_| marked)?.as_slice() else { return None };
+    Some([object, marks])
+}
+
 /// `n`, as baking left it, with the hidden members of the containers in `held` ([`hidden_members`])
 /// from `lost` in them again: beside the art drawn in place of the members, below it or above it as they
 /// were about the first shown member, all of them above a clipping path, and below a layer's ruler guides.
@@ -1485,9 +1500,7 @@ fn with_hidden_members(n: &Node, held: &mut HashMap<NodeId, HiddenMembers>, lost
     }
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
     let members = if let Some(mut h) = held.remove(&n.id) {
-        if h.marked
-            && let [object, marks] = children.as_slice()
-        {
+        if let Some([object, marks]) = object_and_marks(n, h.marked) {
             h.marked = false;
             let object = with_hidden_members(object, &mut HashMap::from([(object.id, h)]), lost)?;
             let mut new = n.clone();

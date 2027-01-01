@@ -133,7 +133,7 @@ pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
     same_reference_maps, transform_growth, transform_move, valid_placement_map,
 };
-pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, item_draws};
+pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, crop_marks_draw, item_draws};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,

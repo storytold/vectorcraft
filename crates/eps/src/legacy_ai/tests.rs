@@ -6630,27 +6630,34 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
 
 /// What the effects of a group in a blurred one draw where its members have no paint counts as shown: a hidden
 /// object after the group goes over the image. One in the group stays under its Crop Marks and over its white
-/// background. An effect that draws nothing there leaves it under, as all do in a group without members.
+/// background. An effect that draws nothing there leaves it under, as all do in a group that holds no shapes.
 #[test]
 fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
     let white = || effect("rasterize", serde_json::json!({"background": "white"}));
-    for (drawing, member, in_group, over) in [
-        (marks(true), true, false, true),
-        (marks(true), true, true, false),
-        (marks(true), false, false, false),
-        (marks(false), true, false, false),
-        (white(), true, false, true),
-        (white(), true, true, true),
-        (white(), false, false, false),
-        (effect("stylize.dropShadow", serde_json::json!({})), true, false, false),
+    for (drawing, held, in_group, over) in [
+        (marks(true), "a path", false, true),
+        (marks(true), "a path", true, false),
+        (marks(true), "nothing", false, false),
+        (marks(true), "an empty white group", false, false),
+        (marks(false), "a path", false, false),
+        (white(), "a path", false, true),
+        (white(), "a path", true, true),
+        (white(), "nothing", false, false),
+        (effect("stylize.dropShadow", serde_json::json!({})), "a path", false, false),
     ] {
-        let what = format!("{drawing:?}, a member: {member}, hidden in the group: {in_group}");
+        let what = format!("{drawing:?} on a group with {held}, hidden in the group: {in_group}");
         let mut doc = Document::new(100.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
         let (mut inside, mut beside) = (vec![], vec![]);
-        if member {
-            inside.push(Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None)));
+        match held {
+            "a path" => inside.push(Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None))),
+            "an empty white group" => {
+                let mut empty = Node::group(doc.alloc_id(), vec![]);
+                empty.appearance.effects.push(white());
+                inside.push(Arc::new(empty));
+            }
+            _ => {}
         }
         let mut off = shape(&mut doc, square, red(), Paint::None);
         off.visible = false;

@@ -28651,15 +28651,19 @@ fn a_hidden_member_that_an_effect_past_its_limits_leaves_in_its_group_is_not_war
 }
 
 /// An instance of a missing symbol keeps the 3D effect of a group from being applied, and its Pathfinder effect
-/// is. The hidden member goes back in the group, which still has the 3D effect, so there is no warning. There is one
-/// when a Transform effect moves the pieces, and when the hidden member goes beside the group, as it does in
-/// a group with a Pathfinder effect past its limits.
+/// is. The hidden member goes back in the group, which still has the 3D effect, so there is no warning, with
+/// Crop Marks beside the group either. There is one when a Transform effect moves the pieces, and when the
+/// hidden member goes beside the group, as it does in a group with a Pathfinder effect past its limits.
 #[test]
 fn a_hidden_member_has_the_3d_effect_that_stays_on_its_cut_group() {
     use serde_json::json;
     let turned = || vec![fx("pathfinder.trim", json!({})), fx("threeD.extrude", json!({}))];
-    let moved = || turned().into_iter().chain([fx("distort.transform", json!({"moveH": 40.0}))]).collect::<Vec<_>>();
-    for (effects, in_group, warns) in [(turned(), false, false), (moved(), false, true), (turned(), true, true)] {
+    let and = |effects: Vec<_>, id: &str, params| effects.into_iter().chain([fx(id, params)]).collect::<Vec<_>>();
+    let marked = |effects| and(effects, "cropMarks", json!({}));
+    let moved = || and(turned(), "distort.transform", json!({"moveH": 40.0}));
+    for (effects, in_group, warns) in
+        [(turned(), false, false), (marked(turned()), false, false), (moved(), false, true), (marked(moved()), false, true), (turned(), true, true)]
+    {
         let what = format!("{effects:?}, in a cut group: {in_group}");
         let mut doc = Document::new(200.0, 100.0);
         let missing = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY });

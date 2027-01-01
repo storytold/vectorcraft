@@ -1927,9 +1927,9 @@ impl Shows<'_, '_> {
         vectorcraft_effects::paints_without_input(&n.appearance.effects) && n.geometric_bounds_with(self.boxes).is_some()
     }
 
-    /// Does layer or group `n`, in which nothing else is shown, draw Crop Marks around what it holds?
+    /// Does layer or group `n` draw Crop Marks around what it holds?
     fn draws_marks(&mut self, n: &Node) -> bool {
-        vectorcraft_effects::has_crop_marks(n) && self.takes_in(n, false)
+        vectorcraft_effects::crop_marks_draw(self.doc, n, self.left)
     }
 }
 
