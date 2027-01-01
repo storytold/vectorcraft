@@ -1,5 +1,5 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
-use super::filter_box::{raster_paint_box, with_live_brush_art, without_template_layers};
+use super::filter_box::{instance_brush_box, raster_paint_box, type_brush_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
     MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
@@ -2037,17 +2037,23 @@ impl<'a> Writer<'a> {
     }
 
     /// The box of the brush art in `n`, measured as it is drawn and spread by the raster effects of the
-    /// groups it is in. A symbol instance and a brushed object with raster effects of its own get the
-    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only what
-    /// the clipping path paints past the clip counts ([`Node::clip_paint`]). Hidden art counts only
-    /// where the options keep it ([`crate::ExportOptions::hidden_layers`]).
+    /// groups it is in. Type has brush art along its letters, along its type path and in its inline
+    /// graphics ([`type_brush_box`]). A symbol instance ([`instance_brush_box`]) and a brushed shape with
+    /// raster effects of its own get the room the canvas leaves for brush art instead. Of a group or layer
+    /// with a clipping path only what the clipping path paints past the clip counts ([`Node::clip_paint`]).
+    /// Hidden art counts only where the options keep it ([`crate::ExportOptions::hidden_layers`]).
     fn brush_box(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         if !(n.visible || self.opts.hidden_layers) {
             return None;
         }
+        match &n.kind {
+            NodeKind::Text(_) => return type_brush_box(symbols, n),
+            NodeKind::SymbolInstance { symbol, .. } => return instance_brush_box(symbols, n, symbol),
+            _ => {}
+        }
         let brushed = vectorcraft_brush::has_brush(n);
         let own_effects = has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_raster(i.effects()));
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
+        if brushed && own_effects {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
         // Writing the art counts its cuts at the stroke limit.

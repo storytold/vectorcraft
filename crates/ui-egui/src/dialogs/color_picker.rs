@@ -6,8 +6,9 @@
 //! `artboard.setProps {index, color}`. For the fill, the stroke and an artboard, preview and OK
 //! require the opening document to be active and not reverted since the picker opened.
 //!
-//! A color row of the 3D and Materials panel opens a picker too ([`open_for_panel`]). It previews
-//! nothing; its OK sets the row's color through the panel, under the same document rule.
+//! A color row of the 3D and Materials panel, or of an effect's editor in the Appearance panel, opens
+//! a picker too ([`open_for_panel`]). It previews nothing; its OK sets the row's color through the
+//! panel, under the same document rule.
 //!
 //! A command dialog's colour row raises a `ColorRequest`; [`pump`] opens a picker over that dialog
 //! and answers the row with its OK. Every picker has the Color Swatches view; one over Recolor
@@ -100,7 +101,7 @@ pub(crate) enum Target {
     Artboard { document: u64, reverts: u64, artboard: u32 },
     /// A colour row `key` of the open dialog `parent`.
     Answer { parent: DialogId, key: String },
-    /// A color row of the 3D and Materials panel, for the document it opened in.
+    /// A color row of the 3D and Materials or Appearance panel, for the document it opened in.
     Panel { document: u64, reverts: u64, row: ColorRow },
     /// The answer to a running script's `app.showColorPicker`, which opened it on `color`; `cmyk`:
     /// the run's active document is in CMYK; `profiles`: the RGB and CMYK profiles that document is
@@ -592,10 +593,21 @@ pub(crate) fn open_picker(app: &VectorcraftApp) -> Option<DialogId> {
     app.color_dialogs.pickers.iter().rev().map(|o| o.id).find(|&id| open(id))
 }
 
-/// The document's swatches and the swatch libraries as the picker's Color Swatches view: solid
-/// colours only, tints as their colour.
-pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
-    swatch_view_of(app, app.session.active().map(|st| st.doc.as_ref()), None, true).0
+/// `dialog`, a picker for a screen color, with the document's swatches and the swatch libraries in its Color Swatches
+/// view: solid colours only, tints as their colour.
+pub(crate) fn with_screen_swatches(app: &VectorcraftApp, dialog: ColorPickerDialog) -> ColorPickerDialog {
+    with_swatch_view(app, dialog, false, None, SwatchPreview::Picker)
+}
+
+/// `dialog` with the Color Swatches view `cells` of `listed`. The fields show a picked CMYK or Lab swatch in its own
+/// values, and an edit of one value keeps the others.
+fn with_swatches(dialog: ColorPickerDialog, cells: PickerSwatches, listed: &ViewSwatches) -> ColorPickerDialog {
+    let own_values = |swatch: &vectorcraft_color::Swatch| {
+        let color = swatch.paint.color()?;
+        matches!(color, Color::Cmyk { .. } | Color::Lab { .. }).then(|| model_values(&color))
+    };
+    let values: Vec<Vec<Option<ModelValues>>> = listed.iter().map(|(.., swatches)| swatches.iter().map(own_values).collect()).collect();
+    dialog.swatch_view(cells).swatch_values(move |at| values.get(at.library)?.get(at.index).copied().flatten())
 }
 
 /// Lists the swatches of `doc`, unless `include_document` is false (its drawing has closed), and every library. The
@@ -664,7 +676,9 @@ impl SwatchPreview {
     }
 }
 
-/// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
+/// `dialog` with the swatches of the active document and the swatch libraries in its Color Swatches view, drawn as
+/// [`drawn_in_print`] says. Its CMYK fields convert through the CMYK profile that the swatches show in
+/// ([`with_fields_in`]).
 pub(super) fn with_swatch_view(
     app: &VectorcraftApp,
     dialog: ColorPickerDialog,
@@ -674,8 +688,19 @@ pub(super) fn with_swatch_view(
 ) -> ColorPickerDialog {
     let doc = app.session.active().map(|st| st.doc.as_ref());
     let (swatches, listed) = swatch_view_of(app, doc, None, true);
-    let profiles = doc.map(vectorcraft_engine::cmd::colormgmt::doc_cms);
-    drawn_in_print(dialog, &swatches, &listed, cmyk, inks.or(profiles.as_ref()), preview).swatch_view(swatches)
+    let profiles = inks.cloned().or_else(|| doc.map(vectorcraft_engine::cmd::colormgmt::doc_cms)).unwrap_or_else(cms::active);
+    let dialog = drawn_in_print(with_fields_in(dialog, &profiles), &swatches, &listed, cmyk, Some(&profiles), preview);
+    with_swatches(dialog, swatches, &listed)
+}
+
+/// `dialog`, a picker whose OK takes the RGB color it shows, with its CMYK fields converting through the CMYK profile of
+/// `profiles`, those that its swatches show in. Editing an ink of a picked swatch gives the color that the inks have
+/// there. A profile without a converter leaves the built-in coated CMYK ([`working_cmyk`]).
+fn with_fields_in(dialog: ColorPickerDialog, profiles: &cms::Cms) -> ColorPickerDialog {
+    match working_cmyk(profiles) {
+        Some(converter) => dialog.cmyk(&converter),
+        None => dialog,
+    }
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
@@ -1113,28 +1138,26 @@ fn with_followed_swatches(
 ) -> (ColorPickerDialog, ViewSwatches, Option<ShownThrough>) {
     let inks = profiles.last_known();
     let (swatches, view) = swatch_view_of(app, app.session.active().map(|st| st.doc.as_ref()), None, true);
-    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, inks.as_ref(), preview.clone()).swatch_view(swatches);
+    let dialog = with_swatches(drawn_in_print(dialog, &swatches, &view, cmyk, inks.as_ref(), preview.clone()), swatches, &view);
     let through = inks.as_deref().map(|inks| ShownThrough::new(inks, own_fields, cmyk, preview));
     (dialog, view, through)
 }
 
-/// Opens the Color Picker for the color row `row` of the 3D and Materials panel, on the color of its `request`. It
-/// previews nothing; OK sets the row's color ([`answer_color`]).
+/// Opens the Color Picker for the color row `row` of a panel, on the color of its `request`. It previews nothing; OK sets
+/// the row's color ([`answer_color`]).
 pub(crate) fn open_for_panel(app: &mut VectorcraftApp, request: ColorRequest, row: ColorRow) {
     let Some(dialogs) = app.dialogs() else { return };
     let Some((document, reverts, cmyk)) = app.session.active().map(|st| (st.uid, st.reverts, st.doc.color_mode == ColorMode::Cmyk)) else {
         return;
     };
     let profiles = OwnerProfiles::of_active(app);
-    let mut dialog = ColorPickerDialog::from_request(request)
+    let dialog = ColorPickerDialog::from_request(request)
         .eyedropper(true)
         .add_to_swatches(false)
         .gamut(profiles.gamut())
         .working_rgb(OwnerRgb(profiles.clone()));
-    if let Some(converter) = picker_cmyk(cmyk, None).and_then(|cms| working_cmyk(&cms)) {
-        dialog = dialog.cmyk(&converter);
-    }
-    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, cmyk, SwatchPreview::Picker);
+    let dialog = with_fields_in(dialog, &profiles.last_known().unwrap_or_else(cms::active));
+    let (mut dialog, view, through) = with_followed_swatches(app, dialog, &profiles, cmyk, true, SwatchPreview::Picker);
     let start = dialog.opening().map_or(Srgba::rgb(1.0, 1.0, 1.0), |picked| picked.color);
     let canvas = CanvasSample::opening(app);
     if let Some(canvas) = &canvas {
@@ -1178,7 +1201,7 @@ pub(crate) fn open_for_script(
     let inks = script_inks(&profiles);
     let (swatches, view) = swatch_view_of(app, doc, Some(inks.as_ref()), true);
     let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
-    let dialog = drawn_in_print(dialog, &swatches, &view, cmyk, Some(&inks), SwatchPreview::Native).swatch_view(swatches);
+    let dialog = with_swatches(drawn_in_print(dialog, &swatches, &view, cmyk, Some(&inks), SwatchPreview::Native), swatches, &view);
     let start = opened_on(&dialog, &color);
     let Some(id) = super::script_run::open_over_window(app, dialog) else { return };
     app.color_dialogs.pickers.retain(|o| o.id != id);
@@ -1245,8 +1268,8 @@ pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor Artwork row or
-/// Effect Gallery layer no longer takes the color ([`answer_problem`]), or whose 3D dialog's lights or color row of the
-/// 3D and Materials panel changed since the picker opened. The picker stays open.
+/// Effect Gallery layer no longer takes the color ([`answer_problem`]), or whose 3D dialog's lights or panel's color row
+/// changed since the picker opened. The picker stays open.
 pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
     let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
@@ -1509,7 +1532,7 @@ fn follow_new_profiles(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Win
             }
             let cells = swatch_cells(view, Some(&profiles));
             shown = drawn_in_print(shown, &cells, view, through.printed, Some(&profiles), through.preview.clone());
-            *dialog = shown.swatch_view(cells);
+            *dialog = with_swatches(shown, cells, view);
             // A new view forgets the picked swatch, and marking it again turns to its library.
             if let Some(library) = fields.as_ref().and_then(|fields| fields.get("library"))
                 && picked.and_then(|swatch| dialog.restore_swatch(swatch)).is_some()
@@ -1551,7 +1574,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let kept = if closed_owner { kept_profiles(app, parent) } else { None };
         let own_profiles = OwnerProfiles::new(profiles.as_ref().filter(|_| owner.is_some()).or(kept.as_ref()).cloned());
         // The picker reads the colors of the dialog's drawing through that drawing's profiles, in front or not. Over a
-        // dialog with no drawing of its own the CMYK fields read a CMYK document in front, as its own pickers do.
+        // dialog with no drawing of its own it reads a CMYK document in front, as its own pickers do.
         let inks = own_profiles.last_known().or_else(|| profiles.clone().filter(|_| cmyk));
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
         // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
@@ -1582,12 +1605,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .add_to_swatches(false)
             .gamut(own_profiles.gamut())
             .working_rgb(OwnerRgb(own_profiles.clone()));
-        let converter = match &own {
-            Some((_, converter)) => converter.clone(),
-            None => inks.as_deref().and_then(working_cmyk),
-        };
-        if let Some(converter) = &converter {
-            child = child.cmyk(converter);
+        // A Recolor Artwork row brings a converter of its own.
+        if own.is_none() {
+            child = with_fields_in(child, &inks.clone().or_else(|| profiles.clone()).unwrap_or_else(cms::active));
         }
         let dimension = dialogs.with(|h| h.get_by_id::<super::dimension::DimensionDialog>(parent).is_some());
         let preview = match (over_recolor, export, dimension) {
@@ -1598,7 +1618,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         };
         let printed = printed && !closed_owner;
         let through = drawing.and(inks.as_deref()).map(|inks| ShownThrough::new(inks, true, printed, preview.clone()));
-        child = drawn_in_print(child, &swatches, &view, printed, profiles.as_ref(), preview).swatch_view(swatches);
+        child = with_swatches(drawn_in_print(child, &swatches, &view, printed, profiles.as_ref(), preview), swatches, &view);
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
             .and_then(|(name, lib, to)| view_place(app, &view, &name, &lib, &to))

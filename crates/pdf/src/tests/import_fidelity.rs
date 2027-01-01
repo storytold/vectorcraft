@@ -558,7 +558,7 @@ fn a_black_ink_background_that_art_blends_with_is_black() {
 }
 
 /// `pdf` under another Producer.
-fn from_another_app(mut pdf: Vec<u8>) -> Vec<u8> {
+pub(super) fn from_another_app(mut pdf: Vec<u8>) -> Vec<u8> {
     let (ours, other) = (b"VectorCraft", b"Another App");
     let at: Vec<usize> = pdf.windows(ours.len()).enumerate().filter_map(|(i, w)| (w == ours).then_some(i)).collect();
     for i in at {
@@ -3168,18 +3168,25 @@ fn a_blended_object_in_a_clip_alone_in_a_see_through_form_blends_with_the_page()
 
 /// A page that draws `below` and then a knockout group: `other` and then `ops`, in a knockout group of its
 /// own if `nested`. The patterns /P and /G are blue and green gradients of one color each, and /E is the
-/// blue one from x = 15 to 45 only. The glyphs a and b of the Type 3 font /T3 are /P and /G through an
-/// image mask that paints the left half of the em. The graphics state /H is 50% opaque, /HM multiplies
-/// too, and /S has a soft mask that is 50% left of x = 60.
+/// blue one from x = 15 to 45 only, which /X has in a box and /Y over a blue background. The glyphs a and
+/// b of the Type 3 font /T3 are /P and /G through an image mask that paints the left half of the em. The
+/// graphics state /H is 50% opaque, /HM multiplies too, and /S has a soft mask that is 50% left of x = 60.
 fn stencils_in_a_knockout_group(below: &str, other: &str, nested: bool, ops: &str) -> Document {
     let x = first_extra(1);
-    let pattern = |from: u32, to: u32, extend: bool, color: &str| {
+    let pattern = |entries: &str, color: &str| {
         format!(
-            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{from} 0 {to} 0] /Extend [{extend} {extend}] /Function << /FunctionType 2 /Domain [0 1] /C0 [{color}] /C1 [{color}] /N 1 >> >> >>"
+            "<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB {entries} /Function << /FunctionType 2 /Domain [0 1] /C0 [{color}] /C1 [{color}] /N 1 >> >> >>"
         )
     };
-    let patterns =
-        format!("/Pattern << /P {} /G {} /E {} >>", pattern(0, 100, true, "0 0 1"), pattern(0, 100, true, "0 1 0"), pattern(15, 45, false, "0 0 1"));
+    let (whole, part) = ("/Coords [0 0 100 0] /Extend [true true]", "/Coords [15 0 45 0]");
+    let patterns = format!(
+        "/Pattern << /P {} /G {} /E {} /X {} /Y {} >>",
+        pattern(whole, "0 0 1"),
+        pattern(whole, "0 1 0"),
+        pattern(part, "0 0 1"),
+        pattern(&format!("{part} /BBox [0 0 48 100]"), "0 0 1"),
+        pattern(&format!("{part} /Background [0 0 1]"), "0 0 1"),
+    );
     let group = format!(
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> /Font << /T3 {} 0 R >> {patterns} /ExtGState << /H << /ca 0.5 >> /HM << /ca 0.5 /BM /Multiply >> /S << /SMask << /S /Luminosity /G {} 0 R >> >> >> >>",
         x + 1,
@@ -3216,6 +3223,8 @@ fn an_image_mask_painted_with_a_gradient_leaves_the_art_of_a_knockout_group_besi
     let cases = [
         ("", "/H gs /Pattern cs /P scn", [128, 128, 255]),
         ("", "/H gs /Pattern cs /E scn", [128, 128, 255]),
+        ("", "/H gs /Pattern cs /X scn", [128, 128, 255]),
+        ("", "/H gs /Pattern cs /Y scn", [128, 128, 255]),
         ("", "/S gs /H gs /Pattern cs /P scn", [191, 191, 255]),
         (yellow, "/HM gs /Pattern cs /P scn", [128, 128, 0]),
     ];
@@ -4032,6 +4041,18 @@ fn a_shading_that_does_not_extend_paints_only_between_its_ends() {
     assert!(b.x0 <= 0.0 && (b.x1 - 80.0).abs() < 0.01, "{b:?}");
 }
 
+/// The clip of a gradient that stops at its ends holds the spikes of a stroke's miter joins.
+#[test]
+fn a_gradient_that_does_not_extend_keeps_the_spikes_of_a_stroke() {
+    // The join at (50, 30) reaches about three line widths down the page, past the line's own box.
+    let d = boxed_shading("", UNMOVED, "/Pattern CS /P0 SCN 6 w 40 90 m 50 30 l 60 90 l S");
+    let clips = clip_group_nodes(&d);
+    let [band] = clips.as_slice() else { panic!("one clip group: {clips:#?}") };
+    let (band, line) = (band.geometric_bounds().unwrap(), objects(&d)[0].visual_bounds().unwrap());
+    assert!(line.height() > 75.0, "the spike is part of the line: {line:?}");
+    assert!(band.y0 <= line.y0 && band.y1 >= line.y1, "{line:?} in {band:?}");
+}
+
 /// A red to blue shading from x = 20 to x = 80 with `entries`, as `/Sh0` and in pattern `/P0`
 /// (placed by `matrix`), drawn by `content`.
 fn boxed_shading(entries: &str, matrix: &str, content: &str) -> Document {
@@ -4132,7 +4153,8 @@ fn a_shading_background_shows_where_the_gradient_does_not_reach() {
     }
 }
 
-/// GUARDS: a mesh shading's box and background, which take another way in than gradients do.
+/// GUARDS: a mesh shading's box and background, which take another way in than gradients do, for a path and
+/// for an image mask that paints all of the same square.
 #[test]
 fn a_mesh_shading_keeps_its_box_and_background() {
     // One free-form triangle: a flag, x, y (0 to 100) and RGB per corner.
@@ -4143,14 +4165,16 @@ fn a_mesh_shading_keeps_its_box_and_background() {
     );
     let f = first_extra(1);
     let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {f} 0 R >> >>");
-    let d = open(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &resources, &[&mesh]));
-    assert!(objects(&d).iter().any(|n| fill_color(n) == Some(Color::rgb(1.0, 1.0, 0.0))), "the background");
-    let clips = clip_group_nodes(&d);
-    let [c] = clips.as_slice() else { panic!("the mesh in its box: {clips:#?}") };
-    assert!(near(c.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 50.0, 100.0)), "{:?}", c.geometric_bounds());
-    let mut meshes = 0;
-    c.walk(&mut |n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
-    assert_eq!(meshes, 1);
+    for square in ["0 0 100 100 re f", "q 100 0 0 100 0 0 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI Q"] {
+        let d = open(&one_page(&format!("/Pattern cs /P0 scn {square}"), &resources, &[&mesh]));
+        assert!(objects(&d).iter().any(|n| fill_color(n) == Some(Color::rgb(1.0, 1.0, 0.0))), "the background: {square}");
+        let clips = clip_group_nodes(&d);
+        let [c] = clips.as_slice() else { panic!("the mesh in its box: {clips:#?}") };
+        assert!(near(c.geometric_bounds().unwrap(), Rect::new(0.0, 0.0, 50.0, 100.0)), "{square}: {:?}", c.geometric_bounds());
+        let mut meshes = 0;
+        c.walk(&mut |n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
+        assert_eq!(meshes, 1, "{square}");
+    }
 }
 
 /// ISO 32000-1 Type 3 radial shadings allow `r0 > r1` (outer-to-inner): the imported gradient must
@@ -5499,6 +5523,29 @@ fn an_image_mask_shows_only_what_its_gradient_paints() {
     assert!(all(&d).iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
     assert!(!all(&d).iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "no image of its own");
     assert_eq!(shows_through(&d, &the_mask(&d).1.art), LEFT_HALF);
+}
+
+/// A shading paints an image mask as it paints a path of the same shape: inside its box only, and over its
+/// background where the gradient does not reach, both with one opacity and blend mode.
+#[test]
+fn an_image_mask_keeps_the_box_and_background_of_its_shading() {
+    // The left half of the image, from x = 5 to 50, under a gradient from x = 20 to 80.
+    let image = format!("/Pattern cs /P0 scn q 90 0 0 90 5 5 cm {LEFT_STENCIL} Q");
+    let path = "/Pattern cs /P0 scn 5 5 45 90 re f";
+    let (background, bounds) = ("/Background [0 1 0]", "/BBox [10 30 38 70]");
+    for entries in [background, bounds, &format!("{background} {bounds}"), &format!("/Extend [true true] {bounds}")] {
+        for state in ["", "/Half gs "] {
+            let [masked, filled] = [image.as_str(), path].map(|ops| boxed_shading(entries, UNMOVED, &format!("{state}{ops}")));
+            assert_eq!(shows_through(&masked, &the_mask(&masked).1.art), LEFT_HALF, "{state}{entries}");
+            let [masked, filled] = [&masked, &filled].map(vectorcraft_testkit::raster::render_artboard);
+            for (x, y) in [7, 15, 25, 35, 42, 60].into_iter().flat_map(|x| [20, 50, 80].map(|y| (x, y))) {
+                vectorcraft_testkit::raster::assert_rgb(&masked, x, y, filled.over_white(x, y), 2);
+            }
+            if state.is_empty() && entries.contains(background) {
+                vectorcraft_testkit::raster::assert_rgb(&masked, 15, 50, [0, 255, 0], 2);
+            }
+        }
+    }
 }
 
 #[test]

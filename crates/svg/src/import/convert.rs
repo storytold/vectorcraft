@@ -514,17 +514,10 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
     if shapes.peek().is_none() {
         return true;
     }
-    let clip_data = match clips.as_slice() {
-        [((bp, rule), _)] => (PathData::from_bezpath(bp), *rule),
-        _ => {
-            let paths: Vec<(PathData, FillRule)> = clips.iter().map(|((bp, r), _)| (PathData::from_bezpath(bp), *r)).collect();
-            let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            let Ok(united) = craft_pathops::try_unite_all(&refs) else {
-                out.extend(shapes.cloned());
-                return false;
-            };
-            (united, FillRule::NonZero)
-        }
+    let clips: Vec<_> = clips.into_iter().map(|(clip, _)| clip).collect();
+    let Some(clip_data) = united(&clips) else {
+        out.extend(shapes.cloned());
+        return false;
     };
     let mut cut = true;
     for (bp, r) in shapes {
@@ -542,10 +535,40 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
     cut
 }
 
-/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave `art`,
-/// placed by `xf`, whole? (Only its bounds are checked: the box must be inside a clip shape.)
-pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
-    let Some(b) = art.visual_bounds() else { return false };
+/// The area that `shapes`, each with its own fill rule, fill together, with the rule to fill it by. `None` when a
+/// Boolean operation refuses them.
+fn united(shapes: &[&(BezPath, FillRule)]) -> Option<(PathData, FillRule)> {
+    if let [(bp, rule)] = shapes {
+        return Some((PathData::from_bezpath(bp), *rule));
+    }
+    let paths: Vec<(PathData, FillRule)> = shapes.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    Some((craft_pathops::try_unite_all(&refs).ok()?, FillRule::NonZero))
+}
+
+/// Do `shapes`, each with its own fill rule, fill all of the area in `outline` together? False when a Boolean
+/// operation refuses them.
+fn cover(shapes: &[(BezPath, FillRule)], outline: &BezPath) -> bool {
+    let around = kurbo::Shape::bounding_box(outline);
+    // A shape whose edge does not reach the box fills all of it or nothing of it.
+    let fills = |(bp, rule): &(BezPath, FillRule)| {
+        let edge = || PathData::new(PathData::from_bezpath(bp).subpaths.iter().map(SubPath::closed_for_fill).collect());
+        craft_geom::hit::fill_contains(bp, *rule, around.center()) && !craft_geom::hit::intersects_rect(&edge(), around)
+    };
+    if shapes.iter().any(fills) {
+        return true;
+    }
+    let near: Vec<_> = shapes.iter().filter(|(bp, _)| clip_bounds(bp).is_some_and(|bounds| boxes_touch(bounds, around))).collect();
+    united(&near).is_some_and(|(area, rule)| {
+        let (outline, op) = (PathData::from_bezpath(outline), craft_pathops::BoolOp::Difference);
+        craft_pathops::try_boolean(&outline, FillRule::NonZero, &area, rule, op, craft_pathops::DEFAULT_PRECISION)
+            .is_ok_and(|rest| rest.subpaths.is_empty())
+    })
+}
+
+/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave art that paints in
+/// the box `b`, placed by `xf`, whole? The clip's shapes must [`cover`] the box.
+pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, b: Rect, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
     if cp.clip_path().is_some() {
         return false;
     }
@@ -554,7 +577,9 @@ pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, tex
     let b = b.inflate(-e, -e);
     let (shapes, cut) = clip_shapes(cp, ts, text, clips);
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
-    cut && corners.iter().all(|c| shapes.iter().any(|(s, _)| kurbo::Shape::contains(s, xf * *c)))
+    // A corner outside all the shapes settles it. With every corner in one, a hole or a notch can still cut the box.
+    let holds = |corner: &Point| shapes.iter().any(|(s, rule)| craft_geom::hit::fill_contains(s, *rule, xf * *corner));
+    cut && corners.iter().all(holds) && cover(&shapes, &(xf * kurbo::Shape::to_path(&b, 0.1)))
 }
 
 /// Convert a usvg fill rule to the document model fill rule.

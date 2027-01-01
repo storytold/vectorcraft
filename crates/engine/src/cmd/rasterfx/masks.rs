@@ -1,14 +1,16 @@
-//! Print separations: opacity masks with copies of their own of the symbols, patterns and placed files
-//! they show. No plate separates a mask, so the images of raster effects in it stay in process colors,
-//! while visible art that uses the same symbols, patterns and files keeps its spot inks on their plates.
+//! Opacity masks with copies of their own of the symbols, patterns and placed files they show. No plate
+//! separates a mask, and an image in it masks by its composite colors, so the images of raster effects in
+//! it stay in process colors, while visible art that uses the same symbols, patterns and files keeps its
+//! spot inks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_pdf::MaskCopies;
 
+use super::report::KeptPlates;
 use super::{Which, definitions_need, needs, needs_shown, scoped_when};
 use crate::cmd::fonts::SharedArt;
 
@@ -22,16 +24,23 @@ pub(super) struct OwnMaskArt {
 }
 
 /// `doc` with its opacity masks showing copies of what they use ([`vectorcraft_pdf::with_own_mask_art`]).
-/// `None` when no copy has raster effects to make images of. Copies keep source IDs for live effects
+/// `None` when no copy has raster effects to make images of, and when those would be the images that the
+/// page shows, which keep `plates` of the spot plates of images. Copies keep source IDs for live effects
 /// and loss reporting. The private resource names distinguish definitions, and the transparency
 /// flattener matches images by ID and key.
-pub(super) fn own_definitions(doc: &Document) -> Option<OwnMaskArt> {
+pub(super) fn own_definitions(doc: &Document, plates: KeptPlates) -> Option<OwnMaskArt> {
+    if plates == KeptPlates::Composite {
+        return None;
+    }
     let tile = |art: &[Arc<Node>]| art.iter().any(|n| needs(n, Which::All));
     let files = |doc: &Document| doc.placed_files_where(|n| needs(n, Which::All));
     let scoped = scoped_when(definitions_need(doc, Which::All), doc)?;
     let mounted = scoped.with_placed_art();
     let doc = &*mounted;
     if !definitions_need(doc, Which::All) && files(doc).is_empty() {
+        return None;
+    }
+    if plates == KeptPlates::All && !doc.images.values().any(ImageBlob::is_separated) {
         return None;
     }
     let (out, copied) = vectorcraft_pdf::with_own_mask_art(doc)?;
