@@ -598,7 +598,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Whether `n` is a wrap object, which Release takes the wrap off.
-fn is_wrap_object(n: &Node) -> bool {
+pub(super) fn is_wrap_object(n: &Node) -> bool {
     n.extras().wrap.is_some() || image_holds_wrap(n)
 }
 
@@ -611,7 +611,7 @@ fn has_selected_wrap(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
     let roots = selected_roots(s).map_err(|e| e.to_string())?;
-    let found = roots.iter().any(|id| st.doc.node(*id).is_some_and(is_wrap_object));
+    let found = !st.touches_none(super::ObjectKinds::WRAP) && roots.iter().any(|id| st.doc.node(*id).is_some_and(is_wrap_object));
     if found { Ok(()) } else { Err(NO_WRAP_OBJECT.into()) }
 }
 

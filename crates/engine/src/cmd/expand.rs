@@ -60,7 +60,7 @@ use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
 use super::place::document::Passes;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, fit_made_wraps, note_dropped, warn_dropped, with_dropped};
-use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
+use super::{CommandSpec, EngineError, ObjectKinds, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 use own_paint::{Kept, Step};
 pub(super) use own_paint::{LEFT_AS_THEY_ARE, before_breaking, before_changing, before_expanding, report_left_because};
@@ -131,6 +131,9 @@ pub fn specs() -> Vec<CommandSpec> {
 /// (#3089); `object.expand` itself still bakes them.
 pub fn has_appearance(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
+    if super::effectcmd::selects_plain_art(st) {
+        return false;
+    }
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
     let drawn = super::effectcmd::DrawnFills::of(&st.doc);
@@ -156,10 +159,40 @@ pub fn selection_refused(s: &Session) -> Option<String> {
 /// and `object.expand` then fails with [`NOTHING_TO_EXPAND`].
 pub fn has_expandable(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
+    // What a path in plain layers has to expand depends on the path alone, so many of them need no closer look.
+    let in_plain_layers = st.within_none(ObjectKinds::NOT_PLAIN_LAYER);
+    if in_plain_layers && st.selects_none(ObjectKinds::NOT_FLAT_PATH) {
+        return false;
+    }
     let d = super::dimension::without_kept(&st.doc, &roots);
+    if in_plain_layers && roots.iter().any(|id| d.node(*id).is_some_and(expands_alone)) {
+        return true;
+    }
     let e = Expandable::default().reached(&d, &roots, true);
     // The menus ask often, so live-effect plug-ins run only when nothing else answers.
     e.object() || e.fill || e.stroke || (e.unmeasured && Expandable::holds_fill(&d, &roots))
+}
+
+/// Is `n` a path without effects that has a live shape for Object or a stroke for Stroke? Expand takes them wherever
+/// nothing around the path keeps them as they are ([`Unexpanded`]).
+fn expands_alone(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. }) && n.appearance.effects.is_empty() && (is_live_shape(n) || has_outlinable_stroke(n))
+}
+
+/// Is `n` a path with nothing to expand: no live shape, no stroke and no effect, and a flat color or nothing in each of
+/// its fills?
+pub(super) fn is_flat_path(n: &Node) -> bool {
+    let flat = |item: &AppearanceItem| item.effects().is_empty() && matches!(item.paint(), Paint::None | Paint::Solid { .. });
+    matches!(n.kind, NodeKind::Path { .. })
+        && !is_live_shape(n)
+        && !has_outlinable_stroke(n)
+        && n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(flat)
+}
+
+/// Has `n` a stroke of its own that Outline Stroke outlines, at any place in its stack?
+fn has_outlinable_stroke(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)))
 }
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
@@ -415,7 +448,7 @@ impl Expandable {
             // Type's outlines take its characters' stroke and fill, and a path of its whole outline
             // takes the type object's own fills and strokes (see `type.createOutlines`).
             // Any stroke Outline Stroke outlines, not only the topmost one.
-            let own_stroke = c.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));
+            let own_stroke = has_outlinable_stroke(c);
             let drawn = if joined.contains(&c.id) { Cow::Borrowed(c) } else { d.leaf_with_open_fills_hidden(c) };
             let own_pattern = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
             let own_gradient = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());

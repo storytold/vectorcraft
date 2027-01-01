@@ -68,11 +68,9 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Enabled when a selected image has a color mask.
 fn has_color_mask(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(Document::color_mask_of).is_some()) {
-        Ok(())
-    } else {
-        Err("select an image with a color mask".into())
-    }
+    let found = !st.selects_none(crate::cmd::ObjectKinds::IMAGE)
+        && st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(Document::color_mask_of).is_some());
+    if found { Ok(()) } else { Err("select an image with a color mask".into()) }
 }
 
 fn color_mask(s: &mut Session, p: &Value) -> Result<Value> {

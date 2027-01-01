@@ -259,6 +259,9 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 /// Shared repeats appear once. The result is empty during dynamic symbol part selection.
 pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
+    if st.touches_none(super::ObjectKinds::REPEAT) {
+        return vec![];
+    }
     let mut out = vec![];
     let mut seen = HashSet::new();
     for id in &st.selection.objects {

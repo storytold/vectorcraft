@@ -29,6 +29,7 @@ use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, Selection, TabAlign, TabStop, TextKind, TextObject};
+use vectorcraft_engine::cmd::ObjectKinds;
 use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::Live;
@@ -430,7 +431,11 @@ fn current(app: &VectorcraftApp) -> Option<(Node, Vec<TabStop>, f64)> {
 /// shows the first paragraph of the first selected text object, including text in a selected group.
 fn current_para(app: &VectorcraftApp) -> Option<(Arc<Node>, ParaStyle, f64)> {
     let st = app.session.active()?;
-    let (node, t, para) = stop_paragraph_in(&st.doc, &st.selection, super::character::text_editing_shown(app))?;
+    let editing = super::character::text_editing_shown(app);
+    if editing.is_none() && st.selects_none(ObjectKinds::HOLDS_TEXT) {
+        return None;
+    }
+    let (node, t, para) = stop_paragraph_in(&st.doc, &st.selection, editing)?;
     let span = match &t.kind {
         TextKind::Area { frame } => frame.bounds().map_or(360.0, |b| b.width()),
         _ => 360.0,

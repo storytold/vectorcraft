@@ -22,7 +22,7 @@ use vectorcraft_text::{FitAt, FontDb, fit_to_path};
 use vectorcraft_tools::fit_text::{FitTextTool, ID as TOOL, path_refused, text_refused};
 
 use super::typecmd::{edit_if_nodes_changed, refresh_bounds, with_overflow};
-use super::typemenu::text_ids;
+use super::typemenu::{selected_text_ids, text_ids};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, cmd, finite_numbers, given, given_objects, has_selection, targets};
 
 /// The error of an edit of the anchors of a type path that follows another object's path.
@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
 fn fit_enabled(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    if selected_pair(s).is_some() || text_ids(&st.doc, &st.selection.objects).len() == 1 { Ok(()) } else { Err(SELECT_TEXT.into()) }
+    if selected_pair(s).is_some() || selected_text_ids(st).len() == 1 { Ok(()) } else { Err(SELECT_TEXT.into()) }
 }
 
 /// A directly selected text object and a path it can follow.
@@ -83,7 +83,7 @@ fn selected_pair(s: &Session) -> Option<(NodeId, NodeId)> {
 fn has_fitted(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let st = s.active().ok_or("no document open")?;
-    let any = text_ids(&st.doc, &st.selection.objects).into_iter().any(|id| source_of(&st.doc, id).is_some());
+    let any = selected_text_ids(st).into_iter().any(|id| source_of(&st.doc, id).is_some());
     if any { Ok(()) } else { Err(SELECT_FITTED.into()) }
 }
 

@@ -112,6 +112,35 @@ fn an_edit_in_a_wide_layer_looks_only_at_the_members_in_the_part_it_draws() {
     }
 }
 
+/// An edit of many members is measured only until the area it changed counts as the whole view, and an edit whose area
+/// does not count as that gives its whole area, from the first member that changed to the last.
+#[test]
+fn an_edit_of_many_members_is_measured_until_it_covers_the_view() {
+    let (old, ids) = wide_layer(1_600);
+    let opts = RenderOptions::default();
+    let changed = |new: &Document, whole: &dyn Fn(Rect) -> bool| {
+        let mut r = Renderer::new();
+        (r.changed_until(&old, new, &opts, 1.0, whole), r.stats.bounds_looked_up)
+    };
+    let half_the_page = |area: Rect| area.area() > 80_000.0;
+    let mut restacked = old.clone();
+    restacked.children_mut(Some(old.layers[0].id)).unwrap().reverse();
+    for (what, new) in [("moved", super::changed::moved_by(&old, &ids, (1.0, 0.0))), ("restacked", restacked)] {
+        let (change, looked_up) = changed(&new, &half_the_page);
+        assert_eq!(change, Changed::Everything, "{what}");
+        assert!(looked_up < ids.len() / 10, "{what}: {looked_up} boxes looked up for {} members", ids.len());
+        assert_eq!(changed(&new, &|_| true), (Changed::Everything, 1), "{what}: the first box counts as the whole view");
+    }
+    // The last two rows, which are the members 1,520 to 1,599.
+    let (change, looked_up) = changed(&super::changed::moved_by(&old, &ids[1_520..], (1.0, 0.0)), &half_the_page);
+    let Changed::Area(area) = change else { panic!("the last rows changed: {change:?}") };
+    let near = Rect::new(0.0, 380.0, 399.0, 398.0);
+    assert!(area.inflate(1e-9, 1e-9).contains_rect(near) && near.inflate(1e-3, 1e-3).contains_rect(area), "{area:?}");
+    assert_eq!(looked_up, 80, "one box for each member that moved");
+    let corners = super::changed::moved_by(&old, &[ids[0], ids[1_599]], (1.0, 0.0));
+    assert_eq!(changed(&corners, &half_the_page).0, Changed::Everything, "two corners of the page");
+}
+
 #[test]
 fn a_plain_patch_of_a_wide_layer_looks_only_at_the_members_in_it() {
     let _fonts = fonts_steady();

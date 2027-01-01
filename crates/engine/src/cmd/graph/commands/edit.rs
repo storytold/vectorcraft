@@ -97,7 +97,8 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
 
 /// Whether a graph command can find a graph from the current selection.
 pub fn has_graph_selection(s: &Session) -> bool {
-    target(s, &Value::Null, "graph.setData").is_ok()
+    let no_graph = s.active().is_some_and(|st| st.touches_none(crate::cmd::ObjectKinds::GRAPH));
+    !no_graph && target(s, &Value::Null, "graph.setData").is_ok()
 }
 
 pub(super) fn spec_of(s: &Session, id: NodeId) -> Result<GraphSpec> {

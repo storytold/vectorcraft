@@ -495,6 +495,11 @@ fn key_pick(app: &VectorcraftApp) -> Option<Value> {
         return guide_for_key(app).map(|g| json!({"guide": g}));
     }
     let st = app.session.active()?;
+    // With as many outermost objects as selected ones, none holds another, and the last one in paint order is the topmost.
+    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
+    if let Some(top) = roots.last().filter(|top| roots.len() == st.selection.objects.len() && st.selection.contains(**top)) {
+        return Some(json!({"id": top.0}));
+    }
     let id = st.doc.topmost_in_paint_order(st.selection.objects.iter().copied())?;
     let inside = st.doc.ancestry(id).unwrap_or_default().into_iter().any(|a| a != id && st.selection.contains(a));
     if inside { None } else { Some(json!({"id": id.0})) }

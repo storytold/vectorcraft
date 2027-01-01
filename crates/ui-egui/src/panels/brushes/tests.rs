@@ -1255,6 +1255,23 @@ fn brush_actions_follow_targeted_layers_selected_objects() {
     }
 }
 
+/// What the panel's actions and Options of Selected Object offer for many objects is known without looking them up again
+/// while they stay selected, and one object with a brush among the others is found.
+#[test]
+fn the_brush_checks_of_many_objects_look_them_up_once() {
+    let t = Trial::new();
+    let ids: Vec<u64> = (0..50).map(|i| rect(&t, f64::from(i)).0).collect();
+    t.run("select.set", json!({"ids": ids}));
+    let asked = |app: &VectorcraftApp| {
+        let before = vectorcraft_doc::path_lookups();
+        ((brush_actions(app), brush_options::object_available(app)), vectorcraft_doc::path_lookups() - before)
+    };
+    assert_eq!(asked(&t.app()).0, ((false, false), false));
+    assert_eq!(asked(&t.app()), (((false, false), false), 0), "the objects looked up when asked again");
+    t.run("brush.apply", json!({"name": "3 pt. Round", "ids": [ids[30]]}));
+    assert_eq!(asked(&t.app()).0, ((true, true), true));
+}
+
 /// Preview resource resolution must match a document stroke, including recursive-brush filtering.
 #[test]
 fn brush_preview_retains_brushes_used_by_symbols() {

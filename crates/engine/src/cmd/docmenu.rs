@@ -439,10 +439,12 @@ fn selected_text(s: &Session) -> Vec<NodeId> {
 fn has_text_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let mut any = false;
-    each_selected_text(s, |_| {
-        any = true;
-        false
-    });
+    if !s.active().is_some_and(|st| st.selects_none(super::ObjectKinds::HOLDS_TEXT)) {
+        each_selected_text(s, |_| {
+            any = true;
+            false
+        });
+    }
     if any { Ok(()) } else { Err("select a text object".into()) }
 }
 
