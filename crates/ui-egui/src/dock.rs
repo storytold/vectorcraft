@@ -361,7 +361,8 @@ struct BodyInputs {
     #[memo_props(hash = "the saved tool icon family used in Properties")]
     properties_icons: Option<crate::icons::ToolIcons>,
     editing: Option<u64>,
-    cms: u64,
+    /// The color settings, the plug-ins installed and pure black as the canvas shows it ([`panels::picture_key`]).
+    pictures: u64,
     /// The active tool.
     tool: &'static str,
     /// A shared fingerprint of the active tool's actual options.
@@ -391,8 +392,6 @@ struct BodyInputs {
     live: Live,
     /// The fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]).
     fonts: u64,
-    /// The plug-ins installed.
-    plugins: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
 }
@@ -429,7 +428,7 @@ impl BodyInputs {
             properties_icons: (id == "properties").then(|| crate::icons::ToolIcons::of(&app.session.prefs)),
             editing: (STYLE_PANELS.contains(&id) || DRAG_MEMOIZED.contains(&id) || matches!(id, "colorThemes" | "glyphs"))
                 .then(|| inputs::generation(ctx, "dock-editing", inputs::editing(app, ctx))),
-            cms: panels::color_key(),
+            pictures: panels::picture_key(),
             tool: app.session.tool_id(),
             tool_options: inputs::tool_options(app, ctx),
             fill_active: app.session.fill_active,
@@ -444,7 +443,6 @@ impl BodyInputs {
             swatch_libraries_open: swatches.then(|| panels::library_panel::any_open::<panels::swatches::SwatchLibraries>(&app.ui)),
             font_preview: crate::font_menu::owns_preview(app).then(|| app.session.preview_count()),
             fonts: vectorcraft_text::layout_inputs(),
-            plugins: vectorcraft_plugins::registry::revision(),
             lang: crate::i18n::current(),
         }
     }
@@ -961,6 +959,19 @@ pub(crate) mod tests {
         assert!(runs_in(&mut panel, 2) > 0, "the options run the body again without a command");
         assert!(!panel.texts().iter().any(|(text, _)| text.contains("Rectangle")), "Show Layers Only hides the object row");
         assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// The bodies hold pictures, which show pure CMYK black as the canvas does.
+    #[test]
+    fn another_black_on_screen_refreshes_the_body() {
+        if !crate::testing::in_own_process("dock::tests::another_black_on_screen_refreshes_the_body") {
+            return;
+        }
+        let mut panel = panel("layers");
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Layers panel has settled");
+        crate::testing::black_on_screen::choose(false);
+        assert!(runs_in(&mut panel, 2) > 0, "the other choice runs the body again");
     }
 
     /// Picking the mode the settings already hold changes which values show without a command or a new setting.
