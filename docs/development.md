@@ -1600,22 +1600,30 @@ do not replace expected hashes automatically in response to a download mismatch.
 suite, at a pinned commit, checks the archive's SHA-256 and unpacks it into `corpus/test262/`. It then runs
 the tests in `crates/js/tests/test262.rs`, which parse the suite's files and run them in the script
 interpreter. It also downloads `json2.js` and runs the test in `crates/js/tests/json2.rs`.
-`js-conformance.yml` runs the command when the interpreter, the command or the dependencies change. In other
-test runs these tests print `SKIPPED` and pass, because the files are not there.
+`js-conformance.yml` runs the command when the interpreter, the command or the dependencies change. In a
+checkout in which the command has not run, the files are not there, and these tests print `SKIPPED` and pass.
+After it has run, `cargo test -p vectorcraft-js` runs the suite too. It writes the reports described below to
+the suite's folder in `corpus/test262/` and does not check their numbers.
 
 Each group of the `test262.rs` tests writes a report, with a line for each run that fails, to a new folder in
 `target/test262/`. The table in `xtask/test262-failures.txt` has the number of runs of each report, and the
 number of runs that fail in each folder of the suite. The command fails when its run gives other numbers:
 
-- More runs fail in a folder. Your change broke a test, or it runs a test that was skipped. The error lists
-  up to 20 failing runs more than the table has for that folder, so at least one of them is new.
+- More runs fail in a folder. Your change broke a test, or it runs a test that was skipped. The error names
+  up to 10 such folders of each report and gives the number of the others. For each folder that it names, it
+  lists up to 20 failing runs more than the table has, so at least one of them is new.
 - A report has fewer runs. Your change skips tests that ran, for example because the interpreter no longer
   reads their source.
 - Fewer runs fail, or a report has more runs. `cargo xtask test262 --update` writes the numbers of its run to
   the table. Commit the table with your change.
 
 `--update` writes all the numbers of its run, including those that are worse. Fix what your change broke before
-you run it.
+you run it. When a test in `test262.rs` fails, for example because the interpreter panicked, `--update` does not
+write the table, and the error says so.
+
+The numbers in the table are those of a run on Linux, which is where the workflow runs. `Math.sin`, `Math.exp`
+and similar functions of the interpreter use the math library of the platform, so a run on Windows or macOS can
+give other numbers. When the workflow's numbers differ from yours, the table has to have those of the workflow.
 
 To see which of the runs are new, run the command on `main` as well and compare the two folders of reports in
 `target/test262/`.

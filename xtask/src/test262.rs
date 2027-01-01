@@ -10,7 +10,7 @@
 //!
 //! Many of the runs fail. The tests write them to reports, for which each run of the command makes a
 //! new folder in `target/test262/`. The command fails when the numbers of the reports are not those
-//! of `xtask/test262-failures.txt` ([`table`]). With `--update` it writes that file.
+//! of `xtask/test262-failures.txt` ([`table`]). With `--update` it writes that file, unless a test fails.
 //!
 //! It also fetches `json2.js`, Douglas Crockford's public-domain JSON polyfill
 //! (https://github.com/douglascrockford/JSON-js), at a pinned commit, checks it against its SHA-256
@@ -59,12 +59,24 @@ pub fn run_suite(args: &[&str]) -> Result<(), String> {
 }
 
 /// Runs the `test262` tests and compares their reports with the table, or writes the table from them.
-/// When tests fail it compares too, because a report names the runs in which the interpreter panicked.
 fn conformance(update: bool) -> Result<(), String> {
     let (suite, reports) = (fetch()?, reports_folder()?);
     let ran = run_tests("test262", &[("VECTORCRAFT_TEST262_DIR", suite.as_path()), ("VECTORCRAFT_TEST262_REPORTS", reports.as_path())]);
-    let compared = table::check(&reports, update && ran.is_ok());
-    both(ran, compared)
+    with_table(ran, update, |write| table::check(&root().join(table::TABLE), &reports, write))
+}
+
+/// The result of the tests, `ran`, with that of `check`, which compares their reports with the table or, when
+/// its argument is true, writes the table. The reports of tests that failed are compared too, because a report
+/// names the runs in which the interpreter panicked. They are not written to the table, and with `update` the
+/// error says so.
+fn with_table(ran: Result<(), String>, update: bool, check: impl FnOnce(bool) -> Result<(), String>) -> Result<(), String> {
+    let failed = ran.is_err();
+    let result = both(ran, check(update && !failed));
+    if update && failed {
+        let kept = format!("{} was not written, because tests failed. Run `cargo xtask test262 --update` again when they pass.", table::TABLE);
+        return both(result, Err(kept));
+    }
+    result
 }
 
 /// Makes a new folder for the reports of a run.
@@ -179,5 +191,24 @@ mod tests {
         for (first, second, reported) in [("", "", ""), ("a", "", "a"), ("", "b", "b"), ("a", "b", "a\nb")] {
             assert_eq!(both(result(first), result(second)), result(reported), "{first:?} and {second:?}");
         }
+    }
+
+    #[test]
+    fn update_writes_the_table_only_when_the_tests_pass() {
+        // Whether the table is written, and the error.
+        let outcome = |ran: Result<(), String>, update: bool| {
+            let mut written = false;
+            let result = with_table(ran, update, |write| {
+                written = write;
+                if write { Ok(()) } else { Err("other numbers".to_owned()) }
+            });
+            (written, result.err())
+        };
+        let failed = || Err("a test failed".to_owned());
+        assert_eq!(outcome(Ok(()), true), (true, None));
+        assert_eq!(outcome(Ok(()), false), (false, Some("other numbers".to_owned())));
+        assert_eq!(outcome(failed(), false), (false, Some("a test failed\nother numbers".to_owned())));
+        let kept = "xtask/test262-failures.txt was not written, because tests failed. Run `cargo xtask test262 --update` again when they pass.";
+        assert_eq!(outcome(failed(), true), (false, Some(format!("a test failed\nother numbers\n{kept}"))));
     }
 }

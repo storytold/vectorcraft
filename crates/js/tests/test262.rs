@@ -142,6 +142,19 @@ fn inside(dir: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// The folder at `rel` in the suite, a path as [`inside`] takes it. A suite without it fails the test.
+fn suite_folder(dir: &Path, rel: &str) -> PathBuf {
+    let folder = or_fail(inside(dir, rel));
+    or_fail(std::fs::read_dir(&folder).map(drop).map_err(|e| format!("cannot read {}: {e}", folder.display())));
+    folder
+}
+
+/// The folders `names` below `parent` in the suite, each with its name. A suite without one of them
+/// fails the test before it runs anything in the others.
+fn suite_folders<'a>(dir: &Path, parent: &str, names: &[&'a str]) -> Vec<(&'a str, PathBuf)> {
+    names.iter().map(|name| (*name, suite_folder(dir, &format!("{parent}/{name}")))).collect()
+}
+
 /// Reads a test or harness file: a regular file (not a symbolic link) of at most
 /// [`MAX_FILE_BYTES`], with invalid UTF-8 replaced.
 fn read_source(path: &Path) -> Result<String, String> {
@@ -178,13 +191,17 @@ fn test_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// Writes `text` to `path`. A file that cannot be written fails the test.
+fn write_file(path: &Path, text: &str) {
+    or_fail(std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display())));
+}
+
 /// Writes the report `name` to the folder that `VECTORCRAFT_TEST262_REPORTS` names, or beside the
-/// suite in `dir` without that variable, and returns its path. A report that cannot be written fails
-/// the test.
+/// suite in `dir` without that variable, and returns its path.
 fn write_report(dir: &Path, name: &str, passed: usize, failed: usize, failures: &str) -> PathBuf {
     let folder = std::env::var_os("VECTORCRAFT_TEST262_REPORTS").map_or_else(|| dir.to_path_buf(), PathBuf::from);
     let path = folder.join(name);
-    or_fail(std::fs::write(&path, report_text(passed, failed, failures)).map_err(|e| format!("cannot write {}: {e}", path.display())));
+    write_file(&path, &report_text(passed, failed, failures));
     path
 }
 
@@ -274,8 +291,7 @@ fn es5_parse_subset() {
         println!("test262: SKIPPED (no suite; run cargo xtask test262)");
         return;
     };
-    let language = or_fail(inside(&dir, "test/language"));
-    assert!(language.is_dir(), "{} is not a test262 checkout", dir.display());
+    let language = suite_folder(&dir, "test/language");
     let files = or_fail(test_files(&language));
     assert!(!files.is_empty(), "no tests under {}", language.display());
     let ParseRun { main: es5, later: other, with_features, modules } = or_fail(parse_files(&dir, &files, false));
@@ -305,7 +321,7 @@ fn annex_b_parse_subset() {
 /// Parses the tests without a feature tag under `test/annexB/language`, of any edition, prints the
 /// counts and writes the failures to the report `annexb-parse-failures.txt`.
 fn parse_annex_b(dir: &Path) {
-    let language = or_fail(inside(dir, "test/annexB/language"));
+    let language = suite_folder(dir, "test/annexB/language");
     let files = or_fail(test_files(&language));
     let ParseRun { main, with_features, modules, .. } = or_fail(parse_files(dir, &files, true));
     assert!(main.positive + main.negative > 0, "no Annex B tests to parse under {}", language.display());
@@ -437,6 +453,11 @@ const ANNEX_B_LANGUAGE: &str = "annexB/language";
 /// `escape` and `unescape` folders [`ES5_BUILT_INS`] runs: `substr`, `getYear`, `setYear`,
 /// `toGMTString`, the legacy `RegExp` features and the `Function` tests.
 const ANNEX_B_BUILT_INS: &[&str] = &["annexB/built-ins/Date", "annexB/built-ins/Function", "annexB/built-ins/RegExp", "annexB/built-ins/String"];
+
+/// The folders under `test/` that [`run_annex_b`] reads: [`ANNEX_B_LANGUAGE`] and [`ANNEX_B_BUILT_INS`].
+fn annex_b_folders() -> Vec<&'static str> {
+    [&[ANNEX_B_LANGUAGE][..], ANNEX_B_BUILT_INS].concat()
+}
 
 /// The names in [`MISSING_BUILTINS`] that `String`, `Number`, `RegExp` and `Date` provide.
 const TEXT_BUILTINS: &str = "String Number Date RegExp charAt charCodeAt fromCharCode substring substr split replace match search exec test \
@@ -574,8 +595,7 @@ impl RunCounts {
 }
 
 fn run_language_subset(dir: &Path) {
-    let language = or_fail(inside(dir, "test/language"));
-    assert!(language.is_dir(), "{} is not a test262 checkout", dir.display());
+    let language = suite_folder(dir, "test/language");
     let missing = missing_builtins(&[TEXT_BUILTINS]);
     let (es5, _) = run_tests(dir, &language, &missing, false);
     assert!(es5.tests > 0, "no ES5 tests ran under {}", language.display());
@@ -609,9 +629,7 @@ fn es5_built_ins_subset_runs() {
 fn run_built_ins(dir: &Path) {
     let missing = missing_builtins(&[TEXT_BUILTINS]);
     let mut all = RunCounts::default();
-    for folder in ES5_BUILT_INS {
-        let root = or_fail(inside(dir, &format!("test/{folder}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (folder, root) in suite_folders(dir, "test", ES5_BUILT_INS) {
         let (es5, later) = run_tests(dir, &root, &missing, folder.starts_with("annexB"));
         all.add(es5);
         all.add(later);
@@ -637,9 +655,7 @@ fn es5_text_builtins_run() {
 fn run_text_builtins(dir: &Path) {
     let mut report = String::new();
     let mut all = RunCounts::default();
-    for name in ["String", "Number", "RegExp", "Date"] {
-        let root = or_fail(inside(dir, &format!("test/built-ins/{name}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (name, root) in suite_folders(dir, "test/built-ins", &["String", "Number", "RegExp", "Date"]) {
         let missing =
             if name == "String" { missing_builtins(&[TEXT_BUILTINS, STRING_METHODS_SHARED_WITH_ARRAY]) } else { missing_builtins(&[TEXT_BUILTINS]) };
         let (es5, later) = run_tests(dir, &root, &missing, true);
@@ -696,9 +712,7 @@ fn run_es2015_built_ins(dir: &Path) {
     let missing = missing_builtins(&[TEXT_BUILTINS, ES2015_BUILTINS]);
     let mut report = String::new();
     let mut all = RunCounts::default();
-    for name in ES2015_COLLECTION_BUILT_INS {
-        let root = or_fail(inside(dir, &format!("test/built-ins/{name}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (name, root) in suite_folders(dir, "test/built-ins", ES2015_COLLECTION_BUILT_INS) {
         let counts = run_es2015_tests(dir, &root, &missing);
         println!("test262 built-ins/{name} in an ECMAScript 2015 realm: {}.", counts.summary());
         report.push_str(&format!("# built-ins/{name}\n{}\n", counts.failures));
@@ -905,8 +919,9 @@ impl Es2015Counts {
 /// [`Options::es2015`], and the counts of both are printed; the failures with it, and the runs
 /// without it that panicked, go to `es2015-failures.txt`.
 fn run_es2015(dir: &Path) {
-    let language = or_fail(inside(dir, "test/language"));
-    assert!(language.is_dir(), "{} is not a test262 checkout", dir.display());
+    let language = suite_folder(dir, "test/language");
+    let folders = suite_folders(dir, "test/language", ES2015_FOLDERS);
+    let built_ins = suite_folders(dir, "test/built-ins", ES2015_BUILT_INS);
     // A harness file is named by the test's `includes:`, so it is read only inside `harness/`.
     let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
     let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
@@ -916,14 +931,12 @@ fn run_es2015(dir: &Path) {
     let mut counts = [Es2015Counts::default(), Es2015Counts::default()];
     let (mut selected, mut skipped, mut other_features) = (0usize, 0usize, 0usize);
     let mut paths = or_fail(test_files(&language));
-    for folder in ES2015_BUILT_INS {
-        paths.extend(or_fail(inside(dir, &format!("test/built-ins/{folder}")).and_then(|d| test_files(&d))));
+    for (_, root) in &built_ins {
+        paths.extend(or_fail(test_files(root)));
     }
     for path in paths {
         let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
-        let in_folder = ES2015_FOLDERS.iter().any(|f| rel.starts_with(&format!("test/language/{f}/")))
-            || ES2015_BUILT_INS.iter().any(|f| rel.starts_with(&format!("test/built-ins/{f}/")))
-            || es2015_name_test(&rel);
+        let in_folder = folders.iter().chain(&built_ins).any(|(_, root)| path.starts_with(root)) || es2015_name_test(&rel);
         let source = or_fail(read_source(&path));
         let meta = meta(&source);
         let tags_in_set = meta.features.iter().all(|f| ES2015_FEATURES.contains(&f.as_str()));
@@ -1044,9 +1057,7 @@ fn run_proxy_reflect(dir: &Path) {
     let editions = [Options::default(), modern.clone()];
     let mut counts = [RunCounts::default(), RunCounts::default()];
     let (mut skipped, mut other_features) = (0usize, 0usize);
-    for folder in ["test/built-ins/Proxy", "test/built-ins/Reflect"] {
-        let root = or_fail(inside(dir, folder));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (_, root) in suite_folders(dir, "test/built-ins", &["Proxy", "Reflect"]) {
         for path in or_fail(test_files(&root)) {
             let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
             let source = or_fail(read_source(&path));
@@ -1206,9 +1217,7 @@ fn run_modules(dir: &Path) {
     let (mut before, mut after) = ((0usize, 0usize), (0usize, 0usize));
     let mut failures = String::new();
     let mut panics = 0usize;
-    for folder in MODULE_FOLDERS {
-        let root = or_fail(inside(dir, &format!("test/language/{folder}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (_, root) in suite_folders(dir, "test/language", MODULE_FOLDERS) {
         for path in or_fail(test_files(&root)) {
             let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
             let source = or_fail(read_source(&path));
@@ -1299,8 +1308,7 @@ fn run_annex_b(dir: &Path) {
     let mut panicked = 0;
     let mut built_ins = RunCounts::default();
     let mut built_ins_report = String::new();
-    for folder in std::iter::once(&ANNEX_B_LANGUAGE).chain(ANNEX_B_BUILT_INS) {
-        let root = or_fail(inside(dir, &format!("test/{folder}")));
+    for (folder, root) in suite_folders(dir, "test", &annex_b_folders()) {
         let missing = if folder.ends_with("/String") {
             missing_builtins(&[TEXT_BUILTINS, STRING_METHODS_SHARED_WITH_ARRAY])
         } else {
@@ -1313,7 +1321,7 @@ fn run_annex_b(dir: &Path) {
         assert!(counts.tests > 0, "no Annex B tests ran under {}", root.display());
         panicked += counts.panicked;
         println!("test262 {folder} through the interpreter: {}.", counts.summary());
-        if *folder == ANNEX_B_LANGUAGE {
+        if folder == ANNEX_B_LANGUAGE {
             let path = write_report(dir, "annexb-language-failures.txt", counts.passed, counts.failed, &counts.failures);
             println!("test262 {folder} failures: {}", path.display());
         } else {
@@ -1404,8 +1412,7 @@ fn run_promise_one(script: &str, negative_type: Option<&str>, asynchronous: bool
 /// and strict code as [`run_tests`] does, `async` tests included. Prints the counts and writes the
 /// failures to the report `promise-failures.txt`.
 fn run_promise(dir: &Path) {
-    let root = or_fail(inside(dir, "test/built-ins/Promise"));
-    assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    let root = suite_folder(dir, "test/built-ins/Promise");
     // A harness file is named by the test's `includes:`, so it is read only inside `harness/`.
     let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
     let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
@@ -1525,9 +1532,7 @@ fn run_symbol_built_ins(dir: &Path) {
     let missing: HashSet<&str> = missing_builtins(&[TEXT_BUILTINS, "Symbol"]);
     let mut all = RunCounts::default();
     let mut report = String::new();
-    for folder in SYMBOL_BUILT_INS {
-        let root = or_fail(inside(dir, &format!("test/{folder}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (folder, root) in suite_folders(dir, "test", SYMBOL_BUILT_INS) {
         let counts = run_tagged_tests(dir, &root, &missing, &options, SYMBOL_FEATURES);
         println!("test262 {folder} with Options::es2015: {}.", counts.summary());
         report.push_str(&format!("# {folder}\n{}\n", counts.failures));
@@ -1591,8 +1596,7 @@ fn run_for_of_and_patterns(dir: &Path) {
     let missing: HashSet<&str> = missing_builtins(&[TEXT_BUILTINS, "Symbol"]);
     let mut all = RunCounts::default();
     let mut report = String::new();
-    for folder in FOR_OF_AND_PATTERN_FOLDERS {
-        let root = or_fail(inside(dir, &format!("test/{folder}")));
+    for (folder, root) in suite_folders(dir, "test", FOR_OF_AND_PATTERN_FOLDERS) {
         let mut counts = run_parse_negatives(dir, &root, &options, FOR_OF_AND_PATTERN_FEATURES);
         counts.add(run_tagged_tests(dir, &root, &missing, &options, FOR_OF_AND_PATTERN_FEATURES));
         println!("test262 {folder} with Options::es2015: {}.", counts.summary());
@@ -1637,8 +1641,7 @@ fn run_generators(dir: &Path) {
     features.extend(SYMBOL_FEATURES);
     let mut all = RunCounts::default();
     let mut report = String::new();
-    for folder in GENERATOR_FOLDERS {
-        let root = or_fail(inside(dir, &format!("test/{folder}")));
+    for (folder, root) in suite_folders(dir, "test", GENERATOR_FOLDERS) {
         let mut counts = run_parse_negatives(dir, &root, &options, &features);
         counts.add(run_tagged_tests(dir, &root, &missing, &options, &features));
         println!("test262 {folder} with Options::es2015: {}.", counts.summary());
@@ -1763,9 +1766,7 @@ fn run_async_functions(dir: &Path) {
     let editions = [es2015, es2017.clone()];
     let mut counts = [Es2015Counts::default(), Es2015Counts::default()];
     let (mut selected, mut skipped, mut other_features) = (0usize, 0usize, 0usize);
-    for folder in ASYNC_FOLDERS {
-        let root = or_fail(inside(dir, &format!("test/language/{folder}")));
-        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+    for (_, root) in suite_folders(dir, "test/language", ASYNC_FOLDERS) {
         for path in or_fail(test_files(&root)) {
             let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
             let source = or_fail(read_source(&path));
@@ -1992,12 +1993,37 @@ fn a_for_in_initializer_is_a_syntax_error_in_strict_code_only() {
     assert_eq!(modes(&meta("/*---\nflags: [raw]\n---*/\n")), &[false]);
 }
 
+/// Makes the folder `path` and the folders above it. One that cannot be made fails the test.
+fn make_folder(path: &Path) {
+    or_fail(std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display())));
+}
+
 /// A new, empty folder under the system's temporary folder for one test.
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vectorcraft-test262-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    or_fail(std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display())));
+    make_folder(&dir);
     dir
+}
+
+/// A new suite for one test, with two empty harness files and the empty `folders` under `test/`.
+fn empty_suite(name: &str, folders: &[&str]) -> PathBuf {
+    let dir = scratch(name);
+    let harness = dir.join("harness");
+    make_folder(&harness);
+    for file in ["assert.js", "sta.js"] {
+        write_file(&harness.join(file), "");
+    }
+    for folder in folders {
+        make_folder(&dir.join("test").join(folder));
+    }
+    dir
+}
+
+/// The message with which `run` fails, or an empty text when it does not fail.
+fn failure(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
+    let panic = std::panic::catch_unwind(run).err();
+    panic.and_then(|panic| panic.downcast::<String>().ok()).map(|message| *message).unwrap_or_default()
 }
 
 #[test]
@@ -2038,45 +2064,53 @@ fn harness_names_stay_inside_the_suite() {
     }
 }
 
+/// Runs a group of tests on the suite in a folder.
+type Run = fn(&Path);
+
 #[test]
 fn a_missing_test_folder_fails_with_its_path() {
-    let dir = scratch("missing-folder");
-    let harness = dir.join("harness");
-    let test = dir.join("test");
-    std::fs::create_dir(&harness).unwrap();
-    std::fs::create_dir(&test).unwrap();
-    std::fs::write(harness.join("assert.js"), "").unwrap();
-    std::fs::write(harness.join("sta.js"), "").unwrap();
-
-    let annex_b_language = test.join("annexB").join("language");
-    let statements = test.join("language").join("statements");
-    let outcomes = [
-        ("parse_annex_b", annex_b_language.clone(), std::panic::catch_unwind(|| parse_annex_b(&dir))),
-        ("run_annex_b", annex_b_language, std::panic::catch_unwind(|| run_annex_b(&dir))),
-        ("run_for_of_and_patterns", statements.join("for-of"), std::panic::catch_unwind(|| run_for_of_and_patterns(&dir))),
-        ("run_generators", statements.join("generators"), std::panic::catch_unwind(|| run_generators(&dir))),
+    let annex_b = annex_b_folders();
+    let language: Vec<String> = ES2015_FOLDERS.iter().map(|folder| format!("language/{folder}")).collect();
+    let es2015: Vec<&str> = language.iter().map(String::as_str).chain(["built-ins/Function"]).collect();
+    // Each suite has the folders that the group reads, except one: the last of the list, or `annexB/language`.
+    let groups: [(&str, Run, &[&str], &str); 6] = [
+        ("parse_annex_b", parse_annex_b, &annex_b, ANNEX_B_LANGUAGE),
+        ("run_annex_b", run_annex_b, &annex_b, ANNEX_B_LANGUAGE),
+        ("run_annex_b", run_annex_b, &annex_b, "annexB/built-ins/String"),
+        ("run_es2015", run_es2015, &es2015, "language/expressions/coalesce"),
+        ("run_for_of_and_patterns", run_for_of_and_patterns, FOR_OF_AND_PATTERN_FOLDERS, "language/statements/for-in/dstr"),
+        ("run_generators", run_generators, GENERATOR_FOLDERS, "built-ins/GeneratorFunction"),
     ];
-    std::fs::remove_dir_all(&dir).unwrap();
-
-    for (name, path, outcome) in outcomes {
-        let panic = outcome.expect_err(name);
-        let message = panic.downcast_ref::<String>().expect(name);
+    for (name, run, folders, missing) in groups {
+        let others: Vec<&str> = folders.iter().copied().filter(|folder| *folder != missing).collect();
+        assert_eq!(others.len() + 1, folders.len(), "{name} does not read {missing}");
+        let dir = empty_suite("missing-folder", &others);
+        let path = or_fail(inside(&dir, &format!("test/{missing}")));
+        let message = failure(|| run(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
         let prefix = format!("cannot read {}: ", path.display());
-        assert_eq!(message.get(..prefix.len()), Some(prefix.as_str()), "{name}: {message}");
+        assert_eq!(message.get(..prefix.len()), Some(prefix.as_str()), "{name} without {missing}: {message}");
     }
 }
 
 #[test]
 fn an_annex_b_folder_whose_tests_are_all_skipped_fails() {
-    let dir = scratch("all-skipped");
-    std::fs::create_dir_all(dir.join("harness")).unwrap();
-    std::fs::create_dir_all(dir.join("test/annexB/language")).unwrap();
-    std::fs::write(dir.join("harness/assert.js"), "").unwrap();
-    std::fs::write(dir.join("harness/sta.js"), "").unwrap();
-    std::fs::write(dir.join("test/annexB/language/a.js"), "/*---\nesid: sec-x\nflags: [async]\n---*/\n").unwrap();
-    let outcome = std::panic::catch_unwind(|| run_annex_b(&dir));
+    let dir = empty_suite("all-skipped", &annex_b_folders());
+    let language = or_fail(inside(&dir, "test/annexB/language"));
+    write_file(&language.join("a.js"), "/*---\nesid: sec-x\nflags: [async]\n---*/\n");
+    let message = failure(|| run_annex_b(&dir));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(outcome.is_err(), "a folder where every test is skipped passes");
+    assert_eq!(message, format!("no Annex B tests ran under {}", language.display()));
+}
+
+#[test]
+fn a_report_that_cannot_be_written_fails_with_its_path() {
+    let dir = scratch("unwritable");
+    let path = dir.join("absent").join("run-failures.txt");
+    let message = failure(|| write_file(&path, &report_text(1, 0, "")));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let prefix = format!("cannot write {}: ", path.display());
+    assert_eq!(message.get(..prefix.len()), Some(prefix.as_str()), "{message}");
 }
 
 #[test]

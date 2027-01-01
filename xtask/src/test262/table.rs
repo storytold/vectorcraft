@@ -12,10 +12,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::root;
-
 /// The table's path in the repository.
-const TABLE: &str = "xtask/test262-failures.txt";
+pub const TABLE: &str = "xtask/test262-failures.txt";
 
 /// The first lines of the table.
 const HEAD: &str = "\
@@ -51,20 +49,19 @@ struct Report {
 /// Reports by name: those of the table, or those of a run.
 type Reports = BTreeMap<String, Report>;
 
-/// Compares the reports in `dir`, which has the files of one run, with the table and fails when their
-/// numbers differ. With `update` it writes the table from the reports.
-pub fn check(dir: &Path, update: bool) -> Result<(), String> {
+/// Compares the reports in `dir`, which has the files of one run, with the table in the file `path` and
+/// fails when their numbers differ. With `update` it writes the table from the reports.
+pub fn check(path: &Path, dir: &Path, update: bool) -> Result<(), String> {
     let run = read_reports(dir)?;
     if run.is_empty() {
         return Err(format!("the tests wrote no report in {}", dir.display()));
     }
-    let path = root().join(TABLE);
     if update {
-        std::fs::write(&path, written(&run)).map_err(|e| format!("{TABLE}: {e}"))?;
+        std::fs::write(path, written(&run)).map_err(|e| format!("{TABLE}: {e}"))?;
         println!("test262: wrote {TABLE} from the reports in {}", dir.display());
         return Ok(());
     }
-    let table = std::fs::read_to_string(&path).map_err(|e| format!("{TABLE}: {e}")).and_then(|text| read_table(&text))?;
+    let table = std::fs::read_to_string(path).map_err(|e| format!("{TABLE}: {e}")).and_then(|text| read_table(&text))?;
     let (worse, better) = compare(&table, &run);
     if worse.is_empty() && better.is_empty() {
         println!("test262: the numbers of the {} reports are those of {TABLE}", run.len());
@@ -116,7 +113,7 @@ fn read_report(text: &str) -> Result<Report, String> {
     let (passed, failed) = counts.ok_or("the first line does not have the numbers of runs that passed and failed")?;
     let lines: Vec<String> = lines.filter(|line| line.starts_with("test/")).map(str::to_owned).collect();
     if lines.len() != failed {
-        return Err(format!("the first line has {failed} failed runs, and {} are listed", lines.len()));
+        return Err(format!("the first line counts {failed} failed, and the report lists {}", lines.len()));
     }
     let mut failing = BTreeMap::new();
     for line in &lines {
@@ -197,7 +194,7 @@ fn compare(table: &Reports, run: &Reports) -> (Vec<String>, Vec<String>) {
             worse.push(format!("{name}: {folder}: {now} failing, {was} in the table{}", runs_shown(&is.lines, folder, was)));
         }
         if more.len() > FOLDERS_SHOWN {
-            worse.push(format!("{name}: {} more folders with more failing runs", more.len() - FOLDERS_SHOWN));
+            worse.push(format!("{name}: folders with more failing runs that are not listed: {}", more.len() - FOLDERS_SHOWN));
         }
         better.extend(fewer.iter().map(|(was, folder, now)| format!("{name}: {folder}: {now} failing, {was} in the table")));
     }
@@ -231,6 +228,7 @@ fn runs_shown(lines: &[String], folder: &str, was: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::root;
 
     /// A run with one report, whose first line has the numbers of `lines` and of `passed` other runs.
     fn run_of(passed: usize, lines: &[&str]) -> Reports {
@@ -347,7 +345,7 @@ mod tests {
         let table = read_table(&format!("run-failures.txt: {}", lines.len())).unwrap();
         let (worse, _) = compare(&table, &run);
         assert_eq!(worse.len(), FOLDERS_SHOWN + 1);
-        assert_eq!(worse[FOLDERS_SHOWN], "run-failures.txt: 3 more folders with more failing runs");
+        assert_eq!(worse[FOLDERS_SHOWN], "run-failures.txt: folders with more failing runs that are not listed: 3");
         let first: Vec<&str> = worse[0].lines().collect();
         assert_eq!(first.len(), RUNS_SHOWN + 2);
         assert_eq!(first[1].trim_start().chars().count(), LINE_SHOWN);
@@ -357,7 +355,7 @@ mod tests {
     #[test]
     fn a_report_whose_numbers_are_not_those_of_its_lines_is_refused() {
         let refused = |text: &str| read_report(text).unwrap_err();
-        assert_eq!(refused("# 3 runs passed, 2 failed\ntest/a.js: x\n"), "the first line has 2 failed runs, and 1 are listed");
+        assert_eq!(refused("# 3 runs passed, 2 failed\ntest/a.js: x\n"), "the first line counts 2 failed, and the report lists 1");
         for text in ["", "test/a.js: x\n", "# 3 runs passed\n", "# x runs passed, 0 failed\n"] {
             assert_eq!(refused(text), "the first line does not have the numbers of runs that passed and failed", "{text:?}");
         }
@@ -375,9 +373,33 @@ mod tests {
     }
 
     #[test]
+    fn update_writes_the_table_and_a_run_without_it_only_compares() {
+        let dir = tempfile::tempdir().unwrap();
+        let (table, reports) = (dir.path().join("table.txt"), dir.path().join("reports"));
+        std::fs::create_dir(&reports).unwrap();
+        let report = |passed: usize, lines: &[&str]| {
+            let text = format!("# {passed} runs passed, {} failed\n{}\n", lines.len(), lines.join("\n"));
+            std::fs::write(reports.join("run-failures.txt"), text).unwrap();
+        };
+        let in_table = || std::fs::read_to_string(&table).unwrap();
+
+        report(8, &TWO_IN_A);
+        assert_eq!(check(&table, &reports, true), Ok(()));
+        assert_eq!(in_table(), format!("{HEAD}\nrun-failures.txt: 10\n  test/a: 2\n"));
+        assert_eq!(check(&table, &reports, false), Ok(()));
+
+        report(9, &TWO_IN_A[..1]);
+        let better = difference(&[], &["run-failures.txt: test/a: 1 failing, 2 in the table".to_owned()]);
+        assert_eq!(check(&table, &reports, false), Err(format!("{better}\nThe reports are in {}.", reports.display())));
+        assert_eq!(in_table(), format!("{HEAD}\nrun-failures.txt: 10\n  test/a: 2\n"), "the table changed without --update");
+        assert_eq!(check(&table, &reports, true), Ok(()));
+        assert_eq!(in_table(), format!("{HEAD}\nrun-failures.txt: 10\n  test/a: 1\n"));
+    }
+
+    #[test]
     fn every_file_of_a_run_is_a_report() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(check(dir.path(), false), Err(format!("the tests wrote no report in {}", dir.path().display())));
+        assert_eq!(check(Path::new(TABLE), dir.path(), false), Err(format!("the tests wrote no report in {}", dir.path().display())));
         std::fs::write(dir.path().join("run-failures.txt"), format!("# 8 runs passed, 2 failed\n{}\n", TWO_IN_A.join("\n"))).unwrap();
         assert_eq!(read_reports(dir.path()), Ok(run_of(8, &TWO_IN_A)));
         let cut = dir.path().join("cut-failures.txt");
