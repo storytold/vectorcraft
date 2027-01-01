@@ -12,9 +12,10 @@
 //! has to give an image.
 //!
 //! It does not report an image behind a reference or an `Arc`, one that is made of pixels in a known layout
-//! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. It does not find
-//! one in a field or a collection, or one that a method of the workspace gives. It does not see a value that still
-//! borrows the image, so such a copy takes an allow comment.
+//! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. In the guard of a
+//! match arm or of a `matches!`, it reports only an image that the guard makes: the names of the pattern are references
+//! there. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not
+//! see a value that still borrows the image, so such a copy takes an allow comment.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -32,8 +33,8 @@ use super::shared_version::{Import, follows_dot, full_path, named};
 use super::thread_spawn::parameter_list;
 use super::{
     File, Hit, Rule, annotation_start, arm_end, block_tail, clock_conditional_body, closure_body_start, closure_params_end, conditional_let,
-    contains, crate_of, enclosing_open, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end, mask, matching,
-    name_at, norm, parallel, skip_ws, split_args, statement_end, tuple_elements, words,
+    contains, crate_of, enclosing_open, in_opposite_if_branch, in_sibling_arm, is_ident, is_test_file, let_body, let_pattern_end, macro_calls, mask,
+    matching, name_at, norm, parallel, skip_ws, split_args, statement_end, tuple_elements, words,
 };
 
 /// How many expressions one call is followed through.
@@ -410,6 +411,10 @@ impl Body<'_> {
         // An image without a name ends with the statement.
         let Some(name) = plain(m, (from, to)) else { return Some(false) };
         let (made, _) = binder(m, &self.all, name, from)?;
+        // In a guard, a name of the pattern is a reference. A guard that was false runs again for the next alternative.
+        if guards(m, at).into_iter().any(|guard| made <= guard) {
+            return None;
+        }
         let mut closures = successors(closure_around(m, &self.all, at), |(span, _)| closure_around(m, &self.all, span.0));
         if loops(m).iter().any(|of| of.start > made && of.repeats(at)) || closures.any(|((start, _), _)| start > made) {
             return None;
@@ -431,6 +436,17 @@ impl Body<'_> {
         });
         only_reads.then_some(!later.is_empty())
     }
+}
+
+/// The `if` of each guard around the code at `at`, in a match arm or in a `matches!`.
+fn guards(m: &[u8], at: usize) -> Vec<usize> {
+    let binders = binders(m);
+    let arms = binders.arms().iter().map(|arm| (arm.guard, arm.arrow));
+    let tests = macro_calls(m, 0, m.len()).into_iter().filter(|call| call.name == "matches").filter_map(|call| {
+        let (from, to) = *call.args.get(1)?;
+        words(m, b"if", from, to).first().map(|&guard| (guard, to))
+    });
+    arms.chain(tests).filter(|&(guard, end)| guard < at && at < end).map(|(guard, _)| guard).collect()
 }
 
 /// What the pattern at the span gives the name, of a value of the kind.
@@ -545,6 +561,11 @@ mod tests {
             // Another image has the name afterward.
             ("    let pixels = mine.to_rgb16();\n    let mine = image::open(path).ok()?;\n    keep(pixels, &mine)", vec![1]),
             ("    let pixels = mine.to_rgb16();\n    if let Ok(mine) = image::open(path) {\n        show(&mine);\n    }\n    keep(pixels)", vec![1]),
+            // An image that the guard of an arm makes.
+            (
+                "    match space {\n        Space::Gray if { let img = image::open(path).ok()?; accepts(img.to_luma8()) } => None,\n        _ => keep(path),\n    }",
+                vec![2],
+            ),
             // Each branch has its own use.
             ("    if gray {\n        Some(mine.to_luma8().into_raw())\n    } else {\n        Some(mine.to_rgb8().into_raw())\n    }", vec![2, 4]),
             ("    match space {\n        Space::Gray => keep(mine.to_luma8()),\n        _ => keep(mine.to_rgb8()),\n    }", vec![2, 3]),
@@ -619,6 +640,10 @@ mod tests {
             // The rest of a `return`, and the code after a `match` of which another arm returns.
             "    return keep(mine.to_rgba8(), &mine);",
             "    let pixels = match space {\n        Space::Gray => return None,\n        _ => mine.to_rgba8(),\n    };\n    keep(pixels, &mine)",
+            // A guard: a name of the pattern, and an image that each alternative of the pattern needs.
+            "    match image::open(path) {\n        Ok(img) if accepts(img.to_rgba8()) => None,\n        _ => keep(path),\n    }",
+            "    match space {\n        Space::Gray | Space::Mask if accepts(mine.to_luma8()) => None,\n        _ => keep(path),\n    }",
+            "    let fits = matches!(space, Space::Gray | Space::Mask if accepts(mine.to_luma8()));\n    keep(fits)",
             // Only a reference.
             "    keep(shown.to_rgba8())",
             "    keep(shared.to_rgba8())",

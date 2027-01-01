@@ -15,7 +15,9 @@
 //! file of the struct. It follows a constant or a function of that file that gives a default, and reports nothing for
 //! a value that it cannot tell, for a field with a `cfg` or a `cfg_attr`, or for a struct that shares its name with
 //! another one. In a test, it follows locals, constants, and functions and closures of the file whose body is one
-//! expression. It does not follow a `mut` local, or the values of a list that a loop goes through.
+//! expression. It reads a key of `json!` that comes from code in the same way, and also one that a `for` takes from
+//! the rows of a list. It reports nothing when it cannot tell a key. It does not follow a `mut` local, or other values
+//! of such a list.
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -24,15 +26,15 @@ use super::clock_step::constant;
 use super::command_params::literal;
 use super::empty_clip_box::method_before;
 use super::empty_maximum::plain;
-use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, called, trait_end, type_name, value_of, whole_call};
-use super::loops::shipped;
+use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, called, trait_end, type_name, unborrowed, value_of, whole_call};
+use super::loops::{loops, shipped};
 use super::shared_process::type_head;
 use super::tag_count::comparisons;
 use super::types::{after_attributes, declared, fields};
 use super::{
     File, Hit, Rule, block_tail, contains, enclosing_open, float_value, in_regions, int_literal, is_assert_macro, is_ident, is_test_file,
     let_pattern_end, literals_in, macro_calls, mask, mask_parts, mask_with, matching, name_at, norm, parallel, skip_ws, split_args, statement_end,
-    words,
+    tuple_elements, words,
 };
 
 /// How many names and calls a value is followed through.
@@ -411,13 +413,50 @@ impl Test<'_> {
         default(base).map(|_| ((from, to), last_name(&m[from..open])))
     }
 
-    /// The JSON object that the value of the expression is read from.
-    fn json(&self, span: Span) -> Option<Span> {
+    /// The JSON object that the value of the expression is read from, and the keys of a `json!`. `None` when the rule
+    /// cannot tell one of the keys.
+    fn json(&self, span: Span) -> Option<(Span, Vec<String>)> {
         let m = &self.file.m;
         let (read, call) = self.origin((span, None));
         let (at, _) = whole_call(m, read).filter(|(_, name)| READERS.contains(&name.as_str()))?;
-        let (json, _) = self.origin((arguments(m, at).first().copied()?, call));
-        is_object(self.file, json).then_some(json)
+        let (json, call) = self.origin((arguments(m, at).first().copied()?, call));
+        if !is_object(self.file, json) {
+            return None;
+        }
+        // The braces of a text are masked.
+        let Some(open) = (json.0..json.1).find(|&at| m[at] == b'{') else { return Some((json, vec![])) };
+        let mut keys = vec![];
+        for (from, to) in split_args(m, open + 1, matching(m, open)?) {
+            // Not the `::` of a path.
+            let is_colon = |at: usize| m[at] == b':' && m[at - 1] != b':' && m.get(at + 1) != Some(&b':');
+            let end = (from..to).find(|&at| is_colon(at) && enclosing_open(m, at) == Some(open))?;
+            keys.extend(self.texts(((from, end), call.clone()))?);
+        }
+        Some((json, keys))
+    }
+
+    /// The texts that the expression can have: one, or one for each row of the list that a `for` goes through.
+    fn texts(&self, place: Place) -> Option<Vec<String>> {
+        let m = &self.file.m;
+        let text = |span: Span| literal(self.file.src, m, span);
+        let (span, call) = self.origin(place);
+        if let Some(own) = text(span) {
+            return Some(vec![own]);
+        }
+        let name = plain(m, span).filter(|name| !name.is_empty())?;
+        let (at, _) = binding(m, &self.all, name, span.0)?;
+        let each = loops(m).into_iter().find(|each| each.start == at)?;
+        let over = each.over(m)?;
+        // In `for (key, value) in rows`, `key` is the first part of each row.
+        let pattern = unborrowed(m, (at + "for".len(), over - "in".len()));
+        let is_name = |span: Span| plain(m, unborrowed(m, span)) == Some(name);
+        let index = tuple_elements(m, pattern.0, pattern.1).into_iter().position(is_name);
+        let part = |row: Span| if is_name(pattern) { Some(row) } else { tuple_elements(m, row.0, row.1).get(index?).copied() };
+        let ((from, to), call) = self.origin(((over, each.open), call));
+        if m.get(from) != Some(&b'[') || matching(m, from) != Some(to - 1) {
+            return None;
+        }
+        split_args(m, from + 1, to - 1).into_iter().map(|row| text(self.origin((part(row)?, call.clone())).0)).collect()
     }
 }
 
@@ -498,9 +537,10 @@ fn of_tests(file: &File, defaults: &Defaults) -> Vec<Hit> {
         for (wanted, read) in equal.flat_map(|(_, left, right)| [(left, right), (right, left)]) {
             let Some((value, of)) = test.expected(wanted) else { continue };
             let Some(fields) = defaults.0.get(&of) else { continue };
-            let Some(json) = test.json(read) else { continue };
+            let Some((json, keys)) = test.json(read) else { continue };
             let around = test.all.iter().map(|c| c.span).filter(|&(from, to)| from <= call.at && call.at <= to).min();
-            let named: BTreeSet<String> = around.into_iter().chain([json, value]).flat_map(|(from, to)| names(&code[from..to])).collect();
+            let mut named: BTreeSet<String> = keys.iter().map(|key| plain_key(key)).collect();
+            named.extend(around.into_iter().chain([json, value]).flat_map(|(from, to)| names(&code[from..to])));
             for Field { name, read, given, .. } in fields.iter().filter(|field| !field.names.iter().any(|name| named.contains(name))) {
                 found.insert((value.0, format!("JSON without `{name}` gives {read}, and this value takes {given} from the `Default` of `{of}`")));
             }
@@ -531,7 +571,7 @@ mod tests {
     const COMMENT: &str = "    /// 0 when they were saved without one.\n";
 
     /// What the tests call.
-    const HELPERS: &str = "\nconst SAVED: &str = r#\"{\"lockGuides\": false}\"#;\n\nfn read(saved: Value) -> Prefs {\n    serde_json::from_value(saved).unwrap()\n}\n\nfn base() -> Prefs {\n    Prefs::default()\n}\n";
+    const HELPERS: &str = "\nconst SAVED: &str = r#\"{\"lockGuides\": false}\"#;\nconst GUIDES: &str = \"lockGuides\";\nconst VERSION: &str = \"defaultsVersion\";\n\nfn read(saved: Value) -> Prefs {\n    serde_json::from_value(saved).unwrap()\n}\n\nfn base() -> Prefs {\n    Prefs::default()\n}\n";
 
     /// The hits in the last of the files.
     fn hits_in(files: &[(&str, &str)]) -> Vec<Hit> {
@@ -559,9 +599,9 @@ mod tests {
 
     #[test]
     fn a_value_with_the_default_of_the_struct_is_reported() {
-        let body = "    let from_saved = |saved: Value| Prefs::from_saved(saved.as_object().unwrap());\n    for (key, value) in outside() {\n        let (prefs, unread) = from_saved(json!({(key): value, \"lockGuides\": true}));\n        assert_eq!(prefs, Prefs { lock_guides: true, ..Default::default() }, \"{key}\");\n        assert_eq!(unread, [key]);\n    }";
+        let body = "    let from_saved = |saved: Value| Prefs::from_saved(saved.as_object().unwrap());\n    let outside = [(\"keyboardIncrement\", json!(1e300)), (\"historyStates\", json!(4))];\n    for (key, value) in outside {\n        let (prefs, unread) = from_saved(json!({(key): value, \"lockGuides\": true}));\n        assert_eq!(prefs, Prefs { lock_guides: true, ..Default::default() }, \"{key}\");\n        assert_eq!(unread, [key]);\n    }";
         let found = hits_in(&[(PREFS, STRUCT), (TESTS, &test(body))]);
-        assert_eq!(found.iter().map(|h| (h.line, h.test.as_str())).collect::<Vec<_>>(), [(6, "reads")]);
+        assert_eq!(found.iter().map(|h| (h.line, h.test.as_str())).collect::<Vec<_>>(), [(7, "reads")]);
         for part in ["`defaults_version` gives 0", "takes 3", "`Prefs`"] {
             assert!(found[0].note.contains(part), "{}", found[0].note);
         }
@@ -604,7 +644,7 @@ mod tests {
             // The JSON, the value or the rest of the test names the field.
             "    assert_eq!(read(json!({\"defaultsVersion\": 3})), Prefs::default());",
             "    assert_eq!(read(json!({})), Prefs { defaults_version: 0, ..Default::default() });",
-            "    let version = Prefs::default().defaults_version;\n    assert_eq!(read(json!({(key): version})), Prefs::default());",
+            "    let version = Prefs::default().defaults_version;\n    assert_eq!(read(json!({\"lockGuides\": version > 3})), Prefs::default());",
             // Code can change the value.
             "    let mut prefs = read(json!({}));\n    prefs.migrate();\n    assert_eq!(prefs, Prefs::default());",
             "    let mut saved = json!({});\n    saved[key] = json!(3);\n    assert_eq!(read(saved), Prefs::default());",
@@ -622,6 +662,34 @@ mod tests {
             "    check(if let (prefs, _) = saved() { assert_eq!(prefs, Prefs::default()) } else { stop() });",
         ] {
             assert_eq!(lines(body), [0; 0], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_comes_from_code_can_name_the_field() {
+        let saved = |keys: &str| format!("    assert_eq!(read(json!({{{keys}}})), Prefs::default());");
+        let passed = |key: &str| format!("    let with = |key: &str| read(json!({{(key): 3}}));\n    assert_eq!(with({key}), Prefs::default());");
+        let each = |row: &str, rows: &str| format!("    for {row} in {rows} {{\n    {}\n    }}", saved("(key): 3"));
+        for (body, found) in [
+            (saved("(GUIDES): true"), 1),
+            (saved("GUIDES: true, \"lockRulers\": true"), 1),
+            (saved("(VERSION): 3"), 0),
+            (saved("VERSION: 3"), 0),
+            (saved("\"lockGuides\": true, (VERSION.to_string()): 3"), 0),
+            (passed("GUIDES"), 1),
+            (passed("VERSION"), 0),
+            // The rows of a list.
+            (each("(key, value)", "[(GUIDES, 1), (\"lockRulers\", VERSION)]"), 1),
+            (each("(key, value)", "[(GUIDES, 1), (VERSION, 3)]"), 0),
+            (each("key", "[GUIDES]"), 1),
+            (each("&key", "&[GUIDES, VERSION]"), 0),
+            // A key that the rule cannot tell.
+            (saved("(saved_key()): 3"), 0),
+            (saved("prefs::VERSION: 3"), 0),
+            (each("(key, value)", "saved_rows()"), 0),
+            (each("key", "[GUIDES, saved_key()]"), 0),
+        ] {
+            assert_eq!(lines(&body).len(), found, "{body}");
         }
     }
 

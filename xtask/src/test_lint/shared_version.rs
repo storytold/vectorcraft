@@ -12,17 +12,17 @@
 //! crate, not counting the functions inside it.
 //!
 //! The rule does not follow a file that one function reads and gives to another one that compares the version. It
-//! does not find an item that comes through a `*` import.
+//! does not tell which of several files a comparison is about, or what the code does with the result. It does not
+//! find an item that comes through a `*` import.
 
 use std::collections::BTreeSet;
 
-use super::empty_clip_box::method_before;
 use super::flow::{Callable, Span, binder, callables, path_start};
 use super::loops::shipped;
 use super::thread_spawn::parameter_list;
 use super::{
-    File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, norm, norm_words, skip_turbofish, skip_ws, statement_end, use_leaves,
-    words,
+    File, Hit, Rule, block_close, contains, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish, skip_ws, statement_end,
+    use_leaves, words,
 };
 
 /// The crate that reads the native file for several apps.
@@ -115,13 +115,6 @@ fn reads(m: &[u8], end: usize) -> bool {
     m[skip_turbofish(m, skip_ws(m, end))..].starts_with(b"::read")
 }
 
-/// Whether the code calls the function whose name is the span, or gives it to a method: `.and_then(check_version)`.
-fn runs(m: &[u8], (at, end): Span) -> bool {
-    let next = m.get(skip_ws(m, end));
-    let is_argument = || matches!(next, Some(b')' | b',')) && enclosing_open(m, at).is_some_and(|open| method_before(m, open).is_some());
-    next == Some(&b'(') || is_argument()
-}
-
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     if !contains(&file.m, SHARED.as_bytes()) {
         return vec![];
@@ -130,18 +123,24 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let m = m.as_slice();
     let named = named(m);
     let all = callables(m);
-    let [mut checks, versions, contents, files] = ["check", "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
-    // Without a path, the name can be that of a local or of a field: `if check { … }`.
+    let [mut checks, app_checks, versions, contents, files] = ["check", APP_CHECK, "VERSION", "Contents", "File"].map(|item| uses(m, &named, item));
+    let given: BTreeSet<usize> = passed_names(m, 0, m.len()).into_iter().map(|(_, at)| at).collect();
+    // The code calls the function, or gives it to a call: `.and_then(check_version)`. A name in braces is that of a field.
+    let runs = |of: &Use| {
+        let is_given = || given.contains(&of.at) && enclosing_open(m, of.at).is_some_and(|open| m[open] != b'{');
+        m.get(skip_ws(m, of.end)) == Some(&b'(') || is_given()
+    };
+    // Without a path, the name can be that of a local or of a field: `if check { … }`. `let opens = check;` is a use.
     checks.retain(|of| {
-        let local = || binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
-        path_start(m, of.at) != of.at || m.get(skip_ws(m, of.end)) == Some(&b'(') && !local()
+        let is_named_again = || m[..of.at].trim_ascii_end().ends_with(b"=") && m.get(skip_ws(m, of.end)) == Some(&b';');
+        let is_local = || binder(m, &all, &norm(&m[of.at..of.end]), of.at).is_some();
+        path_start(m, of.at) != of.at || (runs(of) || is_named_again()) && !is_local()
     });
     // A named closure has a scope, and it belongs to the function around it.
     let functions: Vec<&Callable> = all.iter().filter(|c| c.scope.is_none()).collect();
     let owner = |at: usize| functions.iter().map(|c| c.body).filter(|&(from, to)| from < at && at < to).max();
     let compares = |own: Span| {
-        let places = words(m, APP_CHECK.as_bytes(), own.0, own.1);
-        places.into_iter().any(|at| runs(m, (at, at + APP_CHECK.len())) && owner(at) == Some(own))
+        app_checks.iter().any(|of| !of.shared && owner(of.at) == Some(own) && runs(of))
             || versions.iter().any(|v| !v.shared && owner(v.at) == Some(own) && is_compared(m, v))
     };
     let types: Vec<&Use> = contents.iter().chain(&files).filter(|u| u.shared).collect();
@@ -207,6 +206,10 @@ mod tests {
             ("use crate::VERSION;", ".filter(|f| f.version <= craft_vectorcraft_format::VERSION)"),
             ("use craft_vectorcraft_format::VERSION;", ".filter(|f| f.version <= VERSION)"),
             ("use craft_vectorcraft_format::VERSION as LAST;", ".filter(|f| (1..=LAST).contains(&f.version))"),
+            // The check under another name, and the check that the code gives to a call.
+            ("use craft_vectorcraft_format::check;", ".filter(|f| { let opens = check; opens(&f.format, f.version).is_ok() })"),
+            ("use craft_vectorcraft_format::check;", ".filter(|f| f.passes(check))"),
+            ("use craft_vectorcraft_format::check;", ".filter(|f| passes_each(f, &[check, has_pages]))"),
         ] {
             assert_eq!(lines(&with(imports, check)), [8], "{imports} {check}");
         }
@@ -257,6 +260,7 @@ mod tests {
     fn a_function_that_compares_with_the_last_version_of_the_app_is_not_reported() {
         for (imports, check) in [
             ("use crate::check_version;", ".filter(|f| check_version(f.version).is_ok())"),
+            ("use crate::check_version as opens;", ".filter(|f| opens(f.version).is_ok())"),
             ("use crate::check_version;", ".and_then(|f| Some(f.version).map(check_version)?.ok().map(|()| f))"),
             (
                 "use crate::check_version;",
@@ -282,7 +286,12 @@ mod tests {
         for body in [
             "let check = f.strict;\n    check",
             "let check = |format: &str| format == NATIVE;\n    check(&f.format)",
+            "let check = f.strict;\n    let strict = check;\n    passes(f, strict, check)",
             "save(f, &Options { check: true, ..f.options })",
+            // The names that a pattern gives.
+            "let Options { strict, check, .. } = f.options;\n    strict && check",
+            "let (strict, check) = f.flags();\n    strict && check",
+            "match f.mode {\n        Mode::Strict(check) => check,\n        _ => false,\n    }",
         ] {
             assert_eq!(in_body(body), [0; 0], "{body}");
         }
@@ -295,6 +304,7 @@ mod tests {
             ("use crate::VERSION;", "    let written = Head { version: VERSION };\n"),
             ("use crate::base64_decode;", "    use crate::check_version;\n"),
             ("use crate::check_version;", "    let checked = check_version;\n"),
+            ("use crate::base64_decode;", "    let other = Head::of(json).check_version();\n"),
             ("use crate::VERSION;", "    fn newer(version: u32) -> bool { check_version(version).is_err() || version > VERSION }\n"),
         ] {
             let src = with(imports, CHECK.trim()).replace("    Contents::", &format!("{line}    Contents::"));
