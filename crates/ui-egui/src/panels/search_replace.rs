@@ -2201,7 +2201,6 @@ mod tests {
         {
             let state = &mut app.ui.search_replace_panel;
             state.add_condition();
-            state.add_condition();
             state.joiners = vec![LogicOp::And];
         }
         let mut panel = Panel::showing(app, show);
