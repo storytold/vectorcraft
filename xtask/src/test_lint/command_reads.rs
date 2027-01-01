@@ -460,9 +460,9 @@ impl Engine {
     /// something that is not a function of the engine.
     fn only(&self, path: &str, code: usize, at: usize) -> Option<usize> {
         // After `use super::size::set as put;` the path `put` stands for the one of the import.
-        let gives = |new: &&Renamed| new.sure && new.code == code && new.import.reaches(self.place(code, at));
+        let gives = |new: &&Renamed| new.code == code && new.import.reaches(self.place(code, at));
         let new = self.renamed.get(path).and_then(|all| all.iter().find(gives));
-        let (path, at) = new.map_or((path, at), |new| (new.path.as_str(), new.at));
+        let (path, at) = new.filter(|new| new.sure).map_or((path, at), |new| (new.path.as_str(), new.at));
         if let Some(function) = self.imported(path, code, at) {
             return Some(function);
         }
@@ -472,7 +472,9 @@ impl Engine {
         {
             named.retain(|&i| self.codes[self.functions[i].code].path == file);
         }
-        (named.len() == 1 && self.is_of_engine(path, named[0], code, at)).then(|| named[0])
+        // An import for some builds only does not tell which function `put` is, but it is not the `put` of another file.
+        let can_be = |i: usize| new.is_none_or(|new| new.sure) || self.codes[self.functions[i].code].path == self.codes[code].path;
+        (named.len() == 1 && can_be(named[0]) && self.is_of_engine(path, named[0], code, at)).then(|| named[0])
     }
 
     /// Whether the first name of `path` at `at` in `code` is one of the engine, so that the path can lead
