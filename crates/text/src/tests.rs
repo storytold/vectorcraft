@@ -1114,6 +1114,30 @@ fn type_from_a_file_without_a_composer_takes_the_one_that_finds_its_lines() {
     assert_eq!((t.para.composer, line_ends(&t)), (Composer::SingleLine, single));
     let mut t = without_composer(from_file(width, with(width, Composer::EveryLine), vec![]));
     assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
+    // A Standard composer stays one; a Balanced one is left as it is.
+    for (composer, taken) in [(Composer::StandardEveryLine, Some(Composer::StandardSingleLine)), (Composer::Balanced, None)] {
+        let mut t = from_file(width, vec![], vec![]);
+        t.para.composer = composer;
+        t.keep_source_lines(with(width, Composer::SingleLine), vec![]);
+        let mut t = without_composer(t);
+        assert_eq!((take_source_composer(db(), &mut t), t.para.composer), (taken.is_some(), taken.unwrap_or(composer)), "{composer:?}");
+    }
+    // Paragraphs in composers of both forms each keep their own form.
+    let both = |single_line: bool| {
+        let mut t = from_file(width, vec![], vec![]);
+        t.runs[0].text = format!("{LOREM}\n{LOREM}");
+        let mut paras = t.paragraph_styles();
+        for (i, p) in paras.iter_mut().enumerate() {
+            p.composer = if i == 0 { Composer::StandardEveryLine } else { Composer::EveryLine }.with_breaking(single_line);
+        }
+        t.set_paragraph_styles(paras);
+        t
+    };
+    let mut t = both(false);
+    t.keep_source_lines(line_ends(&both(true)), vec![]);
+    let mut t = without_composer(t);
+    assert!(take_source_composer(db(), &mut t));
+    assert_eq!(t.paragraph_styles(), both(true).paragraph_styles());
 }
 
 /// Lines that end at a forced break or with the text, after a space or not, are found by either

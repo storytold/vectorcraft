@@ -11025,8 +11025,8 @@ fn bunri_kinshi_comes_back_with_or_without_a_pair() {
 }
 
 /// Each paragraph's Roman Hanging Punctuation, Kurikaeshi Moji Shori and Single-line or Every-line
-/// Composer come back, and nothing is reported. The Standard and Balanced Composers are reported, and
-/// come back as the Single-line Composer when they break one line at a time, else as the Every-line one.
+/// Composer, Standard or Middle Eastern & South Asian, come back, and nothing is reported. The Balanced
+/// Composers are reported, and come back as the Every-line one of their form.
 #[test]
 fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
     use vectorcraft_doc::{Composer, ParaStyle};
@@ -11048,15 +11048,44 @@ fn hanging_repeat_and_composer_settings_come_back_on_each_paragraph() {
         (false, true, Composer::EveryLine),
         (false, false, Composer::SingleLine),
         (true, true, Composer::EveryLine),
+        (false, false, Composer::StandardSingleLine),
+        (true, false, Composer::StandardEveryLine),
     ];
     assert_eq!(read(&held), (held.to_vec(), vec![]));
-    for (composer, back) in [
-        (Composer::StandardSingleLine, Composer::SingleLine),
-        (Composer::StandardEveryLine, Composer::EveryLine),
-        (Composer::Balanced, Composer::EveryLine),
-    ] {
+    for (composer, back) in [(Composer::Balanced, Composer::EveryLine), (Composer::StandardBalanced, Composer::StandardEveryLine)] {
         let reported = vec![writer::TYPE_ATTRIBUTES.to_string()];
         assert_eq!(read(&[(false, false, composer)]), (vec![(false, false, back)], reported), "{composer:?}");
+    }
+}
+
+/// A paragraph's composer is key 29, on for Every-line, and key 35, 0 for Standard and 1 for Middle
+/// Eastern & South Asian. A paragraph in a style writes the one that differs from its style's, and one
+/// with its style's composer writes neither.
+#[test]
+fn a_standard_composer_is_written_in_the_paragraph_and_its_style() {
+    use serde_json::json;
+    use vectorcraft_doc::{Composer, ParaStyle};
+    for (composer, keys) in [
+        (Composer::StandardSingleLine, "/29 false /35 0 >>"),
+        (Composer::StandardEveryLine, "/29 true /35 0 >>"),
+        (Composer::SingleLine, "/29 false /35 1 >>"),
+    ] {
+        let decoded = text_document(&program(&in_paragraph_styles((200.0, 100.0), &[], &[ParaStyle { composer, ..ParaStyle::default() }])));
+        assert_eq!(decoded.matches(keys).count(), 1, "{composer:?}: {decoded}");
+        // The normal style and the document's defaults.
+        assert_eq!(decoded.matches("/29 true /35 1 >>").count(), 2, "{composer:?}: {decoded}");
+    }
+    let of = |composer| ParaStyle { style_name: Some("Legacy".into()), composer, ..ParaStyle::default() };
+    let paras = [Composer::StandardSingleLine, Composer::SingleLine, Composer::StandardEveryLine, Composer::EveryLine].map(of);
+    let doc = in_paragraph_styles((200.0, 100.0), &[("Legacy", json!({"composer": "standardSingleLine"}))], &paras);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, Vec::<String>::new());
+    let back = read_back(&doc);
+    let composers = |ps: &[ParaStyle]| ps.iter().map(|p| (p.style_name.clone(), p.composer)).collect::<Vec<_>>();
+    assert_eq!(composers(&first_type(&back).paragraph_styles()), composers(&paras));
+    assert_eq!(paragraph_style_attr(&back, "Legacy", "composer"), json!("standardSingleLine"));
+    let decoded = text_document(&program(&doc));
+    for run in ["/5 << >> /6 1 ", "/5 << /35 1 >> /6 1 ", "/5 << /29 true >> /6 1 ", "/5 << /29 true /35 1 >> /6 1 "] {
+        assert_eq!(decoded.matches(run).count(), 1, "{run}: {decoded}");
     }
 }
 
@@ -12218,7 +12247,8 @@ fn standard_vertical_roman_alignment_comes_back() {
     for (w, r) in written.iter().zip(&read) {
         assert_eq!(origins(r), origins(w), "vertical={}", w.vertical);
     }
-    let decoded = text_document(&program(&doc));
+    // Paragraph attributes end in a key 35 of their own, the composer's engine.
+    let decoded = text_document(&program(&doc)).replace("/35 1 >>", ">>");
     // Two runs on, two off and one Tate-chu-yoko; the defaults and the normal style add a 1 each.
     for (key, count) in [("/35 1 ", 4), ("/35 2 ", 2), ("/35 3 ", 1)] {
         assert_eq!(decoded.matches(key).count(), count, "{key}: {decoded}");
@@ -13900,7 +13930,7 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     let single_word = JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..JustificationOptions::default() };
     for (attrs, set) in [
         (json!({"korean_line_break_anywhere": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
-        (json!({"composer": "standardSingleLine", "space_after": 4.0}), json!({"composer": "singleLine", "space_after": 4.0})),
+        (json!({"composer": "standardBalanced", "space_after": 4.0}), json!({"composer": "standardEveryLine", "space_after": 4.0})),
         (json!({"composer": "balanced", "space_after": 4.0}), json!({"composer": "everyLine", "space_after": 4.0})),
         (
             json!({"direction": ParaDirection::LeftToRight, "left_indent": 7.0, "space_after": 4.0}),
@@ -14059,6 +14089,8 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         same("Repeat", json!({"kurikaeshi_moji_shori": true})),
         same("Single-line", json!({"composer": "singleLine"})),
         same("Every-line", json!({"composer": "everyLine"})),
+        same("Standard single-line", json!({"composer": "standardSingleLine"})),
+        same("Standard every-line", json!({"composer": "standardEveryLine"})),
         ("Type", json!({"kinsoku_type": KinsokuShoriType::PushInFirst}), json!({"kinsoku_type": KinsokuShoriType::PushInFirst})),
         ("Kinsoku", json!({"kinsoku": Kinsoku::Soft}), json!({"kinsoku": Kinsoku::Soft, "kinsoku_set": null})),
         ("Mojikumi", json!({"mojikumi": Mojikumi::BetaGumi}), json!({"mojikumi": Mojikumi::BetaGumi, "mojikumi_set": null})),

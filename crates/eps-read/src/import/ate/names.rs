@@ -145,7 +145,7 @@ const CHAR_FEATURES: [Key; 37] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 30] = [
+const PARA_FEATURES: [Key; 31] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -176,6 +176,7 @@ const PARA_FEATURES: [Key; 30] = [
     ("DefaultTabWidth", "31", Kind::Other),
     ("DefaultStyle", "32", Kind::CharFeatures),
     ("ParagraphDirection", "33", Kind::Other),
+    ("ComposerEngine", "35", Kind::Other),
 ];
 
 /// The keys of a strike of the layout. A segment (`S`) also maps its characters to its glyphs. A
@@ -436,9 +437,11 @@ mod tests {
 
     #[test]
     fn a_paragraphs_hanging_repeat_and_composer_settings_by_name_are_numbered() {
-        let named =
-            parse("/DocumentObjects << /OriginalNormalParagraphFeatures << /Hanging true /KurikaeshiMojiShori false /EveryLineComposer false >> >>");
-        assert_eq!(numbered(named), parse("/1 << /3 << /21 true /26 false /29 false >> >>"));
+        let named = parse(
+            "/DocumentObjects << /OriginalNormalParagraphFeatures << /Hanging true /KurikaeshiMojiShori false /EveryLineComposer false \
+             /ComposerEngine 0 >> >>",
+        );
+        assert_eq!(numbered(named), parse("/1 << /3 << /21 true /26 false /29 false /35 0 >> >>"));
     }
 
     /// The character attributes a paragraph sheet gives its type have the keys of a character sheet's.
