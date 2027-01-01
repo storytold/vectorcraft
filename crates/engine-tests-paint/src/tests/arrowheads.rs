@@ -211,6 +211,9 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
     let mut butt = Appearance::basic(Paint::None, black(), 12.0);
     butt.stroke_mut().unwrap().cap = vectorcraft_doc::LineCap::Butt;
     let line = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(60.0, 0.0)], false)), butt);
+    let mut thin = Appearance::basic(Paint::None, black(), 0.1);
+    thin.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+    let thin_arrow = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.0, 20.0)], false)), thin);
     let clipped = |scale: f64| {
         let mut mask = bar(30.0 * scale, 20.0 * scale, Appearance::default());
         if let NodeKind::Path { clipping, .. } = &mut mask.kind {
@@ -242,6 +245,9 @@ fn a_head_has_the_proportions_that_its_art_was_drawn_with() {
         ("Banner", bar(6000.0, 500.0, filled()), (6000.0, 500.0)),
         ("Framed", bar(80.0, 40.0, Appearance::basic(black(), black(), 20.0)), (100.0, 60.0)),
         ("Line", line, (60.0, 12.0)),
+        // The arrowhead of a 0.1 pt stroke has the least weight, 0.25 pt: it is 1 pt long and wide, and its
+        // tip is 0.5 pt past the end of the line.
+        ("Thin Arrow", thin_arrow, (1.0, 20.5)),
         ("Grown", bar(80.0, 40.0, grown), (100.0, 60.0)),
         ("Fill Grown", bar(80.0, 40.0, fill_grown), (100.0, 60.0)),
         ("Group Grown", group_grown, (100.0, 60.0)),

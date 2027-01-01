@@ -18,7 +18,7 @@ use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::symbol_overrides::root_shown;
-use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
+use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolRegistration};
 use vectorcraft_flatten::gradient_inks::in_one_set;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
@@ -134,13 +134,12 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     if art_anchors(&sym.art) > MAX_ART_ANCHORS {
         return Err(TOO_DETAILED);
     }
-    let mut art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
-    let factor = paint_scale(d, sym);
-    if factor > 1.0 {
-        art.transform(Affine::scale(factor), true);
-    }
-    let mut shapes = Shapes::default();
-    painted(d, brushes, &art, &mut shapes);
+    let art = baked_art(d, sym).ok_or(TOO_DETAILED)?;
+    let scale = shape_scale(d, sym);
+    let mut shapes = Shapes::new(scale);
+    vectorcraft_render::effects::with_outlines_placed(Affine::scale(scale), || {
+        vectorcraft_brush::with_placement_scale(scale, || painted(d, brushes, &art, &mut shapes));
+    });
     if shapes.too_detailed {
         return Err(TOO_DETAILED);
     }
@@ -160,11 +159,12 @@ fn head(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sym: &Symbol) ->
     Ok(h)
 }
 
-/// How much larger than at its natural size the baked art of `sym` is when its shapes are outlined,
-/// clipped and united. These steps drop what is thinner than 0.01 pt, so art smaller than the
-/// 20 × 20 square that New Symbol stores it in is enlarged to that size, which keeps its thin parts.
-/// Effects are applied before enlargement, at the symbol's natural size, as on the canvas.
-fn paint_scale(d: &Document, sym: &Symbol) -> f64 {
+/// How much larger the shapes of `sym` are when clipped and united than in the art at its natural
+/// size. Clipping, uniting and outlining drop what is thinner than 0.01 pt, so the shapes of art
+/// smaller than the 20 × 20 square that New Symbol stores it in are as large as in that square.
+/// The art keeps its natural size because effects, the least weight of a stroke's arrowhead and
+/// the random variation of a brush depend on it.
+fn shape_scale(d: &Document, sym: &Symbol) -> f64 {
     let [x, _, _, y, ..] = d.symbol_natural_xf(&sym.name).as_coeffs();
     (1.0 / x.min(y)).clamp(1.0, 20.0)
 }
@@ -198,10 +198,11 @@ fn baked_art(d: &Document, sym: &Symbol) -> Option<Node> {
 }
 
 /// The shapes a symbol's art paints, up to [`MAX_ART_ANCHORS`] anchors in all.
-#[derive(Default)]
 struct Shapes {
     list: Vec<(PathData, FillRule)>,
     anchors: usize,
+    /// How much larger than in the art the shapes are ([`shape_scale`]).
+    scale: f64,
     /// More anchors were asked for than fit; the shapes past the limit were not made.
     too_detailed: bool,
     /// A stroke outline or clip group operation failed, leaving a painted shape missing.
@@ -209,12 +210,27 @@ struct Shapes {
 }
 
 impl Shapes {
+    /// An empty set, for shapes `scale` times as large as in the art.
+    fn new(scale: f64) -> Self {
+        Self { list: Vec::new(), anchors: 0, scale, too_detailed: false, failed: false }
+    }
+    /// An empty set for the art of a clip group, which is clipped before it joins these shapes. It
+    /// counts against the same anchor limit.
+    fn for_clipped_art(&self) -> Self {
+        Self { anchors: self.anchors, ..Self::new(self.scale) }
+    }
     /// Whether `anchors` more fit; when they do not, the shapes are too detailed.
     fn room(&mut self, anchors: usize) -> bool {
         self.too_detailed |= self.anchors.saturating_add(anchors) > MAX_ART_ANCHORS;
         !self.too_detailed
     }
-    fn push(&mut self, shape: (PathData, FillRule)) {
+    /// Enlarge a shape of the art by `scale` and add it.
+    fn push(&mut self, (path, rule): (PathData, FillRule)) {
+        let path = if self.scale > 1.0 { path.transformed(Affine::scale(self.scale)) } else { path };
+        self.push_scaled((path, rule));
+    }
+    /// Add `shape`, which already is `scale` times as large as in the art.
+    fn push_scaled(&mut self, shape: (PathData, FillRule)) {
         if self.room(shape.0.anchor_count()) {
             self.anchors += shape.0.anchor_count();
             self.list.push(shape);
@@ -240,7 +256,7 @@ impl Shapes {
             return;
         };
         if !clipped.subpaths.is_empty() {
-            self.push((clipped, FillRule::NonZero));
+            self.push_scaled((clipped, FillRule::NonZero));
         }
     }
 }
@@ -271,16 +287,31 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
             let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| painted(d, brushes, part, out));
             // Nothing to clip by hides the clipped art, as on the canvas.
-            let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
-            let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
+            let Some((outline, rule)) = clip_outline(clip, out.scale) else { return };
+            let mut inside = out.for_clipped_art();
             rest.for_each(|c| painted(d, brushes, c, &mut inside));
             inside.anchors -= out.anchors;
-            out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
+            out.push_clipped(inside, &outline, rule);
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| painted(d, brushes, c, out)),
         NodeKind::Mesh(_) => mesh_area(n, out),
         _ => {}
     }
+}
+
+/// The area that clipping path `clip` clips to, with its fill rule, `scale` times as large as in the
+/// art. The clipping path itself is enlarged, so a narrow overlap of its members stays.
+fn clip_outline(clip: &Node, scale: f64) -> Option<(PathData, FillRule)> {
+    let mut scaled;
+    let clip = if scale > 1.0 {
+        scaled = clip.clone();
+        scaled.transform(Affine::scale(scale), Scaling { effects: Some(vectorcraft_render::effects::scale_effect), ..true.into() });
+        &scaled
+    } else {
+        clip
+    };
+    let (outline, rule) = vectorcraft_render::effects::clip_outline(clip)?;
+    Some((PathData::from_bezpath(&outline), rule))
 }
 
 /// What clipping path `clip` paints ([`Node::clip_paint`]): its fills and its strokes, each as a
@@ -303,11 +334,11 @@ fn fills_in(n: &Node, out: &mut Shapes) {
         NodeKind::Group { children, clip: true } => {
             let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             clip_paint(clip).iter().for_each(|part| fills_in(part, out));
-            let Some((outline, rule)) = vectorcraft_render::effects::clip_outline(clip) else { return };
-            let mut inside = Shapes { anchors: out.anchors, ..Default::default() };
+            let Some((outline, rule)) = clip_outline(clip, out.scale) else { return };
+            let mut inside = out.for_clipped_art();
             rest.for_each(|c| fills_in(c, &mut inside));
             inside.anchors -= out.anchors;
-            out.push_clipped(inside, &PathData::from_bezpath(&outline), rule);
+            out.push_clipped(inside, &outline, rule);
         }
         _ => match n.children() {
             Some(children) => children.iter().for_each(|c| fills_in(c, out)),
