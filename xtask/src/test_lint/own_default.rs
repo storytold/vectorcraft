@@ -1,10 +1,11 @@
 //! The `own-default` rule: a value read from JSON that a test compares with the `Default` of its struct, although a
 //! field of the struct has another default of its own.
 //!
-//! In a struct with `#[serde(default)]`, a field that the JSON lacks gets its value from the `Default` of the struct.
-//! A field with its own `#[serde(default)]` gets the `Default` of its type, and one with `#[serde(default = "f")]`
-//! gets what `f` returns (<https://serde.rs/field-attrs.html#default>). When that is another value, the struct read
-//! from `{}` differs from `S::default()`.
+//! When the JSON lacks a field with `#[serde(default)]`, the field gets the `Default` of its type. One with
+//! `#[serde(default = "f")]` gets what `f` returns (<https://serde.rs/field-attrs.html#default>). The `Default` of the
+//! struct can give another value, and the struct read from `{}` then differs from `S::default()`. A
+//! `#[serde(default)]` on the struct does not change that, because it applies only to the fields without such an
+//! attribute.
 //!
 //! In tests, the rule reads the assertions that require two values to be equal. One is read from a JSON object that
 //! the file writes out, by one of the [`READERS`]. The other is `S::default()` or `S { a: 1, ..Default::default() }`.
@@ -24,6 +25,7 @@ use std::rc::Rc;
 
 use super::clock_step::constant;
 use super::command_params::literal;
+use super::copied_image::can_declare;
 use super::empty_clip_box::method_before;
 use super::empty_maximum::plain;
 use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, called, trait_end, type_name, unborrowed, value_of, whole_call};
@@ -105,9 +107,8 @@ impl Defaults {
             structs.entry(name).and_modify(Vec::clear).or_insert(fields);
         }
         structs.retain(|_, fields| !fields.is_empty());
-        let heads: Vec<String> = structs.keys().map(|name| format!("struct {name}")).collect();
         let others = parallel::map(files, |(path, src)| {
-            if can_differ(path, src) || !heads.iter().any(|head| src.contains(head)) {
+            if can_differ(path, src) || !can_declare(src, "struct", |name| structs.contains_key(name)) {
                 return vec![];
             }
             declared(&mask(src))
@@ -737,6 +738,15 @@ mod tests {
     }
 
     #[test]
+    fn a_struct_without_a_default_attribute_is_read() {
+        let prefs = STRUCT.replace("serde(default, rename_all", "serde(rename_all");
+        assert_ne!(prefs, STRUCT);
+        let src = test("    assert_eq!(read(json!({\"lockGuides\": false})), Prefs::default());");
+        assert_eq!(hits_in(&[(PREFS, &prefs), (TESTS, &src)]).iter().map(|h| h.line).collect::<Vec<_>>(), [3]);
+        assert_eq!(hits_in(&[(PREFS, &prefs.replace(COMMENT, ""))]).iter().map(|h| h.line).collect::<Vec<_>>(), [8]);
+    }
+
+    #[test]
     fn a_field_is_known_by_each_of_its_names_in_json() {
         let prefs = with("#[serde(default, rename = \"version\", alias = \"saved-with\")]", "u32", "NEWEST", "");
         for (key, found) in [("version", 0), ("saved-with", 0), ("lockGuides", 1)] {
@@ -751,7 +761,13 @@ mod tests {
         assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &src)]).len(), 1);
         // Another file has a struct of that name, and so has the test file.
         let other = "\npub struct Prefs {\n    pub lock_guides: bool,\n}\n";
-        for (path, more) in [("crates/y/src/prefs.rs", STRUCT), ("crates/y/src/prefs.rs", other), ("crates/x/src/prefs/tests/saved.rs", other)] {
+        let commented = other.replace("struct", "struct /* saved */");
+        for (path, more) in [
+            ("crates/y/src/prefs.rs", STRUCT),
+            ("crates/y/src/prefs.rs", other),
+            ("crates/y/src/prefs.rs", commented.as_str()),
+            ("crates/x/src/prefs/tests/saved.rs", other),
+        ] {
             assert_eq!(hits_in(&[(PREFS, STRUCT), (path, more), (TESTS, &src)]), [], "{path} {more}");
         }
         assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &format!("{src}{other}"))]), []);

@@ -10,14 +10,18 @@
 //! function of the workspace or from a parameter, and follows it through names, tuples, branches, `?` and methods of
 //! an `Option` or a `Result` such as `ok_or` and `map`. When the path of a call can lead to several functions of the
 //! workspace, each of them has to give an image. It also finds the new image that a method such as `resize` makes of
-//! another image, which can be behind a reference. `crop_imm` and the other methods that only a `DynamicImage` has need
-//! no known image.
+//! another image, which can be behind a reference. The result of `crop_imm`, `rotate90` and the other methods in
+//! [`MAKES`] always counts as an image, because no other type of the workspace has a method with such a name.
 //!
 //! It does not report an image behind a reference, an `Arc` or an `Rc`, one that is made of pixels in a known layout
 //! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. In the guard of a
 //! match arm or of a `matches!`, it reports only an image that the guard makes: the names of the pattern are references
-//! there. It does not find an image in a field or a collection, or one that a method of the workspace gives.
-//! It does not see a value that still borrows the image, so such a copy takes an allow comment.
+//! there. It does not find an image in a field or a collection, one that a method of the workspace gives, or an `Image`
+//! of `craft_image_codecs`, which has a `to_rgba8` of its own.
+//!
+//! An `into_*` method cannot take an image that is still borrowed. The rule finds a reference in an earlier argument of
+//! the same call, as in `keep(&image, image.to_rgba8())`. It does not find another value that borrows the image, so
+//! such a copy takes an allow comment.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +34,7 @@ use super::flow::{Callable, Source, Span, binder, callables, closure_around, is_
 use super::hand_caption::trimmed;
 use super::loops::{is_word, loops, shipped};
 use super::name_scopes::binders;
+use super::random_source::captured;
 use super::reach::param_spans;
 use super::shared_version::{Import, follows_dot, full_path, named};
 use super::thread_spawn::parameter_list;
@@ -52,9 +57,24 @@ const COPIES: [&str; 10] =
 /// The methods that read the size or the color type.
 const READS: [&str; 4] = ["color", "dimensions", "height", "width"];
 
-/// The methods that make another image of one and that no other type has. `resize` and `thumbnail` are names of other
-/// methods too.
+/// The methods that make another image of one. No other type of the workspace has a method with such a name.
 const MAKES: [&str; 9] = ["crop_imm", "fliph", "flipv", "resize_exact", "resize_to_fill", "rotate180", "rotate270", "rotate90", "thumbnail_exact"];
+
+/// The methods that make another image of one, with names that other types can have for their own methods.
+const CHANGES: [&str; 12] = [
+    "adjust_contrast",
+    "blur",
+    "blur_advanced",
+    "brighten",
+    "crop",
+    "fast_blur",
+    "filter3x3",
+    "grayscale",
+    "huerotate",
+    "resize",
+    "thumbnail",
+    "unsharpen",
+];
 
 /// The functions of the `image` crate that read a file.
 const DECODERS: [&str; 4] = ["load", "load_from_memory", "load_from_memory_with_format", "open"];
@@ -173,21 +193,25 @@ impl Images {
         let given = functions_where(&|src| src.contains("DynamicImage"));
         let names: HashSet<String> = given.into_iter().flatten().filter(|(_, kind)| kind.is_some()).map(|(name, _)| name).collect();
         // Another function of the name can be in a file without the type.
-        let declares_one = |src: &str| {
-            let b = src.as_bytes();
-            words(b, b"fn", 0, b.len()).into_iter().any(|at| {
-                let (from, to) = name_at(b, at + "fn".len());
-                src.get(from..to).is_some_and(|name| names.contains(name))
-            })
-        };
+        let found = functions_where(&|src| can_declare(src, "fn", |name| names.contains(name)));
         let mut images = Self::default();
-        for ((path, _), functions) in files.iter().zip(functions_where(&declares_one)) {
+        for ((path, _), functions) in files.iter().zip(found) {
             for (name, kind) in functions.into_iter().filter(|(name, _)| names.contains(name)) {
                 images.0.entry(name).or_default().push((path.clone(), kind));
             }
         }
         images
     }
+}
+
+/// Whether the source, which is not masked, can declare one of the names after the keyword. A comment can stand in front
+/// of a name.
+pub(super) fn can_declare(src: &str, keyword: &str, is_one: impl Fn(&str) -> bool) -> bool {
+    let b = src.as_bytes();
+    words(b, keyword.as_bytes(), 0, b.len()).into_iter().any(|at| {
+        let (from, to) = name_at(b, at + keyword.len());
+        b.get(from) == Some(&b'/') || src.get(from..to).is_some_and(&is_one)
+    })
 }
 
 /// Whether the source has a call that the rule can report.
@@ -248,6 +272,8 @@ struct Body<'a> {
     /// Where the `fn` is in the file.
     start: usize,
     m: &'a [u8],
+    /// The source of the same code, which has the contents of its texts.
+    src: &'a [u8],
     all: Vec<Callable>,
     /// How many more expressions are followed.
     steps: Cell<usize>,
@@ -304,7 +330,7 @@ impl Body<'_> {
     fn method(&self, name: &str, of: Span, arguments: &[Span]) -> Option<Kind> {
         match name {
             _ if MAKES.contains(&name) => Some(Kind::Image),
-            "resize" | "thumbnail" => matches!(self.kind(of)?, Kind::Image | Kind::Shown).then_some(Kind::Image),
+            _ if CHANGES.contains(&name) => matches!(self.kind(of)?, Kind::Image | Kind::Shown).then_some(Kind::Image),
             _ if KEEPS.contains(&name) => self.kind(of).filter(|kind| matches!(kind, Kind::Maybe(_))),
             "as_ref" | "as_deref" | "as_mut" => self.kind(of).map(Kind::shown),
             _ if OPENS.contains(&name) => self.kind(of)?.inside(),
@@ -442,6 +468,9 @@ impl Body<'_> {
         if loops(m).iter().any(|of| of.start > made && of.repeats(at)) || closures.any(|((start, _), _)| start > made) {
             return None;
         }
+        if self.is_borrowed(name, made, at) {
+            return None;
+        }
         // Nothing runs after the value of a `return`.
         let end = words(m, b"return", 0, at).into_iter().map(|from| arm_end(m, from)).filter(|&end| at < end).min().unwrap_or(m.len());
         let binders = binders(m);
@@ -452,13 +481,53 @@ impl Body<'_> {
                 && !in_sibling_arm(m, made, at, later, false)
                 && !in_opposite_if_branch(m, made, at, later, false)
         };
-        let later: Vec<usize> = words(m, name.as_bytes(), at, end).into_iter().filter(is_later).collect();
+        let places = words(m, name.as_bytes(), at, end).into_iter().chain(self.in_texts(name, at).into_iter().filter(|&place| place < end));
+        let later: Vec<usize> = places.filter(is_later).collect();
         let only_reads = later.iter().all(|&later| {
             let method = m[later + name.len()..].trim_ascii_start().strip_prefix(b".");
             method.is_some_and(|method| READS.iter().any(|read| is_word(method.trim_ascii_start(), 0, read.as_bytes())))
         });
         only_reads.then_some(!later.is_empty())
     }
+
+    /// Where the format texts have the name in braces, in the macro calls that end after `at`. One of them can be around
+    /// `at`: its text has a reference to the value while the macro computes the other arguments.
+    fn in_texts(&self, name: &str, at: usize) -> Vec<usize> {
+        let m = self.m;
+        let calls = macro_calls(m, 0, m.len()).into_iter().filter(|call| call.args.last().is_some_and(|&(_, end)| at < end));
+        let texts = calls.flat_map(|call| (0..call.args.len()).flat_map(|i| captured(self.src, m, &call.args[i..])).collect::<Vec<_>>());
+        texts.filter(|&(_, used)| used == name.as_bytes()).map(|(place, _)| place).collect()
+    }
+
+    /// Whether a call, a tuple, a list or a struct around the code at `at` already has a reference to the image: in an
+    /// earlier part, or as the value that the method is called on. `made` is where the name of the image is bound.
+    fn is_borrowed(&self, name: &str, made: usize, at: usize) -> bool {
+        let m = self.m;
+        let is_own = |place: usize| binder(m, &self.all, name, place).is_some_and(|(of, _)| of == made);
+        successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open > made).any(|open| {
+            let of = method_before(m, open).map(|(method, _)| receiver(m, method));
+            let parts = split_args(m, open + 1, matching(m, open).unwrap_or(at));
+            let before = parts.into_iter().take_while(|&(_, to)| to < at);
+            before.chain(of).any(|part| reference(m, name, part).is_some_and(is_own))
+        })
+    }
+}
+
+/// Where the name is in an expression that is a reference to it or has one: `&mine`, `Some(&mine)`, `[&mine]` or
+/// `Row { image: &mine }`. The result of a function can be another value, so its arguments do not count.
+fn reference(m: &[u8], name: &str, (from, to): Span) -> Option<usize> {
+    let colon = annotation_start(m, from, to);
+    let (from, to) = unborrowed(m, (if colon < to { colon + 1 } else { from }, to));
+    if plain(m, (from, to)) == Some(name) {
+        return Some(from);
+    }
+    let open = from + m[from..to].iter().position(|&c| matches!(c, b'(' | b'[' | b'{'))?;
+    let path = norm(&m[from..open]);
+    let is_function = path.rsplit(':').next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_lowercase()));
+    if is_function || !path.bytes().all(|c| is_ident(c) || c == b':') || matching(m, open) != Some(to - 1) {
+        return None;
+    }
+    split_args(m, open + 1, to - 1).into_iter().find_map(|part| reference(m, name, part))
 }
 
 /// The `if` of each guard around the code at `at`, in a match arm or in a `matches!`.
@@ -516,7 +585,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], images: &Images) -> Vec<
             let around = all.iter().map(|of| of.span).filter(|&(from, to)| from <= at && at <= to).min();
             let Some((start, end)) = around else { continue };
             let text = &m[start..=end];
-            let body = Body { paths: &paths, start, m: text, all: callables(text), steps: Cell::new(STEPS) };
+            let body = Body { paths: &paths, start, m: text, src: &file.src[start..=end], all: callables(text), steps: Cell::new(STEPS) };
             let Some(reads) = body.copies(at - start) else { continue };
             let what = if reads { "of which later code reads only the size or the color type" } else { "that no later code uses" };
             hits.push(file.hit(at, Rule::CopiedImage, "", format!("`{name}` copies an image {what}")));
@@ -541,7 +610,7 @@ mod tests {
         ),
         ("crates/x/src/scale.rs", "pub(crate) fn fitted(img: DynamicImage, w: u32, h: u32) -> DynamicImage {\n    scaled(img, w, h)\n}\n"),
         ("crates/x/src/png/mod.rs", "pub fn read<R>(from: R) -> io::Result<DynamicImage>\nwhere\n    R: Read,\n{\n    open(from)\n}\n"),
-        ("crates/x/src/fonts.rs", "pub fn read(from: File) -> io::Result<Font> {\n    Font::open(from)\n}\n"),
+        ("crates/x/src/fonts.rs", "pub fn /* the font */ read(from: File) -> io::Result<Font> {\n    Font::open(from)\n}\n"),
         ("crates/x/src/page.rs", "pub fn shown(page: &Page) -> DynamicImage {\n    page.image.clone()\n}\n"),
         ("crates/x/src/cache.rs", "pub fn shown(page: &Page) -> &DynamicImage {\n    &page.image\n}\n"),
     ];
@@ -579,6 +648,8 @@ mod tests {
             ("    keep(mine.to_rgba8())", vec![1]),
             ("    keep(shown.thumbnail(w, h).to_luma_alpha8())", vec![1]),
             ("    keep(shared.resize(w, h, filter).to_rgba8())", vec![1]),
+            ("    keep(shown.grayscale().to_luma8())", vec![1]),
+            ("    keep(mine.blur(2.0).to_rgba8())", vec![1]),
             ("    let img: Rc<DynamicImage> = page.into();\n    keep(img.resize(w, h, filter).to_rgba8(), img)", vec![2]),
             ("    keep(image::open(path).ok().map_or(mine, |img| img.rotate90()).to_rgba8())", vec![1]),
             ("    let view = &mine;\n    keep(view.resize(w, h, filter).to_rgba8(), view)", vec![2]),
@@ -598,6 +669,19 @@ mod tests {
             // Another image has the name afterward.
             ("    let pixels = mine.to_rgb16();\n    let mine = image::open(path).ok()?;\n    keep(pixels, &mine)", vec![1]),
             ("    let pixels = mine.to_rgb16();\n    if let Ok(mine) = image::open(path) {\n        show(&mine);\n    }\n    keep(pixels)", vec![1]),
+            // A field of the name, and another value in a format text.
+            ("    let pixels = mine.to_rgba8();\n    page.mine.show(pixels)", vec![1]),
+            ("    let pixels = mine.to_rgba8();\n    let mine = name(path);\n    keep(pixels, format!(\"{mine}\"))", vec![1]),
+            // A format text before the call, and a text that no macro formats.
+            ("    log!(\"{mine:?}\");\n    keep(mine.to_rgba8())", vec![2]),
+            ("    let pixels = mine.to_rgba8();\n    keep(pixels, \"{mine}\")", vec![1]),
+            // A reference that is not needed anymore, one to another value, and an argument that gives another value.
+            ("    show(&mine);\n    keep(mine.to_rgba8())", vec![2]),
+            ("    keep(&other, mine.to_rgba8())", vec![1]),
+            ("    keep(mine.width(), mine.to_rgba8())", vec![1]),
+            ("    keep(size(&mine), mine.to_rgba8())", vec![1]),
+            ("    keep(&mine.rotate90(), mine.to_rgba8())", vec![1]),
+            ("    match space {\n        Space::Gray => View::Image(&mine),\n        _ => View::Pixels(mine.to_rgba8()),\n    }", vec![3]),
             // An image that the guard of an arm makes.
             (
                 "    match space {\n        Space::Gray if { let img = image::open(path).ok()?; accepts(img.to_luma8()) } => None,\n        _ => keep(path),\n    }",
@@ -606,6 +690,7 @@ mod tests {
             // Each branch has its own use.
             ("    if gray {\n        Some(mine.to_luma8().into_raw())\n    } else {\n        Some(mine.to_rgb8().into_raw())\n    }", vec![2, 4]),
             ("    match space {\n        Space::Gray => keep(mine.to_luma8()),\n        _ => keep(mine.to_rgb8()),\n    }", vec![2, 3]),
+            ("    if gray {\n        keep(mine.to_luma8())\n    } else {\n        keep(format!(\"{mine:?}\"))\n    }", vec![2]),
             ("    if small {\n        return keep(mine.to_rgba8());\n    }\n    show(&mine)", vec![2]),
             (
                 "    if small {\n        return match space {\n            Space::Gray => keep(mine.to_luma8()),\n            _ => keep(mine.to_rgb8()),\n        };\n    }\n    show(&mine)",
@@ -677,6 +762,18 @@ mod tests {
             // The rest of a `return`, and the code after a `match` of which another arm returns.
             "    return keep(mine.to_rgba8(), &mine);",
             "    let pixels = match space {\n        Space::Gray => return None,\n        _ => mine.to_rgba8(),\n    };\n    keep(pixels, &mine)",
+            // A format text: a later one, and that of the macro around the call.
+            "    let pixels = mine.to_rgba8();\n    keep(pixels, format!(\"{mine:?}\"))",
+            "    let pixels = mine.to_rgba8();\n    log!(pixels, \"{mine:?}\")",
+            "    log!(\"{mine:?} {}\", mine.to_rgba8().len())",
+            // A reference in an earlier part of the same call or value.
+            "    keep(&mine, mine.to_rgba8())",
+            "    keep(Some(&mine), mine.to_rgba8())",
+            "    keep([&mine], count(mine.to_rgba8()))",
+            "    keep(Row { image: &mine, pixels: mine.to_rgba8() })",
+            "    let row = (&mine, mine.to_rgba8());\n    keep(row)",
+            "    mine.compare(mine.to_rgba8())",
+            "    log!(\"{:?} {}\", mine, mine.to_rgba8().len())",
             // A guard: a name of the pattern, and an image that each alternative of the pattern needs.
             "    match image::open(path) {\n        Ok(img) if accepts(img.to_rgba8()) => None,\n        _ => keep(path),\n    }",
             "    match space {\n        Space::Gray | Space::Mask if accepts(mine.to_luma8()) => None,\n        _ => keep(path),\n    }",
@@ -697,6 +794,7 @@ mod tests {
             "    keep(page.image.to_rgba8())",
             "    keep(page.thumbnail(8, 8).to_rgba8())",
             "    keep(page.image.resize(8, 8, filter).to_rgba8())",
+            "    keep(page.blur(2.0).to_rgba8())",
             "    keep(Color::from_hex(name)?.to_rgba8(255))",
             "    keep(craft_image_codecs::open(bytes).ok()?.to_rgba8())",
             // The layout is known.

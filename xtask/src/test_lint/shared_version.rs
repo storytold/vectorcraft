@@ -9,8 +9,8 @@
 //! `VERSION`. In a function with neither, it reports the first call of `Contents::read…` or `File::read…` of the
 //! crate, unless the type that the function gives names a `Contents` or a `File`: its caller can compare the
 //! version. It exempts a function that calls `check_version` of `crates/format` or compares a value with the
-//! `VERSION` of that crate, not counting the functions inside it. Another function or constant with one of these
-//! names does not exempt it.
+//! `VERSION` of that crate, also in a pattern, not counting the functions inside it. Another function or constant
+//! with one of these names does not exempt it.
 //!
 //! The rule does not follow a file that one function reads and gives to another one that compares the version.
 //! It does not tell which of several files a comparison is about, in which builds the comparison runs, or what
@@ -21,10 +21,11 @@ use std::collections::BTreeSet;
 
 use super::flow::{Callable, Span, binder, callables, path_start};
 use super::loops::shipped;
+use super::name_scopes::binders;
 use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
-    File, Hit, Rule, block_close, contains, declaration_block, enclosing_open, imports, in_use, norm, norm_words, passed_names, skip_turbofish,
-    skip_ws, statement_end, use_leaves, value_kept, words,
+    File, Hit, Rule, annotation_start, block_close, contains, declaration_block, enclosing_open, imports, in_use, let_pattern_end, macro_calls, norm,
+    norm_words, passed_names, skip_turbofish, skip_ws, statement_end, use_leaves, value_kept, words,
 };
 
 /// The crate that reads the native file for several apps.
@@ -129,6 +130,8 @@ fn declared_in(m: &[u8], name: &str, at: usize) -> Option<usize> {
 /// generic parameters such as `VERSION` in `fn tag<const VERSION: u32>()`.
 fn is_declaration(m: &[u8], at: usize) -> bool {
     let head = m[..at].trim_ascii_end();
+    // `static mut VERSION: u32 = 3;`
+    let head = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end).filter(|head| ends_with_word(head, "static")).unwrap_or(head);
     let is_parameter = || head.strip_suffix(b"const").is_some_and(|head| matches!(head.trim_ascii_end(), [.., b'<' | b',']));
     ["fn", "const", "static"].iter().any(|word| ends_with_word(head, word)) && !is_parameter()
 }
@@ -159,7 +162,25 @@ fn is_compared(m: &[u8], of: &Use) -> bool {
     before
         || head.ends_with(b".cmp(&")
         || tail.starts_with(b".cmp(")
-        || matches!(tail, [b'<' | b'>', ..] | [b'=', b'=' | b'>', ..] | [b'!', b'=', ..])
+        || matches!(tail, [b'<' | b'>', ..] | [b'=' | b'!', b'=', ..])
+        || in_pattern(m, of.at)
+}
+
+/// Whether the name at `at` is in the pattern of a match arm, of a `matches!` or of a `let`. The guard after a pattern and
+/// the type of a `let` are not part of it.
+fn in_pattern(m: &[u8], at: usize) -> bool {
+    let in_arm = binders(m).arms().iter().any(|arm| arm.start <= at && at < arm.guard);
+    let in_test = || {
+        macro_calls(m, 0, m.len()).into_iter().filter(|call| call.name == "matches").any(|call| {
+            let pattern = call.args.get(1).map(|&(from, to)| (from, words(m, b"if", from, to).first().copied().unwrap_or(to)));
+            pattern.is_some_and(|(from, to)| from <= at && at < to)
+        })
+    };
+    let in_let = || {
+        let start = words(m, b"let", 0, at).last().map(|&own| own + "let".len());
+        start.is_some_and(|from| at < annotation_start(m, from, let_pattern_end(m, from)))
+    };
+    in_arm || in_test() || in_let()
 }
 
 /// Whether the type whose name ends at `end` reads a file there: `Contents::<Document>::read(json)`.
@@ -337,6 +358,14 @@ mod tests {
             ("use crate::VERSION;", ".filter(|f| VERSION.cmp(&f.version).is_ge())"),
             ("use crate::MIN_VERSION;", ".filter(|f| (MIN_VERSION..=crate::VERSION).contains(&f.version))"),
             ("use vectorcraft_format::VERSION as LAST;", ".filter(|f| matches!(f.version, 1..=LAST))"),
+            // A pattern without an operator.
+            ("use crate::VERSION;", ".filter(|f| matches!(f.version, VERSION))"),
+            ("use crate::VERSION;", ".filter(|f| matches!(f.version, VERSION | 3 if strict))"),
+            ("use crate::VERSION;", ".filter(|f| matches!(f, Head { version: VERSION, .. }))"),
+            ("use crate::VERSION;", ".filter(|f| match f.version { VERSION | 3 => true, _ => false })"),
+            ("use crate::VERSION;", ".filter(|f| match f.last() { Some(VERSION) => true, _ => false })"),
+            ("use crate::VERSION;", ".filter(|f| if let VERSION = f.version { true } else { false })"),
+            ("use crate::VERSION;", ".filter(|f| { let Some(VERSION) = f.last() else { return false }; true })"),
         ] {
             assert_eq!(lines(&with(imports, check)), [0; 0], "{imports} {check}");
         }
@@ -372,6 +401,7 @@ mod tests {
             (plugin, "", "other_format::check_version(f.version)?;", true),
             (plugin, own_check, check, true),
             (plugin, own_version, newer, true),
+            (plugin, "use vectorcraft_format::*; static mut VERSION: u32 = 3;", "unsafe { assert!(f.version <= VERSION) }", true),
             (pages, own_version, "if f.version > self::VERSION { return Err(Error::Version); }", true),
             (pages, "use crate::settings::VERSION;", "if f.version > self::VERSION { return Err(Error::Version); }", true),
             (root, own_version, newer_than_own, true),
@@ -415,6 +445,10 @@ mod tests {
             ("use crate::VERSION;", "    tag <<= VERSION;\n"),
             ("use crate::VERSION;", "    let tag = Tag::<VERSION>::new();\n"),
             ("use crate::VERSION;", "    let tag: Tag<Head, VERSION> = Tag::new();\n"),
+            // The value of an arm, the guard of a pattern, and the type after one.
+            ("use crate::VERSION;", "    let newest = match last.version { 3 => VERSION, _ => 0 };\n"),
+            ("use crate::VERSION;", "    let fits = matches!(last.mode, Mode::Strict if allows(VERSION));\n"),
+            ("use crate::VERSION;", "    let tags: [Tag; VERSION] = Tag::all();\n"),
             ("use crate::base64_decode;", "    use crate::check_version;\n"),
             ("use crate::base64_decode;", "    impl Head { fn check_version(&self) -> bool { self.strict } }\n"),
             ("use crate::check_version;", "    let checked = check_version;\n"),
