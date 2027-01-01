@@ -465,6 +465,90 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
     assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
 }
 
+/// Opaque red art that fills the polygons with the corners `polygons` under Even-odd.
+fn red(polygons: &[[(f64, f64); 4]]) -> Unrolled {
+    let polygons: Vec<Vec<Point>> = polygons.iter().map(|p| p.map(Point::from).to_vec()).collect();
+    let boxes: Vec<Rect> = polygons.iter().map(|p| box_of(p).unwrap()).collect();
+    Unrolled {
+        bounds: boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap(),
+        polygons,
+        boxes,
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }
+}
+
+/// Two cells of one surface beside each other on the page, 10 and 2 wide, of which the second one shows
+/// 20 of the surface. With `collapsed`, one of the two triangles of the first cell has no area there.
+fn cells_at_two_scales(collapsed: bool) -> [Facet; 2] {
+    let mut left = side_face(Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let mut right = side_face(Rect::new(10.0, 0.0, 12.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let mut page = left.contours[0].clone();
+    let mut uv = page.clone();
+    if collapsed {
+        page = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from).to_vec();
+        uv = page.clone();
+        uv[1].y = -2.0;
+        left.contours = vec![page.clone()];
+    }
+    left.cell = Some(Box::new(MapCell { surface: 0, page, uv }));
+    let page = right.contours[0].clone();
+    let uv = page.iter().map(|p| Point::new(10.0 + 10.0 * (p.x - 10.0), p.y)).collect();
+    right.cell = Some(Box::new(MapCell { surface: 0, page, uv }));
+    [left, right]
+}
+
+/// The strips beside the first of `facets`, if it has any, and how far its art reaches, with its patch.
+fn patched_reach(facets: &[Facet]) -> (Option<lap::Strips>, [lap::Reach; 2]) {
+    let (edges, ids) = cell_edges(facets);
+    let cell = facets[0].cell.as_deref().unwrap();
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: facets[0].outline.as_ref(), highlighted: false };
+    let (at, mut reaching) = (ids[0].unwrap(), edges.reach(face, 0.75));
+    let [laps, _] = lap::Laps::of(0.75, false, &reaching);
+    let strips = edges.strips(at, laps);
+    let patches = edges.patches(at, None, [Some(laps), None], &mut lap::PatchWork::default());
+    let [patch, _] = patches.expect("the patch fits the limits");
+    reaching[0].patch = patch;
+    (strips, reaching)
+}
+
+/// Each piece looked at to find out whether a cell needs a patch counts against the limits of the
+/// patches, and nothing is looked at past them.
+#[test]
+fn the_classic_patch_search_counts_pieces_it_rejects() {
+    let (strips, _) = patched_reach(&cells_at_two_scales(false));
+    let strips = strips.unwrap();
+    let mut piece = Unrolled { opacity: 0.5, ..red(&[[(2.0, 2.0), (12.0, 2.0), (12.0, 8.0), (2.0, 8.0)]]) };
+    let mut budget = MapBudget::default();
+    let mut once = budget.patches.clone();
+    once.cut(1).unwrap();
+    assert!(!budget.takes_patch(&strips, std::slice::from_ref(&piece)));
+    assert_eq!(budget.patches, once);
+    piece.opacity = 1.0;
+    assert!(budget.takes_patch(&strips, std::slice::from_ref(&piece)));
+    while budget.patches.cut(1 << 20).is_some() {}
+    let spent = budget.patches.clone();
+    assert!(!budget.takes_patch(&strips, &[piece]));
+    assert_eq!(budget.patches, spent);
+}
+
+/// A triangle of a cell that has no area on the page takes no part of a patch: art that ends 2 past the
+/// edge of the surface ends 0.2 past it on the next cell, which shows the surface at a tenth of its size.
+#[test]
+fn a_classic_cell_with_one_collapsed_triangle_keeps_its_patch() {
+    let facets = cells_at_two_scales(true);
+    let (strips, reaching) = patched_reach(&facets);
+    assert!(strips.is_some() && reaching[0].patch.is_some());
+    let (art, cell) = ([red(&[[(8.0, 2.0), (12.0, 2.0), (12.0, 4.0), (8.0, 4.0)]])], facets[0].cell.as_deref().unwrap());
+    let out = cell_art(NodeId(1), &art, (cell, &reaching), &facets[0], &|c| c, &mut MapBudget::default(), &mut 0).unwrap();
+    assert_eq!(out.len(), 1);
+    let end = out[0].path_data().unwrap().bounds().unwrap().x1;
+    assert!((end - 10.2).abs() < 1e-9, "{end}");
+}
+
 #[test]
 fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
     let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
@@ -507,6 +591,28 @@ fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
     let drawn: usize = out.iter().filter_map(|n| n.path_data()).map(anchors).sum();
     assert!(drawn > cut_points);
     let mut budget = MapBudget { points: MAX_SURFACE_POINTS - cut_points, ..MapBudget::default() };
+    assert!(draw(&mut budget).is_none());
+}
+
+/// The cut of a patch to a curved outline breaks a cross of two bars where they meet, and the points that
+/// this adds count against the limit of the surface.
+#[test]
+fn points_added_by_a_patch_count_against_the_classic_surface_budget() {
+    let mut facet = side_face(Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let page = facet.contours[0].clone();
+    facet.cell = Some(Box::new(MapCell { surface: 0, uv: page.clone(), page }));
+    facet.outline = Some(PathData::from_bezpath(&BezPath::from_svg("M0 0Q5 -1 10 0V10H0Z").unwrap()));
+    let (_, reaching) = patched_reach(std::slice::from_ref(&facet));
+    assert!(reaching[0].patch.is_some());
+    let cell = facet.cell.as_deref().unwrap();
+    let art = [red(&[[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]])];
+    let draw = |budget: &mut MapBudget| cell_art(NodeId(1), &art, (cell, &reaching), &facet, &|c| c, budget, &mut 0);
+    let mut budget = MapBudget::default();
+    let out = draw(&mut budget).unwrap();
+    let drawn: usize = out.iter().filter_map(|node| node.path_data()).map(anchors).sum();
+    assert!(drawn > 8);
+    assert_eq!(budget.points, drawn);
+    let mut budget = MapBudget { points: MAX_SURFACE_POINTS - 8, ..MapBudget::default() };
     assert!(draw(&mut budget).is_none());
 }
 

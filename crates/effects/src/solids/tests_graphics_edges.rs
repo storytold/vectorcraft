@@ -157,6 +157,33 @@ fn a_hole_just_past_a_corner_of_the_side_stays_open() {
     }
 }
 
+/// Two walls meet on the page where the one between them is seen edge-on. A graphic that ends on that one
+/// ends at the edge, and one that goes on past it is in its place on both of the others.
+#[test]
+fn a_graphic_that_ends_on_a_wall_seen_edge_on_ends_at_the_edge() {
+    let d = document();
+    // Two steps, seen from above. The wall between them is 50 long and lies at x = 50.
+    let steps = |center: f64, half: f64| {
+        let mut n = object(json!({"graphics": [{"symbol": "Mark", "face": "side", "x": center, "scale": 20.0 * half}]}));
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = PathData::from_bezpath(&BezPath::from_svg("M0 0H50V50H100V100H0Z").unwrap());
+        }
+        n
+    };
+    let frame = graphic_frame(Some(&d), &steps(0.0, 1.0), None).unwrap();
+    let [left, right] = [49.0, 51.0].map(|x| frame.offset_at(PlanarFace::Side, Point::new(x, 50.0)).unwrap().0);
+    assert!(((right - left).abs() - 52.0).abs() < 1e-6, "{left} and {right}");
+    for ((from, way), past) in [(left, right - left), (right, left - right)].into_iter().flat_map(|from| [20.0, 50.5, 51.5].map(|past| (from, past)))
+    {
+        // The art comes from one of the steps and ends `past` the edge.
+        let (half, center) = (35.0, from + way.signum() * (1.0 + past - 35.0));
+        let n = steps(center, half);
+        let area = Rect::from_center_size((50.0, 50.0), (4.0, 12.0));
+        let wrong = misplaced((&d, &n), (area, (200, 4)), (0.01, 0.01), &|x, _| (x - center).abs() < half);
+        assert!(wrong.is_empty(), "from {from} to {past} past the edge: {} points, first {:?}", wrong.len(), wrong.first());
+    }
+}
+
 /// On a beveled side that narrows toward the back, each face has a scale and a slant of its own.
 /// Around the corner where two walls and their bevels meet, a graphic goes on in its place.
 #[test]
@@ -260,7 +287,7 @@ fn a_graphic_on_a_rounded_bevel_stays_within_the_lap_of_its_face() {
         let curved_edge = !reach[0].curves.is_empty();
         curved_neighbors += usize::from(curved_edge);
         let patched = parts.len() > triangles(cell).iter().flatten().count();
-        let lap = lap::Laps::of(face.seam(), highlighted)[0].own;
+        let lap = lap::Laps::of(face.seam(), highlighted, &reach)[0].own;
         let outline = face.path().to_bezpath();
         assert!(outline.segments().count() >= 3, "face {k}");
         let mut farthest = 0.0f64;
@@ -374,6 +401,28 @@ fn a_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     }
 }
 
+/// With room for one more tint, the first surface of an object takes it, and a second surface with the
+/// same art is drawn without one.
+#[test]
+fn surfaces_of_one_object_share_the_tint_allowance() {
+    let d = symbols();
+    let graphics = mapped_graphics(&json!({"graphics": [{"symbol": "Blend", "face": "side", "x": 5.0, "y": 5.0, "scale": 400.0}]}));
+    let faces = beside_a_narrow_one();
+    let mut symbols = SymbolArt::new(Some(&d));
+    let pieces = symbols.pieces("Blend").unwrap().unwrap();
+    let bytes = crate::revolve::paint_bytes(&pieces[0].paint);
+    symbols.tint_bytes = lap::MAX_PATCH_PAINTS - bytes;
+    let draw = |symbols: &mut SymbolArt<'_>| {
+        surface_parts(symbols, NodeId(0), (&graphics, PlanarFace::Side), &faces, &|_, c| Paint::solid(c), &mut 0).unwrap()
+    };
+    let first = draw(&mut symbols);
+    assert_eq!(symbols.tint_bytes, lap::MAX_PATCH_PAINTS);
+    let second = draw(&mut symbols);
+    assert_eq!(symbols.tint_bytes, lap::MAX_PATCH_PAINTS);
+    assert_eq!(first.iter().map(Vec::len).sum::<usize>(), 5);
+    assert_eq!(second.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
+}
+
 /// Each piece looked at to find out whether a face needs a patch counts against the limits of the
 /// patches, and nothing is looked at past them.
 #[test]
@@ -387,7 +436,10 @@ fn the_search_for_art_that_needs_a_patch_is_limited() {
         Listed::new(pieces).unwrap()
     };
     let (edges, ids) = surface_edges(&faces, true);
-    let strips = edges.strips(ids[0].unwrap(), lap::Laps::of(0.75, false)[0]).unwrap();
+    let cell = drawn_cell(&faces[0]).unwrap();
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: None, highlighted: false };
+    let reach = edges.reach(face, 0.75);
+    let strips = edges.strips(ids[0].unwrap(), lap::Laps::of(0.75, false, &reach)[0]).unwrap();
     let mut work = lap::PatchWork::default();
     assert!(listed(1.0).take_patch(&strips, &mut work), "opaque art with an end in the strip");
     let mut work = lap::PatchWork::default();
@@ -411,22 +463,24 @@ fn a_part_under_clear_art_ends_at_its_place_past_the_edge() {
     }
 }
 
-/// Beside more faces than are looked at for a strip, the art goes on through the map of its own face.
+/// Beside faces much thinner than the lap, which show the art at a tenth of the scale of the first face,
+/// the part on that face ends at its place on the thin ones, however many follow.
 #[test]
-fn a_part_beside_too_many_thin_faces_goes_on_through_its_own_map() {
+fn a_part_beside_many_thin_faces_ends_at_its_place() {
     let thin = |k: u32| {
         let (x, u) = (10.0 + 0.004 * f64::from(k), 10.0 + 0.04 * f64::from(k));
         laid_out(Rect::new(x, 0.0, x + 0.004, 10.0), Rect::new(u, 0.0, u + 0.04, 10.0), FLAT, 0.0)
     };
     let first = laid_out(Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(0.0, 0.0, 10.0, 10.0), FLAT, 0.0);
-    // The art ends at 10.05: 0.005 past the edge at the scale of the thin faces, 0.05 at that of the
-    // first one.
+    // The art ends 0.005 past the edge at the scale of the thin faces. Eight of them are 0.032 wide, and
+    // the part reaches no farther past the edge than that.
     let graphics = json!([{"symbol": "Mark", "face": "side", "x": -9.95, "y": 5.0, "scale": 400.0}]);
-    for (count, want) in [(8, false), (400, true)] {
+    for (count, off) in [(8, 0.03), (40, 1e-9), (400, 1e-9)] {
         let faces: Vec<Facet> = std::iter::once(first.clone()).chain((0..count).map(thin)).collect();
         let parts = parts_on(&faces, &graphics);
-        assert!(covered(&parts[0], 9.9, 5.0) && !covered(&parts[0], 10.06, 5.0), "{count} thin faces");
-        assert_eq!(covered(&parts[0], 10.02, 5.0), want, "{count} thin faces");
+        assert!(covered(&parts[0], 9.9, 5.0), "{count} thin faces");
+        let end = parts[0].iter().map(|path| path.bounding_box().x1).fold(f64::NEG_INFINITY, f64::max);
+        assert!((end - 10.005).abs() < off, "{count} thin faces: {end}");
     }
 }
 

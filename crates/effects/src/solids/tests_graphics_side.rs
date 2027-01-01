@@ -39,6 +39,7 @@ pub(super) fn object(params: Value) -> Node {
     n
 }
 
+/// Is the paint a shade of red, by its red and green channels?
 pub(super) fn is_red(p: &Paint) -> bool {
     p.color().is_some_and(|c| c.to_rgb()[0] > 0.3 && c.to_rgb()[1] < 0.1)
 }

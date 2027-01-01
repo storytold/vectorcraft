@@ -294,6 +294,12 @@ impl MapBudget {
         self.points = self.points.saturating_add(points);
         (self.points <= MAX_SURFACE_POINTS).then_some(())
     }
+
+    /// Does any of `pieces` take a patch over `strips` ([`lap::Strips::take`])? Each of them counts as one
+    /// point cut, and past the limits of the patches none does.
+    fn takes_patch(&mut self, strips: &lap::Strips, pieces: &[Unrolled]) -> bool {
+        !self.patches.spent() && self.patches.cut(pieces.len()).is_some() && pieces.iter().any(|piece| strips.take(piece, &mut self.patches))
+    }
 }
 
 struct EndArt {
@@ -391,14 +397,13 @@ impl<'a> MapArt<'a> {
                 let highlighted = !self.invisible && crate::lighting::shows_highlight(f.highlight);
                 let own = lap::Face { surface: cell.surface, uv: &cell.uv, page: &cell.page, outline: outline.as_ref(), highlighted };
                 let mut reaching = edges.reach(own, seam);
-                let laps = lap::Laps::of(seam, highlighted);
+                let laps = lap::Laps::of(seam, highlighted, &reaching);
                 let at = ids.get(index).copied().flatten().filter(|_| !budget.patches.spent());
                 let strips = at.and_then(|at| edges.strips(at, laps[0]));
-                let patched = at.filter(|_| strips.is_some_and(|strips| pieces.iter().any(|p| strips.take(p, &mut budget.patches))));
+                let patched = at.filter(|_| strips.is_some_and(|strips| budget.takes_patch(&strips, pieces)));
                 let patches = patched.and_then(|at| {
                     let clear = !pieces.iter().all(takes_lap);
-                    let [alone, under] = &reaching;
-                    let laps = [Some(laps[0].with_reach(alone)), clear.then(|| laps[1].with_reach(under))];
+                    let laps = [Some(laps[0]), clear.then_some(laps[1])];
                     edges.patches(at, None, laps, &mut budget.patches)
                 });
                 for (reach, patch) in reaching.iter_mut().zip(patches.into_iter().flatten()) {
@@ -638,6 +643,7 @@ pub fn flat_center(surface: &SolidSurface) -> Point {
     }
 }
 
+/// The box around the points, or `None` without any.
 pub(super) fn box_of(points: &[Point]) -> Option<Rect> {
     points.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b))
 }
@@ -645,14 +651,11 @@ pub(super) fn box_of(points: &[Point]) -> Option<Rect> {
 /// A map from a region of a flat surface onto the page.
 #[derive(Clone)]
 pub(super) enum Mapper {
+    /// The affine map from the unrolled surface to the page.
     Affine(Affine),
     /// The projective map that takes the rectangle with corner `origin` and size `size` onto a
     /// quadrilateral: `rows` are its coefficients on the unit square.
-    Quad {
-        origin: Point,
-        size: (f64, f64),
-        rows: [f64; 8],
-    },
+    Quad { origin: Point, size: (f64, f64), rows: [f64; 8] },
 }
 
 impl Mapper {

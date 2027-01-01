@@ -869,7 +869,7 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
 
 /// The pieces of a face that was cut keep the lines of the cuts: each up to the curved outline of the
 /// face, with the part that the wall covers and the edge at each end of it, which is one of the face
-/// where the wall goes on past it. A piece that is cut again keeps both lines.
+/// where the wall goes on past it. A piece keeps both lines where they are both near it.
 #[test]
 fn the_pieces_of_a_cut_face_keep_the_lines_of_the_cuts() {
     let r = std::f64::consts::FRAC_1_SQRT_2;
@@ -915,10 +915,56 @@ fn the_pieces_of_a_cut_face_keep_the_lines_of_the_cuts() {
     // A second wall at z = 4 cuts the nearer piece again at x = 12.
     let second = side_face(Rect::new(9.0, 0.0, 19.0, 10.0), flat, 4.0);
     let (first, again) = ([8, -4, 0, 10, 10], [12, -4, 0, 10, 10]);
-    assert_eq!(
-        pieces(&[wall, second], through(-4.0, 10.0)).iter().map(lines).collect::<Vec<_>>(),
-        [vec![first, again], vec![first], vec![first, again]]
-    );
+    assert_eq!(pieces(&[wall, second], through(-4.0, 10.0)).iter().map(lines).collect::<Vec<_>>(), [vec![again], vec![first], vec![first, again]]);
+}
+
+/// Of 40 cuts 5 apart, each piece keeps the two beside it. Of 40 that are all near, it keeps one more
+/// than the art on it goes around.
+#[test]
+fn pieces_keep_only_a_bounded_number_of_nearby_cuts() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    for (spacing, limit) in [(5.0, 2), (0.02, MAX_FACE_CUTS + 1)] {
+        let walls: Vec<_> = (1..=40)
+            .map(|k| {
+                let x = spacing * f64::from(k);
+                side_face(Rect::new(x - 0.01, 0.0, x + 0.01, 10.0), [0.0, 0.0, 1.0], x)
+            })
+            .collect();
+        let mut pieces = vec![side_face(Rect::new(0.0, -2.0, 210.0, 12.0), [-r, 0.0, r], 0.0)];
+        cut_through(&walls, &mut pieces, &mut 40, &mut 0);
+        assert_eq!(pieces.len(), 41);
+        assert_eq!(pieces.iter().map(|piece| piece.cuts.len()).max(), Some(limit));
+    }
+}
+
+/// A wall with a curved outline covers a cut from where the line goes into that outline to where it comes
+/// out, with the tangents there across it, or to the end of the face inside it. Of a line beside the
+/// outline it covers a point. Which faces are cut depends on the polygon of the wall.
+#[test]
+fn the_cut_of_a_wall_with_a_curved_outline_uses_its_crossings() {
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let mut wall = side_face(Rect::new(3.0, 0.0, 13.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    // At x = 8 the outline goes from y = -0.4 to y = 9.6.
+    wall.outline = Some(PathData::from_bezpath(&BezPath::from_svg("M3 0Q8 -0.8 13 0V10Q8 9.2 3 10Z").unwrap()));
+    let pieces = |top: f64, bottom: f64| {
+        let mut pieces = vec![side_face(Rect::new(5.0, top, 15.0, bottom), [-r, 0.0, r], -8.0 * r)];
+        cut_through(std::slice::from_ref(&wall), &mut pieces, &mut 1, &mut 0);
+        pieces
+    };
+    for (top, bottom, covered) in [(-2.0, 12.0, [-0.4, 9.6]), (2.0, 12.0, [2.0, 9.6]), (9.7, 12.0, [10.85, 10.85])] {
+        let pieces = pieces(top, bottom);
+        assert_eq!(pieces.len(), 2, "a face from {top} to {bottom}");
+        for piece in pieces {
+            let [cut] = piece.cuts.as_slice() else { panic!("{} cuts", piece.cuts.len()) };
+            let down = if cut.line[0].y < cut.line[1].y { [0, 1] } else { [1, 0] };
+            for (end, y) in down.into_iter().zip(covered) {
+                let [a, b] = cut.ends[end];
+                assert!(cut.wall[end].distance(Point::new(8.0, y)) < 1e-9, "{cut:?}");
+                assert!((a.y - y).abs() < 1e-9 && (b.y - y).abs() < 1e-9 && a.distance(b) > 0.5, "{cut:?}");
+            }
+        }
+    }
+    assert_eq!(pieces(-0.6, -0.1).len(), 1, "a face beside the polygon");
 }
 
 /// A small polygon far from the origin keeps its area and centroid.

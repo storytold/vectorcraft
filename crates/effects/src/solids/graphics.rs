@@ -382,6 +382,8 @@ fn placed_anchors(art: &Node) -> usize {
 /// uncached reads without capacity.
 pub struct SymbolArt<'a> {
     doc: Option<&'a Document>,
+    /// The bytes of the tints on the surfaces of the object drawn so far ([`lap::PatchWork::paints`]).
+    tint_bytes: usize,
     /// Work charged by successful and failed reads, capped at [`MAX_WORK`].
     work: usize,
     read: HashMap<&'a str, Result<Arc<Vec<Piece>>, String>>,
@@ -397,7 +399,7 @@ impl<'a> SymbolArt<'a> {
     /// Start an evaluation with the document that supplies its symbols, if available.
     pub fn new(doc: Option<&'a Document>) -> Self {
         let boxes = doc.map(|d| d.symbol_boxes().quick());
-        Self { doc, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
+        Self { doc, tint_bytes: 0, work: 0, read: HashMap::new(), boxes, measured: HashSet::new(), inline_bounds: doc.map(Document::inline_bounds) }
     }
 
     /// The document used to resolve the effect's graphics.
@@ -1154,7 +1156,7 @@ pub(crate) trait SurfaceFace {
     /// its curved outline, when its edges along an end are curved, or the outline of a piece cut
     /// from a larger face.
     fn curved(&self) -> Option<Cow<'_, PathData>>;
-    /// The lines that the face this is a piece of was cut along ([`Facet::cuts`]).
+    /// The cuts near this piece ([`Facet::cuts`]).
     fn cuts(&self) -> &[FacetCut] {
         &[]
     }
@@ -1480,9 +1482,24 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
     shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
     copies: &mut usize,
 ) -> Option<Vec<Vec<Arc<Node>>>> {
+    let mut spent = Spent { patches: lap::PatchWork::with_paints(symbols.tint_bytes), ..Spent::default() };
+    let out = draw_surface_parts(symbols, id, (graphics, face), faces, shade, copies, &mut spent);
+    symbols.tint_bytes = spent.patches.paints();
+    out
+}
+
+/// The [`surface_parts`], with what they take and the tints on them counted in `spent`.
+fn draw_surface_parts<F: SurfaceFace>(
+    symbols: &mut SymbolArt<'_>,
+    id: NodeId,
+    (graphics, face): (&[MappedGraphic], PlanarFace),
+    faces: &[F],
+    shade: &dyn Fn(&F, vectorcraft_doc::color::Color) -> Paint,
+    copies: &mut usize,
+    spent: &mut Spent,
+) -> Option<Vec<Vec<Arc<Node>>>> {
     let mut out: Vec<Vec<Arc<Node>>> = vec![vec![]; faces.len()];
     let Some(mut listed) = Listed::new(unrolled(symbols, graphics, face)?) else { return Some(out) };
-    let mut spent = Spent::default();
     let copied = *copies;
     let clear = !listed.pieces.iter().all(takes_lap);
     let (edges, ids) = surface_edges(faces, listed.pieces.iter().any(takes_lap));
@@ -1492,7 +1509,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
         // How far an opaque part reaches, and one under clear art.
         let highlighted = crate::lighting::shows_highlight(face.highlight());
         let reaching = edges.reach(lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: curved.as_deref(), highlighted }, face.seam());
-        let laps = lap::Laps::of(face.seam(), highlighted);
+        let laps = lap::Laps::of(face.seam(), highlighted, &reaching);
         let at = at.filter(|_| !spent.patches.spent());
         let strips = at.and_then(|at| edges.strips(at, laps[0].with_diagonal(reaching[0].diagonal)));
         let patched = at.filter(|_| strips.is_some_and(|strips| listed.take_patch(&strips, &mut spent.patches)));
@@ -1533,8 +1550,8 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             let Some(reach) = windows.iter().flatten().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { continue };
             let patches = patched.and_then(|at| {
                 let [alone, under] = &reaching;
-                let alone = laps[0].with_reach(alone).with_diagonal(past(alone.diagonal));
-                let under = laps[1].with_reach(under).with_diagonal(past(under.diagonal));
+                let alone = laps[0].with_diagonal(past(alone.diagonal));
+                let under = laps[1].with_diagonal(past(under.diagonal));
                 edges.patches(at, Some(number), [Some(alone), clear.then_some(under)], &mut spent.patches)
             });
             let on_patches = || patches.iter().flatten().flatten();
@@ -1584,7 +1601,7 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
                 let reaches = level.and_then(|l| reaching.get(l)).map_or(0.0, |reach| reach.most().max(past(reach.diagonal)));
                 let (shown, reaches) = match on_patch.next().flatten() {
                     Some(shown) => (shown, reaches.max(laps[0].own)),
-                    None => (lap::Shown::from(cuts.part(piece, level, &mut spent)?), reaches),
+                    None => (lap::Shown::from(cuts.part(piece, level, spent)?), reaches),
                 };
                 spent.draw(shown.own)?;
                 if shown.is_empty() {

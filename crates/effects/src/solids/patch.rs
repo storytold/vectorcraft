@@ -4,10 +4,11 @@
 //! [`Edges::reach`] moves the map of a face out past its edges, so that its art covers the strip that
 //! its seam stroke takes from the faces beside it. A [`Patch`] holds the face and the faces beside it
 //! as far as the lap goes, and the art on each of them goes through its own map. Past the outline of
-//! those faces it is placed as on the face itself. A patch is used where the next face is seen at
-//! another scale, where the face's map would put the art of the strip off its place, and around a face
-//! that was cut where it passes through another one.
+//! those faces it is placed as on the face itself. A patch is used where the face's map would put the art
+//! of the strip off its place, because the next face is seen at another scale or is laid out elsewhere on
+//! the surface, and around a face that was cut where it passes through another one.
 
+use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,30 +18,34 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes}
 use vectorcraft_doc::color::Paint;
 use vectorcraft_three_d::FacetCut;
 
-use super::super::map_art::{Mapper, box_of, clip_convex};
+use super::super::map_art::{Mapper, beyond, box_of, clip_convex};
 use super::super::{MAX_SURFACE_CUTS, MAX_SURFACE_POINTS, SURFACE_TOLERANCE, Unrolled, anchors, takes_lap, worked};
 use super::{
-    Beside, Corner, Cuts, EDGE_TOLERANCE, Edge, Edges, Face, MAX_FACES_PER_SIDE, Reach, SURFACE_LAP, UNDER_LAP, WHOLE, beside, bridged, clip_side,
-    convex, corner, edge_key, inside, joined, normalized, points_in, spans_within, turn,
+    Beside, Corner, Cuts, EDGE_TOLERANCE, Edge, Edges, Face, Reach, SURFACE_LAP, UNDER_LAP, WHOLE, beside, bridged, clip_side, convex, corner,
+    edge_key, ends_of, inside, joined, normalized, points_in, turn,
 };
 use crate::revolve::{MAX_PAINT_COPIES, paint_bytes};
+use crate::solids::{MAX_FACE_CUTS, passes, rects_overlap};
 
 /// The least area of a part of a face that takes art, in square points.
 const LEAST_AREA: f64 = 1e-9;
 
+/// The least overlap between tiles to cut away, in square points.
+const OVERLAP_AREA: f64 = 1e-4;
+
 /// How far the outline of a piece may run from the line it was cut along, in points.
-const CUT_TOLERANCE: f64 = 1e-3;
+pub(super) const CUT_TOLERANCE: f64 = 1e-3;
 
 /// How far the ends of an [`Edge`] may lie from the corners it was made from, in points.
-const CORNER_STEP: f64 = 2e-5;
+pub(super) const CORNER_STEP: f64 = 2e-5;
 
 /// The most parts of faces in one patch, the most faces looked at for it, and the most walls that it
 /// goes around.
 const MAX_TILES: usize = 128;
 const MAX_STEPS: usize = 256;
-const MAX_WALLS: usize = 16;
+const MAX_WALLS: usize = MAX_FACE_CUTS;
 
-/// The most parts of faces looked at for the patches of one object's surfaces, the most points that
+/// The most parts of faces looked at for the patches that share a [`PatchWork`], the most points that
 /// they cut, the most that they draw, and the most steps that their sweeps take.
 const MAX_PATCH_STEPS: usize = 500_000;
 const MAX_PATCH_CUTS: usize = MAX_SURFACE_CUTS / 4;
@@ -49,8 +54,8 @@ const MAX_PATCH_SWEEPS: usize = MAX_SURFACE_CUTS / 2;
 
 /// The most parts of one patch that take a copy of a gradient of their own ([`Tint`]).
 const MAX_TINTS: usize = 16;
-/// The allowance in bytes for tint paint copies, on top of [`MAX_PAINT_COPIES`].
-const MAX_PATCH_PAINTS: usize = MAX_PAINT_COPIES / 16;
+/// The allowance in bytes for the tints on all surfaces of one object, on top of [`MAX_PAINT_COPIES`].
+pub(in super::super) const MAX_PATCH_PAINTS: usize = MAX_PAINT_COPIES / 16;
 
 /// How far a patch goes, in points on the page.
 #[derive(Clone, Copy)]
@@ -63,19 +68,24 @@ pub(in super::super) struct Laps<'a> {
     diagonal: f64,
     /// Half the width of the face's seam stroke.
     seam: f64,
-    /// What the face covers with its edges moved out ([`Reach::page`]), which may go past the outline
-    /// of the faces there ([`Edges::past_outline`]).
-    page: &'a [Point],
+    /// The laps of the face's edges.
+    reach: &'a Reach,
 }
 
 impl<'a> Laps<'a> {
     /// The most that a face drawn with a seam stroke `seam` wide laps, for a part on its own and for
     /// one under art that is not opaque, as [`Edges::reach`] has them.
-    pub(in super::super) fn of(seam: f64, highlighted: bool) -> [Self; 2] {
+    pub(in super::super) fn of(seam: f64, highlighted: bool, [alone, under]: &'a [Reach; 2]) -> [Self; 2] {
         let half = seam / 2.0;
         let most = half + if highlighted { 0.0 } else { SURFACE_LAP };
         let between = if seam > 0.0 { half } else { UNDER_LAP };
-        [most, most.min(half.max(UNDER_LAP))].map(|own| Self { own, between: between.min(own), diagonal: 0.0, seam: half, page: &[] })
+        [(most, alone), (most.min(half.max(UNDER_LAP)), under)].map(|(own, reach)| Self {
+            own,
+            between: between.min(own),
+            diagonal: 0.0,
+            seam: half,
+            reach,
+        })
     }
 
     /// The same laps, with `diagonal` past the diagonal of the face.
@@ -83,15 +93,21 @@ impl<'a> Laps<'a> {
         Self { diagonal, ..self }
     }
 
-    /// The same laps, and as far past the outline of the faces as `reach` goes.
-    pub(in super::super) fn with_reach(self, reach: &'a Reach) -> Self {
-        Self { page: reach.page.as_deref().unwrap_or_default(), ..self }
+    /// The laps away from the edges of a face about as thick as `across`: at most half of that, with a
+    /// floor of half the seam, and at most as far as the face reaches past a shared curve.
+    fn middle(self, across: f64) -> Self {
+        let own = self.own.min((across / 2.0).max(self.seam));
+        let own = if self.reach.curves.is_empty() { own } else { own.min(self.reach.curved_most()) };
+        self.limited_to(own)
     }
 
-    /// The laps past a side of a face that goes on from there for twice `half`: at most `half`, and at
-    /// least as far as the seam stroke of the face goes.
-    fn on(self, half: f64) -> Self {
-        let own = self.own.min(half.max(self.seam));
+    /// The laps past `edge`, or `middle` past a line that is not an edge of the face.
+    fn at(self, edge: Option<Edge>, middle: Self) -> Self {
+        edge.and_then(|edge| self.reach.past_edge(edge)).map_or(middle, |own| self.limited_to(own))
+    }
+
+    /// The laps past a side past which the face reaches as far as `own` over its own surface.
+    fn limited_to(self, own: f64) -> Self {
         Self { own, between: self.between.min(own), diagonal: self.diagonal.min(own), ..self }
     }
 }
@@ -99,6 +115,7 @@ impl<'a> Laps<'a> {
 /// How the art on a part of a face is placed on the page.
 #[derive(Clone)]
 pub(in super::super) struct Place {
+    /// The map that places the shape on the page.
     pub(in super::super) map: Mapper,
     /// The map that places its gradients.
     pub(in super::super) paint: Affine,
@@ -110,21 +127,33 @@ pub(in super::super) struct Part {
     pub(in super::super) number: usize,
     /// Its corners on the unrolled surface.
     pub(in super::super) uv: Vec<Point>,
+    /// The maps that place the shape and its gradients.
     pub(in super::super) place: Place,
 }
 
-/// What the patches of one object's surfaces have taken, against limits of their own.
+/// What patches have taken, against limits of their own: the patches of one surface with graphics, or
+/// those of all surfaces with mapped art of an object with a Classic effect.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in super::super) struct PatchWork {
     steps: usize,
     cuts: usize,
     points: usize,
     sweeps: usize,
-    /// The bytes used by tints under [`MAX_PATCH_PAINTS`].
+    /// The bytes of the tints on all surfaces of the object ([`MAX_PATCH_PAINTS`]).
     paints: usize,
 }
 
 impl PatchWork {
+    /// None taken yet but `paints`, the bytes of the tints on the object's other surfaces.
+    pub(in super::super) fn with_paints(paints: usize) -> Self {
+        Self { paints, ..Self::default() }
+    }
+
+    /// The bytes of the object's tints so far.
+    pub(in super::super) fn paints(&self) -> usize {
+        self.paints
+    }
+
     /// Is there none left for another patch?
     pub(in super::super) fn spent(&self) -> bool {
         self.steps > MAX_PATCH_STEPS || self.cuts > MAX_PATCH_CUTS || self.points > MAX_PATCH_POINTS
@@ -226,7 +255,9 @@ struct Wall {
 }
 
 impl Wall {
+    /// The wall of `cut`. `None` when it covers no part of the line.
     fn new(cut: &FacetCut) -> Option<Self> {
+        Limit::along(cut.wall)?;
         let [from, to] = cut.line;
         let [first, second] = cut.ends;
         // The wall lies between each of its ends and the other end of the line.
@@ -386,9 +417,9 @@ impl Region {
         if inward > 0.0 { -normal } else { normal }
     }
 
-    /// What a tile on all of it is cut from, with the art placed as `place` says or as on the region.
-    fn area<'a>(&'a self, place: Option<&'a Place>) -> Area<'a> {
-        Area { page: &self.page, rim: self.rim.as_ref(), place: place.unwrap_or(&self.place) }
+    /// The area and placement of the region on the page.
+    fn area(&self) -> Area<'_> {
+        Area { page: &self.page, rim: self.rim.as_ref(), place: &self.place }
     }
 
     /// Does this region's map put art `reach` past the chord farther than [`SURFACE_TOLERANCE`]
@@ -422,7 +453,7 @@ pub(super) struct Mapped {
     /// The range of its edges in `Edges::boundary`.
     pub(super) boundary: Range<usize>,
     /// About how thick it is on the page ([`Beside::across`]).
-    across: f64,
+    pub(super) across: f64,
     /// What it covers on the page, as in [`Region::page`].
     page: Vec<Point>,
     /// The ends of the line between its two parts.
@@ -433,12 +464,14 @@ pub(super) struct Mapped {
     /// those, as edges, where it may have another piece beside it.
     walls: Vec<Wall>,
     joins: Vec<Edge>,
+    /// Is this a piece of a face with cuts?
+    cut: bool,
 }
 
 impl Mapped {
     /// A face of `surface` with the edges `boundary`, about as thick as `across`, without maps.
     pub(super) fn new(surface: usize, boundary: Range<usize>, across: f64) -> Self {
-        Self { surface, boundary, across, page: vec![], diagonal: None, regions: vec![], walls: vec![], joins: vec![] }
+        Self { surface, boundary, across, page: vec![], diagonal: None, regions: vec![], walls: vec![], joins: vec![], cut: false }
     }
 
     /// Take the maps of `parts`, the parts of `face`.
@@ -456,11 +489,20 @@ impl Mapped {
         }
         self.diagonal = face.page.first().copied().zip(face.page.get(2).copied()).filter(|_| parts.len() > 1);
         self.regions = parts.into_iter().filter_map(|part| self.region(part, rim.as_ref())).collect();
+        if self.diagonal.is_some()
+            && let [region] = self.regions.as_mut_slice()
+        {
+            self.diagonal = None;
+            region.page.clone_from(&self.page);
+        }
     }
 
-    /// The region of the face that `part` maps.
+    /// The region of the face that `part` maps. `None` for one without an area on the page.
     fn region(&self, Part { number, uv, place }: Part, rim: Option<&Arc<PathData>>) -> Option<Region> {
         let corners: Vec<Point> = uv.iter().map(|p| place.map.at(*p)).collect();
+        if !has_area(&corners) {
+            return None;
+        }
         let page = match self.diagonal {
             Some((a, b)) => {
                 let off = |p: &Point| (b - a).cross(*p - a).abs();
@@ -492,18 +534,20 @@ fn hull(outline: &PathData) -> Vec<Point> {
 pub(in super::super) struct Strips {
     /// A box on the unrolled surface that holds the face and the strips.
     pub(in super::super) area: Rect,
-    /// Is the face, or one beside it, a piece of a face that was cut?
-    cut: bool,
+    /// Does all art on the area take a [`Patch`]? It does where the face or one beside it is a piece of
+    /// a face that was cut, and where one beside it is laid out elsewhere on the surface.
+    all: bool,
 }
 
 impl Strips {
-    /// Does opaque art meeting the area need a [`Patch`]? It does beside a cut, when it has a
-    /// [`placed_gradient`], or when an edge runs through the area. Return `false` past the work limits.
+    /// Does `piece` take a [`Patch`]? Opaque art on the area does where all of it does, when it has a
+    /// [`placed_gradient`], and when one of its edges runs through the area. Past the limits of `work` no
+    /// piece does.
     pub(in super::super) fn take(&self, piece: &Unrolled, work: &mut PatchWork) -> bool {
         takes_lap(piece)
             && piece.bounds.overlaps(self.area)
             && !work.spent()
-            && (self.cut || placed_gradient(&piece.paint) || runs_through(piece, self.area, work))
+            && (self.all || placed_gradient(&piece.paint) || runs_through(piece, self.area, work))
     }
 }
 
@@ -544,11 +588,6 @@ impl Walk {
     }
 }
 
-/// The two ends of `edge` on the page.
-fn ends_of(edge: Edge) -> [Point; 2] {
-    [edge.0, edge.1].map(|(x, y)| Point::new(x as f64 / 1e5, y as f64 / 1e5))
-}
-
 /// The part of the edge between `own` and `next` that they share, from its first point to its last.
 fn shared(edge: Edge, own: &Beside, next: &Beside) -> [Point; 2] {
     let both = own.spans.iter().flat_map(|a| next.spans.iter().map(move |b| [a[0].max(b[0]), a[1].min(b[1])]));
@@ -558,81 +597,79 @@ fn shared(edge: Edge, own: &Beside, next: &Beside) -> [Point; 2] {
 }
 
 impl Edges {
-    /// Add `face` with the maps of its `parts`, and with `cuts`, those of the face that it is a piece of
-    /// ([`vectorcraft_three_d::Facet::cuts`]). Returns the index of the face, for [`Self::patches`].
+    /// Add a face and its cuts, with maps only when the cuts fit [`MAX_WALLS`].
+    /// Return the face's index for [`Self::patches`].
     pub(in super::super) fn add_mapped(&mut self, face: Face<'_>, parts: Vec<Part>, cuts: &[FacetCut]) -> usize {
         let id = self.faces.len();
         self.add(face);
         let past = cuts.iter().flat_map(|cut| [[cut.line[0], cut.wall[0]], [cut.wall[1], cut.line[1]]]);
         let joins = past.filter_map(|join| self.add_join(face, id, join)).collect();
         if let Some(added) = self.faces.get_mut(id) {
+            added.cut = !cuts.is_empty();
             added.walls = cuts.iter().filter_map(Wall::new).collect();
             added.joins = joins;
-            added.map(face, parts);
+            if cuts.len() <= MAX_WALLS {
+                added.map(face, parts);
+            }
         }
         id
     }
 
-    /// Add the part of a cut beside piece `id` from `from` to `to` as an edge, for the piece across it
-    /// to find. `None` for one without a length and when the outline of the piece does not follow it.
-    fn add_join(&mut self, piece: Face<'_>, id: usize, [from, to]: [Point; 2]) -> Option<Edge> {
-        let edge = edge_key(from, to).filter(|_| from.distance(to) > CORNER_STEP)?;
-        let (low, high) = if corner(from) == edge.0 { (from, to) } else { (to, from) };
-        let outline = piece.outline?;
-        let spans = spans_within(outline, (low, high), CUT_TOLERANCE);
-        let faces = self.edges.entry(edge).or_default();
-        if spans.is_empty() || faces.len() >= 2 * MAX_FACES_PER_SIDE {
-            return None;
-        }
-        let side: f64 = outline.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| (high - low).cross(a.p - low)).sum();
-        let uv = [edge.0, edge.1];
-        let across = self.faces.get(id).map_or(0.0, |face| face.across);
-        let (depth, half) = (across, across / 2.0);
-        faces.push(Beside { face: id, surface: piece.surface, side: side > 0.0, uv, spans, curve: None, across, depth, half, ends: [None; 2] });
-        Some(edge)
-    }
-
     /// The strips as far as `laps` go beside face `id`, and past the line between its two parts. `None`
-    /// where moving the edges of the face out puts all art within [`SURFACE_TOLERANCE`] of its place.
+    /// where moving the edges out puts the art within [`SURFACE_TOLERANCE`] of its place, unless the
+    /// face or a face beside it was cut, or a face beside it is laid out elsewhere: past a cut of the
+    /// unrolled surface, or past a face seen edge-on, which is not drawn.
     pub(in super::super) fn strips(&self, id: usize, laps: Laps<'_>) -> Option<Strips> {
         let face = self.faces.get(id).filter(|face| laps.own > 0.0 && !face.regions.is_empty())?;
-        let middle = laps.on(face.across / 2.0);
-        let mut cut = !face.walls.is_empty();
+        let middle = laps.middle(face.across);
+        let (mut cut, mut elsewhere) = (face.cut, None);
         // The second part of the face goes over the first one.
         let mut drifts = match (face.regions.as_slice(), face.diagonal) {
             ([first, second], Some((a, b))) => second.drifts(first, [a, b], middle.diagonal),
             _ => false,
         };
         let mut scale = face.regions.iter().map(|r| r.scale).fold(f64::INFINITY, f64::min);
-        let (mut most, mut extra) = (middle.own, 0.0f64);
+        let mut most = sides(&face.page).map(|[a, b]| laps.at(edge_key(a, b), middle).own).fold(middle.diagonal, f64::max);
+        let mut extra = 0.0f64;
         for &edge in self.boundary.get(face.boundary.clone())? {
             let Some((side, beyond)) = self.across(edge, id) else { continue };
-            let lap = laps.on(side.half).own;
+            let lap = laps.at(Some(edge), middle).own;
+            most = most.max(lap);
+            let own: Vec<(&Region, [Point; 2])> = face.regions.iter().filter_map(|r| Some((r, r.ends(edge)?))).collect();
             for next in beyond {
                 let Some(other) = self.faces.get(next.face) else { continue };
-                cut |= !other.walls.is_empty();
-                // Across an unrolled cut and between surfaces, the strip holds no art of the neighbor.
-                if other.surface != face.surface || side.uv != next.uv {
+                cut |= other.cut;
+                // Over another surface the art of the face goes on.
+                if other.surface != face.surface {
                     continue;
                 }
-                let own = face.regions.iter().filter_map(|r| Some((r, r.ends(edge)?)));
-                for (region, line) in own {
+                if side.uv != next.uv {
+                    elsewhere = other.regions.iter().map(|r| r.uv).chain(elsewhere).reduce(|a, b| a.union(b));
+                    scale = other.regions.iter().map(|r| r.scale).fold(scale, f64::min);
+                    continue;
+                }
+                let others: Vec<&Region> = other.regions.iter().filter(|r| r.ends(edge).is_some()).collect();
+                if own.is_empty() || others.is_empty() {
+                    // One of the two is seen edge-on there, and art may end anywhere on it.
+                    (scale, drifts) = (0.0, true);
+                }
+                for &(region, line) in &own {
                     let past = side.curve.as_ref().map_or(0.0, |curve| curve_reach(curve, line[0], region.outward(line)));
-                    for beside in other.regions.iter().filter(|r| r.ends(edge).is_some()) {
+                    extra = extra.max(past);
+                    for beside in &others {
                         scale = scale.min(beside.scale);
-                        (most, extra) = (most.max(lap), extra.max(past));
                         drifts |= region.drifts(beside, line, lap + past);
                     }
                 }
             }
         }
-        if !cut && !drifts {
+        if !cut && !drifts && elsewhere.is_none() {
             return None;
         }
         // The strips on the unrolled surface, with room for faces farther out that are narrower still.
         let reach = (4.0 * most + extra) / scale;
-        let uv = face.regions.iter().map(|r| r.uv).reduce(|a, b| a.union(b))?;
-        Some(Strips { area: uv.inflate(reach, reach), cut })
+        let uv = face.regions.iter().map(|r| r.uv).chain(elsewhere).reduce(|a, b| a.union(b))?;
+        Some(Strips { area: uv.inflate(reach, reach), all: cut || elsewhere.is_some() })
     }
 
     /// The patches of part `part` of face `id`, or of all of it, for each of `laps`: those of opaque art
@@ -660,8 +697,8 @@ impl Edges {
         // A patch of one part goes as far past the edges of the face as one of all of it, on the part's
         // side of the line between the two.
         let split = face.diagonal.and_then(|(a, b)| Limit::along([a, b]));
-        let middle = laps.on(face.across / 2.0);
-        let sides: Vec<Laps<'_>> = sides(&face.page).map(|side| self.half(id, side).map_or(middle, |half| laps.on(half))).collect();
+        let middle = laps.middle(face.across);
+        let sides: Vec<Laps<'_>> = sides(&face.page).map(|[a, b]| laps.at(edge_key(a, b), middle)).collect();
         let limits = |lap: fn(&Laps<'_>) -> f64| -> Vec<Limit> {
             let split = split.filter(|_| !rest.is_empty()).map(|line| Limit { by: middle.diagonal.min(lap(&middle)), ..line.beside(page) });
             around(&face.page, sides.iter().map(lap)).into_iter().chain(split).collect()
@@ -678,29 +715,28 @@ impl Edges {
         } else {
             [band(middle.own, work)?, band(middle.between, work)?]
         };
-        let (mut tiles, paint) = (vec![], first.place.paint);
-        own.iter().try_for_each(|region| lay(&mut tiles, region.area(None), TileReach { limits: &[], band: None, paint }, work))?;
-        tiles.iter_mut().for_each(|tile: &mut Tile| tile.own = true);
-        rest.iter().try_for_each(|region| lay(&mut tiles, region.area(None), TileReach { limits: &near, band: None, paint }, work))?;
-        let reaches = [(&near, &near_band), (&between, &between_band)].map(|(limits, band)| TileReach { limits, band: band.as_ref(), paint });
-        let walk = self.walk((id, page), reaches, &mut tiles, work)?;
-        for strip in self.past_outline(laps.page, &near, &walk, work)? {
+        let (mut areas, paint) = (vec![], first.place.paint);
+        for (regions, limits, own) in [(own.as_slice(), [].as_slice(), true), (rest.as_slice(), near.as_slice(), false)] {
+            for region in regions {
+                collect_area(&mut areas, region.area(), TileReach { limits, band: None }, (id, own), None)?;
+            }
+        }
+        let reaches = [(&near, &near_band), (&between, &between_band)].map(|(limits, band)| TileReach { limits, band: band.as_ref() });
+        let walk = self.walk((id, page), reaches, &mut areas, work)?;
+        let mut tiles = self.lay_areas(&areas, id, paint, work)?;
+        for strip in self.past_outline(laps.reach.page.as_deref().unwrap_or_default(), &near, &walk, work)? {
             for region in &own {
                 // On each side of the line between the two parts, the art is placed as on the part there.
                 let side = split.filter(|_| own.len() > 1).map(|line| line.beside(&region.page));
-                let reach = TileReach { limits: side.as_slice(), band: near_band.as_ref(), paint };
-                lay(&mut tiles, Area { page: &strip, rim: None, place: &region.place }, reach, work)?;
+                let reach = TileReach { limits: side.as_slice(), band: near_band.as_ref() };
+                let area = Area { page: &strip, rim: None, place: &region.place };
+                if let Some(part) = area.clipped(reach, (id, false), None) {
+                    part.lay(&mut tiles, &part.page, paint, work)?;
+                }
             }
         }
         let bounds = tiles.iter().map(|t| t.bounds).reduce(|a, b| a.union(b))?;
         Some(Patch { tiles, bounds })
-    }
-
-    /// Half of how far the face with index `id` goes on from `side` of its page ([`Beside::half`]).
-    /// `None` for a side that is no edge of it, such as one along a curve.
-    fn half(&self, id: usize, [a, b]: [Point; 2]) -> Option<f64> {
-        let (own, _) = self.across(edge_key(a, b)?, id)?;
-        Some(own.half)
     }
 
     /// Does this face share a curved edge with another face?
@@ -712,13 +748,20 @@ impl Edges {
             .any(|&edge| self.across(edge, id).is_some_and(|(own, mut beyond)| own.curve.is_some() && beyond.next().is_some()))
     }
 
-    /// Add what `near` leaves of the faces around face `id`, or around the part `page` of it, to `tiles`:
+    /// Add what `near` leaves of the faces around face `id`, or around the part `page` of it, to `areas`:
     /// from one to the next across the edges they share within it, and nothing behind the walls that
     /// they were cut at. What `between` leaves of other surfaces comes last, with the art placed as on
-    /// the face that the patch comes from there.
-    fn walk(&self, (id, page): (usize, &[Point]), [near, between]: [TileReach<'_>; 2], tiles: &mut Vec<Tile>, work: &mut PatchWork) -> Option<Walk> {
+    /// the face that the patch comes from there. `None` when one of the faces has no maps, and past the
+    /// limits of `work` and of one patch.
+    fn walk<'a>(
+        &'a self,
+        (id, page): (usize, &[Point]),
+        [near, between]: [TileReach<'a>; 2],
+        areas: &mut Vec<Covered<'a>>,
+        work: &mut PatchWork,
+    ) -> Option<Walk> {
         let surface = self.faces.get(id)?.surface;
-        // Each piece of a cut face has the walls of all its cuts, so the same one may come more than once.
+        // The pieces on both sides of a cut have its wall, so the same one may come more than once.
         let (mut walk, mut known): (Walk, HashSet<Option<Edge>>) = Default::default();
         let mut seen = HashSet::new();
         let mut steps: VecDeque<(usize, Option<Place>)> = VecDeque::from([(id, None)]);
@@ -745,7 +788,7 @@ impl Edges {
             let around = if place.is_some() { between } else { near };
             let mut parts = vec![around.limits.to_vec()];
             if at != id {
-                parts = cover(face, walk.before_walls(&face.page, around.limits, work)?, around, place.as_ref(), tiles, work)?;
+                parts = cover((at, face), walk.before_walls(&face.page, around.limits, work)?, around, place.as_ref(), areas)?;
             }
             for next in self.beyond(at, face).filter(|next| parts.iter().any(|limits| crosses(next.line, limits))) {
                 let Some(other) = self.faces.get(next.face) else { continue };
@@ -758,6 +801,34 @@ impl Edges {
             }
         }
         Some(walk)
+    }
+
+    /// The tiles of a patch of face `id` on `areas`. Where two of them cover the same part of the page, the
+    /// one on the face itself is kept, then one on its own surface, and of two faces of one kind the one
+    /// drawn last. `None` past the limits of `work` and of one patch, and where a map does not reach.
+    fn lay_areas(&self, areas: &[Covered<'_>], id: usize, paint: Affine, work: &mut PatchWork) -> Option<Vec<Tile>> {
+        let surface = self.faces.get(id)?.surface;
+        let mut order: Vec<_> = areas.iter().enumerate().collect();
+        order.sort_by_key(|(_, area)| {
+            let other = self.faces.get(area.face).is_some_and(|face| face.surface != surface);
+            (area.face != id, other, Reverse(area.face))
+        });
+        let (mut tiles, mut positions, mut ahead) = (vec![], vec![], vec![]);
+        for (index, area) in order {
+            if area.curved() {
+                area.lay(&mut tiles, &area.page, paint, work)?;
+            } else {
+                for part in area.visible(&ahead, work)? {
+                    area.lay(&mut tiles, &part, paint, work)?;
+                    ahead.push((box_of(&part)?, part));
+                }
+            }
+            positions.resize(tiles.len(), index);
+        }
+        // The tiles come in the order of the areas.
+        let mut placed: Vec<_> = positions.into_iter().zip(tiles).collect();
+        placed.sort_by_key(|(index, _)| *index);
+        Some(placed.into_iter().map(|(_, tile)| tile).collect())
     }
 
     /// The edges of `face`, the one with index `id`, that no other face lies across.
@@ -817,25 +888,22 @@ fn outline_band(outline: &PathData, lap: f64, work: &mut PatchWork) -> Option<Ar
     Some(Arc::new(PathData::from_bezpath(&band)))
 }
 
-/// The limits of a tile, the band that clips its outline, and the map that places the gradients of
-/// the face that the patch is drawn with.
+/// The limits of a tile and the band that clips its outline.
 #[derive(Clone, Copy)]
 struct TileReach<'a> {
     limits: &'a [Limit],
     band: Option<&'a Arc<PathData>>,
-    paint: Affine,
 }
 
-/// Add each of `parts` of `face` to `tiles`, as far as the band of `reach`, with the art placed as
-/// `place` says or as on the face. Return the parts that hold some art, or `None` if one cannot be
-/// added.
-fn cover(
-    face: &Mapped,
+/// Add each of `parts` of `face`, the one with index `id`, to `areas`, as far as the band of `reach`, with
+/// the art placed as `place` says or as on the face. Return the parts that hold some art, or `None` when
+/// the face has no maps and past [`MAX_TILES`].
+fn cover<'a>(
+    (id, face): (usize, &'a Mapped),
     parts: Vec<Vec<Limit>>,
-    reach: TileReach<'_>,
+    reach: TileReach<'a>,
     place: Option<&Place>,
-    tiles: &mut Vec<Tile>,
-    work: &mut PatchWork,
+    areas: &mut Vec<Covered<'a>>,
 ) -> Option<Vec<Vec<Limit>>> {
     if face.page.is_empty() {
         return None;
@@ -850,7 +918,11 @@ fn cover(
     if face.regions.is_empty() {
         return None;
     }
-    parts.iter().try_for_each(|limits| face.regions.iter().try_for_each(|r| lay(tiles, r.area(place), TileReach { limits, ..reach }, work)))?;
+    for limits in &parts {
+        for region in &face.regions {
+            collect_area(areas, region.area(), TileReach { limits, ..reach }, (id, false), place)?;
+        }
+    }
     Some(parts)
 }
 
@@ -863,45 +935,118 @@ struct Area<'a> {
     place: &'a Place,
 }
 
-/// Add the part of `area` within `reach` to `tiles`. Return `None` when the map does not reach, a cut
-/// fails, or the work exceeds its limits.
-fn lay(tiles: &mut Vec<Tile>, area: Area<'_>, reach: TileReach<'_>, work: &mut PatchWork) -> Option<()> {
-    let page = within(area.page, reach.limits);
-    if page.len() < 3 || turn(&page) <= 2.0 * LEAST_AREA {
-        return Some(());
-    }
-    if tiles.len() >= MAX_TILES {
-        return None;
-    }
-    let place = area.place;
-    let unrolled = |page: &[Point]| {
-        let mut window = page.iter().map(|p| place.map.back(*p).filter(|q| place.map.holds(*q))).collect::<Option<Vec<Point>>>()?;
-        if turn(&window) < 0.0 {
-            window.reverse();
+impl<'a> Area<'a> {
+    /// The part inside the straight limits of the patch.
+    fn clipped(self, reach: TileReach<'_>, (face, own): (usize, bool), place: Option<&Place>) -> Option<Covered<'a>> {
+        let page = within(self.page, reach.limits);
+        if page.len() < 3 || turn(&page) <= 2.0 * LEAST_AREA {
+            return None;
         }
-        Some(window)
-    };
-    let window = unrolled(&page)?;
-    let bounds = box_of(&window)?;
-    let under = if window.iter().any(|q| apart(reach.paint * *q, place.paint * *q)) {
-        let half: Vec<Limit> = reach.limits.iter().map(|limit| Limit { by: limit.by / 2.0, ..*limit }).collect();
-        Some(unrolled(&within(&page, &half))?)
-    } else {
-        None
-    };
-    let rim = match (area.rim, reach.band) {
-        (Some(rim), Some(band)) => {
-            work.sweep(anchors(rim).saturating_add(anchors(band)))?;
-            let cut = inside(&rim.to_bezpath(), FillRule::NonZero, band)?;
-            if cut.elements().is_empty() {
-                return Some(());
-            }
-            Some(Arc::new(PathData::from_bezpath(&cut)))
+        Some(Covered {
+            face,
+            own,
+            bounds: box_of(&page)?,
+            page,
+            rim: self.rim,
+            band: reach.band.cloned(),
+            place: place.unwrap_or(self.place).clone(),
+            limits: reach.limits.to_vec(),
+        })
+    }
+}
+
+/// What a patch covers of one area: the part of it within the limits, convex on the page.
+struct Covered<'a> {
+    /// The index of the face that it is on.
+    face: usize,
+    /// As in [`Tile::own`].
+    own: bool,
+    page: Vec<Point>,
+    bounds: Rect,
+    /// The outline of the face and the band around that of the patch's face, where the art is cut to them.
+    rim: Option<&'a Arc<PathData>>,
+    band: Option<Arc<PathData>>,
+    place: Place,
+    limits: Vec<Limit>,
+}
+
+/// Add what `reach` leaves of `area`, on the face with the index and [`Tile::own`] in `face`, to `areas`,
+/// with the art placed as in `place` or as on the face. `None` past [`MAX_TILES`].
+fn collect_area<'a>(areas: &mut Vec<Covered<'a>>, area: Area<'a>, reach: TileReach<'_>, face: (usize, bool), place: Option<&Place>) -> Option<()> {
+    if let Some(part) = area.clipped(reach, face, place) {
+        if areas.len() >= MAX_TILES {
+            return None;
         }
-        (rim, band) => rim.or(band).cloned(),
-    };
-    tiles.push(Tile { own: false, window, bounds, place: place.clone(), under, rim });
+        areas.push(part);
+    }
     Some(())
+}
+
+impl Covered<'_> {
+    /// Is the art on it cut to a curve, within the polygon?
+    fn curved(&self) -> bool {
+        self.rim.is_some() || self.band.is_some()
+    }
+
+    /// The parts of it that lie over none of the polygons `ahead`, each with its box, by more than
+    /// [`OVERLAP_AREA`]. `None` past the limits of `work` and for more than [`MAX_TILES`] parts.
+    fn visible(&self, ahead: &[(Rect, Vec<Point>)], work: &mut PatchWork) -> Option<Vec<Vec<Point>>> {
+        let mut parts = vec![self.page.clone()];
+        for (bounds, other) in ahead.iter().filter(|(bounds, _)| rects_overlap(*bounds, self.bounds)) {
+            let mut next = vec![];
+            for part in parts {
+                if rects_overlap(box_of(&part)?, *bounds) && turn(&clip_convex(&part, other)) > 2.0 * OVERLAP_AREA {
+                    work.look(1)?;
+                    next.extend(outside(part, other));
+                } else {
+                    next.push(part);
+                }
+            }
+            if next.len() > MAX_TILES {
+                return None;
+            }
+            parts = next;
+        }
+        Some(parts)
+    }
+
+    /// Add a tile on the part `page` of it to `tiles`, in a patch whose own face places gradients by
+    /// `paint`. `None` for more than [`MAX_TILES`], where the map does not reach, and past the limits of
+    /// `work`.
+    fn lay(&self, tiles: &mut Vec<Tile>, page: &[Point], paint: Affine, work: &mut PatchWork) -> Option<()> {
+        if tiles.len() >= MAX_TILES {
+            return None;
+        }
+        let place = &self.place;
+        let unrolled = |page: &[Point]| {
+            let mut window = page.iter().map(|p| place.map.back(*p).filter(|q| place.map.holds(*q))).collect::<Option<Vec<Point>>>()?;
+            if turn(&window) < 0.0 {
+                window.reverse();
+            }
+            Some(window)
+        };
+        let window = unrolled(page)?;
+        let bounds = box_of(&window)?;
+        let under = if window.iter().any(|q| apart(paint * *q, place.paint * *q)) {
+            let half: Vec<Limit> = self.limits.iter().map(|limit| Limit { by: limit.by / 2.0, ..*limit }).collect();
+            Some(unrolled(&within(page, &half))?)
+        } else {
+            None
+        };
+        let rim = match (self.rim, self.band.as_ref()) {
+            (Some(rim), Some(band)) => {
+                work.sweep(anchors(rim).saturating_add(anchors(band)))?;
+                let cut = inside(&rim.to_bezpath(), FillRule::NonZero, band)?;
+                if cut.elements().is_empty() {
+                    return Some(());
+                }
+                Some(Arc::new(PathData::from_bezpath(&cut)))
+            }
+            (rim, band) => rim.or(band).cloned(),
+        };
+        tiles.push(Tile { own: self.own, window, bounds, place: place.clone(), under, rim });
+        Some(())
+    }
 }
 
 /// A part of a face in a patch.
@@ -945,41 +1090,66 @@ impl Tile {
 /// The part of `piece` within the windows of `tiles`, without tints. `None` past the limits of `work`
 /// and where a cut to an outline fails.
 fn drawn<'t>(tiles: impl IntoIterator<Item = (&'t Tile, &'t [Point])>, piece: &Unrolled, work: &mut PatchWork) -> Option<Shown> {
-    let (mut cuts, mut maps) = (vec![], vec![]);
-    let (mut trimmed, mut own) = (BezPath::new(), 0);
+    let (mut cuts, mut maps, mut own_tiles) = (vec![], vec![], vec![]);
+    let (mut trimmed, mut own, mut plain_own) = (BezPath::new(), 0, 0);
     for (tile, window) in tiles {
         let cut = Cuts { contours: tile.contours(piece, window, work)?, window, own: window };
         if cut.contours.is_empty() {
             continue;
         }
+        let points = points_in(std::slice::from_ref(&cut));
         if tile.own {
-            own += points_in(std::slice::from_ref(&cut));
+            own += points;
         }
-        let Some(rim) = tile.rim.as_deref() else {
+        if let Some(rim) = tile.rim.as_deref() {
+            let cut = [cut];
+            work.sweep(points.saturating_add(anchors(rim)))?;
+            let path = inside(&joined(&cut, &|_, p| tile.place.map.at(p)), piece.rule, rim)?;
+            let added = anchors(&PathData::from_bezpath(&path)).saturating_sub(points);
+            work.draw(added)?;
+            own += if tile.own { added } else { 0 };
+            trimmed.extend(path);
+        } else {
+            if tile.own {
+                plain_own += points;
+                own_tiles.push((tile, window));
+            }
             cuts.push(cut);
             maps.push(&tile.place.map);
-            continue;
-        };
-        let cut = [cut];
-        work.sweep(points_in(&cut).saturating_add(anchors(rim)))?;
-        trimmed.extend(inside(&joined(&cut, &|_, p| tile.place.map.at(p)), piece.rule, rim)?.iter());
+        }
     }
-    let shown = |path: &BezPath, rule: FillRule| path.is_finite().then(|| Shown { own, ..Shown::from((PathData::from_bezpath(path), rule)) });
     let plain = joined(&cuts, &|k, p| maps.get(k).map_or(p, |map| map.at(p)));
-    if trimmed.elements().is_empty() && !cuts.iter().any(|cut| bridged(&cut.contours, cut.window, piece.rule)) {
-        return shown(&plain, piece.rule);
-    }
-    // The contours cut to an outline all wind one way, and so do the others once they are swept.
-    if !plain.elements().is_empty() {
-        work.sweep(points_in(&cuts))?;
-        trimmed.extend(normalized(&plain, piece.rule)?.iter());
-    }
-    shown(&trimmed, FillRule::NonZero)
+    let (path, rule) = if trimmed.elements().is_empty() && !cuts.iter().any(|cut| bridged(&cut.contours, cut.window, piece.rule)) {
+        (plain, piece.rule)
+    } else {
+        if !plain.elements().is_empty() {
+            let points = points_in(&cuts);
+            work.sweep(points)?;
+            let swept = normalized(&plain, piece.rule)?;
+            let swept_path = PathData::from_bezpath(&swept);
+            work.draw(anchors(&swept_path).saturating_sub(points))?;
+            own += swept_own(&swept_path, &own_tiles).saturating_sub(plain_own);
+            trimmed.extend(swept);
+        }
+        (trimmed, FillRule::NonZero)
+    };
+    path.is_finite().then(|| Shown { own, ..Shown::from((PathData::from_bezpath(&path), rule)) })
+}
+
+/// How many anchors of the swept `path` lie in the windows of `tiles`.
+fn swept_own(path: &PathData, tiles: &[(&Tile, &[Point])]) -> usize {
+    path.subpaths
+        .iter()
+        .flat_map(|sp| &sp.anchors)
+        .filter(|a| tiles.iter().any(|(tile, window)| tile.place.map.back(a.p).is_some_and(|q| beyond(window, q, &|_, _| true) <= EDGE_TOLERANCE)))
+        .count()
 }
 
 /// The part of a piece on a face, on the page, and the rule to fill it under.
 pub(in super::super) struct Shown {
+    /// The shape on the page, before tints are drawn over it.
     pub(in super::super) path: PathData,
+    /// The fill rule of the shape.
     pub(in super::super) rule: FillRule,
     /// For a gradient, the parts to draw over it on faces seen at another scale.
     pub(in super::super) tints: Vec<Tint>,
@@ -1010,13 +1180,15 @@ impl From<(PathData, FillRule)> for Shown {
 
 /// The part of a piece with a gradient on one face, and the map that places the gradient there.
 pub(in super::super) struct Tint {
+    /// The shape of the tint on the page.
     pub(in super::super) path: PathData,
+    /// The fill rule of the tint.
     pub(in super::super) rule: FillRule,
+    /// The map that places the tint's gradient.
     pub(in super::super) map: Affine,
 }
 
-/// A face, or one of its two triangles, and the strips beside it that its opaque art covers. Its parts
-/// do not overlap.
+/// A face, or one of its two triangles, and the strips beside it that its opaque art covers.
 pub(in super::super) struct Patch {
     tiles: Vec<Tile>,
     bounds: Rect,
@@ -1055,7 +1227,7 @@ impl Patch {
         let tint = |tile: &Tile| {
             tile.under.as_ref()?;
             let Shown { path, rule, .. } = drawn([(tile, tile.window.as_slice())], piece, work).filter(|shown| !shown.is_empty())?;
-            work.copy(&piece.paint).then(|| Tint { path, rule, map: tile.place.paint })
+            work.copy(&piece.paint).then_some(Tint { path, rule, map: tile.place.paint })
         };
         self.tiles.iter().map(tint).collect()
     }
@@ -1069,15 +1241,21 @@ pub(in super::super) fn patched<'p>(
     pieces: impl Iterator<Item = (&'p Unrolled, Option<usize>)>,
     work: &mut PatchWork,
 ) -> Option<Vec<Option<Shown>>> {
-    pieces
+    let paints = work.paints;
+    let shown: Option<Vec<_>> = pieces
         .map(|(piece, level)| match level.and_then(|level| patches.get(level).copied().flatten()) {
             Some(patch) => patch.art(piece, work).map(Some),
             None => Some(None),
         })
-        .collect()
+        .collect();
+    if shown.is_none() {
+        work.paints = paints;
+    }
+    shown
 }
 
-/// Does an edge of `piece` run through `area` of the unrolled surface? No past the limits of `work`.
+/// Does an edge of `piece` run through `area` of the unrolled surface? Past the limits of `work` the
+/// answer is no.
 fn runs_through(piece: &Unrolled, area: Rect, work: &mut PatchWork) -> bool {
     if work.cut(piece.boxes.len()).is_none() {
         return false;
@@ -1085,13 +1263,6 @@ fn runs_through(piece: &Unrolled, area: Rect, work: &mut PatchWork) -> bool {
     piece.polygons.iter().zip(&piece.boxes).filter(|(_, bounds)| bounds.overlaps(area)).any(|(polygon, _)| {
         work.cut(polygon.len()).is_some() && polygon.iter().zip(polygon.iter().cycle().skip(1)).any(|(a, b)| passes(*a, *b, area))
     })
-}
-
-/// Does the line from `a` to `b` pass through `area`?
-fn passes(a: Point, b: Point, area: Rect) -> bool {
-    let d = b - a;
-    let sides = [(area.x0, area.y0), (area.x1, area.y0), (area.x1, area.y1), (area.x0, area.y1)].map(|c| d.cross(Point::from(c) - a));
-    Rect::from_points(a, b).overlaps(area) && !sides.iter().all(|s| *s > 0.0) && !sides.iter().all(|s| *s < 0.0)
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use std::ops::Deref;
+
 use craft_geom::CubicBez;
 use craft_geom::Shape;
 use craft_geom::kurbo::{Line, ParamCurve, ParamCurveDeriv, ParamCurveNearest};
@@ -19,14 +21,65 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
+/// Mapped faces and the geometry used to measure their reaches.
+#[derive(Default)]
+struct TestEdges {
+    edges: Edges,
+    inputs: Vec<TestFace>,
+}
+
+struct TestFace {
+    surface: usize,
+    uv: Vec<Point>,
+    page: Vec<Point>,
+    outline: Option<PathData>,
+}
+
+impl Deref for TestEdges {
+    type Target = Edges;
+
+    fn deref(&self) -> &Edges {
+        &self.edges
+    }
+}
+
+impl TestEdges {
+    fn remember(&mut self, face: Face<'_>) {
+        self.inputs.push(TestFace { surface: face.surface, uv: face.uv.to_vec(), page: face.page.to_vec(), outline: face.outline.cloned() });
+    }
+
+    fn add(&mut self, face: Face<'_>) {
+        self.remember(face);
+        self.edges.add(face);
+    }
+
+    fn add_mapped(&mut self, face: Face<'_>, parts: Vec<Part>, cuts: &[FacetCut]) -> usize {
+        self.remember(face);
+        self.edges.add_mapped(face, parts, cuts)
+    }
+
+    fn reaches(&self, id: usize, seam: f64, highlighted: bool) -> [Reach; 2] {
+        let TestFace { surface, uv, page, outline } = &self.inputs[id];
+        self.reach(Face { surface: *surface, uv, page, outline: outline.as_ref(), highlighted }, seam)
+    }
+
+    fn patch_at(&self, id: usize, part: Option<usize>, work: &mut PatchWork) -> Option<Patch> {
+        self.patch(id, part, laps(&self.reaches(id, SEAM, false)), work)
+    }
+
+    fn strips_at(&self, id: usize) -> Option<Strips> {
+        self.strips(id, laps(&self.reaches(id, SEAM, false)))
+    }
+}
+
 /// Add the face of `surface` with corners `page`, laid out at `uv`, with a map for each of its two
 /// triangles.
-fn add(edges: &mut Edges, surface: usize, at: (&[Point], &[Point]), outline: Option<&PathData>) -> usize {
+fn add(edges: &mut TestEdges, surface: usize, at: (&[Point], &[Point]), outline: Option<&PathData>) -> usize {
     add_piece(edges, surface, at, outline, &[])
 }
 
 /// The same for the piece within `outline` of a face with those corners that was cut along `cuts`.
-fn add_piece(edges: &mut Edges, surface: usize, (uv, page): (&[Point], &[Point]), outline: Option<&PathData>, cuts: &[FacetCut]) -> usize {
+fn add_piece(edges: &mut TestEdges, surface: usize, (uv, page): (&[Point], &[Point]), outline: Option<&PathData>, cuts: &[FacetCut]) -> usize {
     let parts = [[0, 1, 2], [0, 2, 3]].into_iter().enumerate().map(|(number, corners)| {
         let [from, to] = [uv, page].map(|of| corners.map(|k: usize| of[k]));
         let map = triangle_map(&from, &to).unwrap();
@@ -36,8 +89,8 @@ fn add_piece(edges: &mut Edges, surface: usize, (uv, page): (&[Point], &[Point])
 }
 
 /// Faces of the surfaces given, each over one box of its unrolled surface and one of the page.
-fn edges_of(faces: &[(usize, Rect, Rect)]) -> Edges {
-    let mut edges = Edges::default();
+fn edges_of(faces: &[(usize, Rect, Rect)]) -> TestEdges {
+    let mut edges = TestEdges::default();
     for (surface, uv, page) in faces {
         add(&mut edges, *surface, (&corners(*uv), &corners(*page)), None);
     }
@@ -47,7 +100,7 @@ fn edges_of(faces: &[(usize, Rect, Rect)]) -> Edges {
 const LEFT: Rect = Rect::new(0.0, 0.0, 10.0, 10.0);
 
 /// [`LEFT`] and to its right a face of `surface`, 2 wide on the page and `width` on its surface.
-fn pair(surface: usize, width: f64) -> Edges {
+fn pair(surface: usize, width: f64) -> TestEdges {
     edges_of(&[(0, LEFT, LEFT), (surface, Rect::new(10.0, 0.0, 10.0 + width, 10.0), Rect::new(10.0, 0.0, 12.0, 10.0))])
 }
 
@@ -64,12 +117,12 @@ fn plate(r: Rect) -> Unrolled {
 }
 
 /// The laps of opaque art on its own, half a point past the diagonal of its face.
-fn laps() -> Laps<'static> {
-    Laps::of(SEAM, false)[0].with_diagonal(SURFACE_LAP)
+fn laps(reaching: &[Reach; 2]) -> Laps<'_> {
+    Laps::of(SEAM, false, reaching)[0].with_diagonal(SURFACE_LAP)
 }
 
-fn patch_of(edges: &Edges, id: usize, part: Option<usize>) -> Patch {
-    let [alone, under] = edges.patches(id, part, [Some(laps()), None], &mut PatchWork::default()).unwrap();
+fn patch_of(edges: &TestEdges, id: usize, part: Option<usize>) -> Patch {
+    let [alone, under] = edges.patches(id, part, [Some(laps(&edges.reaches(id, SEAM, false))), None], &mut PatchWork::default()).unwrap();
     assert!(under.is_none());
     alone.unwrap()
 }
@@ -122,7 +175,7 @@ fn a_patch_shows_what_the_faces_around_it_have() {
     };
     let faces = (0..9).map(|k| (k % 3, k / 3)).map(|(i, j)| [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)]);
     let faces: Vec<(Vec<Point>, Vec<Point>)> = faces.map(|face| face.into_iter().unzip()).collect();
-    let mut edges = Edges::default();
+    let mut edges = TestEdges::default();
     faces.iter().for_each(|(uv, page)| {
         add(&mut edges, 0, (uv, page), None);
     });
@@ -138,9 +191,10 @@ fn a_patch_shows_what_the_faces_around_it_have() {
     };
     for (id, part) in (0..9).flat_map(|id| [(id, None), (id, Some(0)), (id, Some(1))]) {
         let page = part.map_or_else(|| faces[id].1.clone(), |k| half(k, &faces[id].1));
-        // Past each side a patch goes half as far as the face does from there, but at least as far as
-        // its seam stroke. The triangles of a face reach less far over each other.
-        let past = sides(&faces[id].1).map(|side| LAP.min(edges.half(id, side).unwrap().max(SEAM / 2.0)));
+        // Past each side a patch goes as far as the face reaches there, and past one at the outline of
+        // the mesh as far as the seam stroke. The triangles of a face reach less far over each other.
+        let reaching = edges.reaches(id, SEAM, false);
+        let past = sides(&faces[id].1).map(|[a, b]| reaching[0].past_edge(edge_key(a, b).unwrap()).unwrap());
         let (least, most) = past.fold((if part.is_some() { SURFACE_LAP } else { LAP }, 0.0f64), |(least, most), lap| (least.min(lap), most.max(lap)));
         let shown = part_on(&patch_of(&edges, id, part), &ring);
         let area = box_of(&page).unwrap().inflate(1.5, 1.5);
@@ -166,16 +220,28 @@ fn a_patch_goes_as_far_as_the_edges_of_the_face_move() {
         for (surface, width) in [0, 1].into_iter().flat_map(|surface| [10.0, 1.0, 0.3].map(|width| (surface, width))) {
             let left = Rect::new(10.0 - width, 0.0, 10.0, 10.0);
             let page = corners(left);
-            let face = Face { surface: 0, uv: &page, page: &page, outline: None, highlighted };
             let edges = edges_of(&[(0, left, left), (surface, right, right)]);
-            let half = edges.half(0, [page[1], page[2]]).unwrap();
-            for (reach, laps) in edges.reach(face, seam).iter().zip(Laps::of(seam, highlighted)) {
-                let (laps, moved) = (laps.on(half), reach.past[1].lap);
+            let reaching = edges.reaches(0, seam, highlighted);
+            for (reach, laps) in reaching.iter().zip(Laps::of(seam, highlighted, &reaching)) {
+                let edge = edge_key(page[1], page[2]);
+                let (laps, moved) = (laps.at(edge, laps.middle(width)), reach.past[1].lap);
                 let lap = if surface == 0 { laps.own } else { laps.between };
                 let case = format!("{width} wide, seam {seam}, highlight {highlighted}, surface {surface}");
                 assert!(moved > 0.0 && near(lap, moved), "{case}: {moved} or {lap}");
             }
         }
+    }
+    let thin = (0, Rect::new(10.0, 0.0, 20.0, 10.0), Rect::new(10.0, 0.0, 10.2, 10.0));
+    let beyond = (0, Rect::new(20.0, 0.0, 30.0, 10.0), Rect::new(10.2, 0.0, 20.2, 10.0));
+    let whole = plate(Rect::new(-2.0, -2.0, 32.0, 12.0));
+    for (neighbors, end) in [(&[thin, beyond][..], 10.375), (&[][..], 10.0)] {
+        let faces: Vec<_> = std::iter::once((0, LEFT, LEFT)).chain(neighbors.iter().copied()).collect();
+        let edges = edges_of(&faces);
+        let [reach, _] = edges.reaches(0, SEAM, false);
+        let moved = box_of(&reach.page.unwrap()).unwrap();
+        let shown = part_on(&patch_of(&edges, 0, None), &whole).0.bounding_box();
+        assert!(near(moved.x1, end) && near(shown.x1, end), "{moved:?}, {shown:?}");
+        assert!(near(shown.y0, 0.0) && near(shown.y1, 10.0), "{shown:?}");
     }
 }
 
@@ -200,14 +266,19 @@ fn only_art_with_an_edge_beside_a_face_at_another_scale_takes_a_patch() {
     // it is 0.08 off.
     for (width, off) in [(2.0, false), (2.1, false), (2.2, true), (20.0, true)] {
         let edges = pair(0, width);
-        assert_eq!([0, 1].map(|id| edges.strips(id, laps()).is_some()), [off; 2], "2 on the page and {width} on the surface");
+        assert_eq!([0, 1].map(|id| edges.strips_at(id).is_some()), [off; 2], "2 on the page and {width} on the surface");
     }
-    // Another surface, and a part of this one laid out elsewhere, have art of their own past the edge.
-    let elsewhere = (0, Rect::new(-30.0, 0.0, -10.0, 10.0), Rect::new(10.0, 0.0, 12.0, 10.0));
-    for edges in [pair(1, 20.0), edges_of(&[(0, LEFT, LEFT), elsewhere])] {
-        assert!(edges.strips(0, laps()).is_none());
+    // Over another surface the art of the face goes on. Beside a part of this one that is laid out elsewhere,
+    // 2 on the page for 20 on the surface, all opaque art on the face, on that part and within the strip
+    // past it takes a patch.
+    assert!(pair(1, 20.0).strips_at(0).is_none());
+    let elsewhere = Rect::new(-30.0, 0.0, -10.0, 10.0);
+    let strips = edges_of(&[(0, LEFT, LEFT), (0, elsewhere, Rect::new(10.0, 0.0, 12.0, 10.0))]).strips_at(0).unwrap();
+    let (past, away) = (Rect::new(-50.0, 0.0, -40.0, 10.0), Rect::new(90.0, 0.0, 95.0, 10.0));
+    for (r, takes) in [(LEFT, true), (elsewhere, true), (past, true), (elsewhere.inflate(500.0, 500.0), true), (away, false)] {
+        assert_eq!(strips.take(&plate(r), &mut PatchWork::default()), takes, "{r:?}");
     }
-    let strips = pair(0, 20.0).strips(0, laps()).unwrap();
+    let strips = pair(0, 20.0).strips_at(0).unwrap();
     let area = strips.area;
     let takes = |piece: &Unrolled| strips.take(piece, &mut PatchWork::default());
     assert!(takes(&plate(Rect::new(2.0, 2.0, 12.0, 8.0))), "an end in the strip");
@@ -248,7 +319,7 @@ fn over_another_surface_the_art_goes_on_as_far_as_the_seam() {
 /// Three faces, one over the other, and to the right of them those at the outline of the solid: a row of
 /// triangles that show 30 of the surface on the 0.1 to 0.2 from x = 10 to the outline, which bends at
 /// y = 2.5, or one face with four corners beside each.
-fn beside_the_outline(triangles: bool) -> Edges {
+fn beside_the_outline(triangles: bool) -> TestEdges {
     let left = [0.0, -5.0, 5.0].map(|y| Rect::new(0.0, y, 10.0, y + 5.0));
     let mut edges = edges_of(&left.map(|r| (0, r, r)));
     if !triangles {
@@ -278,8 +349,8 @@ fn past_the_outline_a_patch_covers_what_the_face_with_its_edges_moved_out_does()
     let page = corners(Rect::new(0.0, 0.0, 10.0, 5.0));
     let turned: Vec<Point> = page.iter().rev().copied().collect();
     let patch = |edges: &Edges, page: &[Point], work: &mut PatchWork| {
-        let [reach, _] = edges.reach(Face { surface: 0, uv: page, page, outline: None, highlighted: false }, SEAM);
-        edges.patches(0, None, [Some(laps().with_reach(&reach)), None], work).and_then(|[patch, _]| patch)
+        let reaching = edges.reach(Face { surface: 0, uv: page, page, outline: None, highlighted: false }, SEAM);
+        edges.patches(0, None, [Some(laps(&reaching)), None], work).and_then(|[patch, _]| patch)
     };
     let shown = |edges: &Edges, page: &[Point], piece: &Unrolled| part_on(&patch(edges, page, &mut PatchWork::default()).unwrap(), piece);
     let whole = art(vec![corners(Rect::new(-50.0, -50.0, 90.0, 60.0))], FillRule::EvenOdd);
@@ -297,12 +368,16 @@ fn past_the_outline_a_patch_covers_what_the_face_with_its_edges_moved_out_does()
     assert_eq!(at, [true, false, false, true, false], "the end of the art");
     // Without the moved edges, and past a face with four corners, a patch ends at the outline.
     let fours = shown(&beside_the_outline(false), &page, &whole);
-    for (name, shown, end) in [("not moved", part_on(&patch_of(&edges, 0, None), &whole), 10.2), ("four corners", fours, 10.1)] {
+    let mut reaching = edges.reaches(0, SEAM, false);
+    reaching[0].page = None;
+    let without_outline = |work: &mut PatchWork| edges.patch(0, None, laps(&reaching), work);
+    let unmoved = part_on(&without_outline(&mut PatchWork::default()).unwrap(), &whole);
+    for (name, shown, end) in [("not moved", unmoved, 10.2), ("four corners", fours, 10.1)] {
         assert_eq!([-0.01, 0.01].map(|x| covers(&shown, (end + x, 2.5))), [true, false], "{name}");
     }
     // The parts past the outline take steps of their own.
     let (mut ends, mut goes_on) = (PatchWork::default(), PatchWork::default());
-    assert!(edges.patches(0, None, [Some(laps()), None], &mut ends).is_some() && patch(&edges, &page, &mut goes_on).is_some());
+    assert!(without_outline(&mut ends).is_some() && patch(&edges, &page, &mut goes_on).is_some());
     for (steps, fits) in [(ends.steps, false), (goes_on.steps, true)] {
         let mut work = PatchWork { steps: MAX_PATCH_STEPS - steps, ..PatchWork::default() };
         assert_eq!(patch(&edges, &page, &mut work).is_some(), fits, "room for {steps} steps");
@@ -344,9 +419,9 @@ fn a_patch_ends_at_the_curved_outline_of_the_next_face() {
 }
 
 /// Two faces that share a curve that bends to the left of its chord.
-fn curved_pair(surface: usize, left_first: bool) -> Edges {
+fn curved_pair(surface: usize, left_first: bool) -> TestEdges {
     let outlines = ["M0 0L10 0C8 3 8 7 10 10L0 10Z", "M10 0L20 0L20 10L10 10C8 7 8 3 10 0Z"];
-    let mut edges = Edges::default();
+    let mut edges = TestEdges::default();
     let right = Rect::new(10.0, 0.0, 20.0, 10.0);
     let cells = [(0, LEFT, LEFT), (surface, Rect::new(10.0, 0.0, 30.0, 10.0), right)];
     let order = if left_first { [0, 1] } else { [1, 0] };
@@ -359,7 +434,7 @@ fn curved_pair(surface: usize, left_first: bool) -> Edges {
 }
 
 /// The patch reaches by `lap` from the shared curve at its middle and near both ends.
-fn check_curved_lap(edges: &Edges, way: f64, lap: f64) {
+fn check_curved_lap(edges: &TestEdges, way: f64, lap: f64) {
     let curve = CubicBez::new((10.0, 0.0), (8.0, 3.0), (8.0, 7.0), (10.0, 10.0));
     let piece = plate(Rect::new(-5.0, -5.0, 35.0, 15.0));
     let shown = part_on(&patch_of(edges, 0, None), &piece);
@@ -378,7 +453,7 @@ fn a_patch_follows_a_shared_curve_on_either_side() {
     check_curved_lap(&edges, 1.0, LAP);
     check_curved_lap(&curved_pair(0, false), -1.0, LAP);
     let mut work = PatchWork { sweeps: MAX_PATCH_SWEEPS, ..PatchWork::default() };
-    assert!(edges.patch(0, None, laps(), &mut work).is_none(), "the outline stroke exceeds the sweep budget");
+    assert!(edges.patch_at(0, None, &mut work).is_none(), "the outline stroke exceeds the sweep budget");
 }
 
 #[test]
@@ -389,17 +464,17 @@ fn a_patch_follows_a_shared_curve_at_the_lap_between_surfaces() {
 #[test]
 fn a_strip_search_reaches_past_an_outward_curve() {
     let edges = curved_pair(0, true);
-    let laps = Laps { own: 0.01, ..Laps::of(0.0, false)[0] };
-    assert!(edges.strips(0, laps).is_none(), "the map on the left drifts less than the tolerance");
-    let area = edges.strips(1, laps).unwrap().area;
-    let reach = (4.0 * laps.own + 2.0) / 0.5;
+    let strips = |id| edges.strips(id, Laps::of(0.02, true, &edges.reaches(id, 0.02, true))[0]);
+    assert!(strips(0).is_none(), "the map on the left drifts less than the tolerance");
+    let area = strips(1).unwrap().area;
+    let reach = (4.0 * 0.01 + 2.0) / 0.5;
     assert!(near(area.x0, 10.0 - reach) && near(area.x1, 30.0 + reach), "{area:?}");
 }
 
 /// [`LEFT`] and the same to its right, the two pieces of a face that was cut along `cuts`.
-fn pieces(cuts: &[FacetCut]) -> Edges {
+fn pieces(cuts: &[FacetCut]) -> TestEdges {
     let whole = corners(Rect::new(0.0, 0.0, 20.0, 10.0));
-    let mut edges = Edges::default();
+    let mut edges = TestEdges::default();
     for half in [LEFT, Rect::new(10.0, 0.0, 20.0, 10.0)] {
         add_piece(&mut edges, 0, (&whole, &whole), Some(&shapes::rectangle(half)), cuts);
     }
@@ -507,8 +582,8 @@ fn a_gradient_past_an_edge_is_placed_as_on_the_next_face() {
     assert!(shown(21.0, 20.0, gradient()).is_empty(), "past the strip");
 }
 
-/// The tints of a surface have an allowance of their own. Where one does not fit, the gradient placed
-/// as on the patch's own face goes as far as the strip.
+/// The tints of an object have an allowance of their own. Where one does not fit, the gradient placed as
+/// on the patch's own face goes as far as the strip.
 #[test]
 fn a_tint_that_does_not_fit_is_left_out_and_not_counted() {
     let bytes = paint_bytes(&gradient());
@@ -521,22 +596,27 @@ fn a_tint_that_does_not_fit_is_left_out_and_not_counted() {
     }
 }
 
-/// A face seen edge-on lies between two others without taking any of the page.
+/// A face seen almost edge-on lies between two others. It is wider than the rounding of its corners, or
+/// too narrow to take art. Art that goes on past it shows in the strip, and art that ends in its middle,
+/// far from both of the others, does not.
 #[test]
-fn a_patch_goes_on_past_a_face_seen_edge_on() {
-    let mut edges = edges_of(&[(0, LEFT, LEFT)]);
-    let line = [(10.0, 0.0), (10.0, 0.0), (10.0, 10.0), (10.0, 10.0)].map(Point::from);
-    let uv = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
-    edges.add_mapped(Face { surface: 0, uv: &uv, page: &line, outline: None, highlighted: false }, vec![], &[]);
-    let right = Rect::new(10.0, 0.0, 20.0, 10.0);
-    add(&mut edges, 0, (&corners(Rect::new(20.0, 0.0, 30.0, 10.0)), &corners(right)), None);
-    let shown = part_on(&patch_of(&edges, 0, None), &plate(Rect::new(2.0, 2.0, 20.5, 8.0))).0.bounding_box();
-    assert!(near(shown.x1, 10.5), "{shown:?}");
+fn a_patch_goes_on_past_a_face_seen_almost_edge_on() {
+    for thin in [1e-4, 1e-11] {
+        let (between, right) = (Rect::new(10.0, 0.0, 10.0 + thin, 10.0), Rect::new(10.0 + thin, 0.0, 20.0, 10.0));
+        let edges = edges_of(&[(0, LEFT, LEFT), (0, Rect::new(10.0, 0.0, 50.0, 10.0), between), (0, Rect::new(50.0, 0.0, 60.0, 10.0), right)]);
+        let strips = edges.strips_at(0).expect("the art on the thin face is off its place");
+        for (end, want) in [(51.0, 10.375), (30.0, 10.0 + thin / 2.0)] {
+            let piece = plate(Rect::new(2.0, 2.0, end, 8.0));
+            assert!(strips.take(&piece, &mut PatchWork::default()), "art that ends at {end} beside {thin}");
+            let shown = part_on(&patch_of(&edges, 0, None), &piece).0.bounding_box();
+            assert!(near(shown.x1, want), "art that ends at {end} beside {thin}: {shown:?}");
+        }
+    }
 }
 
 #[test]
 fn a_patch_without_a_map_for_each_face_or_past_its_limits_is_left_out() {
-    let patches = |edges: &Edges, work: &mut PatchWork| edges.patches(0, None, [Some(laps()), None], work).is_some();
+    let patches = |edges: &TestEdges, work: &mut PatchWork| edges.patch_at(0, None, work).is_some();
     let edges = pair(0, 20.0);
     assert!(patches(&edges, &mut PatchWork::default()));
     assert!(!patches(&edges, &mut PatchWork { steps: MAX_PATCH_STEPS, ..PatchWork::default() }), "past the steps");
@@ -551,7 +631,12 @@ fn a_patch_without_a_map_for_each_face_or_past_its_limits_is_left_out() {
         let (x, u) = (10.0 + 0.01 * f64::from(k), 10.0 + 0.1 * f64::from(k));
         (0, Rect::new(u, 0.0, u + 0.1, 10.0), Rect::new(x, 0.0, x + 0.01, 10.0))
     };
-    let many: Vec<(usize, Rect, Rect)> = std::iter::once((0, LEFT, LEFT)).chain((0..90).map(thin)).collect();
+    let reflected = |k| {
+        let (surface, uv, page) = thin(k);
+        let flip = |r: Rect| Rect::new(10.0 - r.x1, r.y0, 10.0 - r.x0, r.y1);
+        (surface, flip(uv), flip(page))
+    };
+    let many: Vec<_> = std::iter::once((0, LEFT, LEFT)).chain((0..90).map(thin)).chain((0..90).map(reflected)).collect();
     // Walls 0.2 long, 0.5 from one to the next, along one cut.
     let walls = |count: u32| -> Vec<FacetCut> {
         let wall = |k: u32| {
@@ -565,6 +650,15 @@ fn a_patch_without_a_map_for_each_face_or_past_its_limits_is_left_out() {
         assert!(!patches(&edges, &mut PatchWork::default()), "{name}");
     }
 
+    let mut overflow = edges_of(&[(0, LEFT, LEFT)]);
+    let right = corners(Rect::new(10.0, 0.0, 12.0, 10.0));
+    // None of these 17 walls reaches the strip beside the first face.
+    let outside = vec![cut_at(40.0, 40.2, [(11.0, 40.0), (11.0, 40.2)]); 17];
+    let id = add_piece(&mut overflow, 0, (&right, &right), None, &outside);
+    assert!(overflow.strips_at(0).is_some());
+    assert!(!patches(&overflow, &mut PatchWork::default()), "a patch cannot go over a face with 17 cuts");
+    assert!(overflow.patch_at(id, None, &mut PatchWork::default()).is_none(), "a face with 17 cuts cannot start a patch");
+
     // One piece past the limits leaves out all of them, and a piece without a number has no part.
     let (patch, piece) = (patch_of(&edges, 0, None), plate(Rect::new(2.0, 2.0, 12.0, 8.0)));
     let parts = |mut work: PatchWork| patched([Some(&patch), None], [(&piece, Some(0)), (&piece, None), (&piece, Some(1))].into_iter(), &mut work);
@@ -572,10 +666,106 @@ fn a_patch_without_a_map_for_each_face_or_past_its_limits_is_left_out() {
     for full in [PatchWork { cuts: MAX_PATCH_CUTS, ..PatchWork::default() }, PatchWork { points: MAX_PATCH_POINTS, ..PatchWork::default() }] {
         assert!(parts(full.clone()).is_none(), "{full:?}");
     }
-    let strips = edges.strips(0, laps()).unwrap();
+    let strips = edges.strips_at(0).unwrap();
     assert!(!strips.take(&piece, &mut PatchWork { cuts: MAX_PATCH_CUTS, ..PatchWork::default() }), "nothing left to look with");
     // A ring cut at a side of a face is swept once, within the limit.
     let ring = art(vec![corners(Rect::new(-2.0, -2.0, 30.0, 12.0)), corners(Rect::new(-1.0, 3.0, 29.0, 7.0))], FillRule::EvenOdd);
     assert!(patch.art(&ring, &mut PatchWork::default()).is_some());
     assert!(patch.art(&ring, &mut PatchWork { sweeps: MAX_PATCH_SWEEPS, ..PatchWork::default() }).is_none(), "past the sweeps");
+}
+
+/// Where two faces beside an edge cover the same part of the page, a strip shows the art on the one that is
+/// drawn last, under either fill rule, and nothing is left out where the two overlap.
+#[test]
+fn overlapping_faces_in_a_patch_show_the_last_face() {
+    let page = corners(Rect::new(10.0, 0.0, 12.0, 10.0));
+    let wide = corners(Rect::new(10.0, 0.0, 30.0, 10.0));
+    for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+        let mirrored = rule == FillRule::NonZero;
+        let narrow: Vec<_> = page.iter().map(|p| Point::new(10.0 + (if mirrored { -2.0 } else { 2.0 }) * (p.x - 10.0), p.y)).collect();
+        for narrow_last in [false, true] {
+            let mut edges = edges_of(&[(0, LEFT, LEFT)]);
+            let order = if narrow_last { [&wide, &narrow] } else { [&narrow, &wide] };
+            for uv in order {
+                add(&mut edges, 0, (uv, &page), None);
+            }
+            let patch = patch_of(&edges, 0, None);
+            let whole = art(vec![corners(Rect::new(-2.0, -2.0, 32.0, 12.0))], rule);
+            let shown = part_on(&patch, &whole);
+            assert_eq!([9.8, 10.2, 10.4, 10.8, 10.9].map(|x| covers(&shown, (x, 5.0))), [true, true, true, true, false]);
+            let (from, to) = if mirrored { (9.1, 9.3) } else { (10.7, 10.9) };
+            let mark = art(vec![corners(Rect::new(from, 4.0, to, 6.0))], rule);
+            let shown = part_on(&patch, &mark);
+            assert_eq!(covers(&shown, (10.4, 5.0)), narrow_last, "{rule:?}");
+        }
+    }
+}
+
+/// Two bars that cross get points where they meet when a patch cuts them to a curved outline, and when it
+/// sweeps them along with a ring cut at a side of the face. Those points count as drawn, and as points of
+/// the face itself.
+#[test]
+fn points_added_by_a_patch_count_against_its_budget() {
+    let outline = PathData::from_bezpath(&BezPath::from_svg("M0 0Q5 -1 10 0V10H0Z").unwrap());
+    let cross = [Rect::new(2.0, 4.0, 9.0, 6.0), Rect::new(4.0, 1.0, 6.0, 9.0)];
+    let ring = [Rect::new(-2.0, 1.0, 0.8, 9.0), Rect::new(-1.0, 3.0, 0.4, 7.0)];
+    for (outline, boxes) in [(Some(&outline), cross.to_vec()), (None, [cross, ring].concat())] {
+        let page = corners(LEFT);
+        let place = Place { map: Mapper::Affine(Affine::IDENTITY), paint: Affine::IDENTITY };
+        let mut edges = TestEdges::default();
+        let face = Face { surface: 0, uv: &page, page: &page, outline, highlighted: false };
+        edges.add_mapped(face, vec![Part { number: 0, uv: page.clone(), place }], &[]);
+        let patch = patch_of(&edges, 0, None);
+        let piece = art(boxes.iter().map(|r| corners(*r)).collect(), FillRule::EvenOdd);
+        let (cut, mut work) = (4 * boxes.len(), PatchWork::default());
+        let shown = patch.art(&piece, &mut work).unwrap();
+        let drawn = anchors(&shown.path);
+        assert!(drawn > cut, "{drawn} points of {cut}");
+        assert_eq!((shown.own, work.points), (drawn, drawn));
+        assert!(patch.art(&piece, &mut PatchWork { points: MAX_PATCH_POINTS - cut, ..PatchWork::default() }).is_none(), "room for {cut} points");
+    }
+}
+
+/// The pieces on a face reach equally far, so when one of them does not fit the limits, all of them are
+/// drawn without the patch. The tints that it took for the others are then not counted.
+#[test]
+fn an_abandoned_patch_restores_its_tint_allowance() {
+    let patch = patch_of(&pair(0, 20.0), 0, None);
+    let tinted = Unrolled { paint: gradient(), ..plate(Rect::new(2.0, 2.0, 22.0, 8.0)) };
+    let later = plate(Rect::new(3.0, 2.0, 21.0, 8.0));
+    let mut first = PatchWork::default();
+    assert_eq!(patch.art(&tinted, &mut first).unwrap().tints.len(), 2);
+    assert!(first.paints > 0 && first.points > 0);
+    let points = MAX_PATCH_POINTS - first.points;
+    let mut work = PatchWork { paints: 1, points, ..PatchWork::default() };
+    let shown = patched([Some(&patch), None], [(&tinted, Some(0)), (&later, Some(0))].into_iter(), &mut work);
+    assert!(shown.is_none());
+    assert_eq!(work.paints, 1);
+    assert!(work.points > MAX_PATCH_POINTS && work.cuts > first.cuts);
+}
+
+/// Beside more faces than may take a tint each, a gradient goes on over the strip as on the face itself.
+#[test]
+fn a_strip_with_too_many_tints_keeps_the_gradient_of_its_own_face() {
+    let thin = (0..10).map(|k| {
+        let (x, u) = (10.0 + 0.04 * f64::from(k), 10.0 + f64::from(k));
+        (0, Rect::new(u, 0.0, u + 1.0, 10.0), Rect::new(x, 0.0, x + 0.04, 10.0))
+    });
+    let faces: Vec<_> = std::iter::once((0, LEFT, LEFT)).chain(thin).collect();
+    let patch = patch_of(&edges_of(&faces), 0, None);
+    assert!(patch.tiles.iter().filter(|tile| tile.under.is_some()).count() > MAX_TINTS);
+    let piece = Unrolled { paint: gradient(), ..plate(Rect::new(2.0, 2.0, 22.0, 8.0)) };
+    let mut work = PatchWork::default();
+    let shown = patch.art(&piece, &mut work).unwrap();
+    assert!(shown.tints.is_empty());
+    assert_eq!(work.paints, 0);
+    let parts: Vec<_> = shown.parts(Affine::IDENTITY).collect();
+    assert_eq!(parts.len(), 1);
+    let (path, rule, map) = &parts[0];
+    assert_eq!(*map, Affine::IDENTITY);
+    assert!(near(path.bounds().unwrap().x1, 10.375));
+    let contour = (path.to_bezpath(), *rule);
+    for x in (0..37).map(|k| 10.005 + 0.01 * f64::from(k)) {
+        assert!(covers(&contour, (x, 5.0)), "{x}");
+    }
 }
