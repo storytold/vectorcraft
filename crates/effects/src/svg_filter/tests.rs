@@ -1557,6 +1557,24 @@ fn an_attribute_selector_styles_a_filter_with_that_attribute() {
     }
 }
 
+/// An element around a filter that only sets `display` does not style the filter. One that sets any other
+/// property may.
+#[test]
+fn the_display_of_an_element_around_a_filter_does_not_style_it() {
+    let depends = |style: &str| {
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><g style=\"{style}\"><filter id=\"a\"><feFlood/></filter></g></svg>");
+        let doc = roxmltree::Document::parse(&svg).unwrap();
+        let f = doc.descendants().find(|n| n.tag_name().name() == "filter").unwrap();
+        depends_on_styles(f, &Styles::of(&doc))
+    };
+    for style in ["display:none!important", " Display : none ; display:inline;", ""] {
+        assert!(!depends(style), "{style:?}");
+    }
+    for style in ["color:red", "display:none;flood-color:red", "display:none;/*;*/color:red", "--display:none"] {
+        assert!(depends(style), "{style:?}");
+    }
+}
+
 #[test]
 fn filters_of_reads_at_most_256_filters() {
     let many = format!(
