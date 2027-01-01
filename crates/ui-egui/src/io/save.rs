@@ -95,6 +95,8 @@ struct SaveDone {
     after_reply: bool,
     /// A control request answered the changed-on-disk question, so the rest of the save is automation's.
     answered_by_control: bool,
+    /// The answer to `question` counts in `asked`, `answered_by_control` and `compared_stamp` already ([`note_answer`]).
+    answer_noted: bool,
     /// What the write may replace, and the names it creates only while no file is there, when the OK of
     /// a replace question started the save.
     allowance: Allowance,
@@ -1238,20 +1240,10 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         app.saves.held = true;
         return;
     }
+    note_answer(app, uid);
     // The run refuses the command that writes a picked file, so the pick's answer stays too.
     if hold && app.session.plugin_calls_open() {
         return;
-    }
-    // An answer to the changed-on-disk question holds the rest of the save to the access of the caller that gives it.
-    let question = app.saves.done.get(&uid).and_then(|d| d.question).filter(|_| !app.saves.ready.contains_key(&uid));
-    if question.is_some_and(|id| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.open_serial(id).is_none()))) {
-        // A hidden window runs no dialog pump: its tick takes the answer here.
-        let (answered, automated) = app.answered_access();
-        if let Some(done) = app.saves.done.get_mut(&uid) {
-            let asked = done.asked.0.clone();
-            done.asked.0 = answered.run(|| asked.within_current());
-            done.answered_by_control |= automated;
-        }
     }
     let answered = app.saves.done.get(&uid).is_some_and(|d| d.answered_by_control);
     let after_reply = app.saves.done.get(&uid).is_some_and(|d| d.after_reply);
@@ -1278,6 +1270,30 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         && e != "cancelled"
     {
         app.status(e);
+    }
+}
+
+/// Once the changed-on-disk question of document `uid`'s save is answered, holds the rest of the save to the access of the
+/// caller that gave the answer and to the version of the file that is there now. The save can go on in a later pass,
+/// which can be another caller's.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_answer(app: &mut VectorcraftApp, uid: u64) {
+    let question = app.saves.done.get(&uid).filter(|d| !d.answer_noted).and_then(|d| d.question);
+    let Some(id) = question.filter(|_| !app.saves.ready.contains_key(&uid)) else { return };
+    if app.dialogs().is_none_or(|dialogs| dialogs.with(|host| host.open_serial(id).is_some())) {
+        return;
+    }
+    // A hidden window runs no dialog pump: its tick takes the answer here.
+    let (answered, automated) = app.answered_access();
+    if let Some(done) = app.saves.done.get_mut(&uid) {
+        let asked = done.asked.0.clone();
+        done.asked.0 = answered.run(|| asked.within_current());
+        done.answered_by_control |= automated;
+        // Replace allows the version that is there now.
+        if let Some((path, _)) = &done.asked_about {
+            done.compared_stamp = FileStamp::at(path);
+        }
+        done.answer_noted = true;
     }
 }
 
@@ -1377,12 +1393,7 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
         }
         let asked_about = app.saves.done.get_mut(&uid).and_then(|done| {
             done.question = None;
-            let asked_about = done.asked_about.take();
-            // Replace allows the version that is there now.
-            if let Some((path, _)) = &asked_about {
-                done.compared_stamp = FileStamp::at(path);
-            }
-            asked_about
+            done.asked_about.take()
         });
         let flow = app.saves.flows.get_mut(&uid)?;
         return match answer {
@@ -1517,6 +1528,7 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
     let id = app.dialogs().ok_or("no window to ask in")?.with(|host| host.open(prompt));
     if let Some(done) = app.saves.done.get_mut(&key) {
         done.question = Some(id);
+        done.answer_noted = false;
         // A file that changed since its comparison started may not be the version compared.
         let stamp = FileStamp::at(path).filter(|now| done.compared_stamp == Some(*now));
         done.asked_about = Some((path.to_path_buf(), stamp));
@@ -1779,6 +1791,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         asked: (ScopeHandle::capture(), app.automation_asked()),
         after_reply: app.automation_asked() && !app.file_asks.automated() && app.dialog_work.after_reply(),
         answered_by_control: false,
+        answer_noted: false,
         allowance: take_allowance(app),
         then,
     };

@@ -550,6 +550,96 @@ fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
     assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
 }
 
+/// What another app writes over the file of [`asking_while_held`].
+const OTHER: &[u8] = b"another app wrote this";
+
+/// An app that saves its document to `name` in `folder` again after another app wrote [`OTHER`] there. The question about
+/// that is open while a run of the filter `id` holds the documents → the app, the file's path and the question.
+fn asking_while_held(folder: &std::path::Path, name: &str, id: &str) -> (VectorcraftApp, String, craft::ui::dialog::DialogId) {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+    use vectorcraft_engine::file_access::check_write;
+
+    let path = folder.join(name).to_string_lossy().to_string();
+    let mut app = app();
+    app.services.write = Some(Box::new(|p: &str, b: &[u8]| {
+        check_write(p)?;
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(io::save::wait_for_contents(&app).is_some(), "the saved file's baseline is recorded");
+    rect(&mut app);
+    std::fs::write(&path, OTHER).unwrap();
+    app.session.allow_plugin_grants_from_requests();
+    super::plugin_runs::install_calling(&mut app, id, "select.all", "{}", r#"{"objects":[]}"#);
+    app.run("file.save", json!({})).unwrap();
+    io::save::wait_for_checks(&mut app);
+    let question = open_dialogs(&app).pop().expect("the changed-on-disk question is open").id;
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    (app, path, question)
+}
+
+/// Answers the changed-on-disk `question` with Replace.
+fn replace_changed(app: &mut VectorcraftApp, question: craft::ui::dialog::DialogId) {
+    answer_dialog(app, question, &[("choice", json!("proceed"))], true);
+}
+
+/// Replace allows the version of the file that is there when it is pressed. One that another app writes while the answer
+/// waits for a plug-in run is asked about again, and the next Replace allows that one.
+#[test]
+fn a_version_written_while_the_answer_waits_is_asked_about_again() {
+    const LATER: &[u8] = b"another app wrote this later";
+
+    let folder = vectorcraft_testkit::TempDir::new("answer-waits-version");
+    let id = "test.ui.save.version";
+    let (mut app, path, question) = asking_while_held(&folder, "a.vectorcraft", id);
+    replace_changed(&mut app, question);
+    std::fs::write(&path, LATER).unwrap();
+
+    app.session.end_plugin_calls();
+    poll(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    assert_eq!(std::fs::read(&path).unwrap(), LATER, "the later version is still there");
+    let again = open_dialogs(&app).pop().expect("the later version is asked about").id;
+    replace_changed(&mut app, again);
+    crate::background::wait_all(&mut app);
+    assert_eq!(objects_in(&path), Some(objects(&app)), "{}", app.ui.status);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// An answer about a changed file that waits for a plug-in run holds the save to the access of the caller that gave it,
+/// also when a pass of another caller comes before the run ends.
+#[test]
+fn a_waiting_answer_about_a_changed_file_keeps_the_access_of_the_caller_that_gave_it() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    use vectorcraft_testkit::TempDir;
+
+    let (folder, elsewhere) = (TempDir::new("answer-waits"), TempDir::new("answer-waits-elsewhere"));
+    let roots = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap();
+    let id = "test.ui.save.access";
+    for by_client in [true, false] {
+        let (mut app, path, question) = asking_while_held(&folder, &format!("client-{by_client}.vectorcraft"), id);
+        if by_client {
+            confine(roots.as_ref(), || replace_changed(&mut app, question));
+            poll(&mut app);
+        } else {
+            replace_changed(&mut app, question);
+            confine(roots.as_ref(), || poll(&mut app));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), OTHER, "the answer waits");
+
+        app.session.end_plugin_calls();
+        poll(&mut app);
+        crate::background::wait_all(&mut app);
+        let refused = std::fs::read(&path).unwrap() == OTHER;
+        assert_eq!(refused, by_client, "a confined client answered: {by_client}, {}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().is_dirty(), by_client, "a confined client answered: {by_client}");
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
 /// Another app that puts back the same bytes a File › Save wrote, after the write and before the
 /// app takes the save's result, does not make the next File › Save ask: the save records the digest
 /// of the bytes it wrote.

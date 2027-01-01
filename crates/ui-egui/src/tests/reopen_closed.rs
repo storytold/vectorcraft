@@ -7,6 +7,7 @@ use craft::quit::CloseAnswer;
 use craft::ui::dialog::{HostedUnsavedChangesDialog, PromptChoice};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::plugin::FilterRun;
 use vectorcraft_engine::file_access::{AutomationRoots, confine};
 use vectorcraft_testkit::TempDir;
 
@@ -50,24 +51,28 @@ fn a_file_changed_since_the_close_asks_which_version_to_open() {
     assert!(!app.session.active().unwrap().is_dirty());
 }
 
-/// The answer about a changed file waits while a plug-in run holds the documents, and then reopens the document.
-#[test]
-fn a_reopen_answer_waits_while_a_plugin_run_holds_the_documents() {
-    use vectorcraft_engine::cmd::plugin::FilterRun;
-
-    let folder = TempDir::new("reopen-held");
+/// An app that has closed `a.vectorcraft` in `folder`, with another document in front. The question about the changed file
+/// is open while a run of the filter `id` holds the documents → the app and the file's path.
+fn asking_while_held(folder: &Path, id: &str) -> (VectorcraftApp, String) {
     let mut app = app();
-    let path = saved(&mut app, &folder, "a.vectorcraft");
+    let path = saved(&mut app, folder, "a.vectorcraft");
     close(&mut app, 0);
     change_on_disk(&path);
     new_doc(&mut app, "B");
-    let front = app.session.active().unwrap().uid;
-    let id = "test.ui.reopen.held";
     app.session.allow_plugin_grants_from_requests();
     super::plugin_runs::install_calling(&mut app, id, "select.all", "{}", r#"{"objects":[]}"#);
-
     assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
     FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    (app, path)
+}
+
+/// The answer about a changed file waits while a plug-in run holds the documents, and then reopens the document.
+#[test]
+fn a_reopen_answer_waits_while_a_plugin_run_holds_the_documents() {
+    let folder = TempDir::new("reopen-held");
+    let id = "test.ui.reopen.held";
+    let (mut app, path) = asking_while_held(&folder, id);
+    let front = app.session.active().unwrap().uid;
     answer_changed(&mut app, PromptChoice::Proceed);
     assert_eq!(app.session.documents().len(), 1);
     assert_eq!(app.session.active().unwrap().uid, front);
@@ -80,6 +85,34 @@ fn a_reopen_answer_waits_while_a_plugin_run_holds_the_documents() {
     assert_eq!(app.session.active().unwrap().path.as_deref(), Some(path.as_str()));
     assert!(listed(&app).is_empty());
     run(&mut app, "plugin.remove", json!({"id": id}));
+}
+
+/// A reopen answer that waits for a plug-in run keeps the access of the caller that gave it, also when a pass of another
+/// caller comes before the run ends.
+#[test]
+fn a_waiting_reopen_answer_keeps_the_access_of_the_caller_that_gave_it() {
+    let elsewhere = TempDir::new("reopen-waits-elsewhere");
+    let roots = AutomationRoots::new(&[elsewhere.as_path()], &[]).unwrap();
+    let id = "test.ui.reopen.access";
+    for by_client in [true, false] {
+        let folder = TempDir::new("reopen-waits");
+        let (mut app, _) = asking_while_held(&folder, id);
+        let ctx = app.ui_ctx.clone().unwrap();
+        if by_client {
+            confine(roots.as_ref(), || answer_changed(&mut app, PromptChoice::Proceed));
+            crate::dialogs::host::pump(&mut app, &ctx);
+        } else {
+            answer_changed(&mut app, PromptChoice::Proceed);
+            confine(roots.as_ref(), || crate::dialogs::host::pump(&mut app, &ctx));
+        }
+        assert_eq!((titles(&app).len(), listed(&app).len()), (1, 1), "the answer waits");
+
+        app.session.end_plugin_calls();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let want = if by_client { (1, 1) } else { (2, 0) };
+        assert_eq!((titles(&app).len(), listed(&app).len()), want, "a confined client answered: {by_client}");
+        run(&mut app, "plugin.remove", json!({"id": id}));
+    }
 }
 
 /// Open File gives the document its old place, also when the file is now one that Save can't write back to.
