@@ -28967,7 +28967,8 @@ one line, using the size, turn and baseline of a glyph that the next shape match
 limits of one and a half times the size above the baseline and one below. A bar or a dot at the start of a line is
 looked up in the font most shapes match when its matches hold no glyph of that font. When comparisons run out there
 and no glyph found starts the line, it becomes a glyph of another font, or stays unmatched when its other matches are
-all combining marks, and the reply sets `truncated`.
+all combining marks, and the reply sets `truncated`. While the lines are put together, a shape is looked up in each font
+at most once. The glyphs found there are used again when the shape starts a line or is read again.
 
 After the font search, Retype retries unmatched shapes with a positive tolerance. It tries up to four of the
 highest-ranked fonts, using only matches found before the retry and the same ranking as for a line. Near-matched bars

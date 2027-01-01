@@ -240,6 +240,45 @@ fn a_bar_is_compared_once_with_the_font_most_letters_fit() {
 }
 
 #[test]
+fn a_bar_is_compared_once_with_each_font() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let (start, after) = (Point::ORIGIN, Vec2::new(0.6 * SIZE, 0.0));
+    // Most letters fit Bold in the first set of votes and Regular in the second.
+    let (bolder, lighter) = ([(bold.id(), 3, 0.03), (regular.id(), 1, 0.01)], [(regular.id(), 3, 0.03), (bold.id(), 1, 0.01)]);
+    let letter = |face: &Arc<FontFace>, at: Point| (drawn(face, 'T', at), vec![near(face, 'T', at, 0.0)]);
+    // The bold bar at `start` has one listed match, glyph `ch` of the regular style at `at`.
+    let other = |ch: char, at: Point| (bar(&bold, start), vec![near(&regular, ch, at, 0.0)]);
+    let spent = |shapes: &[(BezPath, Vec<GlyphMatch>)]| {
+        let index = [index_of_bars(&bold, NEAR_WORK)];
+        let (lines, _) = read(shapes, &index, &bolder);
+        (glyphs(&lines), NEAR_WORK - index[0].near_work_left())
+    };
+    let (_, once) = spent(&[other('|', start)]);
+    assert!(once > 0);
+
+    // The bar is below a line, and the budget allows one lookup. In the last two rows a bold T comes after it.
+    let above = start - Vec2::new(0.0, 3.0 * SIZE);
+    let sixteen: Vec<GlyphMatch> = "|ABCDEFGHJKLMNOP".chars().map(|ch| near(&bold, ch, start, 0.0)).collect();
+    let rows = [
+        (vec![letter(&bold, above), other('|', start)], bolder, "T Bold, I Bold"),
+        (vec![letter(&bold, above), letter(&bold, above + after), other('|', start)], bolder, "TT Bold, I Bold"),
+        (vec![letter(&bold, above), other('|', start), letter(&bold, start + after)], lighter, "T Bold, IT Bold"),
+        (vec![letter(&regular, above), (bar(&bold, start), sixteen), letter(&bold, start + after)], bolder, "T Regular, IT Bold"),
+    ];
+    for (shapes, votes, text) in rows {
+        let (lines, cut_short) = read(&shapes, &[index_of_bars(&bold, once)], &votes);
+        assert_eq!((glyphs(&lines).as_str(), cut_short), (text, false));
+    }
+
+    // Two bars make no line in either style. Another two make one in the other style before a bold T.
+    let lower = start + Vec2::new(0.0, SIZE);
+    let apart = [other('|', start), other('|', lower)];
+    let beside = [other('|', start), other('I', start + after), letter(&bold, start + after * 2.0)];
+    assert_eq!(spent(&apart), ("I Bold, I Bold".to_string(), 2 * once));
+    assert_eq!(spent(&beside), ("|I Regular, T Bold".to_string(), 2 * once));
+}
+
+#[test]
 fn a_bar_and_a_letter_are_read_in_up_to_four_other_fonts_that_both_match() {
     // The more letters fit a font, the earlier it comes.
     let serif = bundled().face("Source Serif 4", "Regular").unwrap();
