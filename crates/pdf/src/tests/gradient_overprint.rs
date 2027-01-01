@@ -2528,9 +2528,11 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
         (spot(0.0), true, true),
         (spot(1.0), true, false),
     ];
+    // In PDF/A, process colors set every process plate, and a spot ink sets its own alone.
+    let files = [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true), (Some(Standard::PdfA2b), true)];
     for (what, art, op) in kinds {
         for (white, in_spot, can) in &whites {
-            for (standard, discard) in [(None, true), (None, false), (Some(Standard::PdfX1a), true), (Some(Standard::PdfX4), true)] {
+            for (standard, discard) in files {
                 let below = square(0.0, 10.0, Paint::solid(CYAN));
                 let parts = vec![Arc::new(below), Arc::new(art(white.clone()))];
                 let mut d = brushed(Node::group(NodeId(0), parts), |st| st.overprint = true);
@@ -2551,9 +2553,9 @@ fn a_white_in_overprinting_brush_art_knocks_out_with_discard_white_overprint() {
     }
 }
 
-/// In an RGB document exported without a destination, a white in overprinting brush art knocks out with Discard White
-/// Overprint on where its own color would keep inks below it: a CMYK white keeps all of them, and one in RGB or gray
-/// the spot inks.
+/// In an RGB document exported without a destination, also as PDF/A, a white in overprinting brush art knocks out with
+/// Discard White Overprint on where its own color would keep inks below it: a CMYK white keeps all of them, and one in
+/// RGB or gray the spot inks.
 #[test]
 fn a_white_in_overprinting_brush_art_knocks_out_in_an_rgb_document() {
     let ink = Swatch { name: "Red Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true };
@@ -2565,7 +2567,7 @@ fn a_white_in_overprinting_brush_art_knocks_out_in_an_rgb_document() {
         (Color::WHITE, true, true),
         (Color::gray(0.0), true, true),
     ] {
-        for discard in [true, false] {
+        for (archival, discard) in [(false, true), (false, false), (true, true), (true, false)] {
             let parts = vec![Arc::new(square(0.0, 10.0, Paint::solid(CYAN))), Arc::new(square(2.0, 6.0, Paint::solid(white)))];
             let mut d = brushed(Node::group(NodeId(0), parts), |st| st.overprint = true);
             d.color_mode = ColorMode::Rgb;
@@ -2573,11 +2575,13 @@ fn a_white_in_overprinting_brush_art_knocks_out_in_an_rgb_document() {
                 d.swatches.push(ink.clone());
             }
             d.setup.discard_white_overprint = discard;
-            let pdf = text(&export_with_report(&d, &options()).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
-            let case = format!("{white:?}, spot ink: {has_spot}, discard: {discard}: {pdf}");
+            // PDF/A tags CMYK colors with their profile.
+            let (opts, own) = if archival { (pdf_a(), " 0 0 0 0 scn ") } else { (options(), " 0 0 0 0 k ") };
+            let pdf = text(&export_with_report(&d, &opts).unwrap()).split_whitespace().collect::<Vec<_>>().join(" ");
+            let case = format!("{white:?}, spot ink: {has_spot}, PDF/A: {archival}, discard: {discard}: {pdf}");
             assert!(pdf.contains("/OP true"), "{case}");
             assert_eq!(pdf.contains("/Separation/All") && pdf.contains(" 0 scn"), keeps_inks && discard, "{case}");
-            assert_eq!(pdf.contains(" 0 0 0 0 k "), white == NONE && !discard, "{case}");
+            assert_eq!(pdf.contains(own), white == NONE && !discard, "{case}");
         }
     }
 }

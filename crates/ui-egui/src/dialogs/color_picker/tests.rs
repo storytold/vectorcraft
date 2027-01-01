@@ -656,6 +656,81 @@ fn a_picked_cmyk_swatch_shows_its_inks_and_a_typed_ink_keeps_the_others() {
     }
 }
 
+/// A picker for a screen color converts its CMYK fields through the document's CMYK profile, in an RGB and in a CMYK
+/// document: a swatch with one ink changed gives the color that these inks have on the canvas. The pickers of an
+/// artboard's guide label, of a panel's color row and over a dialog with no drawing of its own all do this.
+#[test]
+fn a_changed_ink_gives_a_screen_color_through_the_document_s_cmyk_profile() {
+    use craft::ui::contract::Role;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    use crate::tests::panel_harness::Panel;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::a_changed_ink_gives_a_screen_color_through_the_document_s_cmyk_profile") {
+        return;
+    }
+    let custom_of = |panel: &mut Panel, choice: &str| {
+        panel.click_role(choice, Role::COMBO_BOX);
+        for key in [egui::Key::End, egui::Key::Enter] {
+            panel.key(key, egui::Modifiers::NONE);
+        }
+    };
+    let changed = Color::cmyk(0.1, 0.85, 0.2, 0.05);
+    for mode in ["rgb", "cmyk"] {
+        for opener in ["Guide Label:", "Color:", "panel row"] {
+            let case = format!("{opener} in {mode}");
+            let (mut app, _) = app();
+            app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+            let swatch = color_json(&Color::cmyk(0.1, 0.85, 0.35, 0.05));
+            app.run("swatch.new", json!({"name": "Own", "color": swatch, "keepModel": true})).unwrap();
+            app.select_tool("artboard");
+            crate::panels::artboards::select(&mut app, 0);
+            let mut panel = Panel::new(crate::testing::windowed(app), |app, ui| {
+                crate::panels::properties::show(app, ui);
+                crate::tests::picks::dialogs(app, ui);
+            });
+            panel.room(egui::vec2(1280.0, 1100.0));
+            match opener {
+                "Guide Label:" => custom_of(&mut panel, opener),
+                "Color:" => {
+                    panel.app().run("ui.navigatorPanelOptions", json!({})).unwrap();
+                    custom_of(&mut panel, opener);
+                }
+                _ => {
+                    let row = ColorRow::Setting { targets: vec![], key: "lightColor".into(), opened: None };
+                    open_for_panel(&mut panel.app(), ColorRequest::new("lightColor", Srgba::rgb(1.0, 1.0, 1.0)), row);
+                }
+            }
+            panel.frame();
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            let picker = dialogs.with(|h| h.open_dialogs().last().unwrap().id);
+            let (index, shown) = {
+                let app = panel.app();
+                let doc: &Document = &app.session.doc().unwrap().doc;
+                let index = view_libraries(&app, Some(doc), true)[0].2.iter().position(|swatch| swatch.name == "Own");
+                (index.unwrap(), doc_cms(doc).display_rgb(&changed))
+            };
+            for (field, value) in [("swatch", json!([0, index])), ("swatches", json!(false))] {
+                dialogs.with(|h| h.set_json_field(&ctx, picker, field, value)).unwrap();
+            }
+            panel.frame();
+            panel.frame();
+            panel.click_role("Yellow", Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text("20");
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+            assert_eq!(inks, ["10", "85", "20", "5"], "{case}");
+            let held = dialogs.with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current)).unwrap().color;
+            let off = |rgb: [f32; 3]| held.to_rgb_array().iter().zip(rgb).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off(shown) < 0.01, "{case}: {held:?} is not {shown:?}");
+            let coated = CmykConverter::coated().to_srgb([0.1, 0.85, 0.2, 0.05]);
+            assert!(off(coated) > 0.03, "{case}: another profile shows the inks differently, {coated:?}");
+        }
+    }
+}
+
 /// The picker holds a picked CMYK or Lab swatch in the swatch's own values.
 #[test]
 fn a_picked_swatch_fills_the_fields_in_its_own_model() {

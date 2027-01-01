@@ -57,7 +57,8 @@ const SAME_PLACE: f64 = 0.1;
 
 /// The most of a link's area that can open something else once links have the boxes of their objects: what the object
 /// of another link takes, apart from what that link took. For a link that repeats one under it, also what the object
-/// of that one does not reach. Lines of type that follow each other have boxes that overlap a little.
+/// of that one does not reach, unless the link fits this object too. Lines of type that follow each other have boxes
+/// that overlap a little.
 const EXTRA_COVERAGE: f64 = 0.25;
 
 /// A web link of a page.
@@ -375,22 +376,21 @@ impl Link {
 
     /// Does the link's address still open on most of its area on export when the link is left out? `lower`, one of
     /// the links `below`, has the same address and covers it, but on export it has the box of its object, which can
-    /// be smaller and lie under the objects of other links. `object` is the one that this link fits. `false` also
-    /// where more than the `left` comparisons would tell.
+    /// be smaller and lie under the objects of other links. `object` is the one that this link fits. Where that is the
+    /// object of `lower`, the link would have the same box, so only what lies over it counts. `false` also where more
+    /// than the `left` comparisons would tell.
     fn opens_without(&self, lower: &Below, below: &[Below], object: Option<&FittedObject>, left: &mut usize) -> bool {
         // A rectangle has the area of its link and lies over all objects.
         let Some(own) = &lower.object else { return true };
-        // The link would have the same box.
-        if object.is_some_and(|o| o.id == own.id) {
-            return true;
-        }
         let Some(rest) = left.checked_sub(below.len().saturating_sub(1)) else { return false };
         *left = rest;
         let others = below.iter().filter(|b| b.link.address != self.address).filter_map(|b| b.object.as_ref());
         // A part that two of these objects cover counts twice, which can only keep a link.
         let over: f64 = others.filter(|o| o.trail > own.trail).map(|o| shared_area(o.shown, self.area)).sum();
         let area = self.area.area();
-        area - shared_area(own.shown, self.area) + over <= EXTRA_COVERAGE * area
+        let same_box = object.is_some_and(|o| o.id == own.id);
+        let missed = if same_box { 0.0 } else { area - shared_area(own.shown, self.area) };
+        missed + over <= EXTRA_COVERAGE * area
     }
 }
 

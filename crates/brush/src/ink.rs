@@ -18,6 +18,12 @@ use crate::{frame_paint_items, instance_art, stain};
 /// How many objects [`has_ink`] looks at and copies in all.
 pub(crate) const MAX_OBJECTS: usize = 10_000;
 
+#[cfg(test)]
+thread_local! {
+    /// How many copies of repeats [`Search::push_copies`] had placed.
+    static PLACED_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `art`, tiles or pieces of a brush that a stroke of `doc` draws with, paints anything but the whites that
 /// `discards_white` accepts. The art of its symbols, inline graphics and patterns is looked at too, and type counts as
 /// it is laid out. Gradients, color glyphs, images, placed files, copies in sampled colors and visible effects count as
@@ -190,7 +196,11 @@ impl Search<'_> {
     fn push_copies(&mut self, repeat: &RepeatSpec, stack: &mut Vec<(Arc<Node>, bool)>) -> ControlFlow<()> {
         let sources = repeat.repeated();
         let mut looked_at = HashSet::new();
-        for (xf, source) in repeat.transforms_by_source(Some(self.doc)) {
+        // One copy more than objects are left tells that there are too many.
+        let placed = repeat.first_transforms_by_source(Some(self.doc), self.left + 1);
+        #[cfg(test)]
+        PLACED_COPIES.set(PLACED_COPIES.get() + placed.len());
+        for (xf, source) in placed {
             self.take_one()?;
             let [a, b, c, d, ..] = xf.as_coeffs();
             if !looked_at.insert(([a, b, c, d].map(f64::to_bits), source)) {
@@ -593,13 +603,15 @@ mod tests {
             let art = blend(vec![hidden(count), mark(white())], BlendSpacing::Steps(1));
             assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "{count} hidden objects");
         }
-        // 9,801 and 10,201 copies.
-        for (side, ink) in [(99, false), (101, true)] {
+        // 9,801, 10,201 and 250,000 copies. No more of them are placed than objects are looked at.
+        for (side, placed, ink) in [(99, 9_801, false), (101, 10_000, true), (500, 10_000, true)] {
             let (h_spacing, v_spacing, flip_rows, flip_cols) = (5.0, 5.0, false, false);
             let kind = RepeatKind::Grid { h_spacing, v_spacing, rows: side, cols: side, grid_type: TileType::Grid, flip_rows, flip_cols };
             let source = vec![Arc::new(blend(vec![mark(white()), mark(white())], BlendSpacing::Distance(10.0)))];
             let art = Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec { kind, source }));
+            PLACED_COPIES.set(0);
             assert_eq!(has_ink(&doc, [&art], &mut |p| *p == white()), ink, "a grid of {side} by {side}");
+            assert_eq!(PLACED_COPIES.get(), placed, "the copies placed of a grid of {side} by {side}");
         }
     }
 
