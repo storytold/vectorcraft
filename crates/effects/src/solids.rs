@@ -2441,7 +2441,8 @@ fn art_for(
         } else {
             Err(rendered::OPAQUE_ONLY.into())
         };
-        let image = rendered::reported(image, warning);
+        // Art without a painted fill or stroke has no faces to show in place of an image.
+        let image = if drawn_items(&fx.id, shapes).next().is_some() { rendered::reported(image, warning) } else { image.ok().flatten() };
         if build == Build::Check || build.gives_up(warning) {
             return Some((vec![], vec![]));
         }

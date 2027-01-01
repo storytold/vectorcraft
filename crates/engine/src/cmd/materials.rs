@@ -93,7 +93,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Apply Material",
             [],
             None,
-            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image}",
+            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode. An object that can be drawn neither as an image nor with its shaded faces is refused → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image}",
             has_doc,
             apply
         ),
@@ -489,12 +489,15 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             stack.push(effect.clone());
         }
         // The shaded faces show the material too, and a message about a texture is here one about the material of
-        // another fill or stroke. Only a solid that can't be built stops the edit.
-        if rendered
-            && let Some(warning) = effects::own_rendered_warning(&within, &candidate)
-            && !effects::rendered::shows_shaded_faces(&warning)
-        {
-            return Err(bad(C, warning));
+        // another fill or stroke. A solid that can't be built stops the edit, and so do shaded faces that can't be
+        // drawn in place of the image.
+        if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
+            if !effects::rendered::shows_shaded_faces(&warning) {
+                return Err(bad(C, warning));
+            }
+            if !super::effectcmd::draws_solids(&within, &candidate) {
+                return Err(bad(C, vectorcraft_three_d::TOO_COMPLEX_SOLID));
+            }
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {
             continue;

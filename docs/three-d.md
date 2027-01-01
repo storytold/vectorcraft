@@ -801,7 +801,8 @@ those faces without its textures. These rules are VectorCraft's own:
 - A texture that can't be read is left out of the faces. The warning for the faces then tells of the texture, and Apply
   refuses a material with such a texture.
 - The copies of an object's paints in its faces can take 256 MiB. A gradient or a pattern does not count when the faces
-  show the base color in its place.
+  show the base color in its place. Apply refuses a material when the copies take more and the object can't be drawn as
+  an image.
 
 Export 3D Object defaults to glTF for a newly collected object using a library surface. In every format
 the textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset:

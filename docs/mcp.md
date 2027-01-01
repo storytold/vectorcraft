@@ -13685,8 +13685,8 @@ The 3D and Materials dock scrolls vertically to keep the library controls reacha
 - `material.apply {name,builtIn?,ids?|id?}` applies a copy to the selected or given objects. A shape without a
   3D effect gets Extrude & Bevel. Library maps use Rendered mode. When an object is drawn with its shaded faces
   instead of an image, as one with a mapped graphic is, the faces show the material's color, emission and opacity, and
-  the result's `warning` tells the reason. A material with a texture that can't be read is refused.
-  `material.clear {ids?|id?}` restores the
+  the result's `warning` tells the reason. A material with a texture that can't be read is refused, and so is an object
+  that can be drawn neither as an image nor with its shaded faces. `material.clear {ids?|id?}` restores the
   default scalar material. Applying, clearing and editing a document material use one undo step each.
 - `material.export {name,builtIn?,format?,path?}` writes an open texture and MaterialX ZIP (`zip` or `mtlx`),
   glTF or GLB. Without a path it returns `dataBase64`. Warnings describe unsupported representations.

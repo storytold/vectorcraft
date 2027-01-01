@@ -284,6 +284,29 @@ fn side_mapped_graphics_draw_the_shaded_faces_and_report_the_fallback() {
     assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY));
 }
 
+/// Art without a painted fill or stroke has no faces to show in place of an image, so a 3D effect on it, or on a group
+/// around it, gives no reason for them. On painted art the same effects give one.
+#[test]
+fn a_3d_effect_on_art_without_paint_gives_no_warning() {
+    let mut doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mark = Node::path(NodeId(0), square(0.0, 0.0, 10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+        for (graphics, later, reason) in [(json!([]), "path.offsetPath", PATHS_ONLY), (json!([{"symbol": "Mark"}]), "blur.gaussian", OPAQUE_ONLY)] {
+            let params = json!({"graphics": graphics, "render": {"mode": "rendered", "quality": "low"}});
+            let effects = vec![crate::new_effect(id, &params).unwrap(), crate::new_effect(later, &json!({})).unwrap()];
+            for (paint, want) in [(Paint::solid(Color::BLACK), Some(reason)), (Paint::None, None)] {
+                let mut member = Node::path(NodeId(1), square(100.0, 100.0, 100.0), Appearance::basic(paint, Paint::None, 0.0));
+                let mut group = Node::group(NodeId(2), vec![Arc::new(member.clone())]);
+                member.appearance.effects = effects.clone();
+                group.appearance.effects = effects.clone();
+                assert_eq!(own_rendered_warning(&doc, &member).as_deref(), want, "{id}, {later}: an object");
+                assert_eq!(own_rendered_warning(&doc, &group).as_deref(), want, "{id}, {later}: a group");
+            }
+        }
+    }
+}
+
 /// Ambient intensity retains the upper half of its range even where no directional light falls.
 #[test]
 fn ambient_200_percent_is_brighter_than_100_percent() {

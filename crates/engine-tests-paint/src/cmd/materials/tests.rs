@@ -148,6 +148,59 @@ fn a_material_with_a_texture_that_is_no_image_is_refused() {
     }
 }
 
+/// An object that can be drawn neither as an image nor with its shaded faces is refused and stays as it is. The image
+/// shows solid colors only, and the copies of this gradient in the faces pass their limit of 256 MiB. A base color
+/// takes the place of the gradient in the faces, so a material that has one is accepted. An object without a fill or
+/// stroke has nothing to draw, so it takes each material.
+#[test]
+fn a_material_whose_faces_can_not_be_drawn_either_is_refused() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    use vectorcraft_render::effects;
+
+    let mut s = set_up();
+    let corners = (0..200).map(|k| {
+        let (y, x) = (f64::from(k) * std::f64::consts::TAU / 200.0).sin_cos();
+        format!("{} {}", 50.0 + 40.0 * x, 50.0 + 40.0 * y)
+    });
+    let d = format!("M{} Z", corners.collect::<Vec<_>>().join(" L"));
+    let id = NodeId(command(&mut s, "path.create", json!({"d": d}))["id"].as_u64().unwrap());
+    // One copy takes 4 MiB, and each face of the sides has two.
+    let count = (4 << 20) / std::mem::size_of::<GradientStop>();
+    let stops = (0..count).map(|i| GradientStop::new(i as f32 / count as f32, Color::rgb(1.0, 0.0, 0.0))).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    s.edit("Set Up", |doc, _| {
+        doc.node_mut(id).unwrap().appearance.items = vec![AppearanceItem::Fill(FillLayer::new(ramp))];
+        Ok(())
+    })
+    .unwrap();
+    command(&mut s, "material.new", json!({"name": "Unlit", "surface": {"unlit": true}}));
+    command(&mut s, "material.new", json!({"name": "Blue", "surface": {"unlit": true, "baseColor": [0.0, 0.0, 1.0, 1.0]}}));
+    for (name, drawn) in [("Unlit", false), ("Blue", true), ("Unlit", false)] {
+        let (original, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let reply = s.execute("material.apply", &json!({"name": name, "ids": [id.0]}));
+        let now = s.doc().unwrap();
+        if drawn {
+            assert_eq!(reply.unwrap(), json!({"ids": [id.0], "warning": effects::rendered::OPAQUE_ONLY}));
+            assert!(effects::solid_art_in(Some(&now.doc), now.doc.node(id).unwrap()).is_some());
+            assert_eq!(now.history.undo.len(), undo + 1);
+        } else {
+            let error = reply.unwrap_err().to_string();
+            assert!(error.contains("complex"), "{error}");
+            assert!(std::sync::Arc::ptr_eq(&now.doc, &original));
+            assert_eq!(now.history.undo.len(), undo);
+        }
+    }
+    s.edit("Set Up", |doc, _| {
+        let look = &mut doc.node_mut(id).unwrap().appearance;
+        look.items.clear();
+        look.effects.push(effects::new_effect("path.offsetPath", &json!({"offset": 5})).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(command(&mut s, "material.apply", json!({"name": "Unlit", "ids": [id.0]})), json!({"ids": [id.0]}));
+}
+
 /// The fill's 3D effect takes a material although a texture of the stroke's own 3D effect can't be read. The reply
 /// tells of that texture, and the stroke stays as it is.
 #[test]
