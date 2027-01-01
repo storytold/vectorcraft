@@ -49,6 +49,26 @@ fn lies_in(images: &[Rect], area: Rect) -> bool {
     images.iter().filter(|image| area.inflate(2.0, 2.0).contains_rect(**image)).count() == 1
 }
 
+/// The mean color of the nine pixels up to the middle of `square`.
+fn middle_color(shown: &Rendered, square: Rect) -> [i32; 3] {
+    let middle = square.center();
+    let (x, y) = (middle.x as u32, middle.y as u32);
+    let pixels = (0..9).map(|i| shown.pixel(x - i % 3, y - i / 3));
+    pixels.fold([0; 3], |sum, px| [0, 1, 2].map(|c| sum[c] + i32::from(px[c]))).map(|sum| sum / 9)
+}
+
+/// Each of `squares` has the color in `after` that it has in `before`, where the two differ from each
+/// other.
+fn assert_squares_look_alike(before: &Rendered, after: &Rendered, squares: [Rect; 2], case: &str) {
+    let apart = |a: [i32; 3], b: [i32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).max().unwrap_or(0);
+    let [first, second] = squares.map(|square| middle_color(before, square));
+    assert!(apart(first, second) > 24, "{case}: the squares show {first:?} and {second:?}");
+    for (square, was) in squares.into_iter().zip([first, second]) {
+        let is = middle_color(after, square);
+        assert!(apart(was, is) <= 8, "{case}: {square:?} showed {was:?} and now {is:?}");
+    }
+}
+
 /// 2,500 overlapping rectangles split into 9,801 regions, more than the default balance allows. Each of
 /// two small faded squares over them becomes an image, and every rectangle that neither touches stays as
 /// it was, with the balance at 100 too. With the balance at 0 the whole group is one image.
@@ -81,8 +101,10 @@ fn opaque_art_stays_whole_beside_small_areas_of_transparency() {
         run(&mut s, "select.all", json!({}));
         let (ids, vector, made) = flatten(&mut s, options);
         assert_eq!((ids.len(), made), (1, rasterized), "balance {balance:?}");
-        let diff = changed(&before, &picture(&s));
+        let after = picture(&s);
+        let diff = changed(&before, &after);
         assert!(diff < 0.005, "balance {balance:?}: {:.2}% of the pixels changed", diff * 100.0);
+        assert_squares_look_alike(&before, &after, squares, &format!("balance {balance:?}"));
         if balance == Some(0) {
             assert_eq!(vector, 0);
             continue;
@@ -297,5 +319,6 @@ fn files_without_transparency_keep_untouched_art_as_paths() {
         let after = Renderer::new().render_region(&file, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
         let diff = changed(&before, &after);
         assert!(diff < 0.01, "{what}: {:.2}% of the pixels changed", diff * 100.0);
+        assert_squares_look_alike(&before, &after, squares, what);
     }
 }

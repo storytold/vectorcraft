@@ -15374,6 +15374,9 @@ a group counts too, and so does art in a group with those options. Guides in `id
 the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus an image of each separate area where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
+Areas share one image when their images would overlap, with the pixel or so that each image reaches past its area. A group
+has at most 256 images, and fewer when it has more than 16,384 shapes. Areas that lie near each other share an image when
+there would be more.
 An opaque object of the group can keep its outline, its paint and its place among the regions when no transparency above it
 touches it. It is a path without effects or an opacity mask whose fills together give one opaque flat color or gradient.
 At least one of these fills is 100% opaque and in Normal blend mode, and so are the path and the groups around it.
@@ -15385,7 +15388,8 @@ The solid fills of a path count as one shape, together with its linear or radial
 Each other fill and each stroke that paints is a shape of its own, as is a shape that leaves text wrap geometry or
 erases art.
 In other groups, in a block of type, and in a group where it takes too much work to find out which objects touch,
-opaque objects are divided into regions as well.
+opaque objects are divided into regions as well. The whole group can become one image, with the opaque objects apart from
+its transparency, when the area of an image can't be cut out of the outline of an opaque object under it.
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
 gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
 along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
@@ -15410,7 +15414,7 @@ discard overprints too, and with `overprints: "simulate"` the colors are process
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
 gradient mixed around the hue wheel, and in these images: those that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+where more than 28 spot inks print or whose objects use more than 128, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
 placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
 than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
 objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the

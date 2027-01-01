@@ -19,8 +19,9 @@
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
 //! images, opacity masks and raster effects are rendered into an image of each separate area that
 //! they reach, clipped to the regions there with Clip Complex Regions (else the image is a rectangle
-//! that takes in the regions it overlaps). A region and an image go a little way under the opaque
-//! regions painted after them, so that no light line shows along the edge they share (`underlap`).
+//! that takes in the regions it overlaps). Areas near each other can share an image. A region and an
+//! image go a little way under the opaque regions painted after them, so that no light line shows
+//! along the edge they share (`underlap`).
 //! Opaque objects that no transparency over them touches can stay whole among the regions
 //! (`apply::group`). The raster/vector balance rasterizes each area of connected transparency that
 //! splits the art into more regions than it allows (all of the art at 0). For files without

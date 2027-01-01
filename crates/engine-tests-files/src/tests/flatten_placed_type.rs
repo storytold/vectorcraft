@@ -922,6 +922,26 @@ fn flattening_a_linked_pdf_rasterizes_only_its_faded_areas() {
     assert!((171 - 2 * 9..300).contains(&r["vector"].as_u64().unwrap()), "{r}");
     assert_eq!(tally(doc(&s)), Tally { images: 2, ..Default::default() });
     assert_looks_like(&s, &before, "flattened page");
+    // Each image shows its own square. The squares are too small to count in the whole picture.
+    let mut middles = vec![];
+    doc(&s).walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            middles.extend(n.geometric_bounds().map(|b| b.center()));
+        }
+    });
+    let after = picture(&s);
+    let color = |pixels: &[u8], middle: Point| {
+        let at = (middle.y as usize - 1) * 400 + middle.x as usize - 1;
+        [0, 1, 2].map(|c| i32::from(pixels[4 * at + c]))
+    };
+    let apart = |a: [i32; 3], b: [i32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).max().unwrap_or(0);
+    let [first, second] = middles[..] else { panic!("the middles of two images: {middles:?}") };
+    let (was_first, was_second) = (color(&before, first), color(&before, second));
+    assert!(apart(was_first, was_second) > 24, "the squares show {was_first:?} and {was_second:?}");
+    for (middle, was) in [(first, was_first), (second, was_second)] {
+        let is = color(&after, middle);
+        assert!(apart(was, is) <= 8, "the square at {middle:?} showed {was:?} and now {is:?}");
+    }
 }
 
 /// A file that can't be read stays linked, with a warning and no undo step.

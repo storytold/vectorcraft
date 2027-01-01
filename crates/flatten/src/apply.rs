@@ -1015,6 +1015,8 @@ fn plan_keeping(
     let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
     let fading_art = Fades::new(o.ink_images || o.plate);
     let pixels = SeeThroughPixels::default();
+    // The sizes of the symbols that the images draw.
+    let symbols = baked.symbol_boxes();
     while let Some(Part { g, keep_layer_alpha, carried }) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -1315,7 +1317,7 @@ fn plan_keeping(
         if render && !images.is_empty() {
             // Drawn as planned: an image can land outside the clip groups and clipping layers
             // around its art.
-            let drawn = DrawnNode::roots(shown(&art).art, &planned, &whole);
+            let drawn = DrawnNode::roots(shown(&art).art, &planned, &whole, &symbols);
             let beside = flat_regions.iter().filter(|(_, fill)| !fill.whole).filter_map(|r| Some((r.0.bounds()?, r))).collect();
             // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
             // it keeps its fade, and so does a raster effect, live or as the image it was expanded to, also
@@ -1436,26 +1438,33 @@ impl DrawnNode {
     }
 
     /// The objects `drawn`, which the plan has as `planned`, without those of `whole`.
-    fn roots(drawn: Vec<Arc<Node>>, planned: &[Arc<Node>], whole: &HashSet<*const Node>) -> Vec<Self> {
+    /// `symbols` measures the symbol instances that the plan does not expand.
+    fn roots(drawn: Vec<Arc<Node>>, planned: &[Arc<Node>], whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Vec<Self> {
         if !same_nodes(&drawn, planned) {
             return drawn.into_iter().map(Self::unbounded).collect();
         }
-        drawn.iter().zip(planned).filter_map(|(node, plan)| Self::new(node, plan, whole)).collect()
+        drawn.iter().zip(planned).filter_map(|(node, plan)| Self::new(node, plan, whole, symbols)).collect()
     }
 
     /// `None` for an object of `whole`, which the plan paints over the images.
-    fn new(drawn: &Arc<Node>, planned: &Arc<Node>, whole: &HashSet<*const Node>) -> Option<Self> {
+    fn new(drawn: &Arc<Node>, planned: &Arc<Node>, whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Self> {
         if whole.contains(&Arc::as_ptr(planned)) {
             return None;
         }
-        let bounds = (!has_unexpanded_art(planned)).then(|| reach(planned)).flatten();
-        let members = Self::members(drawn, planned, whole);
+        let bounds = if !has_unexpanded_art(planned) {
+            reach(planned)
+        } else if matches!(drawn.kind, NodeKind::SymbolInstance { .. }) {
+            vectorcraft_render::painted_bounds_with(symbols, drawn).filter(finite).map(|b| b.inflate(1.0, 1.0))
+        } else {
+            None
+        };
+        let members = Self::members(drawn, planned, whole, symbols);
         Some(Self { node: drawn.clone(), bounds, members })
     }
 
     /// The members of a group or layer, its clipping path always among them. `None` when it has a look of
     /// its own, and when `planned` has other members.
-    fn members(drawn: &Node, planned: &Node, whole: &HashSet<*const Node>) -> Option<Vec<Self>> {
+    fn members(drawn: &Node, planned: &Node, whole: &HashSet<*const Node>, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Vec<Self>> {
         let (children, plain) = match (&drawn.kind, &planned.kind) {
             (NodeKind::Group { children, .. }, NodeKind::Group { children: plain, .. })
             | (NodeKind::Layer { children, .. }, NodeKind::Layer { children: plain, .. }) => (children, plain),
@@ -1467,7 +1476,11 @@ impl DrawnNode {
         }
         let (drawn_clip, planned_clip) = (drawn.clipping_path_index(), planned.clipping_path_index());
         let members = children.iter().zip(plain).enumerate().filter_map(|(i, (child, plan))| {
-            if Some(i) == drawn_clip || Some(i) == planned_clip { Some(Self::unbounded(child.clone())) } else { Self::new(child, plan, whole) }
+            if Some(i) == drawn_clip || Some(i) == planned_clip {
+                Some(Self::unbounded(child.clone()))
+            } else {
+                Self::new(child, plan, whole, symbols)
+            }
         });
         Some(members.collect())
     }
@@ -4412,26 +4425,32 @@ struct Inked<'a> {
 }
 
 impl<'a> Inked<'a> {
-    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions) -> Self {
+    /// The art `art` of `doc` for its image of `region`, drawn at `scale` pixels per point.
+    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions, (region, scale): (Rect, f64)) -> Self {
+        let overprints = o.composited_overprints(doc);
+        let mut printing = |d: &Document, art: &Node, spots: &mut spots::Spots, most: usize| {
+            spots.overprints = overprints.clone();
+            printed_inks(d, art, spots, (region, None), scale, most).ok()
+        };
         let art = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
         let mut inked = Self { doc: Cow::Borrowed(doc), art, spots: FlattenedSpots::None, missed_registration: FlattenedSpots::None };
         if !o.keeps_spots() {
             return inked;
         }
-        inked.find(o);
+        inked.find(o, &mut printing);
         let mixed = |inked: &Self| [&inked.spots, &inked.missed_registration].into_iter().any(|spots| matches!(spots, FlattenedSpots::Mixed));
         // A plate can't recolor what a placed document shows.
         if mixed(&inked)
             && let Some((opened, art)) = spots::opened::with_placed_art(doc, &inked.art)
         {
             (inked.doc, inked.art) = (Cow::Owned(opened), art);
-            inked.find(o);
+            inked.find(o, &mut printing);
         }
         inked
     }
 
-    fn find(&mut self, o: &FlattenOptions) {
-        (self.spots, self.missed_registration) = FlattenedSpots::for_plates(&self.doc, &self.art, &o.converted_spots, &o.spot_plates);
+    fn find(&mut self, o: &FlattenOptions, printing: &mut spots::PrintingInks<'_>) {
+        (self.spots, self.missed_registration) = FlattenedSpots::where_printing(&self.doc, &self.art, &o.converted_spots, &o.spot_plates, printing);
     }
 }
 
@@ -4479,7 +4498,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let (width, height) = vectorcraft_render::region_pixels(region, scale);
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
-    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o);
+    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o, (region, scale));
     let (spots, missed_registration) = (spots.overprinting(overprints.clone()), missed_registration.overprinting(overprints));
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
@@ -4696,6 +4715,19 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
         FlattenedSpots::Mixed => return Ok(true),
         FlattenedSpots::Kept(spots) | FlattenedSpots::Process(spots) => spots,
     };
+    Ok(!printed_inks(doc, art, spots, (region, clip), scale, 1)?.is_empty())
+}
+
+/// The first `most` of the inks of `spots` that print in the part of `region` that `clip` shows, as
+/// [`prints_spots`] finds them.
+fn printed_inks(
+    doc: &Document,
+    art: &Node,
+    spots: &spots::Spots,
+    (region, clip): (Rect, Option<&PathData>),
+    scale: f64,
+    most: usize,
+) -> Result<Vec<String>> {
     let scale = scale.min(2.0);
     let draw = |d: &Document, art: Node, region: Rect, scale: f64, anti_alias: vectorcraft_render::AntiAlias| {
         let opts = vectorcraft_render::RenderOptions {
@@ -4718,15 +4750,10 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
         }
         None => None,
     };
-    for ink in spots.inks() {
+    let prints = |ink: &str| -> Result<bool> {
         let (mut d, plate) = spots.plate(doc, art, ink);
         let (inked, width) = draw(&d, plate.clone(), region, scale, Default::default())?;
-        let Some((clip, shown)) = &shown else {
-            if inked.iter().any(|v| *v > 0) {
-                return Ok(true);
-            }
-            continue;
-        };
+        let Some((clip, shown)) = &shown else { return Ok(inked.iter().any(|v| *v > 0)) };
         if inked.iter().zip(shown).any(|(ink, clip)| *ink > 0 && *clip == 255) {
             return Ok(true);
         }
@@ -4748,8 +4775,18 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
                 return Ok(true);
             }
         }
+        Ok(false)
+    };
+    let mut found = vec![];
+    for ink in spots.inks() {
+        if found.len() == most {
+            break;
+        }
+        if prints(ink)? {
+            found.push(ink.to_owned());
+        }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// How many times larger [`prints_spots`] draws the pixels on the edge of a clip. Ink that shows there
@@ -12432,8 +12469,13 @@ mod tests {
         assert_eq!(at_source, 1);
     }
 
+    /// The names of the spot plates of `raster`.
+    fn plate_names(raster: &Raster) -> BTreeSet<String> {
+        raster.blob.spot_plates().into_iter().map(|(name, _)| name).collect()
+    }
+
     /// An image has a plate for each spot ink in it, also when the images of its group have more spot inks
-    /// together than one image can hold.
+    /// together than one image can hold, and when one symbol instance has all of them.
     #[test]
     fn each_image_of_a_group_has_plates_for_its_own_spot_inks() {
         let mut d = Document::new(400.0, 100.0);
@@ -12460,18 +12502,93 @@ mod tests {
         let o = FlattenOptions { balance: 1.0, line_art_ppi: 72.0, ink_images: true, ..Default::default() };
         let inks = |range: std::ops::Range<u32>| range.map(|i| format!("Ink {i}")).collect::<BTreeSet<_>>();
 
-        for grouped in [false, true] {
+        for kind in ["objects", "a group", "a symbol"] {
             let mut d = d.clone();
             let layer = d.layers[0].id;
-            let roots = if grouped { vec![Node::group(d.alloc_id(), art.iter().cloned().map(Arc::new).collect())] } else { art.clone() };
+            let group = Node::group(d.alloc_id(), art.iter().cloned().map(Arc::new).collect());
+            let roots = match kind {
+                "objects" => art.clone(),
+                "a group" => vec![group],
+                _ => {
+                    d.symbols.push(Symbol { name: "Inks".into(), art: Arc::new(group), dynamic: false });
+                    vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inks".into(), xf: Affine::IDENTITY })]
+                }
+            };
             let ids: Vec<_> = roots.into_iter().map(|n| d.insert(Some(layer), usize::MAX, n).unwrap()).collect();
 
             let planned = plan(&d, &ids, &o, true, None).unwrap();
 
             let rasters = planned.flat.iter().flat_map(|f| &f.images).filter_map(|image| image.raster.as_ref());
-            let mut plates: Vec<BTreeSet<String>> = rasters.map(|r| r.blob.spot_plates().into_iter().map(|(name, _)| name).collect()).collect();
+            let mut plates: Vec<BTreeSet<String>> = rasters.map(plate_names).collect();
             plates.sort();
-            assert_eq!(plates, [inks(0..15), inks(15..30)], "grouped: {grouped}");
+            assert_eq!(plates, [inks(0..15), inks(15..30)], "{kind}");
+        }
+    }
+
+    /// An image of a part of an object with many spot inks has a plate for each ink that prints there, those
+    /// under art that overprints among them. One where more print than it holds, or whose object has more
+    /// than are looked for, has none and notes it. One where none prints has nothing to note.
+    #[test]
+    fn an_image_counts_only_the_spot_inks_that_print_in_it() {
+        for (strips, all, covered, keeps) in [
+            (0_u32, 30_u32, false, true),
+            (1, 30, false, true),
+            (28, 30, false, true),
+            (28, 30, true, true),
+            (29, 30, false, false),
+            (1, 128, false, true),
+            (1, 129, false, false),
+        ] {
+            let mut d = Document::new(8.0 * f64::from(all), 20.0);
+            d.color_mode = ColorMode::Cmyk;
+            let mut members = vec![];
+            for i in 0..all {
+                let (name, color) = (format!("Ink {i}"), Color::cmyk(0.0, 0.5, 0.5, 0.0));
+                let x = 8.0 * f64::from(i);
+                let look = Appearance::basic(spot_tint(&name, color, 1.0), Paint::None, 0.0);
+                members.push(Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 8.0, 20.0)), look)));
+                d.swatches.push(Swatch { name, paint: Paint::solid(color), global: true, spot: true });
+            }
+            if covered {
+                let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0);
+                let mut over = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 240.0, 20.0)), look);
+                over.appearance.fill_mut().unwrap().overprint = true;
+                members.push(Arc::new(over));
+            }
+            let art = Node::group(d.alloc_id(), members);
+            let o = FlattenOptions { ink_images: true, prints_overprints: true, ..Default::default() };
+            // The image reaches a pixel of 1 pt past its area, up to 1 pt before the next strip.
+            let area = Rect::new(-10.0, 0.0, 8.0 * f64::from(strips) - 2.0, 20.0);
+
+            let raster = render_raster(&d, &[art], area, 72.0, None, &o).unwrap();
+
+            let expected: BTreeSet<String> = if keeps { (0..strips).map(|i| format!("Ink {i}")).collect() } else { BTreeSet::new() };
+            assert_eq!((plate_names(&raster), raster.mixed_spots), (expected, !keeps), "{strips} strips of {all}, covered: {covered}");
+        }
+    }
+
+    /// A symbol instance that the plan leaves as it is is drawn only in the images that it can paint in,
+    /// alone and in a group.
+    #[test]
+    fn images_leave_out_a_symbol_instance_beside_them() {
+        let mut d = Document::new(300.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+        let xf = Affine::translate((100.0, 0.0));
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf }));
+        let group = Arc::new(Node::group(d.alloc_id(), vec![instance.clone()]));
+        let symbols = d.symbol_boxes();
+        for (case, root) in [("alone", instance), ("in a group", group)] {
+            let drawn = DrawnNode::roots(vec![root.clone()], &[root], &HashSet::new(), &symbols);
+            let holds_instance = |x: f64| {
+                let mut found = false;
+                for n in drawn.iter().filter_map(|n| n.in_area(Rect::new(x, 0.0, x + 30.0, 40.0))) {
+                    n.walk(&mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+                }
+                found
+            };
+            assert_eq!([0.0, 50.0, 100.0, 130.0, 160.0].map(holds_instance), [false, false, true, true, false], "{case}");
         }
     }
 
