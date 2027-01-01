@@ -16,11 +16,11 @@
 //! out the ids of the plug-ins that tests install (`plugin.<plugin>.<command>`), and in `app.run` the ids
 //! that panels put together from parts (`ui.<panel>.<command>`, less the ones in [`LISTED`]).
 //!
-//! In the desktop app's code that ships, it reads an id that comes before a `json!(…)`, as the first
-//! argument of a call or the first part of a tuple ([`shipped`]). A tuple can hold the command for a later
-//! `app.run(command, params)`, so the id counts wherever the two are run. Names of settings have the same
-//! form (`("security.openPassword", json!(text))`), so the id has to be in the family of a command, as
-//! `pdf.preset.rename` is in the one of `pdf.preset.save`.
+//! In the desktop app's code that ships, it reads an id that comes before a `json!(…)`, a `&json!(…)` or a
+//! `serde_json::json!(…)`, as the first argument of a call or the first part of a tuple ([`shipped`]). A
+//! tuple can hold the command for a later `app.run(command, params)`, so the id counts wherever the two are
+//! run. Names of settings have the same form (`("security.openPassword", json!(text))`), so the id has to be
+//! in the family of a command, as `pdf.preset.rename` is in the one of `pdf.preset.save`.
 
 use std::collections::HashSet;
 
@@ -104,14 +104,17 @@ pub(super) fn shipped(file: &File, ids: &Ids) -> Vec<Hit> {
     named.map(|(at, id)| file.hit(at, Rule::UnknownCommand, "", note(&id, false))).collect()
 }
 
-/// The string literal right after the `(` at `open`, with its place, when a `json!` is the next value.
+/// The string literal right after the `(` at `open`, with its place, when a `json!` is the next value, also one with a
+/// `&` or a `serde_json::` before it.
 fn before_json(file: &File, open: usize) -> Option<(usize, String)> {
     let m = &file.m;
     let at = |from: usize, byte: u8| Some(skip_ws(m, from)).filter(|&at| m.get(at) == Some(&byte));
     let start = at(open + 1, b'"')?;
     let end = start + 1 + m[start + 1..].iter().position(|&c| c == b'"')?;
-    let next = skip_ws(m, at(end + 1, b',')? + 1);
-    let text = m[next..].starts_with(b"json!").then(|| file.src[start + 1..end].to_vec())?;
+    let next = at(end + 1, b',')? + 1;
+    let next = skip_ws(m, at(next, b'&').map_or(next, |borrow| borrow + 1));
+    let value = m[next..].strip_prefix(b"serde_json::").unwrap_or(&m[next..]);
+    let text = value.starts_with(b"json!").then(|| file.src[start + 1..end].to_vec())?;
     Some((start, String::from_utf8(text).ok()?))
 }
 
@@ -388,6 +391,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "app.run(\"file.shut\", json!({}))?;",
             "if let Err(e) = app.run(\"file.shut\", json!({})) {\n    app.status(e);\n}",
             "let step = (\n    \"file.shut\",\n    // No parameters.\n    json!({}),\n);",
+            "app.session.execute(\"file.shut\", &json!({}))?;",
+            "app.run(\"file.shut\", serde_json::json!({}))?;",
+            "app.session.execute(\n    \"file.shut\",\n    &serde_json::json!({}),\n)?;",
         ] {
             assert_eq!(notes(code), ["no command has the id `file.shut`"], "{code}");
         }
@@ -397,6 +403,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "app.run(\"file.close\", json!({}))?;",
             "app.run(\"window.next\", json!({}))?;",
             "app.run(\"window.panel.minimize\", json!({}))?;",
+            "app.session.execute(\"file.close\", &json!({}))?;",
+            "app.run(\"file.close\", serde_json::json!({}))?;",
             "row(\"ui.swatches.menu\", json!({}));",
             "app.run(id, json!({}))?;",
             "let field = (\"name\", json!(name));",

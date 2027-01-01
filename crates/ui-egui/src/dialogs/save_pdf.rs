@@ -323,7 +323,7 @@ fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) 
             app.status(e);
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedPdfExport>(id) {
-                    choose_previous(app, open, dialog);
+                    choose_previous(open, dialog);
                 }
             });
         }
@@ -800,15 +800,13 @@ fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), S
     app.run(command, params).map(|_| ())
 }
 
-/// Choose the preset again that the `dialog` had at the last look, when it is still there: [`preset_event`] was refused,
-/// and the dialog already has the refused name as its chosen preset. The options and the passwords stay.
-fn choose_previous(app: &VectorcraftApp, open: &SavePdfOpen, dialog: &mut HostedPdfExport) {
+/// Choose the preset again that the `dialog` had at the last look, also one that is deleted by now: [`preset_event`] was
+/// refused, and the dialog already has the refused name as its chosen preset. The options and the passwords stay.
+fn choose_previous(open: &SavePdfOpen, dialog: &mut HostedPdfExport) {
     let Some(previous) = open.options["preset"].as_str() else { return };
-    if pdf::presets(&app.session).iter().any(|name| name == previous) {
-        // `HostedPdfExport::preset` sets only the name, and takes the dialog by value.
-        let own = std::mem::replace(dialog, HostedPdfExport::new(APP, PdfSettings::default()));
-        *dialog = own.preset(previous);
-    }
+    // `HostedPdfExport::preset` sets only the name, and takes the dialog by value.
+    let own = std::mem::replace(dialog, HostedPdfExport::new(APP, PdfSettings::default()));
+    *dialog = own.preset(previous);
 }
 
 /// The preset editor's OK: `pdf.preset.save`, then back to Edit → PDF Presets on it.

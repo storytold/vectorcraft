@@ -908,22 +908,42 @@ fn reset_names_a_chosen_preset_that_is_gone() {
     }
 }
 
-/// The row menu in the open preset list renames and deletes a saved preset. A renamed preset keeps its description and
-/// options and stays the chosen one. After the chosen one is deleted, `ui.dialogReset` has no preset to go back to.
+/// Save PDF on the saved preset `Mine`, which `pdf.preset.save` makes with the params `mine`.
+fn panel_on_mine(mine: Value) -> Panel {
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1100.0, 1000.0));
+    panel.app().run("pdf.preset.save", mine).unwrap();
+    panel.app().run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    panel.frame();
+    panel
+}
+
+/// Opens the name prompt of New…, or of Rename… in the menu of the Preset field, and types `name` in it.
+fn type_preset_name(panel: &mut Panel, rename: bool, name: &str) {
+    if rename {
+        panel.prompt_preset_name("Preset");
+    } else {
+        panel.click("New…");
+    }
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(name);
+}
+
+/// The menu of the Preset field renames and deletes the chosen saved preset. A renamed preset keeps its description and
+/// options and stays the chosen one. After the preset is deleted, `ui.dialogReset` has no preset to go back to.
 #[test]
-fn the_preset_list_renames_and_deletes_a_saved_preset() {
+fn the_preset_field_renames_and_deletes_a_saved_preset() {
     for rename in [true, false] {
-        let (app, _) = app();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1100.0, 1000.0));
-        panel.app().run("pdf.preset.save", json!({"name": "Mine", "description": "For the site", "thumbnails": true})).unwrap();
-        panel.app().run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
-        panel.frame();
+        let mut panel = panel_on_mine(json!({"name": "Mine", "description": "For the site", "thumbnails": true}));
         if rename {
-            panel.rename_preset_row("Preset", "Mine", "Proofs");
+            type_preset_name(&mut panel, true, "Proofs");
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         } else {
-            panel.delete_preset_row("Preset", "Mine");
+            panel.secondary_click_role("Preset", craft::ui::contract::Role::COMBO_BOX);
+            panel.click_menu_item("Delete");
         }
+        panel.frame();
         let mut app = panel.app();
         let saved = app.session.prefs.pdf_presets.iter();
         let saved: Vec<_> = saved.map(|p| (p.name.clone(), p.description.clone(), p.settings.thumbnails)).collect();
@@ -940,40 +960,61 @@ fn the_preset_list_renames_and_deletes_a_saved_preset() {
     }
 }
 
-/// The preset list takes the name `default`, and `pdf.preset.save` refuses it. After the refused rename or new preset, the
-/// dialog has the preset, the changed options and the password from before, also an option that is off.
+/// `pdf.preset.save` refuses to rename a preset when another one got the new name after the prompt opened, and to save a
+/// new preset with an option out of range. The dialog then has the preset, the changed options and the password from
+/// before, also an option that is off.
 #[test]
 fn a_refused_preset_name_keeps_the_chosen_preset() {
     for rename in [true, false] {
-        let (app, _) = app();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1100.0, 1000.0));
-        panel.app().run("pdf.preset.save", json!({"name": "Mine", "marks": {"trim": true}})).unwrap();
-        panel.app().run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
-        panel.frame();
+        let mut panel = panel_on_mine(json!({"name": "Mine", "marks": {"trim": true}}));
+        type_preset_name(&mut panel, rename, "Proofs");
         set_field(&panel.app(), "thumbnails", json!(true));
         set_field(&panel.app(), "compatibility", json!("1.3"));
         set_field(&panel.app(), "flattenerPreset", json!("Low Resolution"));
         set_field(&panel.app(), "compatibility", json!("1.4"));
         set_field(&panel.app(), "security.openPassword", json!("open"));
+        if !rename {
+            set_field(&panel.app(), "marks.offset", json!(100));
+        }
         panel.frame();
         let before = fields(&panel.app());
         assert_eq!(before["flattenerPreset"], "Low Resolution", "off from PDF 1.4 on");
         if rename {
-            panel.rename_preset_row("Preset", "Mine", "default");
-        } else {
-            panel.click("New…");
-            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text("default");
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            panel.frame();
+            // The dialog gets the new list of presets with the next frame, after the prompt took the name.
+            panel.app().run("pdf.preset.save", json!({"name": "Proofs"})).unwrap();
         }
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
         let app = panel.app();
-        assert!(app.ui.status.contains("`default`"), "rename: {rename}: {}", app.ui.status);
+        let (refusal, kept) = if rename { ("a preset named `Proofs` exists", "Mine, Proofs") } else { ("marks.offset", "Mine") };
+        assert!(app.ui.status.contains(refusal), "rename: {rename}: {}", app.ui.status);
         let saved: Vec<_> = app.session.prefs.pdf_presets.iter().map(|preset| preset.name.as_str()).collect();
-        assert_eq!(saved, ["Mine"], "rename: {rename}");
+        assert_eq!(saved.join(", "), kept, "rename: {rename}");
         assert_eq!(fields(&app), before, "rename: {rename}");
         assert_eq!(with_pdf(&app, |d| d.settings().security.open_password.clone()), "open", "rename: {rename}");
+    }
+}
+
+/// A rename of a preset that was deleted after the name prompt opened is refused, before the dialog's next frame and after
+/// it. The dialog then has the deleted preset as its chosen one, and `ui.dialogReset` names it.
+#[test]
+fn a_refused_rename_of_a_deleted_preset_keeps_its_name() {
+    const GONE: &str = "no saved PDF preset named `Mine`";
+    for frame in [false, true] {
+        let mut panel = panel_on_mine(json!({"name": "Mine", "thumbnails": true}));
+        let before = fields(&panel.app());
+        type_preset_name(&mut panel, true, "Proofs");
+        panel.app().run("pdf.preset.delete", json!({"name": "Mine"})).unwrap();
+        if frame {
+            panel.frame();
+        }
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        let mut app = panel.app();
+        assert!(app.ui.status.contains(GONE), "a frame between: {frame}: {}", app.ui.status);
+        assert!(app.session.prefs.pdf_presets.is_empty(), "a frame between: {frame}");
+        assert_eq!(app.run("ui.dialogReset", json!({})).unwrap_err(), GONE, "a frame between: {frame}");
+        assert_eq!(fields(&app), before, "a frame between: {frame}");
     }
 }
 

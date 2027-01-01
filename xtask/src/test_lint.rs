@@ -1263,7 +1263,7 @@ impl Rule {
                 "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
             }
             Rule::UnknownCommand => {
-                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares, or for `app.run` one that `crates/mcp/src/ui_catalog.rs` lists; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
