@@ -26,6 +26,25 @@ fn threads(s: &Session) -> Vec<Vec<u64>> {
     s.doc().unwrap().doc.text_threads.iter().map(|t| t.iter().map(|i| i.0).collect()).collect()
 }
 
+/// `story` threaded through area type frames side by side, 150 points wide and as high as `heights`. A frame with no
+/// room for a line stays empty.
+fn frames_of(story: &str, heights: &[u32]) -> (Session, Vec<u64>) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 1000, "height": 300})).unwrap();
+    let mut ids: Vec<u64> = vec![];
+    for (i, height) in heights.iter().enumerate() {
+        let (x, text) = (10 + 190 * i, if i == 0 { story } else { "" });
+        let area = json!({"x": x, "y": 10, "text": text, "area": {"width": 150, "height": height}});
+        let id = new_id(s.execute("text.create", &area).unwrap());
+        if let Some(from) = ids.last() {
+            s.execute("text.thread.add", &json!({"from": from, "to": id})).unwrap();
+        }
+        ids.push(id);
+    }
+    assert_eq!(threads(&s), [ids.clone()]);
+    (s, ids)
+}
+
 /// `story` threaded through three area type frames, of 150 by 60, 40 and `last` points, each
 /// showing part of it.
 fn three_frames(story: &str, last: f64) -> (Session, [u64; 3]) {

@@ -223,31 +223,21 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         // The sources of the story: live frames, plus frames deleted by this edit.
         let mut sources: Vec<TextObject> = vec![];
         let mut source_ids = vec![];
-        let mut later_wins = vec![];
-        let mut earlier_wins = vec![];
+        let mut restyled = vec![];
         let mut live = vec![];
         // For each source, whether a frame that is point type now came right before it.
         let mut cuts = vec![];
         let mut cut = false;
         for id in &thread {
             if let Some(t) = text_of(doc, *id) {
-                let old = text_of(before, *id);
-                let source = story_source(t);
-                // A frame whose first paragraph was just restyled gives the paragraph it
-                // shares with the frame before it that style.
-                later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
-                // A frame whose last paragraph was just restyled keeps that style in the
-                // paragraph it shares with the frame after it, even when it is empty.
-                earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
-                sources.push(source);
+                restyled.push(Restyled::since(before, *id, t));
+                sources.push(story_source(t));
                 cuts.push(std::mem::take(&mut cut));
                 source_ids.push(*id);
                 live.push(*id);
             } else if let Some(old) = deleted_frame(before, doc, *id) {
-                let source = story_source(old);
-                later_wins.push(false);
-                earlier_wins.push(false);
-                sources.push(source);
+                restyled.push(Restyled::default());
+                sources.push(story_source(old));
                 cuts.push(std::mem::take(&mut cut));
                 source_ids.push(*id);
             } else {
@@ -259,9 +249,10 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
         // A frame that is point type now took its text with it: the frames after it keep their look.
         if cuts.contains(&true) {
-            keep_sources_look(doc, &source_ids, &mut sources, &cuts);
+            keep_sources_look(doc, &source_ids, &mut sources, &restyled, &cuts);
         }
         let source_refs: Vec<&TextObject> = sources.iter().collect();
+        let (later_wins, earlier_wins): (Vec<bool>, Vec<bool>) = restyled.iter().map(|r| (r.first, r.last)).unzip();
         let paras = vectorcraft_text::thread::story_paras_restyled(&source_refs, &later_wins, &earlier_wins);
         let styles = TypeStyles::of(doc);
         let mut story =
@@ -613,6 +604,25 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     }
 }
 
+/// Whether an edit gave the first or the last paragraph of a frame other attributes. The paragraph that the
+/// frame shares with the frame beside it then takes them
+/// ([`vectorcraft_text::thread::story_paras_restyled`]), also when its part in the frame is empty.
+#[derive(Clone, Copy, Default)]
+struct Restyled {
+    first: bool,
+    last: bool,
+}
+
+impl Restyled {
+    /// What the edit made from `before` changed in `t`, the frame `id`.
+    fn since(before: &Document, id: NodeId, t: &TextObject) -> Self {
+        text_of(before, id).map_or_else(Self::default, |old| Self {
+            first: old.para_at(0) != t.para_at(0),
+            last: old.para_at(old.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1),
+        })
+    }
+}
+
 /// Where a story stands after some of its frames, for the frames that a change of the threads leaves with
 /// the text they hold ([`StoryEnd::pass`]).
 #[derive(Default)]
@@ -748,13 +758,25 @@ fn end_with_paragraph(t: &mut TextObject, next: ParaStyle, parted: bool) {
 /// the breaks between them, that keep the look they have there ([`StoryEnd::pass`]), for [`reflow`] to count
 /// the story anew. `was` may start with the frame that comes right before `story` in the thread. `flows`: whether
 /// the story flows again in any case. When it does not, the empty paragraph that a frame ends with keeps its
-/// attributes: changing the frame would make the story flow, and text could move between the frames.
-fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
-    let mut end = StoryEnd::default();
+/// attributes: changing the frame would make the story flow, and text could move between the frames. `before` is
+/// the document that the edit started from, when the edit can also have restyled the frames ([`settled_paras`]).
+fn keep_look(before: Option<&Document>, d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
     let mut rest = was.iter();
+    let cuts: Vec<bool> = story.iter().map(|id| rest.position(|w| w == id) != Some(0)).collect();
+    if let Some(before) = before {
+        let frame = |(id, cut): (&NodeId, &bool)| text_of(d, *id).map(|t| (*id, (t, Restyled::since(before, *id, t), *cut)));
+        let (ids, frames): (Vec<NodeId>, Vec<_>) = story.iter().zip(&cuts).filter_map(frame).unzip();
+        for (id, paras) in ids.into_iter().zip(settled_paras(&frames)) {
+            if let Some(paras) = paras
+                && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
+            {
+                t.set_paragraph_styles(paras);
+            }
+        }
+    }
+    let mut end = StoryEnd::default();
     let mut previous = None;
-    for id in story {
-        let cut = rest.position(|w| w == id) != Some(0);
+    for (id, cut) in story.iter().zip(cuts) {
         let Some(look) = text_of(d, *id).and_then(|t| end.pass(t, cut)) else { continue };
         if let Some((next, parted)) = look.start.filter(|(_, parted)| *parted || flows)
             && let Some(NodeKind::Text(t)) = previous.and_then(|id| d.node_mut(id)).map(|n| &mut n.kind)
@@ -771,10 +793,40 @@ fn keep_look(d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
     }
 }
 
+/// The attributes that [`reflow`] gives the paragraphs of each of the `frames`, as far as they change: a paragraph
+/// that two frames hold takes those of the frame in which the edit restyled it. The frames are in the order of their
+/// story, each with what the edit restyled in it and whether a different frame came right before it, where a
+/// paragraph does not go on with its attributes.
+fn settled_paras(frames: &[(&TextObject, Restyled, bool)]) -> Vec<Option<Vec<ParaStyle>>> {
+    let parts = frames.chunk_by(|_, (_, _, cut)| !cut);
+    parts
+        .flat_map(|part| {
+            let texts: Vec<&TextObject> = part.iter().map(|(t, _, _)| *t).collect();
+            let (later_wins, earlier_wins): (Vec<bool>, Vec<bool>) = part.iter().map(|(_, restyled, _)| (restyled.first, restyled.last)).unzip();
+            let story = vectorcraft_text::thread::story_paras_restyled(&texts, &later_wins, &earlier_wins);
+            let mut first = 0;
+            let settled = |t: &&TextObject| {
+                let own = t.paragraph_styles();
+                let paras: Vec<ParaStyle> = story.iter().skip(first).take(own.len()).cloned().collect();
+                first += own.len().saturating_sub(1);
+                (paras != own).then_some(paras)
+            };
+            texts.iter().map(settled).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Gives the `sources` of a story that [`reflow`] flows, the text of the frames `ids` in their order, the attributes
-/// and the breaks that keep the look they have ([`StoryEnd::pass`]). `cuts` tells for each one whether a frame that is
-/// point type now came right before it.
-fn keep_sources_look(doc: &mut Document, ids: &[NodeId], sources: &mut [TextObject], cuts: &[bool]) {
+/// and the breaks that keep the look they have ([`StoryEnd::pass`]). `restyled` and `cuts` tell for each one what the
+/// edit restyled in it ([`settled_paras`]) and whether a frame that is point type now came right before it.
+fn keep_sources_look(doc: &mut Document, ids: &[NodeId], sources: &mut [TextObject], restyled: &[Restyled], cuts: &[bool]) {
+    let frames: Vec<_> = sources.iter().zip(restyled).zip(cuts).map(|((t, restyled), cut)| (t, *restyled, *cut)).collect();
+    let settled = settled_paras(&frames);
+    for (source, paras) in sources.iter_mut().zip(settled) {
+        if let Some(paras) = paras {
+            source.set_paragraph_styles(paras);
+        }
+    }
     let mut end = StoryEnd::default();
     let mut previous: Option<(NodeId, &mut TextObject)> = None;
     for ((id, source), cut) in ids.iter().zip(sources).zip(cuts) {
@@ -1325,7 +1377,7 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         }
         // The thread as it was, with the type that takes a frame's place in that place.
         let old: Vec<NodeId> = thread.iter().map(|id| find(id).and_then(|(_, kept)| *kept).unwrap_or(*id)).collect();
-        keep_look(d, &old, &keep, false);
+        keep_look(None, d, &old, &keep, false);
         changed.push(keep.clone());
         d.text_threads[i] = keep;
     }
@@ -1706,8 +1758,8 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
 /// one frame takes it out of its thread. Every frame must be area type or type on a path, in one list at most. The
 /// stories of the threads this changes flow again ([`reflow`]). What is cut out of one thread, a frame alone or frames
 /// that stay in their order, keeps the look it has there ([`keep_look`], [`restart_unthreaded_counts`]); joined stories
-/// count their lists through.
-pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
+/// count their lists through. `before` is the document without the changes that the patch already made to `d`.
+pub(crate) fn set_threads(before: &Document, d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
     let mut listed = std::collections::HashSet::new();
     for id in threads.iter().flatten() {
         if text_of(d, *id).is_none() {
@@ -1735,7 +1787,7 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
     let parts: Vec<(&[NodeId], Vec<NodeId>)> =
         d.text_threads.iter().filter(|t| t.windows(2).all(in_order)).filter_map(|t| Some((thread_of(t)?, t.clone()))).collect();
     for (was, part) in &parts {
-        keep_look(d, was, part, true);
+        keep_look(Some(before), d, was, part, true);
     }
     for id in changed.iter().chain(threads).flatten() {
         touch(d, *id);
@@ -1896,7 +1948,7 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The first frame after the break starts its story, which keeps the look it has and flows
             // again on this edit.
-            keep_look(d, &chain, &tail, true);
+            keep_look(None, d, &chain, &tail, true);
             if let Some(f) = tail.first() {
                 touch(d, *f);
             }

@@ -1128,6 +1128,73 @@ fn numbers_count_on_from_a_frame_that_the_same_patch_edits() {
     }
 }
 
+/// A paragraph that two frames hold takes the attributes that a patch gives it in one of them. When that takes it out
+/// of its list, and the same patch takes a later frame without numbers out of the thread or makes point type of it, the
+/// frames before that one count as the story now does, and the frame after it keeps the numbers it shows.
+#[test]
+fn a_frame_after_a_cut_keeps_its_numbers_when_the_patch_takes_a_shared_paragraph_out_of_its_list() {
+    fn leave_list(para: &mut ParaStyle) {
+        para.left_indent = para.laid_out_left_indent();
+        para.list = None;
+    }
+    let first: fn(&mut TextObject) = |t| t.edit_paras(Some(0..1), leave_list);
+    let last: fn(&mut TextObject) = |t| {
+        let end = t.paragraph_count();
+        t.edit_paras(Some(end - 1..end), leave_list);
+    };
+    let words = |count: usize| vec!["word"; count].join(" ");
+    // Four words fill a line of a list, and 20 points of height hold a line.
+    let of_four = [words(20), words(12), "Third\nFourth".into()].join("\n");
+    for (story, heights, restyled, change, before, after) in [
+        // The second frame ends the first paragraph, and the third one ends the second paragraph.
+        (
+            of_four.clone(),
+            vec![60, 40, 40, 100],
+            1,
+            first,
+            vec![counted(1, 1), counted(2, 2), vec![], counted(3, 4)],
+            vec![vec![], counted(1, 1), vec![], counted(3, 4)],
+        ),
+        // The first frame ends with a break, and the third one ends the third paragraph.
+        (
+            [words(16), format!("Second\n{}", words(12)), "Fourth\nFifth".into()].join("\n"),
+            vec![60, 40, 40, 100],
+            0,
+            last,
+            vec![counted(1, 1), counted(2, 3), vec![], counted(4, 5)],
+            vec![counted(1, 1), counted(1, 1), vec![], counted(4, 5)],
+        ),
+        // The second frame has no room for a line, and the third one ends the first paragraph.
+        (
+            of_four,
+            vec![60, 5, 40, 40, 100],
+            1,
+            first,
+            vec![counted(1, 1), vec![], counted(2, 2), vec![], counted(3, 4)],
+            vec![vec![], vec![], counted(1, 1), vec![], counted(3, 4)],
+        ),
+    ] {
+        for as_point_type in [false, true] {
+            let case = format!("heights {heights:?}, frame {restyled}, point type {as_point_type}");
+            let (mut s, frames) = frames_of(&story, &heights);
+            s.execute("text.setFormat", &json!({"ids": frames, "list": "number"})).unwrap();
+            let markers = |s: &Session| frames.iter().map(|id| marker_texts(s, *id)).collect::<Vec<_>>();
+            assert_eq!(markers(&s), before, "{case}");
+            let mut staying = frames.clone();
+            let cut = staying.remove(frames.len() - 2);
+            let mut replace = vec![changed_type(&s, frames[restyled], change)];
+            if as_point_type {
+                replace.push(changed_type(&s, cut, |t| t.kind = TextKind::Point));
+            }
+            let lists = if as_point_type { vec![] } else { vec![[cut]] };
+            let patch = based(&mut s, json!({"replace": replace, "threads": lists}));
+            s.execute("document.patch", &patch).unwrap();
+            assert_eq!(threads(&s), [staying], "{case}");
+            assert_eq!(markers(&s), after, "{case}");
+        }
+    }
+}
+
 /// A frame that starts its own paragraph keeps it when the frame between it and an open paragraph leaves.
 #[test]
 fn a_frame_that_starts_a_paragraph_keeps_its_break_when_the_middle_frame_leaves() {

@@ -28802,9 +28802,10 @@ to keep that look:
   indent becomes 0, and its left indent becomes the place where its lines start, the indent of its list level included.
   In a horizontal right-to-left list paragraph the left and right indents also change places, because they are mirrored
   only in a list.
-- A numbered paragraph that would count from another number gets the number it shows as its own (`startNumber`), and the
-  numbered paragraphs after it count on from it. The paragraph keeps that number when its frame joins a thread again;
-  `text.setFormat {restartNumbering: false}` makes it count on from the paragraph before.
+- A numbered paragraph that would count from another number gets the number it shows as its own (`startNumber`, at most
+  999999999, also for a paragraph that shows a larger number), and the numbered paragraphs after it count on from it.
+  The paragraph keeps that number when its frame joins a thread again; `text.setFormat {restartNumbering: false}` makes
+  it count on from the paragraph before.
 
 When the frame before the one that left ends inside a paragraph and the frame after it goes on inside a paragraph with
 the same attributes, a start number apart, the two parts are one paragraph from then on. When the frame after it starts
@@ -28813,10 +28814,10 @@ so its last line is aligned as the last line of a paragraph. When the frame befo
 frame after it keeps the attributes of the paragraph it starts, also when the same `document.patch` changes those of the
 empty paragraph after that break.
 
-In a copy of a frame, the first paragraph has its first-line indent and its bullet or number again, and the numbers
-count from 1; only the point type that `addon.type.releasePath` makes with `keepOriginal` has the look of its frame.
-An exported file that holds only some frames of a story is no such copy: its frames keep the indents and the numbers
-that they show in the document.
+In a copy of a frame, the first paragraph has its first-line indent and its bullet or number again, and numbers without
+a `startNumber` before them count from 1; only the point type that `addon.type.releasePath` makes with `keepOriginal`
+has the look of its frame. An exported file that holds only some frames of a story is no such copy: its frames keep the
+indents and the numbers that they show in the document.
 The first paragraph also starts again, and numbers without a `startNumber` count from 1, in a thread that a patch
 makes of frames in another order or of several stories. After `text.thread.releaseSelection` the frames that stay
 hold the whole story, so its first paragraph starts in the first of them and its numbers count from there.
@@ -30431,8 +30432,8 @@ inserted at or before them, whether the call comes from the menu, MCP or the con
 After Select All in a frame of threaded text, a call without `ids`, `id`, `start` or `end` converts every paragraph of
 every frame of the story, locked and hidden frames included. `ids` naming a locked or hidden frame converts its
 paragraphs too. Without a range, a frame that ends with a paragraph break converts the paragraphs before that break; the
-paragraph that a later frame's text starts stays in its list unless `ids` names that frame too
-([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
+paragraph that a later frame's text starts stays in its list unless the call converts that frame too, named in `ids` or
+after Select All ([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
 When the call converts every frame of the story, the whole story stays selected.
 In threaded type, when the caret's character moved to another frame, the Type tool edits that frame with the caret
 next to the same character, and that frame becomes the selection when it was not selected.
