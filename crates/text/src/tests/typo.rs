@@ -1842,36 +1842,36 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
     assert!(other_sizes >= 20, "lines of another size than the first start {other_sizes} columns");
 }
 
-/// With Ascent and Em Box Height by the letters, a line that starts a column has its own first
-/// baseline there when it goes on in larger type than it starts in, with auto leading and with a
-/// leading that all lines share.
+/// `LineInfo::first_baseline` of a line in two sizes, whose first word has the smaller one, that goes
+/// on to the next column because the first has no room for that word below its last line.
 #[test]
-fn a_line_that_starts_small_has_its_first_baseline_at_the_top_of_a_column() {
-    let (small, start, large) = ("small words\n", "b", " BIG\n");
-    let text = format!("{small}{start}{large}").repeat(6);
-    for first_baseline in [FirstBaseline::Ascent, FirstBaseline::EmBoxHeight] {
-        // The heights leave a 6 pt line no room below the last small line of the first column.
-        for (leading, height) in [(None, 95.0), (Some(36.0), 100.0)] {
-            let mut t = area(&text, style(6.0), Rect::new(0.0, 0.0, 420.0, height), Justify::Left);
-            t.runs = [run(small, 6.0), run(start, 6.0), run(large, 30.0)].repeat(6);
-            for r in &mut t.runs {
-                r.style.leading = leading;
-            }
-            let opts = LayoutOptions {
-                columns: 3,
-                gutter: 10.0,
-                first_baseline,
-                first_baseline_measure: FirstBaselineMeasure::Letters,
-                ..Default::default()
-            };
-            let l = layout_with(db(), &t, &opts);
-            let starts: Vec<&LineInfo> =
-                l.lines.iter().enumerate().filter(|(i, li)| *i == 0 || l.lines[i - 1].region != li.region).map(|(_, li)| li).collect();
-            assert_eq!(starts.len(), 3, "{first_baseline:?} {height}");
-            assert!(text[starts[1].start..].starts_with("b BIG"), "{first_baseline:?} {height}: {:?}", starts[1]);
-            assert!(starts[1].first_baseline > 2.0 * starts[0].first_baseline, "{:?} {:?}", starts[0], starts[1]);
-            for li in starts {
-                assert!((li.baseline - li.first_baseline).abs() < 1e-9, "{first_baseline:?} {height}: {li:?}");
+fn a_line_of_two_sizes_starts_the_next_column_at_its_first_baseline() {
+    use FirstBaselineMeasure::{Font, Letters};
+    let (small, large) = ("One\nTwo\nsmall ", "Large");
+    for model in [vectorcraft_doc::LeadingModel::RomanBaseline, vectorcraft_doc::LeadingModel::EmBoxTop] {
+        for (first_baseline, first_baseline_measure) in [
+            (FirstBaseline::Ascent, Font),
+            (FirstBaseline::Ascent, Letters),
+            (FirstBaseline::CapHeight, Font),
+            (FirstBaseline::XHeight, Font),
+            (FirstBaseline::Leading, Font),
+            (FirstBaseline::EmBoxHeight, Font),
+            (FirstBaseline::EmBoxHeight, Letters),
+        ] {
+            for lower in [0.0, 0.25] {
+                let what = format!("{model:?} {first_baseline:?} {first_baseline_measure:?} {lower}");
+                // Two lines of 12 pt fit in a column, and a third one doesn't.
+                let mut t = area("", style(12.0), Rect::new(0.0, 0.0, 420.0, 36.5), Justify::Left);
+                t.runs = vec![run(small, 12.0), run(large, 18.0)];
+                t.para.leading_model = model;
+                let lines_lower = (lower, 0.0);
+                let opts = LayoutOptions { columns: 2, gutter: 20.0, first_baseline, first_baseline_measure, lines_lower, ..Default::default() };
+                let l = layout_with(db(), &t, &opts);
+                let regions: Vec<usize> = l.lines.iter().map(|li| li.region).collect();
+                assert_eq!(regions, [0, 0, 1], "{what}");
+                let line = &l.lines[2];
+                assert!(line.ascent > 1.4 * l.lines[0].ascent, "{what}: {line:?}");
+                assert!((line.baseline - line.first_baseline).abs() < 1e-9, "{what}: {line:?}");
             }
         }
     }

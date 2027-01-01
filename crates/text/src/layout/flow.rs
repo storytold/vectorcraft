@@ -496,6 +496,14 @@ pub(super) fn line_indents(para: &ParaStyle, first: bool, mirror: bool) -> (f64,
     if mirror { (para.right_indent, start) } else { (start, para.right_indent) }
 }
 
+/// The left and the right indent ([`line_indents`]) that the first paragraph of `t`, whose text is `text`,
+/// sets the lines after its first line at.
+pub(crate) fn later_line_indents(t: &TextObject, text: &str) -> (f64, f64) {
+    let para = t.para_at(0);
+    let rtl = crate::paragraph_is_rtl(text, para.direction);
+    line_indents(para, false, mirrors_indents(para, rtl, t.vertical))
+}
+
 /// Flow paragraphs `paras` (byte ranges) of `t`, each with its own paragraph attributes
 /// (alignment, indents, spacing, direction, mojikumi, leading model…).
 pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: Option<&[Region]>) {
@@ -927,15 +935,12 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &PlacementConte
     // next row/column if it no longer fits).
     loop {
         let before = refit.then(|| pen.clone());
-        let starts_region = pen.prev.is_none();
         let Some((mut baseline, mut x0, mut x1, same_baseline)) = pen.place(est, ind_l, ind_r, word) else {
             cx.out.overflow = cx.text.len() > if *i < n { sg[*i].byte } else { pr.start };
             return None;
         };
-        // Measured by the letters, a line that went on to the next row/column as it was placed has its
-        // first baseline there. Measured by the font, it is as far below the one `est` has there as its
-        // leading is larger.
-        let first_in_region = starts_region || (pen.fb_measure == FirstBaselineMeasure::Letters && pen.prev.is_none());
+        // In the row or column it was placed in, which can be the next one.
+        let first_in_region = pen.prev.is_none();
         let hyphenate = (para.hyphenate && (*hyphen_limit == 0 || *hyphen_run < *hyphen_limit)).then_some((&para.hyphenation, *zone));
         let glyphs: &[SGlyph] = sg;
         let custom_pairs = *custom_pairs;

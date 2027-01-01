@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::{ColorMode, Symbol};
+use vectorcraft_pdf::ArtPages;
 
 use super::build::Frame;
 use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
@@ -80,6 +81,54 @@ pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<
         }
     }
     Some(d)
+}
+
+/// An object that reaches out of the area of the page that drew it: its id, the index of that page and the
+/// object's box.
+pub(super) type Overhang = (NodeId, usize, Rect);
+
+/// The objects of `doc`, a file's pages in the areas `areas`, that show and reach out of the area of the page
+/// that drew them, which `art_pages` gives. None for a single page, and no object whose page isn't known.
+pub(super) fn overhangs(doc: &Document, areas: &[Rect], art_pages: Option<&ArtPages>) -> Vec<Overhang> {
+    fn collect(nodes: &[Arc<Node>], areas: &[Rect], art_pages: &ArtPages, out: &mut Vec<Overhang>) {
+        for n in nodes.iter().filter(|n| n.visible) {
+            if n.is_layer() {
+                collect(n.children().map_or(&[], Vec::as_slice), areas, art_pages, out);
+            } else if let Some(page) = art_pages.page_of(n)
+                && let Some(area) = areas.get(page)
+                && let Some(bounds) = n.visual_bounds()
+                && area.union(bounds) != *area
+            {
+                out.push((n.id, page, bounds));
+            }
+        }
+    }
+    let mut out = vec![];
+    if let Some(art_pages) = art_pages.filter(|_| areas.len() > 1) {
+        collect(&doc.layers, areas, art_pages, &mut out);
+    }
+    out
+}
+
+/// `doc`, a file's pages in a row, without the `overhangs` of the other pages on `area`, that of the page
+/// `page`: the file's page doesn't have them. `None` when there are none.
+#[inline(never)]
+fn page_alone(doc: &Document, overhangs: &[Overhang], page: usize, area: Rect) -> Option<Box<Document>> {
+    fn hide(n: &mut Arc<Node>, ids: &HashSet<NodeId>) {
+        if n.is_layer() {
+            Arc::make_mut(n).children_mut().into_iter().flatten().for_each(|child| hide(child, ids));
+        } else if ids.contains(&n.id) {
+            Arc::make_mut(n).visible = false;
+        }
+    }
+    let on_it = overhangs.iter().filter(|(_, on, bounds)| *on != page && bounds.intersect(area).area() > 0.0);
+    let ids: HashSet<NodeId> = on_it.map(|(id, ..)| *id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut alone = Box::new(doc.clone());
+    alone.layers.iter_mut().for_each(|layer| hide(layer, &ids));
+    Some(alone)
 }
 
 /// Can the layers of `doc` print differently on a page in CMYK (`page_cmyk`) by the colors their
@@ -641,10 +690,15 @@ impl PageView {
         // Drawn on nothing and then seen on white: blending modes have no page to blend with, as in
         // the app that wrote the file.
         let mut renderer = new_renderer();
+        let areas: Vec<Rect> = frame.pages.iter().map(|(area, _)| *area).collect();
+        let overhangs = overhangs(frame.page, &areas, frame.art_pages);
         let pages = planned
             .into_iter()
-            .map(|(ra, region, scale, moved)| {
-                Page::on(frame.page, comparison_render(&mut renderer, frame.page, ra, scale, samples), ra, region, scale, moved)
+            .enumerate()
+            .map(|(i, (ra, region, scale, moved))| {
+                let alone = page_alone(frame.page, &overhangs, i, ra);
+                let page = alone.as_deref().unwrap_or(frame.page);
+                Page::on(page, comparison_render(&mut renderer, page, ra, scale, samples), ra, region, scale, moved)
             })
             .collect();
         Self {
@@ -1122,13 +1176,17 @@ pub(super) struct PageComparison<'a> {
 }
 
 impl<'a> PageComparison<'a> {
-    pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
+    /// The page of `visible` with this index and area, drawn without the `overhangs` of the other pages on it
+    /// ([`page_alone`]), to compare the artboards of `layers` with.
+    pub(super) fn new(visible: &Document, (index, area): (usize, Rect), overhangs: &[Overhang], layers: &'a Document) -> Self {
+        let alone = page_alone(visible, overhangs, index, area);
+        let visible = alone.as_deref().unwrap_or(visible);
         let printed = as_printed(layers);
-        let scale = compare_scale(page);
+        let scale = compare_scale(area);
         let samples = comparison_samples(visible);
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
-        let rendered = comparison_render(&mut new_renderer(), visible, page, scale, samples);
+        let rendered = comparison_render(&mut new_renderer(), visible, area, scale, samples);
         // The two documents' images can share their keys and have different pixels. Keep a
         // separate renderer for the same candidate layers across all the boards weighed.
         #[cfg(test)]
@@ -1589,7 +1647,7 @@ mod tests {
         let (visible, page, _) = squares(1, 0.0, None);
         let (layers, boards, _) = squares(4, 20.3, None);
         CANDIDATE_LAYER_RENDERERS.with(|count| count.set(0));
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         for board in boards {
             assert!(comparison.difference(board) < 0.01);
         }
@@ -1605,7 +1663,7 @@ mod tests {
             params: serde_json::json!({"depth": 20.0, "position": "isometricTop"}),
             visible: true,
         });
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         let first = comparison.difference(boards[0]);
         assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate");
         assert!(comparison.layer_renderer.stats.three_d_built > 0, "the first comparison built the solid");
@@ -1619,7 +1677,7 @@ mod tests {
     fn candidate_differences_match_fresh_renderers() {
         let (visible, page, _) = squares(1, 0.0, None);
         let (layers, boards, _) = squares(3, 20.3, Some(1));
-        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let mut comparison = PageComparison::new(&visible, (0, page[0]), &[], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
             let printed = as_printed(&layers);
             let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board, &[], &[]).any;
@@ -1790,11 +1848,35 @@ mod tests {
             rect: first,
             whole: false,
             pages: vec![],
+            art_pages: None,
             more,
             non_printing: false,
             says_hidden: true,
             lines: HashMap::new(),
         }
+    }
+
+    /// A page is compared without what the other pages draw over it, also what they have on a sublayer. Its own
+    /// art stays, and so does an object whose page isn't known.
+    #[test]
+    fn a_page_is_compared_without_what_the_others_draw_over_it() {
+        let areas = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0)];
+        let mut page = Document::new(100.0, 100.0);
+        let layer = page.layers[0].id;
+        let sublayer = Node::layer(page.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+        let sublayer = page.insert(Some(layer), 0, sublayer).unwrap();
+        let first = square(&mut page, sublayer, Rect::new(80.0, 10.0, 160.0, 20.0));
+        let second = square(&mut page, layer, Rect::new(60.0, 40.0, 140.0, 50.0));
+        let unknown = square(&mut page, layer, Rect::new(10.0, 70.0, 210.0, 80.0));
+        let art_pages = ArtPages::new(vec![first, second], unknown);
+        let found = overhangs(&page, &areas, Some(&art_pages));
+        for (i, hidden) in [second, first].into_iter().enumerate() {
+            let alone = page_alone(&page, &found, i, areas[i]).unwrap();
+            let shown = [first, second, unknown].map(|id| alone.node(id).unwrap().visible);
+            assert_eq!(shown, [first, second, unknown].map(|id| id != hidden), "page {i}");
+        }
+        let clear = Rect::new(0.0, 0.0, 50.0, 100.0);
+        assert!(page_alone(&page, &found, 0, clear).is_none(), "the second page draws nothing there");
     }
 
     #[test]

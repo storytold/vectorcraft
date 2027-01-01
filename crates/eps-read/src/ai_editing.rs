@@ -133,6 +133,11 @@ fn own_without(data: &[u8], mark: &str) -> bool {
 /// VectorCraft wrote without it has the angle clockwise.
 pub const SCRIBBLE_ANGLES: &str = "%VectorCraftScribbleAngles: Counterclockwise";
 
+/// The header comment (after the `%` the reader's lexer takes off) that marks VectorCraft's data
+/// whose previews of placed files have straight alpha, as the format has them. Data VectorCraft wrote
+/// without it has their colors multiplied by the alpha.
+pub const STRAIGHT_PREVIEWS: &str = "%VectorCraftPlacedPreviews: StraightAlpha";
+
 /// The entry in an ink image's dictionary that marks it opaque ([`Node::colorize_opaque`]): 1, or 2
 /// when its white pixels are clear on the canvas ([`Node::colorize_clear_on_screen`]).
 ///

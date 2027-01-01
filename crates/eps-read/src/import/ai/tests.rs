@@ -8063,40 +8063,52 @@ fn placed_pages_of_one_file_keep_images_of_their_own() {
     assert!(keys.iter().all(|k| r.doc.images.contains_key(k)) && r.doc.images.len() == 2, "{keys:?}");
 }
 
-/// A placed file's preview has straight alpha in the data of the app the format comes from, and colors
-/// multiplied by their alpha in other data.
+/// A placed file's preview has straight alpha in the data of the app the format comes from and in
+/// VectorCraft's whose header says so, and colors multiplied by their alpha in other data.
 #[test]
 fn a_placed_files_preview_keeps_the_colors_of_its_translucent_pixels() {
+    use crate::ai_editing::{CREATOR_TEXT, STRAIGHT_PREVIEWS};
+
     let preview = [&b"2 1 8 32 17 "[..], &[128, 30, 60, 120, 9, 59, 118, 194]].concat();
     let data = placed(true, "[5 0 0 -5 0 200]", "a.png", Some(&preview), "");
     let at = data.windows(15).position(|w| w == b"%%Creator: test").unwrap();
+    let illustrator = "%%Creator: Adobe Illustrator(R) 24.0";
+    let own = format!("%%Creator: {CREATOR_TEXT}");
+    let marked = format!("{own}\n%{STRAIGHT_PREVIEWS}");
+    let (straight, multiplied) = ([[30, 60, 120, 128], [59, 118, 194, 9]], [[59, 119, 239, 128], [255, 255, 255, 9]]);
     for (creator, want) in [
-        ("%%Creator: Adobe Illustrator(R) 24.0", [[30, 60, 120, 128], [59, 118, 194, 9]]),
-        ("%%Creator: test", [[59, 119, 239, 128], [255, 255, 255, 9]]),
+        (illustrator, straight),
+        ("%%Creator: test", multiplied),
+        (own.as_str(), multiplied),
+        (marked.as_str(), straight),
+        (format!("%{STRAIGHT_PREVIEWS}\n{own}").as_str(), straight),
     ] {
         let mut data = data.clone();
         data.splice(at..at + 15, creator.bytes());
         let (img, _) = pixels(&read(&data).unwrap().doc);
         assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], want, "{creator}");
     }
-    // Editing data without a creator line has the creator of the program around it.
+    // Editing data without a creator line takes the preview alpha convention from the program around it.
     let mut inner = data;
     inner.drain(at..at + 16);
-    let outer = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 24.0\n%%EndComments\n";
-    let (img, _) = pixels(&super::read_beside(&inner, true, outer, false, NameEncoding::default()).unwrap().doc);
-    assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], [[30, 60, 120, 128], [59, 118, 194, 9]]);
-
     let tile = "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 1\n\
                 [1 0 0 -1 0 40] 0 0 40 40 4 4 0\n(tile.png)`\n%%IncludeFile:tile.png\n\
                 %AI26_BeginPlacedObjectPreview\n1 1 4 32 17 \x40\x0f\x1e\x3c\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n";
-    let source = stream(&format!("{tile}{}", layer(""))).replacen("%%Creator: test", "%%Creator: Adobe Illustrator(R) 24.0", 1);
-    let doc = read(source.as_bytes()).unwrap().doc;
-    assert!(doc.pattern("Placed Artwork").is_some());
-    let mut images = vec![];
-    doc.visit_images(|_, im| images.push(im));
-    let [im] = images.as_slice() else { panic!("expected one pattern image") };
-    let blob = &doc.images[&im.key];
-    assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64]);
+    let source = stream(&format!("{tile}{}", layer("")));
+    for header in [illustrator, marked.as_str()] {
+        let outer = format!("%!PS-Adobe-3.0\n{header}\n%%EndComments\n");
+        let (img, _) = pixels(&super::read_beside(&inner, true, outer.as_bytes(), false, NameEncoding::default()).unwrap().doc);
+        assert_eq!([img.get_pixel(0, 0).0, img.get_pixel(1, 0).0], straight, "outer header {header}");
+
+        let source = source.replacen("%%Creator: test", header, 1);
+        let doc = read(source.as_bytes()).unwrap().doc;
+        assert!(doc.pattern("Placed Artwork").is_some(), "pattern header {header}");
+        let mut images = vec![];
+        doc.visit_images(|_, im| images.push(im));
+        let [im] = images.as_slice() else { panic!("expected one pattern image with header {header}") };
+        let blob = &doc.images[&im.key];
+        assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8(), [15, 30, 60, 64], "pattern header {header}");
+    }
 }
 
 #[test]

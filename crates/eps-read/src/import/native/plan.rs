@@ -297,30 +297,35 @@ pub(super) fn make_slots(
     notes: &mut TypeNotes,
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
+    // Which of them are set in fonts of the file.
+    let mut bound = vec![false; infos.len()];
     let mut made: Vec<Option<Made>> = infos
         .iter()
+        .zip(&mut bound)
         .enumerate()
-        .map(|(k, info)| {
+        .map(|(k, (info, bound))| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
             let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
-            let bound = match &mut node.kind {
-                NodeKind::Text(text) => bind_fonts(text),
-                _ => false,
-            };
-            notes.left_out_of(story);
-            let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind {
-                notes.taller += usize::from(story.fit_first_line(text));
-                notes.deeper += usize::from(story.fit_last_lines(text));
-                if bound {
-                    crate::import::file_fonts::remeasure(text);
-                }
+                *bound = bind_fonts(text);
             }
+            notes.left_out_of(story);
+            let (node, region) = placed(info, story, node, t, to_doc);
             Some((Box::new(node), region))
         })
         .collect();
     share_line_shift(infos, stories, &mut made);
+    // Each frame is fitted with its lines at their final height.
+    for ((story, made), bound) in stories.iter().zip(&mut made).zip(bound) {
+        let (Some(story), Some((node, _))) = (story, made) else { continue };
+        let NodeKind::Text(text) = &mut node.kind else { continue };
+        notes.taller += usize::from(story.fit_first_line(text));
+        notes.deeper += usize::from(story.fit_last_lines(text));
+        if bound {
+            crate::import::file_fonts::remeasure(text);
+        }
+    }
     made
 }
 
@@ -356,8 +361,8 @@ fn share_line_shift(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &m
     }
 }
 
-/// The empty text object a slot of a blank story in an area frame or on a path comes in as, placed
-/// as [`make_slots`] places made type: its frame or path, the object's own where it has one
+/// The empty text object that a slot of a story that draws nothing in an area frame or on a path comes in
+/// as, placed as [`make_slots`] places made type: its frame or path, the object's own where it has one
 /// ([`Story::blank_frame_node`]). `None` for any other slot. The settings left out of its paragraphs
 /// are added to `notes`, as made type's are.
 pub(super) fn blank_frame(info: &SlotInfo, story: &Story, template: (f64, f64), to_doc: Affine, notes: &mut TypeNotes) -> Option<Made> {
@@ -388,8 +393,8 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
-/// Is slot `k` one of a blank story (nothing but spaces and line ends)? Such a story has no type of
-/// its own.
+/// Is slot `k` one of a blank story (nothing but spaces and line ends)? The page has no type for such a
+/// story.
 fn blank_slot(stories: &[Option<Arc<Story>>], k: usize) -> bool {
     stories.get(k).and_then(Option::as_ref).is_some_and(|s| s.is_blank())
 }
@@ -3980,8 +3985,8 @@ pub(super) fn plan(
 }
 
 /// The slots `open` that don't show and are to take the page's hidden type left over, by painting
-/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as such a story
-/// has no type of its own; the blank ones left out come in empty or not at all (see
+/// order: those of blank stories ([`blank_slot`]) only when no other slot is open, as the page has no
+/// type for such a story; the blank ones left out come in empty or not at all (see
 /// `settle_blank_stories`).
 fn readable_first(stories: &[Option<Arc<Story>>], open: Vec<usize>) -> Vec<usize> {
     let blank = |k: &usize| blank_slot(stories, *k);
