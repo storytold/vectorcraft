@@ -637,18 +637,16 @@ fn stored(d: &Document, id: NodeId) -> Option<&Node> {
 /// `f` run on `d` with the art of its stored brushes set on it as [`with_brush_art`] sets it; the
 /// brushes whose art `f` changed are then written back into the library, the color masks of its
 /// images made for their pixels first. The ids it gives that art are the ones [`with_brush_art`]
-/// gives it in the same document. They are in the library before `f` runs, so an entry that `f`
-/// changes keeps the fields that a brush does not read ([`StoredArt::write_back`]).
+/// gives it in the same document.
 pub(crate) fn editing_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -> T {
     if !d.mounted_art.is_empty() {
         return f(d);
     }
-    StoredArt::persist_ids(d);
-    let art = StoredArt::read(d);
+    let mut art = StoredArt::read(d);
     if art.is_empty() {
         return f(d);
     }
-    art.mount_as_stored(d);
+    art.mount(d);
     let before: Vec<Arc<Node>> = d.mounted_art.iter().map(|(n, _)| n.clone()).collect();
     let out = f(d);
     if d.mounted_art.len() != before.len() || d.mounted_art.iter().zip(&before).any(|((n, _), b)| !Arc::ptr_eq(n, b)) {
@@ -1578,6 +1576,17 @@ fn output_file_stamp(_: &str) -> Option<OutputFileStamp> {
 
 thread_local! {
     static OUTPUT_FILES: std::cell::RefCell<Option<OutputFiles>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The files that [`OutputFiles::capture`] is capturing on this thread, for the work an export hands to
+/// another thread.
+pub(in crate::cmd) fn captured_output_files() -> Option<OutputFiles> {
+    OUTPUT_FILES.with_borrow(|files| files.clone())
+}
+
+/// Sets the files that [`OutputFiles::capture`] is capturing on this thread ([`captured_output_files`]).
+pub(in crate::cmd) fn set_captured_output_files(files: Option<OutputFiles>) {
+    OUTPUT_FILES.replace(files);
 }
 
 impl OutputFiles {

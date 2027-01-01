@@ -2146,3 +2146,44 @@ fn export_for_screens_jpgs_open_in_every_colour_model() {
         }
     }
 }
+
+/// An effect of a path in a compound path draws nothing on the canvas, and the vector formats write the outlines
+/// of both paths as they are, without the effect.
+#[test]
+fn vector_files_hold_the_outlines_of_compound_paths_whose_paths_have_effects() {
+    for effect in ["cropMarks", "distort.zigZag", "addon.color.halftone"] {
+        let mut s = session(200.0, 100.0, 1);
+        let squares = [10, 60].map(|x| {
+            let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
+            r["id"].clone()
+        });
+        s.execute("object.compoundPath.make", &json!({"ids": squares})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [squares[1]]})).unwrap();
+        for name in ["t.svg", "t.pdf", "t.eps", "t.ai", "t.dxf", "t.emf", "t.wmf", "t.plt"] {
+            let format = format_for_name(name).unwrap().id;
+            let options = match format {
+                "ai" => json!({"format": format, "aiVersion": "7"}),
+                // With the native document in it, the file would open as that and not as what its page draws.
+                "pdf" => json!({"format": format, "preserveEditing": false}),
+                _ => json!({"format": format}),
+            };
+            let r = s.execute("document.export", &options).unwrap();
+            let bytes = r["text"].as_str().map_or_else(|| b64(&r), |text| text.as_bytes().to_vec());
+            let read = if matches!(format, "eps" | "ai") {
+                vectorcraft_eps::import_with(&bytes, false).unwrap().document
+            } else {
+                let mut opened = Session::new();
+                open(&mut opened, name, &bytes);
+                vectorcraft_doc::Document::clone(&opened.doc().unwrap().doc)
+            };
+            let mut art: Option<craft_geom::Rect> = None;
+            read.walk(|n| {
+                if let Some(b) = n.geometric_bounds().filter(|_| n.path_data().is_some() && !n.is_clipping_path()) {
+                    art = Some(art.map_or(b, |a| a.union(b)));
+                }
+            });
+            let size = art.map(|b| (b.width(), b.height())).unwrap();
+            assert!((size.0 - 80.0).abs() < 0.1 && (size.1 - 30.0).abs() < 0.1, "{effect} in {format}: {size:?}");
+        }
+    }
+}
