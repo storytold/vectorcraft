@@ -1390,8 +1390,8 @@ impl Document {
         self.is_editable_with(&self.locked_artboards(), id)
     }
 
-    /// [`Document::is_editable`] with the locked artboards `locks` of this document, measured
-    /// once for many ids.
+    /// Check visibility and node locks in this document, and artboard locks with `locks`, which
+    /// measures the art once for many ids.
     pub fn is_editable_with(&self, locks: &LockedArtboards, id: NodeId) -> bool {
         self.ancestry(id).is_some_and(|a| a.iter().all(|i| self.node(*i).is_some_and(|n| n.visible && !n.locked))) && !locks.holds_id(id)
     }
@@ -1408,24 +1408,29 @@ impl Document {
         self.locked_artboards_except(usize::MAX)
     }
 
+    /// Measure this document's art against the locked `artboards` from another document state.
+    pub fn locked_artboards_from(&self, artboards: &[Artboard]) -> LockedArtboards<'_> {
+        self.locks_except(artboards, usize::MAX, false)
+    }
+
     /// [`Document::locked_artboards`] leaving out artboard `index`.
     pub fn locked_artboards_except(&self, index: usize) -> LockedArtboards<'_> {
-        self.locks_except(index, false)
+        self.locks_except(&self.artboards, index, false)
     }
 
     /// [`Document::locked_artboards`] starting with the symbol art boxes earlier hit tests kept
     /// ([`Document::kept_symbol_boxes`]). Kept boxes made after it keep its measurements too
     /// ([`crate::symbols::KeptBoxes::keeping`]).
     pub(crate) fn locked_artboards_kept(&self) -> LockedArtboards<'_> {
-        self.locks_except(usize::MAX, true)
+        self.locks_except(&self.artboards, usize::MAX, true)
     }
 
     /// [`Document::locked_artboards_except`], with `kept` measuring with kept art boxes.
-    fn locks_except(&self, index: usize, kept: bool) -> LockedArtboards<'_> {
+    fn locks_except(&self, artboards: &[Artboard], index: usize, kept: bool) -> LockedArtboards<'_> {
         // Art flush with an edge from outside can overlap it by a rounding error, as in
         // `art_bounds_on` (#1295).
         let rects: Vec<Rect> =
-            self.artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
+            artboards.iter().enumerate().filter(|(i, a)| a.locked && *i != index).map(|(_, a)| a.rect.inflate(-1e-6, -1e-6)).collect();
         // The objects of pattern editing mode's layer, a sublayer's objects included.
         fn objects(n: &Node, out: &mut std::collections::HashSet<NodeId>) {
             for c in n.children().into_iter().flatten() {

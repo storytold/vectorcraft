@@ -285,6 +285,22 @@ fn warnings_of(reply: &Value) -> Option<UiRequest> {
     UiRequest::warnings(warnings.into_iter().map(str::to_string).collect())
 }
 
+/// [`warnings_of`] the reply of a command a tool ran, or of the first step that warned when the
+/// command is a `command.batch` without a warning of its own.
+fn command_warnings_of(reply: &Value) -> Option<UiRequest> {
+    std::iter::once(reply).chain(reply["results"].as_array().into_iter().flatten()).find_map(warnings_of)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_reports_the_first_step_that_warned() {
+    let batch = serde_json::json!({"results": [{"id": 1}, {"warning": "First"}, {"warning": "Second"}]});
+    assert_eq!(command_warnings_of(&batch), Some(UiRequest::Status("First".into())));
+    let own = serde_json::json!({"warning": "Own", "results": [{"warning": "First"}]});
+    assert_eq!(command_warnings_of(&own), Some(UiRequest::Status("Own".into())));
+    assert_eq!(command_warnings_of(&serde_json::json!({"results": [{"id": 1}]})), None);
+}
+
 /// A reply that lists its warnings keeps them apart, whether a command or a preview gave it. One
 /// warning is a status message, and a preview's warnings are asked for once.
 #[cfg(test)]
@@ -383,6 +399,11 @@ pub(crate) fn holds_text_selection(id: &str) -> bool {
 }
 
 impl Session {
+    /// Whether tools can pick guides that the current view shows.
+    pub fn guides_pickable(&self, guides_visible: bool) -> bool {
+        guides_visible && !self.guides_locked()
+    }
+
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
     }
@@ -1181,7 +1202,7 @@ impl Session {
                 None
             },
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
-            guides_pickable: view.guides && !self.menu.guides_locked,
+            guides_pickable: self.guides_pickable(view.guides),
             guides_visible: view.guides,
             allow_snapping,
             hide_templates: view.hide_templates,
@@ -3867,7 +3888,7 @@ impl Session {
                     let result = self.execute(&cmd, &p);
                     self.set_drawn_by_hand(outer);
                     let result = result?;
-                    ui.extend(warnings_of(&result));
+                    ui.extend(command_warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
                     pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
                     if let Some(id) = result.get("id").and_then(Value::as_u64) {
@@ -4165,7 +4186,8 @@ pub(crate) fn is_drawing_preview(command: &str, params: &Value) -> bool {
     draws_selectable_art(draw) || (command == "command.batch" && crate::cmd::fileio::is_shape_trail(params))
 }
 
-fn draws_selectable_art(command: &str) -> bool {
+/// Whether `command` draws art that honors Select Newly Drawn Objects.
+pub(crate) fn draws_selectable_art(command: &str) -> bool {
     crate::DRAWS_SHAPE.contains(&command) || crate::DRAWS_NEW_ART.contains(&command)
 }
 

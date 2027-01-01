@@ -1382,6 +1382,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             // The batch reads an action's references to art itself.
             let without_references = crate::action_art::without_references(step_params);
             let step_params = without_references.as_ref().unwrap_or(step_params);
+            let documented = without_restored_new_art(step_id, step_params, step[super::fileio::RESTORED_SELECTION] == true)?;
+            let step_params = documented.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>
@@ -1398,6 +1400,26 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `params` of a batch step that puts the selection back (`restores`), without the new art it names, which only such
+/// a step takes and the description of command `id` leaves out, or the parameter error for a list that does not hold
+/// object ids. `None` when there is nothing to leave out, as for a `select.typePath` that adds to the selection.
+fn without_restored_new_art(id: &str, params: &Value, restores: bool) -> Result<Option<Value>> {
+    let replaces = match id {
+        "select.set" => true,
+        "select.typePath" => params.get("mode").is_none_or(|mode| mode.is_null() || mode == "set"),
+        _ => false,
+    };
+    if !restores || !replaces || params.get(super::select::RESTORED_NEW_ART).is_none() {
+        return Ok(None);
+    }
+    super::ids_param(params, super::select::RESTORED_NEW_ART, id)?;
+    let mut documented = params.clone();
+    if let Some(given) = documented.as_object_mut() {
+        given.remove(super::select::RESTORED_NEW_ART);
+    }
+    Ok(Some(documented))
 }
 
 /// The command id a misspelled `id`, which names no command, most likely meant: the nearest one,
@@ -1418,9 +1440,10 @@ pub(crate) fn unknown_command(id: &str) -> crate::EngineError {
 impl crate::Session {
     /// [`check_params`], and [`check_effect_params`] for the effects `effect.setParams` edits in
     /// this session's document (not as a step of a `command.batch`: what it edits is only there
-    /// once the steps before it ran).
+    /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
-        check_params(id, params)?;
+        let documented = without_restored_new_art(id, params, self.restoring_selection)?;
+        check_params(id, documented.as_ref().unwrap_or(params))?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             for effect in super::effectcmd::set_params_effects(self, params) {
                 check_effect_params(id, &effect, given)?;

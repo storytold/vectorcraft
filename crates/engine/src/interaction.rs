@@ -658,6 +658,10 @@ pub(crate) struct BatchStash {
     /// The documents of `open` that library items were opened in and that had no file of their own when it started
     /// ([`crate::cmd::library::Libraries::opened`]).
     pub(crate) item_docs: Vec<u64>,
+    /// The new art on locked artboards that was selected in the documents of `open` when it started
+    /// ([`Selection::new_art`]), by [`crate::DocState::uid`] and [`crate::DocState::reverts`]: a step that puts the
+    /// selection back can keep it editable, until a Revert replaces the document.
+    pub(crate) new_art: std::collections::HashMap<(u64, u64), Arc<std::collections::HashSet<NodeId>>>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
@@ -669,7 +673,9 @@ pub(crate) struct BatchStash {
 impl BatchStash {
     /// The stash of a batch that starts with `docs` open.
     pub(crate) fn of(docs: &[crate::DocState]) -> Self {
-        Self { open: docs.iter().map(|st| st.uid).collect(), ..Self::default() }
+        let new_art =
+            docs.iter().filter(|st| !st.selection.new_art.is_empty()).map(|st| ((st.uid, st.reverts), st.selection.new_art.clone())).collect();
+        Self { open: docs.iter().map(|st| st.uid).collect(), new_art, ..Self::default() }
     }
 
     /// Keeps `st`, which a step closed or replaced. An error does not bring back a document the batch opened itself, so
