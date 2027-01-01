@@ -393,12 +393,26 @@ fn a_role_that_this_version_does_not_have_keeps_its_swatch() {
     set_role(&mut s, json!({"role": "cut", "ids": [a.0]}));
     assert_eq!(swatches(&s, "cut"), ["Cut 2", "Cut 3"]);
 
-    store(&mut s, json!({"cut": {"swatch": "Die"}, "score": "Score"}));
-    s.execute(SET_ROLE_SWATCH, &json!({"role": "crease", "swatch": "Groove"})).unwrap();
-    let table = &s.doc().unwrap().doc.unknown["packagingRoles"];
-    assert_eq!(table["crease"], "Groove");
-    assert_eq!(table["cut"], json!({"swatch": "Die"}));
-    assert_eq!(table["score"], "Score");
+    // The entries of the roles that keep their swatches stay, also one that can't be read. Crease is read as "Crease 2",
+    // since Cut has its name.
+    store(&mut s, json!({"cut": "Crease", "crease": {"swatch": "Fold"}, "partialCut": "", "score": "Groove"}));
+    add(&mut s, "Ink");
+    s.execute(SET_ROLE_SWATCH, &json!({"role": "perforation", "swatch": "Ink"})).unwrap();
+    assert_eq!(
+        s.doc().unwrap().doc.unknown["packagingRoles"],
+        json!({"cut": "Crease", "crease": {"swatch": "Fold"}, "partialCut": "", "perforation": "Ink", "score": "Groove"})
+    );
+    // Once Cut has another swatch, Crease would be read as "Crease", so its entry is written too.
+    add(&mut s, "Die 2");
+    s.execute(SET_ROLE_SWATCH, &json!({"role": "cut", "swatch": "Die 2"})).unwrap();
+    assert_eq!(
+        s.doc().unwrap().doc.unknown["packagingRoles"],
+        json!({"cut": "Die 2", "crease": "Crease 2", "partialCut": "Partial Cut", "perforation": "Ink", "score": "Groove"})
+    );
+
+    // A swatch that stops being global takes no role along to its new name.
+    s.execute("swatch.edit", &json!({"name": "Groove", "newName": "Line", "spot": false, "global": false})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.unknown["packagingRoles"]["score"], "Groove");
 }
 
 #[test]

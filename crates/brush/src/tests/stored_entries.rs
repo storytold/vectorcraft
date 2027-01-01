@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::*;
+use crate::entries::read_as_new;
 use crate::stored_art::StoredArt;
 
 /// A document that stores `entries` as its brush library.
@@ -251,6 +252,28 @@ fn an_art_color_edit_keeps_the_inferred_hue_shift_key() {
     assert_eq!(Brush::from_json(entry.clone()).unwrap(), now);
     assert_eq!((&entry["colorization"]["later"], &entry["flow"]), (&json!(true), &json!(0.5)));
     assert_eq!(entry["width"], stored_width);
+}
+
+/// An entry that still reads as another brush once its parts are corrected is written without what it kept. Here the
+/// correction gives the art its color, which the Hue Shift without a stored key then takes.
+#[test]
+fn an_entry_that_still_reads_as_another_brush_keeps_nothing() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let entry = |color| {
+        let mut art = rect_art(10.0, 4.0);
+        art.appearance = Appearance::basic(Paint::solid(color), Paint::None, 0.0).into();
+        let mut brush = art_brush(art, ArtScale::Stretch);
+        let BrushKind::Art(art) = &mut brush.kind else { panic!("expected an art brush") };
+        art.colorization = Colorization::HueShift { key: red };
+        stored_form(&brush)
+    };
+    let new = entry(blue);
+    let mut merged = entry(red);
+    merged["colorization"] = json!({"method": "hueShift"});
+    merged["later"] = json!(true);
+    assert_eq!(Brush::from_json(merged.clone()).unwrap().kind.colorization(), Colorization::HueShift { key: red });
+    assert_eq!(read_as_new(merged, new.clone()), new);
 }
 
 /// Older versions left the mark of a clipping path on a path that is not the first one of its clip. It is read as

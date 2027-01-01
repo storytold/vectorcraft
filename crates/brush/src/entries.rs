@@ -141,8 +141,19 @@ fn write_kind(entry: &mut Value, was: &Brush, now: &Brush, copied: bool) {
 /// is when the brush didn't change. It also keeps its name unless the edit renamed the brush: `was` and
 /// `now` can have the name that the library lists, which is numbered when the name of the entry repeats.
 pub fn update_entry(entry: &mut Value, was: &Brush, now: &Brush) {
+    update_entry_inner(entry, was, now, false);
+}
+
+/// [`update_entry`] for `now`, the brush `was` with a copy of its art whose objects have other ids
+/// ([`Document::reid`]). Each object keeps the fields of the one at its place, also when the copy
+/// lost a setting, such as what a connector is attached to.
+pub fn update_entry_with_copy(entry: &mut Value, was: &Brush, now: &Brush) {
+    update_entry_inner(entry, was, now, true);
+}
+
+fn update_entry_inner(entry: &mut Value, was: &Brush, now: &Brush, copied: bool) {
     let name = entry.get("name").filter(|_| was.name == now.name).cloned();
-    write_kind(entry, was, now, false);
+    write_kind(entry, was, now, copied);
     set_name(entry, name.unwrap_or_else(|| now.name.as_str().into()));
 }
 
@@ -150,7 +161,7 @@ pub fn update_entry(entry: &mut Value, was: &Brush, now: &Brush) {
 /// that `new` does, apart from the name. What an entry keeps can read as something else after the edit: a
 /// value that could not be used before, or one that depends on another value. Those parts are corrected
 /// ([`correct_read_parts`]). `new` alone when that is not enough.
-fn read_as_new(mut merged: Value, new: Value) -> Value {
+pub(crate) fn read_as_new(mut merged: Value, new: Value) -> Value {
     if merged == new {
         return new;
     }

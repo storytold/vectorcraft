@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::Value;
-use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter, update_entry};
+use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter, update_entry, update_entry_with_copy};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::is_live;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -623,8 +623,8 @@ impl TypeOutliner {
             |art| Brush { name: brush.name.clone(), kind: BrushKind::Scatter(Scatter { art: Arc::unwrap_or_clone(art), ..scatter.clone() }) };
         let [own, out] = [own, out].map(with_art);
         if let Some(entry) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut).and_then(|list| list.get_mut(slot)) {
-            // First the new ids alone, by which the objects in the entry are found again.
-            update_entry(entry, brush, &own);
+            // First the copy alone: the objects with outlines are found in the entry by its ids.
+            update_entry_with_copy(entry, brush, &own);
             update_entry(entry, &own, &out);
         }
     }

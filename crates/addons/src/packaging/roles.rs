@@ -125,17 +125,24 @@ impl RoleTable {
     }
 
     /// Makes this the role table that `d` stores. The entries of other roles, which this version
-    /// doesn't have, stay as they are stored. So does an entry that is not a string while its role
-    /// has the swatch of its own name, which is how such an entry is read ([`RoleTable::of`]).
+    /// doesn't have, stay as they are stored, and so does the entry of each role that keeps its
+    /// swatch, also one that can't be read. When the table would then be read as another one, all
+    /// four roles are written.
     pub fn store(&self, d: &mut Document) {
-        let mut table = d.unknown.get(ROLES_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
-        for r in Role::ALL {
-            let swatch = self.swatch(r);
-            if swatch != r.name() || table.get(r.id()).is_none_or(Value::is_string) {
-                table.insert(r.id().to_string(), json!(swatch));
+        let was = RoleTable::of(d);
+        let stored = d.unknown.get(ROLES_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+        for all in [false, true] {
+            let mut table = stored.clone();
+            for r in Role::ALL {
+                if all || self.swatch(r) != was.swatch(r) || !table.contains_key(r.id()) {
+                    table.insert(r.id().to_string(), json!(self.swatch(r)));
+                }
+            }
+            d.unknown.insert(ROLES_KEY.to_string(), Value::Object(table));
+            if RoleTable::of(d) == *self {
+                return;
             }
         }
-        d.unknown.insert(ROLES_KEY.to_string(), Value::Object(table));
     }
 }
 

@@ -160,7 +160,8 @@ impl Brushes {
     }
 
     /// Compare document brush `kept` with library brush `name` by definition when both exist,
-    /// or by name when either is missing. A document brush that can't be read matches none.
+    /// or by name when either is missing. A document brush that can't be read matches no brush
+    /// that the library has.
     fn matches_name(&self, kept: &str, name: &str) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
         let ours = self.ours.iter().position(|b| b.name == kept);

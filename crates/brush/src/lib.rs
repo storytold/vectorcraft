@@ -21,7 +21,7 @@ pub mod stored_art;
 pub mod track;
 mod type_boxes;
 mod warp;
-pub use entries::{MadeFrom, stored_names, update_entry};
+pub use entries::{MadeFrom, stored_names, update_entry, update_entry_with_copy};
 pub use reach::{
     Room, draws_with_brush, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_and_effects, reach_inside, reach_within,
     room, room_along,
