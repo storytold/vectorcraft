@@ -21,7 +21,8 @@ use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpec, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SymbolBoxes,
+    Appearance, AppearanceItem, BlendSpec, Document, Effect, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec,
+    SymbolBoxes,
 };
 
 use super::{ClipLimit, item_effects, makes_copies};
@@ -994,10 +995,9 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         count.copies
     }
 
-    /// The copies in the art of symbol `name` as `instance` shows it, or as type shows it inline.
+    /// The copies in the art of symbol `name` as `instance` shows it, or as type shows it inline. Symbols in one
+    /// another have a frame of this function each, so the functions that it calls hold the objects.
     fn symbol(&mut self, name: &str, instance: Option<&Node>, own: bool) -> usize {
-        use vectorcraft_doc::symbol_overrides::{SymbolOverride, apply, instance_art, opacity_switches};
-
         let Some((&name, &art)) = self.art.get_key_value(name) else { return 0 };
         if own && self.counted == Counted::Files && self.level < MAX_DRAWN_DEPTH {
             self.file_symbols.insert(name);
@@ -1006,40 +1006,30 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             return 0;
         }
         // Only an export leaves out what is at 0% opacity.
-        let overrides = instance.filter(|_| self.written.is_some()).map(|n| opacity_switches(art, &n.extras().symbol_overrides));
-        let switched = overrides.unwrap_or_default();
-        let mut art = Arc::clone(art);
-        if !switched.is_empty() {
-            let set = |(path, shown): &(Vec<u32>, bool)| SymbolOverride {
-                path: path.clone(),
-                opacity: Some(if *shown { 1.0 } else { 0.0 }),
-                ..SymbolOverride::default()
-            };
-            apply(Arc::make_mut(&mut art), &switched.iter().map(set).collect::<Vec<_>>());
-        }
-        let copies = self.symbol_art(ShownArt { name, own, switched: switched.clone(), sliced: None }, || Some(art.clone()));
-        let Some((n, xf)) = instance.filter(|_| copies > 0).and_then(|n| match &n.kind {
-            NodeKind::SymbolInstance { xf, .. } => Some((n, *xf)),
-            _ => None,
-        }) else {
-            return copies;
-        };
-
+        let (art, switched) = switched_art(art, instance.filter(|_| self.written.is_some()));
+        let copies = self.symbol_art(ShownArt { name, own, switched: switched.clone(), sliced: None }, &|| Some(art.clone()));
+        let Some(n) = instance.filter(|_| copies > 0) else { return copies };
         // The guides draw some objects once in each cell that they reach.
+        let Some((map, boxes, sliced)) = self.slices(name, n) else { return copies };
+        self.symbol_art(ShownArt { name, own, switched, sliced: Some(sliced) }, &|| sliced_art(&art, n, &map, &boxes))
+    }
+
+    /// How the 9-slice guides of symbol `name` place its art for instance `n`, with what tells this from another
+    /// instance. `None` without guides that place it.
+    #[inline(never)]
+    fn slices(&mut self, name: &str, n: &Node) -> Option<(Box<NineSliceMap>, Rc<SymbolBoxes<'a>>, Sliced)> {
+        let NodeKind::SymbolInstance { xf, .. } = &n.kind else { return None };
         let boxes = self.boxes.get_or_insert_with(|| Rc::new(self.d.symbol_boxes().quick())).clone();
-        let Some(map) = boxes.slice_map(name, xf) else { return copies };
+        let map = boxes.slice_map(name, *xf)?;
         let [a, b, c, d, ..] = xf.as_coeffs();
         let looks = format!("{:?} {:?}", n.extras().symbol_overrides, n.extras().repeater_color);
-        let sliced = Sliced { turned: [a, b, c, d].map(f64::to_bits), looks };
-        self.symbol_art(ShownArt { name, own, switched, sliced: Some(sliced) }, || {
-            let art = instance_art(&art, n);
-            (map.most_placed_with(&art, &boxes) <= MAX_SYMBOL_NODES).then(|| Arc::new(map.place_with(&art, &boxes)))
-        })
+        Some((Box::new(map), boxes, Sliced { turned: [a, b, c, d].map(f64::to_bits), looks }))
     }
 
     /// The copies in the art `shown` of a symbol, which `make` gives when it is not counted yet. Art that
     /// has too many objects to be placed counts as nothing.
-    fn symbol_art(&mut self, shown: ShownArt<'a>, make: impl FnOnce() -> Option<Arc<Node>>) -> usize {
+    #[inline(never)]
+    fn symbol_art(&mut self, shown: ShownArt<'a>, make: &dyn Fn() -> Option<Arc<Node>>) -> usize {
         if let Some(copies) = self.reuse(self.symbols.get(&shown).and_then(|counts| counts.at(self.level))) {
             return copies;
         }
@@ -1093,6 +1083,33 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
         self.deepest = self.deepest.max(nested.deepest);
         copies
     }
+}
+
+/// The art of a symbol with the objects that the overrides of `instance` show or hide, and which they are
+/// ([`ShownArt::switched`]).
+#[inline(never)]
+fn switched_art(art: &Arc<Node>, instance: Option<&Node>) -> (Arc<Node>, Vec<(Vec<u32>, bool)>) {
+    use vectorcraft_doc::symbol_overrides::{SymbolOverride, apply, opacity_switches};
+
+    let switched = instance.map(|n| opacity_switches(art, &n.extras().symbol_overrides)).unwrap_or_default();
+    let mut art = Arc::clone(art);
+    if !switched.is_empty() {
+        let set = |(path, shown): &(Vec<u32>, bool)| SymbolOverride {
+            path: path.clone(),
+            opacity: Some(if *shown { 1.0 } else { 0.0 }),
+            ..SymbolOverride::default()
+        };
+        apply(Arc::make_mut(&mut art), &switched.iter().map(set).collect::<Vec<_>>());
+    }
+    (art, switched)
+}
+
+/// The art of a symbol as the 9-slice guides in `map` place it for instance `n`. `None` when that is too many
+/// objects.
+#[inline(never)]
+fn sliced_art(art: &Node, n: &Node, map: &NineSliceMap, boxes: &SymbolBoxes) -> Option<Arc<Node>> {
+    let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+    (map.most_placed_with(&art, boxes) <= MAX_SYMBOL_NODES).then(|| Arc::new(map.place_with(&art, boxes)))
 }
 
 /// Counted objects, and whether any of them is a copy.
