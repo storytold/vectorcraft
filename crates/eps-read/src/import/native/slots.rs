@@ -47,7 +47,7 @@ const PARTS_LEFT_OUT: [&str; 4] = [
 
 /// What the other notes of the page's program, the text document, the symbols and the text frames start with
 /// that say something of the file is left out or opens changed ([`is_loss`]).
-const READER_LOSSES: [&str; 15] = [
+const READER_LOSSES: [&str; 16] = [
     ai::SWATCH_NAMES_SHORTENED,
     ai::TYPE_PAINTS_LEFT_OUT,
     crate::symbol_guides::UNREAD,
@@ -57,6 +57,7 @@ const READER_LOSSES: [&str; 15] = [
     super::layers::INK_NAMES_SHORT,
     crate::import::ate::KINSOKU_SETS_LEFT_OUT,
     crate::import::ate::MOJIKUMI_SETS_LEFT_OUT,
+    crate::import::ate::PARA_STYLES_LEFT_OUT,
     crate::import::data::IMAGE_UNREAD,
     crate::import::data::LOST_INKS,
     crate::import::data::REDUCED,
@@ -461,7 +462,7 @@ pub(super) enum Content {
     Page(Vec<Arc<Node>>),
     /// A text object made from the file's text document, where it draws on the document (when it
     /// shows), and whether it is kept without being weighed against the page: the page has type
-    /// where it is, or it draws nothing (an empty frame of a blank story).
+    /// where it is, or its story is blank.
     Made(Box<Node>, Option<Rect>, bool),
     /// Nothing the file lets this read.
     Empty,
@@ -1111,23 +1112,28 @@ pub(super) fn extent(parts: &[Arc<Node>]) -> Option<Rect> {
 /// ([`vectorcraft_doc::TextObject::estimate_bounds`]): beside where right-aligned type draws, over
 /// one half of centered type, across vertical type, and as wide as an average font would set it,
 /// which can be wider than the type is. The node keeps no layout: the document's type is measured
-/// when it opens. Any other object's box is its visual box.
+/// when it opens. The lines of white space alone have no width in a layout's box, so the box of such
+/// point type holds its ink too, also where it was measured before: its underlines and its
+/// strikethroughs. Any other object's box is its visual box.
 ///
 /// `made_only` matches made type with the page's type by this box ([`matched_box`] lays type on a
 /// path out too); `plan` doesn't match by it yet.
 /// The page comparison's type areas use it for every file's layers, those `plan` fills included.
 pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
-    if let NodeKind::Text(t) = &node.kind
-        && matches!(t.kind, vectorcraft_doc::TextKind::Point)
-        && t.cached_bounds.is_none()
-    {
-        let mut laid = node.clone();
-        if let NodeKind::Text(t) = &mut laid.kind {
-            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-        }
-        return laid.visual_bounds();
+    let NodeKind::Text(t) = &node.kind else { return node.visual_bounds() };
+    let blank = t.runs.iter().all(|r| r.text.trim().is_empty());
+    if !matches!(t.kind, vectorcraft_doc::TextKind::Point) || (t.cached_bounds.is_some() && !blank) {
+        return node.visual_bounds();
     }
-    node.visual_bounds()
+    let (bounds, ink) = t.cached_bounds.zip(t.ink()).unwrap_or_else(|| {
+        let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+        (layout.bounds, ink)
+    });
+    let mut laid = node.clone();
+    if let NodeKind::Text(t) = &mut laid.kind {
+        t.cached_bounds = Some(ink.filter(|_| blank).map_or(bounds, |ink| bounds.union(ink)));
+    }
+    laid.visual_bounds()
 }
 
 /// The boxes made type is matched with the page's type by in `made_only`: [`drawn_box`] twice, but
@@ -1394,6 +1400,32 @@ mod tests {
         assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
         assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
+
+    /// The box of point type of spaces alone holds the underline and the strikethrough they have, whether
+    /// the type was measured before or not.
+    #[test]
+    fn the_box_of_lined_spaces_holds_their_lines() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+        let boxed = |underline: bool, strikethrough: bool, measured: bool| {
+            let style = CharStyle { size: 40.0, underline, strikethrough, ..CharStyle::default() };
+            let mut t = TextObject::point(Point::new(300.0, 200.0), "     ", style);
+            if measured {
+                crate::import::file_fonts::remeasure(&mut t);
+            }
+            drawn_box(&Node::new(NodeId(1), NodeKind::Text(Box::new(t))))
+        };
+        for measured in [false, true] {
+            let b = boxed(false, false, measured);
+            assert!(b.is_none_or(|b| b.is_zero_area()), "nothing is drawn, measured: {measured}, {b:?}");
+        }
+        for (underline, strikethrough) in [(true, false), (false, true)] {
+            let b = boxed(underline, strikethrough, false).unwrap();
+            // Five spaces at 40 points, each between 0.1 and 1 em wide.
+            assert!((b.x0 - 300.0).abs() < 1.0 && b.width() > 20.0 && b.width() < 201.0, "{underline} {strikethrough}: {b:?}");
+            assert!(b.y0 < 200.0 && b.height() < 100.0, "{underline} {strikethrough}: {b:?}");
+            assert_eq!(boxed(underline, strikethrough, true), Some(b), "{underline} {strikethrough}, measured");
+        }
     }
 
     /// The strokes of characters on a path that are three times as wide as they are tall reach three

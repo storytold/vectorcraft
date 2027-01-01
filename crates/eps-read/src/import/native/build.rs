@@ -3,8 +3,8 @@ use super::compare::{
     comparison_samples, non_printing_in, on_page, pixels_compared, without_undrawn,
 };
 use super::mask_type::{
-    MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, shown_mask_slots, take_mask_type, take_tile_type,
-    tile_slots, tile_type_made, tile_type_size, tiles_show_type,
+    MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, self_painted_type, shown_mask_slots, take_mask_type,
+    take_tile_type, tile_slots, tile_type_made, tile_type_size, tiles_show_type,
 };
 use super::page_pictures::take_page_pictures;
 use super::plan::{
@@ -312,9 +312,9 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 /// Neither may the type of an opacity mask's art be left out, nor that of a pattern that paints an object,
 /// nor that of a symbol with an instance that shows ([`symbol_type_made`]). The type of the key objects of
 /// blends that wait for it isn't looked at: a blend whose keys don't get theirs keeps its drawn steps, the
-/// page there or not. A story that flows from such a key object into a text object outside the keys isn't
-/// made there ([`leave_later_frames`]). The frames and the text document are read into `text` when it
-/// doesn't have them yet.
+/// page there or not. A story that draws something and flows from such a key object into a text object
+/// outside the keys isn't made there ([`leave_later_frames`]). The frames and the text document are read
+/// into `text` when it doesn't have them yet.
 fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText, shows: bool) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
@@ -823,7 +823,7 @@ pub(super) fn build_weighing(
         .leaving_out(left_out_kinds.is_some());
     // A symbol's art, the matrices of its type's paints included, is written about the template box's center.
     let space = SymbolSpace { frames: &slot_frames, template: template.map(box_center), scale: symbol_scale };
-    let source = SymbolSource { space, names: &slot_names, outlined, waiting };
+    let source = SymbolSource { space, names: &slot_names, outlined, own_data: symbols_own_size, waiting };
     let page_type = [(&mut shown, none_drawn), (&mut hidden, no_slots)];
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
@@ -948,7 +948,7 @@ pub(super) fn build_weighing(
         *page_inks = true;
         notes.push(format!("{}: they came in as the page's art", kinds.join(", ")));
     }
-    // The frames still threaded: a blank story's frame an unread object left alone isn't.
+    // The frames still threaded: unread objects can take frames of a story that draws nothing with them.
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
     let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
@@ -1430,11 +1430,12 @@ fn stories_broken_by_keys(infos: &[SlotInfo], left: &[(u32, usize)]) -> BTreeSet
 
 /// Take the story out of each of `infos` that is a later frame of one of the stories `broken`
 /// ([`stories_broken_by_keys`]): the first frame holds a story's type, and the frames left don't flow it
-/// as the file does. The type of the later frames is the page's. A blank story has none.
+/// as the file does. The type of the later frames is the page's. A story that draws nothing
+/// ([`Story::draws_nothing`]) has none.
 fn leave_later_frames(infos: &[SlotInfo], broken: &BTreeSet<u32>, stories: &mut [Option<Arc<Story>>]) {
     for (info, story) in infos.iter().zip(stories) {
         let later = info.frame > 0 && info.story.is_some_and(|s| broken.contains(&s));
-        story.take_if(|s| later && !s.is_blank());
+        story.take_if(|s| later && !s.draws_nothing());
     }
 }
 
@@ -3969,11 +3970,11 @@ const STORY_LINE_WORK_EXHAUSTED: &str = "it has too much type to match with its 
 
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
-/// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
-/// type to make, so it doesn't stop that: it takes only page type that no made type takes
-/// ([`made_only`]). When there are blank stories, the type isn't all made if a blank story's slot
-/// takes page type or no made type has words. In editing data VectorCraft wrote (`own_data`), type the
-/// text document can't hold is outlines on the layers, so a blank story's slot takes no page type.
+/// aren't requested, each slot takes its own made type. A shown text object of a story that draws
+/// nothing ([`Story::draws_nothing`]) has no type to make, so it doesn't stop that: it takes only page
+/// type that no made type takes ([`made_only`]). When there is one, the type isn't all made if a shown
+/// slot takes page type or no made type has words. In editing data VectorCraft wrote (`own_data`), type
+/// the text document can't hold is outlines on the layers, so a blank story's slot takes no page type.
 /// The comparison uses `own` to get the shown page text
 /// outside placed files and visible symbol instances' type. Type laid out again
 /// may differ from the page's, including when the file's font isn't installed. Otherwise see
@@ -4021,8 +4022,8 @@ fn slot_content(
     Ok((content, false, vec![]))
 }
 
-/// Do the slots of `infos` that show all have a blank story, which draws nothing? Stories past the size
-/// limit aren't read.
+/// Do the slots of `infos` that show all have a blank story, for which the page has no type? Stories past
+/// the size limit aren't read.
 fn only_empty_shown(infos: &[SlotInfo], read: &mut StoryReads<'_>) -> bool {
     read.size_of_all(infos) <= MAX_TEXT && infos.iter().zip(read.stories(infos)).all(|(i, s)| !i.shown || s.is_some_and(|s| s.is_blank()))
 }
@@ -4030,7 +4031,9 @@ fn only_empty_shown(infos: &[SlotInfo], read: &mut StoryReads<'_>) -> bool {
 /// Has only the page the outlines of type of `doc`, whose layers' text slots are `infos`: is there a
 /// text object that shows, one in the opacity masks of what shows or one in a pattern that paints an
 /// object? The type of symbols isn't looked at: those whose type shows are left out one by one. In
-/// editing data VectorCraft wrote (`own_data`, read from `data`), a blank story's has no outlines.
+/// editing data VectorCraft wrote (`own_data`, read from `data`), type counts only where its story has
+/// outlines ([`Story::has_outlines`]), and white space only where its characters or something else paint
+/// it too ([`self_painted_type`]).
 fn outlines_on_page(
     doc: &Document,
     infos: &[SlotInfo],
@@ -4054,8 +4057,10 @@ fn outlines_on_page(
     if read.size_of_all(infos.iter().chain(&elsewhere)) > MAX_TEXT {
         return true;
     }
-    let drawn = |s: &Option<Arc<Story>>| s.as_ref().is_none_or(|s| !s.is_blank());
-    infos.iter().zip(read.stories(infos)).any(|(i, s)| i.shown && drawn(&s)) || read.stories(&elsewhere).iter().any(drawn)
+    let self_painted = self_painted_type(doc);
+    let painted = |i: &SlotInfo, s: &Story| !s.is_blank() || !self_painted.contains(&i.id) || s.is_filled(own_data) || s.is_stroked(own_data);
+    let drawn = |(i, s): (&SlotInfo, Option<Arc<Story>>)| s.is_none_or(|s| s.has_outlines(own_data) && painted(i, &s));
+    infos.iter().zip(read.stories(infos)).filter(|(i, _)| i.shown).any(drawn) || elsewhere.iter().zip(read.stories(&elsewhere)).any(drawn)
 }
 
 /// Is the type of a slot that doesn't show neither made nor a blank story's? The slots in a blend's
@@ -4074,17 +4079,17 @@ fn threads_of(made: &[(u32, usize, NodeId)]) -> Vec<(u32, Vec<NodeId>)> {
         .collect()
 }
 
-/// The frames of `threads` that an unread object can't take with it: those of a blank story's thread
-/// hold no type, so they may go.
+/// The frames of `threads` that an unread object can't take with it: those of a thread whose story draws
+/// nothing ([`Story::draws_nothing`]) may go.
 fn held_frames(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], threads: &[(u32, Vec<NodeId>)]) -> BTreeSet<NodeId> {
-    let blank: BTreeSet<u32> =
-        infos.iter().zip(stories).filter(|(_, s)| s.as_ref().is_some_and(|s| s.is_blank())).filter_map(|(i, _)| i.story).collect();
-    threads.iter().filter(|(story, _)| !blank.contains(story)).flat_map(|(_, ids)| ids.iter().copied()).collect()
+    let empty: BTreeSet<u32> =
+        infos.iter().zip(stories).filter(|(_, s)| s.as_ref().is_some_and(|s| s.draws_nothing())).filter_map(|(i, _)| i.story).collect();
+    threads.iter().filter(|(story, _)| !empty.contains(story)).flat_map(|(_, ids)| ids.iter().copied()).collect()
 }
 
 /// `threads` as `doc`'s text threads, and the frames of the threads added. With `replaced` (unread
 /// objects were replaced by page art), the frames they took with them (`frames` that `doc` no longer
-/// has, only a blank story's) are left out, and so is a thread left with one frame.
+/// has, only those of a story that draws nothing) are left out, and so is a thread left with one frame.
 fn add_threads(doc: &mut Document, threads: Vec<(u32, Vec<NodeId>)>, frames: &BTreeSet<NodeId>, replaced: bool) -> BTreeSet<NodeId> {
     let present = replaced.then(|| doc.index_paths(frames.iter().copied()));
     let mut threaded = BTreeSet::new();
@@ -4101,13 +4106,14 @@ fn add_threads(doc: &mut Document, threads: Vec<(u32, Vec<NodeId>)>, frames: &BT
 }
 
 /// The slots of blank stories (nothing but spaces and line ends) that neither the text document nor
-/// the page fills: blank point type draws nothing and has nothing to keep, so it is left out without
-/// a note, as VectorCraft's Type tool discards empty point type (#85, #154); blank area type and
-/// type on a path come in as an empty text object with their frame or path, as the Type tool keeps
-/// such an empty frame, also where the page's type went to another text object (`Merged`). An empty
-/// frame draws nothing, so the page can't show it: it is kept without being weighed against the
+/// the page fills: point type that draws nothing has nothing to keep, so it is left out without
+/// a note, as VectorCraft's Type tool discards empty point type (#85, #154); area type and type on a
+/// path that draw nothing come in as an empty text object with their frame or path, as the Type tool
+/// keeps such an empty frame, also where the page's type went to another text object (`Merged`). An
+/// empty frame draws nothing, so the page can't show it: it is kept without being weighed against the
 /// page (`prune_unseen` would take it out), and so are the later frames of its thread, which the
-/// text document makes empty. Type that a look draws is left as it is.
+/// text document makes empty. The type made of a blank story that draws something
+/// ([`Story::draws_nothing`]) is kept without being weighed too. Type that a look draws is left as it is.
 fn settle_blank_stories(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
@@ -4125,7 +4131,11 @@ fn settle_blank_stories(
         let unfilled = match c {
             Content::Empty => true,
             Content::Page(parts) => parts.is_empty(),
-            _ => false,
+            Content::Made(_, _, seen) => {
+                *seen |= !story.draws_nothing();
+                false
+            }
+            Content::Merged => false,
         };
         if story.blank_point(info.frame) {
             if unfilled {
@@ -11486,7 +11496,8 @@ mod candidate_tests {
     }
 
     /// A story is broken where only a blend's key object has one of its frames and a text object outside
-    /// the keys a later one. Its frames after the first then have no story, but for a blank story's.
+    /// the keys a later one. Its frames after the first then have no story, but for those of a story that
+    /// draws nothing.
     #[test]
     fn a_story_with_a_frame_only_a_key_has_is_broken() {
         let slot = |story: u32, frame: usize, key: bool| SlotInfo {
@@ -11510,10 +11521,11 @@ mod candidate_tests {
         let left = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[(1, 0)]).into_iter().collect::<Vec<_>>();
         assert_eq!(left(&[slot(1, 1, false), slot(2, 1, false)]), [1]);
         assert!(left(&[slot(1, 0, false), slot(1, 1, false)]).is_empty());
-        let infos = [slot(1, 0, false), slot(1, 1, false), slot(2, 1, false), slot(3, 1, false)];
-        let mut stories = ["One", "One", " \r", "Two"].map(Story::of_characters).map(Arc::new).map(Some);
-        leave_later_frames(&infos, &[1, 2].into(), &mut stories);
-        assert_eq!(stories.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+        let infos = [slot(1, 0, false), slot(1, 1, false), slot(2, 1, false), slot(3, 1, false), slot(4, 1, false)];
+        let [one, same, blank, two] = ["One", "One", " \r", "Two"].map(Story::of_characters);
+        let mut stories = [one, same, blank, Story::of_underlined_spaces(), two].map(Arc::new).map(Some);
+        leave_later_frames(&infos, &[1, 2, 3].into(), &mut stories);
+        assert_eq!(stories.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, false, true]);
     }
 
     /// The binding of a key object of a blend that keeps its drawn steps goes with the key, and the note

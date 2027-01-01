@@ -148,7 +148,7 @@ private editing data. VectorCraft:
   Type from the text document keeps auto leading as auto, each line taking the paragraph's share
   (Auto Leading) of the largest type on it ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html)),
   and the paragraph's hyphenation options and tab stops, with their leaders and the characters decimal stops align on. A leader keeps
-  its first eight characters, less any control characters among them: `123456789` becomes `12345678`. Text with a longer leader opens with
+  its first eight characters, less any control characters among them: `123456789` becomes `12345678`. Text or a paragraph style with a longer leader opens with
   a warning; a control character is left out without one. It keeps
   underline, strikethrough and its settings of ligatures, alternates, swashes, ordinals, fractions and figures, and type that is only in a named
   character style, with no attributes of its own, takes the style's. Stroked type keeps its stroke's cap, join and miter limit. Type filled or
@@ -472,7 +472,7 @@ private editing data. VectorCraft:
   `[Normal Paragraph Style]`, each with the attributes it sets, also in a document without type; a run or paragraph
   names its style's sheet and writes only the attributes that differ from it. A character style's font, size, leading, scales,
   tracking, baseline shift, rotation, kerning of 0 or Optical, capitals, position, underline, strikethrough, the same OpenType features, Insert Aki, Tate-chu-yoko, Standard
-  Vertical Roman Alignment, language, solid fill and solid stroke with its weight, cap, join, miter limit and overprint are
+  Vertical Roman Alignment, language, solid fill with its overprint and solid stroke with its weight, cap, join, miter limit and overprint are
   written, the colors with their links to spot colors, global process colors and Registration. A paragraph style's
   hyphenation options, justification spacing, Auto Leading, Single Word Justification and tab stops (those of all the styles up to 65,536) are
   written too. A character style's language that the text document has no number for, another manual kerning,
@@ -502,7 +502,7 @@ private editing data. VectorCraft:
   effects other than Transform (type without a thread, outside live objects and nested symbols, stays type
   in the art of an instance on the layers, a large canvas aside, that has only color adjustments and Transforms that
   move it without copies), mirrored type, turned or unevenly scaled area type and type on a path, area type in an open frame,
-  type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths, groups or blends without a spine of their own, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of
+  type on an open path whose ends meet, area type whose wrap cannot be reconstructed from plain saved paths, compound paths, groups or blends without a spine of their own, point type of only white space without an underline or a strikethrough on a space or a tab, type of only white space that has a painted frame or path or draws a tab leader or a list marker, threads of
   type on a path, threads whose frames differ in orientation, type, stories and gradients of type past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or a character fill or stroke opacity below 100%, gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern or a gradient in a pattern's tile, type painted
   with a pattern that isn't written as a pattern or a gradient that isn't

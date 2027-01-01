@@ -12344,26 +12344,123 @@ fn blank_frames_and_paths_come_back_as_type() {
     }
 }
 
-/// Threaded frames without characters, or of spaces alone, come back as one thread of the same
-/// frames.
+/// Spaces with an underline, a strikethrough or both come back as type with them, and nothing is
+/// reported: point type, area type and type on a path, on a layer, in an opacity mask and in a symbol's
+/// art.
 #[test]
-fn a_blank_thread_comes_back_as_a_thread() {
-    for slices in [["", ""], ["  ", ""], [" ", " "]] {
-        let (doc, ids) = threaded_slices(&slices);
-        assert_thread_kept(&doc, &ids, &[], &format!("{slices:?}"));
+fn lined_spaces_come_back_as_type_with_their_lines() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let seen = |t: &TextObject| {
+        let kind = match t.kind {
+            TextKind::Point => "point type",
+            TextKind::Area { .. } => "area type",
+            TextKind::OnPath { .. } => "type on a path",
+        };
+        (kind, t.plain_text(), t.runs[0].style.underline, t.runs[0].style.strikethrough)
+    };
+    let point = TextObject::point(craft_geom::Point::new(20.0, 40.0), "   ", style(17.0, Color::BLACK));
+    for mut t in [point, blank_type("   ", false), blank_type("   ", true)] {
+        for (underline, strikethrough) in [(true, false), (false, true), (true, true)] {
+            (t.runs[0].style.underline, t.runs[0].style.strikethrough) = (underline, strikethrough);
+            let on_layer = one_text(t.clone());
+            let mut masking = Document::new(300.0, 200.0);
+            let art = text_node(&mut masking, t.clone());
+            let masked = masked_square(&mut masking, art);
+            put(&mut masking, masked);
+            let mut with_symbol = Document::new(300.0, 200.0);
+            let n = text_node(&mut with_symbol, t.clone());
+            let s = square(&mut with_symbol, Rect::new(0.0, 0.0, 90.0, 60.0), Color::gray(0.5));
+            let art = group(&mut with_symbol, vec![s, n], false);
+            with_symbol.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+            let used = instance(&mut with_symbol, "Card", Affine::IDENTITY);
+            put(&mut with_symbol, used);
+            for (place, doc) in [("a layer", on_layer), ("a mask", masking), ("a symbol", with_symbol)] {
+                let what = format!("{:?} in {place}", seen(&t));
+                let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+                assert!(warnings.is_empty(), "{what}: {warnings:?}");
+                let back = read_back(&doc);
+                let art = match place {
+                    "a mask" => mask_art_in(&back.layers[0]),
+                    "a symbol" => back.symbols.iter().find(|s| s.name == "Card").map(|s| s.art.clone()),
+                    _ => back.layers.first().cloned(),
+                };
+                let texts = text_objects(&art.unwrap_or_else(|| panic!("{what}: the art")));
+                assert_eq!(texts.iter().map(seen).collect::<Vec<_>>(), [seen(&t)], "{what}");
+            }
+        }
     }
 }
 
-/// White space that draws something and point type of white space are written as their outlines,
-/// with the note on such type: underlined and struck spaces, a list marker, a tab leader, a painted
-/// frame. A list draws no marker without characters, an underline no line and a tab stop no leader
-/// without a tab, so those come back as type.
+/// Underlined spaces beside type of the page are type, shown and hidden, whether or not the page has
+/// their line.
 #[test]
-fn white_space_that_draws_something_is_written_as_its_outlines() {
+fn underlined_spaces_beside_the_pages_type_stay_type() {
+    for shown in [true, false] {
+        let made = |lined: bool, line: bool| {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let kept = vectorcraft_doc::TextObject::point(craft_geom::Point::new(110.0, 90.0), "Kept", style(12.0, Color::BLACK));
+            let kept = text_node(&mut doc, kept);
+            put(&mut doc, kept);
+            if lined {
+                let underlined = vectorcraft_doc::CharStyle { underline: true, ..style(12.0, Color::BLACK) };
+                let mut spaces = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "     ", underlined));
+                spaces.visible = shown;
+                put(&mut doc, spaces);
+            }
+            if line {
+                let line = square(&mut doc, Rect::new(20.0, 41.0, 36.0, 41.6), Color::BLACK);
+                put(&mut doc, line);
+            }
+            doc
+        };
+        for line in [false, true] {
+            for (form, back) in read_every_way(&made(true, false), made(false, line)) {
+                let texts: Vec<_> = back.layers.iter().flat_map(|l| text_objects(l)).map(|t| (t.plain_text(), t.runs[0].style.underline)).collect();
+                let want = [("Kept".to_string(), false), ("     ".to_string(), true)];
+                assert_eq!(texts, want, "{form}, shown: {shown}, a line on the page: {line}");
+            }
+        }
+    }
+}
+
+/// Threaded frames without characters, or of spaces alone, come back as one thread of the same
+/// frames, underlined or not.
+#[test]
+fn a_blank_thread_comes_back_as_a_thread() {
+    for slices in [["", ""], ["  ", ""], [" ", " "]] {
+        for underline in [false, true] {
+            let what = format!("{slices:?}, underlined: {underline}");
+            let (mut doc, ids) = threaded_slices(&slices);
+            for id in &ids {
+                let NodeKind::Text(t) = &mut doc.node_mut(*id).unwrap().kind else { panic!("{what}: type") };
+                t.runs[0].style.underline = underline;
+            }
+            assert_thread_kept(&doc, &ids, &[], &what);
+            let first = text_objects(&read_back(&doc).layers[0]).first().map(|t| t.runs[0].style.underline);
+            assert_eq!(first, Some(underline), "{what}");
+        }
+    }
+}
+
+/// White space in a list, with a tab leader or in a painted frame, and point type of white space without
+/// an underline or a strikethrough on a space or a tab, are written as their outlines, with the note on
+/// such type. Other white space is written as type. A list draws no marker in a paragraph without
+/// characters, and a tab stop no leader without a tab that reaches it.
+#[test]
+fn white_space_with_a_marker_or_a_leader_is_written_as_its_outlines() {
     use vectorcraft_doc::text::{Bullet, ParaList};
-    use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
+    use vectorcraft_doc::{Justify, ParaStyle, TabAlign, TabStop, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Eps Editing Bitmap Bullet";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &[('\u{2022}', SbixRecord::Png(&png, (0, 0)))])]).unwrap());
     let made = |text: &str, change: &dyn Fn(&mut TextObject)| {
         let mut t = blank_type(text, false);
+        change(&mut t);
+        t
+    };
+    let point = |text: &str, change: &dyn Fn(&mut TextObject)| {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), text, style(17.0, Color::BLACK));
         change(&mut t);
         t
     };
@@ -12374,21 +12471,55 @@ fn white_space_that_draws_something_is_written_as_its_outlines() {
         para.list = Some(ParaList::bulleted(Bullet::Square));
         t.set_all_paras(para);
     };
-    let leader = |t: &mut TextObject| {
-        let stop = TabStop { position: 30.0, align: TabAlign::Left, leader: "_".into(), align_on: '.' };
-        let para = ParaStyle { tabs: vec![stop], ..t.para.clone() };
+    let color_bullet = |t: &mut TextObject| {
+        t.runs[0].style.font_family = FAMILY.into();
+        let para = ParaStyle { list: Some(ParaList::bulleted(Bullet::Dot)), ..t.para.clone() };
         t.set_all_paras(para);
     };
+    let listed_first = |t: &mut TextObject| {
+        let plain = t.para.clone();
+        listed(t);
+        t.set_paragraph_styles(vec![t.para.clone(), plain]);
+    };
+    // Left-aligned, so that a tab draws its leader from the frame's left edge.
+    let led = |t: &mut TextObject, stops: &[(f64, &str)]| {
+        let stop = |&(position, leader): &(f64, &str)| TabStop { position, align: TabAlign::Left, leader: leader.into(), align_on: '.' };
+        let para = ParaStyle { justify: Justify::Left, tabs: stops.iter().map(stop).collect(), ..t.para.clone() };
+        t.set_all_paras(para);
+    };
+    let leader = |t: &mut TextObject| led(t, &[(30.0, "_")]);
+    let spaces = |t: &mut TextObject| led(t, &[(30.0, "  ")]);
+    let past_the_tab = |t: &mut TextObject| led(t, &[(10.0, ""), (30.0, "_")]);
+    let beside_the_tab = |t: &mut TextObject| {
+        let mut paras = vec![t.para.clone()];
+        leader(t);
+        paras.push(t.para.clone());
+        t.set_paragraph_styles(paras);
+    };
     let painted = |t: &mut TextObject| t.type_path_paint = Some(Box::new(Appearance::basic(solid(LEAF), Paint::None, 0.0)));
-    let point = TextObject::point(craft_geom::Point::new(20.0, 40.0), "  ", style(17.0, Color::BLACK));
+    let underlined_in_a_list = |t: &mut TextObject| {
+        underline(t);
+        listed(t);
+    };
     for (what, t, kept) in [
-        ("underlined", made("  ", &underline), 0),
-        ("struck", made("  ", &strike), 0),
+        ("underlined", made("  ", &underline), 1),
+        ("struck", made("  ", &strike), 1),
         ("in a list", made("  ", &listed), 0),
+        ("in a list with a bullet in color", made("  ", &color_bullet), 0),
+        ("spaces beside an empty list item", made("\n  ", &listed_first), 1),
+        ("underlined in a list", made("  ", &underlined_in_a_list), 0),
         ("a tab with a leader", made("\t", &leader), 0),
+        ("a tab with a leader of spaces", made("\t", &spaces), 1),
         ("a tab stop with a leader and no tab", made("  ", &leader), 1),
+        ("a tab that ends before the stop with a leader", made("\t", &past_the_tab), 1),
+        ("a tab beside a paragraph with a leader", made("\t\n ", &beside_the_tab), 1),
         ("with a painted frame", made("", &painted), 0),
-        ("point type", point, 0),
+        ("point type", point("  ", &|_: &mut TextObject| {}), 0),
+        ("underlined point type", point("  ", &underline), 1),
+        ("struck point type", point("\t", &strike), 1),
+        ("the underlined end of a paragraph in point type", point("\n", &underline), 0),
+        ("an underlined soft return in point type", point("\u{2028}", &underline), 0),
+        ("an underlined paragraph separator in point type", point("\u{2029}", &underline), 0),
         ("an underline without characters", made("", &underline), 1),
         ("a list without characters", made("", &listed), 1),
     ] {
@@ -12471,16 +12602,55 @@ fn an_empty_frame_leaves_a_symbols_type_weighed_as_type() {
     }
 }
 
-/// With type asked for as outlines, empty frames on a layer, in an opacity mask and in a symbol's art
-/// don't keep the layers from opening; type with words does.
+/// With type asked for as outlines, empty frames on a layer, in an opacity mask, in a symbol's art and in
+/// the tile of a painted pattern don't keep the layers from opening. Neither do underlined spaces in
+/// vertical type and on a path, where they have no line, nor those without a fill and a stroke. Type with
+/// words and other underlined spaces do.
 #[test]
 fn empty_frames_have_no_outlines_to_wait_for() {
-    for place in ["a layer", "a mask", "a symbol"] {
-        for (text, layers_open) in [(Some(" "), true), (Some("Word"), false)] {
-            let made = |text: Option<&str>| {
+    use vectorcraft_doc::{Justify, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun};
+    let underlined = |mut t: TextObject| {
+        t.runs[0].style.underline = true;
+        t
+    };
+    let unpainted = |mut t: TextObject| {
+        t.runs[0].style.fill = Paint::None;
+        t.runs[0].style.stroke = Paint::None;
+        t
+    };
+    let mut vertical = underlined(blank_type(" ", false));
+    vertical.vertical = true;
+    let mut on_path = underlined(TextObject::point(craft_geom::Point::ZERO, " ", style(12.0, Color::BLACK)));
+    let line = shapes::line(craft_geom::Point::new(14.0, 40.0), craft_geom::Point::new(66.0, 30.0));
+    (on_path.kind, on_path.xf) = (TextKind::OnPath { path: line, start: 0.0, end: None }, Affine::IDENTITY);
+    let space = blank_type(" ", false);
+    let tab = TextRun::new("\t", space.runs[0].style.clone());
+    let mut mixed = unpainted(underlined(space));
+    mixed.runs.push(tab);
+    let tabs = [(10.0, ""), (30.0, "_")].map(|(position, leader)| TabStop { position, align: TabAlign::Left, leader: leader.into(), align_on: '.' });
+    mixed.set_all_paras(ParaStyle { justify: Justify::Left, tabs: tabs.to_vec(), ..mixed.para.clone() });
+    let kinds = [
+        ("a space", blank_type(" ", false), true),
+        ("an underlined space", underlined(blank_type(" ", false)), false),
+        ("an unpainted underlined space", unpainted(underlined(blank_type(" ", false))), true),
+        ("an unpainted underlined space beside a painted tab", mixed, true),
+        ("an underlined space in vertical type", vertical, true),
+        ("an underlined space on a path", on_path, true),
+        ("a word", blank_type("Word", false), false),
+    ];
+    for place in ["a layer", "a mask", "a symbol", "a tile"] {
+        for (what, t, layers_open) in &kinds {
+            let made = |t: Option<&TextObject>| {
+                let frame = Rect::new(10.0, 10.0, 70.0, 50.0);
+                if place == "a tile" {
+                    return typed_pattern(|doc| {
+                        let sq = square(doc, frame, LEAF);
+                        std::iter::once(sq).chain(t.map(|t| text_node(doc, t.clone()))).collect()
+                    });
+                }
                 let mut doc = one_swatch_document(200.0, 100.0);
-                let t = text.map(|text| text_node(&mut doc, blank_type(text, false)));
-                let mut sq = square(&mut doc, Rect::new(10.0, 10.0, 70.0, 50.0), LEAF);
+                let t = t.map(|t| text_node(&mut doc, t.clone()));
+                let mut sq = square(&mut doc, frame, LEAF);
                 match (place, t) {
                     ("a layer", Some(t)) => {
                         put(&mut doc, sq);
@@ -12502,9 +12672,9 @@ fn empty_frames_have_no_outlines_to_wait_for() {
                 }
                 doc
             };
-            let (p, _) = private_data(&made(text), &opts()).unwrap();
+            let (p, _) = private_data(&made(Some(t)), &opts()).unwrap();
             let (_, notes, layers) = crate::layered_ai(&p.data, made(None), vec![], true, false, 1.0).unwrap();
-            assert_eq!(layers, layers_open, "{place}, {text:?}: {notes:?}");
+            assert_eq!(layers, *layers_open, "{what} in {place}: {notes:?}");
         }
     }
 }
@@ -14129,15 +14299,17 @@ fn character_styles_the_reader_would_not_take_are_reported() {
     }
 
     // Attributes the sheets don't hold, set to the values type has without them, are left out without
-    // a warning: type in the style looks the same. A stroke's attributes at those values come back.
+    // a warning: type in the style looks the same. Overprint Fill and a stroke's attributes at those
+    // values come back.
     let attrs = json!({
         "tracking": 5.0, "stroke_dash": null, "warichuLines": 2, "noBreak": false,
-        "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false,
+        "stroke_width": 0.0, "stroke_cap": "Butt", "overprint_stroke": false, "overprint_fill": false,
     });
     let doc = in_character_styles((200.0, 100.0), &[("Body", attrs)], vec![]);
     let warned = warnings(&doc);
     assert!(warned.is_empty(), "{warned:?}");
-    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), ["overprint_stroke", "stroke_cap", "stroke_width", "tracking"]);
+    let read = ["overprint_fill", "overprint_stroke", "stroke_cap", "stroke_width", "tracking"];
+    assert_eq!(character_style_attributes(&read_back(&doc), "Body"), read);
 
     // Optical kerning over a Normal style without automatic kerning, which one key holds.
     let styles = [("Body", json!({"tracking": 5.0, "opticalKerning": true})), (NORMAL_CHARACTER, json!({"kerning": 0.0}))];
@@ -14187,6 +14359,8 @@ fn a_character_style_comes_back_setting_only_what_it_sets() {
         same(json!({"stroke_cap": LineCap::Square})),
         same(json!({"stroke_join": LineJoin::Bevel})),
         same(json!({"stroke_miter_limit": 4.0})),
+        same(json!({"overprint_fill": true})),
+        same(json!({"overprint_fill": false})),
         same(json!({"overprint_stroke": false})),
         same(json!({"underline": false})),
         same(json!({"strikethrough": false})),
@@ -14194,7 +14368,7 @@ fn a_character_style_comes_back_setting_only_what_it_sets() {
     let normal = json!({
         "underline": true, "strikethrough": true,
         "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "language": "fr", "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
-        "stroke_cap": LineCap::Round, "overprint_stroke": true,
+        "stroke_cap": LineCap::Round, "overprint_fill": true, "overprint_stroke": true,
     });
     let names: Vec<String> = (0..styles.len()).map(|i| format!("Style {i}")).collect();
     let mut defs: Vec<_> = names.iter().zip(&styles).map(|(name, (set, _))| (name.as_str(), set.clone())).collect();
@@ -14235,17 +14409,19 @@ fn type_keeps_its_attributes_over_a_character_style_that_sets_others() {
         stroke_cap: LineCap::Round,
         stroke_join: LineJoin::Bevel,
         stroke_miter_limit: 4.0,
+        overprint_fill: true,
         overprint_stroke: true,
         ..CharStyle::default()
     };
     let upright = CharStyle { stroke: red.clone(), stroke_width: 2.0, ..CharStyle::default() };
     let set = json!({
         "leading": 20.5, "rotation": 30.0, "kerning": 0.0, "akiLeft": 100.0, "akiRight": 50.0, "stroke": red, "stroke_width": 2.0,
-        "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel, "stroke_miter_limit": 4.0, "overprint_stroke": true,
+        "stroke_cap": LineCap::Round, "stroke_join": LineJoin::Bevel, "stroke_miter_limit": 4.0, "overprint_fill": true, "overprint_stroke": true,
     });
     let held = |s: &CharStyle| {
         let numbers = [s.leading.unwrap_or(-1.0), s.rotation, s.kerning.unwrap_or(-1.0), s.aki_left, s.aki_right, s.stroke_width].map(r3);
-        (s.style_name.clone(), numbers, s.stroke_cap, s.stroke_join, r3(s.stroke_miter_limit), s.overprint_stroke, paint(&s.stroke))
+        let overprints = [s.overprint_fill, s.overprint_stroke];
+        (s.style_name.clone(), numbers, s.stroke_cap, s.stroke_join, r3(s.stroke_miter_limit), overprints, paint(&s.stroke))
     };
     let linked = |st: &CharStyle| CharStyle { style_name: Some("Body".into()), ..st.clone() };
     let tracked = |st: &CharStyle| CharStyle { tracking: 5.0, ..st.clone() };
@@ -14267,7 +14443,7 @@ fn type_keeps_its_attributes_over_a_character_style_that_sets_others() {
         // The sheet that sets them writes them, and so does the type at the same values in no style.
         let decoded = text_document(&program(&doc));
         let writers = 1 + runs.iter().filter(|r| r.rotation == 30.0 && r.style_name.is_none()).count();
-        for key in ["/10 30.0 ", "/49 100.0 ", "/50 50.0 ", "/60 true "] {
+        for key in ["/10 30.0 ", "/49 100.0 ", "/50 50.0 ", "/59 true ", "/60 true "] {
             assert_eq!(decoded.matches(key).count(), writers, "{normal}: {key}: {decoded}");
         }
     }
@@ -14477,14 +14653,15 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
     let red = solid(Color::rgb(1.0, 0.0, 0.0));
     let styles = [
         (NORMAL_PARAGRAPH, json!({"tracking": 10.0})),
-        ("Body", json!({"size": 18.5, "fill": red, "font_family": "Source Sans 3", "font_style": "Bold"})),
-        ("Unused", json!({"leading": 30.0})),
+        ("Body", json!({"size": 18.5, "fill": red, "overprint_fill": true, "font_family": "Source Sans 3", "font_style": "Bold"})),
+        ("Unused", json!({"leading": 30.0, "overprint_fill": false})),
         ("Plain", json!({})),
     ];
     // The sheet of the Normal character style gives type a gray black.
     let normal = CharStyle { tracking: 10.0, fill: solid(Color::gray(1.0)), ..CharStyle::default() };
-    let body = CharStyle { size: 18.5, fill: red, font_style: "Bold".into(), ..normal.clone() };
-    let looks = [body.clone(), CharStyle { size: 12.0, tracking: 0.0, ..body }, normal.clone(), normal, CharStyle::default()];
+    let body = CharStyle { size: 18.5, fill: red, overprint_fill: true, font_style: "Bold".into(), ..normal.clone() };
+    let other = CharStyle { size: 12.0, tracking: 0.0, overprint_fill: false, ..body.clone() };
+    let looks = [body, other, normal.clone(), normal, CharStyle::default()];
     let paras = [Some("Body"), Some("Body"), None, Some("Plain"), None];
     let runs = looks.iter().enumerate().map(|(i, st)| TextRun::new(if i < 4 { "Line\n" } else { "Line" }, st.clone())).collect();
     let doc = in_type_styles((200.0, 200.0), &styles, &paras, runs);
@@ -14503,19 +14680,19 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
     assert_eq!(paint(&serde_json::from_value(fill).unwrap()), paint(&looks[0].fill));
     // A style gives no attribute it didn't give, a font's other attributes aside.
     let counts = [NORMAL_PARAGRAPH, "Body", "Unused", "Plain"].map(|name| type_attributes(&back, name).as_object().unwrap().len());
-    assert_eq!(counts, [1, 7, 1, 0]);
+    assert_eq!(counts, [1, 8, 2, 0]);
 
-    let held = |s: &CharStyle| (s.style_name.clone(), [s.size, s.tracking].map(r3), s.font_style.clone(), paint(&s.fill));
+    let held = |s: &CharStyle| (s.style_name.clone(), [s.size, s.tracking].map(r3), s.font_style.clone(), paint(&s.fill), s.overprint_fill);
     let read = first_type(&back);
     assert_eq!(read.runs.iter().map(|r| held(&r.style)).collect::<Vec<_>>(), looks.iter().map(held).collect::<Vec<_>>());
-    // Type at its styles' values has the size, tracking, font style and fill that the styles read give
-    // it, so it has no overrides of them.
+    // Type at its styles' values has the size, tracking, font style, fill and overprint that the styles
+    // read give it, so it has no overrides of them.
     let given = vectorcraft_doc::text::TypeStyles::of(&back);
     for i in [0, 2, 3] {
         assert_eq!(held(&given.base(paras[i])), held(&read.runs[i].style), "line {i}");
     }
     let decoded = text_document(&program(&doc));
-    for key in ["/1 18.5 ", "/8 10 "] {
+    for key in ["/1 18.5 ", "/8 10 ", "/59 true "] {
         assert_eq!(decoded.matches(key).count(), 1, "only the sheet writes its style's {key}: {decoded}");
     }
 }
