@@ -337,6 +337,24 @@ fn fills_that_change_places_and_back_keep_their_stops_together() {
     assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
 }
 
+/// The fill of the first object is duplicated, the copy on top of it loses a stop, and an edit changes the copy together with
+/// the fill of the second object. Without the copy, the stops of the first two fills go together as before.
+#[test]
+fn an_edit_with_a_copied_fill_that_lost_a_stop_leaves_the_stops_together_as_they_were() {
+    let mut two = Two::with_a_passed_stop(Place::Fills);
+    let first = json!([two.ids[0].0]);
+    run(&mut two.s, "appearance.duplicateItem", json!({"ids": first, "index": 0}));
+    two.edit(json!({"ids": first, "stop": {"action": "remove", "index": 2}}));
+    two.edit_stop(json!({"index": 0, "offset": 0.05, "matching": true}));
+    let copy = ramp([("#ffffff", 5.0), ("#404040", 60.0), ("#000000", 100.0)]);
+    let second = ramp([("#ff0000", 5.0), ("#00ff00", 70.0), ("#0000ff", 90.0), ("#ffff00", 100.0)]);
+    assert_eq!(two.ramps(), [copy, second], "the copy and the fill of the second object");
+    run(&mut two.s, "appearance.removeItem", json!({"ids": first, "index": 1}));
+    assert_eq!(two.ramps()[0], grays_with_a_passed_stop(), "the first fill is on top again");
+    two.edit_stop(json!({"index": 2, "color": "#aa0000", "matching": true}));
+    assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
+}
+
 /// Without `matching` an index counts in each gradient. With it, an index counts in the gradient of the first object in
 /// `ids`, else in the one that the proxy shows.
 #[test]
@@ -685,6 +703,59 @@ fn an_action_edits_the_stops_of_freeform_art_with_recolor_freeform() {
     assert_eq!(two.steps().0, steps + 1, "one step for both");
 }
 
+/// A freeform point has a color and no swatch link. With `recolorFreeform`, a global swatch for a stop of freeform art is
+/// refused, and then the linear gradient beside it does not change either. A swatch that is not global gives its color to both.
+#[test]
+fn a_global_swatch_is_refused_for_a_stop_of_freeform_art() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    for (name, global) in [("Linked", true), ("Unlinked", false)] {
+        run(&mut two.s, "swatch.new", json!({"name": name, "color": "#aa0000", "global": global}));
+    }
+    two.select(Some(1));
+    two.edit(json!({"kind": "freeform"}));
+    two.select(None);
+    let (doc, steps, before) = (two.s.doc().unwrap().doc.clone(), two.steps(), colored_points(&two.gradients(true)[0]));
+    let edit = |swatch: &str| json!({"stroke": false, "stop": {"index": 1, "swatch": swatch, "recolorFreeform": true}});
+    let error = two.s.execute("paint.editGradient", &edit("Linked")).unwrap_err().to_string();
+    assert!(error.contains("`stop.swatch`"), "{error}");
+    assert_eq!(two.s.doc().unwrap().doc, doc);
+    assert_eq!(two.steps(), steps);
+
+    run(&mut two.s, "paint.editGradient", edit("Unlinked"));
+    let mut want = before;
+    want[1].1 = "#aa0000".to_owned();
+    assert_eq!(colored_points(&two.gradients(true)[0]), want, "the freeform gradient");
+    assert_eq!(two.stops_of("#aa0000"), [[1]], "the linear gradient");
+}
+
+/// Freeform points have no midpoints. With `recolorFreeform`, a midpoint leaves freeform art as it is: the edit makes no undo
+/// step, and the art stays linked to its gradient swatch. A new color for a point removes that link.
+#[test]
+fn a_midpoint_for_freeform_art_keeps_its_gradient_swatch() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    let stops = json!([{"color": "#ff0000", "offset": 0}, {"color": "#0000ff", "offset": 1}]);
+    run(&mut two.s, "swatch.new", json!({"name": "Ramp", "gradient": {"kind": "freeform", "stops": stops}}));
+    two.select(Some(1));
+    run(&mut two.s, "paint.setFill", json!({"swatch": "Ramp"}));
+    // This places the points on the art.
+    two.edit(json!({"mode": "lines"}));
+    let link = |two: &Two| {
+        let Paint::Gradient(g) = two.gradients(true).remove(0) else { panic!("the fill must be a gradient") };
+        g.swatch
+    };
+    assert_eq!(link(&two).as_deref(), Some("Ramp"));
+    let (doc, steps, before) = (two.s.doc().unwrap().doc.clone(), two.steps(), colored_points(&two.gradients(true)[0]));
+    two.edit_stop(json!({"index": 0, "midpoint": 0.3, "recolorFreeform": true}));
+    assert_eq!(two.s.doc().unwrap().doc, doc);
+    assert_eq!(two.steps(), steps);
+
+    two.edit_stop(json!({"index": 0, "color": "#00aa00", "recolorFreeform": true}));
+    let mut want = before;
+    want[0].1 = "#00aa00".to_owned();
+    assert_eq!(colored_points(&two.gradients(true)[0]), want);
+    assert_eq!(link(&two), None);
+}
+
 /// An edit of a freeform point is refused when a solid color is selected with the freeform gradients. With `skipMissing`
 /// it changes that point in each gradient and leaves the solid color as it is, and the first gradient that it changes
 /// becomes the last one used.
@@ -882,6 +953,34 @@ fn a_color_sampled_into_a_freeform_stop_changes_one_stop_of_each_gradient() {
             assert_eq!(two.steps().0, steps + 1, "{what}: one step");
         }
     }
+}
+
+/// Two stops stand for the point of a freeform gradient that has only one. A color sampled into its first stop goes to the first
+/// point of each freeform gradient, and a sample into a second stop is refused, also when another gradient has more points.
+#[test]
+fn a_sample_into_a_freeform_gradient_counts_its_points() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    two.edit(json!({"kind": "freeform"}));
+    two.select(Some(0));
+    while points_of(&two.gradients(true)[0]).len() > 1 {
+        run(&mut two.s, "paint.freeform.deletePoint", json!({"stroke": false, "index": 0}));
+    }
+    two.select(None);
+    let before: Vec<_> = two.gradients(true).iter().map(colored_points).collect();
+    assert!(before[1].len() > 1, "the second gradient has more points: {before:?}");
+    let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
+    let sample = |stop: usize| json!({"color": "#aa0000", "stop": stop, "stroke": false});
+    let error = two.s.execute("paint.sampleColor", &sample(1)).unwrap_err().to_string();
+    assert!(error.contains("no stop 1 "), "{error}");
+    assert_eq!(two.s.doc().unwrap().doc, doc);
+    assert_eq!(two.steps(), steps);
+
+    run(&mut two.s, "paint.sampleColor", sample(0));
+    let mut want = before;
+    for points in &mut want {
+        points[0].1 = "#aa0000".to_owned();
+    }
+    assert_eq!(two.gradients(true).iter().map(colored_points).collect::<Vec<_>>(), want);
 }
 
 /// The two commands that recolor the third stop of a gradient and the stops that go with it.
@@ -1109,4 +1208,50 @@ fn a_stop_added_in_a_cmyk_document_mixes_the_inks_beside_it() {
     });
     assert_eq!(from_inks, [75.0, 30.0, 10.0, 0.0], "75% of the first color and 25% of the second");
     assert_eq!(from_rgb, from_stored);
+}
+
+/// The art of an opacity mask is drawn in the colors on screen, also in a CMYK document. A stop added without a color has the
+/// mix of those colors there, which the document stores as CMYK without `keepModel`. The same gradient on the page mixes its inks.
+#[test]
+fn a_stop_added_in_an_opacity_mask_mixes_the_colors_on_screen() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 200, "colorMode": "cmyk"}));
+    let [masked, mask, page] = [20, 30, 200].map(|x| {
+        let params = json!({"x": x, "y": 20, "width": 100, "height": 50});
+        run(&mut s, "shape.rectangle", params)["id"].as_u64().unwrap()
+    });
+    run(&mut s, "select.set", json!({"ids": [masked, mask]}));
+    run(&mut s, "transparency.makeOpacityMask", json!({}));
+    run(&mut s, "transparency.editOpacityMask", json!({"id": masked}));
+    let art = s.doc().unwrap().selection.objects[0].0;
+    let color = |s: &Session, id: u64, stop: usize| {
+        let Paint::Gradient(g) = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.fill_paint() else {
+            panic!("the fill must be a gradient")
+        };
+        g.gradient.stops[stop].color
+    };
+    let mut added = |keep: bool| {
+        let stops = json!([{"color": "#ff8000", "offset": 0}, {"color": "#0080ff", "offset": 1}]);
+        run(&mut s, "paint.editGradient", json!({"ids": [art, page], "stroke": false, "kind": "linear", "stops": stops, "keepModel": true}));
+        let stop = json!({"action": "add", "offset": 0.25});
+        run(&mut s, "paint.editGradient", json!({"ids": [art, page], "stroke": false, "stop": stop, "keepModel": keep}));
+        [art, page].map(|id| color(&s, id, 1))
+    };
+    let ([kept, kept_page], [stored, stored_page]) = (added(true), added(false));
+    assert!(matches!(kept, Color::Rgb { .. }), "{kept:?}");
+    assert_eq!(kept.to_hex(), "#bf8040", "75% of the first color and 25% of the second");
+    assert_eq!(kept_page, stored_page, "the inks beside the stop");
+
+    // The same color, given for a stop on the page, has the inks that the document stores for it.
+    run(&mut s, "paint.editGradient", json!({"ids": [page], "stroke": false, "stop": {"index": 0, "color": "#bf8040"}}));
+    let given = color(&s, page, 0);
+    let apart = |one: Color, other: Color| -> f32 {
+        let inks = |color: Color| {
+            let Color::Cmyk { c, m, y, k } = color else { panic!("the stop must have inks: {color:?}") };
+            [c, m, y, k]
+        };
+        inks(one).into_iter().zip(inks(other)).map(|(a, b)| (a - b).abs()).sum()
+    };
+    assert!(apart(stored, given) < 0.02, "{stored:?}, {given:?}");
+    assert!(apart(stored_page, given) > 0.05, "{stored_page:?}, {given:?}");
 }

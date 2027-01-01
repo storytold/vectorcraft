@@ -16814,7 +16814,8 @@ it reads the paint behind the proxy. In each case the source paint must be a gra
 the source if it isn't. In each other targeted gradient, the sample recolors the stop that goes with the source's stop,
 as a `stop` edit of `paint.editGradient` with `matching` does. Solid paints stay as they are, and so does freeform art
 when the source is another kind of gradient. When the source is a freeform gradient, the sample recolors the stop with
-the same index in each targeted gradient, and the points of freeform art take the colors along their stops.
+the same index in each targeted gradient, and the points of freeform art take the colors along their stops. `stop` is
+then the index of a point of the source, and an index past its last point is an error.
 With `countIn`, `stop` counts in the gradient that `countIn` names, as in
 `paint.editGradient`, and a stop that this gradient does not have is an error. A sample into objects without a gradient
 whose stops can be edited is an error too. The art of a graph design in a series is such an object. A recorded sample
@@ -17308,7 +17309,7 @@ The `action` of `stop` sets what the edit does to each gradient. A field that th
 - `edit`, the default, changes the given fields of stop `index`.
 - `add` adds a stop at `offset`. It also takes `color` or `swatch` with `tint`, and `opacity`. For a color or an
   opacity that is left out, each gradient uses the one that it shows at that place. In a CMYK document, that color is
-  the mix of the inks of the stops beside it.
+  the mix of the inks of the stops beside it. In the art of an opacity mask, it is the mix of their colors on screen.
 - `copy` adds a copy of stop `index` at `offset`.
 - `remove` removes stop `index`. A gradient with two stops keeps both.
 - `swapColors` exchanges the colors, tints and color-swatch links of stops `index` and `with`. The two stops keep
@@ -17345,7 +17346,9 @@ Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop`
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. With `"recolorFreeform": true` inside `stop`, the edit changes the stops of freeform art too. They stand
 for its points in order, and the points take the colors along the edited stops. `skipFreeform` and `recolorFreeform`
-cannot both be true. A freeform default always recolors its points along the edited stops.
+cannot both be true. The points of freeform art cannot link to a swatch, so an edit of such art with a global or spot
+swatch is an error. Any other swatch gives the point its color. A freeform default always recolors its points along the
+edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it

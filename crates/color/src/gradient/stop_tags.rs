@@ -166,7 +166,8 @@ impl StopMatcher {
     }
 
     /// Mark the stops of one of the gradients, whose partners `matches` names ([`Self::matches`]): those that go together
-    /// get one mark in every gradient, and each other stop gets its own. The marks for other sets of gradients stay.
+    /// get one mark in every gradient, and each other stop keeps its own or gets a new one. The marks for other sets of
+    /// gradients stay.
     pub fn tag(&self, stops: &mut [GradientStop], matches: &[Option<usize>]) {
         let mut marks = vec![None; stops.len()];
         for (place, mark) in matches.iter().zip(&self.given) {
@@ -174,8 +175,12 @@ impl StopMatcher {
                 *slot = Some(*mark);
             }
         }
+        // The marks of the stops that go together. No other stop gets one of them.
+        let mut ids: HashSet<u64> = self.given.iter().map(|mark| mark.id).collect();
         for (stop, mark) in stops.iter_mut().zip(marks) {
-            stop.selection_tag.add(mark.unwrap_or_else(|| Mark::new(self.among)));
+            let own = || stop.selection_tag.mark_among(self.among).filter(|mark| ids.insert(mark.id));
+            let mark = mark.or_else(own).unwrap_or_else(|| Mark::new(self.among));
+            stop.selection_tag.add(mark);
         }
     }
 }
@@ -308,6 +313,19 @@ mod tests {
         edit_each(&mut [&mut a, &mut b], 1, 2, |stops, i| move_stop(stops, i, 0.93).0);
         assert_eq!(partners(&a, &b, 1), [Some(0), Some(1), Some(2), Some(3)]);
         assert_eq!(partners(&other, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
+    }
+
+    /// Two gradients are edited together, and the first one is copied, as when a fill is duplicated. The copy loses a stop and
+    /// is edited together with the second gradient. The stops of the first two still go together as before.
+    #[test]
+    fn a_pair_outlasts_an_edit_with_a_copy_that_lost_a_stop() {
+        let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
+        edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
+        let mut copy = a.clone();
+        copy.remove(2);
+        edit_each(&mut [&mut copy, &mut b], 1, 0, |stops, i| move_stop(stops, i, 0.1).0);
+        assert_eq!(partners(&copy, &b, 1), [Some(0), Some(2), Some(3)]);
+        assert_eq!(partners(&a, &b, 1), [Some(0), Some(2), Some(1), Some(3)]);
     }
 
     /// A stop that was edited with many sets of gradients keeps only its latest marks, and they still give its partner.

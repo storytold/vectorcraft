@@ -1,40 +1,50 @@
 //! The `stop` edits of `paint.editGradient`. Each targeted gradient changes, adds, copies or removes one stop of its own,
 //! or exchanges the colors of two of them, and keeps its other stops.
 
-use std::sync::Arc;
-
 use serde_json::Value;
 use vectorcraft_color::gradient::{MIDPOINT_RANGE, StopMatcher, add_stop, duplicate_stop, move_stop, remove_stop, sampled_stop, swap_stop_colors};
 use vectorcraft_color::{Color, Gradient, GradientStop, cms};
-use vectorcraft_doc::inks::shown_gradient;
-use vectorcraft_doc::{ColorMode, Document};
+use vectorcraft_doc::inks::shown_gradient_in;
+use vectorcraft_doc::{ColorMode, Document, NodeId};
 
 use super::super::colormgmt::doc_cms;
 use super::super::paint::{StoreIn, stored_color};
 use super::{Parsed, TINT_SOURCE, color_mode, color_value, convert_color_mode, tint_source};
 
 /// What the edits of one command read besides its params.
-#[derive(Default)]
-pub(super) struct EditContext {
+#[derive(Clone, Copy, Default)]
+pub(super) struct EditContext<'a> {
     /// The model new RGB colors are stored in ([`super::super::paint::new_color_model`]).
-    pub(super) model: Option<StoreIn>,
+    pub(super) model: Option<&'a StoreIn>,
     /// The document that holds the gradients.
-    pub(super) doc: Option<Arc<Document>>,
+    pub(super) doc: Option<&'a Document>,
     /// The stops that the indices of a `stop` edit with `matching` count in.
-    pub(super) stops: Option<StopMatcher>,
+    pub(super) stops: Option<&'a StopMatcher>,
+    /// Whether the gradients are in the opacity mask that is being edited.
+    pub(super) in_mask: bool,
 }
 
-impl EditContext {
+impl EditContext<'_> {
+    /// The context for the gradients of the object `id`.
+    pub(super) fn on(self, id: NodeId) -> Self {
+        let in_mask = self.doc.is_some_and(|doc| doc.mask_edit.is_some_and(|mask| doc.layer_of(id) == Some(mask.layer)));
+        Self { in_mask, ..self }
+    }
+
     /// A stop for `g` at `offset`, in the color and opacity that the document shows there: neighboring stops of two spot
-    /// inks print over each other, and a CMYK document mixes the inks that the colors of the stops separate into.
+    /// inks print over each other, and a CMYK document mixes the inks that the colors of the stops separate into. The art
+    /// of an opacity mask is drawn in the colors on screen, so it mixes those in every document.
     fn shown_stop(&self, g: &Gradient, offset: f32) -> GradientStop {
-        let Some(doc) = self.doc.as_deref() else { return sampled_stop(g, offset, None, false) };
+        let Some(doc) = self.doc else { return sampled_stop(g, offset, None, false) };
         let cmyk = doc.color_mode == ColorMode::Cmyk;
+        let in_inks = cmyk && !self.in_mask;
         let sample = || {
-            let spots = shown_gradient(doc, g);
+            let spots = shown_gradient_in(doc, g, self.in_mask);
             let shown = spots.as_ref().unwrap_or(g);
-            let inked = if cmyk { shown.in_inks(Color::inks) } else { None };
-            sampled_stop(g, offset, Some(inked.as_ref().unwrap_or(shown)), cmyk)
+            let inked = if in_inks { shown.in_inks(Color::inks) } else { None };
+            let mut stop = sampled_stop(g, offset, Some(inked.as_ref().unwrap_or(shown)), in_inks);
+            stop.color = stored_color(self.model, stop.color);
+            stop
         };
         if cmyk { cms::with_active(doc_cms(doc), sample) } else { sample() }
     }
@@ -116,7 +126,8 @@ pub(super) struct StopEdit<'a> {
     /// Whether the points of freeform art take the colors along its edited stops.
     pub(super) recolor_freeform: bool,
     color: Option<Color>,
-    swatch: Option<&'a str>,
+    /// The global or spot swatch to link to. [`super::resolve_link`] leaves only the color of any other swatch.
+    pub(super) swatch: Option<&'a str>,
     /// A percentage.
     tint: Option<f64>,
     mode: Option<&'a str>,
@@ -200,7 +211,7 @@ impl<'a> StopEdit<'a> {
     pub(super) fn stops(&self, g: &Gradient, cx: &EditContext) -> Vec<GradientStop> {
         let mut stops = g.stops.clone();
         let (mut index, mut with) = (Some(self.index), Some(self.with));
-        if let Some(matcher) = &cx.stops {
+        if let Some(matcher) = cx.stops {
             let matches = matcher.matches(&stops);
             let at = |i: usize| matches.get(i).copied().flatten();
             (index, with) = (at(self.index), at(self.with));
@@ -209,7 +220,7 @@ impl<'a> StopEdit<'a> {
                 matcher.tag(&mut stops, &matches);
             }
         }
-        let tag = cx.stops.as_ref().map(StopMatcher::added).unwrap_or_default();
+        let tag = cx.stops.map(StopMatcher::added).unwrap_or_default();
         let edited = match self.action {
             StopAction::Edit => index.and_then(|i| self.changed(&stops, i, cx)),
             StopAction::Add => self.offset.map(|to| add_stop(&stops, GradientStop { selection_tag: tag, ..self.new_stop(g, to, cx) }).0),
@@ -271,7 +282,7 @@ impl<'a> StopEdit<'a> {
     /// it is a swatch's or one of `stops` has it already.
     fn recolor(&self, stop: &mut GradientStop, color: Color, stops: &[GradientStop], cx: &EditContext) {
         let had = stops.iter().any(|stop| stop.color == color);
-        let color = if self.swatch.is_some() || had { color } else { stored_color(cx.model.as_ref(), color) };
+        let color = if self.swatch.is_some() || had { color } else { stored_color(cx.model, color) };
         let tint = (self.tint.unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32;
         stop.set_color(color, self.swatch.map(|name| (name.to_owned(), tint)));
         stop.tints = tint_source(self.stop, color);
