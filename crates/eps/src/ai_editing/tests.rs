@@ -9754,9 +9754,10 @@ fn a_smaller_preview_takes_no_color_from_clear_pixels() {
     put(&mut doc, im);
     let p = export_ai_editing(&doc, &opts()).unwrap().program;
     let preview = &p[preview_at(&p, b"256 128 1024 32 17 ", 256 * 128 * 4)];
-    let (clear, others) = preview.split_at(4);
-    assert_eq!(clear, [0; 4]);
-    assert!(others.as_chunks::<4>().0.iter().all(|px| *px == [128, 200, 100, 50]), "{:?}", others.get(..8));
+    let (clear, others) = preview.as_chunks::<4>().0.split_first().unwrap();
+    assert_eq!(*clear, [0; 4]);
+    assert_eq!(others.len(), 256 * 128 - 1);
+    assert!(others.iter().all(|px| *px == [128, 200, 100, 50]), "{:?}", others.get(..2));
 }
 
 /// Samples that hold the bytes of `%%EndData` without a line end after them are read whole.

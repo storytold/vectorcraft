@@ -779,7 +779,9 @@ fn a_frame_taken_out_of_its_story_keeps_the_font_its_file_carried() {
     assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)));
     let own = alone(&db, &t).expect("changed");
     assert_eq!(own.plain_text(), "時す");
-    assert!(layout(&db, &own).glyphs.iter().all(|g| db.is_file_font(g.font_id)));
+    let glyphs = layout(&db, &own).glyphs;
+    assert_eq!(glyphs.len(), 2);
+    assert!(glyphs.iter().all(|g| db.is_file_font(g.font_id)));
     assert_same_look(&db, &t, &own, "a font from a file");
 }
 
