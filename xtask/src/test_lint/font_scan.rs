@@ -122,9 +122,17 @@ fn unwaited(
     if run.iter().any(|&code| waits(source, code)) {
         return None;
     }
-    let after = way.iter().map(|&(code, at)| {
-        let end = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
-        Code { body: (end, code.body.1), ..code }
+    let after = way.iter().enumerate().flat_map(|(step, &(code, at))| {
+        // The values of the arguments are made before the function on the way runs.
+        let made = if step + 1 < way.len() { arguments(source, code, at, |_| false) } else { vec![] };
+        let mut from = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
+        let mut parts = vec![];
+        for argument in made {
+            parts.push(Code { body: (from, argument.body.0), ..code });
+            from = argument.body.1;
+        }
+        parts.push(Code { body: (from, code.body.1), ..code });
+        parts
     });
     if !matters(after.collect()) {
         return None;
@@ -452,6 +460,9 @@ mod tests {
         assert_eq!(hovered(CANVAS, asked, &format!("{sends}{late}")), [5], "a wait after the move");
         let early = after_move.replace("move_to(", "FontDb::global().wait_for_installed();\nmove_to(");
         assert!(hovered(CANVAS, asked, &format!("{sends}{early}")).is_empty(), "a wait before the move");
+        let takes = format!("{sends}fn forward<T>(app: &mut App, at: Point, seen: T) -> T {{\nmove_to(app, at);\nseen\n}}\n");
+        assert_eq!(hovered(CANVAS, "forward(&mut app, at, |app: &mut App| outline_box(app, at));", &takes), [4], "a closure that runs later");
+        assert!(hovered(CANVAS, "forward(&mut app, at, outline_box(&mut app, at));", &takes).is_empty(), "a question before the move");
     }
 
     #[test]
