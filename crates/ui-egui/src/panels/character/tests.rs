@@ -1482,6 +1482,37 @@ fn a_size_scrub_leaves_another_preview_open() {
     }
 }
 
+/// The system clipboard gets a forced line break (U+2028) as a line feed, and pasting our own copy back
+/// keeps it a forced line break.
+#[test]
+fn a_copied_forced_line_break_pastes_back_as_one() {
+    let mut app = VectorcraftApp::new(Session::new(), crate::tests_sysclip::fake_clipboard_services());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\u{2028}cd"})).unwrap()["id"].as_u64().unwrap();
+    let all = "ab\u{2028}cd".len();
+    edit_range(&mut app, a, 0, all);
+    app.run("edit.copy", json!({})).unwrap();
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("ab\ncd"));
+    edit_range(&mut app, a, all, all);
+    app.run("edit.paste", json!({})).unwrap();
+    assert_eq!(story_frame(&app, a).plain_text(), "ab\u{2028}cdab\u{2028}cd");
+}
+
+/// A host that reads its clipboard only inside a paste event can't tell another app's copy from ours, so a line feed
+/// pasted there stays one, also when our last copy has a forced line break in its place.
+#[test]
+fn a_line_feed_from_another_app_stays_one_where_the_copy_cannot_be_told_apart() {
+    let mut app = crate::tests_sysclip::web_app();
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\u{2028}cd"})).unwrap()["id"].as_u64().unwrap();
+    let all = "ab\u{2028}cd".len();
+    edit_range(&mut app, a, 0, all);
+    assert!(text_copy(&mut app, false));
+    edit_range(&mut app, a, all, all);
+    text_paste(&mut app, Some("ab\ncd".into()), false).unwrap();
+    assert_eq!(story_frame(&app, a).plain_text(), "ab\u{2028}cdab\ncd");
+}
+
 /// Copy leaves the size preview open and the scrub can still cancel it.
 #[test]
 fn copy_leaves_a_size_scrub_open() {

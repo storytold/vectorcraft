@@ -7,6 +7,7 @@ use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
 use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::clear_art::draws_nothing;
+use super::gradient_inks::{InkNotes, bake_noting_inks, in_one_set, note_inks, noting_inks};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
@@ -211,17 +212,30 @@ fn member_bounds_in(doc: &Document, parent: &Node, clipped: bool, mut bounds: Ve
         return parent_bounds(bounds);
     }
     let translations: Option<Vec<_>> = parent.appearance.effects.iter().filter(|e| changes_reach(e)).map(effects::transform_translation).collect();
-    let Some(translations) = translations else {
-        return parent_bounds(bounds);
-    };
-    if clipped && let Some(clip) = parent.clipping_path() {
-        let Some((path, _)) = effects::clip_outline(clip) else { return vec![] };
+    let cut_to_clip = |bounds: &mut Vec<Rect>| {
+        let Some(clip) = parent.clipping_path().filter(|_| clipped) else { return };
+        let Some((path, _)) = effects::clip_outline(clip) else {
+            bounds.clear();
+            return;
+        };
         let clip = path.bounding_box();
         bounds.retain_mut(|b| {
             *b = b.intersect(clip);
             b.area() > 0.0
         });
-    }
+    };
+    let Some(translations) = translations else {
+        // Image effects draw from what the clipping path leaves, so art that it hides reaches nothing.
+        let on_clipped = |e: &Effect| effects::is_raster(&e.id) || effects::transform_translation(e).is_some();
+        if parent.appearance.effects.iter().filter(|e| changes_reach(e)).all(on_clipped) {
+            cut_to_clip(&mut bounds);
+            if bounds.is_empty() {
+                return bounds;
+            }
+        }
+        return parent_bounds(bounds);
+    };
+    cut_to_clip(&mut bounds);
     for (delta, copies) in translations {
         translate_outline_bounds(&mut bounds, delta, copies);
     }
@@ -311,6 +325,10 @@ pub struct Scratch {
     /// reaches the output since this field was last cleared.
     /// Planning takes it after each root and checks it when that root contributes to a flattened group.
     pub outline_error: Option<EngineError>,
+    /// The pages whose strokes give ink notes ([`note_inks`]); anywhere when `None`.
+    pub(super) note_regions: Option<Vec<Rect>>,
+    /// A stroke that shows on none of [`Self::note_regions`] changed its inks when it was outlined.
+    pub(super) inks_elsewhere: bool,
     /// A live object, the art in a placed file's opacity mask or, outside preparation, a symbol
     /// instance that can show in the output could not be expanded.
     pub live_refused: bool,
@@ -464,6 +482,8 @@ impl Scratch {
         let mut sc = Self {
             brushes: vectorcraft_brush::library(&doc),
             outline_error: None,
+            note_regions: None,
+            inks_elsewhere: false,
             live_refused: false,
             symbols_refused: false,
             refused_tiles: BTreeSet::new(),
@@ -790,7 +810,7 @@ impl Scratch {
             if failed_bakes.borrow().contains(&c.id) {
                 return None;
             }
-            let try_bake = |c: &Node| match effects::try_bake_appearance(Some(doc), c)? {
+            let try_bake = |c: &Node| match bake_noting_inks(doc, c)? {
                 None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c, true)),
                 baked => Ok(baked),
             };
@@ -808,10 +828,24 @@ impl Scratch {
                 }
             }
         };
-        let art = effects::expanded_live_group_charged_with(Some(doc), n, &bake, &mut left);
+        let (art, inks) = noting_inks(|| effects::expanded_live_group_charged_with(Some(doc), n, &bake, &mut left));
         self.doc.raise_next_id(next_id.get());
         self.symbol_nodes_left = left as u64;
-        art.and_then(|(art, _)| finish(self, art, failed_bakes.into_inner()))
+        let art = finish(self, art?.0, failed_bakes.into_inner())?;
+        self.note_output_inks(placed, output, inks);
+        Some(art)
+    }
+
+    /// Keeps the ink notes of art that shows on [`Self::note_regions`] through its clipping masks.
+    fn note_output_inks(&mut self, n: &Node, output: Option<OutlineOutput<'_>>, inks: InkNotes) {
+        if inks == InkNotes::default() {
+            return;
+        }
+        if output.is_none_or(|o| !OutlineOutput { regions: self.note_regions.as_deref(), ..o }.misses_with_masks(&self.doc, n)) {
+            note_inks(inks);
+        } else {
+            self.inks_elsewhere = true;
+        }
     }
 
     /// [`effects::draw_rendered_mask_art`] for `n` where the art is being converted, which `place` moves from
@@ -1272,17 +1306,7 @@ impl Scratch {
                     return n.clone();
                 };
                 failed_bakes = Some(failures);
-                // A distorted Repeater expands to the group carrying its boundary's effects, which
-                // run before the Repeater's own.
-                let distortion = expanded.appearance.effects.clone();
-                let mut carried = carry(&self.doc, n, expanded, self.clipping);
-                if !distortion.is_empty() {
-                    carried.appearance.effects = distortion;
-                    effects::take_live_effects(&self.doc, &mut carried, n, self.clipping || n.is_clipping_path());
-                }
-                // As in [`instance_group`].
-                effects::settle_raised_copies(&mut carried);
-                Some(carried)
+                Some(carried_live_art(&self.doc, n, expanded, self.clipping))
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 let brushed = n
@@ -1296,7 +1320,9 @@ impl Scratch {
                     self.report(n, output, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
                     None
                 } else {
-                    match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                    let (outlined, inks) = noting_inks(|| in_one_set(|| try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n)));
+                    self.note_output_inks(n, output, inks);
+                    match outlined {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
@@ -1539,13 +1565,15 @@ impl Scratch {
     }
 
     /// The patterns under `prefix` that `g`, the art of a placed file, can paint with, itself or through
-    /// the file's brushes, symbols and other patterns. Hidden art counts too.
+    /// the file's brushes, symbols and other patterns. Hidden art counts too, but not a disabled opacity
+    /// mask, which draws nothing.
     fn painted_tiles(&self, g: &Node, prefix: &str) -> BTreeSet<String> {
         use std::borrow::Cow;
         use vectorcraft_doc::placed_document::brushed_strokes;
-        use vectorcraft_doc::swatches::{visit_node_paints, walk_with_masks};
+        use vectorcraft_doc::swatches::{graph_paints, node_paints, override_paints};
 
         use crate::outline::StrokeBrush;
+        use crate::spots::{own_symbols, walk_with_enabled_masks};
 
         let mut pattern_art = HashMap::new();
         for pattern in &self.doc.patterns {
@@ -1564,25 +1592,20 @@ impl Scratch {
         let (mut symbols, mut brushes) = (HashSet::new(), HashSet::new());
         let mut pending = vec![Cow::Borrowed(g)];
         while let Some(n) = pending.pop() {
-            let mut tiles = vec![];
-            visit_node_paints(&n, &mut |paint| {
-                if let super::Paint::Pattern { pattern, .. } = paint
-                    && pattern.starts_with(prefix)
-                    && names.insert(pattern.clone())
-                {
-                    tiles.push(pattern.clone());
+            walk_with_enabled_masks(&n, &mut |c| {
+                for paint in node_paints(c).chain(override_paints(c)).chain(graph_paints(c)) {
+                    if let super::Paint::Pattern { pattern, .. } = paint
+                        && pattern.starts_with(prefix)
+                        && names.insert(pattern.clone())
+                    {
+                        pending.extend(pattern_art.get(pattern.as_str()).copied().into_iter().flatten().map(|a| Cow::Borrowed(&**a)));
+                    }
                 }
-            });
-            pending.extend(tiles.iter().filter_map(|name| pattern_art.get(name.as_str()).copied()).flatten().map(|a| Cow::Borrowed(&**a)));
-            let shown = vectorcraft_doc::art_symbol_references(&n, true);
-            pending.extend(
-                shown
-                    .into_iter()
-                    .filter(|name| symbols.insert((*name).to_owned()))
-                    .filter_map(|name| symbol_art.get(name).copied())
-                    .map(Cow::Borrowed),
-            );
-            walk_with_masks(&n, &mut |c| {
+                for name in own_symbols(c) {
+                    if symbols.insert(name.to_owned()) {
+                        pending.extend(symbol_art.get(name).copied().map(Cow::Borrowed));
+                    }
+                }
                 for stroke in brushed_strokes(c) {
                     let Some(name) = &stroke.brush else { continue };
                     if !brushes.insert((stroke.brush_placement.clone(), name.clone())) {
@@ -1837,13 +1860,9 @@ fn paints_pattern_of(n: &Node, names: &BTreeSet<String>, drawn: Drawn) -> bool {
         || runs.iter().any(|r| named(&r.style.fill) || (r.style.stroke_width > 0.0 && named(&r.style.stroke)))
 }
 
-/// Whether art contains visible object or paint effects, including in opacity masks.
+/// Whether art contains visible object or paint effects, including in enabled opacity masks.
 fn holds_visible_effects(n: &Node) -> bool {
-    let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        found |= visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects()));
-    });
-    found
+    any_with_drawn_masks(n, &|n| visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects())))
 }
 
 /// Whether `n`, art of `d`, has pattern fills whose tile art has transparency that `o`
@@ -2157,7 +2176,8 @@ pub(super) fn outlined_clipping_text(doc: &Document, n: &Node) -> Option<Node> {
 /// Clipping type `n` of `d` without the fills and strokes of its characters, when it has no glyphs,
 /// underline or strikethrough bars or inline graphics that they draw: [`Node::clip_paint`] then gives
 /// no part for them, which would become a group without objects. The type keeps its frame's paint and
-/// its effects. `None` for type that keeps its fills and strokes and for other objects.
+/// its effects, and its Crop Marks go around the paint it had ([`vectorcraft_doc::NodeExtras::marks_around`]).
+/// `None` for type that keeps its fills and strokes and for other objects.
 fn without_undrawn_paint(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     if !n.paints_as_clip() {
@@ -2183,7 +2203,24 @@ fn without_undrawn_paint(d: &Document, n: &Node) -> Option<Node> {
     if let NodeKind::Text(unpainted) = &mut unpainted.kind {
         unpainted.type_path_paint.clone_from(&t.type_path_paint);
     }
+    unpainted.extras_mut().marks_around = Some(Arc::new(marked_paint(n)));
     Some(unpainted)
+}
+
+/// Clipping type `n` with the paint that its Crop Marks go around on the canvas: the marks are drawn with
+/// its strokes when it has some, without the fills of its characters and the paint of its frame, and
+/// otherwise go around all that it paints ([`Node::clip_paint`]).
+fn marked_paint(n: &Node) -> Node {
+    let mut marked = n.clone();
+    if n.strokes_as_clip()
+        && let NodeKind::Text(t) = &mut marked.kind
+    {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            r.style.fill = vectorcraft_doc::color::Paint::None;
+        }
+    }
+    marked
 }
 
 /// Whether object `root` of `source` is at 0% opacity, or in a group or layer that is, and knocks
@@ -3207,7 +3244,13 @@ fn clipping_group_mut(n: &mut Node, clip: NodeId) -> Option<&mut Node> {
 /// Restore the other type's paint and remove copied non-type paint while keeping its region effects.
 fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -> bool, copied: &HashSet<NodeId>, stays: bool) -> bool {
     match &source.kind {
-        NodeKind::Text(_) if outlined(source.id) => !stays || matches!(region.kind, NodeKind::Text(_)),
+        NodeKind::Text(_) if outlined(source.id) => {
+            // The Crop Marks have left the region.
+            if region.extras().marks_around.is_some() {
+                region.extras_mut().marks_around = None;
+            }
+            !stays || matches!(region.kind, NodeKind::Text(_))
+        }
         NodeKind::Text(_) => {
             *region = source.clone();
             true
@@ -3280,12 +3323,15 @@ fn settle_piece(
             restore_visibility(Arc::make_mut(child), hidden);
         }
     }
-    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = (NodeId, bool)>, copies: &mut Vec<(NodeId, NodeId)>) {
+    /// A type object: its id, whether its first paragraph goes on from another frame, and its
+    /// [`vectorcraft_doc::TextObject::first_para_lead`].
+    type Source = (NodeId, bool, Option<char>);
+    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = Source>, copies: &mut Vec<(NodeId, NodeId)>) {
         let id = n.id;
         if let NodeKind::Text(t) = &mut n.kind
-            && let Some((source, continues)) = sources.next()
+            && let Some((source, continues, lead)) = sources.next()
         {
-            t.first_para_continues = continues;
+            (t.first_para_continues, t.first_para_lead) = (continues, lead);
             copies.push((source, id));
         }
         for c in n.children_mut().into_iter().flatten() {
@@ -3313,7 +3359,7 @@ fn settle_piece(
     let mut sources = vec![];
     piece.walk(&mut |c| {
         if let NodeKind::Text(t) = &c.kind {
-            sources.push((c.id, t.first_para_continues));
+            sources.push((c.id, t.first_para_continues, t.first_para_lead));
         }
     });
     *piece = d.reid_drawn(piece.clone());
@@ -3426,7 +3472,7 @@ fn outline_parts(
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid_drawn(outlines) };
             // Lay out the text piece as part of the original paragraph.
             if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
-                t.first_para_continues = source.first_para_continues;
+                (t.first_para_continues, t.first_para_lead) = (source.first_para_continues, source.first_para_lead);
             }
             if region {
                 out.wrap_dropped |= piece.take_text_wrap(text);
@@ -3560,6 +3606,21 @@ pub fn carry_with_wrap(doc: &Document, from: &Node, mut to: Node, clipping: bool
     to.stand_in_for(from);
     effects::take_group_effects(doc, &mut to, from, || clipping || from.is_clipping_path());
     (to, dropped)
+}
+
+/// `expanded`, the group that live object `n` of `doc` is evaluated into, with what [`carry`] gives it. A
+/// distorted Repeater expands to the group carrying its boundary's effects, which run before the
+/// Repeater's own. `clipping` is that of [`carry`].
+pub(super) fn carried_live_art(doc: &Document, n: &Node, expanded: Node, clipping: bool) -> Node {
+    let distortion = expanded.appearance.effects.clone();
+    let mut carried = carry(doc, n, expanded, clipping);
+    if !distortion.is_empty() {
+        carried.appearance.effects = distortion;
+        effects::take_live_effects(doc, &mut carried, n, clipping || n.is_clipping_path());
+    }
+    // As in [`instance_group`].
+    effects::settle_raised_copies(&mut carried);
+    carried
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
@@ -4185,6 +4246,26 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blurred_clip_group_shows_nothing_of_a_member_its_clip_hides() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = black_square(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+        clip.set_clipping_path(true);
+        let shown = black_square(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0));
+        let hidden = Rect::new(100.0, 100.0, 120.0, 120.0);
+        let member = black_square(&mut d, hidden);
+        let child = member.id;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(shown), Arc::new(member)]);
+        group.set_clips(true);
+        let measured = |group: &Node, bounds| outline_bounds_in(&d, group, child, vec![bounds], true);
+        assert_eq!(measured(&group, hidden), []);
+        group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true });
+        assert_eq!(measured(&group, hidden), [], "the blur acts on the clipped art");
+        let part = measured(&group, Rect::new(10.0, 10.0, 120.0, 120.0));
+        assert_eq!(part.len(), 1);
+        assert!(part[0].contains_rect(Rect::new(0.0, 0.0, 20.0, 20.0)), "art in the clip can reach all of the blurred group: {part:?}");
+    }
 
     fn costly_wrap_outline(d: &mut Document) -> Node {
         let square = Arc::new(black_square(d, Rect::new(0.0, 0.0, 4.0, 4.0)));
@@ -5522,6 +5603,34 @@ mod tests {
         }
     }
 
+    /// A placed file does not paint with a pattern that only a disabled opacity mask shows, itself or through
+    /// a symbol.
+    #[test]
+    fn a_disabled_mask_paints_no_tiles() {
+        use vectorcraft_doc::pattern::pattern_paint;
+        use vectorcraft_doc::{OpacityMask, PatternDef, Symbol};
+
+        for in_symbol in [false, true] {
+            for disabled in [false, true] {
+                let mut d = Document::new(40.0, 40.0);
+                let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+                let tile = black_square(&mut d, rect);
+                d.patterns.push(PatternDef::new("file/Tile", vec![Arc::new(tile)]));
+                let mut painted = black_square(&mut d, rect);
+                painted.appearance = Appearance::basic(pattern_paint("file/Tile"), vectorcraft_color::Paint::None, 0.0).into();
+                if in_symbol {
+                    d.symbols.push(Symbol { name: "file/Badge".into(), art: Arc::new(painted), dynamic: false });
+                    painted = instance(&mut d, "file/Badge");
+                }
+                let mut art = black_square(&mut d, rect);
+                art.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(painted, true) }));
+                let names = Scratch::new(d, Default::default()).painted_tiles(&art, "file/");
+                let want: BTreeSet<String> = (!disabled).then(|| "file/Tile".to_owned()).into_iter().collect();
+                assert_eq!(names, want, "in a symbol: {in_symbol}, disabled: {disabled}");
+            }
+        }
+    }
+
     /// Opacity masks do not change a clipping region, so in a clipping path they take nothing from the
     /// object limit.
     #[test]
@@ -6649,6 +6758,67 @@ mod tests {
         assert!(!shapes[1].is_empty(), "the unpainted clipping path keeps its geometry");
         assert_ne!(shapes[0], shapes[1], "the geometry effect reshapes the clipping path");
         assert_eq!(shapes[1], shapes[2], "hiding the clipping path preserves its geometry");
+    }
+
+    /// A document with two spot inks and an envelope with Distort Appearance, which bends a stroke with both along a
+    /// gradient across it and with `effects`. The document doesn't hold the envelope.
+    fn inked_envelope(effects: Vec<Effect>) -> (Document, Node) {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+        use vectorcraft_doc::{Appearance, StrokeGradientMode, live::EnvelopeOptions};
+
+        let mut d = Document::new(40.0, 40.0);
+        let stops = ["Red Ink", "Blue Ink"]
+            .into_iter()
+            .zip([Color::rgb(0.8, 0.1, 0.2), Color::rgb(0.1, 0.2, 0.8)])
+            .enumerate()
+            .map(|(i, (name, color))| {
+                let swatch = Some(name.into());
+                d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+                GradientStop { swatch, ..GradientStop::new(i as f32, color) }
+            })
+            .collect();
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut stroked = black_square(&mut d, Rect::new(-10.0, -10.0, 0.0, 0.0));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Across;
+        look.effects = effects;
+        stroked.appearance = look.into();
+        let envelope = arched(&mut d, vec![stroked], EnvelopeOptions { distort_appearance: true, ..Default::default() });
+        (d, envelope)
+    }
+
+    /// An envelope whose contents have an effect is baked before the flattener looks at it, and the inks that its
+    /// gradient stroke loses there give the note too, on the pages where the envelope shows.
+    #[test]
+    fn baked_envelopes_report_the_inks_lost_in_a_stroke_on_the_pages() {
+        for effects in [vec![], vec![Effect { id: "path.offsetPath".into(), params: Default::default(), visible: true }]] {
+            let baked = !effects.is_empty();
+            let (mut d, envelope) = inked_envelope(effects);
+            assert!(!baked || effects::needs_bake(&envelope));
+            let below = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+            let layer = d.layers[0].id;
+            for n in [below, Node { opacity: 0.5, ..envelope }] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            for (x, shows) in [(-100.0, true), (500.0, false)] {
+                let page = [Rect::new(x, -100.0, x + 200.0, 100.0)];
+                let (flat, notes) = crate::flatten_document_noting_undecoded(&d, &FlattenOptions::default(), Some(&page), None).unwrap();
+                assert!(flat.is_some());
+                assert_eq!((notes.stroke_inks_lost, notes.stroke_inks_anywhere), (shows, true), "baked: {baked}, page at {x}");
+            }
+        }
+    }
+
+    /// Flattening an envelope reports the spot links lost when Distort Appearance bakes its gradient stroke.
+    #[test]
+    fn plain_envelopes_report_the_inks_lost_in_a_baked_stroke() {
+        let (d, envelope) = inked_envelope(vec![]);
+        let mut sc = Scratch::new(d, Default::default());
+        let (plain, inks) = noting_inks(|| sc.plain(&envelope));
+        let mut meshes = 0;
+        plain.walk(&mut |n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
+        assert!(meshes > 0, "the stroke was baked into meshes");
+        assert!(inks.lost);
     }
 
     #[test]

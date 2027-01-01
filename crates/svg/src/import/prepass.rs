@@ -342,10 +342,12 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
             rest.get(..digits)?.parse().ok()
         })
     }
+    // Most values are too short to name one, and a search costs more than its length.
+    let names = |s: &&str| s.len() > MADE_UP_ID.len();
     let mut taken = HashSet::new();
     for n in xml.descendants() {
-        taken.extend(n.attributes().flat_map(|a| numbers(a.value())));
-        taken.extend(n.text().filter(|_| n.is_text()).into_iter().flat_map(numbers));
+        taken.extend(n.attributes().map(|a| a.value()).filter(names).flat_map(numbers));
+        taken.extend(n.text().filter(|_| n.is_text()).filter(names).into_iter().flat_map(numbers));
     }
     taken
 }
@@ -1184,8 +1186,9 @@ fn user_classes(e: XNode, generated: Option<(&str, usize)>) -> Vec<String> {
     out
 }
 
-/// The elements that become objects, whose `data-*` attributes are kept.
-const OBJECT_ELEMENTS: &[&str] = &["g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image"];
+/// The elements that become objects, whose `data-*` attributes, classes and other applications'
+/// attributes are kept.
+const OBJECT_ELEMENTS: &[&str] = &["g", "a", "use", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "image", "text"];
 
 /// The most `data-*` attributes kept per element (the file is untrusted).
 const MAX_DATA: usize = 64;

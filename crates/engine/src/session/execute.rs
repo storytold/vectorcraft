@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use vectorcraft_doc::Document;
+use vectorcraft_engine_base::params::given;
 use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
 
 use super::{
@@ -40,7 +41,8 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
 }
 
 /// The keys whose noted value replaces the one the params give ([`Session::note_journal`]).
-const NOTE_WINS: [&str; 9] = ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story"];
+const NOTE_WINS: [&str; 10] =
+    ["defaultsOnly", "editing", "commands", "with", "follow", "meshPoints", "kerning", "kerningBefore", "story", crate::cmd::KEY_OBJECT_EACH];
 
 /// A command's result `r` with the warnings of the edits it made and of the previews that settling
 /// an interaction applied before it ran: `previewWarning` holds them joined. When the command gives no warning of its own,
@@ -116,7 +118,8 @@ fn buffer_preview_command(
     it.preview_commands.push((id.to_string(), params));
 }
 
-/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+/// IDs of picked objects whose points have other numbers in the second document ([`EditPoints::keeps_numbers`]), or that
+/// are missing from either.
 pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
     if std::ptr::eq(before, after) {
         return Vec::new();
@@ -127,10 +130,13 @@ pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked:
         Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
         None => before.node_uncached(id),
     };
-    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    let renumbered = |old, new| match (EditPoints::of(old), EditPoints::of(new)) {
+        (Some(old), Some(new)) => !old.keeps_numbers(&new),
+        (old, new) => old.is_some() != new.is_some(),
+    };
     ids.into_iter()
         .filter(|id| match (old_node(*id), after.node(*id)) {
-            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            (Some(old), Some(new)) => old != new && renumbered(old, new),
             _ => true,
         })
         .collect()
@@ -247,7 +253,7 @@ impl Session {
         if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
             self.finish_fonts()?;
         } else if waits && self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
@@ -282,7 +288,10 @@ impl Session {
         {
             self.restore_font_selection_after_failed_history_poll(poll);
         }
-        if let Some((uid, doc, picks)) = points_before {
+        // Each step of a batch that ran has unpicked what it renumbered itself, and the steps together say less: a
+        // point moved to where another one was looks like that one.
+        let steps_checked = id == "command.batch" && r.is_ok() && !self.previewing;
+        if let Some((uid, doc, picks)) = points_before.filter(|_| !steps_checked) {
             for (slot, picked) in picks.into_iter().enumerate() {
                 if let Some(picked) = picked {
                     self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
@@ -410,6 +419,12 @@ impl Session {
             self.finish_tool_edit_later()?;
         }
         let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
+        if self.depth == 0
+            && let Some(st) = self.active_mut()
+        {
+            // It belongs to an edit of an earlier command.
+            st.unchanged_step = None;
+        }
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). A find that selects
@@ -462,7 +477,7 @@ impl Session {
     pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
         let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
         match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.clear" => params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| given(params, key).is_some()),
             "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
             "type.changeCase" => !has_given_ids && has("selectedText"),
             "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
@@ -533,11 +548,12 @@ impl Session {
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
         // as it runs, against the document the steps before it left (the effects `effect.setParams`
-        // edits). Of saved steps played with `replay`, only the files the command reads and the way a
-        // Scribble's angle turns are checked, the latter in all steps of a batch before the first one.
+        // edits). Of saved steps played with `replay`, only the files the command reads and the words
+        // that say how an effect's value counts are checked, the latter in all steps of a batch before
+        // the first one.
         if self.replaying {
             cmd::params::check_saved_file_values(id, spec.params, params)?;
-            cmd::params::check_saved_scribble_angles(id, params)?;
+            cmd::params::check_saved_effect_value_words(id, params)?;
         } else {
             self.check_params(id, params)?;
         }

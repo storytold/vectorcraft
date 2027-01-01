@@ -20,12 +20,14 @@ use vectorcraft_doc::{
 };
 
 use super::clipboard::resources::same_wrapped_now;
+use super::graph::tile_fits_art;
 use super::menucmds::squash;
 use super::object::CopyCount;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
 };
 use super::textwrap::AddedWrap;
+use super::tile_fit::{may_fit_here, same_options};
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, has_doc, str_param, switch_or, text_param, unique_name};
 
 mod brushes;
@@ -187,11 +189,7 @@ fn bring_pattern(
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    d.reid_connector_parts(art).into_iter().map(Arc::new).collect()
-}
-
-fn tile_options(pattern: &PatternDef) -> PatternDef {
-    PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
+    d.reid_stored_parts(art).into_iter().map(Arc::new).collect()
 }
 
 /// `tile` as a library holds it: detached from its drawing and unlinked from the swatches and graphic
@@ -243,33 +241,45 @@ fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool
 /// artwork with its original IDs first, then compare normalized artwork if no exact match exists, and
 /// last the artwork with both sides wrapped in the fonts now ([`same_wrapped_now`]).
 /// A tile whose missing brush the library would restore matches only when no other tile does, as
-/// the brush comes back for every stroke that names it.
+/// the brush comes back for every stroke that names it. A tile that is another because the document
+/// fitted it to its art ([`may_fit_here`]) matches only when no tile with the same rectangle does.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
-    let wanted = tile_options(def);
+    matching_among(d, def, brushes, false).or_else(|| matching_among(d, def, brushes, true))
+}
+
+/// [`matching_pattern`] among the patterns of `d` with the rectangle of `def`, or with `fitted` among those whose
+/// tile is another because `d` fitted it to its art. Measuring the art of a tile copies the document, so only a
+/// tile with the same art is measured.
+fn matching_among<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes, fitted: bool) -> Option<&'a PatternDef> {
+    let same = |p: &PatternDef| if fitted { may_fit_here(d, p, def) } else { same_options(p, def) };
+    let fits = |p: &PatternDef| !fitted || tile_fits_art(d, p);
     let wanted_key = tile_key(&def.art);
     let wanted_art = LazyCell::new(|| comparable_tile(&wanted_key, None));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
-        .filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted)
+        .filter(|p| p.art.len() == def.art.len() && same(p))
         .filter(|p| brushes.match_tile_names(&p.art, &def.art))
         .partition(|p| brushes.restores_tile(&p.art));
     [whole, lacking].into_iter().find_map(|tiles| {
-        let exact = tiles.iter().find(|p| same_art_exactly(&tile_key(&p.art), &wanted_key));
+        let exact = tiles.iter().find(|p| same_art_exactly(&tile_key(&p.art), &wanted_key) && fits(p));
         exact
-            .or_else(|| tiles.iter().find(|p| comparable_tile(&tile_key(&p.art), Some(d)).same(&wanted_art)))
-            .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b))))
+            .or_else(|| tiles.iter().find(|p| comparable_tile(&tile_key(&p.art), Some(d)).same(&wanted_art) && fits(p)))
+            .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b)) && fits(p)))
             .copied()
     })
 }
 
 /// Does the document's tile `p` match library tile `def`, as [`matching_pattern`] compares them?
 fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
-    if p.art.len() != def.art.len() || tile_options(p) != tile_options(def) || !brushes.match_tile_names(&p.art, &def.art) {
+    let same = same_options(p, def);
+    if p.art.len() != def.art.len() || !(same || may_fit_here(d, p, def)) || !brushes.match_tile_names(&p.art, &def.art) {
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
-    same_art_exactly(&have, &wanted) || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
+    let same_art =
+        same_art_exactly(&have, &wanted) || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b));
+    same_art && (same || tile_fits_art(d, p))
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -466,7 +476,7 @@ fn library_of(d: &Document, names: &[String], name: String, cmd: &str) -> Result
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.saveLibrary";
     let st = s.doc()?;
-    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
+    let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| st.save_stem(), str::to_string);
     let names = names_param(p, C)?;
     let (lib, left_out) = library_of(&st.doc, &names, name, C)?;
     if let Some(brush) = left_out.first()
@@ -494,8 +504,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     check_library_tiles(&lib, C, RECOVERY)?;
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
+    if style_libs::draws_differently_in_earlier_apps(&lib) {
+        out["warnings"] = json!([EARLIER_APPS_DIFFER]);
+    }
     Ok(out)
 }
+
+/// The warning for a library [`style_libs::draws_differently_in_earlier_apps`] is true for.
+const EARLIER_APPS_DIFFER: &str = "a Pucker & Bloat amount is past 100%: VectorCraft 0.27 and earlier move the anchors of this library's styles half as far, and slope Scribble lines the other way";
 
 fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
     tile.art.iter().any(|root| {

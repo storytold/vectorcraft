@@ -28,6 +28,57 @@ fn fx(s: &Session, id: NodeId, item: Option<usize>) -> Vec<String> {
     node(s, id).appearance.effects_at(item).unwrap().iter().map(|e| e.id.clone()).collect()
 }
 
+/// The offsets of a preview are prepared for each target of a new or edited Offset Path effect, on the object and on a
+/// fill or stroke, and the document stays as it was. Preparation returns `None` for another effect, refused values,
+/// or no target.
+/// A document that draws plug-in effects prepares a run that makes no offsets, giving `Some(0)`.
+#[test]
+fn offsets_are_prepared_for_offset_path_effects_alone() {
+    use vectorcraft_doc::cancel::CancelToken;
+    use vectorcraft_engine::cmd::OffsetRun;
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100}));
+    run(&mut s, "select.all", json!({}));
+    let new = |params: Value, item: Value| json!({"effect": "path.offsetPath", "params": params, "item": item});
+    let made = |s: &mut Session, cmd: &str, p: &Value| OffsetRun::prepare(s, cmd, p).map(|run| run.run(&CancelToken::new()));
+    let before = s.doc().unwrap().doc.clone();
+    for item in [Value::Null, json!(1)] {
+        assert_eq!(made(&mut s, "effect.apply", &new(json!({"offset": 4}), item)), Some(2));
+    }
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    let p = new(json!({"offset": 4}), Value::Null);
+    let prepared = OffsetRun::prepare(&mut s, "effect.apply", &p).unwrap();
+    assert_eq!(prepared.run(&stopped), 0);
+    assert!(prepared.is_for(&s, "effect.apply", &p));
+    assert!(!prepared.is_for(&s, "effect.apply", &new(json!({"offset": 5}), Value::Null)));
+    assert!(!prepared.is_for(&s, "effect.setParams", &p));
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    for refused in [json!({"offset": "4"}), json!({"joins": "sideways"}), json!([])] {
+        assert_eq!(made(&mut s, "effect.apply", &new(refused, Value::Null)), None);
+    }
+    assert_eq!(made(&mut s, "effect.apply", &json!({"effect": "distort.roughen", "item": null})), None);
+
+    run(&mut s, "effect.apply", new(json!({"offset": 4}), Value::Null));
+    assert!(!prepared.is_for(&s, "effect.apply", &p), "the document changed");
+    let edit = |params: Value| json!({"index": 0, "item": null, "params": params});
+    assert_eq!(made(&mut s, "effect.setParams", &edit(json!({"offset": 6}))), Some(2));
+    assert_eq!(made(&mut s, "effect.setParams", &edit(json!({"joins": "sideways"}))), None);
+    assert_eq!(made(&mut s, "effect.setParams", &json!({"index": 3, "item": null, "params": {"offset": 6}})), None);
+
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen", "item": null}));
+    assert_eq!(made(&mut s, "effect.setParams", &json!({"index": 1, "item": null, "params": {"size": 6}})), None);
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(made(&mut s, "effect.apply", &p), None);
+
+    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+    let plugin = vectorcraft_doc::Effect { id: "plugin.missing".into(), params: json!({}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(plugin);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    assert_eq!(made(&mut s, "effect.apply", &p), Some(0));
+}
+
 #[test]
 fn effects_reorder_within_a_list_and_undo_in_one_step() {
     let (mut s, id) = session_with_rect();
@@ -160,6 +211,13 @@ fn effect_on_art_is_the_option_every_target_takes() {
     assert_eq!(s.effect_on_art("path.outlineStroke", &json!({"ids": [path.0], "item": null}), Some(0)), None);
     let bare = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20}))["id"].clone();
     assert_eq!(s.effect_on_art(effect, &json!({"ids": [path.0, bare], "item": null}), Some(0)), Some(true));
+
+    // A file can store the switch as a number, which draws as on unless it is 0.
+    for (stored, on) in [(1, true), (0, false)] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(path).unwrap().appearance.effects[0].params["onArt"] = json!(stored);
+        assert_eq!(applied(&s, json!([path.0])), Some(on));
+    }
 }
 
 /// A compound clipping path without its mark, as read from a file, can't have `onArt` on: it is the first member
@@ -334,6 +392,41 @@ fn a_batch_checks_scribble_angle_before_saving() {
     let err = s.replay("command.batch", &preview).unwrap_err().to_string();
     assert!(err.contains("`scribbleAngle` must be counterclockwise or clockwise"), "{err}");
     assert!(!path.exists(), "the preview is checked before the save");
+}
+
+/// The word for a Pucker & Bloat's amount is checked before a batch saves a file, also in saved steps.
+#[test]
+fn a_batch_checks_the_pucker_and_bloat_word_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-pucker-word");
+    let path = dir.join("pucker.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "distort.puckerBloat", "ids": [id.0], "item": null}));
+    let batch = json!({"commands": [
+        {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+        {"command": "effect.setParams", "params": {"index": 0, "ids": [id.0], "item": null, "params": {"amount": 45}, "puckerBloatAmount": "most"}}
+    ]});
+    for saved in [false, true] {
+        let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+        let err = ran.unwrap_err().to_string();
+        assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
+        assert!(!path.exists(), "saved: {saved}");
+    }
+    // An apply takes its amount as given, so only `full` may be beside it.
+    for (command, name) in [("effect.apply", "effect"), ("appearance.addEffect", "id")] {
+        for word in ["most", "half"] {
+            let apply = json!({name: "distort.puckerBloat", "params": {"amount": 45}, "puckerBloatAmount": word});
+            let batch = json!({"commands": [batch["commands"][0], {"command": command, "params": apply}]});
+            for saved in [false, true] {
+                let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+                let err = ran.unwrap_err().to_string();
+                assert!(err.contains(command) && err.contains("`puckerBloatAmount` must be full"), "{word}, saved: {saved}: {err}");
+                assert!(!path.exists(), "{command}, {word}, saved: {saved}");
+            }
+        }
+    }
+    let shadow = json!({"effect": "stylize.dropShadow", "ids": [id.0], "item": null, "puckerBloatAmount": "most"});
+    s.replay("effect.apply", &shadow).unwrap();
+    assert_eq!(node(&s, id).appearance.effects.len(), 2, "another effect's step does not read the word");
 }
 
 /// The steps of an `action.batch` inside a batch are checked before the outer batch saves a file.

@@ -6,8 +6,8 @@
 //! the system's descriptors to these values and back (`apps/vectorcraft/src/mac_apple_events.rs`).
 //!
 //! Events are automation. They run only while other automation may use the window
-//! ([`VectorcraftApp::run_control`]'s channel), through the control channel's own methods, inside the
-//! same automation roots. An event never waits for an answer in the window: where the menu command
+//! ([`VectorcraftApp::run_control`]'s channel), through the control channel's own methods, with the files that
+//! a session without folders of its own may use ([`VectorcraftApp::event_roots`]). An event never waits for an answer in the window: where the menu command
 //! would ask, the event fails and says so. The one exception is a script, whose own dialogs the person
 //! answers.
 //!
@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::motion::Instant;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{self, SaveMode};
-use vectorcraft_engine::file_access;
+use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{DocState, EngineError};
 
 use crate::dialogs::confirm::REPLACE_FILES;
@@ -219,6 +220,8 @@ struct ScriptWait {
     reply: Sender<EventReply>,
     /// The number of the run ([`vectorcraft_engine::Session::script_run_count`]).
     run: u64,
+    /// The files the event that started the script may use.
+    roots: Option<Arc<AutomationRoots>>,
 }
 
 /// What an event did.
@@ -231,8 +234,13 @@ enum Outcome {
 impl VectorcraftApp {
     /// Answers the Apple events that arrive on `requests`.
     pub fn with_apple_events(mut self, requests: Receiver<EventRequest>) -> Self {
-        self.apple_events.requests = Some(requests);
+        self.set_apple_events(requests);
         self
+    }
+
+    /// [`Self::with_apple_events`] for an app that stays where it is.
+    pub fn set_apple_events(&mut self, requests: Receiver<EventRequest>) {
+        self.apple_events.requests = Some(requests);
     }
 }
 
@@ -258,16 +266,20 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || app.session.plugins_loading()
             || (startup_scripts_run(app) && !request.event.only_reads())
             || (app.menus.behind() && !app.viewport_hidden(ctx))
+            || app.any_file_work_waits(ctx)
         {
             app.apple_events.held.push_front(request);
             ctx.request_repaint();
             return;
         }
+        // What a request that may use any file left open in the window keeps its own access.
+        app.use_agent_folders();
+        let roots = app.event_roots();
         // One event's steps run together, so no other work changes the front document between them.
-        let answer = match app.with_control_origin(|app| run(app, ctx, &request.event)) {
+        let answer = match app.with_event_origin(roots.clone(), |app| run(app, ctx, &request.event)) {
             Ok(Ok(Outcome::Done(value))) => Ok(value),
             Ok(Ok(Outcome::Script)) => {
-                app.apple_events.script = Some(ScriptWait { reply: request.reply, run: app.session.script_run_count() });
+                app.apple_events.script = Some(ScriptWait { reply: request.reply, run: app.session.script_run_count(), roots });
                 ctx.request_repaint();
                 continue;
             }
@@ -324,7 +336,14 @@ fn finish_script(app: &mut VectorcraftApp) {
     let report = if let Access::Refused(e) = access {
         Err(e)
     } else if same_run {
-        app.with_control_origin(|app| app.session.shown_script_report()).unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
+        // The report names files as both the event that started the script and an event now may see them: the folders can
+        // have changed since.
+        let roots = match (&wait.roots, app.event_roots()) {
+            (Some(started), Some(now)) => Some(started.intersect(&now)),
+            (started, now) => started.clone().or(now),
+        };
+        let report = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| app.session.shown_script_report()));
+        report.unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
     } else {
         Err(no_report())
     };
@@ -349,7 +368,50 @@ fn script_answer(report: &Value) -> EventReply {
     Ok((!lines.is_empty()).then(|| Desc::Text(lines.join("\n"))))
 }
 
-/// Runs `event` inside the automation roots.
+/// Refuses `path` when the event may not read or write it, and says where the folders are set.
+fn allow(app: &VectorcraftApp, path: &str, access: file_access::Access) -> Result<(), EventError> {
+    let checked = match access {
+        file_access::Access::Read => file_access::check_read(path),
+        file_access::Access::Write => file_access::check_write(path),
+    };
+    checked.map_err(|e| outside(app, e))
+}
+
+/// [`allow`] for writing `path`, the file of a document. Its place is not in the error: the event did not name it.
+fn allow_own_file(app: &VectorcraftApp, path: &str) -> Result<(), EventError> {
+    allow(app, path, file_access::Access::Write).map_err(|e| {
+        if any_file_event() {
+            return e;
+        }
+        outside(
+            app,
+            "Not saved: the document's own file can't be found, or is not in a folder that programs may save files to. Say where to save it, with in"
+                .into(),
+        )
+    })
+}
+
+/// Whether the event that runs has any file while the setting is on, and none otherwise.
+fn any_file_event() -> bool {
+    file_access::current().is_some_and(|roots| roots.is_any_file())
+}
+
+/// Where the folders of a window started with `--control` come from.
+const LAUNCH_FOLDERS: &str = "The folders are those VectorCraft was started with: --automation-read-root and --automation-write-root.";
+/// Where the folders of any other window are set.
+const SAVED_FOLDERS: &str = "A person sets the folders in Preferences › AI Integrations.";
+
+/// The error for a file outside the event's folders: `why`, and where the folders are set.
+fn outside(app: &VectorcraftApp, why: String) -> EventError {
+    // Without folders of its own, `why` names the setting.
+    if any_file_event() {
+        return EventError::failed(why);
+    }
+    let launched = app.agents.as_ref().is_none_or(|agents| agents.status().launch_flags);
+    EventError::failed(format!("{why}. {}", if launched { LAUNCH_FOLDERS } else { SAVED_FOLDERS }))
+}
+
+/// Runs `event` with the files it may use in force.
 fn run(app: &mut VectorcraftApp, ctx: &egui::Context, event: &Event) -> Result<Outcome, EventError> {
     use codes::{CLASS_PARAM, DIRECT, FILE_PARAM, FORMAT_PARAM, SAVING_PARAM, TYPE_PARAM};
     let done = |value: Option<Desc>| Ok(Outcome::Done(value));
@@ -406,7 +468,11 @@ fn run(app: &mut VectorcraftApp, ctx: &egui::Context, event: &Event) -> Result<O
             let [script] = event.take([DIRECT])?;
             let params = match script {
                 Some(Desc::Text(source)) => json!({"source": source, "name": "AppleScript"}),
-                Some(file @ (Desc::File(_) | Desc::Object(_))) => json!({"path": path(file)?}),
+                Some(file @ (Desc::File(_) | Desc::Object(_))) => {
+                    let file = path(file)?;
+                    allow(app, &file, file_access::Access::Read)?;
+                    json!({"path": file})
+                }
                 Some(_) => return Err(EventError::wrong_type("do script takes the text of a script or a script file.")),
                 None => return Err(EventError::parameter("do script needs a script.")),
             };
@@ -760,6 +826,7 @@ fn open(app: &mut VectorcraftApp, files: &Desc) -> EventResult {
 
 fn open_one(app: &mut VectorcraftApp, path: &str) -> EventResult {
     refuse_busy(app)?;
+    allow(app, path, file_access::Access::Read)?;
     // `app.open` asks how some files come in, which nobody may be there to answer.
     let opened = io::open_unasked(app, path).map_err(EventError::failed)?;
     let index = opened["index"].as_u64().and_then(|i| usize::try_from(i).ok());
@@ -778,6 +845,10 @@ fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&s
     let Some(target) = plan.path else {
         return Err(EventError::parameter("The document has no file yet. Say where to save it, with in."));
     };
+    match file {
+        Some(file) => allow(app, file, file_access::Access::Write)?,
+        None => allow_own_file(app, &target)?,
+    }
     refuse_loss(app, &target)?;
     // The window's Save asks before it replaces another program's version. The comparison knows the
     // document's file by the document's own path, which the script may have written in another way.
@@ -792,6 +863,7 @@ fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&s
 /// Writes document `uid` to `file`; `format` names the format when the file's name does not.
 fn export(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: &str, format: Option<&str>) -> Result<(), EventError> {
     bring_to_write(app, ctx, uid)?;
+    allow(app, file, file_access::Access::Write)?;
     refuse_loss(app, file)?;
     let mut params = json!({"path": file, "wait": true});
     if let Some(format) = format {

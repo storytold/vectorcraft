@@ -9,6 +9,8 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod object_centers;
+mod starts;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");
@@ -27,6 +29,27 @@ fn scene() -> (VectorcraftApp, NodeId) {
     app.run("symbol.new", json!({"name": "Mark", "ids": [art.0]})).unwrap();
     app.run("select.all", json!({})).unwrap();
     (app, curve)
+}
+
+/// The outlines and dots of a selected symbol instance are built again without measuring the
+/// symbol's art again.
+#[test]
+fn the_marks_of_a_selected_symbol_keep_the_measurements_of_its_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let st = app.session.active().unwrap();
+    let marks = || (outlines(&app, st).into_iter().flat_map(|o| o.paths).collect::<Vec<_>>(), dots(&app, st).registrations);
+    let first = marks();
+    assert_eq!((first.0.len(), first.1.len()), (1, 1), "an outline and a registration mark");
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(marks(), first);
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), before, "the marks use the kept measurements");
+    let instance = st.doc.node(id).unwrap();
+    assert_eq!(instance.geometric_bounds_with(&st.doc.symbol_boxes()), Some(craft_geom::Rect::new(100.0, 50.0, 180.0, 90.0)));
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), before + 1, "new boxes measure the art");
 }
 
 /// All visible ordinary instances in Outline, and the ones on a layer with Preview off in Preview.
@@ -604,11 +627,14 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
     assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
+    app.session.prefs.mark_path_start = true;
+    assert!(path_starts(&app, app.session.active().unwrap(), None).is_empty(), "no rings while only the bounds show");
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+    assert_eq!(path_starts(&app, st, None).len(), 1, "the smaller selection shows its ring");
 }
 
 /// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
@@ -689,7 +715,7 @@ fn the_key_object_has_its_own_outline() {
     let ids = app.session.active().unwrap().selection.objects.clone();
     app.run("select.key", json!({"id": curve.0})).unwrap();
     let st = app.session.active().unwrap();
-    let want = node_outline(st.doc.node(curve).unwrap(), &st.doc.symbol_boxes(), ViewHides::default());
+    let want = node_outline(st.doc.node(curve).unwrap(), &st.doc.node_boxes(), ViewHides::default());
     let color = c32(st.doc.layer_color(curve));
     let out = outlines(&app, st);
     let key = out.iter().find(|o| o.color == color).and_then(|o| o.key.as_ref()).unwrap();
@@ -928,15 +954,15 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     }
     let group = Node::group(NodeId(6), vec![Arc::new(many), path.clone()]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
-    let symbols = doc.symbol_boxes();
-    let alone = node_outline(&path, &symbols, ViewHides::default()).bounding_box();
+    let boxes = doc.node_boxes();
+    let alone = node_outline(&path, &boxes, ViewHides::default()).bounding_box();
     let mut wrong = vec![];
     for (n, what, hides) in [
         (&layer, "a layer with a template sublayer", ViewHides { templates: true, guides: false }),
         (&group, "a group with a guide", ViewHides { templates: false, guides: true }),
     ] {
         for (hides, hidden) in [(ViewHides::default(), false), (hides, true)] {
-            let outline = node_outline(n, &symbols, hides).bounding_box();
+            let outline = node_outline(n, &boxes, hides).bounding_box();
             if (outline == alone) != hidden || too_many_anchors([n], hides) == hidden || too_many_marks([n], hides) == hidden {
                 wrong.push(format!("{what}, hidden by the view: {hidden}"));
             }
@@ -961,7 +987,7 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
             rule: craft_geom::FillRule::EvenOdd,
         },
     );
-    let contours = |hides| node_outline(&compound, &symbols, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
+    let contours = |hides| node_outline(&compound, &boxes, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
     assert_eq!(contours(ViewHides { templates: false, guides: true }), contours(ViewHides::default()), "a compound path keeps its guide paths");
 }
 
@@ -1047,6 +1073,23 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     let partial = marks(&app);
     assert!(partial.plain.is_empty(), "a partial selection keeps its anchor's handles");
     assert_eq!(partial.selection.anchors, vec![KnotRef::new(0, 2)]);
+}
+
+/// With the Transform Each switch on, the Selection tool's box is the key object's, and a shape tool's stays around the
+/// whole selection.
+#[test]
+fn the_selection_tool_shows_the_key_objects_box_with_transform_each() {
+    let mut app = blank();
+    let [key, other] = [10, 200].map(|x| id_of(&app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()).0);
+    app.run("select.set", json!({"ids": [key, other]})).unwrap();
+    app.run("select.key", json!({"id": key})).unwrap();
+    let width = |app: &mut VectorcraftApp, tool: &str| {
+        app.select_tool(tool);
+        super::super::widgets::bounding_box(app, tool).unwrap().obox.rect.width()
+    };
+    assert_eq!(width(&mut app, "selection"), 230.0);
+    app.run("object.transformEachByKey", json!({"on": true})).unwrap();
+    assert_eq!([width(&mut app, "selection"), width(&mut app, "rectangle")], [40.0, 230.0]);
 }
 
 /// The Selection tool and a shape tool show a large group's outline and bounding box without its members' anchors, and
@@ -1556,6 +1599,76 @@ fn eyedropper_hover_outline_follows_object_highlighting() {
     assert!(outline_box(&mut app, over, NO_KEYS).is_none(), "the option off");
     app.run("prefs.set", json!({"key": "objectHighlighting", "value": true})).unwrap();
     assert!(outline_box(&mut app, over, NO_KEYS).is_some(), "the option on");
+}
+
+/// Sends the active tool `kinds` of pointer events at `at`.
+fn send(app: &mut VectorcraftApp, kinds: &[vectorcraft_tools::PointerKind], at: Point) {
+    let view = app.view_info();
+    for kind in kinds {
+        crate::canvas::dispatch(app, &vectorcraft_tools::PointerEvent::new(*kind, at.x, at.y), view);
+    }
+}
+
+/// With Rotate, Reflect, Scale and Shear, Object Highlighting outlines the object whose path a click would snap to: a
+/// member of a group by itself, and a selected object too, but nothing inside a fill or over empty canvas. With Reflect
+/// the outline also shows while the axis waits for its second point, so one line can be the axis.
+#[test]
+fn transform_tools_outline_the_object_the_click_snaps_to() {
+    use vectorcraft_tools::PointerKind::{Down, Move, Up};
+    let mut app = blank();
+    let line = id_of(&app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap());
+    let other = id_of(&app.run("path.create", json!({"d": "M400 100 L400 300"})).unwrap());
+    app.run("select.set", json!({"ids": [line.0, other.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    let hover_box = |app: &mut VectorcraftApp, x: f64, y: f64| {
+        send(app, &[Move], Point::new(x, y));
+        outline_box(app, Point::new(x, y), NO_KEYS)
+    };
+    let (on_line, axis) = (Point::new(301.0, 150.0), rect(300.0, 100.0, 300.0, 300.0));
+    for tool in ["rotate", "reflect", "scale", "shear"] {
+        app.select_tool(tool);
+        assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis), "{tool}: the member of the group");
+        assert!(same_box(hover_box(&mut app, 201.0, 130.0), rect(100.0, 100.0, 200.0, 200.0)), "{tool}: the selected rectangle");
+        assert!(hover_box(&mut app, 125.0, 130.0).is_none(), "{tool}: inside the fill");
+        assert!(hover_box(&mut app, 250.0, 350.0).is_none(), "{tool}: empty canvas");
+    }
+    app.select_tool("reflect");
+    assert!(hover_box(&mut app, on_line.x, on_line.y).is_some());
+    app.session.prefs.object_highlighting = false;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "the option off");
+    app.session.prefs.object_highlighting = true;
+    app.ui.view.snap_to_grid = true;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Snap to Grid");
+    app.ui.view.snap_to_grid = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.ui.view.pixel_preview = true;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Pixel Preview");
+    app.ui.view.pixel_preview = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.session.prefs.allow_snapping = false;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Allow Snapping off");
+    app.session.prefs.allow_snapping = true;
+    assert!(hover_target(&mut app, "reflect", on_line, NO_KEYS, 1.0, false).is_none(), "a moving view");
+    send(&mut app, &[Down, Up], on_line);
+    assert!(same_box(hover_box(&mut app, 301.0, 250.0), axis), "the axis waiting for its second point");
+}
+
+/// Drawing tools and the Dimension tool outline the object whose path the first point would snap to, and the
+/// Scissors the path that a click would cut.
+#[test]
+fn drawing_tools_outline_the_object_the_first_point_snaps_to() {
+    let mut app = blank();
+    app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    for tool in ["rectangle", "lineSegment", "arc", "pen", "smartPen", "curvature", "scissors", "dimension"] {
+        app.select_tool(tool);
+        for (at, outlined) in [(Point::new(301.0, 150.0), true), (Point::new(250.0, 350.0), false)] {
+            send(&mut app, &[vectorcraft_tools::PointerKind::Move], at);
+            let shown = outline_box(&mut app, at, NO_KEYS);
+            assert_eq!(same_box(shown, rect(300.0, 100.0, 300.0, 300.0)), outlined, "{tool} at {at:?}: {shown:?}");
+        }
+    }
 }
 
 /// The Eyedropper outlines the object its click there then acts on: the front object a plain click copies attributes

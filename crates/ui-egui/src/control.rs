@@ -63,6 +63,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
+pub(crate) use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
@@ -140,6 +141,30 @@ fn ok(v: Value) -> Reply {
 pub(crate) fn err(e: impl std::fmt::Display) -> Reply {
     Reply::from_result(Err(e.to_string()))
 }
+/// Why a request in [`ANY_FILE_METHOD`] is refused while the window still shows something from another agent.
+pub(crate) const ANY_FILE_HELD: &str = "a dialog or a field in the VectorCraft window may hold a file from an agent that is kept to its folders: close it in the window first, then try again; nothing was run";
+
+/// Takes the request in `req` out of [`ANY_FILE_METHOD`] and says whether it was in one. A wrong one stays as it is, and
+/// is then refused as an unknown method.
+pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
+    if req.method != ANY_FILE_METHOD {
+        return false;
+    }
+    let Some(given) = req.params.as_object() else { return false };
+    let known = given.keys().all(|key| matches!(key.as_str(), "method" | "params")) && given.get("params").is_none_or(Value::is_object);
+    let Some(method) = given.get("method").and_then(Value::as_str).filter(|method| known && *method != ANY_FILE_METHOD).map(str::to_owned) else {
+        return false;
+    };
+    req.method = method;
+    req.params = req.params.get_mut("params").map_or_else(|| json!({}), Value::take);
+    true
+}
+
+/// Whether `req` closes an undo group, as the last request of an atomic batch does.
+pub(crate) fn closes_undo_group(req: &ControlRequest) -> bool {
+    req.method == "engine.execute" && req.params["command"] == "edit.undoGroup.end"
+}
+
 /// How the error of a request that stopped with a panic starts.
 pub(crate) const INTERNAL_ERROR: &str = "internal error: ";
 /// The reply to a request that stopped with the panic `msg`.
@@ -1576,6 +1601,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
+        "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
             // moves by the canvas as it is now.

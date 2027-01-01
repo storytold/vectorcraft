@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 use crate::catalog::{self, FeatureId};
 use crate::directives::{self, IncludePaths};
+use crate::includes::followable;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
@@ -104,7 +105,12 @@ impl Known {
 
 /// What [`scan`] found besides the tallies it added to.
 pub(crate) struct Scan {
+    /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
+    /// How many `#include` lines past the file's first 1,000 ([`crate::Limits::entries`]) have a
+    /// nonempty name that is not absolute, names no environment variable and is at most 4,096 bytes.
+    /// The folder the name leads to isn't checked, so `../outside.jsxinc` counts.
+    pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,
     pub lines: usize,
@@ -149,13 +155,14 @@ pub(crate) fn scan<'s>(
     if let Some(line) = lexer.unclosed_xml {
         a.problem(report::UNTERMINATED_XML, line);
     }
+    let includes_cut = a.includes_cut;
     let (includes, module, known) = a.finish();
     acc.steps = acc.steps.saturating_add(lexer.steps);
     let b = lexer.breaks;
     if usize::from(b.lf) + usize::from(b.crlf) + usize::from(b.cr) > 1 {
         acc.problem(report::MIXED_LINE_ENDINGS, None, file, None);
     }
-    Scan { includes, module, lines: lexer.lines(), known }
+    Scan { includes, includes_cut, module, lines: lexer.lines(), known }
 }
 
 /// A `\u{…}` escape in a name, which ECMAScript 3 does not have: its line and its text.
@@ -564,9 +571,7 @@ impl Chain {
                 .and_then(|m| m.strip_prefix(name))
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         };
-        let collection = base.rsplit('.').next().unwrap_or(base);
-        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
-            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
+        let member = collection_member(base, name);
         let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
@@ -591,6 +596,22 @@ impl Chain {
             self.append(s, cap);
         }
     }
+}
+
+/// Whether `name` is a member that every object has, or one the collection at the end of the chain
+/// `base` lists, and so no lookup of an item by its name.
+fn collection_member(base: &str, name: &str) -> bool {
+    let collection = base.rsplit('.').next().unwrap_or(base);
+    catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+        || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name))
+}
+
+/// Whether the chain `path` names an open document as a member of the documents collection
+/// (`app.documents.Draft`).
+fn names_document(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(base, name)| {
+        matches!(base, "documents" | "app.documents") && !name.is_empty() && !name.contains(['[', '(', '…']) && !collection_member(base, name)
+    })
 }
 
 /// A function body being read: the bracket depth inside it, and what each name declared in it
@@ -819,6 +840,8 @@ struct Analyzer<'s, 'a, 'l> {
     module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
+    /// [`Scan::includes_cut`].
+    includes_cut: usize,
     /// The folders the last `#includepath` named.
     paths: Rc<IncludePaths>,
     /// Code or an `#include` line was read.
@@ -891,6 +914,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
+            includes_cut: 0,
             paths,
             code_seen: false,
             engine_named: false,
@@ -1342,6 +1366,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     // ---------- brackets ----------
 
+    /// The member that a string literal alone in the brackets just closed names: `app['activeDocument']`,
+    /// or `app[('activeDocument')]` with the literal in parentheses.
+    fn literal_key(&self) -> Option<String> {
+        let [h0, h1, h2, h3] = self.h;
+        let key = if is(h1, "[") {
+            h0
+        } else if is(h0, ")") && is(h2, "(") && is(h3, "[") {
+            h1
+        } else {
+            None
+        };
+        key.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+    }
+
     /// An open or close bracket: `Some` for the `)` that ends a call of `File` or `Folder`, or grouping
     /// parentheses that hold a File or Folder object ([`Analyzer::close_parens`]), `Some(true)` when
     /// the object is a Folder object.
@@ -1410,10 +1448,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
-                        // `app['activeDocument']`: a string literal in the brackets names a member.
                         if t.text == "]"
-                            && is(self.h[1], "[")
-                            && let Some(name) = self.h[0].filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+                            && let Some(name) = self.literal_key()
                         {
                             let cap = self.chain_cap();
                             if let Some(c) = self.active.as_mut() {
@@ -1971,6 +2007,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "include" if self.includes.len() < self.acc.limits.entries => {
                 self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
+            "include" => self.includes_cut += usize::from(followable(value)),
             "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }

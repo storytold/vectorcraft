@@ -111,7 +111,7 @@ fn extras_are_written_flat_in_order() {
     let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let back: Node = serde_json::from_value(serde_json::to_value(&plain).unwrap()).unwrap();
     assert!(back.extras_box().is_none());
-    // Clearing the last extra lets them go; clearing one a node doesn't have allocates none.
+    // Clearing the last extra lets them go; clearing one a node doesn't have leaves it without.
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_some());
     *n.extras_mut() = NodeExtras::default();
@@ -119,6 +119,8 @@ fn extras_are_written_flat_in_order() {
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_none());
     assert_eq!(n.extras(), &NodeExtras::default());
+    // Functions that call themselves for each level of objects hold the guard.
+    assert_eq!(size_of::<crate::ExtrasMut>(), size_of::<&mut Node>());
 }
 
 /// Scaling a path sets the axes of its ports, which no other part of the extras goes with.
@@ -822,6 +824,22 @@ fn default_transparency() {
         tweak(&mut n);
         assert!(!n.has_default_transparency(), "{n:?}");
     }
+}
+
+/// The opacity of a character fill or stroke that paints nothing is no transparency.
+#[test]
+fn character_paint_transparency_counts_only_active_paints() {
+    use crate::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+    let text = |style| Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 20.0), "Label", style))));
+    assert!(!text(CharStyle::default()).shows_transparency());
+    assert!(text(CharStyle { fill_opacity: 0.3, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { fill: Paint::None, fill_opacity: 0.3, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { stroke_opacity: 0.4, stroke_width: 2.0, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), ..Default::default() }).shows_transparency());
+    assert!(
+        text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() }).shows_transparency()
+    );
 }
 
 #[test]
@@ -2019,6 +2037,27 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+/// The fills of a clipping path whose Crop Marks go with its strokes keep their raster effects around all their
+/// copies when a document with them as an object of its own is saved and opened. Other objects have no such field.
+#[test]
+fn fills_without_their_crop_marks_keep_their_copies_together_when_saved() {
+    use vectorcraft_color::{Color, Paint};
+
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+    let mut clip = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), look);
+    let effect = |id: &str, params: serde_json::Value| crate::Effect { id: id.into(), params, visible: true };
+    let offset = effect("path.offsetPath", serde_json::json!({"offset": 4}));
+    clip.appearance.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| i.effects_mut().push(offset.clone()));
+    clip.appearance.effects.push(effect(crate::marks::CROP_MARKS, serde_json::json!({})));
+    clip.set_clipping_path(true);
+
+    let fill = clip.clip_paint().fill.expect("the fill");
+    assert!(fill.extras().copies_together && !fill.appearance.has_crop_marks());
+    let saved = serde_json::to_value(&fill).unwrap();
+    assert!(Node::from_value(saved).unwrap().extras().copies_together);
+    assert_eq!(serde_json::to_value(&clip).unwrap().get("copies_together"), None);
+}
+
 #[test]
 fn clip_paint_keeps_the_identity_of_frames_with_no_fill_copy() {
     use crate::text::{CharStyle, TextKind, TextObject};
@@ -2360,12 +2399,129 @@ fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
         group.set_clips(true);
 
         let mut image = (*wrap_squares(8, 1, None)[0]).clone();
-        image.take_shared_text_wrap(&[&group]);
+        assert!(!image.take_shared_text_wrap(&[&group]), "marked {marked}");
         assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
 
         assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
         assert_eq!(text_wraps(&group), [(2, own), (3, new), (4, new)], "marked {marked}");
     }
+}
+
+/// `n` as a guide when it is a path.
+fn as_guide(mut n: Arc<Node>) -> Arc<Node> {
+    if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
+        *guide = true;
+    }
+    n
+}
+
+/// A group, a compound path or a live object of guides counts as a guide does for the options that an object
+/// made of others takes. A compound path made of guides takes theirs, and gives them back when it is taken
+/// apart. One that holds artwork too takes those of the artwork.
+#[test]
+fn objects_that_hold_only_guides_count_as_guides_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    let guides = |options| wrap_squares(3, 2, options).into_iter().map(as_guide).collect::<Vec<_>>();
+    let compound = |children| Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let taken = |sources: &[&Node]| {
+        let mut made = Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert!(!made.take_shared_text_wrap(sources));
+        made.extras().wrap
+    };
+    let intertwine = Node::new(NodeId(1), NodeKind::Intertwine { children: guides(None) });
+    for mut holder in [compound(guides(None)), Node::group(NodeId(1), guides(None)), intertwine] {
+        assert!(holder.holds_only_guides());
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "without options: {:?}", holder.kind);
+        holder.extras_mut().wrap = Some(own);
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "with options: {:?}", holder.kind);
+        assert_eq!(taken(&[&holder]), None, "alone: {:?}", holder.kind);
+    }
+    assert_eq!(Node::group(NodeId(1), guides(Some(own))).found_text_wrap(), Some(own));
+
+    let mut made = compound(guides(Some(own)));
+    made.gather_text_wrap();
+    assert_eq!(text_wraps(&made), [(1, own)]);
+    assert_eq!(made.members_with_text_wrap().iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+
+    let mut mixed = compound([vec![square.clone()], guides(Some(own))].concat());
+    assert!(!mixed.holds_only_guides());
+    mixed.gather_text_wrap();
+    assert_eq!(text_wraps(&mixed), [(1, wrap), (3, own), (4, own)]);
+
+    // Artwork made of guides, as a Live Paint group is, keeps the options of the guides on them.
+    let mut sources = guides(Some(own));
+    assert_eq!(Node::move_text_wrap(5, &mut sources), None);
+    assert_eq!(sources.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+    assert_eq!([Node::group(NodeId(1), vec![]), Node::clone(&square)].map(|n| n.holds_only_guides()), [false; 2]);
+}
+
+/// Guides do not count for the options that an object made of others takes, or that a live object gathers:
+/// neither one with options nor one without. A guide made of guides takes theirs.
+#[test]
+fn guides_do_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let taken = |mut made: Node, sources: &[&Node]| {
+            assert!(!made.take_shared_text_wrap(sources), "the guide has {options:?}");
+            made.extras().wrap
+        };
+        let art = || Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert_eq!(taken(art(), &[&square, &guide]), Some(wrap), "the guide has {options:?}");
+        assert_eq!(taken(art(), &[&guide]), None, "the guide has {options:?}");
+        assert_eq!(taken(Arc::unwrap_or_clone(as_guide(Arc::new(art()))), &[&guide]), options);
+
+        let group = Node::group(NodeId(1), vec![square.clone(), guide.clone()]);
+        assert_eq!(taken(art(), &[&group]), Some(wrap), "in a group, the guide has {options:?}");
+
+        let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children: vec![square.clone(), guide] });
+        live.gather_text_wrap();
+        assert_eq!(live.extras().wrap, Some(wrap), "the guide has {options:?}");
+        assert_eq!(live.children().unwrap()[1].extras().wrap, options);
+    }
+}
+
+/// A guide among artwork keeps its own text wrap options, or none, when the object that holds both gives its
+/// options to what it is made of. A guide in an object that holds only guides takes them.
+#[test]
+fn an_object_gives_its_text_wrap_to_a_guide_only_when_it_holds_only_guides() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let square = wrap_squares(2, 1, None).remove(0);
+        for (children, want) in [(vec![square, guide.clone()], vec![Some(wrap), options]), (vec![guide], vec![Some(wrap)])] {
+            let live = Node::new(NodeId(1), NodeKind::Intertwine { children: children.clone() });
+            for mut holder in [live, Node::group(NodeId(1), children.clone())] {
+                holder.extras_mut().wrap = Some(wrap);
+                let name = format!("the guide has {options:?} in {:?}", holder.kind);
+                let wraps = |parts: &[Arc<Node>]| parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>();
+                assert_eq!(wraps(&holder.members_with_text_wrap()), want, "{name}");
+                assert_eq!(wraps(&holder.parts_with_text_wrap(children.clone())), want, "{name}");
+                let mut released: Vec<Node> = children.iter().map(|c| Node::clone(c)).collect();
+                holder.give_text_wrap(&mut released);
+                assert_eq!(released.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), want, "{name}");
+                let gives: Vec<bool> = children.iter().map(|c| holder.gives_text_wrap_to(c)).collect();
+                assert_eq!(gives, want.iter().map(|w| *w == Some(wrap)).collect::<Vec<_>>(), "{name}");
+            }
+        }
+    }
+}
+
+/// A guide in a group whose artwork is hidden, as the paths of a Live Paint group are, keeps its own text
+/// wrap options when it leaves with that artwork.
+#[test]
+fn a_guide_keeps_its_text_wrap_beside_artwork_that_was_hidden() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let guide = as_guide(wrap_squares(3, 1, Some(own)).remove(0));
+    let square = wrap_squares(2, 1, None).remove(0);
+    let mut sources = Node::group(NodeId(4), vec![square.clone()]);
+    sources.visible = false;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(sources), guide.clone()]);
+    group.extras_mut().wrap = Some(wrap);
+    let parts = group.parts_with_text_wrap(vec![square, guide]);
+    assert_eq!(parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(wrap), Some(own)]);
 }
 
 /// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
@@ -2392,7 +2548,7 @@ fn text_wrap_stays_where_it_is_past_the_outline_limit() {
         large.extras_mut().wrap = Some(wrap);
         for (from, taken) in [(source.as_ref(), moved), (&large, true)] {
             let mut combined = Node::group(NodeId(7), wrap_squares(10, count, None));
-            combined.take_shared_text_wrap(&[from]);
+            assert_eq!(combined.take_shared_text_wrap(&[from]), !taken, "{count} squares from object {}", from.id.0);
             assert_eq!(combined.extras().wrap.is_some(), taken, "{count} squares from object {}", from.id.0);
         }
     }
@@ -3245,6 +3401,9 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     n.appearance.effects = vec![subtract.clone()];
     assert!(!n.combines_letters());
     assert!(n.appearance.effects_on_art().is_empty());
+    subtract.params = serde_json::json!({"afterPaint": 1});
+    n.appearance.effects = vec![subtract.clone()];
+    assert!(!n.combines_letters(), "a switch stored as a number");
     n.appearance.effects = vec![subtract, add.clone()];
     assert!(n.combines_letters());
 

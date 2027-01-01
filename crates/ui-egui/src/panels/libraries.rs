@@ -17,6 +17,9 @@
 //!
 //! Shift-click and Ctrl/Cmd-click select items without using them, across the kinds and groups. An
 //! item's context menu copies or moves the selected items to another library (Copy To, Move To).
+//!
+//! The thumbnail view draws its chips and tiles at one of three sizes, picked in the panel menu
+//! ([`ThumbnailSize`], #16893).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -46,7 +49,7 @@ use craft::ui::runtime::memory::Remember as _;
 use craft::ui::sections::{DropAction, FooterAction, FooterBar, Panel, Section, SectionOutput, SectionStack, StackSlot};
 use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
+use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use egui::{Color32, ColorImage, Rect, Response, Shape, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
@@ -66,6 +69,50 @@ const DELETE: &str = "ui.libraries.delete";
 const NEW_GROUP: &str = "ui.libraries.newGroup";
 const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
+pub(crate) const THUMBNAILS: &str = "ui.libraries.thumbnails";
+
+/// How large the thumbnail view draws the items: every chip and tile takes the same factor of its kind's [`tile_size`].
+/// Character and paragraph styles are rows in both views and keep their height. Kept with the preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThumbnailSize {
+    /// Three quarters of the medium size.
+    Small,
+    /// The default.
+    #[default]
+    Medium,
+    /// Twice the medium size.
+    Large,
+}
+
+impl ThumbnailSize {
+    /// The sizes with their rows in the panel menu.
+    const ALL: [(ThumbnailSize, &'static str); 3] =
+        [(ThumbnailSize::Small, "Small Thumbnails"), (ThumbnailSize::Medium, "Medium Thumbnails"), (ThumbnailSize::Large, "Large Thumbnails")];
+
+    /// The zoom of the tile grids, in the proportions of the Swatches panel's three thumbnail views.
+    fn zoom(self) -> f64 {
+        match self {
+            ThumbnailSize::Small => 0.75,
+            ThumbnailSize::Medium => 1.0,
+            ThumbnailSize::Large => 2.0,
+        }
+    }
+
+    /// The command that picks this size.
+    fn command(self) -> CommandRef {
+        CommandRef::with_params(THUMBNAILS, json!({ "size": self }))
+    }
+}
+
+/// The side of the chips and tiles of `kind` in the Medium size.
+fn tile_size(kind: ItemKind) -> ThumbSize {
+    match kind {
+        ItemKind::Graphic | ItemKind::Text => ThumbSize::Large,
+        ItemKind::ColorTheme => ThumbSize::Medium,
+        _ => ThumbSize::Small,
+    }
+}
 
 /// Opens a graphic as a document whose Save puts its art back into the library.
 const EDIT_GRAPHIC: &str = "library.editGraphic";
@@ -172,7 +219,7 @@ fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, nam
         app.run(command, params).map(|_| ())
     });
     if opened.is_none() {
-        app.status(tl!("There is no window to show the dialog in"));
+        app.status("There is no window to show the dialog in");
     }
 }
 
@@ -569,6 +616,8 @@ struct View<'a> {
     empty: bool,
     /// The items show in lists (else colours, gradients, patterns and graphics as icons).
     list: bool,
+    /// The size of the icons.
+    thumbs: ThumbnailSize,
     fill_active: bool,
     allows: Allows,
     /// The selected items, all of them showing.
@@ -616,6 +665,7 @@ impl<'a> View<'a> {
             searching,
             empty,
             list,
+            thumbs: ThumbnailSize::default(),
             fill_active,
             allows,
             selection: Selection::default(),
@@ -855,11 +905,6 @@ impl<'a> View<'a> {
             self.handle(cx, kind, &keys, group, events, acts);
             out.response
         } else {
-            let size = match kind {
-                ItemKind::Graphic | ItemKind::Text => ThumbSize::Large,
-                ItemKind::ColorTheme => ThumbSize::Medium,
-                _ => ThumbSize::Small,
-            };
             let out = TileGrid::<String>::new(label)
                 .id_salt(salt)
                 .select(SelectMode::Multi)
@@ -870,7 +915,8 @@ impl<'a> View<'a> {
                 .activate(activate)
                 .space(SpaceAction::ActivateLead)
                 .caption(CaptionPlace::None)
-                .thumb_size(size)
+                .thumb_size(tile_size(kind))
+                .zoom(GridZoom::Fixed(self.thumbs.zoom()))
                 .drag_payload(self.payload(kind))
                 .takes_drop(takes)
                 .show_items(ui, &source, &mut |key, item| self.tile(kind, key, &name_at(item.at, key)));
@@ -1266,6 +1312,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let selection = if picked_in == lib_id { selection } else { Selection::default() };
         let mut view = View::new(&lib_id, lib, &state.library_search, state.libraries_list_view, session.fill_active, allows)
             .selecting(selection, &state.library_groups_closed);
+        view.thumbs = state.libraries_thumbnails;
         view.others = session.libraries.all().iter().filter(|(id, _)| *id != lib_id).map(|(id, l)| (id.as_str(), l.name.as_str())).collect();
         Panel::new(tl!("Libraries")).footer(|ui, _| footer(ui, has_doc, &acts)).show(ui, |ui, _| {
             let search = (!view.empty).then_some(&mut state.library_search);
@@ -1518,6 +1565,8 @@ fn thumbnail_image(png: &str, px: u32) -> ColorImage {
         .and_then(|img| image::RgbaImage::from_raw(img.width(), img.height(), img.to_rgba8()).map(image::DynamicImage::ImageRgba8))
         .map(|img| {
             let rgba = shrunk_thumbnail(img, px);
+            #[cfg(test)]
+            counters::SIDE.with(|c| c.set(rgba.width().max(rgba.height())));
             ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
         })
         .unwrap_or_else(|| ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]))
@@ -1530,10 +1579,12 @@ fn shrunk_thumbnail(img: image::DynamicImage, px: u32) -> image::RgbaImage {
     img.into_rgba8()
 }
 
-/// Graphic and pattern thumbnails decoded, and read whole for their revision, on this test thread.
+/// Graphic and pattern thumbnails decoded, the longer side of the last one in pixels, and thumbnails read whole for
+/// their revision, on this test thread.
 #[cfg(test)]
 pub(crate) mod counters {
     thread_local! {
+        pub(crate) static SIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -1564,17 +1615,25 @@ fn export_picked(app: &mut VectorcraftApp, id: &str, name: &str) -> Result<Value
 }
 
 /// The panel menu: Create New Library…, Rename Library…, Delete Library, New Group…, Import
-/// Library… and Export Library….
-// PLAN: the six `ui.libraries.*` ids need their `UI_COMMANDS` entries (menus, hub-w2); `menu_states` gives their titles meanwhile.
+/// Library… and Export Library…, and the thumbnail sizes.
+// PLAN: the first six `ui.libraries.*` ids need their `UI_COMMANDS` entries (menus, hub-w2); `menu_states` gives their titles meanwhile.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let row = |id: &str| PanelRow::Command(CommandRef::new(id));
-    vec![row(CREATE), row(RENAME), row(DELETE), PanelRow::Separator, row(NEW_GROUP), PanelRow::Separator, row(IMPORT), row(EXPORT)]
+    let mut rows = vec![row(CREATE), row(RENAME), row(DELETE), PanelRow::Separator, row(NEW_GROUP), PanelRow::Separator, row(IMPORT), row(EXPORT)];
+    rows.push(PanelRow::Separator);
+    rows.extend(ThumbnailSize::ALL.map(|(size, _)| PanelRow::Command(size.command())));
+    rows
 }
 
 /// The panel menu's rows' titles, and which are enabled: all but Create New Library… and Import
-/// Library… act on the current library.
+/// Library… act on the current library, and the thumbnail sizes on its thumbnail view.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let open = app.session.libraries.current().is_some();
+    let thumbnails = open && !app.ui.libraries_list_view;
+    for (size, title) in ThumbnailSize::ALL {
+        let checked = app.ui.libraries_thumbnails == size;
+        states.set(size.command(), CommandState::new().enabled(thumbnails).checked(checked).title(tl!(title)));
+    }
     for (id, title, on) in [
         (CREATE, "Create New Library…", true),
         (RENAME, "Rename Library…", open),
@@ -1588,8 +1647,9 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
 }
 
 /// Runs the panel menu's row `id`; `None` for an id that is not one of them.
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     Some(match id {
+        THUMBNAILS => set_thumbnails(app, params),
         CREATE => {
             ask_name(app, None);
             Ok(Value::Null)
@@ -1598,6 +1658,16 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         RENAME | DELETE | NEW_GROUP | EXPORT => on_current(app, id),
         _ => return None,
     })
+}
+
+/// `ui.libraries.thumbnails {size}`: the size of the thumbnail view's items. A missing or unknown size is an error and
+/// changes nothing. → {size}
+fn set_thumbnails(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    // Only a string: serde also reads an object such as `{"large": null}` as a size.
+    let given = p.get("size").filter(|v| v.is_string()).cloned().unwrap_or_default();
+    let size: ThumbnailSize = serde_json::from_value(given).map_err(|_| "`size` is small, medium or large".to_string())?;
+    app.ui.libraries_thumbnails = size;
+    Ok(json!({ "size": size }))
 }
 
 /// The panel menu's row `id` on the current library.

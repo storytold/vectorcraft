@@ -401,10 +401,11 @@ pub fn with_black_output(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
     Ok(merge(p.clone(), json!({ "richBlack": rich })))
 }
 
-/// A file name for bytes handed back without a path: the document's title with `ext`.
-pub(crate) fn default_name(doc: &vectorcraft_doc::Document, ext: &str) -> String {
-    let stem = std::path::Path::new(&doc.title).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
-    format!("{}.{ext}", stem.as_deref().unwrap_or("Untitled"))
+/// A file name for bytes handed back without a path: `stem`, the name the document's title gives a
+/// file ([`crate::DocState::title_file_stem`]), with `ext`, or `Untitled` for one that is empty or
+/// only periods.
+pub(crate) fn default_name(stem: &str, ext: &str) -> String {
+    format!("{}.{ext}", if stem.trim_matches('.').is_empty() { "Untitled" } else { stem })
 }
 
 /// Write `bytes` to `path` → `{path, bytes, …extra}`; with no path → `{dataBase64, bytes, …extra}`.

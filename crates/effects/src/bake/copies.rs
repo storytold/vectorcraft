@@ -280,6 +280,8 @@ pub(crate) struct Spent {
     effects_lost: u64,
     /// [`super::group_effects_kept`].
     effects_kept: u64,
+    /// [`crate::geometry::incomplete_bake_counts`].
+    incomplete: (u64, u64),
     art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
@@ -298,6 +300,7 @@ impl Spent {
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
             effects_kept: GROUP_EFFECTS_KEPT.get(),
+            incomplete: crate::geometry::incomplete_bake_counts(),
             art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
@@ -322,6 +325,7 @@ impl Spent {
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
         GROUP_EFFECTS_KEPT.set(self.effects_kept);
+        crate::geometry::restore_incomplete_bake_counts(self.incomplete);
         ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);

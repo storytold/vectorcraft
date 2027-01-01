@@ -282,7 +282,8 @@ mod tests {
         set_units(&mut app, &json!({"type": "millimeters", "stroke": "picas"})).unwrap();
         let before = units(&app);
         for bad in [
-            json!({"stroke": "inches", "general": "points"}),
+            json!({"stroke": "inches", "general": "ha"}),
+            json!({"stroke": "inches", "grid": true}),
             json!({"stroke": "inches", "asianType": "q"}),
             json!({"stroke": "inches", "type": "ha"}),
             json!({"stroke": "furlongs"}),
@@ -319,7 +320,59 @@ mod tests {
         assert!(!panel.shows("Q") && !panel.shows("Ha"));
         panel.click("Follow Preferences");
         panel.click("OK");
-        assert_eq!(units(&panel.app()), UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Q), stroke: None });
+        assert_eq!(units(&panel.app()), UnitOverrides { type_size: Some(vectorcraft_doc::Unit::Q), ..UnitOverrides::default() });
+    }
+
+    /// Workspace Options sets each kind of setting from its row, and shows them when it opens again. Distance takes
+    /// input once the increment is a custom one.
+    #[test]
+    fn workspace_options_sets_the_increment_the_view_switches_and_the_shortcut_set() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        let mut panel = Panel::new(app(), dialogs);
+        panel.app().run("prefs.set", json!({"key": "keyboardIncrement", "value": 3})).unwrap();
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        for (row, choice) in [
+            ("General", "Millimeters"),
+            ("Keyboard Increment", "Custom"),
+            ("Shortcut Set", "Classic Defaults"),
+            ("Smart Guides", "Off"),
+            ("Show Grid", "On"),
+        ] {
+            assert_eq!(panel.value_role(row, Role::COMBO_BOX).as_deref(), Some("Follow Preferences"), "{row}");
+            if row == "Keyboard Increment" {
+                assert!(!panel.enabled("Distance"));
+            }
+            panel.click_role(row, Role::COMBO_BOX);
+            panel.click_menu_item(choice);
+        }
+        assert!(panel.enabled("Distance"));
+        // Enter in the field is OK too: it sets the rows and closes the dialog.
+        panel.type_into("Distance", "2 mm");
+        assert!(!panel.app().any_dialog_open(), "Enter closes Workspace Options");
+        let two_mm = 2.0 * 72.0 / 25.4;
+        {
+            let app = panel.app();
+            assert!((app.session.keyboard_increment() - two_mm).abs() < 1e-6, "{}", app.session.keyboard_increment());
+            assert_eq!(app.session.prefs.keyboard_increment, 3.0);
+            assert_eq!(app.session.general_unit(), vectorcraft_doc::Unit::Millimeters);
+            assert!(app.ui.view.grid && !app.ui.view.smart_guides);
+            let set = options::current(&app.ui);
+            assert_eq!((set.shortcut_set.as_deref(), set.snap_to_grid), (Some("Classic Defaults"), None));
+        }
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        for (row, value) in [("Smart Guides", "Off"), ("Show Grid", "On"), ("Shortcut Set", "Classic Defaults"), ("Keyboard Increment", "Custom")] {
+            assert_eq!(panel.value_role(row, Role::COMBO_BOX).as_deref(), Some(value), "{row}");
+        }
+        for row in ["Keyboard Increment", "Smart Guides"] {
+            panel.click_role(row, Role::COMBO_BOX);
+            panel.click_menu_item("Follow Preferences");
+        }
+        panel.click("OK");
+        let app = panel.app();
+        assert_eq!((app.session.keyboard_increment(), app.ui.view.smart_guides, app.ui.view.grid), (3.0, true, true));
     }
 
     /// OK in Workspace Options sets nothing once another workspace has become current, and the
@@ -358,8 +411,32 @@ mod tests {
         panel.click("OK");
         assert_eq!(
             units(&panel.app()),
-            UnitOverrides { stroke: Some(vectorcraft_doc::Unit::Inches), type_size: Some(vectorcraft_doc::Unit::Millimeters) }
+            UnitOverrides { stroke: Some(vectorcraft_doc::Unit::Inches), type_size: Some(vectorcraft_doc::Unit::Millimeters), general: None }
         );
+    }
+
+    #[test]
+    fn workspace_options_refuses_a_shortcut_set_deleted_while_open() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        use vectorcraft_ui_egui::shortcut_editor::BUILTINS;
+
+        let mut app = app();
+        app.ui.shortcut_sets.save_as("Temporary Keys", Default::default(), &BUILTINS).unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("General", Role::COMBO_BOX);
+        panel.click_menu_item("Millimeters");
+        panel.click_role("Shortcut Set", Role::COMBO_BOX);
+        panel.click_menu_item("Temporary Keys");
+        panel.app().ui.shortcut_sets.delete("Temporary Keys", &BUILTINS).unwrap();
+        panel.click("OK");
+        panel.frame();
+
+        assert!(panel.shows("no shortcut set `Temporary Keys` (one of VectorCraft Defaults, Classic Defaults)"));
+        assert_eq!(panel.value_role("Shortcut Set", Role::COMBO_BOX).as_deref(), Some("Temporary Keys"));
+        assert_eq!(options::listed(&panel.app().ui), json!({}));
     }
 
     /// Switching away and back before the next frame cannot revive an old opening, including

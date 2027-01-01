@@ -364,14 +364,14 @@ impl Exporter<'_> {
 
     /// Adds the fill and stroke of a run's characters or list marker.
     fn character_parts(&self, c: &vectorcraft_doc::CharStyle, barred: bool, parts: &mut Parts) {
-        if self.paint_shows(&c.fill, 1.0) {
+        if self.paint_shows(&c.fill, c.fill_opacity) {
             parts.paint();
             parts.several |= barred || self.character_darkens(c.overprint_fill, &c.fill, parts);
-            self.paint_parts(&c.fill, 1.0, parts);
+            self.paint_parts(&c.fill, c.fill_opacity, parts);
         }
         if c.has_stroke() {
             self.stroke_parts(&c.stroke_layer(), parts);
-            parts.several |= self.paint_shows(&c.stroke, 1.0) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
+            parts.several |= self.paint_shows(&c.stroke, c.stroke_opacity) && self.character_darkens(c.overprint_stroke, &c.stroke, parts);
         }
     }
 
@@ -394,7 +394,7 @@ impl Exporter<'_> {
     /// Counts color glyphs and overlapping text pieces in addition to the run paints.
     fn glyph_parts(&self, t: &TextObject, layout: &TextLayout, parts: &mut Parts) {
         // An image glyph counts with its run's fill, or paints by itself when that fill shows nothing.
-        let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| !self.paint_shows(&r.style.fill, 1.0));
+        let unfilled = |run: usize| t.runs.get(run).is_none_or(|r| !self.paint_shows(&r.style.fill, r.style.fill_opacity));
         if layout.glyphs.iter().any(|g| g.image.is_some() && unfilled(g.run)) {
             parts.paint();
         }
@@ -857,7 +857,7 @@ mod tests {
     fn markers_and_break_hyphens_are_separate_text_pieces() {
         let d = Document::new(100.0, 100.0);
         let t = TextObject::point(Point::ORIGIN, "A-", CharStyle::default());
-        let (_, mut layout) = super::super::text_layout(&d, &t);
+        let mut layout = Arc::unwrap_or_clone(super::super::text_layout(&d, &t).1);
         assert_eq!(layout.glyphs.len(), 2);
         let letter = layout.glyphs[0].clone();
         assert!(!letter.outline.elements().is_empty());

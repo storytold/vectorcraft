@@ -34,10 +34,24 @@ fn a_restart_hands_on_the_files_it_was_asked_to_open() {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    assert_eq!(read_open_handoff(&second).unwrap(), paths);
-    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert_eq!(read_open_handoff(dir.path(), &second).unwrap(), paths);
+    assert_eq!(read_open_handoff(dir.path(), &file).unwrap(), paths);
     assert!(!file.exists());
-    assert!(read_open_handoff(&file).unwrap().is_empty());
+    assert!(read_open_handoff(dir.path(), &file).unwrap().is_empty());
+}
+
+/// The environment can name any file. One with another name or in another folder is refused and not removed.
+#[test]
+fn a_file_no_restart_wrote_is_not_taken_as_a_handoff() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let inner = dir.path().join("drawings");
+    std::fs::create_dir(&inner).unwrap();
+    for file in [dir.path().join("notes.txt"), inner.join("vectorcraft-open-1-2-0")] {
+        std::fs::write(&file, b"kept").unwrap();
+        let refused = read_open_handoff(dir.path(), &file).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{file:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept", "{file:?}");
+    }
 }
 
 /// A handoff file that exists but can't be read (here a folder in its place) is an error, not
@@ -47,7 +61,7 @@ fn an_unreadable_handoff_file_is_an_error() {
     let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
     let file = dir.path().join("vectorcraft-open-folder");
     std::fs::create_dir(&file).unwrap();
-    assert!(read_open_handoff(&file).is_err());
+    assert!(read_open_handoff(dir.path(), &file).is_err());
     assert!(file.exists());
 }
 
@@ -71,7 +85,7 @@ fn a_restart_that_cannot_hand_over_its_files_passes_on_the_error() {
 
     let (file, set) = handed(dir.path(), &paths);
     let file = file.unwrap();
-    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert_eq!(read_open_handoff(dir.path(), &file).unwrap(), paths);
     assert_eq!(set, [(OPEN_HANDOFF_ENV.into(), file.into_os_string())]);
     assert_eq!(handed(dir.path(), &[]), (None, Vec::new()));
 }
@@ -755,6 +769,23 @@ fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice(
     let none = egui_wgpu_error("no graphics adapter can show the window (power preference LowPower, 0 adapters)");
     assert!(graphics_error(&none));
     assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
+}
+
+/// Without a graphics driver, Linux starts again on the software renderer. When that fails too, the
+/// app ends with an error that says what the driver needs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_failed_on_linux_is_a_graphics_failure() {
+    let (why, graphics) = failure(&eframe::Error::AppCreation(Box::new(crate::linux_stylus::WindowFailed)));
+    assert!(graphics);
+    assert_eq!(why, crate::linux_stylus::WindowFailed.to_string());
+    assert_eq!(next(Some(why.clone()), graphics, 0, None, vec![], Software::Possible), Next::Restart { skip: vec![], software: true });
+    let Next::Stop(stopped) = next(Some(why), graphics, 0, None, vec![], Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(stopped.contains(NEEDS), "{stopped}");
+    let bug = eframe::Error::AppCreation("a bug".into());
+    assert_eq!(failure(&bug), (bug.to_string(), false));
 }
 
 fn egui_wgpu_error(message: &str) -> eframe::Error {

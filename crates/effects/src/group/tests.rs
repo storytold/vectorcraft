@@ -432,6 +432,9 @@ fn soft_mix_weighs_the_fill_behind_by_the_rate_and_drops_strokes() {
         let mut g = two_overlapping_cmyk_squares();
         g.appearance.effects.push(effect("pathfinder.softMix", serde_json::json!({"mixingRate": rate})));
         assert_near(overlap_cmyk(&g), want, &format!("rate {rate}"));
+        // Text counts as the number it starts with.
+        g.appearance.effects[0].params = serde_json::json!({"mixingRate": format!("{rate} %")});
+        assert_near(overlap_cmyk(&g), want, &format!("rate {rate} as text"));
     }
 }
 
@@ -8627,7 +8630,7 @@ fn an_effect_without_its_raised_areas_is_incomplete() {
         let g = with_effect(g, effect(id, serde_json::json!({})));
         let nodes = SymbolNodes::default();
         nodes.compared.set(compared);
-        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_ok())
+        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_some())
     };
     for id in ["pathfinder.divide", crate::trap::TRAP] {
         assert_eq!(whole(id, &expanded, 0), Ok(true), "{id}");
@@ -10863,8 +10866,8 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
         .collect();
     let inner = with_effect(Node::group(NodeId(11), symbols), effect("pathfinder.add", serde_json::json!({})));
     // The operation and the geometry check each call the hook for the three symbols, and both stop at the
-    // first refused charge.
-    for (left, expected_calls, spent) in [(0, 1, true), (1, 2, true), (2, 3, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
+    // first refused charge. The members of a refused operation are gathered once more, which stops there too.
+    for (left, expected_calls, spent) in [(0, 2, true), (1, 4, true), (2, 6, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
         let nodes = SymbolNodes::default();
         nodes.restart_with(left);
         let calls = std::cell::Cell::new(0);
@@ -13105,7 +13108,7 @@ fn different_paths_with_the_same_ends_have_different_shape_keys() {
 }
 
 /// A group's own fill works out the compound shapes in the group once more, so nested ones count
-/// toward the budget of the evaluation, which stops them.
+/// toward the budget of the evaluation, which refuses the operation around them.
 #[test]
 fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
     let nested = |levels: usize| {
@@ -13117,11 +13120,12 @@ fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
             Arc::new(shape)
         })
     };
-    for (levels, spent) in [(2, false), (6, true)] {
+    for (levels, refused) in [(2, false), (6, true)] {
         let nodes = SymbolNodes::default();
         nodes.restart_with(100);
-        operand_leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
-        assert_eq!(nodes.spent(), spent, "{levels} levels");
+        let gather = || operand_leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
+        let ((), incomplete) = crate::noting_incomplete_effects(gather);
+        assert_eq!(incomplete, refused, "{levels} levels");
     }
 }
 
@@ -13249,22 +13253,25 @@ fn dense_bars(id: u64, across: bool) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), PathData::new((0..1100).flat_map(bar).collect()), black()))
 }
 
-/// Add on members that cross too often to combine leaves them as they are, and says so to an edit that
-/// requires whole effects. Around it, an operation takes the members with their own shapes.
+/// A Pathfinder effect other than Hard Mix and Soft Mix on members that cross too often to combine leaves
+/// them as they are, and says so to an edit that requires whole effects. Around it, an operation takes the
+/// members with their own shapes.
 #[test]
-fn add_on_members_too_complex_to_combine_draws_them() {
-    let group =
-        with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect("pathfinder.add", serde_json::json!({})));
-    let members = group.children().unwrap();
-    assert!(within_budget(members.iter().map(|c| &**c)), "the budget of the operation takes them");
-    assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members));
-    assert!(leaves_members_apart(None, &group, None));
-    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &group, None)), Err(crate::IncompleteEffect));
-    let drawn = evaluate_container(None, &group).unwrap().geometric_bounds();
-    assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)));
-    let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
-    assert_eq!(taken, [1, 2], "the shapes that take part in an operation around it");
-    assert_eq!(combined_paths(&group), None, "letters that cross as often stay apart");
+fn pathfinder_effects_on_members_too_complex_to_combine_draw_them() {
+    for op in ["add", "intersect", "exclude", "subtract", "minusBack", "divide", "trim", "merge", "crop", "outline"] {
+        let effect = effect(&format!("pathfinder.{op}"), serde_json::json!({}));
+        let group = with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect);
+        let members = group.children().unwrap();
+        assert!(within_budget(members.iter().map(|c| &**c)), "{op}: the budget of the operation takes them");
+        assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members), "{op}");
+        assert!(leaves_members_apart(None, &group, None), "{op}");
+        assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &group, None)), Err(crate::IncompleteEffect), "{op}");
+        let drawn = evaluate_container(None, &group).unwrap().geometric_bounds();
+        assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)), "{op}");
+        let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
+        assert_eq!(taken, [1, 2], "{op}: the shapes that take part in an operation around it");
+        assert_eq!(combined_paths(&group), None, "{op}: letters that cross as often stay apart");
+    }
 }
 
 /// A path whose coordinates no operation takes is left out, and the other shapes are combined: in a

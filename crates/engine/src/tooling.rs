@@ -17,6 +17,12 @@ use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
 
+/// Whether Smart Guides are active for the tools and for the canvas's modifier contract: both read
+/// the same condition so a Ctrl press's meaning agrees with what the tools see.
+pub fn smart_guides_active(prefs: &Prefs, view: &ViewInfo) -> bool {
+    prefs.allow_snapping && view.smart_guides && !view.pixel_preview
+}
+
 /// A document as the canvas showed it ([`Session::shown_document`]).
 #[derive(Clone, Debug)]
 pub struct ShownDocument {
@@ -279,6 +285,22 @@ fn warnings_of(reply: &Value) -> Option<UiRequest> {
     UiRequest::warnings(warnings.into_iter().map(str::to_string).collect())
 }
 
+/// [`warnings_of`] the reply of a command a tool ran, or of the first step that warned when the
+/// command is a `command.batch` without a warning of its own.
+fn command_warnings_of(reply: &Value) -> Option<UiRequest> {
+    std::iter::once(reply).chain(reply["results"].as_array().into_iter().flatten()).find_map(warnings_of)
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_reports_the_first_step_that_warned() {
+    let batch = serde_json::json!({"results": [{"id": 1}, {"warning": "First"}, {"warning": "Second"}]});
+    assert_eq!(command_warnings_of(&batch), Some(UiRequest::Status("First".into())));
+    let own = serde_json::json!({"warning": "Own", "results": [{"warning": "First"}]});
+    assert_eq!(command_warnings_of(&own), Some(UiRequest::Status("Own".into())));
+    assert_eq!(command_warnings_of(&serde_json::json!({"results": [{"id": 1}]})), None);
+}
+
 /// A reply that lists its warnings keeps them apart, whether a command or a preview gave it. One
 /// warning is a status message, and a preview's warnings are asked for once.
 #[cfg(test)]
@@ -377,6 +399,11 @@ pub(crate) fn holds_text_selection(id: &str) -> bool {
 }
 
 impl Session {
+    /// Whether tools can pick guides that the current view shows.
+    pub fn guides_pickable(&self, guides_visible: bool) -> bool {
+        guides_visible && !self.guides_locked()
+    }
+
     pub fn tool_id(&self) -> &'static str {
         self.tool.id()
     }
@@ -1131,7 +1158,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let allow_snapping = self.prefs.allow_snapping;
-        let smart_guides = allow_snapping && view.smart_guides && !view.pixel_preview;
+        let smart_guides = smart_guides_active(&self.prefs, &view);
         let (pick_stop, armed_for_tool) = self.pick_stop();
         let menu = &self.menu;
         let cancel_selection = st.interaction.as_ref().map(|it| {
@@ -1175,7 +1202,7 @@ impl Session {
                 None
             },
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
-            guides_pickable: view.guides && !self.menu.guides_locked,
+            guides_pickable: self.guides_pickable(view.guides),
             guides_visible: view.guides,
             allow_snapping,
             hide_templates: view.hide_templates,
@@ -1199,10 +1226,16 @@ impl Session {
             tool_paints: self.tool_paints(!self.fill_active) || armed_for_tool,
             appearance_item: self.appearance_item(),
             constrain_angle: self.prefs.constrain_angle,
-            keyboard_increment: self.prefs.keyboard_increment,
+            keyboard_increment: self.keyboard_increment(),
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
+            freeform_point_added: self.selected_freeform_point().is_some_and(|i| self.added_freeform_point_tag(i).is_some()),
+            freeform_point_removed: self
+                .active()
+                .and_then(|st| st.interaction.as_ref()?.preview_removed_point)
+                .is_some_and(|removed| removed.after == self.freeform_point),
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
+            transform_key_object_each: self.prefs.transform_key_object_each,
             scale_strokes: self.prefs.scale_strokes,
             scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
@@ -1260,6 +1293,7 @@ impl Session {
             drawing_spacing_guides: self.prefs.drawing_spacing_guides,
             distance_guides: self.prefs.distance_guides,
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
+            rotation_ctrl_axis_lock: self.prefs.rotation_ctrl_axis_lock,
             rotation_tick_step: self.prefs.tick_step(),
             rotation_shift_step: self.prefs.shift_step(),
             rotation_level_guides: self.prefs.rotation_level_guides,
@@ -2578,6 +2612,12 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the running Rotate drag turns only the selection's bounding box; `None` while none runs
+    /// ([`vectorcraft_tools::Tool::rotating_box_only`]).
+    pub fn tool_rotating_box_only(&self) -> Option<bool> {
+        self.tool.rotating_box_only()
+    }
+
     /// Whether the active tool's pointer is loaded with text from a port and no press is placing it
     /// ([`vectorcraft_tools::Tool::holds_loaded_text`]).
     pub fn tool_holds_loaded_text(&self) -> bool {
@@ -2746,6 +2786,11 @@ impl Session {
     /// arrives there in (see `Tool::drawing_end`).
     pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
+    }
+
+    /// The end of an open path that the active tool is drawing on from (see `Tool::continued_end`).
+    pub fn tool_continued_end(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::ContinuedEnd> {
+        self.with_tool_cx(view, |t, cx| t.continued_end(cx))
     }
 
     /// The outline of the active tool's brush tip while its center is at the pointer (see
@@ -3843,7 +3888,7 @@ impl Session {
                     let result = self.execute(&cmd, &p);
                     self.set_drawn_by_hand(outer);
                     let result = result?;
-                    ui.extend(warnings_of(&result));
+                    ui.extend(command_warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
                     pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
                     if let Some(id) = result.get("id").and_then(Value::as_u64) {
@@ -4073,15 +4118,23 @@ impl Session {
                 it.preview_run,
                 it.tool_preview,
                 it.preview_request.clone(),
+                it.artboards_again.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
+        // The Selection tool keeps its handles on the key object also while a drag transforms pattern tiles alone.
+        let each = p[crate::cmd::KEY_OBJECT_EACH].as_bool() == Some(true) || (self.prefs.transform_key_object_each && self.tool_id() == "selection");
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
                 .active()
-                .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
+                .map(|st| {
+                    let key = each.then(|| vectorcraft_doc::hit::transform_each_key(&st.doc, &st.selection)).flatten();
+                    let objects = key.map_or_else(|| st.selection.objects.clone(), |key| vec![key]);
+                    let color = objects.first().map(|id| st.doc.layer_color(*id));
+                    (objects, color)
+                })
                 .unwrap_or_default();
             let transform_box =
                 if self.measures_deferred_box() || self.measures_free_transform_box(cmd) { self.shown_box(&objects).zip(color) } else { None };
@@ -4112,6 +4165,7 @@ impl Session {
                 it.preview_run = interaction_fields.11;
                 it.tool_preview = interaction_fields.12;
                 it.preview_request = interaction_fields.13;
+                it.artboards_again = interaction_fields.14;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);
@@ -4132,7 +4186,8 @@ pub(crate) fn is_drawing_preview(command: &str, params: &Value) -> bool {
     draws_selectable_art(draw) || (command == "command.batch" && crate::cmd::fileio::is_shape_trail(params))
 }
 
-fn draws_selectable_art(command: &str) -> bool {
+/// Whether `command` draws art that honors Select Newly Drawn Objects.
+pub(crate) fn draws_selectable_art(command: &str) -> bool {
     crate::DRAWS_SHAPE.contains(&command) || crate::DRAWS_NEW_ART.contains(&command)
 }
 

@@ -2313,9 +2313,19 @@ fn spacing_width(art: &Node, bounds: Rect) -> f64 {
 }
 
 /// The width the renderer spaces copies of the scatter brush's artwork by, or None when the
-/// artwork has no geometric bounds and the renderer places no copy.
+/// artwork has no geometric bounds and the renderer places no copy. An inline graphic of unknown size in
+/// the artwork's type counts as a square; [`scatter_art_width_in`] takes its size from the document.
 pub fn scatter_art_width(sc: &Scatter) -> Option<f64> {
-    sc.art.geometric_bounds().map(|b| spacing_width(&sc.art, b))
+    measured_width(&crate::type_boxes::measured_art(None, &sc.art))
+}
+
+/// [`scatter_art_width`] in `doc`, whose symbols give the inline graphics in the artwork's type their size.
+pub fn scatter_art_width_in(doc: &Document, sc: &Scatter) -> Option<f64> {
+    measured_width(&crate::type_boxes::measured_art(Some(doc), &sc.art))
+}
+
+fn measured_width(art: &Node) -> Option<f64> {
+    art.geometric_bounds().map(|b| spacing_width(art, b))
 }
 
 /// Returns whether any track of `bp` reaches the first copy's position, half a step from its
@@ -2347,22 +2357,38 @@ pub(crate) fn random_reach(
     bp: &BezPath,
     weight: f64,
     stroke: &StrokeLayer,
+    doc: Option<&Document>,
+    mut left: Option<&mut usize>,
     art_box: impl FnOnce(&Node) -> Option<Rect>,
 ) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
         return None;
     }
-    let b = sc.art.geometric_bounds()?;
-    if !scatter_can_place(sc, spacing_width(&sc.art, b), bp, weight, stroke) {
+    // Charge before layout when needed, and otherwise only when a copy can be placed.
+    let charge_before_layout = left.is_some() && crate::type_boxes::holds_estimate(&sc.art);
+    let mut charge = || {
+        let Some(left) = left.as_deref_mut() else { return true };
+        Room::Size(left).charge(&sc.art, || anchors_of(&sc.art));
+        *left > 0
+    };
+    if charge_before_layout && !charge() {
+        return None;
+    }
+    let art = crate::type_boxes::measured_art(doc, &sc.art);
+    let b = art.geometric_bounds()?;
+    if !scatter_can_place(sc, spacing_width(&art, b), bp, weight, stroke) {
+        return None;
+    }
+    if !charge_before_layout && !charge() {
         return None;
     }
     let [size_mode, _, scatter_mode, _] = modes;
     let most = |(first, second): (f64, f64), mode| if mode == Variation::Fixed { first.abs() } else { first.abs().max(second.abs()) };
     let size = most(sc.size, size_mode).max(1.0) / 100.0 * weight;
     let off = most(sc.scatter, scatter_mode) / 100.0 * b.height().max(1e-3) * size;
-    let (stroked, c) = (sc.art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
-    let shown = art_box(&sc.art)?.union(stroked);
+    let (stroked, c) = (art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
+    let shown = art_box(&art)?.union(stroked);
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
     let effects = (stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1));
     Some(off + corner * size + effects * size.max(1.0))
@@ -2504,6 +2530,20 @@ impl Room<'_> {
             Room::Size(left) | Room::SizeWithLines(left) => **left == 0,
             Room::Objects { left, .. } => left.spent(),
         }
+    }
+
+    /// Whether [`Self::start`] gives none of `art` a piece now.
+    pub(crate) fn takes_none(&self, art: &[&Node]) -> bool {
+        let Room::Objects { left, .. } = self else { return self.spent() };
+        let too_large = |art: &&Node| {
+            let (mut objects, mut points) = (0_usize, 0_usize);
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                objects += 1;
+                points = points.saturating_add(held_points(n));
+            });
+            objects >= left.copied || points >= left.points
+        };
+        left.spent() || art.iter().all(too_large)
     }
 
     /// Take a copy of `art` off what is left before a piece is made of it, whatever the piece keeps

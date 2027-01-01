@@ -159,6 +159,7 @@ pub(crate) mod textwrap;
 pub use textwrap::{KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 mod textwrap_results;
 pub(crate) mod threads;
+pub(crate) mod tile_fit;
 pub mod toast;
 pub mod type_selection;
 pub(crate) mod typecmd;
@@ -168,6 +169,7 @@ mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub mod find_replace_art;
+pub mod search_replace;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -287,8 +289,21 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 }
 
 impl CommandSpec {
+    /// Whether menus, controls and the command catalog offer the command, else why not: its [`Self::enabled`] check,
+    /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
+    /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
+    pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
+        (self.enabled)(s)?;
+        match self.id {
+            "object.ungroup" => object::can_ungroup_selection(s),
+            "object.clippingMask.release" => object::can_release_clipping_selection(s),
+            _ => Ok(()),
+        }
+    }
+
+    /// The command's metadata, enabled while it is [`Self::offered`].
     pub fn info(&self, s: &Session) -> CommandInfo {
-        let e = (self.enabled)(s);
+        let e = self.offered(s);
         let schema = self.schema.map(vectorcraft_apischema::ParamSchema::to_json);
         CommandInfo {
             id: self.id,
@@ -423,6 +438,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(select::specs());
         v.extend(globaledit::specs());
         v.extend(find_replace_art::specs());
+        v.extend(search_replace::specs());
         v.extend(wand::specs());
         v.extend(paint::specs());
         // Split out of `paint` (M3.8); kept next to it so lists in registry order (the command
@@ -1015,7 +1031,9 @@ pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip
 pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
-pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{
+    KEY_OBJECT_EACH, add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning,
+};
 pub(crate) use object::{
     aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
 };
@@ -1068,6 +1086,7 @@ pub(crate) fn clock_date(s: &mut Session, key: &str, given: Option<Option<i64>>)
 /// The Transparency panel's state ([`Session::transparency_info`]).
 pub use opacitymask::TransparencyInfo;
 
+pub(crate) use xform::repeats_artboards;
 /// Eyedropper Options (`Prefs::eyedropper`).
 pub use xform::{AppearanceAttrs, EyedropperAttrs, EyedropperOptions, FillAttrs, StrokeAttrs};
 
@@ -1096,6 +1115,9 @@ pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
 pub use effectcmd::pathfinder_effect_options;
+
+/// The offsets of a preview of the Offset Path effect, made off the UI thread.
+pub use effectcmd::OffsetRun;
 
 /// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
 /// an effect's `params`.
@@ -1178,8 +1200,9 @@ pub use brushsym::symbol_in_use;
 /// and the Control bar read them).
 pub use brushsym::{instance_changed, picked_nested_symbol};
 
-/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
-pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
+/// The variants of dynamic symbols worked out again after an edit, those nothing draws deleted, and whether
+/// two documents have the same symbols.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants, same_symbols};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).

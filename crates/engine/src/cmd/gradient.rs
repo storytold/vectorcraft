@@ -1228,6 +1228,8 @@ pub(crate) fn place_as(paint: &Paint, p: &Value, swatch: bool, bounds: Option<Re
             }
             return Paint::Gradient(g);
         }
+        // A swatch comes before a gradient given with it, whose aspect then is not read.
+        None if super::paint::names_swatch(p) => None,
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
@@ -1861,6 +1863,10 @@ fn gradient_edit_setup(s: &mut Session, p: &Value, cmd: &str) -> Result<Gradient
     } else {
         gradient_edits_stroke(s, p, item, cmd)?
     };
+    // A preview applied again, also as a step of a batch, edits the same paint after the active proxy changed.
+    if s.previewing {
+        s.note_journal("stroke", json!(stroke));
+    }
     Ok(GradientEditSetup { for_tool, replay_params, item, stroke, replay_targets })
 }
 
@@ -2220,6 +2226,12 @@ fn choose_edited(s: &mut Session, fill: bool, paint: Paint, p: &Value) {
     let reshaped = ["aspect", "start", "end", "focal"].iter().any(|key| p.get(*key).is_some());
     let place = s.paint.swatch_place(fill).filter(|_| !reshaped);
     s.paint.choose_placed(fill, paint, place);
+}
+
+/// Whether the edit `p` of command `id` moves a stop named by its index or reverses the stops. Running such an edit on
+/// its own result gives another gradient.
+pub(crate) fn reorders_stops(id: &str, p: &Value) -> bool {
+    id == "paint.editGradient" && (!p["stop"]["offset"].is_null() || p["reverse"] == true)
 }
 
 fn gradient_has_text_range(s: &Session) -> bool {

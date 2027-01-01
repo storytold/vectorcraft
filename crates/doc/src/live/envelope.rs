@@ -1301,11 +1301,25 @@ pub(super) fn expand_envelope(
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
     };
-    let src = map.src();
-    let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
-    let w = Warper {
-        f: &f,
+    let mut w = content_warper(&f, map.src(), fidelity, options, hooks);
+    // Envelopes nest, so what is on the stack here counts for each: one boxed warper for all members, and a
+    // loop rather than an iterator's functions.
+    let mut mapped = vec![];
+    for c in members {
+        w.hidden = hooks.skips(c);
+        let Some(member) = map_node(c, &w) else { return vec![] };
+        mapped.push(member);
+    }
+    mapped
+}
+
+/// The warper that bends the contents of an envelope by `f`. `src` is the box they bend from.
+#[inline(never)]
+fn content_warper<'a>(f: &'a dyn Fn(Point) -> Point, src: Rect, fidelity: f64, options: EnvelopeOptions, hooks: Hooks<'a>) -> Box<Warper<'a>> {
+    let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
+    Box::new(Warper {
+        f,
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
@@ -1324,8 +1338,7 @@ pub(super) fn expand_envelope(
         member_mask_plane: None,
         baked: false,
         stands_for_instance: false,
-    };
-    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
+    })
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.
@@ -1350,12 +1363,26 @@ fn content_geometry(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
     content_set_box(content, false, to, false).or_else(|| content_set_box(content, false, to, true))
 }
 
+/// The box, in the axes `to` takes the page to, of the images that the Image Trace objects in `content` keep
+/// ([`Node::trace_source`]).
+fn traced_images_box(content: &[Arc<Node>], to: Affine) -> Option<Rect> {
+    content.iter().fold(None, |acc, n| {
+        let b = match n.trace_source() {
+            Some(image) => moved_into(image, to).geometric_bounds(),
+            None => n.children().and_then(|members| traced_images_box(members, to)),
+        };
+        craft_geom::union_opt(acc, b)
+    })
+}
+
 /// The options of envelope `n` and its content's geometric bounds in its frame; `None` for other nodes
-/// and for content without bounds.
+/// and for content without bounds. Content without bounds that holds tracings without paths is measured by
+/// their images ([`traced_images_box`]), so a box is known for the next trace and for Release.
 fn measured_options(n: &Node) -> Option<(EnvelopeOptions, Rect)> {
     let NodeKind::Envelope { content, frame, options, .. } = &n.kind else { return None };
     let to_frame = if usable_frame(**frame) { frame.inverse() } else { Affine::IDENTITY };
-    Some((*options, content_geometry(content, to_frame)?))
+    let plain = content_geometry(content, to_frame).or_else(|| traced_images_box(content, to_frame))?;
+    Some((*options, plain))
 }
 
 /// The source box and Edit Contents margin state before replacing an envelope's content.
@@ -1381,10 +1408,15 @@ fn measured_stroke_margin(n: &Node, options: EnvelopeOptions) -> Option<[f32; 4]
 }
 
 /// The options and the Edit Contents margins with which envelope `n` maps its content from `source`, or
-/// `None` when it has them.
+/// `None` when it has them. An envelope whose new content has no bounds gets no
+/// [`EnvelopeOptions::bounds_shift`]: there is nothing that the shift is measured from.
 fn kept_options(n: &Node, source: EnvelopeSource) -> Option<(EnvelopeOptions, Option<[f32; 4]>)> {
-    let (options, plain) = measured_options(n)?;
+    let NodeKind::Envelope { options, .. } = &n.kind else { return None };
     let began = n.extras().envelope_edit_margin;
+    let Some((options, plain)) = measured_options(n) else {
+        let unshifted = EnvelopeOptions { bounds_shift: [0.0; 4], ..*options };
+        return (unshifted != *options).then_some((unshifted, began));
+    };
     let kept = options.mapping_from(plain, source.bounds);
     let margin = if source.edit_margin { measured_stroke_margin(n, kept) } else { began };
     ((kept, margin) != (options, began)).then_some((kept, margin))
@@ -1416,7 +1448,7 @@ impl crate::Document {
     pub fn keep_envelope_sources<T>(&mut self, ids: &[NodeId], edit: impl FnOnce(&mut Self) -> T) -> T {
         let replaced: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         // One object has its path in the index.
-        let paths: std::collections::HashMap<NodeId, Vec<usize>> =
+        let paths: crate::IdMap<Vec<usize>> =
             if let [id] = ids { self.index_path(*id).map(|path| (*id, path)).into_iter().collect() } else { self.index_paths(ids.iter().copied()) };
         let mut looked_at = std::collections::HashSet::new();
         let mut found = vec![];
@@ -1456,7 +1488,8 @@ impl crate::Document {
 
     /// Run each replacement in order, keeping the surrounding envelope boxes once for the batch.
     /// A target inside another target also keeps the envelopes around its own edit, since the batch
-    /// skips envelopes inside the outer target.
+    /// skips envelopes inside the outer target. Only targets in the layers are looked at for that: a target in
+    /// the art of a mask or a definition that is inside another one there does not keep the envelopes between them.
     pub fn keep_envelope_sources_each<E>(&mut self, ids: &[NodeId], mut edit: impl FnMut(&mut Self, NodeId) -> Result<(), E>) -> Result<(), E> {
         let paths = self.index_paths(ids.iter().copied());
         let nested: std::collections::HashSet<_> = paths
@@ -1831,6 +1864,31 @@ mod tests {
                 let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
                 assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, art at {art:?}, visible {visible}: {got:?}, not {want:?}");
                 assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(surface), "{what}, art at {art:?}");
+            }
+        }
+    }
+
+    /// The visual box of an instance takes in symbol art that an envelope in its symbol draws past the
+    /// surface: moved, scaled and in a nested symbol, in boxes that measure exactly too.
+    #[test]
+    fn an_instance_is_measured_where_an_envelope_in_its_symbol_draws_symbol_art() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let mut doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let instance = |symbol: &str, xf| Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        // The surface is 0..40 each way, and the envelope draws the art at (60, 70) to (100, 110).
+        let envelope = mesh_node(1, points, vec![Arc::new(art_instance())]);
+        for (name, art) in [("Bent", envelope), ("Outer", instance("Bent", Affine::translate((0.0, 100.0))))] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        for (what, n, want) in [
+            ("moved", instance("Bent", Affine::translate((200.0, 0.0))), Rect::new(200.0, 0.0, 300.0, 110.0)),
+            ("scaled", instance("Bent", Affine::scale(2.0)), Rect::new(0.0, 0.0, 200.0, 220.0)),
+            ("nested", instance("Outer", Affine::translate((200.0, 0.0))), Rect::new(200.0, 100.0, 300.0, 210.0)),
+        ] {
+            for (boxes, symbols) in [("plain", doc.symbol_boxes()), ("exact", doc.symbol_boxes().with_exact_geometry())] {
+                let got = n.visual_bounds_with(&symbols).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, {boxes} boxes: {got:?}, not {want:?}");
             }
         }
     }

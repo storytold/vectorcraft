@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Touch Type",
             [],
             None,
-            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?, vScale?: % 1..10000 (outside it: an error), rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
+            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?, vScale?: % 1..10000 (outside it: an error), rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for a character that takes no dx); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
             has_doc,
             touch_type
         ),
@@ -438,7 +438,7 @@ pub(crate) fn type_paste(s: &Session, p: &Value, cmd: &str) -> Result<TypePaste>
         };
         (first, vectorcraft_text::thread::joins_later(later.iter().filter(stays).filter_map(text)))
     };
-    t.first_para_continues = first_continues;
+    t.set_first_para_continues(first_continues);
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
     Ok(TypePaste { id, range: a..b, clear, first_continues, continues, joined, copied, clip })
@@ -473,7 +473,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             clear_text(d, &clear)?;
             let type_styles = TypeStyles::of(d);
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-            t.first_para_continues = first_continues;
+            t.set_first_para_continues(first_continues);
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
             let around = edit::ParagraphEdit::of(t, a, b);
             let caret = edit::paste_range(t, a, b, &f, continues);
@@ -542,11 +542,7 @@ fn start_list(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.paragraphs_in(start, start).start;
         t.edit_paras(Some(i..i + 1), |para| {
             para.list = Some(list);
-            // A paragraph with no left or first-line indent gets the hanging indent.
-            if para.left_indent == 0.0 && para.first_line_indent == 0.0 {
-                para.left_indent = vectorcraft_doc::text::LIST_HANGING_INDENT;
-                para.first_line_indent = -vectorcraft_doc::text::LIST_HANGING_INDENT;
-            }
+            para.add_list_indent();
         });
         refresh_bounds(t);
         Ok(())
@@ -1434,9 +1430,10 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
     let old_file = db.file_faces(before);
     let new_file = db.file_faces(after);
     let mut faces = std::collections::HashMap::new();
-    // Does the font draw all of `drawn`, characters of one cluster, which are `whole` in one run?
-    let mut covers = |(st, carried): RunFont<'_>, first: char, drawn: &str, whole: bool| {
-        let draws = |face: &FontFace| face.undrawn_in_cluster(drawn, whole).is_empty();
+    let mirrored = vectorcraft_text::MirroredBytes::of(after);
+    // Does the font draw all of `drawn`, characters of the cluster at byte `at`, which are `whole` in one run?
+    let mut covers = |(st, carried): RunFont<'_>, first: char, at: usize, drawn: &str, whole: bool| {
+        let draws = |face: &FontFace| face.undrawn_in_cluster(drawn, whole, mirrored.holds(at)).is_empty();
         if let Some(face) = carried {
             return Some(draws(face));
         }
@@ -1488,19 +1485,19 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
         let can_join = |first: RunFont<'_>, font: RunFont<'_>| std::ptr::eq(first.0, font.0) || (same_font(first, font) && !is_composite(font));
         // The new font can draw a letter and its marks with one glyph and lack the marks alone.
         let new_joins = cluster.iter().all(|(.., new)| can_join(first_new, *new));
-        if new_joins && covers(first_new, first, &drawn(cluster), new_whole) == Some(true) {
+        if new_joins && covers(first_new, first, cluster_at, &drawn(cluster), new_whole) == Some(true) {
             continue;
         }
         let keep_together = new_joins
             && cluster.iter().all(|(_, _, old, _)| can_join(first_old, *old))
-            && covers(first_old, old_first, &drawn(cluster), old_whole) == Some(true);
+            && covers(first_old, old_first, cluster_at, &drawn(cluster), old_whole) == Some(true);
         // The old font can draw the letter with its marks, those after the change included, and lack
         // the marks alone.
         let rejoins = !letter.is_empty() && old_whole && {
             let small = first_new.0.small_caps.is_some() && old_first.is_lowercase();
             let later = marks_after(rest.iter().map(|(_, c, old, new)| (*c, old.0, new.0)), first_old.0, first_new.0);
             let cased = |text: &str| vectorcraft_text::cased_text(text, first_new.0.digits, capitals || small);
-            covers(first_old, old_first, &(cased(&letter) + &drawn(cluster) + &cased(&later)), true) == Some(true)
+            covers(first_old, old_first, cluster_at, &(cased(&letter) + &drawn(cluster) + &cased(&later)), true) == Some(true)
         };
         // Composite layout splits each run into graphemes independently.
         let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
@@ -1515,8 +1512,8 @@ pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject
             let blank = piece.iter().all(|(_, c, ..)| c.is_whitespace() || c.is_control());
             let drawn = drawn(piece);
             if blank
-                || covers(*new, new_start.1, &drawn, new_whole) != Some(false)
-                || !(rejoins || covers(*old, old_start.1, &drawn, old_whole) == Some(true))
+                || covers(*new, new_start.1, *at, &drawn, new_whole) != Some(false)
+                || !(rejoins || covers(*old, old_start.1, *at, &drawn, old_whole) == Some(true))
             {
                 continue;
             }
@@ -1799,12 +1796,13 @@ fn cluster_in_run(run: &TextRun, at: usize, len: usize) -> Option<&str> {
 
 /// Whether the new family draws this visible character: with a glyph of its own, or composed with
 /// the others of `cluster`, a whole cluster in one run. `cluster_drawn` keeps the cluster's result.
+/// `mirrored`: a bracket there is drawn as the one that mirrors it ([`vectorcraft_text::MirroredBytes`]).
 fn family_draws(
     db: &FontDb,
     st: &CharStyle,
     face: Option<&FontFace>,
     carried: Option<&FontFace>,
-    c: char,
+    (c, mirrored): (char, bool),
     cluster: Option<(&str, bool)>,
     cluster_drawn: &mut Option<bool>,
 ) -> bool {
@@ -1815,7 +1813,7 @@ fn family_draws(
     }
     let part = |first| carried.is_none().then(|| db.composite_resolve(&st.font_family, first)).flatten().map(|(part, _)| part);
     let face = carried.or(face);
-    if part(c).as_deref().or(face).is_some_and(|face| glyphs.all(|c| face.covers(c))) {
+    if part(c).as_deref().or(face).is_some_and(|face| glyphs.all(|c| face.draws_char(c, mirrored))) {
         return true;
     }
     let Some((cluster, capitals)) = cluster else { return false };
@@ -1823,7 +1821,7 @@ fn family_draws(
         let part = cluster.chars().next().and_then(part);
         part.as_deref().or(face).is_some_and(|face| {
             let drawn = vectorcraft_text::cased_text(cluster, st.digits, capitals);
-            face.undrawn_in_cluster(&drawn, true).is_empty()
+            face.undrawn_in_cluster(&drawn, true, mirrored).is_empty()
         })
     })
 }
@@ -1850,10 +1848,14 @@ impl FamilyTaken {
         // The last pair of runs looked up: whether their families differ, and the face of the second.
         let mut last = None;
         let mut chars = chars(before).zip(chars(after)).peekable();
+        let mirrored = vectorcraft_text::MirroredBytes::of(text);
+        let mut end = 0;
         for (len, capitals) in vectorcraft_text::drawn_clusters(after) {
+            let mirrored = mirrored.holds(end);
             let cluster = chars.peek().and_then(|&(_, (_, run, at, _))| cluster_in_run(run, at, len)).map(|cluster| (cluster, capitals));
             let mut cluster_drawn = None;
             for ((i, old, _, c), (j, new, ..)) in chars.by_ref().take(len) {
+                end += c.len_utf8();
                 let (differs, face) = match &last {
                     Some((runs, differs, face)) if *runs == (i, j) => (*differs, face),
                     _ => {
@@ -1865,7 +1867,7 @@ impl FamilyTaken {
                 };
                 if differs {
                     let carried = carried.get(j).and_then(Option::as_deref);
-                    if family_draws(db, &new.style, face.as_deref(), carried, c, cluster, &mut cluster_drawn) {
+                    if family_draws(db, &new.style, face.as_deref(), carried, (c, mirrored), cluster, &mut cluster_drawn) {
                         self.drawn = true;
                         return;
                     }

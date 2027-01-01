@@ -78,6 +78,7 @@ pub mod expand;
 mod fades;
 pub mod families;
 mod files;
+pub mod gradient_inks;
 pub mod inks;
 pub mod intertwine;
 pub mod loops;

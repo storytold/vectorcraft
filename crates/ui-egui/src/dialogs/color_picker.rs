@@ -108,16 +108,16 @@ pub(crate) enum Target {
     Script { color: Color, cmyk: bool, profiles: (Option<String>, Option<String>) },
     /// An Action Studio paint entry updated in place via `actionStudio.setParams` (no canvas preview).
     ActionStudio { document: u64, reverts: u64, entry: u64 },
-    /// A Find & Replace Art panel color field (`is_replace = false` for Find, `true` for Replace).
-    FindReplaceArt { document: u64, reverts: u64, row_id: u64, is_replace: bool },
+    /// An Advanced Search & Replace panel color well (`is_replace = false` for condition row, `true` for Replace).
+    SearchReplace { document: u64, reverts: u64, row_id: u64, is_replace: bool },
 }
 
 impl Target {
-    /// The color the target stores for `c`: an Action Studio entry and a Find & Replace Art field keep it as picked, and
+    /// The color the target stores for `c`: an Action Studio entry and a Search & Replace field keep it as picked, and
     /// the art takes it as the active document does ([`in_document_model`]).
     fn takes(&self, app: &VectorcraftApp, c: Color) -> Color {
         match self {
-            Self::ActionStudio { .. } | Self::FindReplaceArt { .. } => c,
+            Self::ActionStudio { .. } | Self::SearchReplace { .. } => c,
             _ => in_document_model(app, c),
         }
     }
@@ -135,7 +135,7 @@ impl Target {
             Self::Artboard { document, reverts, .. }
             | Self::Panel { document, reverts, .. }
             | Self::ActionStudio { document, reverts, .. }
-            | Self::FindReplaceArt { document, reverts, .. } => (Some(*document), *reverts),
+            | Self::SearchReplace { document, reverts, .. } => (Some(*document), *reverts),
             // A script's picker answers the run whichever document is active.
             Self::Answer { .. } | Self::Script { .. } => return None,
         };
@@ -412,12 +412,12 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
         }
         super::gradient_stop::forget_swatch_pick(app);
         crate::panels::swatches::forget_selected_swatches(app);
-        crate::panels::find_replace_art::forget_swatch_picks(app);
+        crate::panels::search_replace::forget_swatch_picks(app);
     }
     for change in changes {
         let uid = change.document;
         crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
-        crate::panels::find_replace_art::follow_swatch_edit(app, uid, &change.edit);
+        crate::panels::search_replace::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
             if open.drawing == Some(uid) {
                 open.follow_listed_swatches(&change.edit);
@@ -779,7 +779,7 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
                 && w.paint.color().is_some_and(|c| ColorKey::of(&c) == ColorKey::of(&color))
         })
     {
-        app.status(tl!("The swatch could not be kept because another swatch has its name and color."));
+        app.status("The swatch could not be kept because another swatch has its name and color.");
         return Some(None);
     }
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
@@ -938,13 +938,13 @@ pub(super) fn open_on(app: &mut VectorcraftApp, p: &Value, paint: Option<Paint>)
     Ok(Value::Null)
 }
 
-/// Opens the Color Picker to set a Find or Replace color in the Advanced Find & Replace Art panel. It opens on `color`, or
-/// on black for a field that has none, where OK writes the color also when it is still black.
-pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Option<Color>) -> Result<Value, String> {
+/// Opens the Color Picker to set a color well in the Advanced Search & Replace panel. It opens on `color`, or on black for
+/// a well that has none, where OK writes the color also when it is still black.
+pub(crate) fn open_for_search_replace(app: &mut VectorcraftApp, row_id: u64, is_replace: bool, color: Option<Color>) -> Result<Value, String> {
     let (document, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).ok_or("no document open")?;
     // Queued session edits predate this picker and belong only to dialogs already open.
     follow_swatch_renames(app);
-    let target = Target::FindReplaceArt { document, reverts, row_id, is_replace };
+    let target = Target::SearchReplace { document, reverts, row_id, is_replace };
     let unchanged = color.map_or(Unchanged::Write, Unchanged::Keep);
     let color = color.unwrap_or(Color::BLACK);
     let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
@@ -953,7 +953,7 @@ pub(crate) fn open_for_find_replace_art(app: &mut VectorcraftApp, row_id: u64, i
     let drawing = app.session.active().map(|st| st.uid);
     let own_fields = cmyk || matches!(color, Color::Cmyk { .. });
     let (dialog, view, through) =
-        with_followed_swatches(app, picker(app, "findReplaceArt", &color, cmyk, None), &profiles, cmyk, own_fields, SwatchPreview::Native);
+        with_followed_swatches(app, picker(app, "advancedSearchReplace", &color, cmyk, None), &profiles, cmyk, own_fields, SwatchPreview::Native);
     let mut dialog = dialog.gamut(profiles.gamut()).working_rgb(OwnerRgb(profiles.clone()));
     let start = opened_on(&dialog, &color);
     dialog = dialog.instance((document, row_id, is_replace));
@@ -1815,11 +1815,11 @@ fn finish(
             }
         }
         (Some(DialogResult::Ok(r)), _) => {
-            // A field of Find & Replace Art keeps the link to a swatch of the document and the values of a library's.
-            if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target
+            // A field of Search & Replace keeps the link to a swatch of the document and the values of a library's.
+            if let Target::SearchReplace { row_id, is_replace, .. } = open.target
                 && let Some(pick) = r.swatch.and_then(|picked| swatch_pick(app, open, picked))
             {
-                crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
+                crate::panels::search_replace::set_color(app, row_id, is_replace, pick);
                 return;
             }
             let swatch = r.swatch.and_then(|at| swatch_color(&open.view, at));
@@ -1962,7 +1962,7 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
         | Target::Panel { .. }
         | Target::Script { .. }
         | Target::ActionStudio { .. }
-        | Target::FindReplaceArt { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
+        | Target::SearchReplace { .. } => ("paint.setFill", json!({ "color": color_json(&c) })),
         // Every targeted gradient keeps its own ramp, including the runs of a whole type object.
         Target::GradientStop { stroke, owner, type_paths, defaults_only, index, .. } => {
             let stop = json!({ "index": index, "color": color_json(&c), "skipFreeform": true });
@@ -2012,7 +2012,7 @@ fn preview(app: &mut VectorcraftApp, open: &mut Open, picked: &PickedColor, swat
             | Target::Panel { .. }
             | Target::Script { .. }
             | Target::ActionStudio { .. }
-            | Target::FindReplaceArt { .. }
+            | Target::SearchReplace { .. }
             | Target::GradientStop { defaults_only: true, .. }
     ) || !open.target.in_active_document(app)
         || open.target.paint_row_problem(app).is_some()
@@ -2058,7 +2058,7 @@ fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
 /// swatch it was picked from, which the target takes in its own values, without a link to the swatch.
 fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor, swatch: Option<Color>) -> Result<(), String> {
     let keeps_opened = open.keeps(app, picked, swatch);
-    if keeps_opened && matches!(open.target, Target::ActionStudio { .. } | Target::FindReplaceArt { .. }) {
+    if keeps_opened && matches!(open.target, Target::ActionStudio { .. } | Target::SearchReplace { .. }) {
         return Ok(());
     }
     if keeps_opened {
@@ -2084,10 +2084,9 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         }
     }
     let c = open.target.takes(app, swatch.unwrap_or_else(|| picked_color(picked)));
-    if let Target::FindReplaceArt { row_id, is_replace, .. } = open.target {
-        // `art.replace` stores an RGB color in the document's model.
+    if let Target::SearchReplace { row_id, is_replace, .. } = open.target {
         let pick = crate::color_fields::ColorPick::color(c);
-        crate::panels::find_replace_art::set_color(app, row_id, is_replace, pick);
+        crate::panels::search_replace::set_color(app, row_id, is_replace, pick);
         return Ok(());
     }
     if let Target::ActionStudio { entry, .. } = open.target {
@@ -2101,8 +2100,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         params.remove("tint");
         params.remove("none");
         params.insert("color".to_string(), color_json(&c));
-        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
-        return Ok(());
+        return crate::panels::action_studio::set_color(app, entry, Value::Object(params));
     }
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;

@@ -702,6 +702,9 @@ pub struct WrittenSlices {
     pub clip: BezPath,
     /// The slices in paint order, each with its piece of the gradient.
     pub slices: Vec<(BezPath, Paint)>,
+    /// For each slice, where its piece of the gradient ([`Gradient::unrolled`]) starts and ends
+    /// ([`Slice::span`]).
+    pub spans: Vec<(f64, f64)>,
     /// The slices show Smooth midpoints between a swatch and another color Straight
     /// ([`Gradient::straightens`]).
     pub straightened: bool,
@@ -742,14 +745,14 @@ fn painted_slices(
         let (curves, fewer) = unlinked.unrolled_simplified(vectorcraft_color::gradient::RunColors::Shown);
         (unrolled, simplified) = (std::borrow::Cow::Owned(curves.into_owned()), fewer);
     }
-    let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
+    let (slices, spans) = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
         .into_iter()
         .map(|s| {
             let paint = paint(&s, &unrolled);
-            (s.shape, paint)
+            ((s.shape, paint), s.span)
         })
-        .collect();
-    Some(WrittenSlices { clip, slices, straightened, simplified })
+        .unzip();
+    Some(WrittenSlices { clip, slices, spans, straightened, simplified })
 }
 
 /// [`written_slices`] for a stroke that a writer of inks draws under `placed`: the colors keep their
@@ -855,7 +858,12 @@ fn meshes_reserving(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient
     us.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     let us = &us;
     let g = &*fitted;
-    let color = |t: f64| g.sample_keep_model(t.clamp(0.0, 1.0) as f32);
+    // The points link to a swatch only where every one of them can: a patch between a linked point and
+    // an unlinked mix would print part of the ink.
+    let links = g.method.is_classic()
+        && g.stops.windows(2).all(|w| w[0].offset >= w[1].offset || w[0].shares_ink(&w[1]))
+        && g.stops.iter().all(|s| s.plates.is_none());
+    let stop = |t: f64| g.stop_at(t.clamp(0.0, 1.0) as f32);
     // A mesh is a point for each row (and its two edges) on each rib: a strip with more ribs than
     // that leaves room for is split into meshes of fewer ribs.
     let per_mesh = MAX_MESH_POINTS / (us.len() + 2);
@@ -893,8 +901,12 @@ fn meshes_reserving(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradient
                     handles[H_LEFT] = toward(col.checked_sub(1).map(|c| at(row, c)));
                     handles[H_DOWN] = toward((row < rows).then(|| at(row + 1, col)));
                     handles[H_UP] = toward(row.checked_sub(1).map(|r| at(r, col)));
-                    let (color, opacity) = color(level(row, rib).1);
-                    points.push(MeshPoint::new(p, color, opacity, handles));
+                    let stop = stop(level(row, rib).1);
+                    let mut point = MeshPoint::new(p, stop.color, stop.opacity, handles);
+                    if links && let Some(swatch) = stop.swatch {
+                        (point.swatch, point.tint) = (Some(swatch), stop.tint);
+                    }
+                    points.push(point);
                 }
             }
             meshes.push(GradientMesh { rows: rows as u32, cols: cols as u32, points });

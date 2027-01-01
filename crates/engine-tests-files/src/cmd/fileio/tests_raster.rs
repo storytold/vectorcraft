@@ -263,19 +263,24 @@ fn rasterize_after_a_copying_transform_uses_its_own_bitmap_options() {
 
 #[test]
 fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
-    for fill_geometry in [false, true] {
+    // Each copy carries the first shadow, also when the fill has a geometry effect of its own. A shadow listed after
+    // the Transform effect stays on the parent beside Rasterize, and then the document's settings finish the image.
+    for (what, fill_geometry, later_shadow) in [("a plain fill", false, false), ("an offset fill", true, false), ("a later shadow", false, true)] {
         let mut s = session(90.0, 20.0, 1);
         s.execute("document.rasterEffectsSettings", &json!({"background": "white"})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         if fill_geometry {
-            // A fill geometry effect keeps the object-level shadow on the parent during baking.
             s.execute("effect.apply", &json!({"effect": "path.offsetPath", "item": 0, "params": {"offset": 1}})).unwrap();
         }
         let shadow = json!({"x": 22, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
         s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": shadow})).unwrap();
         s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 44, "copies": 1}})).unwrap();
+        if later_shadow {
+            let near = json!({"x": 5, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"});
+            s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": near})).unwrap();
+        }
         let bitmap = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": bitmap})).unwrap();
 
@@ -285,21 +290,24 @@ fn copying_path_export_uses_rasterize_background_when_the_shadow_moves() {
         });
         let render =
             |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
+        assert_eq!(render(&mut s).get_pixel(16, 5)[3], 0, "{what}: the live effects leave the gap transparent");
         s.execute("effect.expandAppearance", &json!({})).unwrap();
-        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "Expand Appearance uses the document background in the gap");
+        assert_eq!(render(&mut s).get_pixel(16, 5).0, [255; 4], "{what}: Expand Appearance uses the document background in the gap");
 
         for (format, bytes) in files {
             let data = vectorcraft_format::base64_encode(&bytes);
             s.execute("document.open", &json!({"name": format!("copies.{format}"), "dataBase64": data})).unwrap();
             let shown = render(&mut s);
-            for x in [5, 27, 49, 71] {
-                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{format} preserves art and shadows at x={x}");
+            // The later shadow does not reach x=24 and x=68, which show the first one.
+            for x in [5, 24, 49, 68] {
+                assert_eq!(shown.get_pixel(x, 5).0, [0, 0, 0, 255], "{what}: {format} preserves art and shadows at x={x}");
             }
             let gap = shown.get_pixel(16, 5).0;
-            if fill_geometry {
-                assert_eq!(gap, [255; 4], "{format} uses the document background when the shadow stays on the parent");
+            if later_shadow {
+                assert_eq!(shown.get_pixel(12, 5).0, [0, 0, 0, 255], "{what}: {format} preserves the shadow around the copies");
+                assert_eq!(gap, [255; 4], "{what}: {format} uses the document background when a shadow stays on the parent");
             } else {
-                assert_eq!(gap[3], 0, "{format} uses the Rasterize effect's transparent background when the shadow moves");
+                assert_eq!(gap[3], 0, "{what}: {format} uses the Rasterize effect's transparent background when the shadow moves");
             }
         }
     }
@@ -1611,6 +1619,28 @@ fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
     }
     // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
     for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
+}
+
+#[test]
+fn a_ppi_or_scale_under_the_limit_reports_the_written_size() {
+    let mut s = session(200.0, 100.0, 1);
+    for (key, requested) in [("ppi", 0.36), ("scale", 0.005)] {
+        let mut p = json!({"format": "png"});
+        p[key] = json!(requested);
+        let r = s.execute("document.export", &p).unwrap();
+        assert_eq!(rgba(&b64(&r)).dimensions(), (2, 1), "{p}");
+        let note = format!("{key} {requested} needs less than 0.01 pixels per point: artboard 1 was written 2 × 1 px");
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+    }
+    // Only the option that sets the size can trigger the warning.
+    for p in [
+        json!({"format": "png", "scale": 0.01}),
+        json!({"format": "png", "ppi": 72, "scale": 0.005}),
+        json!({"format": "png", "width": 2, "ppi": 0.36}),
+    ] {
         let r = s.execute("document.export", &p).unwrap();
         assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
     }

@@ -20,7 +20,8 @@ doctest = false
 vectorcraft-ui-egui = { workspace = true, features = ["default", "testing"] }
 craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "symbol-read-count", "visual-box-count", "image-room"] }
+vectorcraft-effects = { workspace = true, features = ["work-count"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
@@ -29,7 +30,6 @@ vectorcraft-tools = { workspace = true, features = ["testing"] }
 toml = "1"
 
 vectorcraft-color = { workspace = true }
-vectorcraft-effects = { workspace = true }
 vectorcraft-engine = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-render = { workspace = true }

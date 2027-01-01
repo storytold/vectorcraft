@@ -290,7 +290,8 @@ struct Measured {
 }
 
 impl Measured {
-    fn of(symbols: &SymbolBoxes, mut brush: Brush) -> Measured {
+    fn of(symbols: &SymbolBoxes, brush: Brush) -> Measured {
+        let mut brush = crate::with_laid_out_type(symbols.document(), std::borrow::Cow::Owned(brush)).into_owned();
         let tile = |art: &Node, frame| Tile::of(symbols, art, frame);
         let other = |art: &Option<Node>, frame| art.as_ref().and_then(|art| Tile::of(symbols, art, frame));
         let (main, [outer_corner, inner_corner, start, end]) = match &brush.kind {
@@ -326,6 +327,12 @@ fn measured(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> Option<Rc<Option<Mea
             measure(BrushLookup::default().stroke(doc, stroke).map(|brush| Brush::clone(&brush)))
         }),
     })
+}
+
+/// Does `stroke` draw with a brush in place of its line? One without a brush, or whose brush the library
+/// lacks, draws its line. The brush is looked up once for `symbols` and the boxes made from them.
+pub fn draws_with_brush(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> bool {
+    measured(symbols, stroke).is_some_and(|found| found.is_some())
 }
 
 /// The room the brush of `stroke` takes along `path`, the path its art is made along. It holds every

@@ -548,13 +548,20 @@ mod system {
     /// The domain sockets of the local scheduler: CUPS's own, and those the `Listen` lines of `/etc/cups/cupsd.conf` add.
     #[cfg(not(windows))]
     pub(super) fn local_sockets() -> Vec<String> {
-        use std::io::Read as _;
-        let mut text = String::new();
-        let read = std::fs::File::open("/etc/cups/cupsd.conf").and_then(|f| f.take(1 << 20).read_to_string(&mut text));
+        let read = conf_text(std::path::Path::new("/etc/cups/cupsd.conf"), 1 << 20);
         if let Err(e) = &read {
             log::debug!("printing: reading the CUPS scheduler config failed: {:?}", e.kind());
         }
-        cupsd_listen_sockets(if read.is_ok() { &text } else { "" })
+        cupsd_listen_sockets(&read.unwrap_or_default())
+    }
+    /// The first `limit` bytes of the config file at `path` as text. Bytes that aren't UTF-8, such as an accent in a
+    /// comment of an older file, are replaced and leave the other lines as they are.
+    #[cfg(not(windows))]
+    pub(super) fn conf_text(path: &std::path::Path, limit: u64) -> std::io::Result<String> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     /// CUPS's own domain sockets and the socket paths of the `Listen` lines of a `cupsd.conf`.
     #[cfg(not(windows))]
@@ -615,13 +622,11 @@ mod system {
         }
         let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
         home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
-            use std::io::Read as _;
-            let mut text = String::new();
-            if let Err(e) = std::fs::File::open(&path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)) {
+            let text = conf_text(&path, 1 << 16);
+            if let Err(e) = &text {
                 log::debug!("printing: reading a CUPS client config failed: {:?}", e.kind());
-                return None;
             }
-            client_conf_server_name(&text)
+            client_conf_server_name(&text.ok()?)
         })
     }
     /// Whether the scheduler CUPS uses runs on this machine, given the server `cups_server` names, the `IPP_PORT`
@@ -795,14 +800,23 @@ mod system {
         }
     }
 
-    /// The commands [`setup`] tries in order on Linux and the BSDs: the printer settings app, then the
-    /// CUPS web page for `printer` (or the printer list) in the browser.
+    /// The commands [`setup`] tries in order on Linux and the BSDs: KDE's settings dialog of `printer`, the
+    /// printer settings app, then the CUPS web page for `printer` (or the printer list) in the browser.
     #[cfg(not(any(windows, target_os = "macos")))]
-    pub(super) fn setup_commands(printer: Option<&str>) -> [Command; 2] {
+    pub(super) fn setup_commands(printer: Option<&str>) -> Vec<Command> {
+        let mut commands = Vec::new();
+        // KDE's dialog shows one printer, so it needs a name. It would read a name that starts with `-` as an option.
+        if let Some(printer) = printer.filter(|p| !p.starts_with('-')) {
+            let mut kde = Command::new("configure-printer");
+            kde.arg(printer);
+            commands.push(kde);
+        }
+        commands.push(Command::new("system-config-printer"));
         let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
         let mut open = Command::new("xdg-open");
         open.arg(url);
-        [Command::new("system-config-printer"), open]
+        commands.push(open);
+        commands
     }
 
     /// Starts the first of `commands` that starts, through [`crate::host_services::spawn_detached`], so
@@ -826,15 +840,19 @@ mod setup_tests {
     use super::system::{setup_commands, start_first};
     use std::process::Command;
 
+    /// The command lines [`setup_commands`] gives for `printer`, each as its program and arguments.
+    fn command_lines(printer: Option<&str>) -> Vec<Vec<String>> {
+        let line = |c: &Command| std::iter::once(c.get_program()).chain(c.get_args()).map(|s| s.to_string_lossy().into_owned()).collect();
+        setup_commands(printer).iter().map(line).collect()
+    }
+
     #[test]
-    fn printer_setup_tries_the_settings_app_then_the_cups_page() {
-        let [app, page] = setup_commands(Some("Office Laser"));
-        assert_eq!(app.get_program(), "system-config-printer");
-        assert_eq!(app.get_args().count(), 0);
-        assert_eq!(page.get_program(), "xdg-open");
-        assert_eq!(page.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/Office Laser"]);
-        let [_, list] = setup_commands(None);
-        assert_eq!(list.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/"]);
+    fn printer_setup_tries_the_printers_dialog_then_the_settings_app_then_the_cups_page() {
+        let page = |printer: &str| vec!["xdg-open".to_string(), format!("http://localhost:631/printers/{printer}")];
+        let app = || vec!["system-config-printer".to_string()];
+        assert_eq!(command_lines(Some("Office Laser")), [vec!["configure-printer".into(), "Office Laser".into()], app(), page("Office Laser")]);
+        assert_eq!(command_lines(None), [app(), page("")], "KDE's dialog needs a printer");
+        assert_eq!(command_lines(Some("-style")), [app(), page("-style")], "a name is never read as an option");
     }
 
     #[test]
@@ -948,7 +966,7 @@ mod paper_lookup_tests {
     use vectorcraft_ui_egui::print::{Paper, Papers};
 
     fn paper(key: &str) -> Vec<Paper> {
-        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0, saved: false }]
+        vec![Paper { key: key.into(), label: key.into(), width: 100.0, height: 200.0, hundredths: None, saved: false }]
     }
 
     /// The test clock: `secs` seconds after a fixed start.
@@ -1241,7 +1259,20 @@ mod turn_tests {
 
 #[cfg(all(test, not(windows)))]
 mod client_conf_tests {
-    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+    use super::system::{client_conf_server_name, conf_text, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+
+    /// A comment in another encoding does not hide the other lines of a config file.
+    #[test]
+    fn a_config_file_that_is_not_utf_8_keeps_its_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cupsd.conf");
+        std::fs::write(&file, b"# r\xe9seau\nListen /run/office.sock\nServerName print.example.com\n").unwrap();
+        let text = conf_text(&file, 1 << 16).unwrap();
+        assert_eq!(cupsd_listen_sockets(&text).last().map(String::as_str), Some("/run/office.sock"));
+        assert_eq!(client_conf_server_name(&text).as_deref(), Some("print.example.com"));
+        assert_eq!(conf_text(&file, 9).unwrap().chars().count(), 9, "the read stops at the limit");
+        assert_eq!(conf_text(&dir.path().join("none.conf"), 9).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn with_no_server_named_the_implicit_scheduler_decides_locality() {

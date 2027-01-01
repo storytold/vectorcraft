@@ -441,6 +441,18 @@ impl Carry {
         self.1.extend(more.1);
     }
 
+    /// The map that all the steps make together, the identity without any. `None` when a step moves
+    /// gradients from box to box, and when the pass left out a Transform effect ([`Self::skipped`]).
+    pub(crate) fn map(&self) -> Option<Affine> {
+        if self.skipped() {
+            return None;
+        }
+        self.0.iter().try_fold(Affine::IDENTITY, |all, step| match step {
+            CarryStep::Affine { m, .. } => Some(*m * all),
+            CarryStep::Boxes { .. } => None,
+        })
+    }
+
     /// Did the pass leave out a Transform effect that moves the art once ([`Self::hide_skipped`])?
     pub fn skipped(&self) -> bool {
         !self.1.is_empty()
@@ -1561,6 +1573,8 @@ thread_local! {
     static INCOMPLETE_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`incomplete_bakes`].
     static INCOMPLETE_BAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`incomplete_brush_art`].
+    static INCOMPLETE_BRUSH_ART: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A geometry effect that could not be applied in full ([`try_whole_effects`]).
@@ -1638,7 +1652,7 @@ pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) ->
 }
 
 /// Warning when an effect in the art baked for a file could not be applied in full
-/// ([`incomplete_bakes`]).
+/// ([`incomplete_bakes`], [`incomplete_brush_art`]).
 pub const INCOMPLETE_EFFECTS: &str = "some live effects could not be applied in full, because their art is too complex or too large or their \
      plug-in is missing, turned off or failed: where the output holds the art that effects make, it holds what could be applied of them";
 
@@ -1651,6 +1665,28 @@ pub fn incomplete_bakes() -> u64 {
 
 pub(crate) fn note_incomplete_bake() {
     INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(1));
+}
+
+/// How many times this thread baked a stroke's brush art for a writer with an effect left incomplete
+/// ([`crate::BrushArtBaker::bake`]).
+pub fn incomplete_brush_art() -> u64 {
+    INCOMPLETE_BRUSH_ART.get()
+}
+
+/// Count one bake of a stroke's brush art with an incomplete effect.
+pub(crate) fn note_incomplete_brush_art() {
+    INCOMPLETE_BRUSH_ART.set(INCOMPLETE_BRUSH_ART.get().wrapping_add(1));
+}
+
+/// Snapshot both incomplete bake counts for a trial or measurement.
+pub(crate) fn incomplete_bake_counts() -> (u64, u64) {
+    (incomplete_bakes(), incomplete_brush_art())
+}
+
+/// Restore both counts from [`incomplete_bake_counts`].
+pub(crate) fn restore_incomplete_bake_counts((bakes, brush_art): (u64, u64)) {
+    INCOMPLETE_BAKES.set(bakes);
+    INCOMPLETE_BRUSH_ART.set(brush_art);
 }
 
 /// What `bake` makes, counted in [`incomplete_bakes`] when an effect in it was left incomplete. `bake`
@@ -1700,9 +1736,15 @@ pub(crate) fn trial_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
 
 /// Measure art whose effects are evaluated only for the measurement, such as its bounds: one left
 /// incomplete does not fail the enclosing evaluation that requires whole effects
-/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn.
+/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn. Nor do the
+/// meshes made in it count for [`crate::finding_gradient_meshes`].
 pub fn measuring_effects<T>(measure: impl FnOnce() -> T) -> T {
-    trial_effects(measure).0
+    use crate::bake::gradient_meshes;
+
+    let meshes = gradient_meshes::mark();
+    let (measured, _) = trial_effects(measure);
+    gradient_meshes::drop_since(meshes);
+    measured
 }
 
 /// Does geometry effect `id` build within the anchors it is given?
@@ -1728,7 +1770,9 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+            let miter_limit = num(p, "miterLimit", 4.0).clamp(1.0, 500.0);
+            let values = crate::offset::Values { rule: ctx.rule, delta: off, join: join(p, "joins"), miter_limit };
+            match crate::offset::offset_filled_kept(path, values) {
                 Ok(offset) => offset,
                 Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
                 // A path too complex to offset stays as it is (#4145), and the effect is incomplete.
@@ -1750,7 +1794,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
                     &fallback
                 }
             };
-            let st = match p.get("width").and_then(Value::as_f64) {
+            let st = match util::number(p, "width") {
                 Some(w) => std::borrow::Cow::Owned(StrokeLayer { width: w, ..base.clone() }),
                 None => std::borrow::Cow::Borrowed(base),
             };

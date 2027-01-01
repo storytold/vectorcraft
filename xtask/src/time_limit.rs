@@ -109,7 +109,7 @@ fn copy(mut from: impl BufRead, to: &mut impl Write, seen: &mut Seen) -> std::io
 }
 
 /// `line` without its colors (`ESC [ … m`) and the end of the line.
-fn plain(line: &str) -> String {
+pub fn plain(line: &str) -> String {
     let mut parts = line.split("\x1b[");
     let mut text = parts.next().unwrap_or_default().to_owned();
     for part in parts {
@@ -338,7 +338,9 @@ mod tests {
         let expected = Summary { passed: 2, ran: 2, of: 9, ..Summary::default() };
         assert_eq!(ended, Some(Seen { summary: Some(expected), ..Seen::default() }));
         assert_eq!(run(sh("exit 0"), "passes", limit, Stop::Group), Ok(None));
-        assert_eq!(run(sh("exit 100"), "fails", limit, Stop::Group).unwrap_err(), "fails: exited with exit status: 100");
+        // A CI run has a seed of its own, which the message shows before the command.
+        let shown = crate::test_seed::shown(&sh("exit 100"), "fails");
+        assert_eq!(run(sh("exit 100"), "fails", limit, Stop::Group).unwrap_err(), format!("{shown}: exited with exit status: 100"));
     }
 
     /// The limit comes before those of the step and the job, so the result is still written.

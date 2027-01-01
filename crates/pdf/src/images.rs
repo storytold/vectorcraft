@@ -1743,7 +1743,7 @@ pub(crate) fn recode_cmyk(
     let icc = tag.icc().filter(|_| convert.is_none());
     let mut strip_failed = false;
     if jpeg && convert.is_none() && alpha.is_none() {
-        let dims = ImageReader::new(Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+        let dims = ImageReader::with_format(Cursor::new(blob.bytes.as_slice()), ImageFormat::Jpeg).into_dimensions().ok();
         // The JPEG data as it is (without its `ICC_PROFILE` segments with `CmykTag::Removed`: its
         // inks are compressed with ZIP when those can't be taken out), tagged with `icc` rather than
         // with its own segments; one larger than [`MAX_EMBED_PIXELS`] is not written.
