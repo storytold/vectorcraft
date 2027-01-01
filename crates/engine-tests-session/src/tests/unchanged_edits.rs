@@ -1009,6 +1009,25 @@ fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
     }
 }
 
+/// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
+/// the grid hidden.
+#[test]
+fn undo_of_a_batch_brings_back_a_grid_that_the_batch_also_hides() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let grid = |s: &mut Session| {
+        let grid = run(s, "perspective.grid.get", json!({}))["grid"].clone();
+        (grid["cell"].as_f64().unwrap(), grid["visible"].as_bool().unwrap())
+    };
+    let ((cell, _), count) = (grid(&mut s), steps(&s));
+    let wider = json!({"command": "perspective.grid.set", "params": {"cell": cell + 10.0}});
+    let hide = json!({"command": "perspective.grid.show", "params": {"visible": false}});
+    run(&mut s, "command.batch", json!({"commands": [wider, hide]}));
+    assert_eq!((grid(&mut s), steps(&s)), ((cell + 10.0, false), (count.0 + 1, 0)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((grid(&mut s), steps(&s)), ((cell, false), (count.0, 1)));
+}
+
 /// An undo scope taken back leaves the document, the selection and the undo steps it began with. The document counts a
 /// restore only when the scope gave out an object ID, which another object can take afterward.
 #[test]
