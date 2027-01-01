@@ -167,7 +167,7 @@ async fn load_host_fonts(ctx: crate::keys::ContextSlot) {
         remaining = remaining.saturating_sub(received);
         match result {
             Ok(bytes) => {
-                if FontDb::global().add_font(bytes) > 0 {
+                if FontDb::global().add_served_font(bytes) > 0 {
                     note_document_font_ready(&ctx);
                 }
             }
@@ -191,7 +191,7 @@ async fn load(f: &WebFont, timeout_ms: i32) -> bool {
 /// Add the file of the face `name` to the font database. False (and a console warning) when it adds no
 /// face.
 fn register(name: &str, bytes: Vec<u8>) -> bool {
-    let added = FontDb::global().add_font(bytes) > 0;
+    let added = FontDb::global().add_served_font(bytes) > 0;
     if !added {
         log::warn!("web font {name}: not a font, or already loaded");
     }

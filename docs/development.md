@@ -334,7 +334,8 @@ the loaded fonts.
   fails. The interface font stack fetches its faces again later, as the app does with the `demand` faces
   of documents, and both continue from the bytes that arrived. The document font database does without a
   `startup`, `background` or `background+interface` face until the page loads again. The app checks each
-  complete file against its SHA-256.
+  complete file against its SHA-256. It adds a fetched face beside a loaded font of the same family, style
+  and version when that font lacks some of its characters (`FontDb::add_served_font`).
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.

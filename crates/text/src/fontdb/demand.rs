@@ -371,6 +371,31 @@ mod tests {
         }
     }
 
+    /// The loaded font of this family is a subset of the served one, with its names and its version.
+    #[test]
+    fn a_served_font_joins_a_loaded_subset_of_it() {
+        let db = serving("字");
+        assert_eq!(db.add_font(font(CHINESE, "汉")), 1);
+        let is_drawn = |family: &str| {
+            let style = CharStyle { font_family: family.into(), ..CharStyle::default() };
+            let glyphs = crate::layout(&db, &TextObject::point(kurbo::Point::ZERO, "语", style)).glyphs;
+            !glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.gid != 0)
+        };
+        for family in [LOADED, CHINESE] {
+            assert!(!is_drawn(family), "no loaded font has the character of the type set in {family}");
+        }
+        assert_eq!(asked(&db), [CHINESE]);
+
+        assert_eq!(db.add_font(font(CHINESE, "字汉语")), 0, "a font that the user adds is known by its names and its version");
+        assert_eq!(db.add_served_font(font(CHINESE, "字汉语")), 1);
+        for family in [LOADED, CHINESE] {
+            assert!(is_drawn(family), "type set in {family}");
+        }
+        for characters in ["字汉语", "汉语"] {
+            assert_eq!(db.add_served_font(font(CHINESE, characters)), 0, "a loaded font has {characters}");
+        }
+    }
+
     /// The loaded font has every character of the type.
     #[test]
     fn type_set_in_a_served_family_asks_for_it() {
