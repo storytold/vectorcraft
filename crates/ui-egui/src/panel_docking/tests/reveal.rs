@@ -104,9 +104,128 @@ fn a_command_shows_its_floating_panel_over_an_open_flyout() {
     }
 }
 
+/// Where the last frame drew the open flyout.
+fn flyout_rect(h: &Harness) -> Rect {
+    let popups = craft::ui::runtime::overlay::open_popups(&h.ctx);
+    popups.iter().find(|(layer, _, _)| panel_layers(&h.app).contains(layer)).expect("the flyout is drawn").2
+}
+
+/// Gives the window the width at which the flyout of Color reaches `over` points past the inner edge of the column that
+/// holds `panel`, across the canvas, and returns a point 5 points inside that edge at the height of the flyout. The flyout
+/// is closed then.
+fn narrow_window(h: &mut Harness, panel: &str, over: f32) -> Pos2 {
+    open_flyout(h, "color");
+    let flyout = flyout_rect(h);
+    let column = column_rect(&h.app, panel).expect("the column is drawn");
+    let gap = (flyout.left() - column.right()).max(column.left() - flyout.right());
+    assert!(gap > 100.0, "the canvas of the wide window keeps {panel} and the flyout apart");
+    h.app.ui.open_panel = None;
+    h.screen.max.x -= gap + over;
+    h.frames(3);
+    let column = column_rect(&h.app, panel).expect("the column is drawn in the narrow window");
+    let edge = if column.center().x < h.canvas().center().x { column.right() - 5.0 } else { column.left() + 5.0 };
+    pos2(edge, flyout.center().y)
+}
+
+/// Whether an open flyout is on top at `point`.
+fn flyout_at(h: &Harness, point: Pos2) -> bool {
+    h.ctx.layer_id_at(point).is_some_and(|layer| panel_layers(&h.app).contains(&layer.id))
+}
+
+/// Draws frames without input for as long as the window asks for them, and at most 20.
+fn draw_while_asked(h: &mut Harness) {
+    for _ in 0..20 {
+        if !h.ctx.has_requested_repaint() {
+            break;
+        }
+        h.frame(vec![]);
+    }
+}
+
+/// In a window too narrow for both, a flyout that reaches over a panel docked on the other side of the canvas closes when a
+/// command shows that panel, and opens again from its icon. One that ends before the panel stays open. Both hold with the
+/// icons on either side.
+#[test]
+fn a_flyout_over_the_dock_across_a_narrow_canvas_closes() {
+    for (icons, panel, over, closes) in [
+        (DockEdge::End, "brushes", 40.0, true),
+        (DockEdge::End, "brushes", -10.0, false),
+        (DockEdge::Start, "properties", 40.0, true),
+        (DockEdge::Start, "properties", -10.0, false),
+    ] {
+        let mut h = Harness::new();
+        let at_start = if icons == DockEdge::Start { "color" } else { panel };
+        h.app.run("window.panel.dock", json!({"panel": at_start, "side": "Start"})).unwrap();
+        let ctx = h.ctx.clone();
+        apply(&mut h.app, Some(&ctx), vec![Action::set_iconic("color".to_owned(), true)]).unwrap();
+        h.frames(3);
+        let side = |panel: &str| column_of(&h.layout(), panel).and_then(|(slot, _)| slot).map(|(edge, _)| edge);
+        assert_eq!(side("color"), Some(icons), "the side of the icons");
+        assert!(side(panel).is_some_and(|edge| edge != icons), "{panel} is docked across the canvas");
+        let point = narrow_window(&mut h, panel, over);
+        open_flyout(&mut h, "color");
+        assert_eq!(flyout_at(&h, point), closes, "{panel} under the flyout at {over}");
+        reveal_panel(&mut h.app, panel).unwrap();
+        h.frames(10);
+        assert_eq!(h.app.ui.open_panel.as_deref(), (!closes).then_some("color"), "{panel} at {over}");
+        assert!(!flyout_at(&h, point), "{panel} is in view at {over}");
+        open_flyout(&mut h, "color");
+    }
+}
+
+/// The dock compares the flyout with the panel once it has drawn both, and asks for the frames that this takes: for a
+/// flyout that opened or got wider just before the command, a closed panel that comes back to its column and a panel that
+/// Tab hides. A flyout that a later command asks for stays open.
+#[test]
+fn a_flyout_across_the_canvas_closes_once_both_are_drawn() {
+    type Step = fn(&mut Harness);
+    let show_brushes: Step = |h| {
+        reveal_panel(&mut h.app, "brushes").unwrap();
+    };
+    let show_color: Step = |h| {
+        h.app.run("window.panel.activate", json!({"panel": "color"})).unwrap();
+    };
+    let close_brushes: Step = |h| {
+        h.app.run("window.panel.close", json!({"panel": "brushes"})).unwrap();
+        h.frames(3);
+        assert!(!h.layout().contains(&"brushes".to_owned()), "Brushes is closed");
+        open_flyout(h, "color");
+    };
+    let hide_panels: Step = |h| {
+        open_flyout(h, "color");
+        h.hide_panels(ChromeToggle::Panels);
+    };
+    let widen_color: Step = |h| {
+        open_flyout(h, "color");
+        let width = flyout_rect(h).width() + 60.0;
+        let ctx = h.ctx.clone();
+        apply(&mut h.app, Some(&ctx), vec![Action::resize_flyout_width("color".to_owned(), Some(width))]).unwrap();
+    };
+    let cases: [(&str, f32, [Step; 2], Option<&str>); 5] = [
+        ("a flyout not drawn yet", 40.0, [show_color, show_brushes], None),
+        ("a flyout not drawn at its new width yet", -10.0, [widen_color, show_brushes], None),
+        ("a closed panel", 40.0, [close_brushes, show_brushes], None),
+        ("hidden panels", 40.0, [hide_panels, show_brushes], None),
+        ("a flyout asked for last", 40.0, [show_brushes, show_color], Some("color")),
+    ];
+    for (case, over, steps, flyout) in cases {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": "brushes", "side": "Start"})).unwrap();
+        h.frames(3);
+        let point = narrow_window(&mut h, "brushes", over);
+        for step in steps {
+            step(&mut h);
+        }
+        draw_while_asked(&mut h);
+        assert!(panels_shown(&h.app), "{case}: the panels show");
+        assert_eq!(h.app.ui.open_panel.as_deref(), flyout, "{case}");
+        assert_eq!(flyout_at(&h, point), flyout.is_some(), "{case}: what lies over Brushes");
+    }
+}
+
 /// A flyout opens towards the canvas, over the columns on that side of its icons. It closes for a panel in such a column. It
-/// stays open for one between the icons and the window edge and for one docked on the other side of the canvas, however far
-/// in.
+/// stays open for one between the icons and the window edge. In a window with room for both, it also stays open for one
+/// docked on the other side of the canvas, however far in.
 #[test]
 fn the_flyout_closes_for_a_docked_panel_under_it() {
     let mut h = Harness::new();

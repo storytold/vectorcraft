@@ -23,7 +23,7 @@ use craft::behavior::placement::Placement;
 use craft::behavior::{Axis, DockSide, IconId};
 use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
-use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Show as _, SizeLimits, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Pad, PlainData, Props as _, Revision, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
     DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
     HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
@@ -87,10 +87,15 @@ pub(crate) struct Runtime {
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
     /// change to the layout applies ([`reveal_now`]).
     reveal: Option<String>,
+    /// A docked panel that a command showed while a flyout was open, until the dock has drawn both
+    /// ([`close_flyout_over_panel`]).
+    beside_flyout: Option<BesideFlyout>,
     /// The panel the user last clicked or pressed in (a tab, a panel body, a drop).
     focused: Option<String>,
     /// Where each dock column was placed last pass, named by a panel of its first group.
     columns: Vec<(String, egui::Rect)>,
+    /// The revision of the workspace that the last pass drew.
+    drawn: Option<Revision>,
     /// The OS windows the floating windows showed in last pass, each named by its first panel.
     windows: Vec<(String, egui::ViewportId)>,
     /// Whether the shell allowed floating windows last pass, and the screen mode it read.
@@ -132,6 +137,13 @@ pub(crate) struct Runtime {
     /// A [`MEASURED_FLOATS`] panel a command floated at its default height, until its window has been drawn and has grown
     /// where its content needs more.
     float_growth: Option<FloatGrowth>,
+}
+
+/// A docked panel that a command showed beside an open flyout.
+struct BesideFlyout {
+    panel: String,
+    /// The panel whose flyout was open.
+    flyout: String,
 }
 
 /// The panels whose new floating window grows once from its [`floating_size`] to the room their content asks for
@@ -684,8 +696,13 @@ pub(crate) fn column_of<'a>(layout: &'a Layout<String>, panel: &str) -> Option<(
 /// Where the dock last drew the docked column holding `panel`; none until the dock has drawn it, and while `panel`
 /// floats or is closed.
 pub(crate) fn column_rect(app: &VectorcraftApp, panel: &str) -> Option<egui::Rect> {
-    let (Some(_), column) = column_of(layout_of(&app.ui), panel)? else { return None };
-    app.dock_rt.columns.iter().find(|(first, _)| column.panels().any(|p| p == first)).map(|(_, rect)| *rect)
+    column_rect_in(layout_of(&app.ui), &app.dock_rt.columns, panel)
+}
+
+/// Where `columns`, the dock columns as a pass placed them, has the docked column of `layout` that holds `panel`.
+fn column_rect_in(layout: &Layout<String>, columns: &[(String, egui::Rect)], panel: &str) -> Option<egui::Rect> {
+    let (Some(_), column) = column_of(layout, panel)? else { return None };
+    columns.iter().find(|(first, _)| column.panels().any(|p| p == first)).map(|(_, rect)| *rect)
 }
 
 /// The top left a new floating window of `panel` takes beside the docked column holding `beside`: level with the
@@ -1342,7 +1359,7 @@ pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String>
 
 /// Brings `panel` into view for a command that opens it to work in (Edit › Color Settings…, a tool's options). The panel
 /// shows as `window.panel` shows it, and a group minimized to its title bar opens. One that can be seen already
-/// ([`visible`]) stays open: an open flyout that can lie over it closes ([`flyout_covers`]), and a floating panel comes in
+/// ([`visible`]) stays open: an open flyout that lies over it closes ([`reveal_now`]), and a floating panel comes in
 /// front of the others. A flyout keeps the name of the icon that opened it after another of its tabs is clicked, so a
 /// panel whose flyout is open with another tab in front comes to the front of it. In Presentation Mode the panel comes to
 /// the front of its group and shows when the mode ends.
@@ -1363,9 +1380,9 @@ pub(crate) fn reveal_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Valu
     Ok(shown)
 }
 
-/// Whether the open flyout can lie over `panel`, which is not in it. A flyout opens from its icon column towards the
-/// canvas, over the floating panels and over the dock columns further in on its side. In a narrow window it can also reach
-/// the dock on the other side of the canvas, which this does not tell.
+/// Whether the layout alone tells that the open flyout can lie over `panel`, which is not in it. A flyout opens from its
+/// icon column towards the canvas, over the floating panels and over the dock columns further in on its side. In a narrow
+/// window it can also reach the dock on the other side of the canvas, which [`close_flyout_over_panel`] finds out.
 fn flyout_covers(app: &VectorcraftApp, panel: &str) -> bool {
     let layout = layout_of(&app.ui);
     let slot = |panel: &str| column_of(layout, panel).and_then(|(slot, _)| slot);
@@ -1373,6 +1390,35 @@ fn flyout_covers(app: &VectorcraftApp, panel: &str) -> bool {
         (_, None) => true,
         (Some((edge, icons)), Some((side, column))) => edge == side && column > icons,
         (None, Some(_)) => false,
+    }
+}
+
+/// Closes the open flyout when it lies over the column of the docked panel that a command showed last
+/// ([`BesideFlyout`]), as it does in a window too narrow for both. `columns` is where this pass placed the dock columns.
+/// `settled` tells that this pass drew the same workspace as the last one, with the columns in the same places and the
+/// panels in the same layers, so the place the last pass gave the flyout still holds. The answer waits for such a pass, and while the panel or the flyout is hidden. A panel
+/// that is docked no more and a flyout that closed end the wait.
+fn close_flyout_over_panel(app: &mut VectorcraftApp, ctx: &egui::Context, columns: &[(String, egui::Rect)], settled: bool) {
+    let Some(shown) = app.dock_rt.beside_flyout.take() else { return };
+    let layout = layout_of(&app.ui);
+    let docked = column_of(layout, &shown.panel).is_some_and(|(slot, _)| slot.is_some());
+    if !docked || app.ui.open_panel.as_ref() != Some(&shown.flyout) {
+        return;
+    }
+    let column = column_rect_in(layout, columns, &shown.panel);
+    if column.is_some() && !settled {
+        ctx.request_repaint();
+    }
+    let popups = craft::ui::runtime::overlay::open_popups(ctx);
+    let flyout = popups.iter().find(|(layer, _, _)| app.dock_rt.panel_layers.contains(layer)).map(|(_, _, rect)| *rect);
+    match (column, flyout) {
+        (Some(column), Some(flyout)) if settled => {
+            if column.intersect(flyout).is_positive() {
+                app.ui.open_panel = None;
+                ctx.request_repaint();
+            }
+        }
+        _ => app.dock_rt.beside_flyout = Some(shown),
     }
 }
 
@@ -2027,12 +2073,15 @@ pub(crate) fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal
 }
 
 /// Brings `panel` into view when the layout holds it: the panels show when Tab or Shift+Tab hides its place
-/// ([`show_panels_for`]), and its flyout opens or its floating window comes forward.
+/// ([`show_panels_for`]), and its flyout opens or its floating window comes forward. An open flyout that can lie over it
+/// closes, at once where the layout tells ([`flyout_covers`]) and otherwise once the dock has drawn both
+/// ([`close_flyout_over_panel`]).
 fn reveal_now(app: &mut VectorcraftApp, panel: String) {
     if !layout_of(&app.ui).contains(&panel) {
         return;
     }
     app.dock_rt.reveal = None;
+    app.dock_rt.beside_flyout = None;
     show_panels_for(app, &panel);
     if layout_of(&app.ui).opens_in_flyout(&panel) {
         app.ui.open_panel = Some(panel);
@@ -2042,6 +2091,7 @@ fn reveal_now(app: &mut VectorcraftApp, panel: String) {
         if flyout_covers(app, &panel) {
             app.ui.open_panel = None;
         }
+        app.dock_rt.beside_flyout = app.ui.open_panel.clone().map(|flyout| BesideFlyout { panel: panel.clone(), flyout });
         app.dock_rt.raise = Some(panel);
     }
     // The next pass draws the flyout and raises the window.
@@ -2709,7 +2759,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
     app.dock_rt.kept_panels = kept_panels;
-    app.dock_rt.panel_layers = std::mem::take(&mut app.dock_rt.drawing_layers);
+    let layers = std::mem::take(&mut app.dock_rt.drawing_layers);
+    let same_workspace = app.dock_rt.drawn.replace(revision) == Some(revision);
+    let settled = same_workspace && app.dock_rt.columns == output.columns && app.dock_rt.panel_layers == layers;
+    app.dock_rt.panel_layers = layers;
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
     // native placement reports, so a pass whose edits are dropped leaves its reports for the next
@@ -2749,6 +2802,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         }
         app.ui.open_panel = flyout;
     }
+    // Before the changes that the pass's commands asked for, which the next pass draws.
+    close_flyout_over_panel(app, &ctx, &output.columns, settled);
     if output.error.is_some() {
         Arc::make_mut(&mut app.ui.dock_workspace).replace(default_workspace(&[]));
         app.status("Invalid panel layout; restored the default dock");

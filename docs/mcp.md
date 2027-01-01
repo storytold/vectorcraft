@@ -5824,7 +5824,8 @@ Control bar stay as they are.
 The commands that open a panel to work in, such as `ui.retype`, `edit.colorSettings {}` and `window.learn {show: true}`,
 bring the panel into view and never hide it. A panel that shows already stays open: an open flyout closes when the panel
 floats or is docked between the flyout's icons and the canvas, a floating panel comes in front of the others, and a
-group minimized to its title bar opens. While Tab or Shift+Tab hides the panels, these commands show them again, also
+group minimized to its title bar opens. In a narrow window, a flyout that reaches over the docked panel from the other
+side of the canvas closes too, once the window has drawn both; `ui.docking`'s `flyout` names it until then. While Tab or Shift+Tab hides the panels, these commands show them again, also
 when a click in the Control bar or a double-click on a tool runs them. A control of a panel at a window edge, as
 described below, can leave the other panels hidden when the panel it opens is docked at that edge too.
 

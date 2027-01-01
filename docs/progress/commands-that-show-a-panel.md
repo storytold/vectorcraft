@@ -1,9 +1,11 @@
 - A command that opens a panel to work in, such as `ui.retype`, `edit.colorSettings {}` or `window.learn {show: true}`,
   brings the panel into view also when it is open already. An open flyout that can lie over the panel closes: one over a
-  floating panel, or one over a docked column between its icons and the canvas. A floating panel comes in front of the
-  others, and a group minimized to its title bar opens. Tests:
-  `a_command_shows_its_floating_panel_over_an_open_flyout`, `the_flyout_closes_for_a_docked_panel_under_it` and
-  `a_command_opens_the_minimized_group_of_its_panel` in `crates/ui-egui/src/panel_docking/tests/reveal.rs`.
+  floating panel, or one over a docked column between its icons and the canvas. In a narrow window, one that reaches over
+  a panel docked on the other side of the canvas closes too. A floating panel comes in front of the others, and a group
+  minimized to its title bar opens. Tests: `a_command_shows_its_floating_panel_over_an_open_flyout`,
+  `the_flyout_closes_for_a_docked_panel_under_it`, `a_flyout_over_the_dock_across_a_narrow_canvas_closes`,
+  `a_flyout_across_the_canvas_closes_once_both_are_drawn` and `a_command_opens_the_minimized_group_of_its_panel` in
+  `crates/ui-egui/src/panel_docking/tests/reveal.rs`.
 - While Tab or Shift+Tab hides the panels, a double-click on a tool whose options are in a panel, and a link of the
   Control bar that opens a panel, show the panels again with that panel in view, and the first of the tool's options
   takes the keyboard. Focus Selection Properties (`window.focusSelectionProperties`) gives the Rotate field the keyboard
