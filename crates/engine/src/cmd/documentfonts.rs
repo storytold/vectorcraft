@@ -1017,7 +1017,7 @@ mod tests {
         std::fs::remove_file(&fonts).unwrap();
         std::fs::rename(dir.join("kept"), &fonts).unwrap();
 
-        assert!(confine(Some(&swapped.roots), || crate::file_access::check_read(&swapped.path)).is_ok());
+        assert_eq!(confine(Some(&swapped.roots), || crate::file_access::check_read(&swapped.path)), Ok(()));
         assert!(!confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
         assert!(fontfiles::may_copy(&face));
         let inside = swapped.search.faces_of(&swapped.path, &[0], &mut 0).unwrap();

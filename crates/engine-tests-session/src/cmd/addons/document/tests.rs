@@ -232,7 +232,7 @@ fn a_file_held_by_a_script_for_writing_takes_a_name() {
         also: None,
     };
     let next = with_script_gate(gate, || {
-        assert!(check_write_unguarded(folder).is_ok());
+        assert_eq!(check_write_unguarded(folder), Ok(()));
         assert!(check_write_unguarded(&first).is_err());
         stamp(&mut s, p).unwrap()
     });

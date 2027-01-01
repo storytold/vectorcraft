@@ -1926,7 +1926,7 @@ mod tests {
         std::fs::remove_dir(out.join("x")).unwrap();
         std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
         let roots = AutomationRoots::new(&[], &[root.as_path()]).unwrap();
-        assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real)).is_ok(), "looked up, it passes");
+        assert_eq!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real)), Ok(()), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
         let _ = std::fs::remove_dir_all(base);
