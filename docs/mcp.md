@@ -17478,8 +17478,8 @@ long for the list ends in an ellipsis, and the row's tooltip shows it whole.
 The Control bar's Profile drop-down shows only the selected profile's picture and names it in the tooltip, while the
 Stroke and Properties panels show the name on the drop-down itself.
 While the selected strokes have different profiles, the drop-down reads Mixed in all three places, no row is picked, and
-Add to Profiles and Delete Profile are off. The Stroke panel's Flip buttons are on while any selected stroke has a
-profile.
+Add to Profiles and Delete Profile are disabled. The Stroke panel's Flip buttons are enabled while any selected stroke
+has a profile.
 When a document opens while the Profile list is open and was browsed with no document open, or stayed open as the
 last document closed during a preview, the list closes and the new document's stroke defaults stay as they were.
 
@@ -17499,7 +17499,7 @@ none): arrows (`Arrow`, `NotchedArrow`, `LineArrow`, `Barbed`, `Concave`, `Doubl
 is the stroke weight scaled by `arrowScale`, at least 0.25 pt. `stroke.setAdvanced {arrowScale: [start, end]}` sets
 the scales in percent, and with `null` for an end each stroke keeps its own there; the Stroke panel shows a Scale field
 blank while the selected strokes differ in it. An arrowhead menu of the panel reads Mixed while the selected strokes
-have different heads at its end, and no Align button is on while they differ in the alignment.
+have different heads at its end, and neither Align button is highlighted while they differ in the alignment.
 `LineArrow` has two arms of the head's weight (the
 line's weight at 100 % for lines of 0.25 pt or more) at right angles and spreads twice as wide. `NotchedArrow` is
 slender (2.4 weights across at its barbs), its sides bend in halfway back, and it has a V-shaped notch in its back.
@@ -20233,7 +20233,7 @@ Properties section, such as Sides, Radius, Ratio, Pie Start Angle and Line Lengt
 shapes of that kind differ in it. A number typed there, or a scrub, is one undo step for all of them, and clearing the
 field gives each shape its own number back. A Corner Radius field gives the radii back when it is left blank. A Corner
 drop-down there reads Mixed while the corners that it sets have different kinds, and a kind picked in it goes to all of
-them. Make Sides Equal is on while any selected polygon has sides of different lengths.
+them. Make Sides Equal is enabled while any selected polygon has sides of different lengths.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLiveShape","params":{"rectangleAngle":30}}}
@@ -34077,8 +34077,8 @@ While an envelope or its content is anywhere in the selection, the Control bar s
 the style, orientation, bend and distortions of the selected warps (or the rows and columns of the selected meshes),
 Reset (an unbent warp, a flat mesh) and Envelope Options. A setting in which the selected warps or meshes differ is
 mixed, or blank in a number field, and a value set there goes to each of them. Rows and Columns show only while every
-selected envelope is a mesh. Edit Envelope and Edit Contents are both off while the contents of only some selected
-envelopes are edited.
+selected envelope is a mesh. Neither Edit Envelope nor Edit Contents is highlighted while the contents of only some
+selected envelopes are edited.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}
