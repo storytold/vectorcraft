@@ -551,12 +551,25 @@ fn type_of_two_runs(id: u64, second: Color) -> Node {
 fn expand_keeps_type_whose_outlines_would_change_the_faces() {
     let is_type = |s: &Session| s.doc().unwrap().doc.node(NodeId(100)).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
     let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
-    let mut s = in_3d_group(type_of_two_runs(100, blue), "threeD.rotate");
-    stays_for_the_faces(&mut s, "object.expand", json!({}), "two colors");
-    assert!(is_type(&s));
+    let red_with_blue_spaces = |underline: bool| {
+        let mut n = type_of_two_runs(100, blue);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[1].text = "  ".into();
+        t.runs[1].style.underline = underline;
+        n
+    };
+    for (what, n) in [("two colors", type_of_two_runs(100, blue)), ("a line under spaces in another color", red_with_blue_spaces(true))] {
+        let mut s = in_3d_group(n, "threeD.rotate");
+        stays_for_the_faces(&mut s, "object.expand", json!({}), what);
+        assert!(is_type(&s), "{what}");
+    }
 
     let plain = Node::group(NodeId(200), vec![Arc::new(type_of_two_runs(100, blue))]);
-    for (what, mut s) in [("one color", in_3d_group(type_of_two_runs(100, red), "threeD.rotate")), ("a plain group", holding(vec![plain], &[100]))] {
+    for (what, mut s) in [
+        ("one color", in_3d_group(type_of_two_runs(100, red), "threeD.rotate")),
+        ("spaces without a line in another color", in_3d_group(red_with_blue_spaces(false), "threeD.rotate")),
+        ("a plain group", holding(vec![plain], &[100])),
+    ] {
         run(&mut s, "object.expand", json!({}));
         assert!(!is_type(&s), "{what}: the type becomes outlines");
     }
@@ -951,7 +964,15 @@ fn expand_info_leaves_out_what_3d_faces_keep() {
     let outlined = type_with(Paint::solid(Color::BLACK), red);
     let mut own = type_with(Paint::None, Paint::None);
     own.appearance = graded.appearance.clone();
+    // The line under these spaces has the stroke of the characters.
+    let mut line_alone = outlined.clone();
+    let NodeKind::Text(t) = &mut line_alone.kind else { panic!("type") };
+    for run in &mut t.runs {
+        (run.text, run.style.underline) = ("  ".into(), true);
+    }
     let cases = [
+        ("underlined spaces with a stroke", line_alone.clone(), "threeD.extrude", [true, false, false, false]),
+        ("underlined spaces with a stroke, turned", line_alone, "threeD.rotate", [true, false, true, false]),
         ("type with a stroke", outlined.clone(), "threeD.extrude", [true, false, false, false]),
         ("type with a stroke, turned", outlined.clone(), "threeD.rotate", [true, false, true, false]),
         ("type with a stroke, revolved", outlined, "threeD.revolve", [true, false, false, false]),
