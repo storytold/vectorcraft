@@ -1,6 +1,7 @@
 //! `paint.editGradient` with `stop` on two gradients that differ: which of their stops go together with `matching`, and the
 //! stops that an edit adds, copies, removes and recolors in each.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
@@ -592,6 +593,11 @@ fn an_action_refuses_the_fields_it_does_not_take() {
         (json!({"index": 0, "recolor": "invert", "color": "#ff0000"}), "`stop.recolor` cannot be combined with color"),
         (json!({"index": 0, "color": "#ff0000", "matching": 1}), "`stop.matching` must be a bool"),
         (json!({"index": 0, "color": "#ff0000", "skipFreeform": "yes"}), "`stop.skipFreeform` must be a bool"),
+        (json!({"index": 0, "color": "#ff0000", "recolorFreeform": 1}), "`stop.recolorFreeform` must be a bool"),
+        (
+            json!({"index": 0, "color": "#ff0000", "skipFreeform": true, "recolorFreeform": true}),
+            "`stop.recolorFreeform` cannot be combined with skipFreeform",
+        ),
     ] {
         let got = two.s.execute("paint.editGradient", &json!({"stroke": false, "stop": stop})).unwrap_err().to_string();
         assert!(got.contains(error), "{stop}: {got}");
@@ -634,6 +640,30 @@ fn an_action_leaves_out_freeform_art_only_with_skip_freeform() {
 fn points_of(paint: &Paint) -> &[FreeformPoint] {
     let Paint::Gradient(g) = paint else { panic!("not a gradient: {paint:?}") };
     &g.freeform.as_ref().unwrap().points
+}
+
+/// The place and the color of each point of a freeform gradient.
+fn colored_points(paint: &Paint) -> Vec<(Point, String)> {
+    points_of(paint).iter().map(|point| (point.at, point.color.to_hex())).collect()
+}
+
+/// With `recolorFreeform`, an action edits the stops of freeform art too: each point takes the color of the stop at its index
+/// and stays in its place.
+#[test]
+fn an_action_edits_the_stops_of_freeform_art_with_recolor_freeform() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    two.select(Some(1));
+    two.edit(json!({"kind": "freeform"}));
+    two.select(None);
+    let (before, steps) = (colored_points(&two.gradients(true)[0]), two.steps().0);
+    two.edit_stop(json!({"action": "swapColors", "index": 0, "with": 1, "recolorFreeform": true}));
+    let mut want = before.clone();
+    (want[0].1, want[1].1) = (before[1].1.clone(), before[0].1.clone());
+    assert_ne!(want, before, "the two points have different colors");
+    assert_eq!(colored_points(&two.gradients(true)[0]), want, "the freeform gradient");
+    let swapped = ramp([("#808080", 0.0), ("#ffffff", 40.0), ("#404040", 60.0), ("#000000", 100.0)]);
+    assert_eq!(two.ramps(), [swapped], "the linear gradient");
+    assert_eq!(two.steps().0, steps + 1, "one step for both");
 }
 
 /// An edit of a freeform point is refused when a solid color is selected with the freeform gradients. With `skipMissing`
@@ -794,6 +824,44 @@ fn a_color_sampled_for_a_stop_goes_to_the_stops_that_go_together() {
         let mut two = Two::with_a_passed_stop(place);
         run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 2, "stroke": place == Place::Strokes}));
         assert_eq!(two.stops_of("#aa0000"), [[2], [1]], "{place:?}");
+    }
+}
+
+/// A color sampled into a stop of a freeform gradient changes one point of it. Another freeform gradient changes at the point
+/// with the same index, and a linear one at the stop with that index. A solid color stays as it is.
+#[test]
+fn a_color_sampled_into_a_freeform_stop_changes_one_stop_of_each_gradient() {
+    let even = |hex: &str| ramp([(hex, 0.0), (hex, 100.0)]);
+    let recolored = |paint: &Paint| {
+        let mut points = colored_points(paint);
+        points[1].1 = "#aa0000".to_owned();
+        points
+    };
+    for place in PLACES {
+        let stroke = place == Place::Strokes;
+        for second in [Some(GradientKind::Linear), Some(GradientKind::Freeform), None] {
+            let what = format!("{place:?}, the other paint: {second:?}");
+            let mut two = Two::new(place, [even("#808080"), even("#336699")]);
+            if second.is_none() {
+                two.select(Some(1));
+                run(&mut two.s, if stroke { "paint.setStroke" } else { "paint.setFill" }, json!({"color": "#123456"}));
+            }
+            two.select(if second == Some(GradientKind::Freeform) { None } else { Some(0) });
+            two.edit(json!({"kind": "freeform"}));
+            two.select(None);
+            let paints = |two: &Two| (two.paints(two.ids[0]).remove(0), two.paints(two.ids[two.ids.len() - 1]).pop().unwrap());
+            let ((source, other), steps) = (paints(&two), two.steps().0);
+
+            run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 1, "stroke": stroke}));
+            let (source_after, other_after) = paints(&two);
+            assert_eq!(colored_points(&source_after), recolored(&source), "{what}");
+            match second {
+                Some(GradientKind::Freeform) => assert_eq!(colored_points(&other_after), recolored(&other), "{what}"),
+                Some(_) => assert_eq!(ramp_of(&other_after), ramp([("#336699", 0.0), ("#aa0000", 100.0)]), "{what}"),
+                None => assert_eq!(other_after, other, "{what}"),
+            }
+            assert_eq!(two.steps().0, steps + 1, "{what}: one step");
+        }
     }
 }
 

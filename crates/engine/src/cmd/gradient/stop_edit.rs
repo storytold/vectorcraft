@@ -80,7 +80,7 @@ impl StopAction {
 }
 
 /// The fields that every `stop` edit takes. [`super::resolve_link`] gives the last one.
-const SHARED: [&str; 4] = ["action", "matching", "skipFreeform", TINT_SOURCE];
+const SHARED: [&str; 5] = ["action", "matching", "skipFreeform", "recolorFreeform", TINT_SOURCE];
 
 /// Whether the edit `stop` gives another gradient each time it runs on its own result.
 pub(super) fn builds_on_itself(stop: &Value) -> bool {
@@ -110,6 +110,8 @@ pub(super) struct StopEdit<'a> {
     /// The stop that `index` exchanges colors with.
     with: usize,
     pub(super) skip_freeform: bool,
+    /// Whether the points of freeform art take the colors along its edited stops.
+    pub(super) recolor_freeform: bool,
     color: Option<Color>,
     swatch: Option<&'a str>,
     /// A percentage.
@@ -182,8 +184,12 @@ impl<'a> StopEdit<'a> {
         };
         switch("matching")?;
         let skip_freeform = switch("skipFreeform")?;
+        let recolor_freeform = switch("recolorFreeform")?;
+        if skip_freeform && recolor_freeform {
+            return Err("`stop.recolorFreeform` cannot be combined with skipFreeform".into());
+        }
         let (opacity, offset) = (opacity.map(|o| o as f32), offset.map(|o| o as f32));
-        Ok(Self { stop, action, index, with, skip_freeform, color, swatch, tint, mode, recolor, opacity, offset, midpoint })
+        Ok(Self { stop, action, index, with, skip_freeform, recolor_freeform, color, swatch, tint, mode, recolor, opacity, offset, midpoint })
     }
 
     /// The stops of `g` after the edit. Without the stop that the edit names, and when one of two stops is to be removed,

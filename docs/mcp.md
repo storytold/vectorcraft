@@ -5270,7 +5270,8 @@ label shows when the graph keeps none for that kind. When the selected character
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
 that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
 `stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
-as they are and edits the others. Characters without that point make the point edit an error, and nothing changes.
+as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. Characters without that
+point make the point edit an error, and nothing changes.
 When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
@@ -16810,7 +16811,11 @@ interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of 
 `paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
 The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
-the source if it isn't. With `countIn`, `stop` counts in the gradient that `countIn` names, as in
+the source if it isn't. In each other targeted gradient, the sample recolors the stop that goes with the source's stop,
+as a `stop` edit of `paint.editGradient` with `matching` does. Solid paints stay as they are, and so does freeform art
+when the source is another kind of gradient. When the source is a freeform gradient, the sample recolors the stop with
+the same index in each targeted gradient, and the points of freeform art take the colors along their stops.
+With `countIn`, `stop` counts in the gradient that `countIn` names, as in
 `paint.editGradient`, and a stop that this gradient does not have is an error. A sample into objects without a gradient
 whose stops can be edited is an error too. The art of a graph design in a series is such an object. A recorded sample
 that changes several gradients keeps `countIn`.
@@ -17337,7 +17342,9 @@ no paint, it leaves the drawing defaults and remembered paint unchanged. Use `de
 clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
-freeform art. A freeform default recolors its points along the edited stops.
+freeform art. With `"recolorFreeform": true` inside `stop`, the edit changes the stops of freeform art too. They stand
+for its points in order, and the points take the colors along the edited stops. `skipFreeform` and `recolorFreeform`
+cannot both be true. A freeform default always recolors its points along the edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
