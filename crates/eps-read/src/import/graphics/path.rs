@@ -340,7 +340,7 @@ impl Interp<'_> {
         let (mask, seen) = mask.unzip();
         let shown = Shown::Fill(seen.as_ref().unwrap_or(&area), FillRule::NonZero);
         if let Some((sh, m)) = self.g.mesh.clone() {
-            let Some((node, mode)) = self.mesh_art(&sh, m, Some(shown.bounds()))? else { return Ok(()) };
+            let Some((node, mode)) = self.mesh_art(&sh, m, Some(shown))? else { return Ok(()) };
             let clips = self.g.clips.clone();
             // The opacity mask hides what lies past the image.
             if mask.is_none() {

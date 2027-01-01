@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::{ColorMode, Node, NodeId, NodeKind};
@@ -123,9 +123,9 @@ impl Interp<'_> {
     }
 
     /// The object [`Self::mesh_fill`] adds and the color mode its colors are in ([`Space::mode`]);
-    /// `None` when the shading has no mesh to draw. `mask_area`: the bounds of what shows through the
-    /// image mask it paints.
-    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine, mask_area: Option<Rect>) -> Res<Option<(Node, Option<ColorMode>)>> {
+    /// `None` when the shading has no mesh to draw. `mask`: where the image mask it paints, if any,
+    /// shows it.
+    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine, mask: Option<Shown<'_>>) -> Res<Option<(Node, Option<ColorMode>)>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
@@ -133,11 +133,11 @@ impl Interp<'_> {
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
             // How far it reaches isn't known: all of what it is seen through counts.
-            self.note_art(Shown::Within(mask_area.unwrap_or(self.out.frame)))?;
+            self.note_art(mask.unwrap_or(Shown::Within(self.out.frame)))?;
             self.out.warn(TOO_MANY_PATCHES);
             return Ok(None);
         };
-        self.note_meshes(&meshes, mask_area)?;
+        self.note_meshes(&meshes, mask)?;
         let mut nodes: Vec<Node> = meshes.into_iter().map(|g| Node::new(NodeId(0), NodeKind::Mesh(g))).collect();
         let node = match nodes.len() {
             0 => return Ok(None),

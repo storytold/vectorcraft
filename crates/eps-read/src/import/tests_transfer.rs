@@ -284,6 +284,44 @@ fn a_shading_is_the_first_art_only_where_it_paints_what_shows() {
     }
 }
 
+/// A mesh in an image mask is art only where the mask paints. The bounds of a mask that stands on a corner hold more.
+#[test]
+fn a_mesh_in_a_turned_mask_is_the_first_art_only_where_the_mask_paints() {
+    // One covers the whole mask, one reaches too far to be measured, and one has too many triangles to be read.
+    for mesh in [&*triangle(["0 0", "200 0", "0 200"]), &*triangle(["0 0", "1e172 1e172", "2e172 3e172"]), LARGE_MESH] {
+        // All of the mask paints, or its left half. Both squares lie in the bounds of either.
+        for bits in ["ff", "f0"] {
+            for (square, want) in [("15 0 8 8", INVERTED), ("36 4 8 8", SAMPLES)] {
+                let turned = "40 0 translate 45 rotate 40 40 scale";
+                let art = format!("{square} rectclip {} {turned} 8 1 true [8 0 0 1 0 0] <{bits}> imagemask", pattern(mesh));
+                let r = read(&format!("{{1 exch sub}} settransfer gsave {art} grestore {}", gray_image(DATA)));
+                assert_eq!(grays(&r), want, "{art}: {:?}", r.warnings);
+            }
+        }
+    }
+}
+
+/// A fill and a clip close an open path with a straight line, which bounds what they paint or show as the lines of
+/// the path do.
+#[test]
+fn an_open_path_paints_and_clips_up_to_the_line_that_closes_it() {
+    // The upper right and the upper left half of a square, each open along its diagonal.
+    let right = "0 60 moveto 60 60 lineto 60 0 lineto";
+    let left = "0 0 moveto 0 60 lineto 60 60 lineto";
+    for (half, square, want) in [
+        // The diagonal alone goes through this square. Its center is beside the half.
+        (right, "20 20 16 16", SAMPLES),
+        // No line goes through these: one lies inside its half, and the other one beside it.
+        (right, "40 40 10 10", SAMPLES),
+        (left, "40 10 10 10", INVERTED),
+    ] {
+        for art in [format!("{square} rectclip {half} fill"), format!("{half} clip newpath {square} rectfill")] {
+            let r = read(&format!("{{1 exch sub}} settransfer gsave {art} grestore {}", gray_image(DATA)));
+            assert_eq!(grays(&r), want, "{art}: {:?}", r.warnings);
+        }
+    }
+}
+
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
 /// pixels alone, an image mask without a bit that paints, a gradient that ends before the art or outside the
 /// clip, a fill, a mesh or a clip without an area, a mesh without a finite point, a line without length that has

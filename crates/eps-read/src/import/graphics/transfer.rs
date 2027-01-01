@@ -11,7 +11,7 @@ use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_effects::preview::encloses_area;
 
-use super::paint::{Painted, Part, polygon};
+use super::paint::{Painted, Part, fill_reaches, polygon};
 use super::state::sane;
 use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Point, Rc, Rect, Res, Shape, Space, ps_err};
 
@@ -76,7 +76,7 @@ pub(crate) enum Shown<'a> {
 }
 
 impl Shown<'_> {
-    pub(super) fn bounds(self) -> Rect {
+    fn bounds(self) -> Rect {
         match self {
             Self::Within(bounds) => bounds,
             Self::Fill(path, _) => path.bounding_box(),
@@ -130,27 +130,27 @@ impl Interp<'_> {
 
     /// Note that an image is painted where it is `shown`, for [`Transfer::for_images`].
     pub(crate) fn note_image(&mut self, shown: Shown<'_>) -> Res {
-        self.note_painted(true, shown, |_, _| Ok(true))
+        self.note_painted(true, shown, None, |_, _| Ok(true))
     }
 
     /// Note that art other than an image is painted where it is `shown`.
     pub(crate) fn note_art(&mut self, shown: Shown<'_>) -> Res {
-        self.note_painted(false, shown, |_, _| Ok(true))
+        self.note_painted(false, shown, None, |_, _| Ok(true))
     }
 
     /// [`Self::note_art`] for art in a gradient: one that stops at an end paints only `painted`, and another one
     /// all of the art.
     pub(super) fn note_gradient(&mut self, shown: Shown<'_>, painted: Option<&Painted>) -> Res {
-        self.note_painted(false, shown, |it, area| {
+        self.note_painted(false, shown, None, |it, area| {
             let Some(painted) = painted else { return Ok(true) };
             it.spend(painted.work())?;
             Ok(painted.part_of(area) != Part::Nothing)
         })
     }
 
-    /// [`Self::note_art`] for `meshes`, which an image mask shows only within `mask`. They are art only where the
-    /// hull of the [`control_points`] of one of them shows: the bounds of them all hold more.
-    pub(crate) fn note_meshes(&mut self, meshes: &[GradientMesh], mask: Option<Rect>) -> Res {
+    /// [`Self::note_art`] for `meshes`, which the image mask they paint, if any, shows only where `mask` is. They are
+    /// art only where the hull of the [`control_points`] of one of them shows: the bounds of them all hold more.
+    pub(crate) fn note_meshes(&mut self, meshes: &[GradientMesh], mask: Option<Shown<'_>>) -> Res {
         if !self.awaits_first_art() {
             return Ok(());
         }
@@ -159,21 +159,20 @@ impl Interp<'_> {
         let patches: Vec<Vec<Point>> = meshes.iter().map(control_points).collect();
         let finite = patches.iter().flatten().filter(|p| p.is_finite());
         let Some(bounds) = finite.map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return Ok(()) };
-        let area = mask.map_or(bounds, |mask| bounds.intersect(mask));
+        let shown = mask.unwrap_or(Shown::Within(bounds));
         // Too far away to measure: where lengths overflow, a hull loses corners and cutting its edges may not end.
         if !sane(bounds) {
-            return self.note_art(Shown::Within(area));
+            return self.note_painted(false, shown, Some(bounds), |_, _| Ok(true));
         }
-        self.note_painted(false, Shown::Within(area), |it, shown| {
+        self.note_painted(false, shown, Some(bounds), |it, area| {
             for points in patches {
                 let corners = convex_hull(points);
                 // Points on one line have no area between them.
                 if corners.len() < 3 {
                     continue;
                 }
-                let hull = Painted::new(polygon(&corners), FillRule::NonZero, shown);
-                it.spend(hull.work())?;
-                if hull.part_of(shown) != Part::Nothing && it.covers_area(&hull.path, hull.rule)? {
+                let hull = polygon(&corners);
+                if it.fills_any_of(&hull, FillRule::NonZero, area)? && it.covers_area(&hull, FillRule::NonZero)? {
                     return Ok(true);
                 }
             }
@@ -188,14 +187,15 @@ impl Interp<'_> {
         }
     }
 
-    /// Note that an `image` or other art is painted where it is `shown`. Art that paints none of what the bounds of
-    /// the clips leave is not noted, and neither is art with a clip around it that shows none of that. `paints`
-    /// tells whether the art paints any of the part they leave.
-    fn note_painted(&mut self, image: bool, shown: Shown<'_>, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
+    /// Note that an `image` or other art is painted where it is `shown`, and only within `reach` when there is one.
+    /// Art that paints none of what the bounds of the clips leave is not noted, and neither is art with a clip around
+    /// it that shows none of that. `paints` tells whether the art paints any of the part they leave.
+    fn note_painted(&mut self, image: bool, shown: Shown<'_>, reach: Option<Rect>, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
         if !self.awaits_first_art() {
             return Ok(());
         }
-        let mut area = shown.bounds();
+        let bounds = shown.bounds();
+        let mut area = reach.map_or(bounds, |reach| bounds.intersect(reach));
         if area.is_zero_area() {
             return Ok(());
         }
@@ -223,14 +223,13 @@ impl Interp<'_> {
     }
 
     /// Does the fill of `path` by `rule` cover any of `area`? That of a path too far away to measure counts as one
-    /// that does.
+    /// that does. Each element of the path, and each piece of its outline that is looked at, counts as an operation.
     fn fills_any_of(&mut self, path: &BezPath, rule: FillRule, area: Rect) -> Res<bool> {
         if !sane(path.bounding_box()) {
             return Ok(true);
         }
-        let fill = Painted::new(path.clone(), rule, area);
-        self.spend(fill.work())?;
-        Ok(fill.part_of(area) != Part::Nothing)
+        self.spend_elements(path.elements().len())?;
+        fill_reaches(path, rule, area, || self.spend(1))
     }
 
     /// Does the fill of `path` by `rule` cover any area ([`encloses_area`])? That of a straight line covers none. A
