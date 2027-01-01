@@ -506,7 +506,8 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
             }
             owners.push(owner.id);
         }
-        roots_in_paint_order(d, &owners)
+        // A smart connector's label goes into the linked symbol with it.
+        crate::cmd::connector::with_labels_once(d, &roots_in_paint_order(d, &owners))
     };
     let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
     let st = s.doc()?;

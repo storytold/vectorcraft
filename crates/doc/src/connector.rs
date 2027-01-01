@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{Affine, BezPath, Homography, ParamCurve, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +69,34 @@ impl Binding {
         Some((found.at, found.direction))
     }
 
+    /// This binding after an edit of its object, `before` to `doc`: a place on the outline is counted along the
+    /// segments, so when the outline has another number of them (a corner was rounded, an anchor added or
+    /// deleted) the binding names the place on the new outline that is nearest to where it was. `turned` says
+    /// that the outline runs the other way now, which keeps the number of segments. Any other binding, and one
+    /// whose object has the path it had, is returned as it is.
+    pub fn on_edited_outline(self, before: &Document, doc: &Document, turned: bool) -> Self {
+        let Port::Outline { segment, t } = self.port else { return self };
+        let (Some(old), Some(new)) = (before.node(self.object), doc.node(self.object)) else { return self };
+        if std::ptr::eq(old, new) {
+            return self;
+        }
+        let (Some(old), Some(new)) = (old.path_data(), new.path_data()) else { return self };
+        let (old, new) = (old.to_bezpath(), new.to_bezpath());
+        if !turned && old.segments().count() == new.segments().count() {
+            return self;
+        }
+        let Some(was) = usize::try_from(segment).ok().and_then(|segment| old.segments().nth(segment)) else { return self };
+        let was = was.eval(if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 });
+        let nearest = new
+            .segments()
+            .enumerate()
+            .map(|(segment, piece)| (segment, piece.nearest(was, 1e-6)))
+            .min_by(|(_, a), (_, b)| a.distance_sq.total_cmp(&b.distance_sq));
+        let Some((segment, near)) = nearest else { return self };
+        let Ok(segment) = u32::try_from(segment) else { return self };
+        Self { port: Port::Outline { segment, t: near.t }, ..self }
+    }
+
     /// Follow an existing link to envelope source art even outside Edit Contents.
     pub fn resolve_existing(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
         let node = doc.node(self.object)?;
@@ -78,7 +107,8 @@ impl Binding {
     /// The position and outward direction of the port on `target`, the bound object in art that is not on
     /// the layers, in the coordinates of that art.
     pub fn resolve_on(self, target: &Node, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
-        PortFrame::of(target, symbols)?.resolve(self.port)
+        let found = PortFrame::of(target, symbols)?.attachment(target, self.port)?;
+        Some((found.at, found.direction))
     }
 
     /// Resolve the ports on one object, measuring its frame once.
@@ -191,6 +221,18 @@ impl PortFrame {
             bounds = Some(bounds.map_or_else(|| Rect::from_points(p, p), |r| r.union_pt(p)));
         }
         bounds
+    }
+
+    /// The places an end attached by `port` to `node`, the object this frame is of, can be at: one for a fixed port
+    /// and for a place on the outline, and for an automatic port each side that has a direction, or the center
+    /// when none has.
+    fn choices(self, node: &Node, port: Port) -> Vec<Attachment> {
+        if port != Port::Auto {
+            return self.attachment(node, port).into_iter().collect();
+        }
+        let sides: Vec<_> =
+            Port::SIDES.into_iter().filter_map(|port| self.attachment(node, port)).filter(|side| side.direction != Vec2::ZERO).collect();
+        if sides.is_empty() { self.attachment(node, Port::Center).into_iter().collect() } else { sides }
     }
 
     fn attachment(self, node: &Node, port: Port) -> Option<Attachment> {
@@ -589,19 +631,19 @@ pub fn attach(doc: &Document, symbols: &SymbolBoxes, ends: [(Option<Binding>, Po
     let choices = |(binding, _): (Option<Binding>, Point)| -> Vec<Attachment> {
         let Some(binding) = binding else { return Vec::new() };
         let Some(node) = doc.node(binding.object) else { return Vec::new() };
-        let Some(frame) = PortFrame::new(doc, node, symbols, existing) else { return Vec::new() };
-        if binding.port != Port::Auto {
-            return frame.attachment(node, binding.port).into_iter().collect();
-        }
-        let sides: Vec<_> =
-            Port::SIDES.into_iter().filter_map(|port| frame.attachment(node, port)).filter(|side| side.direction != Vec2::ZERO).collect();
-        if sides.is_empty() { frame.attachment(node, Port::Center).into_iter().collect() } else { sides }
+        PortFrame::new(doc, node, symbols, existing).map_or_else(Vec::new, |frame| frame.choices(node, binding.port))
     };
     let [first, second] = ends.map(choices);
+    cheapest([&first, &second], [ends[0].1, ends[1].1])
+}
+
+/// The pair of places, one of `first` and one of `second`, that gives the shortest route with the fewest corners
+/// ([`side_cost`]). An end with no place to choose from is free at its point of `at`, and gives `None`.
+fn cheapest([first, second]: [&[Attachment]; 2], at: [Point; 2]) -> [Option<Attachment>; 2] {
     let or_free = |found: &[Attachment], at: Point| if found.is_empty() { vec![Attachment::free(at)] } else { found.to_vec() };
     let mut best: Option<(f64, Attachment, Attachment)> = None;
-    for a in or_free(&first, ends[0].1) {
-        for b in or_free(&second, ends[1].1) {
+    for a in or_free(first, at[0]) {
+        for b in or_free(second, at[1]) {
             let cost = side_cost(a, b);
             if best.is_none_or(|(least, ..)| cost < least) {
                 best = Some((cost, a, b));
@@ -884,12 +926,14 @@ impl Document {
         let group_ports: HashMap<_, _> = held.values().flatten().filter_map(|target| group_port_frames(target, &boxes)).collect();
         let at = |binding: Binding, end: Option<Point>| {
             let end = end?;
-            let matches = |frame: PortFrame| frame.resolve(binding.port).is_some_and(|(port, _)| port.distance(end) < PLACED_ROUNDING);
+            // An automatic end is at one of the sides, whichever its other end made it take.
+            let matches =
+                |object: &Node, frame: PortFrame| frame.choices(object, binding.port).iter().any(|place| place.at.distance(end) < PLACED_ROUNDING);
             if let Some(frames) = group_ports.get(&binding.object) {
-                return frames.iter().find_map(|&(object, frame)| matches(frame).then_some(Binding { object, ..binding }));
+                return frames.iter().find_map(|&(object, frame)| matches(object, frame).then_some(Binding { object: object.id, ..binding }));
             }
             let target = held.get(&binding.object).copied().flatten().or_else(|| self.node(binding.object))?;
-            matches(PortFrame::of(target, &boxes)?).then_some(binding)
+            matches(target, PortFrame::of(target, &boxes)?).then_some(binding)
         };
         let mut kept = HashMap::new();
         for (n, mut connector) in wires {
@@ -904,7 +948,7 @@ impl Document {
 }
 
 /// Measures the port frames of a group's descendants in paint order, without those of clipping paths.
-fn group_port_frames(group: &Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(NodeId, PortFrame)>)> {
+fn group_port_frames<'a>(group: &'a Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(&'a Node, PortFrame)>)> {
     if !matches!(group.kind, NodeKind::Group { .. }) {
         return None;
     }
@@ -915,11 +959,11 @@ fn group_port_frames(group: &Node, boxes: &SymbolBoxes) -> Option<(NodeId, Vec<(
 
 /// Adds the port frames of the descendants of `n` to `frames`. A clipping path, with all in it, has no
 /// ports to attach to, also when it is a compound path or has no mark of its own ([`PortFrame::new`]).
-fn add_port_frames_inside(n: &Node, boxes: &SymbolBoxes, frames: &mut Vec<(NodeId, PortFrame)>) {
+fn add_port_frames_inside<'a>(n: &'a Node, boxes: &SymbolBoxes, frames: &mut Vec<(&'a Node, PortFrame)>) {
     let clip = n.clipping_path_index();
     for (i, child) in n.children().into_iter().flatten().enumerate() {
         if Some(i) != clip {
-            frames.extend(PortFrame::of(child, boxes).map(|frame| (child.id, frame)));
+            frames.extend(PortFrame::of(child, boxes).map(|frame| (&**child, frame)));
             add_port_frames_inside(child, boxes, frames);
         }
     }
@@ -1401,6 +1445,79 @@ mod tests {
         let connector = art.children().unwrap()[2].extras().connector.unwrap();
         assert_eq!(connector.start, Some(Binding { object: first_match, port: Port::Right }));
         assert_eq!((connector.end, connector.keep_copied_route), (None, true));
+    }
+
+    /// Art with a symbol instance on the left, a rectangle on the right and a connector from the instance, by an
+    /// automatic port, to a place on the rectangle's outline. Returns the art, the connector's id, and where its
+    /// ends are on the layers.
+    fn automatic_to_outline(doc: &mut Document) -> (Vec<std::sync::Arc<Node>>, NodeId, [Point; 2]) {
+        use crate::Symbol;
+        use std::sync::Arc;
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+        doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((10.0, 100.0)) });
+        let shape = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(200.0, 90.0, 260.0, 150.0)), Appearance::default_art());
+        let start = Binding { object: instance.id, port: Port::Auto };
+        // A place a third of the way along each segment in turn: the first that faces the instance is used.
+        let boxes = doc.symbol_boxes();
+        let end = (0..4)
+            .map(|segment| Binding { object: shape.id, port: Port::Outline { segment, t: 0.3 } })
+            .find(|end| end.resolve_on(&shape, &boxes).is_some_and(|(_, out)| out.x < -0.5))
+            .unwrap();
+        drop(boxes);
+        let layer = doc.default_layer().unwrap();
+        let (instance, shape) = (doc.insert(Some(layer), 0, instance).unwrap(), doc.insert(Some(layer), 1, shape).unwrap());
+        let boxes = doc.symbol_boxes();
+        let placed = attach(doc, &boxes, [(Some(start), Point::ZERO), (Some(end), Point::ZERO)], false).map(Option::unwrap);
+        drop(boxes);
+        let mut wire = Node::path(doc.alloc_id(), Route::Straight.path_between(placed[0], placed[1]), Appearance::default_art());
+        wire.extras_mut().connector =
+            Some(Connector { route: Route::Straight, start: Some(start), end: Some(end), keep_copied_route: false, radius: None });
+        let id = wire.id;
+        let parts = vec![Arc::new(doc.node(instance).unwrap().clone()), Arc::new(doc.node(shape).unwrap().clone()), Arc::new(wire)];
+        (parts, id, placed.map(|end| end.at))
+    }
+
+    /// An automatic end and an end on an outline are where the layers have them, not at the centers of their
+    /// objects, in art that is drawn as a copy: both ends stay attached.
+    #[test]
+    fn automatic_and_outline_ends_stay_attached_in_a_drawn_copy() {
+        let mut doc = Document::new(500.0, 500.0);
+        let (parts, wire, _) = automatic_to_outline(&mut doc);
+        let was = parts[2].extras().connector.unwrap();
+        let mut art = Node::group(doc.alloc_id(), parts);
+
+        doc.release_moved_connector_ends(&mut art);
+
+        let mut now = None;
+        art.walk(&mut |node| now = now.or(node.extras().connector.filter(|_| node.id == wire)));
+        let now = now.unwrap();
+        assert_eq!((now.start, now.end), (was.start, was.end));
+    }
+
+    /// A connector in stored art whose symbol instance moved is routed to the side of the instance that faces
+    /// its other end and to its place on the outline, as on the layers, not to the two centers.
+    #[test]
+    fn automatic_and_outline_ends_in_stored_art_are_routed_as_on_the_layers() {
+        let mut doc = Document::new(500.0, 500.0);
+        let (mut parts, wire, placed) = automatic_to_outline(&mut doc);
+        // The instance moves down and the connector's path is left behind.
+        let by = Vec2::new(0.0, 30.0);
+        std::sync::Arc::make_mut(&mut parts[0]).transform(Affine::translate(by), false);
+        let boxes = doc.symbol_boxes();
+        let roots: Vec<&Node> = parts.iter().map(|part| &**part).collect();
+        let targets = Targets::new(&roots, Space { boxes: &boxes, actual: Affine::IDENTITY });
+        let connector = parts[2].extras().connector.unwrap();
+
+        let route = targets.moved_route(wire, connector, parts[2].path_data().unwrap()).unwrap();
+
+        let [start, end] = ends(&route).unwrap();
+        let (center, _) = Binding { object: parts[0].id, port: Port::Center }.resolve_on(&parts[0], &boxes).unwrap();
+        let (middle, _) = Binding { object: parts[1].id, port: Port::Center }.resolve_on(&parts[1], &boxes).unwrap();
+        assert!(start.distance(center) > 1.0 && end.distance(middle) > 1.0, "{start:?} {end:?}");
+        // The end on the outline has not moved, and the start is on a side of the instance where it is now.
+        assert!(end.distance(placed[1]) < 1e-9, "{end:?}");
+        assert!(start.distance(placed[0]) > 1.0 && (start.x - center.x).abs().max((start.y - center.y).abs()) > 5.0, "{start:?}");
     }
 
     /// An end goes to the painted member of a clip group, not to the compound clipping path below it with

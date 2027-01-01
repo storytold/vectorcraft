@@ -334,7 +334,9 @@ impl Layout {
 
     /// The handles of the selected smart connectors. While `drag` holds one, only the part it took is declared, under
     /// the key the press found, so the press keeps it as the route changes under the pointer.
-    pub(super) fn connectors(&mut self, cx: &ToolContext, view: &CanvasView, drag: Option<&connector_edit::ConnectorDrag>) {
+    /// With `own_tool`, the Smart Connector tool, an end that is attached takes a press only with Cmd: a plain press
+    /// there is the tool's, and starts another connector from that port.
+    pub(super) fn connectors(&mut self, cx: &ToolContext, view: &CanvasView, drag: Option<&connector_edit::ConnectorDrag>, own_tool: bool) {
         let at = |p: Point| view.to_screen(p);
         let all = connector_edit::Handles::of(cx);
         if all.is_empty() {
@@ -409,6 +411,7 @@ impl Layout {
                     if let Some(item) = self.items.last_mut() {
                         item.name = Some(name);
                         item.stop = Some(c);
+                        item.with_cmd = own_tool && matches!(part, connector_edit::Part::End(end) if handles.attached[usize::from(end)]);
                     }
                 }
             }
@@ -935,7 +938,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let layout = app.session.with_tool_context(info, |cx| {
         let mut layout = Layout::of(cx, &space.view, visible, repeater_drag, radial_drag);
         if connectors {
-            layout.connectors(cx, &space.view, connector_drag);
+            layout.connectors(cx, &space.view, connector_drag, tool == vectorcraft_tools::connector::ID);
         }
         layout
     });

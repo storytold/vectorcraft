@@ -131,6 +131,8 @@ pub fn part_key(ordinal: usize, part: Part) -> u64 {
 pub struct Handles {
     pub id: NodeId,
     pub ends: [Point; 2],
+    /// Whether each end is attached to an object.
+    pub attached: [bool; 2],
     /// The waypoints that show a handle: none on an elbow, whose legs carry the handles.
     pub waypoints: Vec<Point>,
     /// The middle of each leg of an elbow with the leg's index, or where another route offers a new waypoint with the
@@ -161,6 +163,7 @@ impl Handles {
         let connector = node.extras().connector?;
         let ends = connector_ends(node)?;
         let stored = node.extras().connector_waypoints.clone();
+        let attached = [connector.start.is_some(), connector.end.is_some()];
         let [from, to] = route_ends(cx, End { at: ends[0], binding: connector.start }, End { at: ends[1], binding: connector.end });
         let path = node.path_data()?.to_bezpath();
         if matches!(connector.route, Route::Elbow | Route::Rounded) {
@@ -188,7 +191,7 @@ impl Handles {
                     (1..corners.len().saturating_sub(1)).find_map(|i| Some((i, Turn::at(&corners, i).filter(|turn| turn.room >= 2.0 * inset)?)));
                 widgets.extend(first.map(|(i, turn)| (i, turn.widget(radius, inset))));
             }
-            return Some(Self { id, ends, waypoints: vec![], middles, legs: Some(corners), corners: widgets, stored, path, spans: vec![] });
+            return Some(Self { id, ends, attached, waypoints: vec![], middles, legs: Some(corners), corners: widgets, stored, path, spans: vec![] });
         }
         let waypoints = stored.clone();
         let spans = connector.route.spans(from, to, &waypoints);
@@ -201,7 +204,7 @@ impl Handles {
             .enumerate()
             .filter(|&(i, middle)| waypoints.len() < MAX_WAYPOINTS && stops[i].distance(middle) >= room && stops[i + 1].distance(middle) >= room)
             .collect();
-        Some(Self { id, ends, waypoints, middles, legs: None, corners: vec![], stored, path, spans })
+        Some(Self { id, ends, attached, waypoints, middles, legs: None, corners: vec![], stored, path, spans })
     }
 
     /// The handles with their places, the ones a press prefers first.

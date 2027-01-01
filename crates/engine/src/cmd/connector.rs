@@ -328,6 +328,23 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// `roots` in paint order with the editable label of each connector among them or inside one of them
+/// ([`with_labels`]), each object once: a command that takes a connector into a group or a symbol, or hides it,
+/// takes its label too. `roots` as they are when no label is added.
+pub(crate) fn with_labels_once(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let mut all = with_labels(doc, roots);
+    let mut seen = std::collections::HashSet::new();
+    let mut at = 0;
+    all.retain(|id| {
+        at += 1;
+        seen.insert(*id) && (at <= roots.len() || doc.is_editable(*id))
+    });
+    if all.len() == roots.len() {
+        return roots.to_vec();
+    }
+    super::edit::roots_in_paint_order(doc, &all)
+}
+
 /// `roots` and, after them, the label of each connector among them or inside one of them that is not among them or
 /// inside one of them already: a label is copied with its connector. A label is listed once for each time the root
 /// that holds its connector is, so that every copy of the connector has its label.
@@ -514,7 +531,7 @@ pub(crate) fn refresh(
     let mut dimensions = Vec::new();
     doc.walk(|node| {
         if let Some(connector) = node.extras().connector {
-            routes.push((node, PreparedRoute::new(node, connector, prior_edit)));
+            routes.push((node, PreparedRoute::new(doc, node, connector, prior_edit)));
         }
         if let Some(group) = node.extras().objects_on_path.as_deref()
             && node.children().is_some_and(|children| children.iter().any(|child| child.id == group.path))
@@ -569,7 +586,7 @@ struct PreparedRoute {
 }
 
 impl PreparedRoute {
-    fn new(node: &Node, mut connector: Connector, prior_edit: Option<(&Document, &Selection)>) -> Self {
+    fn new(doc: &Document, node: &Node, mut connector: Connector, prior_edit: Option<(&Document, &Selection)>) -> Self {
         let Some([a, b]) = node.path_data().and_then(ends) else { return Self { id: node.id, connector: None } };
         // Detect a drag before moving path members. Their automatic motion does not detach a port.
         if let Some((before, selected)) = prior_edit
@@ -587,6 +604,11 @@ impl PreparedRoute {
                 connector.end = None;
                 connector.keep_copied_route = false;
             }
+        }
+        // An end on an outline keeps its place when the edit gave the outline other segments.
+        if let Some((before, _)) = prior_edit {
+            connector.start = connector.start.map(|end| end.on_edited_outline(before, doc, false));
+            connector.end = connector.end.map(|end| end.on_edited_outline(before, doc, false));
         }
         Self { id: node.id, connector: Some(connector) }
     }
@@ -1843,6 +1865,97 @@ mod tests {
         assert!(!session.active().unwrap().doc.is_editable(wire));
         assert!(session.execute("connector.label", &json!({"id": id, "text": "no"})).is_err());
         assert_eq!(count(&session), 0);
+    }
+
+    /// An end on a shape's outline stays where it is when an edit changes how the outline's segments are counted
+    /// and leaves that part of the outline where it was.
+    #[test]
+    fn an_end_on_an_outline_keeps_its_place_when_the_segments_of_the_shape_change() {
+        let edits: [(&str, &[(&str, Value)]); 4] = [
+            ("rounded corners", &[("object.setLiveShape", json!({"radius": 6}))]),
+            ("an added anchor", &[("path.insertAnchor", json!({"segment": 0, "t": 0.5}))]),
+            ("a deleted anchor", &[("path.insertAnchor", json!({"segment": 0, "t": 0.5})), ("path.removeAnchor", json!({"anchor": 1}))]),
+            ("a reversed path", &[("path.reverse", json!({}))]),
+        ];
+        for (name, commands) in edits {
+            let mut session = Session::new();
+            let (left, _) = two_boxes(&mut session);
+            let start_of = |session: &mut Session, id: &Value| {
+                let at = session.execute("connector.get", &json!({"id": id})).unwrap()["points"][0].clone();
+                Point::new(at[0].as_f64().unwrap(), at[1].as_f64().unwrap())
+            };
+            // The segment that is the right side of the box, which is 60 wide from 80.
+            let wire = (0..4)
+                .find_map(|segment| {
+                    let start = json!({"object": left, "port": {"outline": {"segment": segment, "t": 0.3}}});
+                    let id = session.execute("connector.create", &json!({"start": start, "end": [300, 40]})).unwrap()["id"].clone();
+                    if (start_of(&mut session, &id).x - 140.0).abs() < 1e-6 {
+                        return Some(id);
+                    }
+                    session.execute("edit.undo", &json!({})).unwrap();
+                    None
+                })
+                .unwrap();
+            let was = start_of(&mut session, &wire);
+            for (command, params) in commands {
+                session.execute("select.set", &json!({"ids": [left]})).unwrap();
+                let mut params = params.clone();
+                if *command != "path.reverse" && *command != "object.setLiveShape" {
+                    params["id"] = left.clone();
+                }
+                session.execute(command, &params).unwrap();
+            }
+            let now = start_of(&mut session, &wire);
+            assert!(now.distance(was) < 1e-6, "{name}: {was:?} is now {now:?}");
+            let bound = session.execute("connector.get", &json!({"id": wire})).unwrap()["start"]["object"].clone();
+            assert_eq!(bound, left, "{name}: the end stays attached");
+        }
+    }
+
+    /// A command that takes a connector takes its label: a symbol made of a connector alone has the label in its
+    /// art, a group holds it, and it is hidden and shown with its connector.
+    #[test]
+    fn a_label_goes_into_a_symbol_and_a_group_and_is_hidden_with_its_connector() {
+        let labeled = |session: &mut Session| {
+            let ends = json!({"start": [20, 40], "end": [220, 40]});
+            let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+            let label = session.execute("connector.label", &json!({"id": id, "text": "yes"})).unwrap()["id"].clone();
+            session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            (NodeId(id.as_u64().unwrap()), NodeId(label.as_u64().unwrap()))
+        };
+        // The labels in `art`, each with the connector it labels, and whether that connector is in the art too.
+        let labels_in = |art: &Node| {
+            let (mut labels, mut wires) = (Vec::new(), Vec::new());
+            art.walk(&mut |node| {
+                labels.extend(node.extras().connector_label.map(|label| label.connector));
+                wires.extend(node.extras().connector.map(|_| node.id));
+            });
+            labels.iter().filter(|wire| wires.contains(wire)).count()
+        };
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+
+        let (wire, label) = labeled(&mut session);
+        session.execute("object.hide", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert!(!doc.node(wire).unwrap().visible && !doc.node(label).unwrap().visible, "the label is hidden with its connector");
+        session.execute("object.showAll", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert!(doc.node(wire).unwrap().visible && doc.node(label).unwrap().visible);
+
+        session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+        let group = NodeId(session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let doc = &session.active().unwrap().doc;
+        assert_eq!(doc.parent_of(label), Some(group), "the label is in the group with its connector");
+        assert_eq!(labels_in(doc.node(group).unwrap()), 1);
+
+        for command in ["symbol.new", "symbol.duplicateLinked"] {
+            let (_, label) = labeled(&mut session);
+            let name = session.execute(command, &json!({})).unwrap()["name"].as_str().unwrap().to_string();
+            let doc = &session.active().unwrap().doc;
+            assert!(doc.node(label).is_none(), "{command}: the label is not left on the canvas");
+            assert_eq!(labels_in(&doc.symbol(&name).unwrap().art), 1, "{command}: the symbol has the label of its connector");
+        }
     }
 
     /// `arrow` alone adds the arrowhead and leaves its size and alignment as the stroke has them; `largeArrow` is

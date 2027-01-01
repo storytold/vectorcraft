@@ -2442,6 +2442,27 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         }
         turned.push((*id, flip));
     }
+    // A connector's end on the outline of a path that turned keeps its place: the segments are counted the other
+    // way now.
+    if d.connectors && !turned.is_empty() {
+        let before = &s.doc()?.doc;
+        let mut ends = Vec::new();
+        d.walk(|n| {
+            let Some(connector) = n.extras().connector else { return };
+            let kept = |end: Option<vectorcraft_doc::connector::Binding>| {
+                end.map(|end| if turned.iter().any(|(id, _)| *id == end.object) { end.on_edited_outline(before, &d, true) } else { end })
+            };
+            let now = vectorcraft_doc::connector::Connector { start: kept(connector.start), end: kept(connector.end), ..connector };
+            if now != connector {
+                ends.push((n.id, now));
+            }
+        });
+        for (id, connector) in ends {
+            if let Some(n) = d.node_mut(id) {
+                n.extras_mut().connector = Some(connector);
+            }
+        }
+    }
     // A label keeps its place on a connector that now runs the other way.
     let reversed = |id: NodeId| turned.iter().any(|(turned, flip)| *turned == id && flip.first() == Some(&true));
     let mut labels = Vec::new();

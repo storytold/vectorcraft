@@ -195,10 +195,14 @@ pub(crate) struct ConnectorTool {
     large_arrow: bool,
     rewire: Option<Rewire>,
     snap: Snap,
-    /// A new elbow takes the plain route, not the way around the shapes in it.
+    /// A new elbow takes the plain route, not the way around the shapes in it. This is how the tool starts, as
+    /// `connector.create` does without `around`.
     direct: bool,
     /// The connector selected last, whose look a new connector takes.
     like: Option<NodeId>,
+    /// The current stroke while that connector was last selected: its paint, its weight and the appearance new art
+    /// takes. A stroke set since then, with nothing selected, is the look of the next connector instead.
+    stroke_then: Option<(crate::Paint, f64, Option<vectorcraft_doc::Appearance>)>,
     /// That connector's route and whether it had an end arrowhead when the options last followed it, so that an
     /// option set since then stays until the connector changes.
     followed: Option<(NodeId, Route, bool)>,
@@ -217,8 +221,9 @@ impl Default for ConnectorTool {
             large_arrow: false,
             rewire: None,
             snap: Snap::default(),
-            direct: false,
+            direct: true,
             like: None,
+            stroke_then: None,
             followed: None,
             chosen: [false; 2],
         }
@@ -347,14 +352,17 @@ pub(crate) fn end_marks(cx: &ToolContext, overlays: &mut Vec<Overlay>, ends: &[(
 }
 
 impl ConnectorTool {
-    /// The end of a selected connector under `at`, to drag to a new attachment.
-    fn rewire_at(cx: &ToolContext, at: Point) -> Option<Rewire> {
+    /// The end of a selected connector under `at`, to drag to a new attachment. An end that is attached is taken
+    /// only with `cmd`: a plain press there is on the port it is attached to, and starts another connector from it.
+    fn rewire_at(cx: &ToolContext, at: Point, cmd: bool) -> Option<Rewire> {
         let reach = cx.tol(8.0);
         cx.selection.objects.iter().find_map(|&connector| {
-            let node = cx.doc.node(connector).filter(|node| node.extras().connector.is_some() && cx.doc.is_editable(node.id))?;
+            let node = cx.doc.node(connector).filter(|node| cx.doc.is_editable(node.id))?;
+            let bound = node.extras().connector?;
             let [first, last] = connector_ends(node)?;
             let end = last.distance(at) <= first.distance(at);
-            ((if end { last } else { first }).distance(at) <= reach).then_some(Rewire { connector, end, pressed: at })
+            let attached = if end { bound.end } else { bound.start }.is_some();
+            ((cmd || !attached) && (if end { last } else { first }).distance(at) <= reach).then_some(Rewire { connector, end, pressed: at })
         })
     }
 
@@ -369,6 +377,9 @@ impl ConnectorTool {
         });
         let Some(selected) = selected else { return };
         self.like = Some(selected.0);
+        if !self.stroke_kept(cx) {
+            self.stroke_then = Some((cx.paint.stroke.clone(), cx.paint.stroke_width, cx.paint.appearance.clone()));
+        }
         if self.followed != Some(selected) {
             self.followed = Some(selected);
             if !route_chosen {
@@ -378,6 +389,13 @@ impl ConnectorTool {
                 self.arrow = selected.2;
             }
         }
+    }
+
+    /// Whether the current stroke is the one it was while the followed connector was last selected.
+    fn stroke_kept(&self, cx: &ToolContext) -> bool {
+        self.stroke_then.as_ref().is_some_and(|(paint, width, appearance)| {
+            *paint == cx.paint.stroke && *width == cx.paint.stroke_width && *appearance == cx.paint.appearance
+        })
     }
 
     fn reset(&mut self) {
@@ -479,7 +497,7 @@ impl Tool for ConnectorTool {
         self.cursor = Some(end);
         match ev.kind {
             PointerKind::Down => {
-                self.rewire = Self::rewire_at(cx, ev.pos);
+                self.rewire = Self::rewire_at(cx, ev.pos, ev.mods.cmd);
                 self.start = match self.rewire {
                     Some(rewire) => rewire.anchor(cx).map(|(_, anchor)| anchor),
                     None => Some(end),
@@ -506,8 +524,10 @@ impl Tool for ConnectorTool {
                         if self.large_arrow {
                             params["largeArrow"] = json!(true);
                         }
-                        // A remembered connector that is gone leaves the new one with the default look.
-                        if let Some(like) = self.like.filter(|&id| cx.doc.node(id).is_some_and(|node| node.extras().connector.is_some())) {
+                        // A remembered connector that is gone leaves the new one with the default look, and so does
+                        // a stroke that was set after it was last selected: the new one takes that stroke.
+                        let followed = self.like.filter(|_| self.stroke_kept(cx));
+                        if let Some(like) = followed.filter(|&id| cx.doc.node(id).is_some_and(|node| node.extras().connector.is_some())) {
                             params["like"] = json!(like);
                         }
                         vec![Action::Exec("connector.create".into(), params)]
@@ -728,7 +748,7 @@ mod tests {
                         "end": [240.0, 240.0],
                         "route": Route::Straight,
                         "arrow": false,
-                        "around": true,
+                        "around": false,
                     })
                 )],
                 "the hollow center binds in both views"
@@ -792,7 +812,7 @@ mod tests {
             tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 430.0, 120.0)),
             vec![Action::Exec(
                 "connector.create".into(),
-                json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false, "around": true})
+                json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false, "around": false})
             )]
         );
         // A drag that ends inside the shape it began in draws nothing.
@@ -874,10 +894,16 @@ mod tests {
             tool.pointer(&ctx, &release),
             vec![Action::Exec("connector.set".into(), json!({"id": wire, "end": Binding { object: right, port: Port::Auto }, "reroute": true}))]
         );
-        // The first point is dragged the same way.
+        // The first point is attached: a press there is on its port and draws another connector from it, and with
+        // Cmd it is dragged the same way.
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
+        let second = tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 60.0, 400.0));
+        let [Action::Exec(command, params)] = second.as_slice() else { panic!("{second:?}") };
+        assert_eq!((command.as_str(), &params["start"]["object"], &params["end"]), ("connector.create", &json!(left), &json!([60.0, 400.0])));
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        tool.pointer(&ctx, &PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Down, 200.0, 150.0) });
         assert_eq!(
-            tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 60.0, 400.0)),
+            tool.pointer(&ctx, &PointerEvent { mods: cmd, ..PointerEvent::new(PointerKind::Up, 60.0, 400.0) }),
             vec![Action::Exec("connector.set".into(), json!({"id": wire, "start": [60.0, 400.0], "reroute": true}))]
         );
     }
@@ -921,6 +947,18 @@ mod tests {
         let mut early = ConnectorTool::default();
         early.set_option("route", &json!("straight"));
         assert_eq!(draw(&mut early, &doc, &both), (json!("straight"), json!(false), json!(elbow)));
+
+        // A stroke set with nothing selected is the next connector's: the followed one gives its route, not its look.
+        let mut thicker = paint.clone();
+        thicker.stroke_width += 3.0;
+        let drawn = {
+            let ctx = cx(&doc, &none, &thicker);
+            tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 700.0, 20.0));
+            tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 800.0, 90.0))
+        };
+        let [Action::Exec(_, params)] = drawn.as_slice() else { panic!("{drawn:?}") };
+        assert_eq!((&params["route"], &params["like"]), (&json!("curved"), &Value::Null));
+        assert_eq!(draw(&mut tool, &doc, &one).2, json!(curved), "selected again, it is followed again");
 
         doc.remove(curved).unwrap();
         assert_eq!(draw(&mut tool, &doc, &none).2, Value::Null, "a connector that is gone is not followed");

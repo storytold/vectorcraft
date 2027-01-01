@@ -753,7 +753,7 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
         let (view, info) = (view(app), app.view_info());
         app.session.with_tool_context(info, |cx| {
             let mut layout = Layout::default();
-            layout.connectors(cx, &view, drag);
+            layout.connectors(cx, &view, drag, false);
             layout
         })
     };
@@ -791,7 +791,7 @@ fn connector_handles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let (view, info) = (view(app), app.view_info());
     let layout = app.session.with_tool_context(info, |cx| {
         let mut layout = Layout::default();
-        layout.connectors(cx, &view, None);
+        layout.connectors(cx, &view, None, false);
         layout
     });
     let mut widgets = SelectionWidgets::new(layout);

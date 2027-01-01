@@ -38,9 +38,10 @@ routes and the arrowhead are in its options.
 | **Elbow** | Level and upright legs with square corners |
 | **Rounded Elbow** | An elbow with rounded corners: 8 pt, or half of a shorter leg, unless you set a corner radius |
 
-With **Route Around Shapes** on (the default), a new elbow or rounded elbow that would cross a shape is drawn
+With **Route Around Shapes** on (it starts off), a new elbow or rounded elbow that would cross a shape is drawn
 around the two shapes it joins and the visible shapes in its way, and the preview shows that way while you drag.
-The 32 shapes nearest its ends are looked at, so a route through a crowded drawing can still cross one further off.
+The 32 shapes nearest its ends are looked at, so a route through a crowded drawing can still cross one further off,
+and where no way around is found the plain route is drawn, which can cross a shape.
 The way around is found once, when the connector is drawn. After that its corners are the connector's own: they
 stay when the shapes move, so a connector whose shapes move may cross other art until you adjust it. Straight and
 curved routes are never taken around.

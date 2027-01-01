@@ -1699,7 +1699,7 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, stacked: bool) {
         app.run("tool.setOption", json!({"key":"float","value":value})).ok();
     }
     // Only an elbow turns, so only an elbow can pass around a shape.
-    let around = opts["around"].as_bool().unwrap_or(true);
+    let around = opts["around"].as_bool().unwrap_or(false);
     let picked = Checkbox::new(Bind::given(around))
         .label(tl!("Route Around Shapes"))
         .id_salt("connectorAround")

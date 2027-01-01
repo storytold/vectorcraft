@@ -113,6 +113,8 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
 
 pub(super) fn group(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
+    // A smart connector's label goes into the group with it.
+    let ids = crate::cmd::connector::with_labels_once(&s.doc()?.doc, &ids);
     let (gid, wrap_dropped) = with_dropped(|| {
         s.edit("Group", |d, sel| {
             let ids = take_clips_whole(d, &ids)?;
@@ -565,9 +567,13 @@ pub(super) fn unlock_all(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn hide(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_lock_hide_roots(s)?;
+    let d = &s.doc()?.doc;
+    // A smart connector's label is hidden with it. Ruler guides are not objects in paint order.
+    let (objects, guides): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| d.node(*id).is_some());
+    let mut ids = crate::cmd::connector::with_labels_once(d, &objects);
+    ids.extend(guides);
     // With every selected object already hidden, the document and its undo history stay as they
     // are, and the objects are deselected.
-    let d = &s.doc()?.doc;
     if ids.iter().all(|id| d.node(*id).is_none_or(|n| !n.visible)) {
         s.select(|_, sel| sel.clear())?;
         return ok();

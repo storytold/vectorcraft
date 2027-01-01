@@ -35289,9 +35289,9 @@ connector's, until one of them is set again, and the new connector takes its str
 arrowheads) and corner radius (`connector.create {like: id}`). It is still followed after it is deselected, while the tool stays chosen
 (another tool or document forgets it, until a connector is selected or drawn again); with no
 such connector left, a new one has the tool's options and the current stroke. With
-Route Around Shapes on (the tool's default; `connector.create {around: true}`), an elbow or rounded elbow that would
+Route Around Shapes on (off in the tool until it is turned on, as `around` is in `connector.create`; `connector.create {around: true}`), an elbow or rounded elbow that would
 cross a shape is drawn with waypoints that take it around the two shapes it joins and the visible shapes in its way
-(the 32 nearest its ends are looked at, so a route through a crowd can still cross one further off),
+(the 32 nearest its ends are looked at, so a route through a crowd can still cross one further off, and where no way around is found the plain route is drawn),
 and the preview shows that way while dragging. The way around is found once, when the connector is drawn: after that
 the waypoints are the connector's own, they stay when the shapes move, and they can be dragged or removed like any
 others. A straight or curved route is never taken around. A rounded elbow rounds each

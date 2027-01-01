@@ -20,12 +20,15 @@ pub struct Space<'s, 'd> {
     pub actual: Affine,
 }
 
+/// An object at the size its art is drawn at, with its port frame.
+type Measured<'a> = (Cow<'a, Node>, PortFrame);
+
 /// The objects in one piece of stored art that connectors can be attached to.
 struct Objects<'a, 's, 'd> {
     space: Space<'s, 'd>,
     by_id: HashMap<NodeId, &'a Node>,
-    /// The port frames measured so far, at the size the art is drawn at.
-    frames: RefCell<HashMap<NodeId, Option<PortFrame>>>,
+    /// The objects measured so far, at the size the art is drawn at, each with its port frame.
+    frames: RefCell<HashMap<NodeId, Option<Measured<'a>>>>,
 }
 
 impl<'a, 's, 'd> Objects<'a, 's, 'd> {
@@ -37,21 +40,32 @@ impl<'a, 's, 'd> Objects<'a, 's, 'd> {
         Self { space, by_id, frames: RefCell::default() }
     }
 
-    /// The port of `binding` and the direction away from the object, at the size the art is drawn at.
-    fn port(&self, binding: Binding) -> Option<(Point, Vec2)> {
-        let known = self.frames.borrow().get(&binding.object).copied();
-        let frame = known.unwrap_or_else(|| {
-            let frame = self.by_id.get(&binding.object).and_then(|target| {
+    /// The port of each end of a connector and the direction away from the object, at the size the art is drawn
+    /// at, as [`super::attach`] finds them on the layers: an automatic end takes the side that suits the other
+    /// end, and an outline end its place on the outline. `ends` has each end's binding and the point it is at now.
+    fn ports(&self, ends: [(Option<Binding>, Point); 2]) -> [Option<(Point, Vec2)>; 2] {
+        for (binding, _) in ends {
+            let Some(binding) = binding else { continue };
+            if self.frames.borrow().contains_key(&binding.object) {
+                continue;
+            }
+            let measured = self.by_id.get(&binding.object).and_then(|target| {
                 let mut target = Cow::Borrowed(*target);
                 if self.space.actual != Affine::IDENTITY {
                     target.to_mut().transform(self.space.actual, false);
                 }
-                PortFrame::of(&target, self.space.boxes)
+                let frame = PortFrame::of(&target, self.space.boxes)?;
+                Some((target, frame))
             });
-            self.frames.borrow_mut().insert(binding.object, frame);
-            frame
+            self.frames.borrow_mut().insert(binding.object, measured);
+        }
+        let frames = self.frames.borrow();
+        let [first, second] = ends.map(|(binding, _)| {
+            let Some(binding) = binding else { return Vec::new() };
+            let Some(Some((target, frame))) = frames.get(&binding.object) else { return Vec::new() };
+            frame.choices(target, binding.port)
         });
-        frame?.resolve(binding.port)
+        super::cheapest([&first, &second], [ends[0].1, ends[1].1]).map(|end| end.map(|end| (end.at, end.direction)))
     }
 }
 
@@ -219,20 +233,25 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
 
     /// The attached ends of the connector `id`, whose path has its ends at `at`.
     fn attached(&self, id: NodeId, connector: Connector, at: [Point; 2], before: Option<&Before>) -> [Option<RouteEnd>; 2] {
-        [(connector.start, at[0]), (connector.end, at[1])].map(|(binding, at)| self.end(id, binding?, at, before))
+        let ends = [(connector.start, at[0]), (connector.end, at[1])];
+        let now = self.objects.ports(ends);
+        let was = before.map(|before| before.objects.ports(ends));
+        [0, 1].map(|i| self.end(id, ends[i].0?, at[i], now[i], was.map(|was| was[i])))
     }
 
-    /// The end of the connector `id` at `at`, which is attached by `binding`.
-    fn end(&self, id: NodeId, binding: Binding, at: Point, before: Option<&Before>) -> Option<RouteEnd> {
+    /// The end of the connector `id` at `at`, which is attached by `binding`: its port is `now`, and was `was`
+    /// before, when there is a before (`None` when there is none).
+    fn end(&self, id: NodeId, binding: Binding, at: Point, now: Option<(Point, Vec2)>, was: Option<Option<(Point, Vec2)>>) -> Option<RouteEnd> {
         let follows = self.moving.contains(&binding.object);
         let stays = self.held.contains(&binding.object) && (!follows || self.holding.contains(&id));
         let moves = follows || self.moving.contains(&id);
-        let (port, dir) = self.objects.port(binding)?;
-        let was = before.filter(|_| follows && !stays).and_then(|before| before.objects.port(binding));
+        let (port, dir) = now?;
+        let before = was.is_some();
+        let was = was.flatten().filter(|_| follows && !stays);
         Some(RouteEnd {
             port: if stays { at } else { port },
             dir,
-            away: before.is_none() && moves && !stays && port.distance(at) >= PLACED_ROUNDING,
+            away: !before && moves && !stays && port.distance(at) >= PLACED_ROUNDING,
             turned: was.is_some_and(|(_, was)| dir != was),
         })
     }
