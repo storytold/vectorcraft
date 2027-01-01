@@ -8971,6 +8971,7 @@ dependencies = [
  "vectorcraft-addons",
  "vectorcraft-affinity",
  "vectorcraft-doc",
+ "vectorcraft-effects",
  "vectorcraft-engine",
  "vectorcraft-engine-art",
  "vectorcraft-engine-base",

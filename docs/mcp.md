@@ -5604,9 +5604,14 @@ omits the checkbox and keeps the recorded option. `effect.move` leaves it out
 of an effect that it moves or copies to a fill or stroke. An aligned edit matches two effects that differ only in
 `onArt`. A number written as
 text (`"10 pt"`), `true` for a number, `1` for a switch and `null` for either are refused; a key left out keeps its
-default. The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the
-types its manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history
-stay as they were:
+default. A parameter with a list of choices, such as the `joins` of Offset Path, refuses an unrecognized word with
+an error that names the choices (for `joins`, these are `miter`, `round`, and `bevel`). It refuses a number or a switch
+because the value must be a string. A few choices accept other spellings that the error does not list. Rasterize
+accepts `gray` for `grayscale` in `colorModel`, Vector Halftone accepts `round` and `dot` for `circle` and `lines` for
+`line` in `shape`, and Paint Daubs accepts `wideRough` for `wideSharp` and `hue` for `wideBlurry` in `brushType`.
+The `style` of Crop Marks must be `roman` or `japanese`. An installed plug-in effect's parameters take the types its
+manifest gives them. A step of `command.batch` gets the same error, and the document and its undo history stay as
+they were:
 
 ```json
 {"id": "effect.apply", "params": {"effect": "path.outlineStroke", "params": {"width": "10 pt"}}}
