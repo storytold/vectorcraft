@@ -2,7 +2,9 @@
 //! open, place, paste, and the format lists.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_testkit::fixtures::art_nodes;
+use vectorcraft_testkit::raster::render_artboard;
 
 use super::*;
 
@@ -104,6 +106,107 @@ fn raster_effects_of_art_in_a_spot_ink_are_one_image() {
     assert!(!r["warnings"].to_string().contains("blending modes"), "{r}");
     let images = emf_kinds(&b64(&r)).into_iter().filter(|kind| *kind == 114).count();
     assert_eq!(images, 1, "images with transparency");
+}
+
+/// A 300 pt document with one object in #6c5124 and a fill over that, or a stroke for "stroke", which has
+/// `settings` of `appearance.setItem` and effect `id` with `params`. "framed" is type with a painted frame.
+fn mixed(mode: &str, kind: &str, settings: &Value, (id, params): (&str, &Value)) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": mode})).unwrap();
+    let (command, art) = match kind {
+        "type" => ("text.create", json!({"x": 40, "y": 180, "text": "I", "size": 200, "font": "Source Sans 3"})),
+        "framed" => {
+            ("text.create", json!({"x": 10, "y": 10, "text": "I", "size": 200, "font": "Source Sans 3", "area": {"width": 260, "height": 280}}))
+        }
+        _ => ("shape.rectangle", json!({"x": 40, "y": 40, "width": 50, "height": 120})),
+    };
+    let made = NodeId(s.execute(command, &art).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"color": "#6c5124"})).unwrap();
+    if kind == "path" {
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    }
+    if kind != "stroke" {
+        s.execute("appearance.addFill", &json!({})).unwrap();
+    }
+    let at = s.doc().unwrap().doc.node(made).unwrap().appearance.items.len() - 1;
+    let mut settings = settings.clone();
+    settings["index"] = json!(at);
+    s.execute("appearance.setItem", &settings).unwrap();
+    s.execute("effect.apply", &json!({"effect": id, "item": at, "params": params})).unwrap();
+    if kind == "framed" {
+        s.execute("paint.setFill", &json!({"ids": [made.0], "typePaths": true, "color": "#ffe680"})).unwrap();
+    }
+    s
+}
+
+/// The document of `s` as its `format` file shows it when it is opened again.
+fn opened_again(s: &mut Session, format: &str) -> Document {
+    let data = s.execute("document.export", &json!({"format": format})).unwrap()["dataBase64"].clone();
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": format!("art.{format}"), "dataBase64": data})).unwrap();
+    opened.doc().unwrap().doc.as_ref().clone()
+}
+
+/// Metafiles hold no blend modes, and only the images and gradients of an EMF hold opacity. An object whose own
+/// fills and strokes mix is one image there and has the colors of the canvas.
+#[test]
+fn fills_that_mix_have_the_colors_of_the_canvas_in_a_metafile() {
+    let (feather, blur, shadow) = ("stylize.feather", "blur.gaussian", "stylize.dropShadow");
+    let blue = "#2060d0";
+    let (multiply, sixty) = (json!({"color": blue, "blend": "multiply"}), json!({"color": blue, "opacity": 60}));
+    let stops = json!([{"offset": 0, "color": blue}, {"offset": 1, "color": blue}]);
+    let (gradient, stroke) = (json!({"gradient": {"kind": "linear", "stops": stops}, "opacity": 60}), json!({"color": blue, "weight": 12}));
+    let (usual, red) = (json!({}), json!({"color": "#ff0000", "mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 100}));
+    // The last column is the color where the fill or its shadow lies over #6c5124. A shadow is as opaque as its fill.
+    for (kind, settings, effect, params, want) in [
+        ("type", &multiply, feather, &usual, [14, 30, 29]),
+        ("type", &multiply, shadow, &red, [14, 0, 0]),
+        ("type", &sixty, shadow, &red, [62, 71, 131]),
+        ("framed", &multiply, feather, &usual, [14, 30, 29]),
+        ("framed", &sixty, shadow, &red, [62, 71, 131]),
+        ("path", &multiply, feather, &usual, [14, 30, 29]),
+        ("path", &multiply, blur, &usual, [14, 30, 29]),
+        ("path", &multiply, shadow, &usual, [3, 8, 7]),
+        ("path", &sixty, feather, &usual, [62, 90, 139]),
+        ("path", &sixty, shadow, &usual, [43, 75, 133]),
+        ("path", &gradient, shadow, &red, [62, 71, 131]),
+        ("stroke", &stroke, shadow, &red, [108, 0, 0]),
+        ("stroke", &stroke, shadow, &usual, [108, 81, 36]),
+    ] {
+        let mut s = mixed("rgb", kind, settings, (effect, params));
+        let near = |p: [u8; 4]| want.iter().zip(p).all(|(w, c)| c.abs_diff(*w) <= 8);
+        let canvas = render_artboard(&s.doc().unwrap().doc).count(near);
+        assert!(canvas > 400, "{kind} {settings} {effect}: {canvas}");
+        for format in ["wmf", "emf", "pict"] {
+            // The pixels at the edges of an image mix.
+            let file = render_artboard(&opened_again(&mut s, format)).count(near);
+            assert!(file * 4 > canvas * 3, "{kind} {settings} {effect} {params} {format}: {file} of {canvas} pixels");
+        }
+    }
+}
+
+/// A black shadow has one color over art with its blend mode and without it, also in black ink. The shadow of a fill
+/// that hides the rest of the object shows on none of that, whatever its color. A fill at 0% opacity, on top in each
+/// of these objects, paints nothing.
+#[test]
+fn fills_that_do_not_mix_stay_paths_in_a_metafile() {
+    let (fill, stroke) = (json!({"color": "#2060d0"}), json!({"color": "#2060d0", "weight": 12}));
+    let (black, red) = (json!({}), json!({"color": "#ff0000", "mode": "multiply"}));
+    let (all, emf) = (["wmf", "emf", "pict"], ["emf"]);
+    for (kind, settings, params, formats) in
+        [("path", &fill, &black, &all[..]), ("path", &fill, &red, &all[..]), ("stroke", &stroke, &black, &emf[..])]
+    {
+        for mode in ["rgb", "cmyk"] {
+            let mut s = mixed(mode, kind, settings, ("stylize.dropShadow", params));
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("appearance.setItem", &json!({"index": if kind == "stroke" { 2 } else { 3 }, "opacity": 0})).unwrap();
+            for format in formats {
+                let d = opened_again(&mut s, format);
+                let paths = art_nodes(&d).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. }) && !n.is_clipping_path()).count();
+                assert_eq!(paths, 2, "{kind} {params} {mode} {format}");
+            }
+        }
+    }
 }
 
 #[test]

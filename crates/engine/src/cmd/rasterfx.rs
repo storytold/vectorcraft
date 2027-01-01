@@ -66,7 +66,7 @@ pub(super) use moved::MovedImages;
 pub(super) use report::MembersLeft;
 #[cfg(test)]
 pub(crate) use report::UNSIZED_SYMBOLS;
-use report::{FlattenReport, LiveRasterBudget};
+use report::{FlattenReport, LiveRasterBudget, Mixing};
 use shadow_cache::ShadowCache;
 #[cfg(test)]
 pub(crate) use sized::ROOM as SIZED_ROOM;
@@ -1702,6 +1702,56 @@ fn blends_below(fx: &RasterFx) -> bool {
     fx.is_below() && effects::paints_with_mode(fx) && fx.mode() != Some(BlendMode::Normal)
 }
 
+/// The most of red, green and blue in the color of a shadow that looks the same multiplied as painted over the art.
+/// Black ink alone is below it.
+const NEAR_BLACK: f32 = 0.15;
+
+/// Does shadow or outer glow `fx` have another color over art than it would without its blend mode? A black one
+/// that multiplies or darkens does not, nor does a white one that screens or lightens.
+fn tints_below(fx: &RasterFx) -> bool {
+    let plain = match fx {
+        RasterFx::DropShadow { mode, color, darkness: None, .. } | RasterFx::OuterGlow { mode, color, .. } => match mode {
+            BlendMode::Multiply | BlendMode::Darken => color.to_rgb().iter().all(|c| *c < NEAR_BLACK),
+            BlendMode::Screen | BlendMode::Lighten => color.to_rgb().iter().all(|c| *c > 1.0 - NEAR_BLACK),
+            _ => false,
+        },
+        _ => false,
+    };
+    blends_below(fx) && !plain
+}
+
+/// Does a fill or stroke of `n` mix with the art of the object under it ([`over_art`]) in a way that a file which
+/// keeps `mixing` loses when each of them is an object of its own? One image of the object then has its colors.
+fn rows_mix(n: &Node, mixing: Mixing) -> bool {
+    if mixing == Mixing::Kept {
+        return false;
+    }
+    let opaque = mixing == Mixing::Opaque;
+    n.appearance.items.iter().enumerate().skip(over_art(n)).filter(|(_, i)| effects::draws(i)).any(|(at, i)| {
+        let fx = effects::raster_effects(i.effects());
+        // Only an effect can paint anything for a fill or stroke at 0% opacity.
+        if i.opacity() <= 0.0 && fx.is_empty() {
+            return false;
+        }
+        let below = fx.iter().all(RasterFx::is_below);
+        // Paint that no effect makes into pixels stays a vector object.
+        let fades = if opaque { translucent(i) } else { i.opacity() < 1.0 && !matches!(i.paint(), Paint::Gradient(_)) };
+        i.blend() != BlendMode::Normal
+            || (fades && below)
+            || ((fx.iter().any(tints_below) || opaque && !fx.is_empty()) && !(below && covers_own_art(n, at)))
+    })
+}
+
+/// Does fill `at` of `n` hide all that the object paints under it, so that its shadow shows on none of that? The
+/// fills of a path have one area, which an effect that is not a raster effect may change.
+fn covers_own_art(n: &Node, at: usize) -> bool {
+    let shown = |i: &AppearanceItem| i.effects().iter().filter(|e| e.visible).count();
+    let (under, rest) = n.appearance.items.split_at(at);
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && under.iter().filter(|i| effects::draws(i)).all(|i| i.is_fill() && shown(i) == 0)
+        && rest.first().is_some_and(|i| i.is_fill() && !translucent(i) && shown(i) == effects::raster_effects(i.effects()).len())
+}
+
 fn loses_row_or_shadow_blend(n: &Node) -> bool {
     // The image of a fill or stroke whose shadow or glow has a mode of its own.
     if effects::pixels_blend(n) != BlendMode::Normal {
@@ -1798,6 +1848,14 @@ pub(crate) fn image_needs_frame(n: &Node) -> bool {
 /// many outlines for them? One image then holds them, with the frame or path they blend with.
 pub(crate) fn rows_over_budget(doc: &Document, n: &Node) -> bool {
     effects::has_type_row_raster(n) && splits_for_blends(n) && !effects::type_row_split_fits(doc, n)
+}
+
+/// Does staging make type `n` and its painted frame one image? Its fills and strokes then blend with the frame in it
+/// ([`image_needs_frame`]), would copy too many outlines ([`rows_over_budget`]), or mix in a way that a file which
+/// keeps `mixing` loses ([`rows_mix`]).
+fn staged_with_frame(doc: &Document, n: &Node, mixing: Mixing) -> bool {
+    let mixes = || effects::has_type_row_raster(n) && rows_mix(n, mixing);
+    image_needs_frame(n) || (effects::has_painted_type_frame(n) && (rows_over_budget(doc, n) || mixes()))
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -2291,9 +2349,10 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(prepared);
     }
+    let mixed = rows_mix(n, report.mixing);
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
-        && !(framed_rows && (image_needs_frame(n) || rows_over_budget(out, n)))
+        && !(framed_rows && (mixed || image_needs_frame(n) || rows_over_budget(out, n)))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
@@ -2317,6 +2376,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let whole = matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)));
     if !below
         && !whole
+        && !mixed
         && let Some(g) = split_items(out, n)
     {
         note_split_losses(n, &g, report);
@@ -2567,6 +2627,7 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: Option<&BTre
         let below = below_only(n);
         if !below
             && !matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)))
+            && !rows_mix(n, budget.mixing)
             && let Some(group) = split_items(d, n)
         {
             return reserve_images(d, &group.with_mask(None), which, plates, budget);
@@ -2726,7 +2787,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
         }
         return Some(prepared);
     }
-    if n.visible && imaged(n, report.which) && (image_needs_frame(n) || (effects::has_painted_type_frame(n) && rows_over_budget(out, n))) {
+    if n.visible && imaged(n, report.which) && staged_with_frame(out, n, report.mixing) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
@@ -3244,7 +3305,7 @@ fn reserve_stage_images(
     if let Some(group) = placed.as_ref().filter(|g| below_only(g)) {
         return reserve_stage_members(out, group, copies, spot_plates, budget);
     }
-    if placed.is_some() || image_needs_frame(n) || (stage_own && effects::rasterize_stage(n).is_some()) {
+    if placed.is_some() || staged_with_frame(out, n, budget.mixing) || (stage_own && effects::rasterize_stage(n).is_some()) {
         // Each painted stage makes at least one placement and one image.
         if copies > budget.images.min(budget.placements) {
             return None;
@@ -3887,6 +3948,8 @@ fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages)
         let mut report = FlattenReport::new(Which::All, doc);
         (report.stored.inks, report.live_raster.inks) = (false, false);
         (report.clips, report.live_raster.clips) = (clips, clips);
+        let mixing = if clips { Mixing::Translucent } else { Mixing::Opaque };
+        (report.mixing, report.live_raster.mixing) = (mixing, mixing);
         flatten_noting(doc, &mut report)
     })
 }
@@ -7320,11 +7383,66 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true, masks: true };
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, ..full };
         let before = budget.pixels;
         super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
         assert!(drawn > 0);
         assert_eq!((budget.images, before - budget.pixels), (0, drawn));
+    }
+
+    /// Two feathered fills, of which the upper one multiplies, take an image each where the file has blend modes,
+    /// and one image together in a metafile.
+    #[test]
+    fn a_member_whose_fills_mix_reserves_one_image_for_a_metafile() {
+        use super::Mixing;
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node};
+
+        let mut d = Document::new(400.0, 400.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(108, 81, 36)), Paint::None, 0.0));
+        let lower = n.appearance.fill_mut().unwrap();
+        lower.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        let mut upper = lower.clone();
+        upper.blend = BlendMode::Multiply;
+        n.appearance.items.push(AppearanceItem::Fill(upper));
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+            let mut budget = super::LiveRasterBudget { mixing, ..full };
+            super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [2, 1, 1]);
+    }
+
+    /// In a metafile, staging makes one image of type and its painted frame when a fill of the type multiplies over
+    /// them. The limit on images counts it.
+    #[test]
+    fn framed_type_whose_fills_mix_reserves_the_image_that_staging_makes() {
+        use super::Mixing;
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let doc = (*s.doc().unwrap().doc).clone();
+        let mut text = doc.node(id).unwrap().clone();
+        let mut upper = FillLayer::new(Paint::solid(Color::rgb8(32, 96, 208)));
+        upper.blend = BlendMode::Multiply;
+        upper.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        text.appearance.items.push(AppearanceItem::Fill(upper));
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)));
+        let full = super::FlattenReport::new(super::Which::All, &doc).live_raster;
+        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+            let mut budget = super::LiveRasterBudget { mixing, ..full };
+            super::reserve_stage_images(&doc, &text, 1, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [0, 1, 1]);
     }
 
     /// A see-through Rasterize image of ink amounts takes a second image for its opacity mask, and one in a
