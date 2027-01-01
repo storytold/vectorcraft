@@ -49,10 +49,11 @@ fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<c
     }
 }
 
-/// Whether `req` runs a command that cancels files being opened or placed.
-fn cancels_reading(req: &craft::automation::ControlRequest) -> bool {
+/// Whether `req` cancels files being opened or placed, or a filter run that can wait for the fonts.
+fn cancels_work_waiting_for_fonts(req: &craft::automation::ControlRequest) -> bool {
     let command = req.params["command"].as_str().or(req.params["id"].as_str());
-    matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command") && matches!(command, Some("file.cancelOpen" | "file.cancelPlace"))
+    matches!(req.method.as_str(), "engine.execute" | "ui.menu.invoke" | "command")
+        && matches!(command, Some("file.cancelOpen" | "file.cancelPlace" | "plugin.cancelRuns"))
 }
 
 /// Which files automation may use in the window now: the agent folders, or any file for a session that was started without
@@ -295,10 +296,10 @@ impl VectorcraftApp {
                 break;
             }
             // Nor does it see type laid out while the installed fonts are still being read. The
-            // frames asked for meanwhile answer a request past its deadline. A request that cancels a
-            // file being read reads no type and doesn't wait. It keeps its place in the queue: ahead
-            // of an earlier edit, it could change what that edit acts on.
-            let cancels = cancels_reading(&req);
+            // frames asked for meanwhile answer a request past its deadline. A request that cancels
+            // files being opened or placed, or a filter run, skips the font wait and keeps its place
+            // in the queue.
+            let cancels = cancels_work_waiting_for_fonts(&req);
             if self.session.awaits_fonts() && !cancels {
                 self.deferred_control = Some(req);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));

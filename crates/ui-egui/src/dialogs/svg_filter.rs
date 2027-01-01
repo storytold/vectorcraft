@@ -17,7 +17,7 @@
 //! Fields: `selected` (a filter's name), `code` (the code being edited), `editing` (`""`, `"new"`
 //! or the name of the filter being edited), `__action` (the button pressed, run once by [`pump`]),
 //! `__list` (the filters listed, pushed by [`pump`]), and with an applied effect `__index`,
-//! `__item` and `missing` (the name of a deleted filter the effect names).
+//! `__item`, `__aligned` and `missing` (the name of a deleted filter the effect names).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -290,19 +290,25 @@ fn code_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
     shown.output
 }
 
-/// `ui.svgFilterDialog {index?, item?}`: open Apply SVG Filter for the active document; with
-/// `index`, for the applied SVG filter at `index` of `item` (null: the object's effects): the
+/// `ui.svgFilterDialog {index?, item?, aligned?}`: open Apply SVG Filter for the active document; with
+/// `index`, for the applied SVG filter at `index` of `item` (null: the object's effects; `aligned`: rows the
+/// selected objects share, as the Appearance panel lists them for a mixed selection): the
 /// document's filter of its name selected, or the default of its name when the effect draws with
 /// the default's code or with nothing; when neither has its name, the name shown above the list if
 /// the filter was deleted, or else its code open as a new filter.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if p.get("aligned").is_some_and(|value| !value.is_boolean()) {
+        return Err("`aligned` must be a boolean".into());
+    }
     let doc = app.session.active().ok_or("no document open")?;
     let source = Arc::new(Opening { document: doc.uid, reverts: doc.reverts, pictures: Mutex::default() });
     let mut fields = json!({ "selected": "", "code": "", "editing": "", "__action": "" });
     if let Some(k) = p.get("index").and_then(Value::as_u64) {
         let mut q = json!({});
-        if let Some(item) = p.get("item") {
-            q["item"] = item.clone();
+        for key in ["item", "aligned"] {
+            if let Some(v) = p.get(key) {
+                q[key] = v.clone();
+            }
         }
         let applied = app.session.appearance_effect_target(&q).map(|(_, fx)| fx.to_vec()).unwrap_or_default();
         let e = applied.get(k as usize).filter(|e| e.id == vectorcraft_effects::SVG_FILTER).ok_or_else(|| format!("no SVG filter at index {k}"))?;
@@ -326,6 +332,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         // As given: `null` is the object's own effects, and none is the active item's.
         if let Some(item) = p.get("item") {
             fields["__item"] = item.clone();
+        }
+        if let Some(aligned) = p.get("aligned") {
+            fields["__aligned"] = aligned.clone();
         }
     }
     fields[LISTING] = listing(app);
@@ -364,8 +373,10 @@ fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String
     let mut p = json!({ "name": name });
     if let Some(k) = json_field(fields, "__index").and_then(|v| v.as_u64()) {
         p["index"] = json!(k);
-        if let Some(item) = json_field(fields, "__item") {
-            p["item"] = item;
+        for (key, field) in [("item", "__item"), ("aligned", "__aligned")] {
+            if let Some(v) = json_field(fields, field) {
+                p[key] = v;
+            }
         }
     }
     app.run("svgFilter.apply", p).map(|_| ())
@@ -786,5 +797,60 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert_eq!(app.session.active().unwrap().doc.svg_filters[0].name, "Shift");
         assert_eq!(fields(&app)[SELECTED], "Shift");
+    }
+
+    /// The Appearance panel with two rectangles selected that share the filter `Shift`: the back one has only that, the
+    /// front one has `Other` before it. `front_first`: the front one is selected first, so the panel lists its rows.
+    fn shared_row(front_first: bool) -> (crate::testing::panel_harness::Panel, u64, u64) {
+        let mut app = app();
+        for name in ["Shift", "Other", "Third"] {
+            app.run("svgFilter.define", json!({"xml": format!(r#"<filter id="{name}"><feOffset dx="3"/></filter>"#)})).unwrap();
+        }
+        let (back, front) = (rect(&mut app), rect(&mut app));
+        for (id, name) in [(back, "Shift"), (front, "Other"), (front, "Shift")] {
+            app.run("svgFilter.apply", json!({"ids": [id], "name": name, "item": null})).unwrap();
+        }
+        app.run("select.set", json!({"ids": if front_first { [front, back] } else { [back, front] }})).unwrap();
+        let mut panel = crate::testing::panel_harness::Panel::new(app, crate::panels::appearance::show);
+        panel.frame();
+        (panel, back, front)
+    }
+
+    /// The names of the own SVG filters of `id`.
+    fn names(app: &VectorcraftApp, id: u64) -> Vec<String> {
+        effects(app, id).iter().map(|e| e.params["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// OK changes the filter the row stands for in both objects, whichever one's stack the panel lists, and leaves the
+    /// front one's other filter alone.
+    #[test]
+    fn ok_from_a_shared_row_replaces_that_filter_in_every_object() {
+        for front_first in [false, true] {
+            let (mut panel, back, front) = shared_row(front_first);
+            panel.double_click("SVG Filter");
+            let mut app = panel.app();
+            assert_eq!(fields(&app)[SELECTED], "Shift", "front first: {front_first}");
+            answer_dialog(&mut app, dialog_id(KIND), &[(SELECTED, json!("Third"))], true);
+            assert!(open_dialogs(&app).is_empty());
+            assert_eq!((names(&app, back), names(&app, front)), (vec!["Third".into()], vec!["Other".into(), "Third".into()]));
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!((names(&app, back), names(&app, front)), (vec!["Shift".into()], vec!["Other".into(), "Shift".into()]));
+        }
+    }
+
+    /// The dialog's own Save changes the code both effects draw with, so the row still stands for both at OK.
+    #[test]
+    fn ok_from_a_shared_row_after_saving_an_edit_replaces_that_filter() {
+        let (mut panel, back, front) = shared_row(false);
+        panel.double_click("SVG Filter");
+        let mut app = panel.app();
+        let dialog = dialog_id(KIND);
+        answer_dialog(&mut app, dialog, &[(ACTION, json!("edit"))], false);
+        answer_dialog(&mut app, dialog, &[(CODE, json!(r#"<filter id="Shift"><feOffset dx="40"/></filter>"#)), (ACTION, json!("save"))], false);
+        let saved = effects(&app, back)[0].clone();
+        assert!(saved.params["xml"].as_str().unwrap().contains(r#"dx="40""#), "Save changes the stored code: {saved:?}");
+        assert_eq!(saved, effects(&app, front)[1]);
+        answer_dialog(&mut app, dialog, &[(SELECTED, json!("Third"))], true);
+        assert_eq!((names(&app, back), names(&app, front)), (vec!["Third".into()], vec!["Other".into(), "Third".into()]));
     }
 }
