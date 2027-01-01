@@ -320,14 +320,16 @@ impl Art {
 }
 
 /// The pixels of `px` that the object doesn't cover, each with the covered pixel it continues. Within
-/// the object's bounds they are paper, which continues none: past the bounds the object goes on as it
-/// ends there.
+/// the object's painted bounds they are paper, which continues none: past the bounds the object goes
+/// on as it ends there.
 fn uncovered<'a>(px: &'a [[u8; 4]], place: &'a Place, space: &PixelSpace) -> impl Iterator<Item = (usize, Option<usize>)> + use<'a> {
+    let sheet = space.on_paint();
+    let middle = sheet.center - space.center;
     let half = |size: f64| (0.5 * (size - place.px)).max(0.0);
-    let (wide, high) = (half(space.size.x), half(space.size.y));
+    let (wide, high) = (half(sheet.size.x), half(sheet.size.y));
     let continued = move |k: usize| {
-        let q = place.at(k % place.w, k / place.w);
-        let inner = Point::new(q.x.max(-wide).min(wide), q.y.max(-high).min(high));
+        let q = place.at(k % place.w, k / place.w) - middle;
+        let inner = Point::new(q.x.max(-wide).min(wide), q.y.max(-high).min(high)) + middle;
         place.index(inner).filter(|k| px[*k][3] > 0)
     };
     (0..px.len()).filter(move |k| px[*k][3] == 0).map(move |k| (k, continued(k)))
@@ -715,10 +717,13 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     }
     // One film lies over the whole object, so a fold goes on over the gaps between its parts.
     let [across, down, held] = tilt.map(|plane| art.soft(&plane, fold));
-    // Where no edge tilts it, the film is one bulge over the object, with the light on its middle.
-    let radius = (0.5 * space.size.x.min(space.size.y)).max(art.place.px);
+    // Where no edge tilts it, the film is one bulge over the object's painted bounds, with the light on
+    // its middle.
+    let sheet = space.on_paint();
+    let middle = sheet.center - space.center;
+    let radius = (0.5 * sheet.size.x.min(sheet.size.y)).max(art.place.px);
     let gloss = art.map(|x, y, k| {
-        let q = art.place.at(x, y).to_vec2() / radius;
+        let q = (art.place.at(x, y) - middle).to_vec2() / radius;
         let free = (1.0 - held[k]).clamp(0.0, 1.0);
         let round = |v: f64| if v.is_finite() { v.clamp(-2.0, 2.0) as f32 * free } else { 0.0 };
         let (x, y) = ((lean * across[k] + round(q.x)).abs(), (lean * down[k] + round(q.y)).abs());
@@ -852,7 +857,7 @@ pub(super) fn rough_pastels_reach(length: f64) -> f64 {
 /// Rough Pastels: the object under strokes that drag its colors up to the right, farther for a
 /// higher `length` (0..40). The `surface` breaks them up: its raised parts keep the object's own
 /// colors. A higher `detail` (1..20) makes each stroke stand out more from those beside it. The
-/// white of the paper within the object's bounds is dragged in as well. The strokes turn with the
+/// white of the paper within the object's painted bounds is dragged in as well. The strokes turn with the
 /// surface. Coverage is kept.
 pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (length, detail): (f64, f64), surface: &Surface) {
     if ![length, detail].iter().all(|v| v.is_finite()) || !surface.usable() {

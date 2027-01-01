@@ -95,6 +95,7 @@ pub use adjust::{
     adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment,
     is_channel, normalized_curve_points, with_recolored_images,
 };
+pub use bake::UNMEASURED_REACH;
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{

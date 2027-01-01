@@ -1172,10 +1172,8 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
     use vectorcraft_render::effects::holds_pathfinder;
 
     fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, compared: &Cell<usize>, out: &mut Vec<NodeId>) {
-        let earlier = Earlier::new(before);
-        for (i, n) in after.iter().enumerate() {
-            let old = earlier.get(i, n.id);
-            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) {
+        for (_, n, old) in vectorcraft_doc::changed_nodes(before, after) {
+            if editing == Some(n.id) {
                 continue;
             }
             if holds_pathfinder(n) {

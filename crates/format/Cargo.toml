@@ -23,12 +23,14 @@ memchr = { workspace = true }
 # file's access ACL on Linux (`keep_permissions`), and the rename that replaces nothing on Linux and
 # macOS (`rename_no_replace_at`). Already in Cargo.lock (tempfile), so this adds no new crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["std", "fs", "process"] }
+rustix = { workspace = true, features = ["std", "fs", "process", "system"] }
 
 # A safe call of `MoveFileExW` that replaces nothing (`rename_no_replace`, atomic.rs). Already in
-# Cargo.lock.
+# Cargo.lock. winsafe's safe call of `ReplaceFileW` (windows_replace.rs), which
+# apps/vectorcraft-cli and crates/render also use (MIT).
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 
 [features]
 test-access = []

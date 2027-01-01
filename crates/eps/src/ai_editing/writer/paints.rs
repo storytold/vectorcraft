@@ -1651,6 +1651,7 @@ impl TileCheck<'_, '_> {
                     Some(k) if *clip => &children[k..=k],
                     _ => &children[..],
                 };
+                // test-lint: allow brush-reach the editing data holds brush art without its live effects
                 fits(vectorcraft_brush::reach(self.symbols, n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1693,6 +1694,7 @@ impl TileCheck<'_, '_> {
                 })
             }
             _ => {
+                // test-lint: allow brush-reach the editing data holds brush art without its live effects
                 if !fits(vectorcraft_brush::reach_within(self.symbols, n))
                     || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
                 {
