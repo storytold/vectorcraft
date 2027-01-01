@@ -2281,6 +2281,24 @@ fn baseline_at(vertical: bool, at: Point, line: &vectorcraft_text::LineInfo) -> 
     if vertical { -at.x - (line.descent - line.ascent) / 2.0 } else { at.y }
 }
 
+/// Does a line that the file starts at `at` start in the row or column `cell`, which `line` is laid out
+/// in? A negative indent starts a line before its cell. Where another of the cells `beside` each other
+/// along the lines has that place too, as between columns without a gutter, the line is in the one in
+/// which `line` would start nearer to it.
+fn starts_in_cell(vertical: bool, at: Point, line: &vectorcraft_text::LineInfo, cell: Rect, beside: &[Rect]) -> bool {
+    let along = |r: Rect| if vertical { (r.y0, r.y1) } else { (r.x0, r.x1) };
+    let edge = |r: Rect| if line.para_rtl { along(r).1 } else { along(r).0 };
+    let start = if line.para_rtl { line.x1 } else { line.x0 };
+    let (place, height, (top, bottom)) = if vertical { (at.y, at.x, (cell.x0, cell.x1)) } else { (at.x, at.y, (cell.y0, cell.y1)) };
+    // How far from the place the line would start in the cell `r`, when that has the place.
+    let away = |r: Rect| {
+        let ((from, to), start) = (along(r), edge(r) + start - edge(cell));
+        (from.min(start) - SAME_LINE..=to.max(start) + SAME_LINE).contains(&place).then_some((place - start).abs())
+    };
+    (top - SAME_LINE..=bottom + SAME_LINE).contains(&height)
+        && away(cell).is_some_and(|own| beside.iter().filter_map(|r| away(*r)).all(|other| own <= other + SAME_LINE))
+}
+
 /// How far below the top of its cell the first line of the area type `probe`, laid out as `first`, has
 /// its baseline when that is at `want` in the layout's line space.
 fn hung_baseline(mut probe: TextObject, first: &vectorcraft_text::LineInfo, want: f64) -> f64 {
@@ -3590,15 +3608,17 @@ impl Story {
         let share = |by: f64| Some(by / first.ascent).filter(|part| part.abs() <= LineShift::MAX);
         // Does the file have as many lines, each in the row and column it is in here?
         let one_cell = (t.area.rows, t.area.columns) == (1, 1);
-        let in_its_cell = |(at, line): (&Point, &vectorcraft_text::LineInfo)| {
-            laid.frames.get(line.region).is_some_and(|cell| {
-                // A negative indent starts a line before its row or column.
-                let start = if line.para_rtl { line.x1 } else { line.x0 };
-                let start = if vertical { Rect::new(cell.x0, start, cell.x0, start) } else { Rect::new(start, cell.y0, start, cell.y0) };
-                cell.union(start).inflate(SAME_LINE, SAME_LINE).contains(*at)
+        let in_their_cells = || {
+            // The cells that the first one has beside it along the lines.
+            let across = |r: &Rect| if vertical { r.x0 } else { r.y0 };
+            let Some(first) = laid.frames.first().map(across) else { return false };
+            let beside: Vec<Rect> = laid.frames.iter().filter(|r| (across(r) - first).abs() < SAME_LINE).copied().collect();
+            places.iter().zip(&laid.lines).all(|(at, line)| {
+                let cell = laid.frames.get(line.region);
+                cell.is_some_and(|cell| starts_in_cell(vertical, *at, line, *cell, &beside))
             })
         };
-        let same_lines = places.len() == laid.lines.len() && (one_cell || places.iter().zip(&laid.lines).all(in_its_cell));
+        let same_lines = places.len() == laid.lines.len() && (one_cell || in_their_cells());
         let (mut of_first, mut of_last) = (0.0, 0.0);
         match (off(first_place, first), align) {
             (Some(by), VerticalAlign::Center | VerticalAlign::Bottom) if same_lines => of_first = share(by).unwrap_or(0.0),
@@ -8845,6 +8865,44 @@ mod tests {
         for moved in [false, true] {
             let file = own.iter().enumerate().map(|(k, l)| (if moved && k == last { second } else { l.x0 }, l.baseline - 2.0)).collect();
             assert_eq!(placed_paragraphs(&text, &long, &[options], file).0, !moved, "that line in the second column: {moved}");
+        }
+        // An empty line of right-aligned type starts where its column ends, which is where the second starts.
+        let (text, right) = ("1\r2\r\r4\r5\r6\r7\r8\r", Para { justify: 1, ..Para::default() });
+        let (_, t) = placed_paragraphs(text, &right, &[options], vec![]);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let own = &lay.lines;
+        assert!(own.len() == 8 && own[2].region == 0 && (own[2].x0 - lay.frames[1].x0).abs() < 1e-6, "{own:?}");
+        let file = own.iter().map(|l| (l.x0, l.baseline - 2.0)).collect();
+        assert!(placed_paragraphs(text, &right, &[options], file).0, "each line in its column");
+    }
+
+    /// The lines of vertical type in two parts, one below the other, go where the file has them when each
+    /// starts in its part. Without a gutter between the parts, a line that the file starts where the second
+    /// part does isn't in the first.
+    #[test]
+    fn vertical_lines_go_where_the_file_has_them_in_their_parts() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let laid = |lines: Vec<(f64, f64)>| {
+            let mut s = story(&"1\r".repeat(16), &[], &Para::default());
+            s.frames = vec![area_frame("/4 2 /8 0 /13 1")];
+            (s.vertical, s.lines) = (true, lines);
+            let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+            let placed = s.place_first_line(&mut node, 0, template, to_doc);
+            let NodeKind::Text(t) = node.kind else { panic!("area type") };
+            (placed, vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t))
+        };
+        let (_, own) = laid(vec![]);
+        let last = own.lines.iter().filter(|l| l.region == 0).count() - 1;
+        assert!(own.lines.len() == 16 && last < 15 && own.lines[15].region == 1, "{:?}", own.lines);
+        let columns: Vec<Point> = own.baselines().iter().map(|b| b.0).collect();
+        for moved in [false, true] {
+            // So far down from the anchor, and so far left of it, 2 points further right than here.
+            let start = |k: usize, at: Point| if moved && k == last { own.frames[1].y0 } else { at.y };
+            let file = columns.iter().enumerate().map(|(k, at)| (start(k, *at), -(at.x + 2.0))).collect();
+            let (placed, at) = laid(file);
+            assert_eq!(placed, !moved, "that line in the second part: {moved}");
+            let by = if moved { 0.0 } else { 2.0 };
+            assert!(at.baselines().iter().zip(&columns).all(|(a, b)| (a.0.x - b.x - by).abs() < 1e-6), "{moved}: {:?}", at.baselines());
         }
     }
 
