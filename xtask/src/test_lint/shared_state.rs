@@ -145,7 +145,7 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
 }
 
 /// The calls of the function `path` in `t`, each with its arguments.
-fn calls(file: &File, t: &TestFn, path: &str) -> Vec<(usize, String)> {
+fn calls(file: &File, t: &TestFn, path: &str) -> Vec<(usize, Span)> {
     let m = &file.m;
     let (module, name) = path.rsplit_once("::").unwrap_or(("", path));
     words(m, name.as_bytes(), t.open, t.close)
@@ -157,7 +157,7 @@ fn calls(file: &File, t: &TestFn, path: &str) -> Vec<(usize, String)> {
             // A method and a function that the test declares are others, and `stringify!` calls none.
             let other = head.ends_with(b".") || head.ends_with(b"fn") || !module.is_empty() && !norm_end(head).ends_with(&format!("{module}::"));
             let other = other || in_stringify(m, t.open, t.close, at);
-            (!other).then(|| (at, file.src_norm((open + 1, close))))
+            (!other).then_some((at, (open + 1, close)))
         })
         .collect()
 }
@@ -171,7 +171,13 @@ fn norm_end(head: &[u8]) -> String {
 /// The calls of `setter` in `t` that do not set what `reader` reads.
 fn changes(file: &File, t: &TestFn, setter: &str, reader: &str) -> Vec<usize> {
     let read = format!("{reader}()");
-    calls(file, t, setter).into_iter().filter(|(_, value)| after_path(value, &read) != Some("")).map(|(at, _)| at).collect()
+    calls(file, t, setter)
+        .into_iter()
+        .filter_map(|(at, (from, to))| {
+            let same = split_args(&file.m, from, to).first().is_some_and(|&arg| after_path(&file.src_norm(arg), &read) == Some(""));
+            (!same).then_some(at)
+        })
+        .collect()
 }
 
 /// What follows `last` in the argument `value`, when that starts with `last`, whatever module its
@@ -189,7 +195,13 @@ fn changes_of_language(file: &File, t: &TestFn) -> Vec<usize> {
         let code = after_path(value, "from_code(\"en\")");
         after_path(value, "Lang::EN") == Some("") || code.is_some_and(|rest| rest == ".unwrap()" || rest.starts_with(".expect("))
     };
-    calls(file, t, LANGUAGE).into_iter().filter(|(_, value)| value.contains("Lang::") && !english(value)).map(|(at, _)| at).collect()
+    calls(file, t, LANGUAGE)
+        .into_iter()
+        .filter_map(|(at, args)| {
+            let value = file.src_norm(args);
+            (value.contains("Lang::") && !english(&value)).then_some(at)
+        })
+        .collect()
 }
 
 /// The places of the string `text`, written with its quotes, in the code of `t`.
@@ -764,6 +776,7 @@ mod tests {
             CLEAR.replace("let _clear = Clear;", "let clear = 1;"),
             format!("if !crate::tests::in_own_process(\"t\") {{\nreturn;\n}}\n{CLEAR}"),
             "vectorcraft_text::set_hyphenation_exceptions(&vectorcraft_text::hyphenation_exceptions());".to_owned(),
+            "vectorcraft_render::set_rich_black_on_screen_by(vectorcraft_render::rich_black_on_screen(), Setter::unique());".to_owned(),
             "view.set_active(None);\nregistry::set_active(None);\nset_view(1);".to_owned(),
             "s.execute(\"prefs.get\", &json!({\"key\": \"hyphenationExceptions\"})).unwrap();".to_owned(),
             "s.execute(\"prefs.set\", &json!({\"key\": \"hyphenationExceptions\", \"value\": 1})).unwrap_err();".to_owned(),

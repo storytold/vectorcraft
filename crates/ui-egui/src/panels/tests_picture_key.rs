@@ -6,7 +6,8 @@ use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, Symbol};
 use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
-use vectorcraft_ui_dialogs::export_for_screens::artboards_key;
+use vectorcraft_ui_dialogs::caches::ArtboardThumbsCache;
+use vectorcraft_ui_dialogs::export_for_screens::cached_artboard_thumb;
 use vectorcraft_ui_dialogs::panels::symbols::{SymbolPictures, SymbolThumb};
 
 use super::layers::{NodeThumb, NodeThumbs};
@@ -92,8 +93,26 @@ fn an_artboards_picture_follows_the_black_on_screen() {
         return;
     }
     let doc = black_on_screen::page();
-    black_on_screen::assert_followed(|| {
-        let picture = vectorcraft_ui_dialogs::graphics::region_image(&doc, doc.artboards[0].rect, 20);
-        (artboards_key(1, 1), ThumbRender::Ready(picture))
+    let ctx = egui::Context::default();
+    let drawing = (1, 1);
+    let mut cache: Option<ArtboardThumbsCache> = None;
+    let [rich, accurate] = [true, false].map(|rich| {
+        black_on_screen::choose(rich);
+        let first = cached_artboard_thumb(&doc, drawing, &ctx, 0, &mut cache).unwrap();
+        let second = cached_artboard_thumb(&doc, drawing, &ctx, 0, &mut cache).unwrap();
+        assert_eq!(first.id(), second.id(), "the same choice keeps the texture");
+        first
     });
+    assert_ne!(rich.id(), accurate.id(), "the other choice creates a texture");
+    let mut delta = ctx.tex_manager().write().take_delta();
+    let [rich_pixel, accurate_pixel] = [rich.id(), accurate.id()].map(|id| {
+        let upload = delta.set.get(&id).and_then(|uploads| uploads.last()).expect("the texture was uploaded");
+        let egui::ImageData::Color(image) = &upload.image;
+        let [w, h] = image.size;
+        image.pixels[h / 2 * w + w / 2]
+    });
+    delta.clear();
+    assert_eq!(rich_pixel, egui::Color32::BLACK, "RGB black");
+    let ink = Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
+    assert!(accurate_pixel.to_array().into_iter().zip(ink).all(|(actual, expected)| actual.abs_diff(expected) <= 1), "ink: {accurate_pixel:?}");
 }

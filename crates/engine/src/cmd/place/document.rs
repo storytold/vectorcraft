@@ -1191,7 +1191,8 @@ impl PastedFolders {
             return None;
         }
         self.checks.remaining = self.checks.remaining.checked_sub(1)?;
-        let preview = full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active()))?;
+        let preview =
+            full_bytes(placed, blob).and_then(|_| current_preview(placed, blob, &cms::active(), vectorcraft_render::rich_black_on_screen()))?;
         Some(with_preview(blob, preview))
     }
 
@@ -2756,7 +2757,7 @@ mod tests {
         let first = prime_file(&inner, &[], Color::rgb(1.0, 0.0, 0.0));
         let _kept = prime_file(&outer, &[&inner], Color::BLACK);
         let cms = vectorcraft_color::cms::active();
-        let now = || super::current_preview(&placement(&outer.0), &outer.1, &cms).expect("a preview");
+        let now = || super::current_preview(&placement(&outer.0), &outer.1, &cms, true).expect("a preview");
         let red = now();
         assert_eq!(now(), red);
         drop(first);
@@ -2773,7 +2774,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.1.bytes, &second.1.bytes));
         let _kept = prime_file(&first, &[], Color::rgb(1.0, 0.0, 0.0));
         let cms = vectorcraft_color::cms::active();
-        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms);
+        let of = |blob: &ImageBlob| super::current_preview(&placement(&first.0), blob, &cms, true);
         let made = of(&second.1).expect("a preview of the read");
         for blob in [&first.1, &second.1] {
             assert_eq!(of(blob).as_deref(), Some(made.as_ref()), "both buffers show the same preview");

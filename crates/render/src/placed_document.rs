@@ -256,7 +256,7 @@ const PREVIEW_BLACKS: [&str; 2] = ["VectorCraft accurate black", "VectorCraft ri
 
 /// `preview` (a PNG or JPEG file) with a comment after its header that tells whether it shows pure CMYK
 /// black as RGB black (`rich`) or in the color of the ink ([`render_inside`]). [`preview_black`] reads it,
-/// also from a document saved with the preview.
+/// also from a document saved with the preview. The newest comment comes first, so it takes precedence.
 pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
     let comment = PREVIEW_BLACKS[usize::from(rich)];
     if preview.starts_with(&[0xff, 0xd8]) {
@@ -270,11 +270,29 @@ pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
 /// ([`with_black`]). `None` without the comment, as in the previews of earlier versions, which show the
 /// color of the ink.
 pub fn preview_black(bytes: &[u8]) -> Option<bool> {
-    /// The header and the comment of either format end before this.
-    const START: usize = 256;
-    let start = &bytes[..bytes.len().min(START)];
-    let holds = |comment: &str| start.windows(comment.len()).any(|part| part == comment.as_bytes());
-    PREVIEW_BLACKS.iter().position(|comment| holds(comment)).map(|rich| rich == 1)
+    let comment = if let Some(jpeg) = bytes.strip_prefix(b"\xff\xd8") {
+        let jpeg = if jpeg.starts_with(b"\xff\xe0") { jpeg_segment(jpeg)?.1 } else { jpeg };
+        if !jpeg.starts_with(b"\xff\xfe") {
+            return None;
+        }
+        jpeg_segment(jpeg)?.0
+    } else {
+        let ihdr = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")?;
+        let chunk = ihdr.get(17..)?; // 13 bytes of IHDR data and 4 of CRC.
+        let len = usize::try_from(u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?)).ok()?;
+        let text = chunk.get(4..)?.strip_prefix(b"tEXt")?;
+        let (data, rest) = text.split_at_checked(len)?;
+        rest.get(..4)?; // The chunk includes a CRC.
+        data.strip_prefix(b"Comment\0")?
+    };
+    PREVIEW_BLACKS.iter().position(|text| text.as_bytes() == comment).map(|rich| rich == 1)
+}
+
+/// A JPEG segment's payload and the bytes after it. The length includes its own two bytes.
+fn jpeg_segment(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let len = usize::from(u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?));
+    let (segment, rest) = bytes.get(2..)?.split_at_checked(len)?;
+    Some((segment.get(2..)?, rest))
 }
 
 /// Whether the saved preview `bytes` shows file `key` as a frame does now that has the active color

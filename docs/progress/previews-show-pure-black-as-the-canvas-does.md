@@ -4,6 +4,6 @@ The previews of art follow Preferences › Appearance of Black › On Screen (`b
 
 This covers Navigator, the bookmarks in History, the rows of Layers and Links, Transparency, Symbols, Brushes, Graphic Styles, pattern swatches, Artboards, Asset Export, Export for Screens, Flattener Preview, graph designs, the pages in the PDF import options, the fold preview of packaging, and placed files that hold art.
 
-The preview that a document stores for a placed file records which black it shows. When that is not the black of the setting, the canvas reads the placed file again. It shows the stored preview until the file is read, or when the file can't be found. A preview stored by an earlier version has no such record and counts as showing the color of the CMYK profile. Saving the document replaces a stored preview that records the other black.
+The preview that a document stores for a placed file records which black it shows. When that is not the black of the setting, the canvas reads the placed file again. It shows the stored preview until the file is read, or when the file can't be found. A preview stored by an earlier version has no such record and counts as showing the color of the CMYK profile. Saving the document replaces a stored preview that records the other black when the placed file has been read.
 
 The picture of the document that is saved in its file, and the thumbnail saved with a library item, keep the black they were saved with. Exports follow Printing / Exporting (`blackOutput`).

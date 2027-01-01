@@ -4608,17 +4608,45 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() 
 /// A preview's file, a PNG or a JPEG, tells which black the preview shows, and has the pixels that it had without that.
 #[test]
 fn the_file_of_a_preview_tells_its_black() {
+    use crate::encode::{png, web};
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, decode, encode};
+
     let image = Image::from_raw(16, 16, ChannelLayout::Rgb, SampleType::U8, [200, 30, 90].repeat(16 * 16)).unwrap();
     for format in [Format::Png, Format::Jpeg] {
         let file = encode(&image, format, &EncodeOptions::default()).unwrap();
         assert_eq!(placed_document::preview_black(&file), None, "{format:?}");
-        for rich in [false, true] {
+        for (rich, mark) in [(false, "VectorCraft accurate black"), (true, "VectorCraft rich black")] {
             let told = placed_document::with_black(file.clone(), rich);
             assert_eq!(placed_document::preview_black(&told), Some(rich), "{format:?}");
             assert!(decode(&told).unwrap().to_rgba8() == decode(&file).unwrap().to_rgba8(), "{format:?}");
+
+            let start = told.windows(mark.len()).position(|part| part == mark.as_bytes()).unwrap();
+            let end = start + mark.len() + if format == Format::Png { 4 } else { 0 };
+            for len in 0..told.len() {
+                assert_eq!(placed_document::preview_black(&told[..len]), (len >= end).then_some(rich), "{format:?}, {len} bytes");
+            }
+
+            let twice = placed_document::with_black(told.clone(), !rich);
+            assert_eq!(placed_document::preview_black(&twice), Some(!rich), "{format:?}, marked twice");
+
+            let elsewhere = if format == Format::Png { png::with_srgb(told) } else { web::jpeg_comment(told, "Another comment") };
+            assert_eq!(placed_document::preview_black(&elsewhere), None, "{format:?}, mark in a later position");
+
+            let longer = format!("{mark} with extra text");
+            let longer = if format == Format::Png {
+                png::with_text(file.clone(), &[("Comment", longer.into())])
+            } else {
+                web::jpeg_comment(file.clone(), &longer)
+            };
+            assert_eq!(placed_document::preview_black(&longer), None, "{format:?}, mark in a longer comment");
+            if format == Format::Png {
+                let title = png::with_text(file.clone(), &[("Title", mark.into())]);
+                assert_eq!(placed_document::preview_black(&title), None, "mark under another keyword");
+            }
         }
     }
+    let without_app0 = placed_document::with_black(vec![0xff, 0xd8, 0xff, 0xd9], true);
+    assert_eq!(placed_document::preview_black(&without_app0), Some(true), "JPEG comment directly after SOI");
 }
 
 /// A saved preview stands for its file with the pure CMYK black that it tells, and one that tells none shows the
