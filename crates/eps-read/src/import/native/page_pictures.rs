@@ -6,7 +6,7 @@ use std::io::Cursor;
 
 use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo};
 
-use super::build::{Frame, page_for};
+use super::build::Frame;
 use super::compare::{non_printing_in, on_page};
 use super::{Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, Rect, ai};
 
@@ -184,9 +184,8 @@ fn pictures_on<'a>(frame: &Frame<'a>, images: usize) -> Option<Vec<PagePicture<'
     if images.saturating_mul(shown.len()) > max_picture_pairs() {
         return None;
     }
-    let areas: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
     let pictures = shown.into_iter().filter_map(|ShownImage { node, image, masked, clear }| {
-        let (_, to_doc) = frame.pages.get(page_for(node.visual_bounds()?, &areas))?;
+        let (_, to_doc) = frame.pages.get(frame.page_of(node, node.visual_bounds()?))?;
         Some(PagePicture { node, image, masked, clear, corners: corners(image, *to_doc) })
     });
     Some(pictures.collect())

@@ -726,7 +726,7 @@ arrowhead	Target	Céltábla
 	Collapse Panel Group	Panelcsoport összecsukása
 	Cycle Display Sizes	Megjelenítési méretek váltása
 	Close Path	Útvonal lezárása
-	Close paths when ends are within:	Útvonalak lezárása, ha a végek távolsága legfeljebb:
+	Close paths when ends are within	Útvonalak lezárása, ha a végek távolsága legfeljebb
 	Clumped	Csomós
 	Cmd	Cmd
 	CMYK	CMYK
@@ -1416,7 +1416,9 @@ page-box	Trim	Vágott méret
 	Edit Pattern	Mintázat szerkesztése
 	Edit PDF Preset	PDF-előbeállítás szerkesztése
 	Edit Print Preset	Nyomtatási előbeállítás szerkesztése
-	Edit selected paths within:	Kijelölt útvonalak szerkesztése ezen a távolságon belül:
+	Edit selected paths	Kijelölt útvonalak szerkesztése
+	Edit selected paths within	Kijelölt útvonalak szerkesztése ezen a távolságon belül
+	Within:	Ezen a távolságon belül:
 	Edit Selection	Kijelölés szerkesztése
 	Edit Selection…	Kijelölés szerkesztése…
 	Edit Symbol	Szimbólum szerkesztése
@@ -2651,10 +2653,10 @@ file-filter	Templates	Sablonok
 	Justification…	Sorkizárás…
 	Justify	Sorkizárt
 	Justify all lines	Sorkizárás minden sorra
-	Align Top	Igazítás felülre
-	Align Center	Igazítás függőlegesen középre
-	Align Bottom	Igazítás alulra
-	Justify Vertically	Függőleges sorkizárás
+	Align Text to Top	Igazítás felülre
+	Center Text Vertically	Igazítás függőlegesen középre
+	Align Text to Bottom	Igazítás alulra
+	Justify Text Vertically	Függőleges sorkizárás
 	Justify with last line aligned center	Sorkizárás, utolsó sor középre
 	Justify with last line aligned left	Sorkizárás, utolsó sor balra
 	Justify with last line aligned right	Sorkizárás, utolsó sor jobbra

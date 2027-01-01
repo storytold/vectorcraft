@@ -4243,6 +4243,14 @@ fn a_data_set_reports_the_linked_color_note_once_like_relink() {
     }
 }
 
+/// A PNG chunk of the type `kind` with `data`. It goes after the first 33 bytes of a PNG, its signature
+/// and `IHDR`.
+#[allow(clippy::unwrap_used, reason = "a test helper: data too long for a chunk fails the test")]
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let body = [&kind[..], data].concat();
+    [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &body, &crc32fast::hash(&body).to_be_bytes()].concat()
+}
+
 #[test]
 fn a_turned_linked_png_keeps_its_named_color_space() {
     let _restore = restored_settings();
@@ -4251,14 +4259,10 @@ fn a_turned_linked_png_keeps_its_named_color_space() {
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(3, 2, image::Rgb(GREEN)).write_to(&mut png, image::ImageFormat::Png).unwrap();
     let png = png.into_inner();
-    let chunk = |kind: &[u8; 4], data: &[u8]| {
-        let body = [&kind[..], data].concat();
-        [&u32::try_from(data.len()).unwrap().to_be_bytes()[..], &body, &crc32fast::hash(&body).to_be_bytes()].concat()
-    };
     let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
-    let turned = chunk(b"eXIf", exif);
-    let padding = chunk(b"vpAg", &vec![0; vectorcraft_doc::source::HEAD]);
-    let named = [&png[..33], &turned, &padding, &chunk(b"sRGB", &[0]), &png[33..]].concat();
+    let turned = png_chunk(b"eXIf", exif);
+    let padding = png_chunk(b"vpAg", &vec![0; vectorcraft_doc::source::HEAD]);
+    let named = [&png[..33], &turned, &padding, &png_chunk(b"sRGB", &[0]), &png[33..]].concat();
     std::fs::write(&plain, [&png[..33], &turned, &padding, &png[33..]].concat()).unwrap();
     std::fs::write(&tagged, &named).unwrap();
     let place = |path: &std::path::Path| {
@@ -4313,6 +4317,142 @@ fn a_bmp_that_names_its_color_space_keeps_its_colors() {
     assert_eq!(unnamed.as_deref(), Some(&cms::icc_bytes(cms::DISPLAY_P3).unwrap()[..]));
     for (size, kind) in [(124, b"BGRs"), (108, b"BGRs"), (108, b"\0\0\0\0")] {
         assert_eq!(profile_of(size, kind), None, "{size} {kind:?}");
+    }
+}
+
+/// EXIF data whose ColorSpace is `value`. The first directory only names the Exif directory, which has
+/// that tag.
+fn exif_color_space(value: u16) -> Vec<u8> {
+    let [low, high] = value.to_le_bytes();
+    let first = [1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0];
+    let exif = [1, 0, 0x01, 0xa0, 3, 0, 1, 0, 0, 0, low, high, 0, 0, 0, 0, 0, 0];
+    [&b"II\x2a\0\x08\0\0\0"[..], &first, &exif].concat()
+}
+
+/// RGB images of [`GREEN`] without an ICC profile: the name and the bytes of each file, and whether the
+/// file says in another way that its numbers are sRGB.
+#[allow(clippy::unwrap_used, reason = "a test helper: an image that can't be written fails the test")]
+fn green_files_without_a_profile() -> Vec<(&'static str, Vec<u8>, bool)> {
+    use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+    let encoded = |format, color_space| {
+        let samples = GREEN.repeat((GREEN_SIDE * GREEN_SIDE) as usize);
+        let mut image = Image::from_u8(GREEN_SIDE, GREEN_SIDE, ChannelLayout::Rgb, samples).unwrap();
+        image.meta.exif = Some(exif_color_space(color_space));
+        encode(&image, format, &Default::default()).unwrap()
+    };
+    let (jpeg, srgb) = (untagged_green_jpeg(), exif_color_space(1));
+    let named = jpeg_with_exif(&jpeg, &srgb);
+    // The EXIF data comes after the bytes at the start of a file that are read to tell its format.
+    let comment = vec![0; vectorcraft_doc::source::HEAD / 2];
+    let far = (0..2).fold(named.clone(), |file, _| jpeg_with_segment(&file, 0xfe, &comment));
+    let png = untagged_green_png();
+    let gamma = png_chunk(b"gAMA", &45_455u32.to_be_bytes());
+    let chromaticities = [31_270u32, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000].map(u32::to_be_bytes).concat();
+    vec![
+        ("named.jpg", named, true),
+        ("far.jpg", far, true),
+        ("uncalibrated.jpg", jpeg_with_exif(&jpeg, &exif_color_space(0xffff)), false),
+        // The data ends within the Exif directory.
+        ("damaged.jpg", jpeg_with_exif(&jpeg, &srgb[..30]), false),
+        ("named.webp", encoded(Format::WebP, 1), true),
+        ("uncalibrated.webp", encoded(Format::WebP, 0xffff), false),
+        ("named.tif", encoded(Format::Tiff, 1), true),
+        ("uncalibrated.tif", encoded(Format::Tiff, 0xffff), false),
+        ("named.png", [&png[..33], &gamma, &png_chunk(b"cHRM", &chromaticities), &png[33..]].concat(), true),
+        ("gamma.png", [&png[..33], &gamma, &png[33..]].concat(), false),
+    ]
+}
+
+/// A session whose document is assigned the RGB profile Display P3.
+fn display_p3_session() -> Session {
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+    s
+}
+
+/// Checks that the one image of the document in front has the numbers [`GREEN`]: without a profile, as
+/// sRGB, when its file `named` that space, else with the profile Display P3.
+#[allow(clippy::unwrap_used, reason = "a test helper: a built-in profile that can't be read fails the test")]
+fn check_green_in_srgb_or_p3(s: &Session, named: bool, what: &str) {
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let numbers = GREEN.map(i32::from);
+    let in_p3 = green_through(&p3, &cms::working());
+    assert!(!near_rgb(in_p3, numbers), "the profiles differ: {in_p3:?}");
+    let (_, pixels, icc) = only_image(s);
+    assert!(icc.as_deref() == (!named).then_some(&*p3), "{what}: the profile");
+    for px in end_pixels(&pixels) {
+        assert!(near_rgb(px, numbers), "{what}: {px:?}, not {numbers:?}");
+    }
+    let (got, want) = (drawn_image(s), if named { numbers } else { in_p3 });
+    assert!(near_rgb(got, want), "{what}: shown as {got:?}, not {want:?}");
+}
+
+/// A placed image whose file says without a profile that its numbers are sRGB keeps its colors in a
+/// document of another RGB profile, linked or embedded. The numbers of the others are the document's.
+#[test]
+fn a_placed_image_that_names_srgb_keeps_its_colors() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (name, file, named) in green_files_without_a_profile() {
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        for link in [true, false] {
+            let mut s = display_p3_session();
+            let r = exec(&mut s, "file.place", json!({"path": path, "link": link}));
+            assert_eq!(r["warnings"], json!([]), "{name}, link: {link}");
+            check_green_in_srgb_or_p3(&s, named, &format!("{name}, link: {link}"));
+        }
+    }
+}
+
+/// Every command that reads an image file for an image already in the document looks for the color space
+/// in its EXIF data, and Update Links does so again when another file is at the path.
+#[test]
+fn a_jpeg_is_asked_for_its_color_space_each_time_it_is_read() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb-again");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, first) = (dir.join("photo.jpg"), dir.join("first.png"));
+    std::fs::write(&first, green_png(&cms::icc_bytes(cms::SRGB).unwrap())).unwrap();
+    let [srgb, uncalibrated] = [1, 0xffff].map(|color_space| jpeg_with_exif(&untagged_green_jpeg(), &exif_color_space(color_space)));
+    for (file, other, named) in [(&srgb, &uncalibrated, true), (&uncalibrated, &srgb, false)] {
+        let check = |s: &Session, named: bool, how: &str| check_green_in_srgb_or_p3(s, named, &format!("{how}, names sRGB: {named}"));
+        std::fs::write(&path, file).unwrap();
+        let mut s = display_p3_session();
+        exec(&mut s, "file.place", json!({"path": first}));
+        let id = image_nodes(&s)[0].id.0;
+        exec(&mut s, "links.relink", json!({"ids": [id], "path": path}));
+        check(&s, named, "relinked");
+        check(&opened_again(&mut s, &dir), named, "the document opened again");
+        std::fs::write(&path, other).unwrap();
+        assert_eq!(exec(&mut s, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+        check(&s, !named, "updated from the other file");
+        exec(&mut s, "links.embed", json!({"ids": [id]}));
+        check(&s, !named, "embedded");
+        exec(&mut s, "links.replaceEmbedded", json!({"ids": [id], "dataBase64": b64(file)}));
+        check(&s, named, "replaced");
+    }
+}
+
+/// An image file that names sRGB without a profile isn't missing one when it opens: the profile that an
+/// answer assigns to a file without one goes neither to the document nor to the image.
+#[test]
+fn an_opened_image_file_that_names_srgb_takes_no_assigned_profile() {
+    let _g = settings();
+    let dir = fresh_dir("names-srgb-open");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let used = json!({"issue": "missing", "model": "rgb", "choice": "assign"});
+    for (name, file, named) in green_files_without_a_profile() {
+        let path = dir.join(name);
+        std::fs::write(&path, file).unwrap();
+        let mut s = session();
+        let r = exec(&mut s, "document.open", json!({"path": path, "profileChoice": "assign", "assignProfile": cms::DISPLAY_P3}));
+        assert_eq!(r.get("profileChoice"), (!named).then_some(&used), "{name}");
+        let ds = s.doc().unwrap();
+        assert_eq!(ds.is_dirty(), !named, "{name}: unsaved changes");
+        assert_eq!(doc_profiles(&ds.doc).0.as_deref(), (!named).then_some(cms::DISPLAY_P3), "{name}");
+        check_green_in_srgb_or_p3(&s, named, name);
     }
 }
 
@@ -5800,21 +5940,36 @@ fn green_tiff_of((width, height): (u32, u32), ppi: f64, icc: &[u8]) -> Vec<u8> {
     write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi, icc: Some(icc), xmp: None }).unwrap()
 }
 
-/// A JPEG of [`GREEN`] with the ICC profile `icc`.
+/// A JPEG of [`GREEN`] without a profile.
 #[allow(clippy::unwrap_used, reason = "a test helper: a JPEG that can't be written fails the test")]
-fn green_jpeg(icc: &[u8]) -> Vec<u8> {
+fn untagged_green_jpeg() -> Vec<u8> {
     let mut plain = Vec::new();
     let img = image::RgbImage::from_pixel(GREEN_SIDE, GREEN_SIDE, image::Rgb(GREEN));
     img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut plain, 100)).unwrap();
-    vectorcraft_doc::cmyk::jpeg_with_icc(&plain, icc).unwrap()
+    plain
+}
+
+/// A JPEG of [`GREEN`] with the ICC profile `icc`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a profile that can't be written fails the test")]
+fn green_jpeg(icc: &[u8]) -> Vec<u8> {
+    vectorcraft_doc::cmyk::jpeg_with_icc(&untagged_green_jpeg(), icc).unwrap()
+}
+
+/// JPEG `jpeg` with a segment of `data` and the marker `marker` before its other ones.
+#[allow(clippy::unwrap_used, reason = "a test helper: data too long for a segment fails the test")]
+fn jpeg_with_segment(jpeg: &[u8], marker: u8, data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(data.len() + 2).unwrap().to_be_bytes();
+    [&jpeg[..2], &[0xff, marker], &len, data, &jpeg[2..]].concat()
+}
+
+/// JPEG `jpeg` with the EXIF data `exif`.
+fn jpeg_with_exif(jpeg: &[u8], exif: &[u8]) -> Vec<u8> {
+    jpeg_with_segment(jpeg, 0xe1, &[&b"Exif\0\0"[..], exif].concat())
 }
 
 /// JPEG `jpeg` with an EXIF block whose Orientation turns it a quarter.
-#[allow(clippy::unwrap_used, reason = "a test helper: an EXIF block too long for its segment fails the test")]
 fn turned_jpeg(jpeg: &[u8]) -> Vec<u8> {
-    let exif = [b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat();
-    let len = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
-    [&jpeg[..2], &[0xff, 0xe1], &len, &exif, &jpeg[2..]].concat()
+    jpeg_with_exif(jpeg, &[b"II\x2a\0\x08\0\0\0\x01\0".as_slice(), &[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0], &[0; 4]].concat())
 }
 
 /// Little-endian TIFF `tiff`, which names no orientation, with one that turns it a quarter: its
@@ -6462,7 +6617,13 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let [_, (_, one_way_jpeg), _] = magenta_cmyk_files(&one_way);
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
-    for (name, bytes, want) in [
+    let png = untagged_green_png();
+    let png_in_p3 = [&png[..33], &png_chunk(b"cICP", &[12, 13, 0, 1]), &png[33..]].concat();
+    let without_a_profile = green_files_without_a_profile().into_iter().map(|(name, bytes, named)| {
+        let asked = (!named).then_some((missing, Rgb, None, "assignWorking"));
+        (name, bytes, asked)
+    });
+    for (name, bytes, want) in without_a_profile.chain([
         ("wide.png", green_png(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("wide.jpg", green_jpeg(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("wide.tif", green_tiff(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
@@ -6478,7 +6639,11 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("core-gray.bmp", core_gray, None),
         ("core-color.bmp", bmp(true, &table), Some((missing, Rgb, None, "assignWorking"))),
         ("rgb.bmp", rgb_bmp.into_inner(), Some((missing, Rgb, None, "assignWorking"))),
-        ("srgb.bmp", typed_bmp(124, b"BGRs"), Some((missing, Rgb, None, "assignWorking"))),
+        ("srgb.bmp", typed_bmp(124, b"BGRs"), None),
+        ("srgb.png", vectorcraft_render::encode::png::with_srgb(untagged_green_png()), None),
+        // The image shows the numbers of these two as sRGB, which isn't the space they name.
+        ("calibrated.bmp", typed_bmp(124, b"\0\0\0\0"), Some((missing, Rgb, None, "assignWorking"))),
+        ("p3.png", png_in_p3, Some((missing, Rgb, None, "assignWorking"))),
         ("embedded.bmp", typed_bmp(124, b"DEBM"), None),
         ("linked.bmp", typed_bmp(124, b"KNIL"), None),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
@@ -6495,7 +6660,7 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("wide-big.tif", big_tiff(&wide), Some((mismatch, Rgb, name_of(&wide), "convert"))),
         ("swapped.jp2", jpeg_2000, Some((mismatch, Rgb, name_of(&swapped), "convert"))),
         ("plain.jp2", include_bytes!("fixtures/jpeg2000/checker.jp2").to_vec(), None),
-    ] {
+    ]) {
         let read = |p: &serde_json::Value, ask: bool| read_for_open_asking(name, &bytes, None, p, false, false, ask).unwrap();
         let asked = read(&json!({}), true).question();
         assert_eq!(asked.map(|q| (q.issue, q.model, q.profile, q.default.id())), want, "{name}");
