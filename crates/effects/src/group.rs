@@ -706,7 +706,7 @@ fn placed_graphics(doc: &Document, t: &TextObject) -> Vec<String> {
         return vec![];
     }
     let t = doc.inline_resolved(t);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     layout.inlines.iter().filter_map(|i| Some(t.runs.get(i.run)?.inline.as_ref()?.symbol.clone())).collect()
 }
 

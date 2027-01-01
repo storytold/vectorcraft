@@ -369,7 +369,7 @@ fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
 /// The laid-out outlines shared by appearance rows, character paints and brush expansion.
 struct TextArt<'a> {
     text: Cow<'a, TextObject>,
-    layout: TextLayout,
+    layout: Arc<TextLayout>,
     bars: Vec<(usize, BezPath)>,
 }
 
@@ -2108,7 +2108,7 @@ mod tests {
             let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
             t.xf = Affine::translate((50.0, 50.0)) * type_scale;
             let mut text = TextArt::new(&d, &t);
-            let glyph = &mut text.layout.glyphs[0];
+            let glyph = &mut Arc::make_mut(&mut text.layout).glyphs[0];
             (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
             for (x, shows) in pages {
                 let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);

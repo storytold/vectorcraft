@@ -79,6 +79,7 @@ fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
 
 pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let f = writable("document.serialize", Some(text_param(p, "format", "document.serialize")?.unwrap_or("vectorcraft")), None)?;
     let unused = unused_option_notes("document.serialize", f, p);
     let expanded = expand_export_presets(s, "document.serialize", f, p)?;
@@ -141,6 +142,7 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", "document.export")?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
@@ -2516,6 +2518,7 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EXPORT_SELECTION;
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", C)?;
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
@@ -2616,6 +2619,7 @@ impl Session {
         open: impl FnOnce() -> std::io::Result<W>,
     ) -> Result<(Value, Option<W>)> {
         let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _layouts = vectorcraft_text::OutputLayouts::begin();
         let mut writer = None;
         let reply = self.execute_with(EXPORT_SELECTION, params, |s, spec, p| {
             if !returns_native(p)? {

@@ -2763,7 +2763,7 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 /// path of the contours of its fonts.
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill()
 }
 
@@ -2771,7 +2771,7 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
 /// A shared group stroke uses that outside when it preserves the fill region.
 pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: bool) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let paths = outline_of_all(&layout, &vectorcraft_text::decorations(&layout, db, t), stroked || TypeOnOnePath::is_stroked());
     TypeOnOnePath::shared_paths(paths, stroked).into_stroke()
 }
@@ -2780,7 +2780,7 @@ pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: boo
 /// follows the outside of its letters too. `hidden`: the type keeps hidden strokes on its characters.
 pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: bool) -> Vec<kurbo::BezPath> {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let around = TypeOnOnePath::is_stroked();
     let own_stroke = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
     let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_stroke(style), false);
@@ -3880,8 +3880,8 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
 /// a graphic of a symbol in its own art is. One in the text that does not fit its frame is not drawn.
 pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl Iterator<Item = &'t str> + use<'t> {
     let holds_any = t.runs.iter().any(|run| run.inline.is_some());
-    let layout = holds_any.then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t)));
-    let in_lines: HashSet<usize> = layout.into_iter().flat_map(|layout| layout.glyphs).map(|glyph| glyph.run).collect();
+    let layout = holds_any.then(|| vectorcraft_text::laid_out(&doc.inline_resolved(t)));
+    let in_lines: HashSet<usize> = layout.iter().flat_map(|layout| &layout.glyphs).map(|glyph| glyph.run).collect();
     let runs = t.runs.iter().enumerate().filter(move |(i, _)| in_lines.contains(i));
     runs.filter_map(|(_, run)| run.inline.as_ref()).map(|art| art.symbol.as_str())
 }
@@ -3889,7 +3889,7 @@ pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl It
 /// At the depth limit, only graphics that would have been placed count as dropped.
 fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
     let t = doc.inline_resolved(t);
-    if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+    if !vectorcraft_text::laid_out(&t).inlines.is_empty() {
         INLINES_DROPPED.set(true);
     }
 }
@@ -4235,9 +4235,9 @@ fn outline_text_pieces<E>(
     let db = vectorcraft_text::FontDb::global();
     let rows_as = if let OutlinePaint::RowRaster(rows_as) = paint { Some(rows_as) } else { None };
     let ink_links = rows_as.is_some_and(|rows| rows.ink_links);
-    let mut layout = if ink_links { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    let mut layout = if ink_links { Arc::new(vectorcraft_text::layout_for_proof(db, t)) } else { vectorcraft_text::laid_out(t) };
     if let Some(view) = rows_as.and_then(|rows| rows.snap) {
-        layout.snap_to_pixels(view * t.xf);
+        Arc::make_mut(&mut layout).snap_to_pixels(view * t.xf);
     }
     let letters = LetterOutlines::new(n, t, (db, &layout), drawn, &reserve)?;
     let bounds = layout.bounds;
@@ -4393,7 +4393,7 @@ fn letters_to_fill<E>(
 
     reserve(1)?;
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let mut children: Vec<Arc<Node>> = vec![];
     for mut piece in outline_colour_glyphs(&layout, t.xf, reserve)?.into_values().flatten() {
         set_outline_id(&mut piece, n.id);
@@ -4475,7 +4475,7 @@ pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
     }
     let t = doc.inline_resolved(t);
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, &t);
+    let layout = vectorcraft_text::laid_out(&t);
     type_row_outlines_fit(outline_copies_fit, &t, db, &layout, &below[..from], &above[to..])
 }
 
@@ -4499,7 +4499,7 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
     let (under, over) = {
         let t = doc.inline_resolved(t);
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, &t);
+        let layout = vectorcraft_text::laid_out(&t);
         if !type_row_outlines_fit(take_outline_copies, &t, db, &layout, &below[..from], &above[to..]) {
             return None;
         }

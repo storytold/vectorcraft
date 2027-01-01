@@ -2023,7 +2023,7 @@ impl<'a> Writer<'a> {
         let resolved = self.doc.inline_resolved(t);
         let t = &*resolved;
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = carried_styles(t);
         self.written_type.note_outlined(db, t, &layout, &|_| true, &|st| carries(&carried, st));
         let bars = vectorcraft_text::decorations(&layout, db, t);

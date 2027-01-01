@@ -5936,7 +5936,7 @@ fn without_effects(n: &Node) -> Node {
 /// type's own fills and strokes at another place. A pattern that the look doesn't have (hidden, say)
 /// is placed by the style.
 fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: &Document) -> Option<(Appearance, BezPath)> {
-    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    let bounds = t.xf.transform_rect_bbox(vectorcraft_text::laid_out(t).bounds);
     let mut placed = (*orig.appearance).clone();
     placed.pin_gradients(bounds);
     let outlines;
