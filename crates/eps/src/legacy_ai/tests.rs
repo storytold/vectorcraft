@@ -6630,7 +6630,7 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
 
 /// What the effects of a group in a blurred one draw where its members have no paint counts as shown: a hidden
 /// object after the group goes over the image. One in the group stays under its Crop Marks and over its white
-/// background. An effect that draws nothing there, and a background of a group without members, leave it under.
+/// background. An effect that draws nothing there leaves it under, as all do in a group without members.
 #[test]
 fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
@@ -6638,6 +6638,7 @@ fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     for (drawing, member, in_group, over) in [
         (marks(true), true, false, true),
         (marks(true), true, true, false),
+        (marks(true), false, false, false),
         (marks(false), true, false, false),
         (white(), true, false, true),
         (white(), true, true, true),
