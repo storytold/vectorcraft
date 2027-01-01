@@ -17622,10 +17622,8 @@ document already has and the filters `svgFilter.define` would refuse (`{added, s
 step. `svgFilter.apply {name, ids?|id?, item?, index?, aligned?}` applies one as the live effect `svg.filter`, as `effect.apply` does,
 in one undo step; with `index` it puts the filter in the place of the applied `svg.filter` effect at that index of
 `item`, as `effect.setParams` does, and an index that is not an applied SVG filter is an error. With `aligned: true`,
-`index` and `item` are rows of one object's stack, as in `effect.setParams`. Each other object changes its equal effect,
-wherever it is in its list. Among an object's own effects without an equal one, the SVG filter at the same index is
-changed instead, whatever its name, if it fits the stacking order. An object with neither is left out, and so is the
-art of a graph design in a series, which only supplies the rows. The effect (`{name, xml, scale, origin}`) names the document's filter: editing the filter changes
+`index` and `item` are rows of one object's stack, and the filter replaces the effects that `effect.setParams` with
+`aligned: true` would edit, by the rules for aligned rows under [Common command tools](#common-command-tools). The effect (`{name, xml, scale, origin}`) names the document's filter: editing the filter changes
 what every object that uses it draws, in the edit's one undo step, and an application after an edit takes the edited
 filter. Deleting a filter that objects use leaves their effects in place, still named, drawing nothing (their `xml`
 empty) until a filter of that name is defined or imported again. A pasted effect that names one of the document's
@@ -17657,9 +17655,8 @@ listed before Rasterize. The object's or group's own Transform effect without co
 and Scale Strokes & Effects or Transform Patterns on, and Scale Strokes & Effects scales its `scale`. The Transform
 effect of a group or layer that holds a path does the same, without copies, to the path's own filter and to the filter
 of each copy of the path. `ui.svgFilterDialog {}` opens Apply
-SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs. With
-several objects selected, that is the effect the row stands for in each of them, except the art of a graph design in a
-series, which can supply the row but is not changed.
+SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs; for
+a row shared by several selected objects whose appearances differ, OK runs `svgFilter.apply` with `aligned: true`.
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
 
 The canvas, raster export, printing and PDF draw the filter with the object as its source graphic, its user space

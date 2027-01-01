@@ -1042,8 +1042,9 @@ fn shared_filter() -> (Session, [NodeId; 3]) {
     (s, [a, b, c])
 }
 
-/// With `aligned`, the filter at `index` of the first object is replaced wherever each other object has it, and an
-/// object without it is left out, in one undo step with a default's copy. Without `aligned`, `index` is each object's.
+/// With `aligned`, the filter at `index` of the first object is also replaced in an object that has it at another
+/// index, and an object without it is left out, in one undo step with a default's copy. Without `aligned`, `index` is
+/// each object's.
 #[test]
 fn an_aligned_apply_replaces_the_shared_filter_in_every_object() {
     let (mut s, [a, b, c]) = shared_filter();
