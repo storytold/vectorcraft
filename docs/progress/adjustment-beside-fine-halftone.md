@@ -1,0 +1,1 @@
+An object whose Vector Halftone has a screen too fine to make dots shows its color adjustments on the canvas, as it did in SVG and PDF exports and with Expand Appearance. Before, the canvas drew the object in its own colors. Test: `an_adjustment_shows_beside_a_halftone_too_fine_to_draw` in `crates/engine-tests-paint/src/tests/adjust.rs`.

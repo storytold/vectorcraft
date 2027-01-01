@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_render::effects;
 
 use crate::*;
 
@@ -195,4 +196,57 @@ fn adjustments_survive_the_native_file() {
     let e = found.expect("the effect is kept");
     assert_eq!(e.id, "adjust.curves");
     assert_eq!(e.params["points"], "0,0 64,32 255,255");
+}
+
+/// A Vector Halftone with a screen too fine to make dots of the object leaves the object as it is, with its color
+/// adjustments: on the canvas as in the SVG and PDF exports, with and without an effect that builds faces. So does
+/// Expand Appearance, where it expands the object.
+#[test]
+fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
+    let drawn = |d: &vectorcraft_doc::Document| {
+        vectorcraft_render::Renderer::new().render_region(d, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true).pixels
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count();
+    for (what, faces) in [
+        ("path", None),
+        ("group", None),
+        ("path", Some(("threeD.extrude", json!({"depth": 30.0})))),
+        ("path", Some((effects::VECTOR_BEVEL, json!({})))),
+    ] {
+        let case = format!("{what}, {:?}", faces.as_ref().map(|(id, _)| id));
+        let build = |adjusted: bool| {
+            let mut s = session();
+            red_rect(&mut s);
+            s.execute("object.setBounds", &json!({"x": 20, "y": 20, "width": 140, "height": 140})).unwrap();
+            if what == "group" {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let mut apply = |effect: &str, params: serde_json::Value| {
+                s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+            };
+            if let Some((effect, params)) = &faces {
+                apply(effect, params.clone());
+            }
+            apply(effects::addons::halftone::HALFTONE, json!({"frequency": 300.0}));
+            if adjusted {
+                apply("adjust.hueSaturation", json!({"hue": 120}));
+            }
+            s
+        };
+        let plain = drawn(&build(false).doc().unwrap().doc);
+        let mut s = build(true);
+        let doc = s.doc().unwrap().doc.clone();
+        let canvas = drawn(&doc);
+        let shown = differ(&canvas, &plain);
+        assert!(shown > 0, "{case}: the canvas shows the adjustment");
+        let n = differ(&canvas, &drawn(&effects::bake_document(&doc).unwrap()));
+        assert!(n < shown / 10, "{case}: exported, {n} of {shown} channels differ");
+        // Expand Appearance leaves a beveled object with a halftone as it is.
+        if matches!(faces, Some((effects::VECTOR_BEVEL, _))) {
+            continue;
+        }
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let n = differ(&canvas, &drawn(&s.doc().unwrap().doc));
+        assert!(n < shown / 10, "{case}: expanded, {n} of {shown} channels differ");
+    }
 }
