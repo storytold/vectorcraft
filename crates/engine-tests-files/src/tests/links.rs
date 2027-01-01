@@ -4977,9 +4977,10 @@ fn an_update_leaves_an_image_that_was_relinked_while_its_files_were_read() {
     }
 }
 
-/// An update of all links ends without another read once no image keeps the link it had.
+/// An update ends without another read once no image that it is for keeps the link it had: an update of all links,
+/// and one that names an image twice.
 #[test]
-fn an_update_of_all_links_has_no_targets_once_every_image_lost_its_link() {
+fn an_update_has_no_targets_once_every_image_lost_its_link() {
     let dir = Folder::new("update-ahead-none-left");
     let [first, second, other] = ["first.png", "second.png", "other.png"].map(|name| dir.file(name));
     for (path, width) in [(&first, 20), (&second, 21), (&other, 22)] {
@@ -4987,14 +4988,16 @@ fn an_update_of_all_links_has_no_targets_once_every_image_lost_its_link() {
     }
     let mut s = session();
     let [a, b] = [&first, &second].map(|path| place(&mut s, path));
-    let read = s.prepare_update(&json!({})).unwrap().read().unwrap();
+    let [all, twice] = [json!({}), json!({"ids": [b.0, b.0]})].map(|call| s.prepare_update(&call).unwrap().read().unwrap());
+    let targets = |s: &Session| [&all, &twice].map(|read| read.has_targets(s.doc().unwrap()));
     s.execute("links.relink", &json!({"ids": [a.0], "path": other})).unwrap();
-    assert!(read.has_targets(s.doc().unwrap()), "the second image keeps its link");
+    assert_eq!(targets(&s), [true, true], "the second image keeps its link");
     s.execute("edit.clear", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(targets(&s), [false, false], "one image has another link, the other was deleted");
     let st = s.doc().unwrap();
-    assert!(!read.has_targets(st) && read.again(st).is_none(), "one image has another link, the other was deleted");
+    assert!(all.again(st).is_none() && twice.again(st).is_none(), "no file is read again");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(read.has_targets(s.doc().unwrap()), "the second image is back");
+    assert_eq!(targets(&s), [true, true], "the second image is back");
 }
 
 /// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also

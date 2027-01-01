@@ -259,17 +259,16 @@ impl TrapSource {
         let item = top.map(|i| Cover::blended(i.opacity(), i.blend()).max(Cover::of_effects(i.effects())));
         let cover = Cover::of(n).max(item.unwrap_or_default()).max(if whole { Cover::Opaque } else { Cover::Clear });
         let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()));
-        let mut stop_spots = BTreeMap::new();
+        let mut linked: BTreeMap<&String, Vec<&GradientStop>> = BTreeMap::new();
         if let Paint::Gradient(g) = &fill {
-            // The stop with the most of an ink tells its color best, so it comes last.
-            let mut stops: Vec<&GradientStop> = g.gradient.stops.iter().filter(|s| s.swatch.as_ref().is_some_and(spot)).collect();
-            stops.sort_by(|a, b| ink_amount(a.tint).total_cmp(&ink_amount(b.tint)));
-            for s in stops {
-                let name = s.swatch.clone().unwrap_or_default();
-                let color = doc.map_or_else(|| Some(ink_of_stop(s)), |d| spot_color(d, &name));
-                stop_spots.insert(name, color);
+            for s in &g.gradient.stops {
+                if let Some(name) = s.swatch.as_ref().filter(|name| spot(name)) {
+                    linked.entry(name).or_default().push(s);
+                }
             }
         }
+        let ink = |name: &String, stops: &[&GradientStop]| doc.map_or_else(|| Some(ink_of_stops(stops)), |d| spot_color(d, name));
+        let stop_spots = linked.into_iter().map(|(name, stops)| (name.clone(), ink(name, &stops))).collect();
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
         TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, stop_spots, cover }
     }
@@ -724,20 +723,29 @@ fn layered(a: f32, b: f32) -> f32 {
     1.0 - (1.0 - a) * (1.0 - b)
 }
 
-/// The color at 100% of the spot ink that gradient stop `s` is linked to, as far as the stop shows it: its color
-/// without its process inks ([`layered`]), at the full amount of the ink. White for a stop that has none of it.
-fn ink_of_stop(s: &GradientStop) -> Color {
-    let tint = ink_amount(s.tint);
-    if let Some(ink) = s.tint_source().or_else(|| (tint >= 1.0 && s.plates.is_none()).then_some(s.color)) {
+/// The color at 100% of the spot ink that the gradient stops `stops` are linked to, as far as they show it. A stop
+/// gives it that knows the color its tint is mixed from, or that has all of the ink and no process inks. Otherwise
+/// each part of the color comes from the stop that shows the most of it, without the process inks of that stop
+/// ([`layered`]) and at the full amount of the spot ink. A part that no stop shows is 0.
+fn ink_of_stops(stops: &[&GradientStop]) -> Color {
+    let whole = |s: &&GradientStop| s.tint_source().or_else(|| (ink_amount(s.tint) >= 1.0 && s.plates.is_none()).then_some(s.color));
+    if let Some(ink) = stops.iter().find_map(whole) {
         return ink;
     }
     let cms = vectorcraft_doc::color::cms::active();
-    let shown = cms.to_cmyk(&s.color, cms.settings().intent);
-    let plates = s.plates.unwrap_or_default().map(ink_amount);
-    let [c, m, y, k] = std::array::from_fn(|i| {
-        let beside = 1.0 - plates[i];
-        if tint > 0.0 && beside > 0.0 { ((1.0 - (1.0 - shown[i]) / beside) / tint).clamp(0.0, 1.0) } else { 0.0 }
-    });
+    // How much of each ink the best stop so far shows, and the ink there.
+    let mut best = [(0.0, 0.0); 4];
+    for s in stops {
+        let tint = ink_amount(s.tint);
+        let shown = cms.to_cmyk(&s.color, cms.settings().intent);
+        for ((best, shown), plate) in best.iter_mut().zip(shown).zip(s.plates.unwrap_or_default()) {
+            let beside = 1.0 - ink_amount(plate);
+            if beside * tint > best.0 {
+                *best = (beside * tint, ((1.0 - (1.0 - shown) / beside) / tint).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let [c, m, y, k] = best.map(|(_, ink)| ink);
     Color::cmyk(c, m, y, k)
 }
 
@@ -1964,10 +1972,12 @@ mod tests {
         let magenta = Some([0.0, 0.2, 0.0, 0.0]);
         let mixed = |tint: f32| linked("Pale", Color::cmyk(0.5 * tint, 0.2, 0.1 * tint, 0.0), tint, magenta);
         let light = || linked("Light", rgb, 1.0, None);
+        let under_cyan = linked("Pale", Color::cmyk(1.0, 0.0, 0.1, 0.0), 1.0, Some([1.0, 0.0, 0.0, 0.0]));
         let cases = [
             ("the ink alone, and a tint with magenta", [linked("Pale", ink, 1.0, None), mixed(0.25)]),
             ("the ink with magenta", [mixed(1.0), mixed(0.25)]),
             ("tints with magenta", [mixed(0.5), mixed(0.25)]),
+            ("the ink under solid cyan, and a tint that shows its cyan", [under_cyan, mixed(0.5)]),
             ("an ink of an RGB color", [light(), linked("Light", Color::cmyk(0.1, 0.3, 0.0, 0.0), 0.5, magenta)]),
             ("none of one ink, and another ink", [mixed(0.0), light()]),
         ];

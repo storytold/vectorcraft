@@ -258,7 +258,8 @@ impl UpdateRead {
 
     /// Whether the call still updates something in `st`: one of the objects it is for still has its link.
     pub fn has_targets(&self, st: &crate::DocState) -> bool {
-        self.lost(st, None).len() < self.links.count()
+        let lost = self.lost(st, None);
+        self.links.0.iter().any(|(id, _)| !lost.contains(&id.0))
     }
 
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`
