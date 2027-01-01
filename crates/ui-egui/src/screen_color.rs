@@ -123,11 +123,14 @@ pub fn start(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 /// Follows a picker's pipette press for `owner`; the colour of a held drag or of a release inside
 /// the app comes back at once.
 pub(crate) fn hold(app: &mut VectorcraftApp, ctx: &egui::Context, owner: impl Hash, gesture: ScreenPickGesture) -> Option<Srgba> {
+    let sampling_frame = matches!(gesture, ScreenPickGesture::Held { .. }) && !app.screen_pick.busy();
     if !app.screen_pick.busy() {
         remember_doc(app, ctx);
         remember_owner(ctx, &owner);
     }
-    app.screen_pick.hold(ctx, owner, gesture)
+    let color = app.screen_pick.hold(ctx, owner, gesture);
+    app.screen_pick_held = sampling_frame;
+    color
 }
 
 /// Whether `at`, in the points of the window `ctx` runs a pass for, lies outside that window. A
