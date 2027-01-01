@@ -15,6 +15,7 @@ use super::{
     CANCEL, GENERATE, PREVIEW_H, PREVIEW_POINTS, Work, art_rect, cancel, elements, finish, generate, insert, poll, preview, preview_width, show,
     show_job, within_budget,
 };
+use crate::i18n::LangExt as _;
 use crate::tests_labels::painted_text;
 use crate::{VectorcraftApp, menus};
 

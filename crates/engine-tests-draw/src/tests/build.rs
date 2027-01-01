@@ -10072,11 +10072,11 @@ fn image_trace_auto_grouping_outside_the_mask_being_edited() {
 }
 
 /// Global Edit gives the tracing of an image in a group to the matching groups: Auto Grouping fits the
-/// levels left in the deepest of them. A group whose object at that place is locked gets no tracing, so
-/// its depth does not count.
+/// levels left in the deepest of them. A group whose object at that place is locked or hidden gets no
+/// tracing, so its depth does not count.
 #[test]
 fn image_trace_auto_grouping_fits_the_copies_that_global_edit_makes() {
-    for locked in [false, true] {
+    for (locked, hidden) in [(false, false), (true, false), (false, true)] {
         let mut s = session();
         let image = target(20, 2);
         let mut square_in = |groups: usize, x: f64| {
@@ -10105,17 +10105,18 @@ fn image_trace_auto_grouping_fits_the_copies_that_global_edit_makes() {
         })
         .unwrap();
         assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the other square becomes the image too");
-        s.edit("lock", |d, _| {
-            d.node_mut(deep).unwrap().locked = locked;
+        s.edit("lock or hide", |d, _| {
+            let image = d.node_mut(deep).unwrap();
+            (image.locked, image.visible) = (locked, !hidden);
             Ok(())
         })
         .unwrap();
         let r = s.execute("imageTrace.make", &json!({"id": square.0, "params": target_params("abutting", true)})).unwrap();
         let tracing = node(&s, NodeId(r["id"].as_u64().unwrap()));
-        if locked {
+        if locked || hidden {
             assert_eq!(r["warnings"], json!([]));
             assert_eq!(levels(&tracing), 1 + 20, "each ring is a level deeper than the ring around it");
-            assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the locked image is not traced");
+            assert!(matches!(node(&s, deep).kind, NodeKind::Image(_)), "the locked or hidden image is not traced");
         } else {
             assert_eq!(r["warnings"], json!([vectorcraft_doc::depth::merged_note()]));
             assert_eq!(17 + levels(&node(&s, deep)), vectorcraft_doc::MAX_DEPTH, "the groups of the copy go as deep as fits");
