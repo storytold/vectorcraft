@@ -1262,12 +1262,14 @@ pub fn leave(s: &mut Session) {
 pub struct RecoveryCopy {
     /// The copy's name in the store (`<area>/<name>`, without extension).
     pub file: String,
-    /// The document as last copied (unchanged since: no new copy needed).
+    /// The document as last copied. No new copy is needed while this and `details` are unchanged.
     pub doc: Arc<Document>,
+    /// What the copy's details entry says about the document ([`details_of`]).
+    details: Meta,
 }
 
 /// What a copy's details entry says.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Meta {
     title: String,
@@ -1351,8 +1353,45 @@ struct Meta {
     saved_files: Vec<FileVersion>,
 }
 
+/// What a copy of document `st` says about it besides its content, for the restored document. What
+/// belongs to the copy itself stays empty: when it was written, the fonts its type was laid out in,
+/// its images and the files of the save for which it is kept.
+fn details_of(st: &DocState) -> Meta {
+    let native = matches!(st.format, "vectorcraft" | "template");
+    let native_choice = |key: &str| st.save_options.get(key).and_then(Value::as_bool).filter(|_| native);
+    // The title that a dialog only previews is not the document's.
+    let confirmed = st.confirmed_doc();
+    Meta {
+        title: st.title_with(confirmed),
+        name: Some(st.name_stem_with(confirmed)),
+        path: st.path.clone(),
+        format: st.format.to_string(),
+        native_pdf_compatible: native_choice("pdfCompatible"),
+        native_preview: native_choice("preview"),
+        saved: None,
+        imported_from: st.imported_from.clone(),
+        also_imported_from: st.also_imported_from.clone(),
+        import_losses: st.import_losses.clone(),
+        other_losses: st.other_losses.clone(),
+        links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+        links_format: st.links_format.filter(|_| st.path.is_none()).map(str::to_string),
+        source_file: st.converted_from().cloned(),
+        unresolved_fonts: BTreeSet::new(),
+        before_installed_fonts: false,
+        text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
+        from_pdf_content: st.opened_from_pdf_content,
+        images: BTreeMap::new(),
+        by_script: st.by_script.is_some(),
+        svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+        svg_open_restored: st.svg_open_restored,
+        svg_open_physical: st.svg_open_physical,
+        svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
+        saved_files: Vec::new(),
+    }
+}
+
 /// One of a copy's images: its entry in the copy's area.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct ImageRef {
     mime: String,
@@ -1650,7 +1689,9 @@ impl RecoveryJob {
             return;
         }
         let snapshot = self.save.snapshot().clone();
-        let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
+        // As they were when the job was made: a save that finished since can have changed them.
+        let details = Meta { saved: None, unresolved_fonts: BTreeSet::new(), before_installed_fonts: false, ..self.meta };
+        let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot, details };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
         match s.document_mut(self.uid).filter(|st| st.has_unsaved_work()) {
@@ -1694,9 +1735,11 @@ fn object_count(doc: &Document) -> usize {
 }
 
 /// Whether document `st`'s last recovery copy holds its confirmed content now
-/// ([`DocState::confirmed_doc`]).
+/// ([`DocState::confirmed_doc`]) and its details. A save can change only the details: Save a Copy
+/// over the file the document was read from changes what is known of that file, and Save As gives
+/// the document another file while newer edits stay unsaved.
 fn copy_is_current(st: &DocState) -> bool {
-    st.recovery.as_ref().is_some_and(|c| st.confirmed_same_content(&c.doc))
+    st.recovery.as_ref().is_some_and(|c| st.confirmed_same_content(&c.doc) && c.details == details_of(st))
 }
 
 /// Whether a crash now would lose none of document `st`'s confirmed work: it has no unsaved
@@ -1873,43 +1916,9 @@ fn jobs_skipping(
         // Read before the copy is laid out: the fonts may be read meanwhile.
         let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
-        let meta = Meta {
-            title: title.clone(),
-            name: Some(st.name_stem()),
-            path: st.path.clone(),
-            format: st.format.to_string(),
-            native_pdf_compatible: if matches!(st.format, "vectorcraft" | "template") {
-                st.save_options.get("pdfCompatible").and_then(Value::as_bool)
-            } else {
-                None
-            },
-            native_preview: if matches!(st.format, "vectorcraft" | "template") {
-                st.save_options.get("preview").and_then(Value::as_bool)
-            } else {
-                None
-            },
-            saved,
-            imported_from: st.imported_from.clone(),
-            also_imported_from: st.also_imported_from.clone(),
-            import_losses: st.import_losses.clone(),
-            other_losses: st.other_losses.clone(),
-            links_from: st.links_from.clone().filter(|_| st.path.is_none()),
-            links_format: st.links_format.filter(|_| st.path.is_none()).map(str::to_string),
-            source_file: st.converted_from().cloned(),
-            unresolved_fonts: save.doc().unresolved_fonts.clone(),
-            before_installed_fonts,
-            text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
-            from_pdf_content: st.opened_from_pdf_content,
-            // Filled in as the copy is written.
-            images: BTreeMap::new(),
-            by_script: st.by_script.is_some(),
-            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
-            svg_open_restored: st.svg_open_restored,
-            svg_open_physical: st.svg_open_physical,
-            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
-            // Named once a save leaves the document without unsaved work.
-            saved_files: Vec::new(),
-        };
+        // The images are filled in as the copy is written, and the saved files are named once a save leaves the
+        // document without unsaved work.
+        let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
         out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order });
     }
@@ -2523,7 +2532,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     }
     st.mark_unsaved();
     // The copy stays until the document is saved or closed.
-    st.recovery = Some(RecoveryCopy { file: mine.clone(), doc: st.doc.clone() });
+    st.recovery = Some(RecoveryCopy { file: mine.clone(), doc: st.doc.clone(), details: details_of(st) });
     let title = st.title();
     Ok(super::fileio::merge(
         json!({ "index": index, "title": title, "file": mine, "path": shown_path(meta.path), "warnings": warnings }),
@@ -2583,7 +2592,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Recovery Data",
             [],
             None,
-            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). An open dialog's live preview is neither copied nor counted as a change. Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed; when the folder of the saved file did not answer in time, the copy stays until that folder has been flushed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
+            "{} write a recovery copy of every modified document whose content, own file or source files changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). An open dialog's live preview is neither copied nor counted as a change. Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed; when the folder of the saved file did not answer in time, the copy stays until that folder has been flushed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
             has_store,
             save
         ),

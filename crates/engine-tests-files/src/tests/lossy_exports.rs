@@ -117,7 +117,7 @@ fn saved_session(dir: &TempDir) -> (Session, PathBuf) {
     (s, drawing)
 }
 
-const REPLACES_DRAWING: &str = "would replace the drawing with another format";
+pub(super) const REPLACES_DRAWING: &str = "would replace the drawing with another format";
 
 /// A writer that makes the target a link to the drawing as it receives the first bytes.
 struct LinkOnWrite<'a> {
@@ -501,6 +501,29 @@ fn an_export_protects_the_file_a_document_was_converted_from() {
         run(&mut s, "document.export", &json!({"path": path.to_string_lossy()}));
         assert!(std::fs::read_to_string(path).unwrap().contains("<svg"), "{}", path.display());
     }
+}
+
+/// Save a Copy can give the file a document was converted from another format. A link to that file is
+/// then protected from the format it had before, and may get the new one.
+#[test]
+fn an_export_protects_the_format_a_save_a_copy_gave_the_converted_file() {
+    let dir = TempDir::new("exports-converted-replaced");
+    let (photo, link, plain) = (dir.join("photo.png"), dir.join("alias.png"), dir.join("alias"));
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).save(&photo).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "document.open", &json!({"path": photo}));
+    assert_eq!(s.doc().unwrap().converted_from().map(|from| from.format.as_str()), Some("png"));
+    run(&mut s, "file.saveCopy", &json!({"path": photo, "format": "pdf"}));
+    let pdf = std::fs::read(&photo).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"), "the file has the new format");
+    std::fs::hard_link(&photo, &link).unwrap();
+    std::fs::hard_link(&photo, &plain).unwrap();
+
+    let e = s.execute("document.export", &json!({"path": link})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&link).unwrap(), pdf);
+
+    run(&mut s, "document.export", &json!({"path": plain, "format": "pdf"}));
 }
 
 /// An export in a different format is refused even when the link has the drawing's extension.

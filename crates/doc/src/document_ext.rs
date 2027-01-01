@@ -1496,8 +1496,9 @@ impl<'a> crate::SymbolBoxes<'a> {
 }
 
 /// Change with `f` the nodes of `n`'s tree (opacity-mask art included) for which `wants` holds,
-/// copying out of the shared art only the branches that hold one.
-fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
+/// copying out of the shared art only the branches that hold one. [`Document::edit_nodes_where`] does it in every
+/// tree of a document.
+pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
     let mut any = false;
     crate::swatches::walk_with_masks(n, &mut |c| any |= wants(c));
     if !any {

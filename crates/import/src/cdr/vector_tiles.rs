@@ -120,9 +120,10 @@ impl Builder {
         self.pattern_art_left = left;
         let before = [self.rgb, self.cmyk];
         let room = self.room;
-        let previous = std::mem::replace(&mut self.pattern_scale, scale);
+        // The drawing of a pattern is a `.cmx` file, whose open curves show their fills.
+        let previous = (std::mem::replace(&mut self.pattern_scale, scale), std::mem::take(&mut self.hides_open_fills));
         let art = self.objects(objects, to_tile);
-        self.pattern_scale = previous;
+        (self.pattern_scale, self.hides_open_fills) = previous;
         if art.is_empty() {
             return None;
         }
@@ -305,6 +306,23 @@ pub(super) mod tests {
         placed(&mut b, &showing(&t, [0.0, 0.0, 36.0, 36.0]), Affine::FLIP_Y);
         assert_eq!(b.doc.patterns.len(), 3);
         assert!(b.notes.is_empty(), "{:?}", b.notes);
+    }
+
+    /// An open curve in the drawing of a pattern shows its fill where the open curves of the page
+    /// don't, and they still don't after it.
+    #[test]
+    fn open_curves_of_a_pattern_show_their_fills() {
+        let pt = |x, y| cd::Pt { x, y };
+        let open =
+            cd::SubPath { start: pt(0.0, 0.0), segments: vec![cd::Segment::Line(pt(20.0, 0.0)), cd::Segment::Line(pt(20.0, 20.0))], closed: false };
+        let t = redrawn(&tiles(), |s| s.geometry = cd::Geometry::Path(cd::Path { subpaths: vec![open] }));
+        let mut b = Builder::new();
+        b.hides_open_fills = true;
+        let (name, _) = placed(&mut b, &t, Affine::FLIP_Y);
+        let [curve] = b.doc.pattern(&name).unwrap().art.as_slice() else { panic!("{:?}", b.doc.patterns) };
+        assert_eq!(curve.path_data().unwrap().anchor_count(), 3);
+        assert!(curve.appearance.has_visible_fill(), "{:?}", curve.appearance);
+        assert_eq!((b.hides_open_fills, b.open_fills_hidden), (true, false));
     }
 
     #[test]

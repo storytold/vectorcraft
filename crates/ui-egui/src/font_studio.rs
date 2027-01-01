@@ -644,7 +644,7 @@ impl Studio {
         }
         clear_panel_error(app);
         let params = self.feature_file_params();
-        let document = app.session.active().map(|st| (st.uid, st.revision));
+        let document = app.session.active_content_stamp();
         let uid = self.uid;
         let name = file_asks::filter_name(crate::i18n::current(), "OpenType Features");
         let request = PickRequest::open("OpenType features").filter(name, &["fea"]);
@@ -655,7 +655,7 @@ impl Studio {
                 }
                 let Some(mut input) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
                 if app.session.tool_editing()
-                    || app.session.active().map(|st| (st.uid, st.revision)) != document
+                    || !app.session.active_has_content(document.as_ref())
                     || app.ui.font_studio.as_ref().filter(|s| s.open && s.uid == uid).is_none_or(|s| s.feature_file_params() != params)
                 {
                     return Err("The font project changed. Import the feature file again.".into());
@@ -703,7 +703,7 @@ impl Studio {
                 Ok(serde_json::Value::Null)
             });
         } else {
-            let document = app.session.active().map(|st| (st.uid, st.revision));
+            let document = app.session.active_content_stamp();
             crate::io::save::ask_save_path(
                 app,
                 request,
@@ -716,8 +716,9 @@ impl Studio {
 
                     let drawing = app.session.active().map(|st| (st.uid, st.reverts));
                     let writing = move |mut params: serde_json::Value| {
+                        let document = document.clone();
                         let write = move |app: &mut VectorcraftApp, path: &str| {
-                            if app.session.tool_editing() || app.session.active().map(|st| (st.uid, st.revision)) != document {
+                            if app.session.tool_editing() || !app.session.active_has_content(document.as_ref()) {
                                 return Err("The font project changed. Export the feature file again.".into());
                             }
                             params["path"] = path.into();
@@ -1249,7 +1250,7 @@ impl Studio {
                 params.as_object_mut().map(|params| params.remove("format"));
             }
             let uid = self.uid;
-            let document = app.session.active().map(|st| (st.uid, st.revision));
+            let document = app.session.active_content_stamp();
             crate::io::save::ask_save_path(
                 app,
                 request,
@@ -1263,7 +1264,7 @@ impl Studio {
                         if app.session.tool_editing() {
                             return Err("Finish the current tool edit before working with the font.".into());
                         }
-                        if app.session.active().map(|st| (st.uid, st.revision)) != document {
+                        if !app.session.active_has_content(document.as_ref()) {
                             return Err("The document changed. Export the font again.".into());
                         }
                         params["path"] = path.into();
@@ -1341,12 +1342,12 @@ impl Studio {
             return Ok(());
         }
         // The command compiles the faces once the destination is chosen.
-        // Each member by UID, with its Revert counter and revision, so closing another tab does not
-        // cancel the export and closing, reverting or editing a member does.
+        // Each member with its content, so closing another tab does not cancel the export and closing,
+        // reverting or editing a member does.
         let opened: Vec<_> =
-            documents.iter().filter_map(|&index| app.session.documents().get(index).map(|st| (st.uid, st.reverts, st.revision))).collect();
+            documents.iter().filter_map(|&index| app.session.documents().get(index)).map(vectorcraft_engine::DocState::content_stamp).collect();
         let members = move |app: &VectorcraftApp| -> Option<Vec<usize>> {
-            opened.iter().map(|&stamp| app.session.documents().iter().position(|st| (st.uid, st.reverts, st.revision) == stamp)).collect()
+            opened.iter().map(|stamp| app.session.documents().iter().position(|st| st.has_content(stamp))).collect()
         };
         let format = ext.to_owned();
         // The collection names its drawings, so the request outlives a change of the active drawing.
@@ -2818,6 +2819,44 @@ mod tests {
         assert!(app.ui.font_import_error.as_deref().unwrap().contains("font project changed"));
     }
 
+    /// A file picked for the font is read or written also when type was laid out again while the picker was open, as it
+    /// is after the first scan of the installed fonts.
+    #[test]
+    fn a_picked_file_is_taken_after_type_was_laid_out_again() -> Result<(), String> {
+        for (action, name) in [("fea-import", "rules.fea"), ("fea-export", "rules.fea"), ("ttf", "Poster.ttf"), ("ttc", "Poster.ttc")] {
+            let dir = vectorcraft_testkit::TempDir::new("font-picked-relayout");
+            let path = dir.join(name);
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            // A collection needs a second style of the family.
+            family_drawing(&mut app, "bold")?;
+            let mut studio = family_drawing(&mut app, "regular")?;
+            crate::testing::add_stand_in_type(&mut app, 1000., 1000.);
+            (studio.open, studio.uid) = (true, app.session.active().map(|st| st.uid));
+            if name == "rules.fea" {
+                studio.pairs = "AA -20".into();
+            }
+            let importing = action == "fea-import";
+            let picker = if importing { crate::tests::picks::scripted_browser(&mut app) } else { crate::tests::picks::scripted(&mut app) };
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            app.ui.font_studio = Some(studio);
+
+            crate::testing::lay_type_out_again(&mut app);
+            if importing {
+                picker.answer_contents(&[(name, b"feature kern { pos A A -80; } kern;")]);
+            } else {
+                picker.answer_saved(&path.to_string_lossy(), None);
+            }
+            file_asks::poll(&mut app);
+            assert_eq!(app.ui.font_import_error, None, "{action}");
+            assert_eq!(path.exists(), !importing, "{action}: {}", app.ui.status);
+            if importing {
+                assert_eq!(app.ui.font_studio.as_ref().map(|studio| studio.pairs.as_str()), Some("AA -80"));
+            }
+        }
+        Ok(())
+    }
+
     /// The picker of a feature file export names its file type in the interface language.
     #[test]
     fn feature_file_export_localizes_the_picker_filter() {
@@ -2901,7 +2940,7 @@ mod tests {
                 assert_eq!(replace_asked(&app).as_deref(), Some(name), "{}", app.ui.status);
                 assert!(app.ui.font_import_error.is_none(), "{action}: the question is not an error");
                 if changed {
-                    app.session.active_mut().unwrap().revision += 1;
+                    app.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
                 }
                 let original = app.session.active_index();
                 if switch {
@@ -3496,7 +3535,7 @@ mod tests {
                 assert!(app.ui.font_import_error.is_none(), "{ext}: the question is not an error");
                 assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{ext}: kept while the question is open");
                 if changed {
-                    app.session.active_mut().unwrap().revision += 1;
+                    app.run("shape.rectangle", serde_json::json!({"x": 0, "y": 0, "width": 20, "height": 20}))?;
                 }
                 app.session.add_document(Document::new(100., 100.), None);
                 let active = app.session.active_index();
@@ -5913,9 +5952,9 @@ mod tests {
                     .animated(false)
                     .show(ui, |ui| {
                         for index in 0..24 {
-                            ui.label(format!("Glyph metric {index}"));
+                            Text::new(format!("Glyph metric {index}")).show(ui);
                         }
-                        let row = ui.button(LABEL);
+                        let row = Button::new(LABEL).show(ui).response;
                         if ui.input(|input| input.key_pressed(egui::Key::End)) {
                             row.request_focus();
                         }
