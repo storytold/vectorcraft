@@ -441,10 +441,12 @@ mod tests {
         }
     }
 
-    fn with_hole(outer: PathData, hole: &PathData) -> PathData {
+    /// `outer` with the outline `hole` cut out of it.
+    fn with_hole(mut outer: PathData, hole: &PathData) -> PathData {
         let mut turned = hole.clone();
         turned.reverse();
-        PathData::new(outer.subpaths.into_iter().chain(turned.subpaths).collect())
+        outer.subpaths.extend(turned.subpaths);
+        outer
     }
 
     /// A hole whose sides meet under the region that fills it is gone, with its anchors. One that is
@@ -781,12 +783,7 @@ mod tests {
 
     /// A rectangle of `size` points with the outlines `holes` cut out of it.
     fn around<'a>(size: f64, holes: impl IntoIterator<Item = &'a PathData>) -> PathData {
-        let holes = holes.into_iter().map(|hole| {
-            let mut hole = hole.clone();
-            hole.reverse();
-            hole
-        });
-        PathData::new([rect(0.0, 0.0, size, size)].into_iter().chain(holes).flat_map(|p| p.subpaths).collect())
+        holes.into_iter().fold(rect(0.0, 0.0, size, size), with_hole)
     }
 
     /// `back` extended under `over`, and the work that takes.
@@ -816,18 +813,20 @@ mod tests {
     }
 
     /// A hole keeps the part of its outline around what its sides don't reach, around an opening in the
-    /// region that fills it, and along a gap beside that region.
+    /// region that fills it, along a gap beside that region, and around a slit at its end. The slit is so
+    /// thin that the region around it is also what lies beyond each of its edges.
     #[test]
     fn a_hole_stays_open_where_the_region_around_it_does_not_reach() {
         let (wide_hole, hole) = (rect(48.0, 48.0, 52.0, 52.0), rect(49.1, 40.0, 50.9, 60.0));
-        let mut opening = rect(49.95, 49.0, 50.05, 51.0);
-        opening.reverse();
-        let with_opening = PathData::new([hole.clone(), opening].into_iter().flat_map(|p| p.subpaths).collect());
+        let with_opening = with_hole(hole.clone(), &rect(49.95, 49.0, 50.05, 51.0));
         let beside_a_gap = rect(49.13, 40.0, 50.9, 60.0);
+        let slit = [(50.015, 60.0), (50.015, 62.0), (49.985, 62.0), (49.985, 60.0)];
+        let with_slit = polygon([(49.1, 60.0), (49.1, 40.0), (50.9, 40.0), (50.9, 60.0)].into_iter().chain(slit));
         for (name, hole, over, open, covered) in [
             ("a wide hole", &wide_hole, &wide_hole, (50.0, 50.0), (48.5, 50.0)),
             ("an opening", &hole, &with_opening, (50.0, 50.0), (49.5, 42.0)),
             ("a gap", &hole, &beside_a_gap, (49.115, 50.0), (49.5, 50.0)),
+            ("a slit", &with_slit, &hole, (50.0, 61.0), (49.5, 50.0)),
         ] {
             let (wide, _) = under(&around(100.0, [hole]), std::slice::from_ref(over));
             assert!(!holds(&wide, open.0, open.1), "{name}: {wide:?}");

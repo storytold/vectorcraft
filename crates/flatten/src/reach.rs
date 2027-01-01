@@ -1920,6 +1920,24 @@ mod tests {
         assert_eq!(given - work, 3 + 2 * FEW);
     }
 
+    /// The outer edge of a narrow part of an area is no hole, which is told without a comparison. A hole of
+    /// the same size in another area is a narrow one.
+    #[test]
+    fn the_edge_of_a_narrow_part_is_no_narrow_hole() {
+        let part = shapes::rectangle(Rect::new(4.5, 0.0, 5.5, 20.0));
+        let mut hole = part.clone();
+        hole.reverse();
+        let mut around = shapes::rectangle(Rect::new(0.0, -5.0, 10.0, 25.0));
+        around.subpaths.extend(hole.subpaths);
+        let walls = Walls::new(vec![], 0.25);
+        let given = 1_000;
+        let mut work = given;
+        assert!(Outline::new(&around, MAX_LINES).unwrap().narrow_hole(1, &walls, &mut work));
+        work = given;
+        assert!(!Outline::new(&part, MAX_LINES).unwrap().narrow_hole(0, &walls, &mut work));
+        assert_eq!(work, given);
+    }
+
     /// Strips along the longer side of the area they take up are found by their place across it. Ones
     /// as large as the whole area are each looked at once, not once for every column they cross.
     #[test]
