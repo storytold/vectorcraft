@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use craft_cms::pipeline::Stage;
 use craft_cms::profile::Lut;
 use craft_cms::{Builtin, ColorSpace, Curve, Intent as CmsIntent, Pcs, Profile, ProfileClass, Transform, TransformOptions, synth};
-use sha2::{Digest, Sha256};
 
-use super::{CmsError, Intent, ProfileKind, lab, profiles_generation};
+use super::{CmsError, Intent, ProfileKind, lab, profiles_generation, sha256_hex};
 
 fn cms_intent(i: Intent) -> CmsIntent {
     match i {
@@ -174,7 +173,7 @@ fn present_file(bytes: &[u8]) -> Option<Arc<[u8]>> {
     if bytes.len() >= 1024 {
         return None;
     }
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = sha256_hex(bytes);
     let (name, _) = EARLIER_FILES.iter().find(|(_, earlier)| *earlier == digest)?;
     super::builtin_icc_bytes(name).ok()
 }
@@ -283,7 +282,7 @@ pub fn sized(bytes: &[u8]) -> Cow<'_, [u8]> {
 }
 
 fn digest(file: &[u8]) -> String {
-    format!("icc:{:x}", Sha256::digest(file))
+    format!("icc:{}", sha256_hex(file))
 }
 
 fn be32(b: &[u8], at: usize) -> Option<usize> {

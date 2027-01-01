@@ -36,6 +36,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_brush::serde_json::{Map, Value};
 use vectorcraft_color::cms::{self, Cms, CmykLut, PROCESS_PLATES, ProofLut, lab};
 pub use vectorcraft_color::cms::{Intent, ProofSetup, ProofTarget};
@@ -50,7 +51,7 @@ use vectorcraft_doc::overprint::{
 };
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
-use vectorcraft_doc::placed_document::{PlacedInputs, PlacedScan, PlacedSources, reads_revision};
+use vectorcraft_doc::placed_document::{PlacedBrushIdentity, PlacedInputs, PlacedScan, PlacedSources, reads_revision};
 use vectorcraft_doc::symbol_overrides::{art_effects, changed_parts, instance_art, keep_plate_paints};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, Node, NodeId, NodeKind, Shared, SymbolNineSlice};
 use vello_cpu::Pixmap;
@@ -1117,6 +1118,11 @@ pub(crate) struct Prepared {
     inputs: Inputs,
     /// The swatches `inputs.discard_white` was read from, while Discard White Overprint is on.
     spots: Option<SpotSwatches>,
+    /// What was read so far of `inputs.brushes`.
+    brushes: BrushLookup,
+    /// The layout inputs of type with which the marks of a brush decided for a stroke of the art ([`How::darken`]).
+    /// The art of the document's symbols and patterns can change that too. `None` when no marks decided.
+    pub(crate) brush_marks: Option<u64>,
     layers: (Vec<Arc<Node>>, Vec<Arc<Node>>),
     /// The names of the symbols that `art` is the art of, and of the patterns that `patterns` is
     /// the art of.
@@ -1159,9 +1165,9 @@ impl Prepared {
         symbols.len() == doc.symbols.len()
             && patterns.len() == doc.patterns.len()
             && symbols.zip(&doc.symbols).all(|((name, art), s)| *name == s.name && Arc::ptr_eq(art, &s.art))
-            && patterns.zip(&doc.patterns).all(|((name, (art, _)), p)| {
-                *name == p.name && art.len() == p.art.len() && art.iter().zip(&p.art).all(|(was, now)| Arc::ptr_eq(was, now))
-            })
+            && patterns
+                .zip(&doc.patterns)
+                .all(|((name, (art, _)), p)| *name == p.name && art.iter().map(Arc::as_ptr).eq(p.color_roots().map(Arc::as_ptr)))
     }
 }
 
@@ -1172,6 +1178,9 @@ type ArtPair = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 struct Inputs {
     /// Discard White Overprint, with the spot inks a white tint of which still overprints.
     discard_white: Arc<DiscardWhite>,
+    /// With Discard White Overprint on, the brushes: whether a white stroke darkens depends on its brush
+    /// ([`How::darken`]).
+    brushes: Option<BrushSource>,
     /// [`images_state`]: which pixels a colorized image shows, and whether they take its color
     /// ([`ImageBlob::takes_colorize`]), and so whether it darkens, depend on the document's images.
     images: u64,
@@ -1208,6 +1217,10 @@ impl View {
         }
     }
 }
+
+/// What the brushes of a document are read from: what it stores beside its art, the files mounted in it, and whether
+/// the open paths in their art are drawn without their fills ([`Document::hides_open_fills`]).
+type BrushSource = (Shared<Map<String, Value>>, Option<PlacedBrushIdentity>, bool);
 
 /// The document's swatches and swatch groups, which name its spot inks ([`DiscardWhite`]): while
 /// they are unchanged, the spot ink names are not read again.
@@ -1270,6 +1283,10 @@ impl PartialEq for Plates {
 struct How<'a> {
     doc: &'a Document,
     discard_white: &'a DiscardWhite,
+    /// The brushes of `doc`, read when first needed.
+    brushes: BrushLookup,
+    /// Whether the marks of a brush decided for a stroke of this frame, or of an earlier one that it reuses.
+    asked_brush_marks: Cell<bool>,
     /// Separations Preview: the color settings, the proof setup and the visible plates.
     plates: Option<(&'a Cms, &'a ProofSetup, &'a [String])>,
     /// The symbols and patterns whose art holds a 3D effect, found when first needed.
@@ -1463,6 +1480,8 @@ impl<'a> How<'a> {
         Self {
             doc,
             discard_white,
+            brushes: BrushLookup::default(),
+            asked_brush_marks: Cell::new(false),
             plates: Some(plates),
             three_d: OnceCell::new(),
             in_brushed_blend: Cell::new(false),
@@ -1482,6 +1501,16 @@ impl<'a> How<'a> {
 }
 
 impl How<'_> {
+    /// Draw the overprints of `a` and its members with Darken ([`darken_overprints`]). When `a` is a copy of an object
+    /// without its members, `whole` is that object: the members of a compound path hold the path that its strokes
+    /// follow, and that path tells which art of a brush they draw.
+    fn darken(&self, a: &mut Arc<Node>, whole: Option<&Node>) {
+        darken_overprints(a, self.discard_white, &self.doc.images, &|n, st| {
+            self.asked_brush_marks.set(true);
+            self.brushes.marks_overprint(self.doc, whole.unwrap_or(n), st, &mut |p| self.discard_white.discards(p))
+        });
+    }
+
     /// With Separations Preview showing spot plates alone, give `n` the blending modes that spot
     /// inks blend with ([`shows_spot_plates_alone`], [`node_blends_on_spot_ink`]).
     fn blend_on_spot_plates(&self, n: &mut Arc<Node>) {
@@ -1680,7 +1709,7 @@ impl How<'_> {
         }
         let mut own = Arc::new(own);
         self.blend_on_spot_plates(&mut own);
-        darken_overprints(&mut own, self.discard_white, &self.doc.images);
+        self.darken(&mut own, Some(n));
         let lost = self.clear_inkless_overprints(&mut own, around);
         (own, lost)
     }
@@ -1792,14 +1821,14 @@ impl How<'_> {
         self.plates.is_none_or(|(.., visible)| visible.len() != 1)
     }
 
-    /// Change the fills, strokes and other colors of node `a`, which holds no members. Character
-    /// fills and strokes that Discard White Overprint knocks out stop overprinting, judged on
+    /// Change the fills, strokes and other colors of node `a`, a copy of `whole` that holds no members.
+    /// Character fills and strokes that Discard White Overprint knocks out stop overprinting, judged on
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
     /// darkens the others.
-    fn apply(&self, a: &mut Arc<Node>) {
+    fn apply(&self, a: &mut Arc<Node>, whole: &Node) {
         // First: an overprint whose mode becomes Normal darkens as any other.
         self.blend_on_spot_plates(a);
-        darken_overprints(a, self.discard_white, &self.doc.images);
+        self.darken(a, Some(whole));
         self.clear_inkless_overprints(a, self.around.get());
         // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
         // source paint, before mapping it to visible plates.
@@ -1923,7 +1952,9 @@ fn blends_brushed_stroke(n: &Node) -> bool {
 /// The document as it should be drawn for these options (overprints, separations). `kept` holds
 /// the art of an earlier frame ([`Prepared`]): when that frame's inputs were the same, each layer,
 /// symbol art and member that is still the node its kept art was made from is drawn from that art,
-/// with its `Arc`. `kept` then holds this frame's art, or nothing when neither preview is on.
+/// with its `Arc`. If brush marks were consulted, reuse also requires the same symbol and pattern
+/// art and the same layout inputs of type. `kept` then holds this frame's art, or nothing when
+/// neither preview is on.
 pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Cow<'a, Document> {
     if !overprints(opts) {
         *kept = None;
@@ -1953,6 +1984,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let on_page = doc.layers_in_knockout_page();
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
+        brushes: doc.setup.discard_white_overprint.then(|| (doc.unknown.clone(), doc.mounted_brush_identity(), doc.hides_open_fills())),
         images: images_state(&doc.images),
         plates: seps.map(|(proof, _)| Plates::new(doc, proof, &c)),
         three_d: three_d.clone(),
@@ -1963,10 +1995,15 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         placements,
     };
     let same_shapes = |k: &Prepared| (!shapes_hold_symbols || k.holds_art_of(doc)) && k.holds_shapes_of(doc);
-    let earlier = kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && same_shapes(k));
+    let layout_inputs = vectorcraft_text::layout_inputs();
+    let mut earlier = kept.take().filter(|k| {
+        !k.refused_shape && k.inputs == inputs && same_shapes(k) && k.brush_marks.is_none_or(|was| was == layout_inputs && k.holds_art_of(doc))
+    });
     let how = How {
         doc,
         discard_white: &inputs.discard_white,
+        brushes: earlier.as_mut().map(|k| std::mem::take(&mut k.brushes)).unwrap_or_default(),
+        asked_brush_marks: Cell::new(earlier.as_ref().is_some_and(|k| k.brush_marks.is_some())),
         plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())),
         three_d: OnceCell::from(Cow::Owned(three_d)),
         in_brushed_blend: Cell::new(false),
@@ -2011,7 +2048,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
             s.art = a.clone();
         }
         for (def, (_, drawn)) in d.patterns.iter_mut().zip(&patterns) {
-            def.art.clone_from(drawn);
+            def.color_roots_mut().zip(drawn).for_each(|(root, drawn)| root.clone_from(drawn));
         }
         if !same_placed {
             for (key, art) in placed_keys.iter().zip(&made_placed) {
@@ -2025,9 +2062,13 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let refused_shape = how.refused_shape.get();
     let shape_costs = how.shape_costs.into_inner();
     let shape_symbols = how.shape_symbols.into_inner();
+    let brushes = how.brushes;
+    let brush_marks = how.asked_brush_marks.get().then_some(layout_inputs);
     *kept = Some(Prepared {
         inputs,
         spots,
+        brushes,
+        brush_marks,
         layers,
         names,
         art: (symbol_art, made_art),
@@ -2052,7 +2093,8 @@ pub(crate) fn source_colors<'a>(doc: &'a Document, opts: &RenderOptions, kept: &
     }
 }
 
-/// The source and plate-prepared art of each pattern, reusing the previous tile's art by position.
+/// The source and plate-prepared art of each pattern, with that its stand-in paint is from
+/// ([`vectorcraft_doc::PatternDef::color_roots`]), reusing the previous tile's art by position.
 fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Vec<ArtPair> {
     let empty = (Vec::new(), Vec::new());
     doc.patterns
@@ -2060,7 +2102,9 @@ fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Ve
         .enumerate()
         .map(|(i, def)| {
             let (was, made) = earlier.and_then(|k| k.patterns.get(i)).unwrap_or(&empty);
-            (def.art.clone(), prepare_list(&def.art, was, made, how))
+            let roots: Vec<Arc<Node>> = def.color_roots().cloned().collect();
+            let drawn = prepare_list(&roots, was, made, how);
+            (roots, drawn)
         })
         .collect()
 }
@@ -2115,7 +2159,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
         how.blend_on_spot_plates(&mut source);
-        darken_overprints(&mut source, how.discard_white, &how.doc.images);
+        how.darken(&mut source, None);
         return source;
     }
     let before = how.shape_nodes_left.get();
@@ -2167,7 +2211,7 @@ fn prepare_within(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how:
         ch.clear();
     }
     let mut a = Arc::new(own);
-    how.apply(&mut a);
+    how.apply(&mut a, n);
     if let (Some(m), Some(ch)) = (members, Arc::make_mut(&mut a).children_mut()) {
         *ch = m;
     }

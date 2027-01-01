@@ -596,17 +596,25 @@ fn left_out_art_that_is_no_layer_changes_nothing_around_it() {
 }
 
 /// Beside loose text, a layer clipped to nothing stays only if it has no opacity: text joins a layer
-/// that has none, and one with opacity would make one layer of all art.
+/// that has none, and one with opacity would make one layer of all art. A `<use>` that shows a text joins
+/// a layer too, as the text, or as a group around it when it has an id.
 #[test]
 fn a_layer_clipped_to_nothing_leaves_the_layers_beside_loose_text_apart() {
-    for (look, expected) in [("", "L[o] L[] L[o o]"), (r#"opacity="0.5""#, "L[o] L[o o]")] {
-        let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
-                <g id="First"><rect width="10" height="10"/></g>
-                <g data-vc-layer="layer" clip-path="url(#Open)" {look}><rect width="10" height="10"/></g>
-                <g id="Last"><rect width="10" height="10"/></g><text x="10" y="50">Label</text></svg>"##
-        );
-        assert_eq!(outline(&import(&svg).unwrap()), expected, "{svg}");
+    let shown = r#"<defs><text id="Label" y="50">Label</text></defs>"#;
+    for (text, object) in [
+        (r#"<text x="10" y="50">Label</text>"#.to_string(), "o"),
+        (format!(r##"{shown}<use href="#Label" x="10"/>"##), "o"),
+        (format!(r##"{shown}<use id="Shown" href="#Label" x="10" font-size="9"/>"##), "G[o]"),
+    ] {
+        for (look, expected) in [("", "L[o] L[] L[o"), (r#"opacity="0.5""#, "L[o] L[o")] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Open"/></defs>
+                    <g id="First"><rect width="10" height="10"/></g>
+                    <g data-vc-layer="layer" clip-path="url(#Open)" {look}><rect width="10" height="10"/></g>
+                    <g id="Last"><rect width="10" height="10"/></g>{text}</svg>"##
+            );
+            assert_eq!(outline(&import(&svg).unwrap()), format!("{expected} {object}]"), "{svg}");
+        }
     }
 }
 
