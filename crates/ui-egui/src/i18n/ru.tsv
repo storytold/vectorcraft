@@ -229,7 +229,7 @@
 @msg	A CFF2 coordinate is out of range.	Координата CFF2 вне допустимого диапазона.
 @msg	A CFF2 metric delta is out of range.	Приращение метрики CFF2 вне допустимого диапазона.
 	A Language pack matches this type better: {language}.	Для этого текста лучше подходит языковой пакет: {language}.
-	A Repeater needs at least one source.	Повтору нужен хотя бы один источник.
+	A Repeater needs at least one source.	Повторителю нужен хотя бы один источник.
 @msg	A built-in character set already uses this name.	Это имя уже занято встроенным набором символов.
 	A character that several fonts have comes from the first one. Drag a font to move it.	Символ, который есть в нескольких шрифтах, берётся из первого. Перетащите шрифт, чтобы переместить его.
 	A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.	Щелчок внутри замкнутой фигуры без заливки выделяет её, если там больше ничего нет, кроме случая, когда включено «Выделение объектов только по контуру» или используется режим контуров; если выключено, щелчок, не попавший ни по чему другому, начинает рамку выделения.
@@ -267,7 +267,7 @@
 @msg	A material map is missing	Отсутствует карта материала
 @msg	A material texture is missing, invalid or over the texture limits	Текстура материала отсутствует, недействительна или превышает ограничения для текстур
 @msg	A mesh line endpoint cannot be slid internally	Конечную точку линии сетки нельзя сдвигать внутри сетки
-	A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.	Новый повтор получает параметры повтора, который вы создали, изменили или освободили последним. Если выключено, он начинает с параметров по умолчанию.
+	A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.	Новый повторитель получает параметры повторителя, который вы создали, изменили или освободили последним. Если выключено, он начинает с параметров по умолчанию.
 	A new size applies to every open document and to new ones.	Новый размер применяется ко всем открытым и новым документам.
 @msg	A newer version of VectorCraft saved these preferences, so changes to them are not saved	Эти настройки сохранены более новой версией VectorCraft, поэтому их изменения не сохраняются
 	A placed file has not been read in full, so its inks may be missing.	Помещённый файл прочитан не полностью, поэтому его краски могут отсутствовать.
@@ -343,7 +343,7 @@
 @msg	Add a master where a weight and an optical size combine. The other masters leave this glyph no advance there.	Добавьте мастер там, где сочетаются насыщенность и оптический размер. Остальные мастера не оставляют там этому глифу ширины знака.
 @msg	Add a master where a weight and an optical size combine. The other masters move the outline of this glyph too far there.	Добавьте мастер там, где сочетаются насыщенность и оптический размер. Остальные мастера слишком сильно смещают там контур этого глифа.
 @msg	Add a matching base anchor for this combining mark.	Добавьте для этого комбинируемого знака соответствующий базовый якорь.
-	Add a symbol to the drawing to use it as a Repeater source.	Добавьте символ в рисунок, чтобы использовать его как источник повтора.
+	Add a symbol to the drawing to use it as a Repeater source.	Добавьте символ в рисунок, чтобы использовать его как источник повторителя.
 	Add a tool to the toolbar and see where you point while you use it	Добавлять инструмент на панель инструментов и видеть, куда вы указываете во время работы с ним
 	Add all missing artboards	Добавить все недостающие монтажные области
 	Add artwork to the Symbols panel to map it here.	Добавьте рисунки в панель «Символы», чтобы наложить их здесь.
@@ -373,7 +373,7 @@
 	Additional artwork is partially selected.	Частично выделены и другие объекты.
 	Address:	Адрес:
 	Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.	Добавляет четыре кнопки выравнивания, которые сдвигают объекты к внешней стороне выделения, ключевого объекта или монтажной области так, чтобы их края соприкасались.
-	Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.	Добавляет на панель «Выравнивание» две кнопки, которые сдвигают объекты до соприкосновения их контуров, и значение «Распределить интервалы».
+	Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.	Добавляет на панель «Выровнять» две кнопки, которые сдвигают объекты до соприкосновения их контуров, и значение «Распределить интервалы».
 	Add…	Добавить…
 	Adjustments	Коррекция
 	Adjustment…	Коррекция…
@@ -472,7 +472,7 @@
 	Apply Last Filter	Применить последний фильтр
 	Apply Material	Применить материал
 	Apply PDF Text Preference to AI Files	Применять настройку текста PDF к файлам AI
-	Apply Repeater Geometry	Применить геометрию повтора
+	Apply Repeater Geometry	Применить геометрию повторителя
 @msg	Apply a fill or expand strokes before exporting.	Примените заливку или разберите обводки перед экспортом.
 	Apply a saved preset first	Сначала примените сохранённый набор
 	Apply color	Примените цвет
@@ -860,6 +860,7 @@
 	Click to take a swatch's color	Щёлкните, чтобы взять цвет образца
 	Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.	Щелчок по строке незаблокированной монтажной области на панели «Монтажные области» выбирает также инструмент «Монтажная область»; если параметр выключен, щелчок только делает область активной.
 	Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.	Щелчок инструментом «Кисть» без перетаскивания ставит точку текущей обводкой, если не применена именованная кисть. Если выключено, щелчок ничего не рисует.
+	Clipboard	Буфер обмена
 @msg	Clipboard text read stopped	Чтение текста из буфера обмена остановлено
 	Clipped Content	Обрезать содержимое
 	Clipping by overlap	Обрезка по перекрытию
@@ -875,7 +876,7 @@
 	Closest Passing Color	Ближайший подходящий цвет
 @msg	Closest distance: {distance}, angle: {angle}°	Кратчайшее расстояние: {distance}, угол: {angle}°
 	Closing Bracket	Закрывающая скобка
-	Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed.	При закрытии окна «Вырезать» запрошена остановка отправки, когда было подтверждено {sent} из {total} байт.
+	Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed.	При закрытии окна «Резка» запрошена остановка отправки, когда было подтверждено {sent} из {total} байт.
 	Closing the connection…	Закрытие соединения…
 	Cmd/Ctrl-Click to Select Objects Behind	Cmd/Ctrl-щелчок выделяет объекты позади
 	Cmd/Ctrl-Drag Scales Both Handles in Proportion	Перетаскивание с Cmd/Ctrl масштабирует оба маркера пропорционально
@@ -1013,7 +1014,7 @@ shape	Compound	Составной
 	Copy Library Items	Копировать элементы библиотеки
 	Copy Line	Копировать строку
 	Copy Location	Копировать расположение
-	Copy Repeater Geometry	Копировать геометрию повтора
+	Copy Repeater Geometry	Копировать геометрию повторителя
 	Copy Rotation	Поворот копий
 	Copy Rotation:	Поворот копий:
 	Copy Scale:	Масштаб копий:
@@ -1314,7 +1315,7 @@ key	Delete	Delete
 	Edit Points Only	Изменять только точки
 	Edit Points Only…	Изменять только точки…
 	Edit Quick Actions	Изменить быстрые действия
-	Edit Repeater Sources	Редактировать источники повтора
+	Edit Repeater Sources	Редактировать источники повторителя
 	Edit SVG Source	Изменить исходный код SVG
 	Edit class	Изменить класс
 	Edit kerning pairs	Изменить кернинговые пары
@@ -1433,7 +1434,7 @@ key	Delete	Delete
 @msg	Expand left the gradient fills as they were: {error}	Команда «Разобрать» оставила градиентные заливки как есть: {error}
 @msg	Expand left the pattern fills as they were: {error}	Команда «Разобрать» оставила узорные заливки как есть: {error}
 @msg	Expand left the type as it was: {error}	Команда «Разобрать» оставила текст как есть: {error}
-@msg	Expand the effects of the text that a Repeater fills before creating outlines.	Перед созданием контуров разберите эффекты текста, которым заполняется повтор.
+@msg	Expand the effects of the text that a Repeater fills before creating outlines.	Перед созданием контуров разберите эффекты текста, которым заполняется повторитель.
 @msg	Expand: a group's own fill or stroke would paint other shapes	Разбор: собственная заливка или обводка группы окрасила бы другие фигуры
 @msg	Expand: no brush named `{name}`	Разбор: нет кисти с именем `{name}`
 @msg	Expand: the blends would make too many objects	Разбор: переходы создали бы слишком много объектов
@@ -1610,8 +1611,8 @@ file-filter	Font Collection	Коллекция шрифтов
 	Font Style	Начертание
 	Font and language pack downloads are turned off in every Craft app.	Скачивание шрифтов и языковых пакетов отключено во всех приложениях Craft.
 	Font download	Скачивание шрифта
-	Font downloads are no longer on. Press Download again to turn them on and download	Загрузка шрифтов больше не включена. Нажмите «Загрузить» ещё раз, чтобы включить её и загрузить шрифт
-@msg	Font downloads are no longer on. Press Download again to turn them on and download	Загрузка шрифтов больше не включена. Нажмите «Загрузить» ещё раз, чтобы включить её и загрузить шрифт
+	Font downloads are no longer on. Press Download again to turn them on and download	Загрузка шрифтов больше не включена. Нажмите «Скачать» ещё раз, чтобы включить её и загрузить шрифт
+@msg	Font downloads are no longer on. Press Download again to turn them on and download	Загрузка шрифтов больше не включена. Нажмите «Скачать» ещё раз, чтобы включить её и загрузить шрифт
 	Font downloads are turned off	Загрузка шрифтов выключена
 @msg	Font downloads are turned off	Загрузка шрифтов выключена
 @msg	Font downloads are written into the font store the Craft apps share, outside the automation roots	Загруженные шрифты записываются в общее хранилище шрифтов приложений Craft за пределами корневых папок автоматизации
@@ -2073,7 +2074,7 @@ file-filter	Libraries	Библиотеки
 	Linked values update when you set a link or select Update linked metrics.	Связанные значения обновляются, когда вы задаёте связь или выбираете «Обновить связанные метрики».
 	List Open Documents	Список открытых документов
 	List Quick Actions	Перечислить быстрые действия
-	List Repeater Geometry	Список геометрий повтора
+	List Repeater Geometry	Список геометрий повторителя
 	List Script File Permissions	Список разрешений файлов для сценариев
 	List Script Palettes	Список палитр сценариев
 @msg	List each drawing once.	Укажите каждый рисунок один раз.
@@ -2128,15 +2129,15 @@ file-filter	Libraries	Библиотеки
 	Make Mockup	Создать мокап
 	Make Numbers Sequence	Создать числовую последовательность
 	Make Numbers Sequence…	Создать числовую последовательность…
-	Make Repeater	Создать повтор
-	Make Template Repeater	Создать повтор по шаблону
+	Make Repeater	Создать повторитель
+	Make Template Repeater	Создать повторитель по шаблону
 	Make a global or spot swatch first.	Сначала создайте глобальный или плашечный образец.
 @msg	Make a global or spot swatch first.	Сначала создайте глобальный или плашечный образец.
 	Make fills the largest path, text object or image you select, or the object you select first. Or it repeats every selected object, with no shape around the copies.	Команда «Создать» заполняет самый большой из выделенных контуров, текстовых объектов или изображений либо объект, выделенный первым. Либо она повторяет все выделенные объекты без фигуры вокруг копий.
 	Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height.	Уменьшает высоту вкладок документов и панелей, чтобы сэкономить место по вертикали. Большие вкладки сохраняют свою высоту.
 	Makes the document tabs taller. Their names keep their size.	Увеличивает высоту вкладок документов. Размер названий не меняется.
 	Make…	Создать…
-	Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.	При создании любого повтора, кроме типа «Повтор», через «Объект» › «Повторить» для него открываются «Параметры повтора». «Отмена» в этом окне отменяет и создание, пока оно остаётся последним изменением. Если параметр выключен, повтор создаётся с параметрами по умолчанию.
+	Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.	При создании любого повтора, кроме «Повторителя», через «Объект» › «Повторить» для него открываются «Параметры повтора». «Отмена» в этом окне отменяет и создание, пока оно остаётся последним изменением. Если параметр выключен, повтор создаётся с параметрами по умолчанию.
 	Making the Concept to Vector styles	Создание стилей «Концепт в вектор»
 	Manufacturer	Производитель
 	Manufacturer website	Сайт производителя
@@ -2476,7 +2477,7 @@ file-filter	Libraries	Библиотеки
 	Object › Path › Simplify	Объект › Контур › Упростить
 	Object › Path › Smooth	Объект › Контур › Сгладить
 	Object › Plug-ins	Объект › Модули
-	Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.	«Объект» › «Повторить» › «Освободить» выделяет только фигуры повтора, а его границу оставляет невыделенной. Если параметр выключен, выделяется и граница или группа, содержащая фигуры и границу.
+	Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.	«Объект» › «Повторить» › «Освободить» выделяет только фигуры повторителя, а его границу оставляет невыделенной. Если параметр выключен, выделяется и граница или группа, содержащая фигуры и границу.
 @msg	Object.preventExtensions: the proxy did not stop being extensible	Object.preventExtensions: прокси не перестал быть расширяемым
 @msg	Object.setPrototypeOf could not set the prototype	Object.setPrototypeOf не смог задать прототип
 @msg	Object.setPrototypeOf was given undefined or null	Object.setPrototypeOf получил undefined или null
@@ -2542,7 +2543,7 @@ file-filter	Libraries	Библиотеки
 	Open JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency.	Открывайте изображения JPEG XL или помещайте их в документ. Экспорт в JPEG XL выполняется без потерь и сохраняет прозрачность.
 	Open Paths: {count}	Незамкнутые контуры: {count}
 	Open Repeat Options After Making a Repeat	Открывать «Параметры повтора» после создания повтора
-	Open Repeater	Открыть «Повтор»
+	Open Repeater	Открыть «Повторитель»
 	Open Slice	Незамкнутая долька
 	Open Swatch Color Groups as Folders	Открывать цветовые группы образцов как папки
 	Open Swatches	Открыть «Образцы»
@@ -2666,7 +2667,7 @@ file-filter	PNG Image	Изображение PNG
 	Passed	Пройдено
 	Passes:	Проходы:
 	Paste Geometry	Вставить геометрию
-	Paste Repeater Geometry	Вставить геометрию повтора
+	Paste Repeater Geometry	Вставить геометрию повторителя
 	Paste Text	Вставить текст
 	Pasted as a picture: the copied vector art couldn't be read	Вставлено как изображение: не удалось прочитать скопированную векторную графику
 @msg	Pasting when the dialog closes or the drag ends	Вставка произойдёт, когда закроется окно или закончится перетаскивание
@@ -3017,14 +3018,14 @@ file-filter	Proof setups	Наборы настроек цветопробы
 @msg	Repeated SVG Interactivity events were written only once in SVG	Повторяющиеся события панели «Интерактивность SVG» записаны в SVG только один раз
 @msg	Repeated attributes of other applications were written only once in SVG	Повторяющиеся атрибуты других приложений записаны в SVG только один раз
 @msg	Repeated data attribute keys were written only once in SVG	Повторяющиеся ключи атрибутов данных записаны в SVG только один раз
-	Repeater	Повтор
-	Repeater Adjustment	Коррекция повтора
-	Repeater Create Mode	Режим создания повтора
-	Repeater Info	Сведения о повторе
-	Repeater Options	Параметры повтора
-	Repeater Sources	Источники повтора
-	Repeater Style	Стиль повтора
-	Repeater Tool	Инструмент «Повтор»
+	Repeater	Повторитель
+	Repeater Adjustment	Коррекция повторителя
+	Repeater Create Mode	Режим создания повторителя
+	Repeater Info	Сведения о повторителе
+	Repeater Options	Параметры повторителя
+	Repeater Sources	Источники повторителя
+	Repeater Style	Стиль повторителя
+	Repeater Tool	Инструмент «Повторитель»
 	Replace Art	Заменить графику
 	Replace Artwork	Заменить рисунок
 	Replace Image	Заменить изображение
@@ -3049,11 +3050,11 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Reset metrics	Сбросить метрики
 	Reset vertical metrics	Сбросить вертикальные метрики
 	Resize Changes Copy Count	Изменение размера меняет число копий
-	Resize Repeater Grids by Changing the Copy Count	Менять число копий при изменении размера сетки повтора
+	Resize Repeater Grids by Changing the Copy Count	Менять число копий при изменении размера сетки повторителя
 @msg	Resize each glyph artboard with an out-of-range advance before assigning characters.	Измените размер каждой монтажной области глифа с шириной знака вне диапазона перед назначением символов.
 @msg	Resize the source glyph artboard or turn on Fit margins to visible outlines.	Измените размер монтажной области исходного глифа или включите «Подгонять поля по видимым контурам».
-	Resizing a Repeater that has a template always stretches its copies.	При изменении размера повтора с шаблоном его копии всегда растягиваются.
-	Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies.	При изменении размера этого повтора его копии сохраняют размер, а помещается их больше или меньше. «Фиксированное число плиток» подгоняет интервалы под новую границу. Если параметр выключен, копии растягиваются.
+	Resizing a Repeater that has a template always stretches its copies.	При изменении размера повторителя с шаблоном его копии всегда растягиваются.
+	Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies.	При изменении размера этого повторителя его копии сохраняют размер, а помещается их больше или меньше. «Фиксированное число плиток» подгоняет интервалы под новую границу. Если параметр выключен, копии растягиваются.
 	Resolution (ppi):	Разрешение (ppi):
 	Resolution inside resource art or placed documents is not checked.	Разрешение внутри графики ресурсов и помещённых документов не проверяется.
 	Resource Nodes	Узлы ресурсов
@@ -3198,7 +3199,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Sample Key Color from Brush Preview	Взять ключевой цвет из просмотра кисти
 	Sample Text:	Образец текста:
 	Sample text	Образец текста
-@msg	Sampled symbol copies in perspective, in a clipping path, in an envelope, in a group whose fill or stroke would paint them, or with visible fill or stroke effects remain linked.	Копии символов, цвет которых повтор берёт из графики, остаются связанными, если они находятся в перспективе, в обтравочном контуре, в оболочке, в группе, заливка или обводка которой окрасила бы их, или имеют видимые эффекты заливки или обводки.
+@msg	Sampled symbol copies in perspective, in a clipping path, in an envelope, in a group whose fill or stroke would paint them, or with visible fill or stroke effects remain linked.	Копии символов, цвет которых повторитель берёт из графики, остаются связанными, если они находятся в перспективе, в обтравочном контуре, в оболочке, в группе, заливка или обводка которой окрасила бы их, или имеют видимые эффекты заливки или обводки.
 	Saturation Jitter	Разброс насыщенности
 	Save Changes to File Automatically	Автоматически сохранять изменения в файл
 	Save Color Group to Swatches	Сохранить цветовую группу в образцы
@@ -3211,8 +3212,8 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Save Geometry Style	Сохранить стиль геометрии
 	Save Geometry Style…	Сохранить стиль геометрии…
 	Save Proof Setup…	Сохранить настройки цветопробы…
-	Save Repeater Geometry	Сохранить геометрию повтора
-	Save Repeater Geometry Style	Сохранить стиль геометрии повтора
+	Save Repeater Geometry	Сохранить геометрию повторителя
+	Save Repeater Geometry Style	Сохранить стиль геометрии повторителя
 	Save Selected as Action	Сохранить выбранное как действие
 	Save Settings	Сохранить настройки
 @msg	Save Settings before exporting a family collection.	Нажмите «Сохранить настройки» перед экспортом коллекции семейства.
@@ -3295,16 +3296,16 @@ file-filter	Scripts	Сценарии
 	Select Affected Objects	Выделить затронутые объекты
 	Select Art of Highlighted Rows	Выделить объекты подсвеченных строк
 	Select Artwork on Canvas	Выделить графику на холсте
-	Select Blends and Envelopes by Artwork	Выделять переходы и конверты по рисунку
+	Select Blends and Envelopes by Artwork	Выделять переходы и оболочки по рисунку
 	Select Gradient Midpoint	Выделить среднюю точку градиента
 	Select Inside Unfilled Shapes	Выделять внутри фигур без заливки
 	Select Newly Drawn Objects	Выделять только что нарисованные объекты
-	Select Only the Shapes When Releasing a Repeater	При освобождении повтора выделять только фигуры
+	Select Only the Shapes When Releasing a Repeater	При освобождении повторителя выделять только фигуры
 	Select Paths Edited with Width Tool	Выделять контуры, изменённые инструментом «Ширина»
 	Select Search Matches	Выделить результаты поиска
 	Select Shared Points	Выделить общие точки
 	Select Type Path	Выделить контур текста
-	Select a Repeater.	Выделите повтор.
+	Select a Repeater.	Выделите повторитель.
 	Select a custom character set to remove.	Выберите свой набор символов для удаления.
 	Select a photo and the artwork to lay on it, then click Make Mockup. The artwork stays editable.	Выделите фото и рисунок, который нужно на него наложить, затем нажмите «Создать мокап». Рисунок остаётся редактируемым.
 	Select a point to show its correspondence.	Выделите точку, чтобы увидеть соответствующую ей.
@@ -3324,7 +3325,7 @@ file-filter	Scripts	Сценарии
 	Select artwork to open a dialog with Map Art	Выделите графику, чтобы открыть диалоговое окно с наложением графики
 	Select artwork to see its quick actions.	Выделите графику, чтобы увидеть её быстрые действия.
 	Select at least two objects to blend.	Выделите не менее двух объектов для перехода.
-	Select blends and envelopes by clicking the artwork they draw.	Выделение переходов и конвертов щелчком по рисунку, который они образуют.
+	Select blends and envelopes by clicking the artwork they draw.	Выделение переходов и оболочек щелчком по рисунку, который они образуют.
 	Select by Path Tool	Инструмент «Выделение по контуру»
 	Select font…	Выберите шрифт…
 	Select one group that has named template areas.	Выделите одну группу с именованными областями шаблона.
@@ -3341,7 +3342,7 @@ file-filter	Scripts	Сценарии
 	Select the original blends before applying these options.	Выделите исходные переходы, прежде чем применять эти параметры.
 	Select the original image to create the mosaic.	Выделите исходное изображение, чтобы создать мозаику.
 	Select the shapes to repeat and a path for them to fill.	Выделите фигуры, которые нужно повторить, и контур, который они должны заполнить.
-	Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill.	Выделите фигуры для повтора и контур, текстовый объект или изображение, которые они должны заполнить, затем нажмите «Создать». Или выделите фигуры, выберите инструмент «Повтор» и щёлкните то, что нужно заполнить.
+	Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill.	Выделите фигуры для повтора и контур, текстовый объект или изображение, которые они должны заполнить, затем нажмите «Создать». Или выделите фигуры, выберите инструмент «Повторитель» и щёлкните то, что нужно заполнить.
 	Select two or more color swatches, or a group of them, and choose Make Gradient in the menu of the Swatches panel.	Выделите два или более цветовых образца или их группу и выберите «Создать градиент» в меню панели «Образцы».
 	Select two or more entries to group	Выделите две или более записей для группировки
 @msg	Select two or more entries to group	Выделите две или более записей для группировки
@@ -3372,7 +3373,7 @@ file-filter	Scripts	Сценарии
 	Sent {bytes} bytes.	Отправлено байт: {bytes}.
 	Separate sizes with commas	Разделяйте размеры запятыми
 	Separate the words with commas.	Разделяйте слова запятыми.
-@msg	Separation art exceeded the placement limits. Sampled Repeater colors, partly stained symbols or black overprints may be incorrect.	Графика цветоделения превысила ограничения размещения. Цвета, которые повтор берёт из графики, частично тонированные символы или наложения чёрного могут быть неверны.
+@msg	Separation art exceeded the placement limits. Sampled Repeater colors, partly stained symbols or black overprints may be incorrect.	Графика цветоделения превысила ограничения размещения. Цвета, которые повторитель берёт из графики, частично тонированные символы или наложения чёрного могут быть неверны.
 	Serial Port	Последовательный порт
 	Serial Port:	Последовательный порт:
 @msg	Session font files are available in the web app.	Файлы шрифтов сеанса доступны в веб-приложении.
@@ -3389,7 +3390,7 @@ file-filter	Scripts	Сценарии
 	Set Mode to Distance to use this option.	Чтобы использовать этот параметр, выберите режим «Расстояние».
 	Set New Art Appearance	Задать оформление новых объектов
 	Set Opacity to {percent}%	Задать непрозрачность {percent}%
-	Set Repeater Geometry	Задать геометрию повтора
+	Set Repeater Geometry	Задать геометрию повторителя
 	Set Saved State	Задать состояние сохранения
 	Set Scaling to Backdrop Content to use this option.	Чтобы использовать этот параметр, выберите для масштабирования «Содержимое фона».
 	Set Selection to Random Sources to use this button.	Чтобы использовать эту кнопку, выберите в поле «Выделение» вариант «Случайные источники».
@@ -3418,7 +3419,7 @@ file-filter	Scripts	Сценарии
 	Set variation sequence	Задать вариационную последовательность
 @msg	Set vertical line gap to zero or choose a font format that stores it.	Задайте нулевой межстрочный зазор по вертикали или выберите формат шрифта, который его хранит.
 	Set vertical metrics	Задать вертикальные метрики
-	Sets how new Repeaters start. Select a Repeater to change it for that one.	Задаёт начальные параметры новых повторов. Чтобы изменить конкретный повтор, выделите его.
+	Sets how new Repeaters start. Select a Repeater to change it for that one.	Задаёт начальные параметры новых повторителей. Чтобы изменить конкретный повторитель, выделите его.
 	Setting the text in font {n} of {total}…	Набор текста шрифтом {n} из {total}…
 	Setup Command	Команда настройки
 	Setup command copied.	Команда настройки скопирована.
@@ -3684,7 +3685,7 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Start	Начало
 	Start Action Studio Recording Automatically	Автоматически начинать запись на панели «Студия действий»
 	Start Arrow	Стрелка начала
-	Start New Repeaters From the Last Settings	Создавать новые повторы с последними настройками
+	Start New Repeaters From the Last Settings	Создавать новые повторители с последними настройками
 @msg	Start a component recipe with its base glyph.	Начните рецепт компонентов с его базового глифа.
 @msg	Start a spacing glyph with a component that has an advance.	Начните глиф с собственной шириной с компонента, у которого есть ширина знака.
 	Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused.	Автоматически начинает запись на панели «Студия действий» при запуске VectorCraft; если параметр выключен, запись при запуске приостановлена.
@@ -3856,10 +3857,10 @@ file-filter	Text	Текст
 	The Action Studio entry is no longer available	Запись на панели «Студия действий» больше недоступна
 	The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.	В меню «Добавить инструмент…» созданной вами панели инструментов инструменты собраны в подменю рядом с добавлением команд и пунктов меню; если параметр выключен, инструменты перечислены прямо в меню.
 	The Add Tool… menu of a toolbar you made lists the tools in an Add Tool submenu, with a submenu for each heading, beside Add Command and Add Menu Item; off, the menu lists the tools itself.	Меню «Добавить инструмент…» созданной вами панели показывает инструменты в подменю «Добавить инструмент», где у каждого заголовка своё подменю, рядом с пунктами «Добавить команду» и «Добавить пункт меню». Если выключено, инструменты перечислены прямо в меню.
-	The Align panel hides the Push Together buttons.	На панели «Выравнивание» скрыты кнопки «Сдвинуть вплотную».
-	The Align panel hides the outside edge buttons.	На панели «Выравнивание» скрыты кнопки выравнивания по внешнему краю.
-	The Align panel shows the Push Together buttons.	На панели «Выравнивание» показаны кнопки «Сдвинуть вплотную».
-	The Align panel shows the outside edge buttons.	На панели «Выравнивание» показаны кнопки выравнивания по внешнему краю.
+	The Align panel hides the Push Together buttons.	На панели «Выровнять» скрыты кнопки «Сдвинуть вплотную».
+	The Align panel hides the outside edge buttons.	На панели «Выровнять» скрыты кнопки выравнивания по внешнему краю.
+	The Align panel shows the Push Together buttons.	На панели «Выровнять» показаны кнопки «Сдвинуть вплотную».
+	The Align panel shows the outside edge buttons.	На панели «Выровнять» показаны кнопки выравнивания по внешнему краю.
 	The Artboard and Real World scale fields are hidden.	Поля масштаба монтажной области и реального мира скрыты.
 	The Artboard and Real World scale fields are shown.	Поля масштаба монтажной области и реального мира показаны.
 @msg	The CFF data exceeds the size limit.	Данные CFF превышают ограничение размера.
@@ -3936,10 +3937,10 @@ file-filter	Text	Текст
 @msg	The color field takes a solid color swatch	Для поля цвета подходит только образец сплошного цвета
 	The color settings changed. Reopen this dialog to continue.	Настройки цвета изменились. Откройте это диалоговое окно заново, чтобы продолжить.
 @msg	The connector has no endpoints	У соединителя нет конечных точек
-	The control is Create Mode in the Repeater panel menu.	Это параметр «Режим создания» в меню панели «Повтор».
+	The control is Create Mode in the Repeater panel menu.	Это параметр «Режим создания» в меню панели «Повторитель».
 	The control is More Options in Export for Screens, which needs an open document.	Это «Дополнительные параметры» в окне «Экспортировать для экранов», для которого нужен открытый документ.
 	The control is Open Swatch Color Groups as Folders in the Swatches panel menu.	Это параметр «Открывать цветовые группы образцов как папки» в меню панели «Образцы».
-	The control is Resize Changes Copy Count in the Repeater panel.	Это параметр «Изменение размера меняет число копий» на панели «Повтор».
+	The control is Resize Changes Copy Count in the Repeater panel.	Это параметр «Изменение размера меняет число копий» на панели «Повторитель».
 	The control is Trace Strokes as Single Lines, beside Expand as Wireframes in the 3D and Materials panel.	Это параметр «Трассировать обводки как одиночные линии» рядом с «Разобрать в каркасы» на панели «3D и материалы».
 @msg	The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out	Скопированная графика выходит за пределы наибольшего холста: её изображение обрезано по видимым границам объектов, а графика вне них пропущена
 	The cutter may have received part of the job before the send failed and may still cut what it received.	До сбоя отправки плоттер мог получить часть задания и всё равно может вырезать полученное.
@@ -4085,7 +4086,7 @@ file-filter	Text	Текст
 	The last launch of VectorCraft stopped while these plug-ins were loading. Any one of them, or none, may be what stopped it.	При прошлом запуске VectorCraft прервался во время загрузки этих модулей. Причиной остановки мог быть любой из них или ни один.
 	The layer holds a clipping mask.	Слой содержит маску обрезки.
 	The letters could not be read.	Не удалось прочитать буквы.
-@msg	The letters that a Repeater fills could not be laid out again, so its copies fill the letters saved in the file	Буквы, которыми заполняется повтор, не удалось скомпоновать заново, поэтому его копии заполняются буквами, сохранёнными в файле
+@msg	The letters that a Repeater fills could not be laid out again, so its copies fill the letters saved in the file	Буквы, которыми заполняется повторитель, не удалось скомпоновать заново, поэтому его копии заполняются буквами, сохранёнными в файле
 @msg	The library already has these colors as `{_1}`	В библиотеке уже есть эти цвета под именем `{_1}`
 	The library was renamed or deleted. Pick another library or reopen this dialog.	Библиотека переименована или удалена. Выберите другую библиотеку или откройте это окно заново.
 	The lights changed while the Color Picker was open. Open it again to continue.	Источники света изменились, пока палитра цветов была открыта. Откройте её снова, чтобы продолжить.
@@ -4331,7 +4332,7 @@ file-filter	Text	Текст
 @msg	Too many color glyphs.	Слишком много цветных глифов.
 	Too many file bytes are waiting for import options. Finish an import and open the file again.	Слишком много данных файлов ожидает параметров импорта. Завершите один из импортов и откройте файл снова.
 @msg	Too many or unresolved sampled symbol pieces to expand	Частей символов с цветом, взятым из графики, слишком много для разбора, или некоторые из них не удалось определить
-	Too small	Слишком мало
+	Too small	Меньше рисунка
 	Tool Condition:	Состояние инструмента:
 	Tool Icon Size	Размер значков инструментов
 	Tool Icons	Значки инструментов
@@ -4845,7 +4846,7 @@ key	Type	Введите
 	With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.	Если включены умные направляющие и «Привязать к касательной», перетаскиваемый объект останавливается там, где его контур касается соседнего контура или сразу двух, если раньше не выровняются его границы.
 	With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.	Если включены умные направляющие, объект, который перетаскивают за внутреннюю часть, привязывается ближайшей опорной точкой или краем также к опорным точкам и контурам других объектов, если раньше не выровняются его границы.
 	With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown.	Если включены умные направляющие, выполняет привязку к краям и центрам фрагментов, нарисованных инструментом «Фрагмент», пока фрагменты показаны.
-	With no Repeater selected, it sets how new Repeaters start. With one selected, it changes that Repeater only.	Если повтор не выделен, задаёт начальное значение для новых повторов. Если повтор выделен, меняет только его.
+	With no Repeater selected, it sets how new Repeaters start. With one selected, it changes that Repeater only.	Если повторитель не выделен, задаёт начальное значение для новых повторителей. Если повторитель выделен, меняет только его.
 	With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.	Инструментом «Прямое выделение» при перетаскивании маркера направления с Cmd/Ctrl оба маркера опорной точки удлиняются или укорачиваются на одинаковый процент, сохраняя направления. Если параметр выключен, противоположный маркер зеркально повторяет перетаскиваемый с той же длиной.
 	With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.	Инструментом «Отражение» перетаскивание проводит линию отражения от точки нажатия к указателю, а контур показывает, где находились перемещённые объекты. Удерживайте Alt/Option при отпускании, чтобы сохранить оригинал и добавить копию. Если параметр выключен, перетаскивание поворачивает линию отражения вокруг точки отсчёта.
 	With the Scissors tool, the nearest point a click could cut is highlighted while you hover, even while the pointer is not on that point.	При наведении инструмента «Ножницы» подсвечивается ближайшая точка, в которой щелчок может разрезать контур, даже если указатель не находится на ней.
@@ -5550,7 +5551,7 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it	изображение эффекта «Растеризовать» не удалось нарисовать на собственной сетке, оно создано с разрешением окружающей графики
 @msg	a Repeat can't be intertwined	повтор нельзя включить в переплетение
 @msg	a Repeat cannot be placed inside a compound path	повтор нельзя поместить внутрь составного контура
-@msg	a Repeater's options are set with object.repeater.options	параметры повтора задаются через object.repeater.options
+@msg	a Repeater's options are set with object.repeater.options	параметры повторителя задаются через object.repeater.options
 @msg	a ScriptUI dialog opens with show()	диалог ScriptUI открывается через show()
 @msg	a Shaper Group's sources group stays in the group: move the shapes in it instead	группа исходных фигур группы Shaper остаётся в группе: вместо этого переместите фигуры в ней
 @msg	a Shaper source can't become a gradient mesh: remove the source from the Shaper group first	исходную фигуру Shaper нельзя превратить в градиентную сетку: сначала удалите её из группы Shaper
@@ -5618,7 +5619,7 @@ file-filter	ZIP Archive	Архив ZIP
 @msg	a derived class constructor must return an object or undefined	конструктор производного класса должен вернуть объект или undefined
 @msg	a dialog or a drag in the app holds back an earlier save or export: finish it, then try again	диалоговое окно или перетаскивание в приложении задерживает предыдущее сохранение или экспорт: завершите это действие и повторите попытку
 @msg	a different color	это другой цвет
-@msg	a distorted Repeater was written without its boundary's distortion and any geometry effects or color adjustments of its own; geometry and Pathfinder effects of the groups, layers, symbol instances and live objects around it can be missing too, and a compound shape around it can be written as a group of its objects	искажённый повтор записан без искажения своей границы, а также без собственных эффектов геометрии и коррекций цвета; эффекты геометрии и обработки контуров у групп, слоёв, экземпляров символов и динамических объектов вокруг него тоже могут отсутствовать, а составная фигура вокруг него может быть записана как группа своих объектов
+@msg	a distorted Repeater was written without its boundary's distortion and any geometry effects or color adjustments of its own; geometry and Pathfinder effects of the groups, layers, symbol instances and live objects around it can be missing too, and a compound shape around it can be written as a group of its objects	искажённый повторитель записан без искажения своей границы, а также без собственных эффектов геометрии и коррекций цвета; эффекты геометрии и обработки контуров у групп, слоёв, экземпляров символов и динамических объектов вокруг него тоже могут отсутствовать, а составная фигура вокруг него может быть записана как группа своих объектов
 @msg	a document as the relative object is not available yet	документ в качестве относительного объекта пока не поддерживается
 @msg	a document can have up to 256 Mojikumi sets	в документе может быть не более 256 наборов Mojikumi
 @msg	a document has at most {max} artboards	в документе не более {max} монтажных областей
@@ -6318,7 +6319,7 @@ text-item-loss	attributes (such as a URL or note)	атрибуты (наприм
 @msg	copies of images past 512 MB of image data in all are left out of the editing data for other apps, with the opacity masks they are in, and fills of patterns that hold them are written mid gray	копии изображений сверх 512 МБ данных изображений в сумме пропущены в данных редактирования для других приложений вместе с непрозрачными масками, в которых они находятся, а содержащие их заливки узором записаны средне-серым
 @msg	copies of placed files saved in the file are left out: only links to those files are kept	сохранённые в файле копии помещённых файлов пропущены: остаются только связи с этими файлами
 	copy	копия
-@msg	copy Repeater geometry first	сначала скопируйте геометрию повтора
+@msg	copy Repeater geometry first	сначала скопируйте геометрию повторителя
 @msg	copy takes a DCS file only when its plates are inside it; relink to it where its plate files are	copy принимает файл DCS, только когда его пластины находятся внутри него; восстановите связь с ним там, где находятся файлы его пластин
 @msg	copyRotation must be -360..360	copyRotation должно быть -360..360
 @msg	could not choose a free name for a placed image plate	не удалось выбрать свободное имя для пластины помещённого изображения
@@ -6331,7 +6332,7 @@ text-item-loss	attributes (such as a URL or note)	атрибуты (наприм
 @msg	could not read image plates	не удалось прочитать пластины изображения
 @msg	could not read the cutter's reply: {0}	не удалось прочитать ответ плоттера: {0}
 @msg	could not read the cutter's status: {0}	не удалось прочитать состояние плоттера: {0}
-@msg	could not save refreshed Repeater brush art: {e}	не удалось сохранить обновлённую графику кистей повтора: {e}
+@msg	could not save refreshed Repeater brush art: {e}	не удалось сохранить обновлённую графику кистей повторителя: {e}
 @msg	could not store image plates	не удалось сохранить пластины изображения
 @msg	could not write to the cutter: {0}	не удалось записать в плоттер: {0}
 @msg	couldn't open the file from its editable layers	не удалось открыть файл из его редактируемых слоёв
@@ -6346,7 +6347,7 @@ text-item-loss	attributes (such as a URL or note)	атрибуты (наприм
 @msg	dash takes at most {MAX_DASHES} lengths	dash принимает не более {MAX_DASHES} длин
 @msg	dashOffset needs a dash pattern	для dashOffset нужен шаблон штрихов
 @msg	dashes aligned to corners and path ends are written as plain dashes	штрихи, выровненные по углам и концам контуров, записаны как обычные штрихи
-@msg	data must contain copied Repeater geometry	data должно содержать скопированную геометрию повтора
+@msg	data must contain copied Repeater geometry	data должно содержать скопированную геометрию повторителя
 @msg	data set `{name}` holds a graph value for `{var}` {long}	набор данных `{name}` содержит значение графика для `{var}` {long}
 @msg	dataFormat `{_1}`: ascii or binary	dataFormat `{_1}`: ascii или binary
 @msg	deSelect: the range is in the middle of the selected text, and only one range of text can be selected	deSelect: диапазон находится в середине выделенного текста, а выделить можно только один диапазон текста
@@ -6403,7 +6404,7 @@ text-item-loss	attributes (such as a URL or note)	атрибуты (наприм
 @msg	dx and dy must be finite	dx и dy должны быть конечными
 @msg	dxf xrefPaths: `{name}` must name an external reference and give a file's path	dxf xrefPaths: `{name}` должен указывать внешнюю ссылку и давать путь к файлу
 @msg	dxf xrefPaths: `{name}` names a reference another entry gives a different file	dxf xrefPaths: `{name}` указывает ссылку, которой другая запись назначает другой файл
-@msg	each Repeater must be editable	каждый повтор должен быть редактируемым
+@msg	each Repeater must be editable	каждый повторитель должен быть редактируемым
 @msg	each dash length must be a number from 0 to {MAX_DASH_LENGTH}	длина каждого штриха должна быть числом от 0 до {MAX_DASH_LENGTH}
 @msg	each dash length must be from 0 to 1000000 points	длина каждого штриха должна быть от 0 до 1000000 пунктов
 @msg	each data set saves over the same file, which keeps only the last data set	все наборы данных сохраняются в один и тот же файл, в котором остаётся только последний набор
@@ -6584,7 +6585,7 @@ text-item-loss	flow around wrap objects	огибание объектов обт
 @msg	gaps and margin must be finite	промежутки и поля должны быть конечными
 @msg	generated Shaper artwork can't become a gradient mesh: expand the Shaper group first	созданную инструментом Shaper графику нельзя превратить в градиентную сетку: сначала разберите группу Shaper
 @msg	generators need the ECMAScript 2015 built-ins, and this realm was made without them	генераторам нужны встроенные объекты ECMAScript 2015, а эта область создана без них
-@msg	geometry and Pathfinder effects of a group or layer can be missing, and a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects	эффекты геометрии и обработки контуров группы или слоя могут отсутствовать, а составная фигура может оказаться группой своих объектов, потому что искажённые повторы в ней создают слишком много объектов
+@msg	geometry and Pathfinder effects of a group or layer can be missing, and a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects	эффекты геометрии и обработки контуров группы или слоя могут отсутствовать, а составная фигура может оказаться группой своих объектов, потому что искажённые повторители в ней создают слишком много объектов
 @msg	geometry effects and copies can be missing from some objects, because the effects in them make too many objects	у некоторых объектов могут отсутствовать эффекты геометрии и копии, потому что эффекты в них создают слишком много объектов
 @msg	getIsFileOpen cannot check that path	getIsFileOpen не может проверить этот путь
 @msg	getIsFileOpen needs a path, as a string	для getIsFileOpen нужен путь в виде строки
@@ -6770,12 +6771,12 @@ unread-kind	gradient meshes it can't read	градиентные сетки, к�
 @msg	hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps	в данных редактирования для других приложений скрытые объекты в группе, слое или составной фигуре с операцией обработки контуров записываются без эффектов, меняющих их форму или положение, а те из них, что не являются простыми контурами, не включаются в символы и узоры
 @msg	hidden or non-printing art	скрытая или непечатаемая графика
 @msg	hidden sublayers of knockout layers are written without their knockout: turned on in a PDF reader, translucent and blending art shows the art below it	скрытые подслои слоёв с вырезанием записываются без вырезания: если включить их в программе чтения PDF, сквозь полупрозрачную графику и графику с наложением будет видна графика под ней
-@msg	highlight two or more objects, sublayers or ruler guides of one layer or group, or two or more top-level layers; a clipping path, a Shaper Group's sources group and a Repeater's boundary keep their places, and ruler guides are reversed apart from the art	выделите два или более объекта, подслоя или направляющих линеек одного слоя или группы либо два или более слоя верхнего уровня; обтравочный контур, группа исходных фигур группы Shaper и граница повтора остаются на своих местах, а порядок направляющих линеек меняется отдельно от графики
+@msg	highlight two or more objects, sublayers or ruler guides of one layer or group, or two or more top-level layers; a clipping path, a Shaper Group's sources group and a Repeater's boundary keep their places, and ruler guides are reversed apart from the art	выделите два или более объекта, подслоя или направляющих линеек одного слоя или группы либо два или более слоя верхнего уровня; обтравочный контур, группа исходных фигур группы Shaper и граница повторителя остаются на своих местах, а порядок направляющих линеек меняется отдельно от графики
 @msg	highlightSubstitutedFonts is ignored: it is a preference (Preferences › Type), set with prefs.set {{key: "highlightSubstitutedFonts", value}}	highlightSubstitutedFonts игнорируется: это настройка («Настройки» › «Текст»), задаётся командой prefs.set {{key: "highlightSubstitutedFonts", value}}
 	history lock	блокировка истории
 @msg	history.addBookmark: keep or cancel the edit in progress first	history.addBookmark: сначала сохраните или отмените текущее редактирование
 @msg	id must be 1-64 printable bytes	id должно содержать от 1 до 64 печатаемых байт
-@msg	id must be a Repeater object id	id должно быть идентификатором объекта повтора
+@msg	id must be a Repeater object id	id должно быть идентификатором объекта повторителя
 @msg	id {_1} is clipped differently from id {_2}: the nearest clip group or clipped layer around each object must be the same one, or none for all	объект id {_1} обрезан иначе, чем объект id {_2}: ближайшая обтравочная группа или обрезанный слой вокруг каждого объекта должны быть общими для всех либо отсутствовать у всех
 @msg	id {_1} is hidden or in a hidden layer or group	объект id {_1} скрыт или находится в скрытом слое или группе
 @msg	id {_1} is listed twice	id {_1} указан дважды
@@ -6845,8 +6846,8 @@ unread-kind	gradient meshes it can't read	градиентные сетки, к�
 @msg	intermediateMasters must map weights from 401 to 899 to master rules.	intermediateMasters должно сопоставлять начертания от 401 до 899 с правилами мастеров.
 @msg	invalid CMYK alpha dimensions	недопустимые размеры альфа-канала CMYK
 @msg	invalid ICC profile: its lookup tables are too large	недопустимый ICC-профиль: его таблицы преобразования слишком велики
-@msg	invalid Repeater backdrop values	недопустимые значения подложки повтора
-@msg	invalid Repeater geometry	недопустимая геометрия повтора
+@msg	invalid Repeater backdrop values	недопустимые значения подложки повторителя
+@msg	invalid Repeater geometry	недопустимая геометрия повторителя
 @msg	invalid `query`: {e}	недопустимый `query`: {e}
 @msg	invalid `replace`: {e}	недопустимый `replace`: {e}
 @msg	invalid blob marker	недопустимый маркер кисти-кляксы
@@ -6925,7 +6926,7 @@ unread-kind	gradient meshes it can't read	градиентные сетки, к�
 @msg	joined type bent along a path is outlined to keep its look	текст с соединёнными буквами, изогнутый вдоль контура, преобразуется в кривые, чтобы сохранить вид
 @msg	justification must be a Justification value	justification должен быть значением Justification
 @msg	katakana takes the spacing of ideographs, and small katakana that of hiragana	катакана получает интервалы иероглифов, а малая катакана интервалы хираганы
-@msg	keep at least one Repeater source	сохраните хотя бы один источник повтора
+@msg	keep at least one Repeater source	сохраните хотя бы один источник повторителя
 @msg	keep must be an object: {{objects, lists, patterns, symbols}}	keep должно быть объектом: {{objects, lists, patterns, symbols}}
 @msg	keep or cancel the edit in progress first	сначала сохраните или отмените текущее редактирование
 @msg	keep {key}: names are strings	keep {key}: имена должны быть строками
@@ -7434,7 +7435,7 @@ font-technology	Variable	Вариативные
 @msg	object {_1} {why}	объект {_1} {why}
 @msg	object {_1}: `split` needs a Revolve (Classic) at index {index}	объект {_1}: для `split` нужно «Вращение (классическое)» с индексом {index}
 @msg	object {_1}: `surface` must be from 1 to {_2}, the object's surface count	объект {_1}: `surface` должен быть от 1 до {_2} (число поверхностей объекта)
-@msg	object {_1}: a Repeater's last object is its boundary, a path, compound path, text object or image	объект {_1}: последний объект повтора является его границей: это контур, составной контур, текстовый объект или изображение
+@msg	object {_1}: a Repeater's last object is its boundary, a path, compound path, text object or image	объект {_1}: последний объект повторителя является его границей: это контур, составной контур, текстовый объект или изображение
 @msg	object {_1}: surface {surface} has no map: give `symbol`	объект {_1}: на поверхности {surface} нет наложенной графики: укажите `symbol`
 @msg	object {id} is hidden or locked	объект {id} скрыт или заблокирован
 @msg	object {id} is not a Mockup or in one	объект {id} не является мокапом и не находится в нём
@@ -7695,8 +7696,8 @@ unread-kind	placed files	помещённые файлы
 @msg	relativeObject must be a TextRange or a TextFrame	relativeObject должен быть TextRange или TextFrame
 @msg	relativeObject must be text of the same story	relativeObject должно быть частью того же текста
 @msg	relativeObject must be text of the same text frame	relativeObject должен быть текстом того же текстового фрейма
-@msg	release the Repeater before removing its boundary	перед удалением границы повтора освободите его
-@msg	release the Repeater first: its boundary would be repeated with its shapes	сначала освободите повтор: его граница повторилась бы вместе с фигурами
+@msg	release the Repeater before removing its boundary	перед удалением границы повторителя освободите его
+@msg	release the Repeater first: its boundary would be repeated with its shapes	сначала освободите повторитель: его граница повторилась бы вместе с фигурами
 @msg	releasing this clipping mask can make a tracing; rename the group first	освобождение этой маски обрезки может создать трассировку; сначала переименуйте группу
 @msg	remove the Classic 3D effect before applying a material	перед применением материала удалите классический 3D-эффект
 @msg	remove: this is not a ScriptUI window or control	remove: это не окно и не элемент управления ScriptUI
@@ -7739,7 +7740,7 @@ unread-kind	placed files	помещённые файлы
 @msg	select a Mockup	выделите мокап
 @msg	select a Mockup and the new artwork	выделите мокап и новую графику
 @msg	select a Repeat	выделите повтор
-@msg	select a Repeater	выделите повтор
+@msg	select a Repeater	выделите повторитель
 @msg	select a clip group with selectable targets	выделите группу обрезки с выделяемыми целями
 @msg	select a color group in the Swatches panel, or pass group	выберите цветовую группу на панели «Образцы» или передайте group
 @msg	select a container with selectable members	выделите контейнер с выделяемыми элементами
@@ -7756,7 +7757,7 @@ unread-kind	placed files	помещённые файлы
 @msg	select characters with the Type tool first	сначала выделите символы инструментом «Текст»
 @msg	select closed filled paths	выделите замкнутые контуры с заливкой
 @msg	select one Mockup or give its `id`	выделите один мокап или укажите его `id`
-@msg	select one Repeater or specify its id	выделите один повтор или укажите его идентификатор
+@msg	select one Repeater or specify its id	выделите один повторитель или укажите его идентификатор
 @msg	select one generated art object	выделите один сгенерированный объект
 @msg	select one image or an unexpanded Image Trace object	выделите одно изображение или неразобранный объект трассировки изображения
 @msg	select one text object	выделите один текстовый объект
@@ -8138,9 +8139,9 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Registration Marks layer is inside another layer: move it back to the top level	слой «Метки совмещения» находится внутри другого слоя: верните его на верхний уровень
 @msg	the Registration Marks layer must be at full opacity	слой «Метки совмещения» должен быть полностью непрозрачным
 @msg	the Registration Marks layer must use the Normal blending mode	слой «Метки совмещения» должен использовать режим смешивания «Обычный»
-@msg	the Repeater around the resized one would have no source to repeat or its layout would exceed the work limit	повтору вокруг изменённого в размере нечего было бы повторять или его компоновка превысила бы ограничение объёма работы
-@msg	the Repeater is hidden or locked	повтор скрыт или заблокирован
-@msg	the Repeater no longer exists	повтор больше не существует
+@msg	the Repeater around the resized one would have no source to repeat or its layout would exceed the work limit	повторителю вокруг изменённого в размере нечего было бы повторять или его компоновка превысила бы ограничение объёма работы
+@msg	the Repeater is hidden or locked	повторитель скрыт или заблокирован
+@msg	the Repeater no longer exists	повторитель больше не существует
 @msg	the SVG Filter dialog is gone	диалоговое окно «Фильтр SVG» больше не существует
 @msg	the SVG expands to more than {0} objects, more than the {1} MB of memory available has room for	SVG разворачивается более чем в {0} объектов: это больше, чем помещается в {1} МБ доступной памяти
 @msg	the SVG's patterns, masks, clip paths, filters or markers use each other in a circle	узоры, маски, обтравочные контуры, фильтры или маркеры SVG используют друг друга по кругу
@@ -8148,8 +8149,8 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Swatch Options dialog is gone	диалоговое окно «Параметры образца» больше не существует
 @msg	the Symbols panel has no pop-up; leave out `popup`	у панели «Символы» нет всплывающего меню; не указывайте `popup`
 @msg	the Targa file is cut short	файл Targa обрезан
-@msg	the Template Repeater around these objects needs a named source with positive width and height	повтору по шаблону вокруг этих объектов нужен именованный источник с положительными шириной и высотой
-@msg	the Template Repeater around this one needs a named source with positive width and height	повтору по шаблону вокруг этого повтора нужен именованный источник с положительными шириной и высотой
+@msg	the Template Repeater around these objects needs a named source with positive width and height	повторителю по шаблону вокруг этих объектов нужен именованный источник с положительными шириной и высотой
+@msg	the Template Repeater around this one needs a named source with positive width and height	повторителю по шаблону вокруг этого повторителя нужен именованный источник с положительными шириной и высотой
 @msg	the Transform Each dialog is closed	диалоговое окно «Трансформировать каждый» закрыто
 @msg	the Transform dialog is closed	диалоговое окно «Трансформировать» закрыто
 @msg	the Transform dialog was replaced	диалоговое окно «Трансформировать» было заменено
@@ -8521,7 +8522,7 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the generator is already running	генератор уже выполняется
 @msg	the generator returned no objects	генератор не вернул объектов
 @msg	the generator's art is larger than the {MAX_ART_BYTES} bytes a generated art object keeps	рисунок генератора больше {MAX_ART_BYTES} байт, которые хранит сгенерированный объект
-@msg	the geometry exceeds the Repeater layout limits	геометрия превышает пределы раскладки повтора
+@msg	the geometry exceeds the Repeater layout limits	геометрия превышает пределы раскладки повторителя
 @msg	the grants file has another version	у файла разрешений другая версия
 @msg	the grants file holds a grant that cannot be read	в файле разрешений есть разрешение, которое невозможно прочитать
 @msg	the grants file holds no list of grants	в файле разрешений нет списка разрешений
@@ -8789,7 +8790,7 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the replacement font must be named	нужно указать шрифт для замены
 @msg	the replacements would hold more than {MAX_SHAPE_REPLACEMENT_OBJECTS} objects	замены содержали бы больше {MAX_SHAPE_REPLACEMENT_OBJECTS} объектов
 @msg	the reply holds bytes that are not ASCII	в ответе есть байты не из ASCII
-@msg	the resized Repeater boundary has no usable area or its layout exceeds the work limit	у изменённой границы повтора нет пригодной площади, или её раскладка превышает предел объёма работы
+@msg	the resized Repeater boundary has no usable area or its layout exceeds the work limit	у изменённой границы повторителя нет пригодной площади, или её раскладка превышает предел объёма работы
 @msg	the resolution of Document Raster Effects Settings is rounded to a whole number of pixels an inch in the editing data for other apps	разрешение из окна «Параметры растровых эффектов документа» в данных редактирования для других приложений округляется до целого числа пикселей на дюйм
 @msg	the results would have more than {0} anchor points: lower Detail or choose fewer styles	в результатах было бы больше {0} опорных точек: уменьшите детализацию или выберите меньше стилей
 @msg	the ruler origin lay beyond the canvas (more than {limit} pt from the origin) and was reset	начало координат линеек находилось за пределами холста (дальше {limit} pt от начала координат) и было сброшено
@@ -8951,8 +8952,8 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the source does not fit in the typed array at that offset	источник не помещается в типизированный массив с этим смещением
 @msg	the source image has no single resolution	у исходного изображения нет единого разрешения
 @msg	the source is hidden or locked	источник скрыт или заблокирован
-@msg	the source is no longer in this Repeater	источника больше нет в этом повторе
-@msg	the source list exceeds the Repeater layout limits	список источников превышает пределы раскладки повтора
+@msg	the source is no longer in this Repeater	источника больше нет в этом повторителе
+@msg	the source list exceeds the Repeater layout limits	список источников превышает пределы раскладки повторителя
 @msg	the source object has no height	у исходного объекта нет высоты
 @msg	the source object has no width	у исходного объекта нет ширины
 @msg	the source object has no width or no height	у исходного объекта нет ширины или высоты
@@ -9418,10 +9419,10 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	zoom must be from {min} to {max}	zoom должен быть от {min} до {max}
 @msg	{CONVERSION_LIMIT} or contains non-finite geometry	{CONVERSION_LIMIT} или содержит неконечную геометрию
 @msg	{EXTERNAL_SCRIPT_WARNING} is set with setBooleanPreference	{EXTERNAL_SCRIPT_WARNING} задаётся через setBooleanPreference
-@msg	{LABEL}: a Repeater that samples colors can't be converted with one that samples colors in its shapes	{LABEL}: повтор, который берёт образцы цветов, нельзя преобразовать, если в его фигурах есть другой повтор, берущий образцы цветов
-@msg	{LABEL}: a Repeater that stretches or skews its copies can't be converted with a Repeat in its shapes: expand that Repeat first	{LABEL}: повтор, который растягивает или наклоняет копии, нельзя преобразовать, если в его фигурах есть другой повтор: сначала разберите вложенный повтор
-@msg	{LABEL}: a Repeater that turns or flips its copies can't be converted with a Grid or Radial Repeat, or a blend of a Repeat, in its shapes: expand that object first	{LABEL}: повтор, который поворачивает или отражает копии, нельзя преобразовать, если в его фигурах есть повтор сеткой, радиальный повтор или переход с повтором: сначала разберите этот объект
-@msg	{LABEL}: the Repeater draws no copies	{LABEL}: повтор не рисует копий
+@msg	{LABEL}: a Repeater that samples colors can't be converted with one that samples colors in its shapes	{LABEL}: повторитель, который берёт образцы цветов, нельзя преобразовать, если в его фигурах есть другой повторитель, берущий образцы цветов
+@msg	{LABEL}: a Repeater that stretches or skews its copies can't be converted with a Repeat in its shapes: expand that Repeat first	{LABEL}: повторитель, который растягивает или наклоняет копии, нельзя преобразовать, если в его фигурах есть другой повтор: сначала разберите вложенный повтор
+@msg	{LABEL}: a Repeater that turns or flips its copies can't be converted with a Grid or Radial Repeat, or a blend of a Repeat, in its shapes: expand that object first	{LABEL}: повторитель, который поворачивает или отражает копии, нельзя преобразовать, если в его фигурах есть повтор сеткой, радиальный повтор или переход с повтором: сначала разберите этот объект
+@msg	{LABEL}: the Repeater draws no copies	{LABEL}: повторитель не рисует копий
 @msg	{METRICS} is not available now	{METRICS} сейчас недоступно
 @msg	{PLAY_ENTRY}: `id` must be the id of an entry or a group	{PLAY_ENTRY}: `id` должен быть id записи или группы
 @msg	{TRACE_PRESET_MAX_COUNT} tracing presets are saved, the most there can be: delete one first	сохранено наборов трассировки: {TRACE_PRESET_MAX_COUNT}, это максимум: сначала удалите один
@@ -9445,7 +9446,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{_1} is in more than one thread	{_1} входит в несколько цепочек связанного текста
 @msg	{_1} is in placed documents more than {MAX_DEPTH} deep	{_1}: вложенность в помещённых документах глубже {MAX_DEPTH}
 @msg	{_1} is larger than {max} bytes	{_1} больше {max} байт
-@msg	{_1} is not a Repeater	{_1} не является повтором
+@msg	{_1} is not a Repeater	{_1} не является повторителем
 @msg	{_1} is not a compound path or group	{_1} не является составным контуром или группой
 @msg	{_1} is not a language tag like nl or pt-br	{_1} не является тегом языка, таким как nl или pt-br
 @msg	{_1} is not a layer or group	{_1} не является слоем или группой
@@ -9722,7 +9723,7 @@ unread-kind	whole blends and masked objects with symbols that are left out	це�
 @msg	{label}: lengthAdjust="spacingAndGlyphs" on vertical text spaces the characters out instead	{label}: lengthAdjust="spacingAndGlyphs" в вертикальном тексте только увеличивает расстояние между символами
 @msg	{label}: rotated text on this textPath may shift from its original positions	{label}: повёрнутый текст на этом textPath может сместиться с исходных позиций
 @msg	{label}: select all paths in the compound boundary	{label}: выделите все контуры составной границы
-@msg	{label}: select only members of the same Repeater boundary	{label}: выделяйте только объекты одной и той же границы повтора
+@msg	{label}: select only members of the same Repeater boundary	{label}: выделяйте только объекты одной и той же границы повторителя
 @msg	{label}: textPath has no usable path; imported as point type	{label}: у textPath нет пригодного контура; импортировано как точечный текст
 @msg	{label}: the effects of the selected art leave nothing	{label}: после применения эффектов от выделенной графики ничего не остаётся
 @msg	{label}: the embedded bytes differ from the document profile's identity	{label}: внедрённые байты не совпадают с идентификатором профиля документа
