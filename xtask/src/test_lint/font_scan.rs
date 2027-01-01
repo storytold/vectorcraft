@@ -58,7 +58,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     let all = if asked { callables(source.m) } else { vec![] };
     for t in &file.tests {
         if counted {
-            hits.extend(unwaited(file, &source, t, counts, |_| true, "counts builds that the end of the installed-font scan adds to"));
+            hits.extend(unwaited(file, &source, t, counts, |_| Some(vec![]), "counts builds that the end of the installed-font scan adds to"));
         }
         if asked {
             let note = "asks for the object under the pointer after a move, which the end of the installed-font scan makes the tool forget";
@@ -69,13 +69,14 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 /// The hit for the first place that `find` gives in the test or in a function of the test code that it calls.
-/// `None` when something waits for the scan before it, or when `matters` is false for the code that runs after it.
+/// `None` when something waits for the scan before it, or when `matters` gives `None` for the code that runs after it.
+/// Otherwise `matters` gives the places there for which the scan counts.
 fn unwaited(
     file: &File,
     source: &Source,
     t: &TestFn,
     find: impl Fn(&Source, Code) -> Option<usize>,
-    matters: impl Fn(Vec<Code>) -> bool,
+    matters: impl Fn(Vec<Code>) -> Option<Vec<usize>>,
     note: &str,
 ) -> Option<Hit> {
     let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
@@ -105,19 +106,19 @@ fn unwaited(
     }
     let end = at + source.m[at..].iter().take_while(|&&c| is_ident(c)).count();
     let rest = helper.map(|helper| Code { body: (inner, helper.body.1), ..helper });
-    if !matters([Code { body: (end, test.body.1), ..test }].into_iter().chain(rest).collect()) {
-        return None;
-    }
+    let later = matters([Code { body: (end, test.body.1), ..test }].into_iter().chain(rest).collect())?;
     let mut hit = file.hit(at, Rule::FontScan, &t.name, note.to_owned());
-    // A change to any function that runs up to that place can take the wait out.
-    let places: Vec<usize> = run.iter().map(|code| code.body.0).chain([inner]).collect();
+    // A change to any function that runs up to that place can take the wait out, and one to a later function can make it
+    // matter.
+    let places: Vec<usize> = run.iter().map(|code| code.body.0).chain([inner]).chain(later).collect();
     hit.gates = source.gates(file, t, places.iter());
     Some(hit)
 }
 
-/// Whether the code in `after` asks a tool for the object under the pointer: itself, through a function of the
-/// file, or through a closure of `all` that the test made earlier.
-fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> bool {
+/// Where the code in `after` asks a tool for the object under the pointer: itself, through functions of the
+/// file, or through a closure of `all` that the test made earlier. The places are in each function that leads to the
+/// question. `None` when nothing asks.
+fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> Option<Vec<usize>> {
     let m = source.m;
     let called = |c: &&Callable| {
         let Some((from, to)) = c.scope else { return false };
@@ -125,8 +126,13 @@ fn asks(source: &Source, all: &[Callable], mut after: Vec<Code>) -> bool {
     };
     let closures: Vec<Code> = all.iter().filter(called).map(|c| Code { params: (c.body.0, c.body.0), body: c.body }).collect();
     after.extend(closures);
+    let is_question = |code: &Code| calls_at(m, code.body.0, code.body.1).iter().any(|(_, name, _)| ASKS.contains(&name.as_str()));
     let run = reached(source, after, usize::MAX);
-    run.iter().any(|code| calls_at(m, code.body.0, code.body.1).iter().any(|(_, name, _)| ASKS.contains(&name.as_str())))
+    if !run.iter().any(is_question) {
+        return None;
+    }
+    let leads = run.into_iter().filter(|&code| reached(source, vec![code], usize::MAX).iter().any(is_question));
+    Some(leads.map(|code| code.body.0).collect())
 }
 
 /// Whether the code from `from` on compares something with the event at `at`, and does not send it: the event is in the
@@ -458,6 +464,17 @@ mod tests {
         }
         let helper = "fn after_move(app: &mut App, at: Point) -> Option<Rect> {\nsend(app, &[PointerKind::Move], at);\noutline_box(app, at)\n}\n";
         assert_eq!(hovered(CANVAS, "app.select_tool(\"rotate\");\nassert!(after_move(&mut app, at).is_some());", helper), [5]);
+    }
+
+    #[test]
+    fn a_change_to_a_function_that_leads_to_the_question_counts() {
+        let body = "send(&mut app, &[PointerKind::Move], at);\nother();\nassert!(shown(&mut app, at));";
+        let more = "fn shown(app: &mut App, at: Point) -> bool {\noutline_box(app, at).is_some()\n}\nfn other() {\nstep();\n}\n";
+        let src = format!("#[test]\nfn t() {{\nlet mut app = blank();\n{body}\n}}\n{POINTER}{more}");
+        let hits: Vec<_> = lint_file(CANVAS, &src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "font-scan").collect();
+        assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [4]);
+        let counted: Vec<usize> = (13..=21).filter(|&line| touches(&hits[0], Some(&[line].into()))).collect();
+        assert_eq!(counted, [13, 14, 15, 16, 17, 18], "`outline_box` and `shown`, and not `other`");
     }
 
     #[test]
