@@ -883,22 +883,32 @@ fn own_images_type_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let around = group_around_image(n);
     let source = around.as_ref().map_or(n, |(_, image)| &**image);
     let images = own_images(doc, source, || true)?;
-    let before = n.count_with_masks();
-    let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
-    let make = || {
+    charged_type_art(n, || {
         let mut art = without_places(|| as_art(doc, source, None))?;
         mark_type_art(&mut art, source);
+        name_own_images(source, images, &mut art);
+        if !has_place(&art) {
+            return None;
+        }
         let Some((group, _)) = &around else { return Some(art) };
         let mut group = group.clone();
         *group.children_mut()? = vec![Arc::new(art)];
         raise_with(&mut group, n);
         Some(group)
-    };
-    let charged = vectorcraft_doc::live::counts_work();
-    let mut art = if charged { vectorcraft_doc::live::charging_unreserved(make, added).flatten() } else { make() }?;
-    let outlines = if around.is_some() { Arc::make_mut(art.children_mut()?.first_mut()?) } else { &mut art };
-    name_own_images(source, images, outlines);
-    has_place(outlines).then_some(art)
+    })
+}
+
+/// The art that `make` gives for type `n`. In a placement limit, the objects that it has beyond those of `n`
+/// are charged. `None` when they do not fit or `make` gives none: the work and the counts of `make` are then
+/// taken back, so that the art drawn in its stead has the same room.
+fn charged_type_art(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if !vectorcraft_doc::live::counts_work() {
+        return make();
+    }
+    let before = n.count_with_masks();
+    let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
+    let charged = || vectorcraft_doc::live::charging_unreserved(make, added).flatten().ok_or(());
+    try_placement(|| crate::group::undoing_failed_member_work(charged)).ok()
 }
 
 /// [`reshaped_images_art`] for type `n`, each image a group marked as its outlines.
@@ -909,15 +919,7 @@ fn reshaped_images_type_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         Some(art)
     };
     let member = MemberArt { room: &|_| true, art: &outlines, takes: &|_| true };
-    let make = || reshaped_images_art(doc, n, &member);
-    let before = n.count_with_masks();
-    let added = |art: &Option<Node>| art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(before));
-    let mut art = if vectorcraft_doc::live::counts_work() {
-        try_placement(|| crate::group::undoing_failed_member_work(|| vectorcraft_doc::live::charging_unreserved(make, added).flatten().ok_or(())))
-            .ok()
-    } else {
-        make()
-    }?;
+    let mut art = charged_type_art(n, || reshaped_images_art(doc, n, &member))?;
     raise_with(&mut art, n);
     Some(art)
 }
@@ -2564,5 +2566,30 @@ mod tests {
         let (room, plain) = (1..4096).find_map(|room| Some((room, within(room, crate::evaluate_container)?))).unwrap();
         assert_eq!(leaf_geometry(reshaped_member(&plain)).unwrap().0.subpaths.len(), MAX_IMAGES + 1);
         assert_eq!(within(room, drawn_container), Some(plain));
+    }
+
+    /// Type whose art does not fit in a placement limit with the place of its image is drawn without that
+    /// place where the limit has room for it.
+    #[test]
+    fn type_past_the_placement_limit_leaves_its_room_to_the_art_without_places() {
+        use vectorcraft_doc::live::with_inner_placement_work;
+
+        let [red, blue] = [(1.0, 0.0), (0.0, 1.0)].map(|(r, b)| Paint::solid(Color::rgb(r, 0.0, b)));
+        let list = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 90}))];
+        let shadowed = list().into_iter().chain([fx("stylize.dropShadow", json!({"x": 3, "y": 1, "blur": 2}))]).collect();
+        for (what, effects) in [("an image", list()), ("a shadow after the Transform effect", shadowed)] {
+            let mut g = Node::group(NodeId(2), vec![Arc::new(typed(&[("H", red.clone()), ("I", blue.clone())], effects))]);
+            g.appearance.effects = vec![transform(json!({"moveH": 5}))];
+            let within = |mut room: usize, draw: fn(Option<&Document>, &Node) -> Option<Node>| {
+                with_inner_placement_work(&mut room, || (draw(None, &g), 0)).and_then(|(art, _)| art)
+            };
+            let placed = |room: &usize| within(*room, drawn_container).is_some_and(|art| !carrying(&art, "distort.transform").is_empty());
+            let (least, plain) = (1..4096).find_map(|room| Some((room, within(room, crate::evaluate_container)?))).unwrap();
+            let most = (least..4096).find(placed).unwrap();
+            assert!(least < most, "{what}: the art with a place needs more room than {least} objects");
+            for room in least..most {
+                assert_eq!(within(room, drawn_container).as_ref(), Some(&plain), "{what}: room for {room} objects");
+            }
+        }
     }
 }
