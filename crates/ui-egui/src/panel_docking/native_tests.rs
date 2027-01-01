@@ -1051,6 +1051,49 @@ fn a_hidden_palette_window_does_not_cover_the_canvas() {
     assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
 }
 
+/// Shows the Image Trace panel in the flyout of its icon column, at the right side of the main window.
+fn open_flyout(h: &mut Harness) {
+    h.app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    h.frames(3);
+    crate::opening::tests::assert_only_the_flyout(&h.app);
+}
+
+/// A palette window beside an open flyout still shows, and covers the canvas under it.
+#[test]
+fn a_palette_window_beside_an_open_flyout_covers_the_canvas() {
+    let mut h = Harness::new();
+    let (viewport, middle) = palette_over_canvas(&mut h);
+    open_flyout(&mut h);
+    assert!(h.host.borrow().windows[&viewport].visible, "the palette still shows");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas under it");
+}
+
+/// With a flyout open in the main window, closing one document's window leaves the keyboard to another one's. A modified
+/// document's save prompt opens in the main window, which then asks for the keyboard.
+#[test]
+fn closing_a_document_window_beside_a_flyout_gives_the_main_window_the_keyboard_for_the_prompt_alone() {
+    for modified in [false, true] {
+        let mut h = Harness::new();
+        let new = json!({"width": 200, "height": 100});
+        h.app.run("file.new", new.clone()).unwrap();
+        if modified {
+            h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        }
+        let closed = h.float_document();
+        h.app.run("file.new", new).unwrap();
+        h.float_document();
+        open_flyout(&mut h);
+        h.host.borrow_mut().windows.get_mut(&closed).unwrap().close_requested = true;
+        let mut asked = false;
+        for _ in 0..3 {
+            asked |= h.main_frame(vec![]).viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::Focus);
+        }
+        let documents = h.app.session.documents().len();
+        assert_eq!((documents, h.app.closing.is_some()), if modified { (3, true) } else { (2, false) }, "modified: {modified}");
+        assert_eq!(asked, modified, "the main window asks for the keyboard; modified: {modified}");
+    }
+}
+
 /// A palette closed by the OS in the pass that the OS also reports it moved keeps the moved
 /// placement as the place it reopens at.
 #[test]

@@ -1925,9 +1925,9 @@ fn reveal_now(app: &mut VectorcraftApp, panel: String) {
     if layout_of(&app.ui).opens_in_flyout(&panel) {
         app.ui.open_panel = Some(panel);
     } else {
-        // An open flyout is a popup layer of the main window, and palette windows stay hidden while one shows: a
-        // floating window revealed with a flyout open (a built-in workspace opens its panel's flyout) would open
-        // hidden, so the flyout closes.
+        // An open flyout is a popup layer of the main window, and a palette window stays hidden while one lies over it:
+        // a floating window revealed under a flyout (a built-in workspace opens its panel's flyout) would not show, so
+        // the flyout closes.
         if floating_window(layout_of(&app.ui), &panel).is_some() {
             app.ui.open_panel = None;
         }
@@ -2492,7 +2492,8 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     }
     // A dialog takes the pointer from the canvas. It hides the palette windows a few passes after it opens (on Windows
     // they can stay behind it), and `WindowHost::covered_at` counts the shown ones: while a dialog is open, none counts.
-    if app.any_dialog_open() {
+    // An icon column's flyout leaves the pointer to the canvas and hides only the palettes it lies over.
+    if app.dialog_has_keys() {
         return false;
     }
     WindowHost::of(ctx).covered_at(ctx.viewport_id(), pos)

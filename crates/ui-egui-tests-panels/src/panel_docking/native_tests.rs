@@ -463,8 +463,8 @@ fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
     }
 }
 
-/// Palette windows hide while the main window shows a popup, which an open flyout is: a built-in workspace opens its
-/// panel's flyout, and a panel floated then closes it, so its window shows.
+/// A palette window hides while a popup of the main window lies over it, and an open flyout is one: a built-in workspace
+/// opens its panel's flyout, and a panel floated then closes it, so its window shows wherever it opens.
 #[test]
 fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
     let mut h = Harness::new();

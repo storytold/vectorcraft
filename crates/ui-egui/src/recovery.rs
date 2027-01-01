@@ -246,23 +246,24 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
     started
 }
 
-/// Report a recovery round that couldn't start (error `e`) in the status bar and the log, with
-/// the recovery folder in use (`place`, from [`recovery::folder`]) and whether the preference or
-/// the app set it.
+/// Report a recovery round that couldn't start (error `e`) in the log and in the status bar, after
+/// the start's notices while they stand ([`crate::start_notices::beside`]), with the recovery folder
+/// in use (`place`, from [`recovery::folder`]) and whether the preference or the app set it.
 fn failed(app: &mut VectorcraftApp, place: Option<&(String, bool)>, e: &str) {
-    match place {
-        Some((folder, true)) => app.status(format!(
+    let line = match place {
+        Some((folder, true)) => format!(
             "Couldn't save recovery data: {e}. Copies go to {folder}, the folder set in Preferences; to use another folder, set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)"
-        )),
-        Some((folder, false)) => app.status(format!(
+        ),
+        Some((folder, false)) => format!(
             "Couldn't save recovery data: {e}. Copies go to {folder}, the default recovery folder; to use another folder, set Preferences → File Handling → Data Recovery → Folder (recoveryFolder)"
-        )),
-        None => app.status(format!("Couldn't save recovery data: {e}")),
-    }
+        ),
+        None => format!("Couldn't save recovery data: {e}"),
+    };
     if let Some((folder, _)) = place {
         named(app, folder);
     }
-    log::warn!("vectorcraft: {}", app.ui.status);
+    log::warn!("vectorcraft: {line}");
+    crate::start_notices::beside(app, |app| app.status(line));
 }
 
 /// [`failed`] for the copy of document `title` that couldn't be written to folder `place`, shown

@@ -620,21 +620,28 @@ impl VectorcraftApp {
     }
 
     /// Hands the plug-ins that react to events the changes of this frame
-    /// ([`vectorcraft_engine::Session::deliver_plugin_events`]). The last warning or error a handler
-    /// wrote, or the last handler failure, shows in the status bar after the plug-in's name.
-    /// Returns whether the status bar changed or runnable handlers remain queued.
+    /// ([`vectorcraft_engine::Session::deliver_plugin_events`]) and shows what their handlers wrote
+    /// ([`Self::show_event_notices`]). Returns whether the status bar changed or runnable handlers
+    /// remain queued.
     fn deliver_plugin_events(&mut self) -> bool {
         let pending = self.session.deliver_plugin_events();
         let notices = self.session.take_plugin_event_notices();
         #[cfg(test)]
         TAKEN_EVENT_NOTICES.with(|taken| taken.borrow_mut().extend(notices.iter().cloned()));
+        self.show_event_notices(notices) || pending
+    }
+
+    /// The last warning or error a handler wrote, or the last handler failure, shows in the status
+    /// bar after the plug-in's name, and after the start's notices while they stand
+    /// ([`crate::start_notices::beside`]). Returns whether there was one.
+    pub(crate) fn show_event_notices(&mut self, notices: Vec<vectorcraft_engine::plugin_events::Notice>) -> bool {
         let shown = notices.into_iter().rev().find(|n| matches!(n.level, vectorcraft_plugins::LogLevel::Error | vectorcraft_plugins::LogLevel::Warn));
-        let Some(mut n) = shown else { return pending };
+        let Some(mut n) = shown else { return false };
         let name = vectorcraft_plugins::permissions::display_text(&n.name, vectorcraft_plugins::permissions::MAX_SHOWN_NAME);
         // The status is kept in English and translated when the status bar shows it, with the
         // plug-in's name kept as it is; a line the handler wrote is kept whole.
         let status = format!("{name}: {}", n.text);
-        self.status(status.clone());
+        crate::start_notices::beside(self, |app| app.status(status.clone()));
         if n.failure.is_some() {
             n.name = name;
             self.ui.status_plugin_event = Some((status, n));
@@ -971,7 +978,7 @@ impl VectorcraftApp {
         let (_, selection) = self.session.poll_fonts_with_warning();
         let warnings: Vec<&str> = selection.into_iter().chain(self.session.take_type_wrap_warning()).collect();
         if !warnings.is_empty() {
-            self.status_with_command_warnings(&warnings);
+            crate::start_notices::beside(self, |app| app.status_with_command_warnings(&warnings));
         }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.
@@ -1189,7 +1196,7 @@ impl VectorcraftApp {
         panels::plugin_panel::tidy(self);
         chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
-        let control_bar_drawn = chrome::control_bar_place(&self.ui);
+        let control_bar_drawn = chrome::control_bar_place(&self.ui, application_frame::body_start(self, ui));
         let mut control_bar_place = control_bar_drawn;
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
@@ -1247,11 +1254,12 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        chrome::keep_control_bar_place(&mut self.ui, &ctx, control_bar_drawn, control_bar_place);
-        chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        let body_start = application_frame::body_start(self, ui);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, body_start, control_bar_drawn, control_bar_place);
+        chrome::close_hidden_bar_popovers(self);
         // The shell's current visibility is available only after its pass, including Tab hiding.
         panels::properties::cancel_hidden_focus(self);
         crate::addons::options_focus::drop_unmet(self);
