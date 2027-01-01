@@ -518,6 +518,21 @@ fn undo_and_redo_in_a_batch_act_on_the_steps_before_them() {
     }
 }
 
+/// A Redo step after an edit in the same batch has nothing to redo, as after separate commands. The batch is refused and
+/// leaves the art and the redo steps as they were.
+#[test]
+fn a_redo_after_an_edit_in_the_same_batch_is_refused() {
+    let (mut s, square) = moved_square();
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    let commands = json!([move_by(1), {"command": "edit.redo", "params": {}}]);
+    let error = s.execute("command.batch", &json!({"commands": commands})).unwrap_err().to_string();
+    assert!(error.contains("nothing to redo"), "{error}");
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + 1, 0)));
+}
+
 /// An undo group that a batch begins right after an Undo step and leaves open has an undo step of its own. A cancel of the
 /// group keeps the edits before it.
 #[test]
