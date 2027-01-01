@@ -3241,11 +3241,9 @@ fn a_damaged_copy_in_a_store_without_records_is_listed_as_damaged() {
     assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]));
 }
 
-/// A discard that names a copy whose image was cut short deletes the document and the details, and the image stays.
-#[test]
-fn a_copy_with_a_damaged_image_is_discarded_by_name() {
-    let scratch = crate::tests_links::Folder::new("recovery-damaged-image");
-    let root = &scratch.0;
+/// A copy in an area of `root` whose document holds an image → the file it is discarded by, the area's folder and the
+/// image's file.
+fn saved_with_an_image(root: &std::path::Path) -> (String, std::path::PathBuf, std::path::PathBuf) {
     let (mut old, area) = saved_in(root);
     let art = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(1, 1, [20, 40, 60]));
     Arc::make_mut(&mut old.doc_mut().unwrap().doc).images.insert("art".into(), art);
@@ -3253,18 +3251,46 @@ fn a_copy_with_a_damaged_image_is_discarded_by_name() {
     drop(old);
     let dir = root.join(&area);
     let image = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "blob")).unwrap();
-    cut_short(&image);
-    let file = format!("{area}/Untitled-1-1");
-    let mut next = other_app(root);
-    let list = next.execute("file.recovery.list", &json!({})).unwrap();
-    let row = &list["copies"][0];
-    assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, false, true]));
-    assert_eq!(next.execute("file.recovery.discard", &json!({})).unwrap()["discarded"], json!([]));
-    let discarded = next.execute("file.recovery.discard", &json!({"file": file})).unwrap();
+    (format!("{area}/Untitled-1-1"), dir, image)
+}
+
+/// A discard that names a copy whose image was cut short deletes the document and the details. The image stays, with a
+/// warning, also when the details were cut short and don't say that there is one.
+#[test]
+fn a_copy_with_a_damaged_image_is_discarded_by_name() {
+    for details_too in [false, true] {
+        let scratch = crate::tests_links::Folder::new("recovery-damaged-image");
+        let root = &scratch.0;
+        let (file, dir, image) = saved_with_an_image(root);
+        cut_short(&image);
+        if details_too {
+            cut_short(&dir.join(DETAILS));
+        }
+        let mut next = other_app(root);
+        let list = next.execute("file.recovery.list", &json!({})).unwrap();
+        let row = &list["copies"][0];
+        assert_eq!(json!([row["copyOnly"], row["damaged"], row["discardable"]]), json!([true, false, true]), "{details_too}");
+        assert_eq!(next.execute("file.recovery.discard", &json!({})).unwrap()["discarded"], json!([]), "{details_too}");
+        let discarded = next.execute("file.recovery.discard", &json!({"file": file})).unwrap();
+        assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}), "{details_too}");
+        assert_eq!([DOCUMENT, DETAILS].map(|f| dir.join(f).exists()), [false; 2], "{details_too}");
+        assert!(image.exists(), "{details_too}");
+        assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]), "{details_too}");
+    }
+}
+
+/// An image whose bytes were replaced with its size and time kept stays as well. Only its bytes tell, so the copy is
+/// discarded with the others, and the discard warns about the image.
+#[test]
+fn a_discard_of_every_copy_warns_about_a_replaced_image() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-image-discard");
+    let root = &scratch.0;
+    let (file, dir, image) = saved_with_an_image(root);
+    let replaced = replace_in_place(&image);
+    let discarded = other_app(root).execute("file.recovery.discard", &json!({})).unwrap();
     assert_eq!(discarded, json!({"discarded": [file], "warnings": [CLEANUP_WARNING]}));
     assert_eq!([DOCUMENT, DETAILS].map(|f| dir.join(f).exists()), [false; 2]);
-    assert!(image.exists());
-    assert_eq!(next.execute("file.recovery.list", &json!({})).unwrap()["copies"], json!([]));
+    assert_eq!(std::fs::read(image).unwrap(), replaced);
 }
 
 /// A discard deletes a copy whose details can't be deleted, and warns about them.

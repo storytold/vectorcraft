@@ -1968,6 +1968,11 @@ fn remove_copy_files(store: &dyn RecoveryStore, file: &str) -> std::result::Resu
     store.remove(&format!("{file}{META_EXT}"))
 }
 
+/// The error for entry `name`, which a discard leaves because the store can't tell that the bytes are its own.
+fn stays(name: &str) -> std::result::Result<(), String> {
+    Err(format!("{name}: not known to be an app-owned recovery entry"))
+}
+
 /// Remove copy `file` of area `area` for a discard. One that the person `named` goes also when its
 /// document or its details are damaged ([`Standing::discardable`]). Once its document is gone the copy is
 /// discarded, and a receipt, details or an image that stays is a warning.
@@ -1993,13 +1998,13 @@ fn discard_copy(store: &dyn RecoveryStore, area: &str, file: &str, named: bool, 
             return Err(error);
         }
     }
-    let stays = |name: &str| Err(format!("{name}: not known to be an app-owned recovery entry"));
     let removed = if owned { store.remove(&details).map(|()| true) } else { store.remove_damaged(&details, &remains_of_details) };
     cleanup(removed.and_then(|removed| if removed { Ok(()) } else { stays(&details) }), warnings);
     if images.is_empty() {
         return Ok(());
     }
-    // An image that is the store's own goes with the last copy of the area ([`tidy`]).
+    // An image that is the store's own goes with the last copy of the area ([`tidy`]). One that changed since it was
+    // written stays then.
     match store.list_area(area) {
         Ok(entries) => {
             for image in images.values().map(|r| format!("{area}/{}", r.blob)).filter(|n| entries.contains(n) && !store.recorded(n)) {
@@ -2215,30 +2220,33 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 
 /// Tidy away a gone app's area `area` once no copies are left in it, then let it go (`hold`). The
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
-/// finds it held or gone and takes the next name.
-fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
+/// finds it held or gone and takes the next name. Returns an entry that stays although the store
+/// wrote it, since its bytes are other ones now.
+fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<Option<String>, String> {
     let held = hold.first().map(|h| h.as_ref());
     if require_mutable(store, area, held).is_err() {
-        return Ok(());
+        return Ok(None);
     }
     let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mine = store.list_area(area)?;
     // A folder the store can't prove it made (one the user keeps in the recovery folder) keeps
     // whatever is in it.
     if mine.iter().any(|n| n.ends_with(DOC_EXT)) {
-        return Ok(());
+        return Ok(None);
     }
     require_mutable(store, area, held)?;
-    for n in mine.iter().filter(|n| store.owns(n)) {
+    let (owned, others): (Vec<_>, Vec<_>) = mine.into_iter().partition(|n| store.owns(n));
+    for n in &owned {
         store.remove(n)?;
     }
+    let stays = others.into_iter().find(|n| store.wrote(n));
     let after_unlock = store.retire(area, held)?;
     drop(hold);
     if let Some(finish) = after_unlock {
         finish()?;
     }
     store.remove_empty_area(area);
-    Ok(())
+    Ok(stays)
 }
 
 /// The copies of documents open now in this session.
@@ -2253,7 +2261,7 @@ fn left_copies(s: &Session, store: &dyn RecoveryStore) -> Vec<String> {
 
 /// Housekeeping is best effort. A failure must not hide another area's drafts, or tell the
 /// user that an already committed Restore failed. Keep paths out of automation replies.
-fn cleanup(result: std::result::Result<(), String>, warnings: &mut Vec<String>) {
+fn cleanup<T>(result: std::result::Result<T, String>, warnings: &mut Vec<String>) {
     if let Err(e) = result {
         log::warn!("Could not clean up recovery data: {e}");
         warn_once(warnings, "Could not clean up some recovery data. Older copies may be offered again.");
@@ -2636,7 +2644,8 @@ fn discard(s: &mut Session, p: &Value) -> Result<Value> {
             discard_copy(store.as_ref(), &area, &f, named, &mut warnings).map_err(EngineError::Other)?;
             discarded.push(f);
         }
-        cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
+        let left = tidy(store.as_ref(), &area, hold);
+        cleanup(left.and_then(|name| name.map_or(Ok(()), |name| stays(&name))), &mut warnings);
     }
     Ok(json!({ "discarded": discarded, "warnings": warnings }))
 }
