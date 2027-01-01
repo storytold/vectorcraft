@@ -190,6 +190,7 @@ impl<'a> Part<'a> {
 
     /// A copy of its bytes in a buffer of their size.
     pub(super) fn samples(&self) -> Result<Vec<u8>, String> {
+        self.check_cancel()?;
         if let Some(bytes) = self.in_memory() {
             return copied(bytes).map_err(|e| e.to_string());
         }
@@ -201,7 +202,17 @@ impl<'a> Part<'a> {
 
     /// Fills `out` with what the zlib stream in this part starts with.
     pub(super) fn inflate_into(&self, out: &mut [u8]) -> Result<(), String> {
-        self.inflated().read_exact(out).map_err(|e| self.inflate_error(e))
+        let mut reader = self.inflated();
+        for out in out.chunks_mut(SAMPLES as usize) {
+            self.check_cancel()?;
+            reader.read_exact(out).map_err(|e| self.inflate_error(e))?;
+        }
+        Ok(())
+    }
+
+    /// An error once the current job is canceled, which is kept for [`PsdSource::check`].
+    pub(super) fn check_cancel(&self) -> Result<(), String> {
+        cancel::check().map_err(|e| self.failed(e.into()))
     }
 
     /// Checks for the end of the zlib stream with cancellable, bounded reads.
@@ -209,7 +220,7 @@ impl<'a> Part<'a> {
         let mut reader = self.inflated().take(wanted);
         let mut buffer = [0; 32 << 10];
         while reader.limit() > 0 {
-            cancel::check().map_err(|e| self.failed(e.into()))?;
+            self.check_cancel()?;
             match reader.read(&mut buffer) {
                 Ok(0) => return Ok(true),
                 Ok(_) => {}
@@ -312,6 +323,11 @@ impl<'a> Scan<'a> {
         let from = (self.at - self.start) as usize;
         self.at += n as u64;
         Ok(self.window.get(from..from + given).ok_or(TRUNCATED)?)
+    }
+
+    /// [`Part::check_cancel`] of the part it reads.
+    pub(super) fn check_cancel(&self) -> Result<(), String> {
+        self.part.check_cancel()
     }
 
     /// Moves past `n` bytes, or to the end.

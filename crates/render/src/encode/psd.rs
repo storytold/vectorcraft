@@ -60,11 +60,22 @@ pub struct PsdOptions {
     pub hidden_layers: bool,
     /// Embed the colour profile of the colour model.
     pub embed_icc: bool,
+    /// The name of the group that holds the slices: the document's name without a file extension.
+    /// `None` writes the document's whole title.
+    pub slices_name: Option<String>,
 }
 
 impl Default for PsdOptions {
     fn default() -> Self {
-        Self { color_model: ColorModel::Rgb, layers: true, max_editability: false, preserve_text: false, hidden_layers: false, embed_icc: true }
+        Self {
+            color_model: ColorModel::Rgb,
+            layers: true,
+            max_editability: false,
+            preserve_text: false,
+            hidden_layers: false,
+            embed_icc: true,
+            slices_name: None,
+        }
     }
 }
 
@@ -459,7 +470,7 @@ pub(crate) fn export_within(
     let (width, height) = crate::region_pixels(region, scale);
     check_size(width, height)?;
     crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
-    let slices = slices(doc, region, scale, (width, height))?;
+    let slices = slices(doc, region, scale, (width, height), o.slices_name.as_deref().unwrap_or(&doc.title))?;
     let mut ro = opts.render_options(RasterFormat::Psd);
     // The layers are drawn at the merged image's supersampling, even where a smaller layer could
     // afford finer (or any, when the merged image can't): a layer and the merged image then show
@@ -546,7 +557,7 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// Resource 1050's data for the user and object slices of `doc` that reach into `region`, in the
 /// "Slices resource format" of the Photoshop File Formats Specification
 /// (<https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/>), version 6: the bounds of all
-/// the slices, the group's name, the count, then one record per slice. `None` when no slice
+/// the slices, the group's `name`, the count, then one record per slice. `None` when no slice
 /// reaches into `region`. Each rectangle is the slice as laid out ([`super::slice_layout`]),
 /// clipped to `region` and given in the `size` canvas's pixels at `scale`, at least one pixel
 /// each way. Every slice is written as one the user made (origin 2): an object slice keeps its
@@ -555,7 +566,7 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 /// default. An error when a slice's bounds aren't finite, or there is a text longer than
 /// [`MAX_SLICE_TEXT`], or more than 4 GB of slices ([`room`]), and in the web app for more than
 /// [`MAX_SLICES`] slices.
-fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
+fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32), name: &str) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
     // The art's size places only auto slices, which aren't written.
@@ -607,8 +618,7 @@ fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Resul
     for v in [top, left, bottom, right] {
         out.extend(v.to_be_bytes());
     }
-    let stem = doc.title.rsplit_once('.').map_or(doc.title.as_str(), |(s, _)| s);
-    unicode(&mut out, stem)?;
+    unicode(&mut out, name)?;
     out.extend((found.len() as u32).to_be_bytes());
     // IDs from 1.
     for ((rect, o, text), id) in found.into_iter().zip(1u32..) {

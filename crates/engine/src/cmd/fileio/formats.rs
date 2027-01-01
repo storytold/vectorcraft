@@ -1402,6 +1402,7 @@ pub fn title_stem(title: &str) -> String {
         let of_format = format(ext).map_or(&[][..], |f| f.extensions);
         of_format.iter().chain(OPEN_EXTS).chain(TEXT_DOCUMENT_EXTS).any(|e| e.eq_ignore_ascii_case(ext))
     };
+    // test-lint: allow cut-title only an extension that is `known` is taken off
     match title.rsplit_once('.') {
         Some((stem, ext)) if std::path::Path::new(title).extension().is_some() && known(ext) => stem.to_string(),
         _ => title.to_string(),

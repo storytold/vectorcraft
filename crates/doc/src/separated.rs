@@ -11,6 +11,7 @@ use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
 
 use crate::ImageBlob;
+use crate::cancel::Cancelled;
 use crate::cmyk::{Inks, TooLarge};
 
 /// Most plates a separated image holds.
@@ -164,19 +165,29 @@ impl Separated {
     /// The plates mixed into process inks: each plate's ink amount times its equivalent, the
     /// plates over one another as inks print (`1 − (1 − a)(1 − b)` for each process ink).
     pub fn composite(&self) -> Inks {
-        let n = self.data_len();
-        let mut data = vec![0u8; n * 4];
+        self.composite_until(|| false)
+    }
+
+    /// [`Self::composite`], without ink from the first row for which `stopped` is true.
+    fn composite_until(&self, stopped: impl Fn() -> bool) -> Inks {
+        let mut data = vec![0u8; self.data_len() * 4];
         let equivalents = self.plates.iter().map(|p| self.psd_equivalent(&p.name).unwrap_or(p.cmyk)).collect::<Vec<_>>();
-        for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut clear = [1.0f32; 4];
-            for (p, inks) in self.plates.iter().zip(&equivalents) {
-                let t = f32::from(p.data[i]) / 255.0;
-                for (c, e) in clear.iter_mut().zip(inks) {
-                    *c *= 1.0 - t * e;
-                }
+        let width = (self.width as usize).max(1);
+        for (y, row) in data.chunks_mut(width * 4).enumerate() {
+            if stopped() {
+                break;
             }
-            for (o, c) in px.iter_mut().zip(clear) {
-                *o = ((1.0 - c) * 255.0).round() as u8;
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut clear = [1.0f32; 4];
+                for (p, inks) in self.plates.iter().zip(&equivalents) {
+                    let t = f32::from(p.data[y * width + x]) / 255.0;
+                    for (c, e) in clear.iter_mut().zip(inks) {
+                        *c *= 1.0 - t * e;
+                    }
+                }
+                for (o, c) in px.iter_mut().zip(clear) {
+                    *o = ((1.0 - c) * 255.0).round() as u8;
+                }
             }
         }
         Inks { width: self.width, height: self.height, data }
@@ -381,14 +392,41 @@ impl ImageBlob {
     /// [`Self::separated_tiff`], noting `clip` too, the clipping path its file draws it through, in
     /// its pixel space ([`Self::separated_clip`]).
     pub fn separated_tiff_clipped(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>) -> Option<Self> {
-        Self::write_separated_tiff(s, ppi, files, clip, false, None)
+        Self::write_separated_tiff(s, ppi, files, clip, false, None, false)
+    }
+
+    /// [`Self::separated_tiff_clipped`] for a file that is being read: it stops between the plates, with
+    /// an error, when the current job is canceled.
+    pub fn separated_tiff_cancellable(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        files: &[PlateFile],
+        clip: Option<&PathData>,
+    ) -> Result<Option<Self>, Cancelled> {
+        let blob = Self::write_separated_tiff(s, ppi, files, clip, false, None, true);
+        crate::cancel::check()?;
+        Ok(blob)
     }
 
     /// A separated image read from a PSD, which can be embedded and whose clip uses even-odd fill.
     pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>, icc: Option<&[u8]>) -> Option<Self> {
-        Self::write_separated_tiff(s, ppi, &[], clip, true, icc)
+        Self::write_separated_tiff(s, ppi, &[], clip, true, icc, false)
     }
 
+    /// [`Self::psd_separated_tiff`] for a file that is being read: it stops between the plates, with an
+    /// error, when the current job is canceled.
+    pub fn psd_separated_tiff_cancellable(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        clip: Option<&PathData>,
+        icc: Option<&[u8]>,
+    ) -> Result<Option<Self>, Cancelled> {
+        let blob = Self::write_separated_tiff(s, ppi, &[], clip, true, icc, true);
+        crate::cancel::check()?;
+        Ok(blob)
+    }
+
+    /// The TIFF of `s`. A canceled job gets `None` when `cancellable`.
     fn write_separated_tiff(
         s: &Separated,
         ppi: Option<(f64, f64)>,
@@ -396,9 +434,14 @@ impl ImageBlob {
         clip: Option<&PathData>,
         psd: bool,
         icc: Option<&[u8]>,
+        cancellable: bool,
     ) -> Option<Self> {
         use tiff::encoder::{Compression, Rational, TiffEncoder, colortype, compression::DeflateLevel};
         use tiff::tags::{ResolutionUnit, Tag};
+        let stopped = || cancellable && crate::cancel::is_cancelled();
+        if stopped() {
+            return None;
+        }
         let ppi = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0));
         // Ten-thousandths of a pixel per inch.
         let r = |v: f64| Rational { n: (v * 10_000.0).round() as u32, d: 10_000 };
@@ -424,8 +467,16 @@ impl ImageBlob {
         if !lines.is_empty() {
             img.encoder().write_tag(Tag::ImageDescription, lines.join("\n").as_str()).ok()?;
         }
-        img.write_data(&s.composite().data).ok()?;
+        let composite = s.composite_until(stopped);
+        if stopped() {
+            return None;
+        }
+        img.write_data(&composite.data).ok()?;
+        drop(composite);
         for p in &s.plates {
+            if stopped() {
+                return None;
+            }
             // White is no ink, so a viewer that shows a plate shows it as it prints.
             let mut img = enc.new_image::<colortype::Gray8>(s.width, s.height).ok()?;
             let desc = description(p);
@@ -435,6 +486,9 @@ impl ImageBlob {
             img.encoder().write_tag(Tag::ImageDescription, desc.as_str()).ok()?;
             let inverted: Vec<u8> = p.data.iter().map(|v| 255 - v).collect();
             img.write_data(&inverted).ok()?;
+            if cancellable {
+                crate::cancel::progress_step("Reading image plates");
+            }
         }
         Some(Self::new("image/tiff", out.into_inner()))
     }
@@ -662,6 +716,35 @@ mod tests {
         assert_eq!(result, Err(PlatesStopped::Cancelled));
         assert_eq!(*seen.borrow(), [1]);
         assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    #[test]
+    fn a_canceled_plate_write_stops_before_the_next_plane() {
+        let written = ImageBlob::psd_separated_tiff(&two(), None, None, None).unwrap();
+        for stop_at in [1, 2] {
+            let token = crate::cancel::CancelToken::new();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+            let sink: crate::cancel::ProgressSink = {
+                let (token, seen) = (token.clone(), seen.clone());
+                std::rc::Rc::new(move |done, _, _| {
+                    seen.set(done);
+                    if done == stop_at {
+                        token.cancel();
+                    }
+                })
+            };
+            let write = || ImageBlob::psd_separated_tiff_cancellable(&two(), None, None, None);
+            assert_eq!(crate::cancel::scope(&token, Some(sink), write), Err(Cancelled));
+            assert_eq!(seen.get(), stop_at);
+            // The composite isn't mixed for a job that was canceled before, and the other writer goes on.
+            let sink: crate::cancel::ProgressSink = std::rc::Rc::new(|done, _, _| panic!("plate {done} was written"));
+            assert_eq!(crate::cancel::scope(&token, Some(sink), write), Err(Cancelled));
+            assert_eq!(crate::cancel::scope(&token, None, || ImageBlob::psd_separated_tiff(&two(), None, None, None)).as_ref(), Some(&written));
+            assert_eq!(write().unwrap().as_ref(), Some(&written));
+        }
+        let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2, hash: None }];
+        let plain = ImageBlob::separated_tiff_cancellable(&two(), Some((72.0, 72.0)), &files, None).unwrap();
+        assert_eq!(plain, ImageBlob::separated_tiff(&two(), Some((72.0, 72.0)), &files));
     }
 
     /// Plates without the memory for one of them are refused, and read once there is enough.

@@ -323,7 +323,8 @@ struct PlateImage {
 /// apart read with `file` (the name the file gives → the plate file's bytes). The plates are put on
 /// the pixel grid of the first plate's image, grown to hold every plate's image where it prints;
 /// another plate is resampled onto it. An error when the file names more than [`MAX_PLATES`]
-/// plates, a plate can't be read, or the clipping paths around the composite can't be combined.
+/// plates, a plate can't be read, the clipping paths around the composite can't be combined, or the
+/// current job is canceled.
 pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Placed, String> {
     if dcs.plates.len() > MAX_PLATES {
         return Err(format!("it names {} plates, and at most {MAX_PLATES} are read", dcs.plates.len()));
@@ -333,6 +334,7 @@ pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u
     let mut warnings = vec![];
     let (mut images, mut samples) = (vec![], 0u64);
     for p in &dcs.plates {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let read = match &p.at {
             PlateAt::Here { offset, len } => {
                 let eps = offset.checked_add(*len).and_then(|end| bytes.get(*offset..end));
@@ -355,6 +357,7 @@ pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u
     }
     let mut plates = vec![];
     for (p, img) in images {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         let name = p.name.clone();
         let aligned = img.xf.as_coeffs().iter().zip(xf.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9);
         let data = if (img.width, img.height) == (w, h) && aligned { img.data } else { resample(&img, w, h, xf) };
@@ -368,6 +371,7 @@ pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u
         };
         plates.push(InkPlate { name, cmyk, data });
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let separated = Separated::new(w, h, plates).ok_or("its plates can't be kept together")?;
     let clip = clip_path(main)?;
     // Points one pixel spans along each axis.
