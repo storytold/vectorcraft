@@ -394,10 +394,10 @@ impl VectorcraftApp {
     }
 
     /// Ends the undo group that a control client began with an owner ([`Session::undo_group_owner`]) once no control
-    /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. A script, a
-    /// plug-in's filter and a value that the user drags in the group count as a request that runs. `ran` says whether a
-    /// request ran in this pass. Called before the requests of a pass too, so that one that comes after that time does not
-    /// run in the group.
+    /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. Work that a
+    /// request left for a later pass ([`Self::automation_work_waits`]), a script, a plug-in's filter and a value that the
+    /// user drags in the group count as a request that runs. `ran` says whether a request ran in this pass. Called before
+    /// the requests of a pass too, so that one that comes after that time does not run in the group.
     fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
         if self.session.undo_group_owner().is_none() {
             self.undo_group_heard = None;
@@ -405,9 +405,7 @@ impl VectorcraftApp {
         }
         let busy = ran
             || self.deferred_control.is_some()
-            || !self.held_confirms.is_empty()
-            || !self.pointer_waits.is_empty()
-            || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending())
+            || self.automation_work_waits(&WindowHost::of(ctx))
             || self.session.script_running()
             || self.session.undo_group_holds_scope()
             || crate::plugin_runs::any_running(self);

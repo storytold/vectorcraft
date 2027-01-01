@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::command_sets::ends_undo_group;
 use crate::history::RepeatBaseline;
-use crate::interaction::{BatchUndoStep, ExplicitUndoGroup, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
+use crate::interaction::{BatchUndoStep, ExplicitUndoGroup, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints, new_step_id};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
@@ -82,7 +82,7 @@ impl Session {
             let isolation_changes = st.isolation_changes;
             let transform_again = RepeatBaseline::capture(st);
             st.undo_group = Some(UndoGroup {
-                id: Arc::new(()),
+                id: new_step_id(),
                 explicit,
                 first: None,
                 redo: vec![],
@@ -122,7 +122,7 @@ impl Session {
                 let transform_again = RepeatBaseline::capture(st);
                 let new_type = NewTypeStart::of(st, self.held_interaction.as_deref());
                 st.undo_group = Some(UndoGroup {
-                    id: Arc::new(()),
+                    id: new_step_id(),
                     explicit: true,
                     first: None,
                     redo: vec![],
@@ -244,7 +244,7 @@ impl Session {
         // The paints from before the step's first command: a colour-mode step kept them.
         let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
         st.undo_group = Some(UndoGroup {
-            id: Arc::new(()),
+            id: new_step_id(),
             explicit: false,
             first: Some(newest.doc.clone()),
             redo: vec![],
@@ -639,16 +639,16 @@ impl Session {
             Some(g) if g.has_undo_step(&st.history) => st.history.undo.iter().map(|e| e.selection.clone()).collect(),
             _ => vec![],
         };
-        let mut id = Arc::new(());
+        let mut id = new_step_id();
         let (outer_scopes, moved_states) = st.undo_group.as_mut().map_or((vec![], 0), |g| {
             let outer = g.joined_scopes.clone();
-            g.joined_scopes.push(JoinedScope { id: id.clone(), journal, kept: cmd::Unrecorded::of(&st.doc) });
+            g.joined_scopes.push(JoinedScope { id, journal, kept: cmd::Unrecorded::of(&st.doc) });
             (outer, g.moved_states.len())
         });
         if joined.is_none() {
             self.begin_named_undo_group(label);
             if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
-                id = g.id.clone();
+                id = g.id;
             }
         }
         let appearance_item = self.active_appearance_item.clone();
@@ -732,7 +732,7 @@ impl Session {
         let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return false };
         let (Some(group), Some(step)) = (&st.undo_group, st.history.undo.last()) else { return false };
         scope.joined.is_none()
-            && Arc::ptr_eq(&group.id, &scope.id)
+            && group.id == scope.id
             && group.has_undo_step(&st.history)
             && group.history_moves.is_empty()
             && group.joined_scopes.is_empty()
@@ -804,7 +804,7 @@ impl Session {
         // of a batch even when its journal lists the batch entry.
         if scope.joined.is_some() {
             let group = self.docs.iter().find(|st| st.uid == scope.uid).and_then(|st| st.undo_group.as_ref());
-            let own = group.and_then(|g| g.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &scope.id)));
+            let own = group.and_then(|g| g.joined_scopes.iter().find(|j| j.id == scope.id));
             let (Some(group), Some(own)) = (group, own) else { return false };
             if !self.undo_group_owns_tail(group, own.journal) {
                 return false;
@@ -903,15 +903,15 @@ impl Session {
     /// The character settings for new type ([`crate::DocState::new_type_attrs`]) have no undo step: `cancel` puts
     /// back those the scope began with, whatever the group's step, and the journal drops their entries.
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
-        let (uid, id) = (scope.uid, scope.id.clone());
+        let (uid, id) = (scope.uid, scope.id);
         let Some(group) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) else { return };
         let Some(joined) = scope.joined.take() else {
-            if Arc::ptr_eq(&group.id, &id) {
+            if group.id == id {
                 self.close_undo_groups(cancel, &[uid], Some(scope.appearance_item));
             }
             return;
         };
-        let Some(own) = group.joined_scopes.iter().find(|j| Arc::ptr_eq(&j.id, &id)) else { return };
+        let Some(own) = group.joined_scopes.iter().find(|j| j.id == id) else { return };
         let kept = own.kept.clone();
         scope.journal = own.journal;
         if cancel {
@@ -919,7 +919,7 @@ impl Session {
         }
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
-            g.joined_scopes.retain(|j| !Arc::ptr_eq(&j.id, &id));
+            g.joined_scopes.retain(|j| j.id != id);
             if g.joined_scopes.is_empty() {
                 g.moved_states = vec![];
             }
@@ -1051,7 +1051,7 @@ impl Session {
                 dropped_moves = g.history_moves.split_off(g.history_moves.partition_point(|m| m.entry < scope.journal));
                 g.moved_states.truncate(scope.moved_states);
                 for j in &mut g.joined_scopes {
-                    if let Some(outer) = scope.outer_scopes.iter().find(|o| Arc::ptr_eq(&o.id, &j.id)) {
+                    if let Some(outer) = scope.outer_scopes.iter().find(|o| o.id == j.id) {
                         j.kept = outer.kept.clone();
                     }
                 }
