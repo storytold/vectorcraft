@@ -4398,6 +4398,26 @@ fn a_color_adjustment_is_baked_into_the_art_of_nested_instances() {
     }
 }
 
+/// An instance whose color adjustments are on its fill alone stays one, and its fill, which stains the art, has the
+/// adjusted color.
+#[test]
+fn a_color_adjustment_on_the_fill_of_an_instance_is_baked_into_that_fill() {
+    let mut n = instance(900, "Square", Affine::IDENTITY);
+    n.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    n.appearance.fill_mut().unwrap().effects.push(fx("adjust.hueSaturation", json!({"hue": 120})));
+    let mut d = doc_with(n.clone());
+    add_symbol(&mut d, "Square", blue_square(800, 10.0));
+
+    let baked = bake_document(&d).unwrap().node(NodeId(900)).unwrap().clone();
+    let adjusted = crate::adjust_in_document(&mut d, &n, None).unwrap();
+
+    for (what, out) in [("baked", baked), ("adjusted", adjusted)] {
+        assert!(matches!(out.kind, NodeKind::SymbolInstance { .. }), "{what}: {:?}", out.kind);
+        let fill = out.appearance.fill().unwrap();
+        assert_eq!((fill.paint.color().unwrap().to_hex().as_str(), fill.effects.len()), ("#00ff00", 0), "{what}");
+    }
+}
+
 /// The steps between a symbol instance and a path mix the paints that their keys have and are then
 /// adjusted once, whichever key is nearer: by the group around the blend, after the keys' own adjustments.
 #[test]

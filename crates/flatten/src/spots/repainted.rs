@@ -6,6 +6,7 @@
 //! instance of either kind becomes the group of its keys and steps, whose instances draw such copies. The
 //! symbols of the document stay as they are, for the instances that get no copy.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol, live, symbol_overrides};
+use vectorcraft_render::effects;
 
 use super::Spots;
 use super::definitions::{Definitions, Question};
@@ -370,6 +372,13 @@ impl<'a> Copies<'a> {
     }
 
     fn point_at_copy(&mut self, n: &mut Node) {
+        if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return;
+        }
+        // The adjustments of its fill change the color that stains the art.
+        if let Cow::Owned(adjusted) = effects::with_adjusted_rows(self.d, n) {
+            *n = adjusted;
+        }
         let NodeKind::SymbolInstance { symbol: from, .. } = &n.kind else { return };
         let repaints = symbol_overrides::repaints(n);
         let copy = if repaints { self.repainted_copy(n, from) } else { self.unpainted_copy(from) };
@@ -545,6 +554,24 @@ mod tests {
         let mut d = Document::new(40.0, 40.0);
         d.symbols = [("Mark", mark), ("Card", card)].map(|(name, art)| Symbol { name: name.into(), art: Arc::new(art), dynamic: false }).to_vec();
         d
+    }
+
+    /// The copy of a symbol for an instance has the stain of the instance, in the color that an adjustment of its
+    /// fill makes of it: red turns green.
+    #[test]
+    fn a_copy_has_the_adjusted_stain_of_its_instance() {
+        let d = marks_and_cards();
+        let mut n = instance(110, "Mark", Some(0.5));
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let params = serde_json::json!({"hue": 120});
+        fill.effects.push(vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params, visible: true });
+        let mut copies = Copies::new(&d, false);
+        copies.visit(&mut n);
+        let [copy] = &copies.made[..] else { panic!("one copy, not {}", copies.made.len()) };
+        // Blue, half way to green.
+        assert_eq!(copy.symbol.art.appearance.fill_paint().color().unwrap().to_hex(), "#008080");
+        assert!(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if *symbol == copy.symbol.name));
     }
 
     /// A blend of two keys with one step.

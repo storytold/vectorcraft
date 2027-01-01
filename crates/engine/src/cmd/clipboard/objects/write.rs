@@ -1470,7 +1470,7 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     n.projection()?;
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
-            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
+            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::effects::stained_art(doc, &s.art, n))?)
         }
         _ => None,
     };

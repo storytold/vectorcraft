@@ -1948,6 +1948,9 @@ pub(super) fn splits_items(n: &Node) -> bool {
 /// no size to render its effects' image over. `None` for other objects.
 fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+    // The adjustments of its fill change the color that tints the art.
+    let shown = effects::with_adjusted_rows(d, n);
+    let n = &*shown;
     let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
     let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
@@ -2994,15 +2997,17 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 }
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
-/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
-/// which recolors the art here, or staging leaves groups or changed parts live in the symbol
-/// ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
-/// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
-/// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
-/// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own
-/// symbol or of [`MAX_DEPTH`] placed instances.
+/// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment of its
+/// own, which recolors the art here, or staging leaves groups or changed parts live in the symbol
+/// ([`StagedSymbols::placed_apart`]). An adjustment of its fill changes the color that stains the art. When the
+/// staging budget has room, [`staged`] makes the images. Otherwise the bake makes those of a recolored instance
+/// from its moved art, and any other instance shows the images in its symbol. `None` for that instance and any
+/// other object, for an instance whose placement exceeds the remaining work, for one with raster effects on a
+/// clipping path in it, and inside the art of its own symbol or of [`MAX_DEPTH`] placed instances.
 fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let shown = effects::with_adjusted_rows(out, n);
+    let n = &*shown;
     let adjusted = effects::has_adjustment(n);
     let apart = report.symbols.placed_apart(symbol, report.groups_live);
     if report.keeps_parts || !(adjusted || apart) || !effects::keeps_canvas_type(n) {

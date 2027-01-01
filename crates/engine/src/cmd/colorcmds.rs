@@ -2547,9 +2547,10 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
 }
 
 /// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with
-/// (`symbol_overrides::stained_paint` mixes the art's solid paints towards the instance's fill), when
-/// such an object is picked and its proxy shows a solid color. For a pick (`pick`), a proxy of None
-/// or a pattern counts too, as the pick puts a solid color in its place.
+/// (`symbol_overrides::stained_paint` mixes the art's solid paints towards the instance's fill, in the
+/// color that the adjustments of that fill give it), when such an object is picked and its proxy shows a
+/// solid color. For a pick (`pick`), a proxy of None or a pattern counts too, as the pick puts a solid
+/// color in its place.
 fn stain_of(s: &Session, pick: bool) -> Option<(Paint, f32)> {
     let (fill, stroke) = s.proxy_paints();
     match if s.fill_active { fill } else { stroke } {
@@ -2560,8 +2561,8 @@ fn stain_of(s: &Session, pick: bool) -> Option<(Paint, f32)> {
     let st = s.active()?;
     let sp = st.selection.symbol_part.as_ref()?;
     st.selected_symbol_part()?;
-    let instance = st.doc.node(sp.instance)?;
-    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(instance)?;
+    let instance = effects::with_adjusted_rows(&st.doc, st.doc.node(sp.instance)?);
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(&instance)?;
     Some((instance.appearance.fill_paint(), amount.clamp(0.0, 1.0)))
 }
 

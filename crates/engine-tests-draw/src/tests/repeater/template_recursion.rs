@@ -763,7 +763,6 @@ fn turning_a_templates_only_source_into_other_objects_is_refused() {
         (false, "addon.pathtools.centerline", json!({})),
         (false, "addon.pathtools.parallelOffset", json!({"distance": 2, "deleteOriginal": true})),
         (false, "shapeBuilder.merge", json!({"points": [[210, 5]]})),
-        (true, "imageTrace.make", json!({})),
         (true, "imageTrace.makeAndExpand", json!({})),
         (true, "object.createObjectMosaic", json!({"columns": 2, "rows": 2, "deleteRaster": true})),
         (true, "file.place", json!({"replace": true, "name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)})),
@@ -781,6 +780,28 @@ fn turning_a_templates_only_source_into_other_objects_is_refused() {
         select(&mut s, &[source]);
         needs_a_spare_source(&mut s, outer, [source, spare], command, &params);
     }
+}
+
+/// A live tracing has a name of its own and keeps the image that it was made from, hidden, as its first member.
+#[test]
+fn tracing_a_templates_only_source_is_refused() {
+    let mut s = session();
+    let spare = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
+    let image = picture(&mut s);
+    name(&mut s, image, "Tile");
+    let outer = tile_repeater(&mut s, &[spare, image]);
+    select(&mut s, &[image]);
+    refused_by_template(&mut s, "imageTrace.make", &json!({}));
+
+    name(&mut s, spare, "Tile");
+    s.execute("imageTrace.make", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let tracing = doc.parent_of(image).and_then(|id| doc.node(id)).unwrap();
+    assert_eq!(tracing.name.as_deref(), Some(vectorcraft_doc::TRACE_NAME));
+    assert_eq!(doc.parent_of(tracing.id), Some(outer));
+    let kept = &tracing.children().unwrap()[0];
+    assert_eq!((kept.id, kept.visible), (image, false));
+    assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
 }
 
 #[test]

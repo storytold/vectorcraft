@@ -488,13 +488,18 @@ fn simulated_character_outlines_keep_nested_instance_stains() {
     let mut stained = instance(&mut doc, "Stained", "Chip", Affine::IDENTITY);
     stained.appearance.set_fill(Paint::solid(red));
     let plain = instance(&mut doc, "Plain", "Chip", Affine::translate((15.0, 0.0)));
-    let art = Node::group(doc.alloc_id(), vec![Arc::new(stained), Arc::new(plain)]);
+    // The stain is the color that an adjustment of the fill makes of it.
+    let mut adjusted = instance(&mut doc, "Adjusted", "Chip", Affine::translate((30.0, 0.0)));
+    adjusted.appearance.set_fill(Paint::solid(red));
+    let hue = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true };
+    adjusted.appearance.fill_mut().unwrap().effects.push(hue);
+    let art = Node::group(doc.alloc_id(), [stained, plain, adjusted].map(Arc::new).to_vec());
     define(&mut doc, "Swatches", art);
     let carrier = text(&mut doc, true, &["Swatches"]);
     insert(&mut doc, carrier);
 
     outline_simulated_characters("file.print", &mut doc, 100).unwrap();
-    for (name, ink) in [("Stained", red), ("Plain", blue)] {
+    for (name, ink) in [("Stained", red), ("Plain", blue), ("Adjusted", Color::rgb(0.0, 1.0, 0.0))] {
         let placed = named(&doc.layers[0], name).unwrap();
         let chip = named(placed, "Chip").unwrap();
         assert_eq!(chip.appearance.fill().unwrap().paint.color(), Some(ink), "{name} printed ink");

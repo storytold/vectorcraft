@@ -11511,11 +11511,12 @@ already walks Image Trace. Short agent entry points:
   own fill and stroke on theirs, and stay editable. Type and live objects such as blends and repeats become the art
   drawn for them when they take some of these effects, and stay as they are otherwise. One that would take some but
   shows a placed document or makes too many objects stays as it is, without them, and both commands warn about it. In
-  an envelope, and in the faces that a 3D effect builds, an instance draws without these effects, and its art does not
-  get them. `symbol.delete` also makes art of the instances in the art of other symbols, where only an envelope or a 3D
-  effect in that art counts: the art made there gets the effects, and an instance of such a symbol that is itself in an
-  envelope or in the faces of a 3D effect then shows them.
-  A color adjustment on the instance's own fill is applied to the color that stains the art. An instance in
+  an envelope, and in the faces that a 3D effect builds, an instance draws without these effects, except for color
+  adjustments, and its art does not get them. `symbol.delete` also makes art of the instances in the art of other
+  symbols, where only an envelope or a 3D effect in that art counts: the art made there gets the effects, and an instance
+  of such a symbol that is itself in an envelope or in the faces of a 3D effect then shows them.
+  A color adjustment on the instance's own fill changes the color that stains the art: on the canvas, in exported files
+  and in the art that these commands make, also in an envelope and in the faces of a 3D effect. An instance in
   perspective without a 3D effect of its own becomes the art drawn on its plane. With a 3D effect of its own, it becomes
   flat art with that effect, as drawn. An instance with shape effects both on the whole instance and on its own fill or
   stroke becomes the art drawn for it. A Transform effect with Random on in the symbol's art gets the values that it
@@ -32159,8 +32160,9 @@ with (fills and strokes, gradient stops, type, gradient meshes, embedded images;
 each colour keeping its colour model: `adjust.brightnessContrast`, `adjust.curves` (`points` as `"x,y x,y …"` or
 `[[x, y], …]`, 0–255), `adjust.levels`, `adjust.hueSaturation`, `adjust.shiftToColor` and `adjust.temperatureTint`
 (`effect.list` documents their parameters). Apply them with `effect.apply` like any effect, or with `item` to recolour
-one fill or stroke; they stay editable (`effect.setParams`), export with the adjusted colours (an adjusted image as a
-recoloured copy) and become permanent with `effect.expandAppearance`. Patterns and the shadows and glows of raster
+one fill or stroke. On the fill of a symbol instance, they change the colour that the fill stains the symbol's art with.
+They stay editable (`effect.setParams`), export with the adjusted colours (an adjusted image as a recoloured copy) and
+become permanent with `effect.expandAppearance`. Patterns and the shadows and glows of raster
 effects keep their colours. These effects, and Exposure, Desaturate and Invert Colors of Effect → Color Effects, work on
 the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
 relative colorimetric intent. Black ink alone stays black ink alone unless the effect adds a hue to a neutral grey, and a

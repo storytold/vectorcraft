@@ -3484,7 +3484,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 INLINES_DROPPED.set(true);
                 return None;
             }
-            let art = vectorcraft_doc::symbol_overrides::instance_art(art, m);
+            let art = crate::stained_art(symbols.document(), art, m);
             let mut holds_nested_instance = false;
             let mut holds_live_effects = false;
             let transfers_rows = has_item_geometry(m) || has_instance_row_raster(m);

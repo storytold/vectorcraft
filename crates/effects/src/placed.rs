@@ -1757,7 +1757,7 @@ fn drawn_instance(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks().saturating_add(1)) {
         return None;
     }
-    let art = symbol_overrides::instance_art(source, n);
+    let art = crate::stained_art(symbols.document(), source, n);
     instance_as_art(Some(symbols.document()), n, Some(&art))
 }
 

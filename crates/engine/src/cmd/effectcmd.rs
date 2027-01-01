@@ -1535,8 +1535,9 @@ pub(super) fn check_texture_type(cmd: &str, texture: &Value) -> Result<()> {
 /// fills or strokes, effects, transparency of a fill or stroke, a brush), a group or layer with
 /// fills, strokes or effects of its own or such members, other objects with effects, type with
 /// fills or strokes of its own, or a symbol instance whose active fill or stroke has a geometry or
-/// raster effect ([`effects::has_item_geometry`], [`effects::has_instance_row_raster`])? The
-/// clipping path of a clip group in it counts by [`clip_expandable`].
+/// raster effect ([`effects::has_item_geometry`], [`effects::has_instance_row_raster`]) or a color
+/// adjustment ([`effects::has_adjustment`])? The clipping path of a clip group in it counts by
+/// [`clip_expandable`].
 pub(crate) fn expandable(n: &Node) -> bool {
     expandable_except(n, &[])
 }
@@ -1560,6 +1561,8 @@ pub(crate) fn expandable_except(n: &Node, skip: &[NodeId]) -> bool {
                 || !n.appearance.effects.is_empty()
                 || n.type_path_shape().is_some_and(|frame| expandable_except(&frame, skip))
         }
+        // Expanding one that has adjustments on its fill alone gives that fill the adjusted color.
+        NodeKind::SymbolInstance { .. } if effects::has_adjustment(n) => true,
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
             effects::has_item_geometry(n) || effects::has_instance_row_raster(n) || !n.appearance.effects.is_empty()
         }
@@ -2651,7 +2654,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     if count > *budget {
         return None;
     }
-    let art = vectorcraft_render::instance_art(&sym.art, c);
+    let art = effects::stained_art(d, &sym.art, c);
     let row = rasterfx::split_at(d, c);
     let before = has_raster.then(|| Unexpanded::of(d, effects::shows_placed_document(&d.symbol_boxes(), c), true, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
@@ -3935,15 +3938,15 @@ fn joins_resources(d: &Document, n: &Node) -> bool {
     own && effects::shows_placed_document(&d.symbol_boxes(), n)
 }
 
-/// The art of symbol instance `n` when it has a color adjustment: the instance's fill tints its art
-/// before the adjustment, as the canvas draws it.
+/// The art of symbol instance `n` when it has a color adjustment: the instance's fill, in the color that the
+/// adjustments of that fill give it, tints its art before the adjustment, as the canvas draws it.
 fn adjusted_symbol_art(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     if !effects::has_adjustment(n) {
         return None;
     }
     let symbol = d.symbols.iter().find(|s| s.name == *symbol)?;
-    Some(vectorcraft_render::instance_art(&symbol.art, n))
+    Some(effects::stained_art(d, &symbol.art, n))
 }
 
 /// `n`, an object that is no group, layer or type, without its visible Pathfinder effects, which draw
@@ -4287,7 +4290,7 @@ fn expanded_effects(
                         // their outlines.
                         let symbol = match &n.kind {
                             NodeKind::SymbolInstance { symbol, .. } => {
-                                d.symbols.iter().find(|s| s.name == *symbol).map(|s| vectorcraft_render::instance_art(&s.art, &n))
+                                d.symbols.iter().find(|s| s.name == *symbol).map(|s| effects::stained_art(d, &s.art, &n))
                             }
                             _ => None,
                         };

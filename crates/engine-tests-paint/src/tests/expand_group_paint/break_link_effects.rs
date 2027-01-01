@@ -217,6 +217,141 @@ fn a_color_adjustment_on_the_fill_changes_the_color_that_stains_the_art() {
     }
 }
 
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+
+/// The color adjustment that turns [`RED`] to [`GREEN`].
+fn hue() -> Effect {
+    effect("adjust.hueSaturation", json!({"hue": 120}))
+}
+
+/// Instance 100 with a fill of `color` that has `effects`.
+fn filled([r, g, b]: [u8; 3], effects: Vec<Effect>) -> Node {
+    let mut n = instance(effects, vec![]);
+    n.appearance.set_fill(Paint::solid(Color::rgb8(r, g, b)));
+    n
+}
+
+/// A document that shows `object`, which is or holds instance 100, with a square in the symbol `Dot`.
+fn shown(object: Node) -> Session {
+    placing(&square(911, 0.0, 0.0), &object)
+}
+
+/// [`shown`] for `object` with the effect `own` on all of it.
+fn shown_with(mut object: Node, own: Effect) -> Session {
+    object.appearance.effects.push(own);
+    shown(object)
+}
+
+fn halftone() -> Effect {
+    effect("addon.color.halftone", json!({}))
+}
+
+/// A document that shows `n` with an adjustment of its own. The symbol `Dot` holds an image that an effect turns.
+fn of_turned_image(mut n: Node) -> Session {
+    n.appearance.effects.push(hue());
+    let mut art = Node::clone(&square(911, 0.0, 0.0));
+    art.appearance.effects = vec![effect("rasterize", json!({"addAround": 4})), effect("distort.transform", json!({"rotate": 30}))];
+    placing(&art, &n)
+}
+
+/// [`in_card`] for `n`, with an offset on the instance of `Card`.
+fn in_shaped_card(n: Node) -> Session {
+    let mut s = in_card(n);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(200)).unwrap().appearance.effects.push(offset(2.0));
+    s
+}
+
+/// A document that shows type with an offset and the symbol `Card`, whose art is `n`, among its characters.
+fn in_type(n: Node) -> Session {
+    let mut s = in_card(n);
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 40.0, ..CharStyle::default() };
+    let mut text = TextObject::point(Point::new(10.0, 150.0), "H", style.clone());
+    let graphic = vectorcraft_doc::InlineArt { bounds: Some(Rect::new(60.0, 50.0, 105.0, 95.0)), ..vectorcraft_doc::InlineArt::new("Card") };
+    text.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
+    let mut text = Node::new(NodeId(200), NodeKind::Text(Box::new(text)));
+    text.appearance.effects.push(offset(2.0));
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(200)).unwrap() = text;
+    s
+}
+
+/// Makes a document that shows an instance.
+type Place = fn(Node) -> Session;
+
+/// The places of instance 100, with whether Expand Appearance expands the object that is selected there.
+const PLACES: &[(&str, bool, Place)] = &[
+    ("alone", true, shown),
+    ("with an offset", true, |n| shown_with(n, offset(2.0))),
+    ("with an adjustment", true, |n| shown_with(n, hue())),
+    ("with a shadow", true, |n| shown_with(n, effect("stylize.dropShadow", json!({"x": 30, "y": 0, "blur": 0})))),
+    ("with a halftone", true, |n| shown_with(n, halftone())),
+    ("in a group with a halftone", true, |n| shown_with(Node::group(NodeId(102), vec![Arc::new(n)]), halftone())),
+    ("with a depth", true, |n| shown_with(n, effect("threeD.extrude", json!({"depth": 10})))),
+    ("with an adjustment, of a turned image", true, of_turned_image),
+    ("in perspective", true, |n| shown(in_perspective(n))),
+    ("in an envelope", false, |n| shown(in_envelope(n))),
+    ("in the faces of a 3D effect", true, |n| shown(in_3d_faces(n))),
+    ("in another symbol", false, in_card),
+    ("in another symbol with an offset", true, in_shaped_card),
+    ("in type with an offset", true, in_type),
+    ("in the opacity mask of an object in an envelope", false, |n| masking(true, n)),
+];
+
+/// `s` exported with `params` and opened again.
+fn reopened(s: &mut Session, params: &Value) -> Session {
+    let made = run(s, "document.export", params.clone());
+    let bytes = vectorcraft_format::base64_decode(made["dataBase64"].as_str().unwrap()).unwrap();
+    let doc = if params["format"] == "svg" {
+        vectorcraft_svg::import(std::str::from_utf8(&bytes).unwrap()).unwrap()
+    } else {
+        vectorcraft_pdf::import(&bytes).unwrap()
+    };
+    let mut back = session();
+    back.doc_mut().unwrap().doc = Arc::new(doc);
+    back
+}
+
+/// A red fill that an adjustment turns green gives the art the stain of a green fill, on the canvas and in files.
+#[test]
+fn an_adjusted_fill_stains_the_art_as_a_fill_of_its_new_color_does() {
+    let files = [json!({"format": "svg"}), json!({"format": "pdf", "compatibility": "1.3", "preserveEditing": false})];
+    for (what, _, place) in PLACES {
+        let [red, mut adjusted, green] = [(RED, vec![]), (RED, vec![hue()]), (GREEN, vec![])].map(|(color, effects)| place(filled(color, effects)));
+        let canvas = render(&adjusted);
+        assert!(differing(&canvas, &render(&red), 32) > 200, "{what}: the stain shows");
+        assert_eq!(differing(&canvas, &render(&green), 0), 0, "{what}: the canvas");
+        for params in &files {
+            let changed = differing(&canvas, &render(&reopened(&mut adjusted, params)), 64);
+            assert!(changed < 100, "{what}: {changed} pixels differ in the file of {params}");
+        }
+    }
+}
+
+#[test]
+fn commands_that_make_art_keep_the_stain_of_an_adjusted_fill() {
+    for (what, expands, place) in PLACES {
+        let mut commands = vec![("symbol.delete", json!({"name": "Dot"})), ("object.flattenTransparency", json!({}))];
+        if *expands {
+            commands.push(("effect.expandAppearance", json!({})));
+        }
+        for (command, params) in commands {
+            command_keeps_shapes(&mut place(filled(RED, vec![hue()])), command, params, &[], what);
+        }
+    }
+}
+
+/// Expand Appearance gives the fill of an instance the color that an adjustment of the fill makes. The instance stays.
+#[test]
+fn expand_appearance_keeps_an_instance_whose_fill_alone_is_adjusted() {
+    let mut s = shown(filled(RED, vec![hue()]));
+    command_keeps_look(&mut s, "effect.expandAppearance", json!({}), "an adjusted fill");
+    let n = node(&s, NodeId(100));
+    assert!(matches!(n.kind, NodeKind::SymbolInstance { .. }), "{:?}", n.kind);
+    let fill = n.appearance.fill().unwrap();
+    assert_eq!((fill.paint.color().unwrap().to_hex().as_str(), fill.effects.len()), ("#00ff00", 0));
+}
+
 fn turned() -> Effect {
     effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}))
 }
@@ -239,7 +374,8 @@ fn with_3d_faces(mut member: Node) -> Node {
 }
 
 /// An envelope and the faces of a 3D effect take the art of an instance without the effects on its fill and
-/// stroke, so the art that takes its place has none. The same goes for an instance in an opened file.
+/// stroke, except for the color adjustments of the stain, so the art that takes its place has none. The same goes
+/// for an instance in an opened file.
 #[test]
 fn art_in_an_envelope_or_in_3d_faces_has_no_effects_of_the_instance() {
     let art = square(911, 0.0, 0.0);
@@ -362,22 +498,26 @@ fn delete_symbol_keeps_the_look_of_an_instance_in_another_symbol() {
     }
 }
 
+/// An envelope around a red square with the opacity mask `mask`, an instance of `Dot`, which is a white square. The
+/// envelope bends a `linked` mask too.
+fn masking(linked: bool, mask: Node) -> Session {
+    let shown = Node::path(NodeId(103), shapes::rectangle(Rect::new(30.0, 30.0, 170.0, 170.0)), red_fill());
+    let mut around = envelope_around(102, shown);
+    let mask = OpacityMask { linked, ..OpacityMask::new(mask, true) };
+    Arc::make_mut(&mut around.children_mut().unwrap()[0]).extras_mut().mask = Some(Box::new(mask));
+    let mut s = holding(vec![around], &[102]);
+    // White art shows all of what it covers.
+    let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), white);
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols[0].art = Arc::new(art);
+    s
+}
+
 /// An envelope bends the linked opacity mask of an object in it, and draws an instance in that mask without the
 /// effects on its fill. An unlinked mask stays as it is, with them.
 #[test]
 fn delete_symbol_keeps_the_look_of_an_instance_in_an_opacity_mask() {
-    let masked = |linked: bool, effects: Vec<Effect>| {
-        let shown = Node::path(NodeId(103), shapes::rectangle(Rect::new(30.0, 30.0, 170.0, 170.0)), red_fill());
-        let mut around = envelope_around(102, shown);
-        let mask = OpacityMask { linked, ..OpacityMask::new(instance(effects, vec![]), true) };
-        Arc::make_mut(&mut around.children_mut().unwrap()[0]).extras_mut().mask = Some(Box::new(mask));
-        let mut s = holding(vec![around], &[102]);
-        // White art shows all of what it covers.
-        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
-        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), white);
-        Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols[0].art = Arc::new(art);
-        s
-    };
+    let masked = |linked: bool, effects: Vec<Effect>| masking(linked, instance(effects, vec![]));
     for linked in [true, false] {
         let mut s = masked(linked, vec![offset(6.0)]);
         let changed = differing(&render(&masked(linked, vec![])), &render(&s), 32);

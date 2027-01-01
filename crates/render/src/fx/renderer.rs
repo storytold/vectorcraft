@@ -1474,17 +1474,15 @@ impl Renderer {
         let original = f.unseparated.and_then(|symbols| {
             let doc = symbols.document();
             let source = f.unseparated_node(a.id)?;
-            let outer = if matches!(source.kind, NodeKind::SymbolInstance { .. }) { source.appearance.effects.clone() } else { vec![] };
-            let source = match &source.kind {
-                NodeKind::SymbolInstance { symbol, .. } => {
-                    let definition = f.source_symbol(symbol)?;
-                    crate::brush_fx::instance_art(&definition.art, source)
-                }
-                _ => source.clone(),
+            let adjusted = |art: &Node, outer: &[vectorcraft_doc::Effect]| {
+                effects::adjust(art, outer, &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _, _| None, &|key| {
+                    doc.images.contains_key(key)
+                })
             };
-            effects::adjust(&source, &outer, &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _, _| None, &|key| {
-                doc.images.contains_key(key)
-            })
+            let NodeKind::SymbolInstance { symbol, .. } = &source.kind else { return adjusted(source, &[]) };
+            // The stain of an instance changes the paints of its art without other adjustments too.
+            let art = effects::stained_art(doc, &f.source_symbol(symbol)?.art, source);
+            Some(adjusted(&art, &source.appearance.effects).unwrap_or(art))
         });
         let source = original.as_ref().map(crate::frame::SourceArt::new);
         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
@@ -2046,7 +2044,7 @@ impl Renderer {
         let mut recolored_source = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
+                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, effects::stained_art(doc, &s.art, a)))
             }
             _ => None,
         };

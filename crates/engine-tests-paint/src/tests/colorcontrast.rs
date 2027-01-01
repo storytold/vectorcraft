@@ -1332,6 +1332,22 @@ fn a_picked_symbol_object_is_measured_with_its_instances_stain() {
     assert!((4.5..4.57).contains(&got), "{fix:?} draws {drawn:?}: {got}");
 }
 
+/// The stain has the color that an adjustment gives the instance's fill: red turns green.
+#[test]
+fn a_picked_symbol_object_is_measured_with_the_adjusted_stain() {
+    let mut s = picked_symbol_part();
+    let inst = s.active().unwrap().selection.symbol_part.as_ref().unwrap().instance;
+    s.active_mut().unwrap().selection.symbol_part = None;
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let item = fill_index(&s);
+    s.execute("transparency.set", &json!({"item": item, "opacity": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}, "item": item})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+    let r = s.execute("color.contrast", &json!({"against": "#000000", "opacity": 100})).unwrap();
+    let want = vectorcraft_color::wcag::contrast_ratio([0.5, 1.0, 0.5], [0.0; 3]);
+    assert!((ratio(&r) - want).abs() < 1e-3, "white stained half way to green: {r}");
+}
+
 /// A pick for a picked symbol object with a fill of None puts a solid color there, which the
 /// instance's stain mixes like any other, so the Color Wheel's contrast lines measure it stained.
 #[test]

@@ -118,10 +118,9 @@ fn separations_preview_keeps_colr_inks_with_a_raster_effect_on_the_types_own_fil
     assert!(edges.iter().copied().max().unwrap() <= 1, "the same spot foreground prints: {live:?} and {outlined:?}");
 }
 
-#[test]
-fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
-    let _adding = crate::tests_fontchange::adding_fonts();
-    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+/// A page with an instance of a symbol, and its id. The symbol's art is a color glyph whose foreground is the spot
+/// ink "Gold". Add the font with [`colr_font`] first.
+fn gold_glyph_instance() -> (Document, NodeId) {
     let mut doc = Document::new(160.0, 160.0);
     let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
     doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
@@ -131,11 +130,40 @@ fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
     let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
     doc.symbols.push(vectorcraft_doc::Symbol { name: "Gold glyph".into(), art: Arc::new(text), dynamic: false });
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gold glyph".into(), xf: Affine::IDENTITY });
+    let id = instance.id;
     doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    (doc, id)
+}
+
+/// Does `doc` print ink on the plate "Gold"?
+fn prints_gold(doc: &Document) -> bool {
     let proof = proof::ProofSetup { separations: Some(vec!["Gold".into()]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
-    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
-    assert!(ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some(), "the symbol's foreground prints on Gold");
+    let image = Renderer::new().render(doc, 160, 160, Affine::IDENTITY, &opts);
+    ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some()
+}
+
+#[test]
+fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    assert!(prints_gold(&gold_glyph_instance().0), "the symbol's foreground prints on Gold");
+}
+
+/// The fill of an instance stains the foreground of a color glyph in its symbol, also when the fill has an adjustment.
+/// The spot ink of the foreground then does not print.
+#[test]
+fn separations_preview_stains_the_foreground_of_a_color_glyph_with_an_adjusted_fill() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let hue = vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": 120}), visible: true };
+    for (what, effects) in [("a red fill", vec![]), ("an adjusted red fill", vec![hue])] {
+        let (mut doc, id) = gold_glyph_instance();
+        let look = &mut doc.node_mut(id).unwrap().appearance;
+        look.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        look.fill_mut().unwrap().effects = effects;
+        assert!(!prints_gold(&doc), "{what}");
+    }
 }
 
 /// The foreground of a color glyph in brush art is separated once: solid black ink stays solid on the

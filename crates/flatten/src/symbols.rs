@@ -149,18 +149,18 @@ fn is_drawn(inst: &Node) -> bool {
 
 /// Instance `inst` of `d`, or a copy at `place`, with the effects of its fills and strokes that change what it
 /// draws there. A color adjustment is applied to its paint, which can stain the art. An envelope and the
-/// faces of a 3D effect take the art of the instance without the effects of its fills and strokes.
+/// faces of a 3D effect take the art of the instance, in the colors of that stain, without the other effects of
+/// its fills and strokes.
 fn with_drawn_row_effects<'a>(d: &Document, inst: &'a Node, place: InstancePlace) -> Cow<'a, Node> {
     if !has_row_effects(inst) {
         return Cow::Borrowed(inst);
     }
+    let mut drawn = effects::with_adjusted_rows(d, inst);
     let taken = |place: InstancePlace| place.solid || place.enveloped;
     if taken(place) || taken(InstancePlace::of(d, inst.id)) || effects::builds_faces(d, inst) {
-        let mut plain = inst.clone();
-        plain.appearance.items.iter_mut().for_each(|item| item.effects_mut().clear());
-        return Cow::Owned(plain);
+        drawn.to_mut().appearance.items.iter_mut().for_each(|item| item.effects_mut().clear());
     }
-    effects::with_adjusted_rows(d, inst)
+    drawn
 }
 
 /// Does a visible fill or stroke of `n` have a visible effect?

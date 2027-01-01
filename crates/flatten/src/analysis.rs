@@ -1899,7 +1899,7 @@ pub fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 /// [`instance_group`], and whether the outline limit drops the text wrap options of `n`.
 fn instance_group_with_wrap(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| effects::stained_art(d, &s.art, n));
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| {
         let (mut g, wrap_dropped) = carry_with_wrap(d, n, g, false);
         // The effects of `n` count: under a hidden Pathfinder effect the copies stay marked.
@@ -1918,7 +1918,7 @@ pub fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<(N
     if n.projection().is_none() && !effects::own_effects_run_before_rows(n) {
         return with_three_d_art(faces, || instance_group_with_wrap(d, n));
     }
-    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| effects::stained_art(d, &s.art, n));
     art.and_then(|a| drawn_in_perspective_with_wrap(d, n, Some(&a), faces))
 }
 

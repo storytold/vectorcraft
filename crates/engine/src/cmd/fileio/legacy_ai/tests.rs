@@ -652,7 +652,8 @@ fn repeats_report_dressed_symbols_in_their_source() {
 }
 
 /// The symbols in the art of a symbol keep their fills where the instances around them put them, and
-/// an instance keeps its own changes to its symbol's art.
+/// an instance keeps its own changes to its symbol's art and the stain of its fill, in the color that an
+/// adjustment gives that fill.
 #[test]
 fn nested_symbols_and_changed_instances_keep_their_fills() {
     let mut d = Document::new(200.0, 100.0);
@@ -664,12 +665,15 @@ fn nested_symbols_and_changed_instances_keep_their_fills() {
     let outer = instance(&mut d, "Outer", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
     let mut changed = instance(&mut d, "Inner", Affine::translate((100.0, 50.0)));
     changed.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(paint(BLUE)), ..Default::default() }];
-    let l = layer(&mut d, "Art", vec![outer, changed]);
+    let mut stained = instance(&mut d, "Inner", Affine::translate((150.0, 50.0)));
+    stained.appearance = filled(GREEN).into();
+    stained.appearance.fill_mut().unwrap().effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+    let l = layer(&mut d, "Art", vec![outer, changed, stained]);
     d.layers = vec![Arc::new(l)];
     let (read, _) = written(&d);
     assert_eq!(places(&read, RED), [(20, 10), (100, 50)]);
     assert_eq!(places(&read, GREEN), [(20, 10)]);
-    assert_eq!(places(&read, BLUE), [(100, 50)]);
+    assert_eq!(places(&read, BLUE), [(100, 50), (150, 50), (150, 50)]);
 }
 
 /// The art that stands for an instance keeps the instance's id, name, visibility, lock and

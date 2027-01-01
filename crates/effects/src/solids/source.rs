@@ -557,7 +557,7 @@ impl Resolver<'_> {
                 }
                 let anchors = anchors_to_place(&sym.art);
                 self.spend_anchors(anchors)?;
-                let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+                let art = crate::stained_art(doc, &sym.art, n);
                 let slices = doc.symbol_slice_map(symbol, *xf);
                 let most = slices.as_ref().map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
