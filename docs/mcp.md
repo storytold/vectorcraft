@@ -18474,6 +18474,11 @@ Splitting the isolated root path into sibling pieces ends that path’s isolatio
 path, which hold all their pieces in one object. A Line Cut along the edge of an earlier cut can still split
 other selected art that it crosses. When the line splits nothing, the command changes nothing and adds no undo step.
 
+`path.lineCut`, `path.rectCut`, `path.mirrorCut`, `path.eraseRegion` and `path.eraseSegments`, run again with the same
+parameters on the art that they left, change nothing and add no undo step. A path that lies on the line of
+`path.lineCut` is not split, and a path that lies on the axis of `path.mirrorCut` stays as it is. The `ids` of
+`path.mirrorCut` also name the objects that have the resulting outline already.
+
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
 `path.joinScrub` and `path.blob` refuse a pen `pressure` outside 0 to 1, a `tiltX` or `tiltY` outside -90 to 90, a
 `rotation` outside 0 to 360 and a stylus `wheel` outside 0 to 1 with an error such as

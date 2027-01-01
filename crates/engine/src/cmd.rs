@@ -129,6 +129,7 @@ mod recolor;
 pub mod recovery;
 pub(crate) mod relative_point;
 pub(crate) mod repeater;
+mod rounding;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
