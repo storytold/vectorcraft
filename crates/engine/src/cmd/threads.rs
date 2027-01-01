@@ -1547,10 +1547,17 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
     }
 }
 
-/// A closed path converted to an empty area-type frame with `style`.
-fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
+/// The attributes of the last paragraph of `t`. An empty frame threaded after `t` has them too, so that the story keeps
+/// them when that paragraph is empty.
+fn last_para(t: &TextObject) -> &ParaStyle {
+    t.para_at(t.paragraph_count() - 1)
+}
+
+/// A closed path converted to an empty area-type frame with the attributes `style` and `para`.
+fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, para: ParaStyle, system_layout: bool) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
+    t.set_all_paras(para);
     t.set_new_frame(path.clone());
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
@@ -1587,14 +1594,8 @@ fn create(s: &mut Session, _: &Value) -> Result<Value> {
     let out = ids.clone();
     // The frames that lose Dynamic Text: those of the new thread and the threads it takes in.
     let off: Vec<u64> = with_threads(d, &ids).into_iter().filter(|i| text_of(d, *i).is_some_and(|t| t.dynamic_text)).map(|i| i.0).collect();
+    let paths: Ids = ids.iter().filter(|i| text_of(d, **i).is_none()).copied().collect();
     s.edit("Thread Text", |d, _| {
-        for id in &ids {
-            if text_of(d, *id).is_none() {
-                let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
-                let f = frame_from_path(&n, style.clone(), d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
-                *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = f;
-            }
-        }
         // Existing threads containing any of these frames merge into the new one, keeping order:
         // each frame takes in the first thread not yet taken in that lists it.
         let mut threads: Vec<Option<Vec<NodeId>>> = std::mem::take(&mut d.text_threads).into_iter().map(Some).collect();
@@ -1624,6 +1625,17 @@ fn create(s: &mut Session, _: &Value) -> Result<Value> {
             }
         }
         d.text_threads = threads.into_iter().flatten().collect();
+        // A path before the first text keeps the defaults: the story starts with the attributes of that text.
+        let mut para = ParaStyle::default();
+        for id in &order {
+            if let Some(t) = text_of(d, *id) {
+                para = last_para(t).clone();
+            } else if paths.contains(id) {
+                let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+                let f = frame_from_path(n, style.clone(), para.clone(), d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = f;
+            }
+        }
         d.text_threads.push(order);
         // Force a re-flow of the new thread on this edit.
         touch(d, ids[0]);
@@ -1651,8 +1663,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(v), None, None) => {
             let to = checked_id(s, v, C)?;
             let parent = d.parent_of(to).and_then(|i| d.node(i));
-            let system = d.setup.system_layout;
-            let frame = text_of(d, to).is_some() || d.node(to).is_some_and(|n| frame_from_path(n, style.clone(), system).is_some());
+            let frame = text_of(d, to).is_some() || d.node(to).is_some_and(|n| closed_path(n).is_some());
             if to == from || !frame || parent.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
                 return Err(bad(C, "`to` must be a closed path, area type or type on a path other than `from`"));
             }
@@ -1698,9 +1709,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {
                 if text_of(d, to).is_none() {
-                    let n = d.node(to).cloned().ok_or(EngineError::NoNode(to))?;
-                    *d.node_mut(to).ok_or(EngineError::NoNode(to))? =
-                        frame_from_path(&n, style, d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                    let para = text_of(d, from).map(|t| last_para(t).clone()).unwrap_or_default();
+                    let n = d.node(to).ok_or(EngineError::NoNode(to))?;
+                    let f = frame_from_path(n, style, para, d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                    *d.node_mut(to).ok_or(EngineError::NoNode(to))? = f;
                 }
                 to
             }
@@ -1726,13 +1738,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
-/// `src`.
+/// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options and the last paragraph's
+/// attributes of `src`.
 fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
     t.ruby.clear();
-    t.set_all_paras(src.para_at(0).clone());
+    t.set_all_paras(last_para(src).clone());
     t.dynamic_text = false;
     t.fitted = None;
     // Paint is stored in document coordinates even though the frame is in text space.

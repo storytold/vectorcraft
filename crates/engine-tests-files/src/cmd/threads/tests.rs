@@ -258,6 +258,44 @@ fn a_frame_that_ends_with_a_paragraph_break_is_formatted_without_the_next_frames
     }
 }
 
+/// An empty frame threaded after text goes on with its last paragraph, also when that one is empty, and one threaded
+/// before the text takes the story. The paragraphs keep their attributes.
+#[test]
+fn an_empty_frame_beside_text_keeps_the_paragraphs_of_the_story() {
+    let shape = json!({"x": 200, "y": 10, "width": 150, "height": 100});
+    let places = [None, Some(json!({"to": null})), Some(json!({"rect": [200, 150, 150, 100]})), Some(json!({"at": [200, 150]}))];
+    for (place, before) in places.iter().flat_map(|place| [(place, false), (place, true)]) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+        // Create threads the objects from the bottom up.
+        let below = before.then(|| new_id(s.execute("shape.rectangle", &shape).unwrap()));
+        let text_params = json!({"x": 10, "y": 10, "text": "One\nTwo\n", "area": {"width": 150, "height": 100}});
+        let a = new_id(s.execute("text.create", &text_params).unwrap());
+        let path = below.unwrap_or_else(|| new_id(s.execute("shape.rectangle", &shape).unwrap()));
+        for (start, end, indent) in [(0, 3, 10), (4, 7, 20), (8, 8, 30)] {
+            s.execute("text.setFormat", &json!({"ids": [a], "start": start, "end": end, "leftIndent": indent})).unwrap();
+        }
+        let added = if let Some(place) = place {
+            let mut params = place.clone();
+            params["from"] = json!(a);
+            params["before"] = json!(before);
+            if params.get("to").is_some() {
+                params["to"] = json!(path);
+            }
+            new_id(s.execute("text.thread.add", &params).unwrap())
+        } else {
+            s.execute("select.set", &json!({"ids": [a, path]})).unwrap();
+            s.execute("text.thread.create", &json!({})).unwrap();
+            path
+        };
+        let (first, last) = if before { (added, a) } else { (a, added) };
+        let what = format!("{place:?}, before {before}");
+        assert_eq!(threads(&s), [[first, last]], "{what}");
+        assert_eq!([text(&s, first), text(&s, last)], ["One\nTwo\n", ""], "{what}");
+        assert_eq!((left_indents(&s, first), left_indents(&s, last)), (vec![10.0, 20.0, 30.0], vec![30.0]), "{what}");
+    }
+}
+
 /// A list given to a frame whose text ends with a paragraph break numbers the frame's own paragraphs. Given
 /// to the next frame as well, it counts on there.
 #[test]

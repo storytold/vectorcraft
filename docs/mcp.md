@@ -28751,7 +28751,8 @@ path `from` into one more frame, put right after it in its thread (a new thread 
 right before it with `before: true` (the in port): `to`, a closed path (converted to an empty frame), area type or
 type on a path that is not threaded yet; `rect`, a new rectangular frame (positive width and height); or `at`, a new
 frame of `from`'s kind, shape and size whose top-left is at `at`. Give exactly one of the three. New frames take
-`from`'s type options, paint and first character and paragraph attributes, and go just above it. The story reflows
+`from`'s type options, paint and first character attributes, and go just above it. The paragraphs of the story keep their
+attributes, also an empty last one that goes on in a new or converted frame. The story reflows
 through the thread, the two frames are selected, and it returns `{id}`, the frame threaded into. It refuses an `id`
 that doesn't exist, a `from` that is point type, a `to` that is an open path, `from` itself, inside a compound path
 or already in a thread (`from` may be threaded already: the frame goes in beside it), coordinates that aren't finite
