@@ -638,19 +638,26 @@ pub fn ai_pdf_part_again(
 /// of the document are: those with the PDF part's art on them (`on_layers`), or that part's own. Without
 /// `why`, for a PDF part imported again, the note that is there says what they are now.
 fn note_layers(warnings: &mut Vec<String>, why: Option<&str>, on_layers: Option<&OnLayers>) {
-    let now = match on_layers {
-        Some(OnLayers { left_empty: true, .. }) => format!("{HOLD_PAGE_ART}{LEFT_EMPTY}"),
-        Some(_) => HOLD_PAGE_ART.to_string(),
-        None => FROM_PDF_PART.to_string(),
-    };
+    let left_empty = on_layers.is_some_and(|on| on.left_empty);
     let after = if let Some(why) = why {
-        warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {now}"));
+        // Each is a whole message, as a translation has it.
+        if left_empty {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}"));
+        } else if on_layers.is_some() {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}"));
+        } else {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
+        }
         warnings.len()
     } else {
         warnings.retain(|note| note != PAGES_APART);
         let Some((at, note)) = warnings.iter_mut().enumerate().find(|(_, note)| note.starts_with(LAYERS_UNREAD)) else { return };
         let Some(end) = note.rfind(FROM_PDF_PART).or_else(|| note.rfind(HOLD_PAGE_ART)) else { return };
-        note.replace_range(end.., &now);
+        note.truncate(end);
+        note.push_str(if on_layers.is_some() { HOLD_PAGE_ART } else { FROM_PDF_PART });
+        if left_empty {
+            note.push_str(LEFT_EMPTY);
+        }
         at + 1
     };
     if on_layers.is_some_and(|on| on.pages_apart) {
