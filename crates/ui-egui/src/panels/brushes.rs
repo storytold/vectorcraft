@@ -168,8 +168,9 @@ impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     }
 
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        // A brush's art can hold plug-in effects.
-        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), vectorcraft_plugins::registry::revision()))
+        // A brush's art can hold plug-in effects, and pure CMYK black shows as the canvas shows it.
+        let drawn = (vectorcraft_plugins::registry::revision(), vectorcraft_render::rich_black_on_screen());
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), drawn))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
@@ -492,7 +493,7 @@ struct BrushSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
-    /// The color settings and plug-ins the previews are drawn with ([`super::picture_key`]).
+    /// What the previews show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's brushes and resources are fixed")]
     doc: Option<&'a Document>,

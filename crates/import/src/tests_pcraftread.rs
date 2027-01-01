@@ -99,6 +99,19 @@ fn with_profile(bundle: Bundle<'_>, icc: &[u8]) -> Vec<u8> {
     super::zip::store(&files).unwrap()
 }
 
+/// PNG `png` with `chunks`, each with its type and data, after its signature and `IHDR`.
+fn png_with(png: &[u8], chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut out = png[..33].to_vec();
+    for (kind, data) in chunks {
+        let body = [&kind[..], data].concat();
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(&body);
+        out.extend(crc32fast::hash(&body).to_be_bytes());
+    }
+    out.extend(&png[33..]);
+    out
+}
+
 /// The full-size image, the combined layers and the preview of an RGB document keep their numbers and
 /// carry the RGB profile the document names. A PNG that has a profile of its own keeps it, and neither the
 /// flattened image of a document in another mode nor a gray PNG takes the document's profile.
@@ -135,18 +148,19 @@ fn the_image_carries_the_rgb_profile_the_document_names() {
 
     let tagged = craft_image_codecs::decode(&green()).unwrap().with_icc(Some(own.clone()));
     let tagged = craft_image_codecs::encode(&tagged, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let (_, profile) = super::ppi::png_chunks(&tagged).find(|(kind, _)| *kind == b"iCCP").unwrap();
+    let mut bad_crc = png_with(&green(), &[(b"iCCP", profile)]);
+    bad_crc[33 + 8 + profile.len()] ^= 1;
     assert!(read(full(tagged), &wide).3.as_ref() == Some(&own), "its own profile");
+    assert_eq!(read(full(bad_crc), &wide).3.as_ref(), Some(&wide), "a profile chunk with a wrong checksum");
 
     // An sRGB image that its Exif data turns by 180 degrees, so that the image stored has other chunks.
-    let chunk = |kind: &[u8; 4], data: &[u8]| {
-        let body = [&kind[..], data].concat();
-        [&(data.len() as u32).to_be_bytes()[..], &body, &crc32fast::hash(&body).to_be_bytes()].concat()
-    };
     let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0";
-    let plain_png = green();
-    // The chunks go after the signature and `IHDR`.
-    let turned = [&plain_png[..33], &chunk(b"sRGB", &[0]), &chunk(b"eXIf", exif), &plain_png[33..]].concat();
+    let turned = png_with(&green(), &[(b"sRGB", &[0]), (b"eXIf", exif)]);
     assert_eq!(read(full(turned), &wide).3, None, "a standard space of its own");
+    let chromaticities = [31_270u32, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000].map(u32::to_be_bytes).concat();
+    let numbers = png_with(&green(), &[(b"gAMA", &45_455u32.to_be_bytes()), (b"cHRM", &chromaticities)]);
+    assert_eq!(read(full(numbers), &wide).3, None, "the gamma and chromaticities of sRGB");
 
     let mut cmyk = multiply();
     cmyk.mode = "Cmyk";
@@ -156,6 +170,29 @@ fn the_image_carries_the_rgb_profile_the_document_names() {
     assert_eq!(read(full(gray), &wide).3, None, "a gray PNG");
     let gray_profile = cms::icc_bytes(cms::GRAY).unwrap();
     assert_eq!(read(multiply(), &gray_profile).3, None, "a gray profile");
+}
+
+/// The image of an RGB document without a profile can lack one, unless it is read from a PNG that says that
+/// its numbers are sRGB: the full-size image, or the preview when it is the image.
+#[test]
+fn a_png_names_the_space_of_a_document_without_a_profile() {
+    let green = |w, h| png(w, h, [40, 200, 90, 255]);
+    let srgb = |w, h| png_with(&green(w, h), &[(b"sRGB", &[0])]);
+    let display_p3 = png_with(&green(300, 200), &[(b"cICP", &[12, 13, 0, 1])]);
+    // Its layer can't be combined.
+    let multiply = || layer(true, "Multiply", 1.0, &raster(&rgba8([0; 4])), "");
+    for (what, full, preview, layer, untagged) in [
+        ("the full-size image", Some(srgb(300, 200)), green(30, 20), multiply(), false),
+        ("a full-size image that names none", Some(green(300, 200)), srgb(30, 20), multiply(), true),
+        ("a full-size image in Display P3", Some(display_p3), srgb(30, 20), multiply(), true),
+        ("the preview", None, srgb(30, 20), multiply(), false),
+        ("a preview that names none", None, green(30, 20), multiply(), true),
+        ("the combined layers", None, srgb(30, 20), plain([40, 200, 90, 255], 1.0), true),
+    ] {
+        let bundle = Bundle { full: full.map(Some), preview: Some(Some(preview)), ..Bundle::new(vec![layer]) }.bytes();
+        let (_, says) = super::pcraftread::image_of(vectorcraft_doc::source::Source::Borrowed(&bundle)).unwrap();
+        assert_eq!(says, untagged, "{what}");
+    }
 }
 
 /// A preview whose document names a profile that can't be read comes in without one.

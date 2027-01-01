@@ -113,6 +113,14 @@ fn has_retained_filter(n: &Node) -> bool {
     (!n.appearance.effects.is_empty() && matches!(children.as_slice(), [c] if c.opacity != 1.0)) || children.iter().any(|c| has_retained_filter(c))
 }
 
+/// Is `cp` one of the file's clip paths, rather than one that usvg made to cut art off at a viewport or at
+/// the edges of an image? Their ids don't tell: usvg names copies of the file's clip paths like its own. It
+/// measures only the file's. One of those without a size leaves nothing of the art it clips.
+fn is_of_file(cp: &usvg::ClipPath) -> bool {
+    let bounds = cp.root().bounding_box();
+    bounds.width() > 0.0 || bounds.height() > 0.0
+}
+
 /// The region of a filter or a mask, in its user space.
 pub(super) fn region_rect(region: usvg::NonZeroRect) -> Rect {
     Rect::new(region.left() as f64, region.top() as f64, region.right() as f64, region.bottom() as f64)
@@ -392,9 +400,9 @@ impl Importer {
     /// A gradient of `kind` with the stops of `g`, midpoints restored. One that asks to be mixed in
     /// linear light is mixed between all the stops it has, so its midpoints stay stops.
     fn gradient(&self, kind: GradientKind, g: &usvg::BaseGradient) -> Gradient {
-        let linear = self.linear_rgb.contains(g.id());
-        let marks = self.midpoints.get(g.id()).filter(|_| !linear);
-        let (stops, midpoints) = gradient_stops(g, marks.map(Vec::as_slice));
+        let linear = self.gradients.is_linear(g);
+        let marks = self.gradients.midpoints(g).filter(|_| !linear);
+        let (stops, midpoints) = gradient_stops(g, marks);
         let stops = if linear { super::linear_rgb::bake(stops) } else { stops };
         Gradient { midpoints, ..Gradient::new(kind, stops) }
     }
@@ -558,20 +566,14 @@ impl Importer {
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
     /// (<https://www.w3.org/TR/compositing-1/#isolation>)? A transform doesn't, nor does the clip path
-    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>`: its id, `clipPath` and a
-    /// number, isn't the file's. usvg gives such an id to a clip path in units of the object's box
-    /// used again, too, but that one has a transform. A part of a knockout group says itself whether it
-    /// is isolated ([`Self::marked_isolation`]).
+    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>` ([`is_of_file`]). A part of a
+    /// knockout group says itself whether it is isolated ([`Self::marked_isolation`]).
     fn isolates(&self, g: &usvg::Group) -> bool {
         if let Some(isolate) = self.marked_isolation(g) {
             return isolate;
         }
-        let is_own = |cp: &usvg::ClipPath| {
-            let made = cp.id().strip_prefix("clipPath").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-            !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
-        };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_own))
+        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_of_file))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -1826,19 +1828,15 @@ impl Importer {
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.unpainted),
             std::mem::take(&mut self.mixing),
-            std::mem::take(&mut self.clip_paths),
+            std::mem::take(&mut self.gradients),
             std::mem::take(&mut self.filter_metadata),
             std::mem::take(&mut self.filter_sources),
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
             std::mem::take(&mut self.empty_layer_clip),
         );
-        super::files::Groups {
-            mixing: self.mixing,
-            clip_paths: self.clip_paths,
-            filters: self.filter_metadata,
-            filter_sources: self.filter_sources,
-        } = self.files.groups(tree);
+        super::files::Groups { mixing: self.mixing, gradients: self.gradients, filters: self.filter_metadata, filter_sources: self.filter_sources } =
+            self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1853,7 +1851,7 @@ impl Importer {
             self.ellipses,
             self.unpainted,
             self.mixing,
-            self.clip_paths,
+            self.gradients,
             self.filter_metadata,
             self.filter_sources,
             self.mask_flags,
@@ -1882,8 +1880,7 @@ mod tests {
             links: HashMap::new(),
             slots: TextSlots::default(),
             patterns: HashMap::new(),
-            midpoints: HashMap::new(),
-            linear_rgb: HashSet::new(),
+            gradients: Arc::default(),
             labels: HashMap::new(),
             hidden: HashSet::new(),
             uses: HashMap::new(),
@@ -1915,7 +1912,6 @@ mod tests {
             knockouts: HashMap::new(),
             ellipses: HashSet::new(),
             mixing: HashSet::new(),
-            clip_paths: HashSet::new(),
             unpainted: HashSet::new(),
             blending: HashMap::new(),
             screen: 1.0,
