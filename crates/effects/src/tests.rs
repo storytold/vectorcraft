@@ -3252,6 +3252,20 @@ fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
     assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
 }
 
+/// Measuring an object and then painting it cleans up the outline of its scribble, or of its outlined
+/// stroke, once.
+#[test]
+fn an_effect_cleans_up_the_same_outline_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (id, params) in [("stylize.scribble", json!({"seed": 7103})), ("path.outlineStroke", json!({"width": 7.103}))] {
+        let before = regions_made();
+        let measured = run(id, params.clone(), &square());
+        assert_eq!(regions_made() - before, 1, "{id}");
+        assert_eq!(run(id, params, &square()), measured, "{id}");
+        assert_eq!(regions_made() - before, 1, "{id} again");
+    }
+}
+
 #[test]
 fn scribble_produces_filled_outline_inside_bounds() {
     let out = run("stylize.scribble", json!({}), &square());

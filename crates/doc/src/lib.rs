@@ -47,6 +47,7 @@ pub mod ink_names;
 pub mod inks;
 mod inline;
 pub mod intertwine;
+pub mod kept_results;
 pub mod shared;
 mod symbol_export_type;
 mod symbol_nine_slice;
