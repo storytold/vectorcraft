@@ -4200,7 +4200,7 @@ impl<'a> Scene<'a> {
             self.warn(LARGE_IMAGE);
             return None;
         }
-        Some(img.to_rgba8())
+        Some(img.into_rgba8())
     }
 
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when
