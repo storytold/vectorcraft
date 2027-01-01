@@ -457,14 +457,14 @@ impl Resources {
         let mut found = Self::default();
         let tiles = brushes.shown();
         loop {
-            let reached = |art: &Node| reaches(art, uses, &found, brushes);
+            let reached = |art: &Node| reaches(art, uses, &found, brushes, false);
             let symbols = d.symbols.iter().filter(|sym| !found.symbols.contains(&sym.name) && reached(&sym.art));
             let mapped = d.symbols.iter().filter(|sym| !found.mapped.contains(&sym.name) && reaches_mapped(&sym.art, uses, &found));
             let patterns = d
                 .patterns
                 .iter()
                 .filter(|p| !pattern_being_edited(d, &p.name) && !found.patterns.contains(&p.name) && p.art.iter().any(|a| reached(a)));
-            let drawn = tiles.iter().filter(|(tile, art)| !found.tiles.contains(tile) && reached(art));
+            let drawn = tiles.iter().filter(|(tile, art)| !found.tiles.contains(tile) && reaches(art, uses, &found, brushes, true));
             let more = Self {
                 symbols: symbols.map(|sym| sym.name.clone()).collect(),
                 mapped: mapped.map(|sym| sym.name.clone()).collect(),
@@ -4677,14 +4677,18 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether `n` or a descendant that is not hidden or locked, nor in a hidden or locked group,
 /// shows type in a font `uses` matches: text set in it, a symbol, pattern or brush tile in `found`
-/// ([`Resources::shown_by`]), or such type in the art of its opacity mask.
-fn reaches(n: &Node, uses: &impl Fn(&TextObject) -> bool, found: &Resources, brushes: &Brushes<'_>) -> bool {
+/// ([`Resources::shown_by`]), or such type in the art of its opacity mask. Of the members of a compound path
+/// only the text objects in them and in their masks count, as in [`art_texts`], and with `in_tile`, for the
+/// art of a brush tile, none do ([`Tile::drawn_texts`]).
+fn reaches(n: &Node, uses: &impl Fn(&TextObject) -> bool, found: &Resources, brushes: &Brushes<'_>, in_tile: bool) -> bool {
+    let in_members = || n.children().is_some_and(|members| members.iter().any(|c| wanted(c, true, true, &|t, open| open && uses(t))));
     n.visible
         && !n.locked
         && (matches!(&n.kind, NodeKind::Text(t) if uses(t))
             || found.shown_by(n, brushes)
-            || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, uses, found, brushes))
-            || drawing_children(n).iter().any(|c| reaches(c, uses, found, brushes)))
+            || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, uses, found, brushes, in_tile))
+            || drawing_children(n).iter().any(|c| reaches(c, uses, found, brushes, in_tile))
+            || (!in_tile && matches!(n.kind, NodeKind::Compound { .. }) && in_members()))
 }
 
 /// [`reaches`] for art on the face of a 3D effect, which draws the symbols and patterns of [`mapped_symbols`] and
@@ -4735,7 +4739,7 @@ fn select_font(s: &mut Session, p: &Value) -> Result<Value> {
             // The mask of a member counts only with the text objects in it, as in `text.fonts` and
             // `text.replaceFont` for a selection ([`selected_art`]).
             let in_art = if member { &no_art } else { &found };
-            let in_mask = || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, in_art, &brushes));
+            let in_mask = || n.extras().mask.as_deref().is_some_and(|m| reaches(&m.art, &uses, in_art, &brushes, false));
             let shows = painted || (masked.contains(&n.id) && in_mask());
             if shows && !n.is_layer() && !texts.contains(&n.id) && editable(n.id) {
                 hits.push(n.id);
@@ -7175,12 +7179,14 @@ mod tests {
     }
 
     /// A brush in the opacity mask of a compound path's member is not drawn, and Find Font doesn't count it for
-    /// the member. It counts in the mask of the compound path itself. A text object in either mask counts.
+    /// the member. It counts in the mask of the compound path itself. A text object in either mask counts. The same
+    /// holds for a compound path in the art of a symbol or a pattern.
     #[test]
     fn find_font_leaves_out_brushes_in_the_mask_of_a_compound_member() {
         use vectorcraft_brush::Scatter;
 
-        for on_member in [true, false] {
+        let cases = ["layer", "symbol", "pattern"].into_iter().flat_map(|place| [(place, true), (place, false)]);
+        for (place, on_member) in cases {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
             let id = |r: &Value| NodeId(r["id"].as_u64().unwrap());
@@ -7208,17 +7214,37 @@ mod tests {
             })
             .unwrap();
             s.execute("edit.clear", &json!({"ids": [texts[0].0, texts[1].0, line.0]})).unwrap();
+            // The object that Find selects, and the one whose selection lists the fonts.
+            let (shows, selected) = match place {
+                "symbol" => {
+                    let instance = id(&s.execute("symbol.new", &json!({"name": "Masked", "ids": [compound.0]})).unwrap());
+                    (instance, instance)
+                }
+                "pattern" => {
+                    s.execute("object.pattern.make", &json!({"ids": [compound.0], "name": "Masked", "edit": false})).unwrap();
+                    s.execute("edit.clear", &json!({"ids": [compound.0]})).unwrap();
+                    let square = id(&s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 90, "height": 90})).unwrap());
+                    s.edit("Fill with the pattern", |d, _| {
+                        let paint = vectorcraft_doc::pattern::pattern_paint("Masked");
+                        d.node_mut(square).unwrap().appearance = vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0).into();
+                        Ok(())
+                    })
+                    .unwrap();
+                    (square, square)
+                }
+                _ => (masked, compound),
+            };
 
             for (family, found) in [("Source Serif 4", !on_member), ("JetBrains Mono", true)] {
                 let count = s.execute("select.font", &json!({"family": family})).unwrap()["count"].clone();
-                assert_eq!(count, usize::from(found), "{family}, on a member: {on_member}");
+                assert_eq!(count, usize::from(found), "{place}, {family}, on a member: {on_member}");
                 if found {
-                    assert_eq!(s.doc().unwrap().selection.objects, [masked], "{family}");
+                    assert_eq!(s.doc().unwrap().selection.objects, [shows], "{place}, {family}");
                 }
                 // The selection's own list agrees with what Find selects.
-                s.execute("select.set", &json!({"ids": [compound.0]})).unwrap();
+                s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
                 let listed = font_rows(&mut s, json!({"selectionOnly": true})).iter().any(|(name, ..)| name == family);
-                assert_eq!(listed, found, "{family}, on a member: {on_member}");
+                assert_eq!(listed, found, "{place}, {family}, on a member: {on_member}");
             }
         }
     }

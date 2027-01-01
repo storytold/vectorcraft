@@ -193,7 +193,8 @@ fn package_reads_the_type_of_files_in_the_brushes_and_graph_designs_of_a_placed_
         run(&mut art, "edit.clear", json!({"ids": [id.0]}));
         run(&mut art, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
         let outer = dir.file(&format!("art/{holder}.eps"));
-        run(&mut art, "document.export", json!({"path": outer, "format": "eps"}));
+        // Without the linked files, the document in the EPS file has only a preview of the inner file.
+        run(&mut art, "document.export", json!({"path": outer, "format": "eps", "includeLinkedFiles": true}));
         let mut s = session();
         place(&mut s, &outer);
         save(&mut s, &dir.file(&format!("{holder}.vectorcraft")));
