@@ -821,9 +821,14 @@ fn replaced<'s>(
         let built = if html {
             let Some((text, simplified)) = cx.label(style_t) else { continue };
             if text.label_overflows() {
-                continue;
-            }
-            if simplified {
+                // A reference can supply a smaller font or a larger viewport.
+                // Keep the template, but never emit it as a fitted source.
+                let index = slots.texts.len();
+                inst.templates.insert(index);
+                if !t.ancestors().any(|a| a.has_tag_name("defs") || a.has_tag_name("symbol")) {
+                    inst.omitted.insert(index);
+                }
+            } else if simplified {
                 inst.simplified.insert(slots.texts.len());
             }
             missing -= 1;
@@ -843,7 +848,8 @@ fn replaced<'s>(
         } else {
             true
         };
-        if clip_child {
+        let inline = inline && !inst.templates.contains(&index);
+        if clip_child && !inst.templates.contains(&index) {
             let id = format!("{}{index}-c", slots.prefix);
             let props = clip_props(&cx.css, Some(style_t), None);
             clip_placeholder(&mut out, q, &id, &own_transform(&cx.css, style_t), &props, t, text.marker);
@@ -861,7 +867,9 @@ fn replaced<'s>(
         }
         slot_of.insert(t.id(), index);
         // Where a `<use>` passes on the same as is passed on here, this slot serves.
-        if let Some(around) = style_t.parent_element() {
+        if !inst.templates.contains(&index)
+            && let Some(around) = style_t.parent_element()
+        {
             inst.memo.insert((index, cx.environment(around)), Some(index));
         }
         slots.texts.push(text);
@@ -1045,6 +1053,8 @@ struct Instances {
     simplified: HashSet<usize>,
     /// Like the source warning, count a label with omitted copies only once.
     omitted: HashSet<usize>,
+    /// Source labels that only serve as templates for potentially fitting uses.
+    templates: HashSet<usize>,
     /// The `url(#…)` paints of each slot, by index.
     paints: Vec<Vec<String>>,
     /// The slot made for each text's slot and what the text inherits ([`Ctx::environment`]);
@@ -1155,6 +1165,10 @@ fn instance_slot(
         1
     };
     if !inst.takes(work, warnings) {
+        if is_foreign(style_t) {
+            inst.omitted.insert(shared);
+            return None;
+        }
         return Some(shared);
     }
     let mut found = vec![];
@@ -1163,13 +1177,14 @@ fn instance_slot(
         // source when the copy overflows must not bring hidden characters back.
         let built = match shown.label(style_t) {
             Some((text, _)) if text.label_overflows() => {
-                if slots.texts.get(shared).is_some_and(|s| s.obj.plain_text() != text.obj.plain_text()) {
+                if inst.templates.contains(&shared) || slots.texts.get(shared).is_some_and(|s| s.obj.plain_text() != text.obj.plain_text()) {
                     inst.omitted.insert(shared);
                     inst.memo.insert(key, None);
                     return None;
                 }
                 None
             }
+            None if inst.templates.contains(&shared) => return None,
             other => other,
         };
         if built.as_ref().map_or_else(
@@ -1497,10 +1512,11 @@ fn passed_on(n: XNode, css: &Styles, label_viewports: bool) -> Vec<(String, Stri
     // The slot and group-copy caches both need the viewport established along
     // this lineage. Width and height on ordinary shapes still don't inherit.
     let svg = label_viewports && n.has_tag_name("svg");
+    let sized = svg || label_viewports && n.has_tag_name("use");
     let viewport = svg || label_viewports && n.has_tag_name("symbol");
     let stays = |name: &str| {
         matches!(name, "id" | "class" | "style" | "x" | "y" | "href" | "transform")
-            || matches!(name, "width" | "height") && !svg
+            || matches!(name, "width" | "height") && !sized
             || name == "viewBox" && !viewport
             || matches!(name, "opacity" | "clip-path" | "mask" | "filter" | "mix-blend-mode" | "isolation" | "display")
             || (name.starts_with("data-") && name != FACE)

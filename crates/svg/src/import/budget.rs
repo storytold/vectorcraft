@@ -692,10 +692,20 @@ impl<'a, 'i> Measure<'a, 'i> {
     /// a copy of each run of text and of the text each `<tref>` shows.
     fn text(&mut self, t: XNode<'a, 'i>) -> Cost {
         let mut cost = self.own(t);
+        let html = is_foreign(t);
         for d in t.descendants().skip(1) {
             if d.is_text() {
                 let len = d.text().map_or(0, str::len) as u64;
                 cost = cost.add(Cost { elements: 1, bytes: COPY + len, ..Cost::default() });
+            } else if html && d.tag_name().namespace() == Some("http://www.w3.org/1999/xhtml") {
+                // Before CSS resolution, any supported wrapper can be a block.
+                // Bound both boundaries even when adjacent breaks later collapse.
+                let bytes = match d.tag_name().name() {
+                    "br" => 1,
+                    "div" | "p" | "span" => 2,
+                    _ => 0,
+                };
+                cost.bytes = cost.bytes.saturating_add(bytes);
             } else if svg_name(d).is_some() {
                 cost = cost.add(self.own(d));
                 if svg_name(d) == Some("tref") {
@@ -1734,6 +1744,20 @@ mod tests {
             let xml = roxmltree::Document::parse(&text).unwrap();
             let height = super::super::depth::height(&xml, usize::MAX).unwrap_or(0);
             assert!(measure(&xml, NO_LIMITS, height).is_ok(), "{height} {text}");
+        }
+    }
+
+    #[test]
+    fn html_label_copies_include_generated_breaks() {
+        let repeated = |body: &str| {
+            svg(&format!(
+                "<foreignObject id='a'><div xmlns='http://www.w3.org/1999/xhtml'>{body}</div></foreignObject>{}",
+                "<use href='#a'/>".repeat(10)
+            ))
+        };
+        let (_, base) = cost(&repeated("A<!---->B"));
+        for (split, breaks) in [("A<br/><br/>B", 2), ("<div>A</div><div>B</div>", 1)] {
+            assert!(cost(&repeated(split)).1 >= base + 11 * breaks, "{split}");
         }
     }
 

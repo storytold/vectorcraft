@@ -27,10 +27,11 @@ impl Ctx {
             self.lineage(n).skip(1).filter(|a| a.has_tag_name((super::SVG_NS, "svg")) || a.has_tag_name((super::SVG_NS, "symbol"))).collect();
         let mut size = self.viewport;
         for svg in ancestors.into_iter().rev().skip(1) {
-            let dimension = |key, basis| self.css.own(svg, key).and_then(|v| self.length(&v, self.font_size(svg), basis)).unwrap_or(basis);
+            let host = if svg.has_tag_name("symbol") { self.parent(svg).filter(|n| n.has_tag_name("use")) } else { Some(svg) };
+            let dimension =
+                |key, basis| host.and_then(|n| self.css.own(n, key).and_then(|v| self.length(&v, self.font_size(n), basis))).unwrap_or(basis);
             size = match svg.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()) {
                 Some(vb) if vb.w > 0.0 && vb.h > 0.0 => (vb.w, vb.h),
-                _ if svg.has_tag_name("symbol") => size,
                 _ => (dimension("width", size.0), dimension("height", size.1)),
             };
         }

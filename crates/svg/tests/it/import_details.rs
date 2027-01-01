@@ -2582,6 +2582,21 @@ fn html_label_wrapper_opacity() {
 }
 
 #[test]
+fn html_label_overflowing_definition_can_fit_a_use() {
+    let label = foreign("id='a'", LABEL);
+    let (doc, warnings) = import_with_report(&svg(&format!("<defs font-size='500'>{label}</defs><use href='#a' font-size='12'/>"))).unwrap();
+    assert_eq!(texts(&doc).len(), 1, "{warnings:?}");
+    assert_eq!(texts(&doc)[0].plain_text(), "Label");
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+
+    let (doc, warnings) =
+        import_with_report(&svg(&format!("<g id='g' font-size='500'>{label}</g><use href='#a' font-size='12'/><use href='#a' font-size='500'/>")))
+            .unwrap();
+    assert_eq!(texts(&doc).len(), 1, "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("left out")), "{warnings:?}");
+}
+
+#[test]
 fn html_label_visible_overflow_in_hidden_use() {
     let label = foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="visibility:visible">Shown</div>"#);
     let (doc, warnings) =
