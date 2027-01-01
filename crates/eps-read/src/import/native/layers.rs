@@ -210,8 +210,15 @@ fn on_one_layer(ps: &[u8], visible: &Imported, page: Page, trust: bool, names: a
 #[inline(never)]
 fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Imported, page: Page, trust: bool) -> Result<Box<Imported>, String> {
     structure.line_strokes = visible.line_strokes.clone();
-    let (document, warnings) = build_from(structure, data, Some(&visible.document), page, false, trust, 1.0)?;
-    Ok(Box::new(with_page_notes(document, warnings, visible)))
+    build_from(structure, data, Some(&visible.document), page, false, trust, 1.0).map(|read| noted(read, visible))
+}
+
+/// The document and the warnings that [`build_from`] gives, with the notes of its page `visible`. Comparing the
+/// layers with their page can read the files placed in them, so this is a function of its own, which is not on the
+/// stack then.
+#[inline(never)]
+fn noted((document, warnings): (Document, Vec<String>), visible: &Imported) -> Box<Imported> {
+    Box::new(with_page_notes(document, warnings, visible))
 }
 
 /// `v`, an EPS read as its page because the layers of its editing copy can't be used (`why`), with
