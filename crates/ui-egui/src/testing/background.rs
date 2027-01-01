@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vectorcraft_engine::Session;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::cmd::fileio;
 
 use crate::{Services, VectorcraftApp, background};
 
@@ -61,6 +63,37 @@ pub fn threaded_in_window(app: &mut VectorcraftApp) {
 /// Background work on a thread per job, so a writer that waits on a [`Gate`] doesn't hold the test.
 pub fn threaded(app: &mut VectorcraftApp) {
     with_jobs(app, Arc::new(craft::host::ThreadJobs));
+}
+
+/// A host that runs its first job on a thread and every later one at once: work that does not wait for the first job has
+/// ended when the call that starts it returns.
+#[derive(Default)]
+pub struct LaterAtOnce(AtomicBool);
+
+impl craft::host::Jobs for LaterAtOnce {
+    fn spawn(&self, name: &str, job: Box<dyn FnOnce() + Send>) {
+        if self.0.swap(true, Ordering::SeqCst) {
+            job();
+        } else {
+            craft::host::Jobs::spawn(&craft::host::ThreadJobs, name, job);
+        }
+    }
+}
+
+/// Runs `work` while a write of the file at `path` that was given up on has not ended. The file stays as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_unended_write<T>(path: &str, work: impl FnOnce() -> T) -> T {
+    let job = fileio::WriteJob::unique();
+    let (mut work, mut done) = (Some(work), None);
+    let written = job.run(|| {
+        fileio::write_file_with(path, &mut |_| {
+            assert!(job.give_up(job.begun()));
+            done = work.take().map(|work| work());
+            Ok(())
+        })
+    });
+    assert!(written.is_err(), "the file was replaced");
+    done.expect("the write has begun")
 }
 
 /// An app whose thread-safe writer records files once `gate` opens.

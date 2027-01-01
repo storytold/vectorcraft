@@ -279,12 +279,17 @@ fn closing_a_document_prints_the_job_that_waits() {
     assert_eq!((sent[0].title.as_str(), page_count(&sent[0].pdf)), (title.as_str(), 1));
 }
 
-/// An export queued behind a refused print fails while the refusal is shown: its error is listed
-/// in the refusal's hover notes.
+/// An export that fails while the refusal of a print is shown: its error is listed in the refusal's
+/// hover notes.
 #[test]
-fn desktop_print_refusal_keeps_the_failure_of_a_queued_export() {
+fn desktop_print_refusal_keeps_the_failure_of_an_export() {
     let (mut app, release) = late_refusal_app();
-    app.services.write_shared = Some(Arc::new(|_, _| Err("the export disk is full".into())));
+    let gate = crate::tests_background::Gate::default();
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        held.wait();
+        Err("the export disk is full".into())
+    }));
     let print = app.run("file.print", json!({ "printer": "Engraver" })).unwrap();
     assert_eq!(print["background"], true);
     let export = crate::io::export(&mut app, Some("svg"), Some("/out/job.svg".into()), &json!({})).unwrap();
@@ -294,6 +299,8 @@ fn desktop_print_refusal_keeps_the_failure_of_a_queued_export() {
     app.ui.status_notes = Some((app.ui.status.clone(), older_notes.clone()));
 
     release.send(()).unwrap();
+    crate::background::wait_until(&mut app, |app| app.ui.status == DESKTOP_REFUSAL);
+    gate.open();
     crate::background::wait_all(&mut app);
     assert_eq!(app.ui.status, DESKTOP_REFUSAL);
     let (status, notes) = app.ui.status_notes.as_ref().expect("both failures are listed in the hover notes");
@@ -304,10 +311,16 @@ fn desktop_print_refusal_keeps_the_failure_of_a_queued_export() {
     assert_eq!(notes[2..], older_notes);
 }
 
+/// A print refused while an export is in progress is listed in the hover notes of the export.
 #[test]
 fn desktop_print_refusal_stays_in_successful_export_notes() {
     let (mut app, release) = late_refusal_app();
-    app.services.write_shared = Some(Arc::new(|_, _| Ok(())));
+    let gate = crate::tests_background::Gate::default();
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        held.wait();
+        Ok(())
+    }));
     let print = app.run("file.print", json!({ "printer": "Engraver" })).unwrap();
     assert_eq!(print["background"], true);
     let export = crate::io::export(&mut app, Some("svg"), Some("/out/job.svg".into()), &json!({})).unwrap();
@@ -317,6 +330,7 @@ fn desktop_print_refusal_stays_in_successful_export_notes() {
     release.send(()).unwrap();
     crate::background::wait_until(&mut app, |app| app.ui.status == DESKTOP_REFUSAL);
     assert_eq!(app.ui.status, DESKTOP_REFUSAL);
+    gate.open();
     crate::background::wait_all(&mut app);
 
     assert_eq!(app.ui.status, "Exported /out/job.svg");

@@ -88,7 +88,9 @@ const FORMAT_WRITES: &[&str] = &[
     "write_atomic_with",
     "write_atomic_with_check",
     "write_new_checked",
+    "write_new_checked_with",
     "write_new_with",
+    "write_new_with_check",
 ];
 
 /// The functions of `File` and `OpenOptions` that lead to an open file.
@@ -107,7 +109,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 const DIRECT_WRITES: &[Direct<'_>] = &[
     (
         "crates/engine/src/cmd/fileio/access.rs",
-        &[("create_checked", 2), ("write_checked", 1)],
+        &[("create_checked", 1), ("write_checked", 1)],
         "the callers check the path, and the open folder is checked again",
     ),
     ("crates/engine/src/cmd/fileio/own_file.rs", &[("write_atomic", 1)], "the apps' own writers, which check the path first"),

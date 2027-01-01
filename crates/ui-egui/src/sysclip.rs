@@ -32,7 +32,7 @@ use vectorcraft_engine::cmd::clipboard::{Clipboard as InternalClipboard, ImportS
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use crate::VectorcraftApp;
-use crate::background::{self, Writer};
+use crate::background::{self, Track, Writer};
 
 /// Notify clipboard bookkeeping when a host publishes an editor copy directly or a label adds
 /// its copy at the end of a pass under Home. Consume the notice before applying background writes.
@@ -1622,10 +1622,10 @@ impl VectorcraftApp {
         Ok(self.clipboard_publishing.unwritten.as_ref().map(|u| u.text.clone()))
     }
 
-    /// After Copy or Cut: offer the copied objects to other apps. The background worker makes the
-    /// formats from a copy of the clipboard ([`background::run`]) and they are written when they are
-    /// ready. While the worker has a save, an export, a print or a recovery copy to finish, they are
-    /// made and written at once instead. A later Copy or Cut, or a copy through egui
+    /// After Copy or Cut: offer the copied objects to other apps. A background job makes the
+    /// formats from a copy of the clipboard ([`Track::Clipboard`]) and they are written when they are
+    /// ready, after those of the copies before it. They do not wait for a save, an export, a print or a
+    /// recovery copy. A later Copy or Cut, or a copy through egui
     /// ([`Self::drop_formats_after_egui_copy`]), drops the formats not written yet. While the
     /// latest Copy or Cut's formats wait to be written, Paste takes the internal clipboard, and
     /// while a text field or type has the keyboard the app waits for them
@@ -1715,11 +1715,9 @@ impl VectorcraftApp {
             }
             Ok(Value::Null)
         };
-        // Only the formats of other copies (jobs without a label) may be ahead of these on the worker.
-        let free = self.background.jobs.iter().all(|j| j.label.is_empty());
         // No label: the status bar doesn't show the job, and only a failure or a warning changes
         // the status.
-        if let Err(e) = background::run(self, free, String::new(), None, work, then) {
+        if let Err(e) = background::run_on(self, Track::Clipboard, true, String::new(), None, work, then) {
             self.status(e);
         }
     }

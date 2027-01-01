@@ -813,6 +813,48 @@ fn a_joint_export_cancelled_between_its_halves_leaves_a_newer_status_line() {
     }
 }
 
+/// A canceled joint export whose picture is still being written when the app gives up on it lists the mesh's warnings after
+/// the cancellation too: the mesh's files stay.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_joint_export_given_up_on_after_its_meshes_lists_their_warnings() {
+    use std::sync::{Arc, mpsc};
+    let dir = vectorcraft_testkit::TempDir::new("joint-given-up");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, objects) = app(false);
+    crate::tests::background::threaded(&mut app);
+    app.session.prefs.background_export = true;
+    app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+    app.services.write_shared = Some(Arc::new(|p, _| Err(format!("{p}: not a new file"))));
+    let (gate, (begun, begins)) = (crate::tests::background::Gate::default(), mpsc::channel());
+    let (held, new_file) = (gate.clone(), crate::testing::new_file_writer());
+    app.services.write_new = Some(Arc::new(move |p, b| {
+        if p.ends_with("Flat.png") {
+            begun.send(()).map_err(|e| e.to_string())?;
+            held.wait();
+        }
+        new_file(p, b)
+    }));
+    let ids = a_mesh_with_a_warning_and_a_picture(&mut app, objects);
+    let doc = &mut app.session.active_mut().unwrap().doc;
+    Arc::make_mut(doc).export_settings.insert("folder".into(), json!(folder));
+    super::asset_export::export(&mut app, ids);
+    begins.recv().expect("the picture is written after the mesh");
+    assert_eq!(crate::io::export::cancel_exports(&mut app)["cancelled"], 1);
+    for now in [0.0, crate::background::CANCEL_WAIT] {
+        app.now_override = Some(now);
+        crate::background::poll(&mut app);
+    }
+    let (noted, notes) = app.ui.status_notes.clone().unwrap_or_default();
+    assert_eq!([noted.as_str(), app.ui.status.as_str()], [crate::io::EXPORT_CANCELLED; 2]);
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[1].contains("ambient occlusion"), "{notes:?}");
+    gate.open();
+    crate::background::wait_given_up(&mut app);
+    let there = ["Box.obj", "Box.mtl", "Flat.png", "1x/Flat.png"].map(|name| dir.join(name).exists());
+    assert_eq!(there, [true, true, false, false]);
+}
+
 /// An export of one file drops the notes that a stopped export of 3D assets left: its own message
 /// can have the same text.
 #[cfg(not(target_arch = "wasm32"))]

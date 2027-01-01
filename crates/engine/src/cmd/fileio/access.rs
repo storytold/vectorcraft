@@ -1035,7 +1035,8 @@ pub(crate) fn write_export_file(
 /// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
 /// are not checked `replaceable` is asked for `path` only. `own` says that `path` leads or led to the
 /// document's own file ([`super::own_file::may_replace`]). `copied` gets the metadata of the file when the
-/// content was copied into it.
+/// content was copied into it. Nothing is written for a background job given up on, or while the write of one
+/// can still replace the file ([`super::unended::begin`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(
     path: &str,
@@ -1052,6 +1053,7 @@ fn write_checked(
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
         });
     }
+    let begun = super::unended::begin(path)?;
     let (named, path) = (path, std::path::Path::new(path));
     let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
     let check = || {
@@ -1065,7 +1067,8 @@ fn write_checked(
                 None => Err(EngineError::Other("the folder moved while the file was written".into())),
             },
         });
-        asked.map_err(std::io::Error::other)
+        asked.map_err(std::io::Error::other)?;
+        begun.check()
     };
     let before_replace = super::own_file::BeforeReplace { check, own, copied };
     let written = if !crate::file_access::writes_checked() {
@@ -1373,23 +1376,26 @@ pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> 
 }
 
 /// [`write_new_file_with`] for `path`, which [`may_write`] allowed. A file put in place settles its
-/// name ([`super::settle_new`]).
+/// name ([`super::settle_new`]). Nothing is written for a background job given up on, or while the write of one
+/// can still create the file ([`super::unended::begin`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn create_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let begun = super::unended::begin(path)?;
     let name = path;
     let path = std::path::Path::new(path);
     let committed = std::cell::RefCell::new(None);
     let written = if !crate::file_access::writes_checked() {
-        vectorcraft_format::write_new_with(path, fill)
+        vectorcraft_format::write_new_with_check(path, fill, || begun.check())
     } else {
-        vectorcraft_format::write_new_checked(path, fill, |opened| {
+        let allowed = |opened: &std::path::Path| {
             *committed.borrow_mut() = Some(opened.to_path_buf());
             #[cfg(unix)]
             let checked = crate::file_access::check_write_real(opened);
             #[cfg(not(unix))]
             let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
             checked.map_err(std::io::Error::other)
-        })
+        };
+        vectorcraft_format::write_new_checked_with(path, fill, allowed, || begun.check())
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
@@ -1746,6 +1752,27 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn a_job_given_up_on_during_the_final_check_leaves_the_file_as_it_was() {
+        let dir = vectorcraft_testkit::TempDir::new("access-given-up");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"old").unwrap();
+        let job = crate::cmd::fileio::WriteJob::unique();
+        let result = job.run(|| {
+            write_checked(
+                path.to_str().unwrap(),
+                (false, &std::cell::Cell::new(None)),
+                |_| {
+                    assert!(job.give_up(job.begun()));
+                    Ok(())
+                },
+                |file| std::io::Write::write_all(file, b"new"),
+            )
+        });
+        assert!(result.unwrap_err().get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()));
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+    }
 
     #[test]
     fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {

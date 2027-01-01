@@ -3,7 +3,9 @@
 //! On Unix, saves also flush the destination directory after the complete file is written.
 //! An error at that step reports that the file was written. A flush that does not answer within two
 //! seconds does not hold the save, which is then reported as done with the directory not known to
-//! be flushed ([`sync_parent`]).
+//! be flushed ([`sync_parent`]). The writers that check the open directory
+//! ([`write_atomic_checked`], [`write_new_checked`]) fail and write nothing when it does not open
+//! within two seconds. They wait for it without a limit where the system starts no thread to open it.
 //! [`write_new_with`] creates a file the same way without ever replacing one.
 //!
 //! Where a folder refuses the temporary file or the rename (some network shares, a file another
@@ -28,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use crate::folder_flush::{FLUSH_WAIT, flush_folder};
+#[cfg(unix)]
+use crate::folder_open::open_in_time;
 use crate::unfinished::host_hash;
 #[cfg(unix)]
 use crate::unflushed::note_without_flush;
@@ -236,7 +240,9 @@ fn create_new(path: &Path) -> io::Result<File> {
 /// holds the file is opened once, and `allowed` is asked again with the path that open folder has
 /// then, joined with the file's name. The temporary file, the replacement, a copy over the file
 /// where the folder refuses the replacement, and the folder flush all go through that open folder,
-/// and none of them looks its path up again. A folder replaced (or swapped for a link) before it is
+/// and none of them looks its path up again. A folder that does not open within two seconds fails the
+/// write with [`io::ErrorKind::TimedOut`], and nothing is written; where the system starts no thread to
+/// open it, the write waits for it without a limit. A folder replaced (or swapped for a link) before it is
 /// opened fails `allowed`. A folder replaced after it is opened does not receive the file. A link at
 /// the final name is followed once before the folder is opened, as [`write_atomic_with`] follows it,
 /// and fails the write when it leads to another file by the time the file is put in place;
@@ -265,11 +271,22 @@ pub fn write_atomic_checked_with(
     write_checked_in(path, fill, allowed, before_replace, false)
 }
 
-/// Exclusive creation with the same open-folder checks as [`write_atomic_checked`]. Existing
-/// entries, including symbolic links, are never followed or replaced.
+/// Exclusive creation with the same open-folder checks and time limit as [`write_atomic_checked`].
+/// Existing entries, including symbolic links, are never followed or replaced.
 #[cfg(unix)]
 pub fn write_new_checked(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, allowed: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
-    write_checked_in(path, fill, allowed, || Ok(()), true)
+    write_new_checked_with(path, fill, allowed, || Ok(()))
+}
+
+/// [`write_new_checked`] with the separate check `before_create`, as in [`write_new_with_check`].
+#[cfg(unix)]
+pub fn write_new_checked_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
+    before_create: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    write_checked_in(path, fill, allowed, before_create, true)
 }
 
 #[cfg(unix)]
@@ -294,7 +311,7 @@ fn write_checked_in(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", resolved.target.display())))?
         .to_os_string();
     let parent = resolved.target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let dir = open_folder(parent)?;
+    let dir = open_in_time(parent, open_folder)?;
     let real = opened_folder_path(&dir, parent)?;
     let target = real.join(stored_name(&dir, &real, &name));
     allowed(&target)?;
@@ -329,6 +346,8 @@ fn write_checked_in(
         allowed(&here.join(stored_name(&dir, &here, &name)))
             .map_err(|_| io::Error::other(format!("{}: the folder moved while the file was written", target.display())))
     };
+    // Right before a new file is created. A file that is replaced is asked about once the new one has its permissions.
+    let before_create = || if exclusive { before_replace.check() } else { Ok(()) };
     let synced = || {
         // A second handle to the same open folder: a flush that does not answer in time keeps it.
         let opened = dir.try_clone().map(File::from).and_then(|dir| Ok((dir.metadata()?, dir))).inspect_err(note_without_flush);
@@ -402,7 +421,12 @@ fn write_checked_in(
                 return Err(e);
             }
             if exclusive {
+                // A close can take long in a network folder.
                 drop(f);
+                if let Err(e) = before_create() {
+                    remove_tmp();
+                    return Err(e);
+                }
                 // Both names are relative to the validated open folder. A name taken meanwhile
                 // is reported to the caller so it can ask before replacing it.
                 #[cfg(test)]
@@ -417,9 +441,12 @@ fn write_checked_in(
                     Err(_) => (|| {
                         let from =
                             File::from(rustix::fs::openat(&dir, &tmp_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
-                        still_allowed()?;
+                        still_allowed().and_then(|()| before_create())?;
                         match rename_no_replace_at(std::os::fd::AsFd::as_fd(&dir), Path::new(&tmp_name), Path::new(&name)) {
-                            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_to_new(from, create_target().map_err(mark_name_taken)?),
+                            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                                before_create()?;
+                                copy_to_new(from, create_target().map_err(mark_name_taken)?)
+                            }
                             renamed => renamed.map_err(mark_name_taken),
                         }
                     })(),
@@ -510,10 +537,17 @@ fn write_checked_in(
                 return Err(e);
             }
             if exclusive {
-                let placed = File::open(&elsewhere).and_then(|from| match create_target() {
-                    Ok(to) => copy_to_new(from, to),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
-                    Err(_) => Err(refused.into()),
+                let placed = File::open(&elsewhere).and_then(|from| {
+                    #[cfg(test)]
+                    if let Some(hook) = AFTER_SYSTEM_TEMP_OPEN.with(|h| h.borrow_mut().take()) {
+                        hook();
+                    }
+                    before_create()?;
+                    match create_target() {
+                        Ok(to) => copy_to_new(from, to),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
+                        Err(_) => Err(refused.into()),
+                    }
                 });
                 remove();
                 return placed.and_then(|()| synced());
@@ -603,15 +637,19 @@ pub fn write_atomic_checked_with(
 /// have the same pathname-based limits as [`write_atomic_checked`].
 #[cfg(not(unix))]
 pub fn write_new_checked(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, allowed: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    write_new_checked_with(path, fill, allowed, || Ok(()))
+}
+
+/// [`write_new_checked`] with the separate check `before_create`, as in [`write_new_with_check`].
+#[cfg(not(unix))]
+pub fn write_new_checked_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
+    before_create: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     allowed(path)?;
-    write_new_linking(
-        path,
-        |f| {
-            fill(f)?;
-            allowed(path)
-        },
-        |tmp, path| std::fs::hard_link(tmp, path),
-    )
+    write_new_with_check(path, fill, || allowed(path).and_then(|()| before_create()))
 }
 
 /// The path folder `dir` has now, which `parent` named when it was opened: `parent` with its links
@@ -1117,23 +1155,36 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 /// removal is kept too, and where it can't be moved back to `path` the error says where it is.
 /// Cleanup attempts to remove the temporary file and ignores removal errors.
 pub fn write_new_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    write_new_linking(path, fill, |tmp, path| std::fs::hard_link(tmp, path))
+    write_new_with_check(path, fill, || Ok(()))
+}
+
+/// Runs the check `before_create` once the temporary file of [`write_new_with`] is flushed to the disk, just before the
+/// file is created, and again before each other way to create it: the rename where the temporary file can't be linked, and
+/// the copy where it can't be renamed either. A refusal creates nothing and removes the temporary file.
+pub fn write_new_with_check(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    before_create: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    write_new_staged(path, fill, create_new, before_create, |tmp, path| std::fs::hard_link(tmp, path))
 }
 
 /// [`write_new_with`], with `link` linking the temporary file in under `path`.
+#[cfg(test)]
 fn write_new_linking(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_new_staged(path, fill, create_new, link)
+    write_new_staged(path, fill, create_new, || Ok(()), link)
 }
 
-/// [`write_new_linking`], with `create` making the temporary file beside `path`.
+/// [`write_new_with_check`], with `create` making the temporary file beside `path` and `link` linking it in under `path`.
 fn write_new_staged(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
+    before_create: impl Fn() -> io::Result<()>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let beside = temp_path(path)?;
@@ -1152,14 +1203,15 @@ fn write_new_staged(
     let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file)).and_then(|()| match refused {
+    let unmarked = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file));
+    let placed = unmarked.and_then(|()| before_create()).and_then(|()| match refused {
         Some(refused) => match create_held(path) {
             Ok(to) => copy_to_new(&tmp, path, to),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
             Err(_) => Err(refused),
         },
         None => match link(&tmp, path) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => rename_new(&tmp, path),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => rename_new(&tmp, path, before_create),
             linked => linked.map_err(mark_name_taken),
         },
     });
@@ -1248,10 +1300,15 @@ fn not_cancelled() -> io::Result<()> {
 }
 
 /// Create `path` (never replacing anything) by renaming the file `from` to it. Where the system or the
-/// volume has no rename that keeps a file already there, the content is copied into a new file.
-fn rename_new(from: &Path, path: &Path) -> io::Result<()> {
+/// volume has no rename that keeps a file already there, the content is copied into a new file. Runs
+/// `before_create` before the rename and before the copy.
+fn rename_new(from: &Path, path: &Path, before_create: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    before_create()?;
     match rename_no_replace(from, path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_to_new(from, path, create_held(path).map_err(mark_name_taken)?),
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            before_create()?;
+            copy_to_new(from, path, create_held(path).map_err(mark_name_taken)?)
+        }
         renamed => renamed.map_err(mark_name_taken),
     }
 }
@@ -1559,6 +1616,9 @@ thread_local! {
     /// Tests: run once right before [`write_atomic_checked`] opens its target for writing.
     #[cfg(unix)]
     static BEFORE_TARGET_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: run once after opening the temporary file in the system's folder to copy it into a new file.
+    #[cfg(unix)]
+    static AFTER_SYSTEM_TEMP_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: run once right before the content is copied into a new file.
     #[cfg(unix)]
     static BEFORE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -2360,7 +2420,7 @@ mod tests {
             create_new(tmp)
         };
         let path = d.join("doc.txt");
-        write_new_staged(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::hard_link(tmp, path)).unwrap_err();
+        write_new_staged(&path, |f| f.write_all(b"new"), create, || Ok(()), |tmp, path| std::fs::hard_link(tmp, path)).unwrap_err();
         assert!(!path.exists());
         std::fs::write(&path, b"old").unwrap();
         write_atomic_stepping(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::rename(tmp, path)).unwrap_err();
@@ -3023,6 +3083,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn a_checked_create_given_up_on_while_opening_the_system_temporary_file_creates_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        use vectorcraft_doc::cancel::Cancelled;
+
+        let name = "checked-new-no-temp.txt";
+        let (d, root, _) = checked_folders("checked-new-no-temp");
+        let folder = root.join("inside");
+        if !refuse_new_files(&folder) {
+            std::fs::remove_dir_all(d).unwrap();
+            eprintln!("skipped: the folder takes new files whatever its mode (running as root)");
+            return;
+        }
+        let given_up = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mark = given_up.clone();
+        AFTER_SYSTEM_TEMP_OPEN.set(Some(Box::new(move || mark.set(true))));
+        let r = write_new_checked_with(
+            &folder.join(name),
+            |f| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))?;
+                f.write_all(b"new")
+            },
+            under(&root),
+            || if given_up.get() { Err(io::Error::other(Cancelled)) } else { Ok(()) },
+        );
+        AFTER_SYSTEM_TEMP_OPEN.set(None);
+        assert!(r.unwrap_err().get_ref().is_some_and(|e| e.is::<Cancelled>()));
+        assert!(leftovers(&folder, "").is_empty());
+        assert!(system_temp_files(name).is_empty());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     /// The other files in `d` besides `keep`.
     fn leftovers(d: &Path, keep: &str) -> Vec<String> {
         std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n != keep).collect()
@@ -3661,16 +3754,99 @@ mod tests {
         let denied = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
         let link = |tmp: &Path, path: &Path| std::fs::hard_link(tmp, path);
         let path = d.join("new-no-temp.otf");
-        write_new_staged(&path, |f| f.write_all(b"copied"), denied, link).unwrap();
+        write_new_staged(&path, |f| f.write_all(b"copied"), denied, || Ok(()), link).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"copied");
-        let r = write_new_staged(&path, |f| f.write_all(b"second"), denied, link);
+        let r = write_new_staged(&path, |f| f.write_all(b"second"), denied, || Ok(()), link);
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(&path).unwrap(), b"copied");
         let missing = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
-        let r = write_new_staged(&d.join("none.otf"), |f| f.write_all(b"none"), missing, link);
+        let r = write_new_staged(&d.join("none.otf"), |f| f.write_all(b"none"), missing, || Ok(()), link);
         assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
         assert!(!d.join("none.otf").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The check before a new file is created runs once the content is written, again before the rename where the folder
+    /// takes no hard link, and again before the copy where it has no such rename either. Each refusal creates nothing, also
+    /// in a folder that takes no temporary file.
+    #[test]
+    fn a_refusal_just_before_a_new_file_is_created_creates_nothing() {
+        type Create = fn(&Path) -> io::Result<File>;
+        type Link = fn(&Path, &Path) -> io::Result<()>;
+        let link: Link = |tmp, path| std::fs::hard_link(tmp, path);
+        let no_link: Link = |_, _| Err(io::ErrorKind::Unsupported.into());
+        let no_file: Create = |_| Err(io::ErrorKind::PermissionDenied.into());
+        let d = dir("new-refused");
+        // The number of the check that refuses.
+        let rows: [(&str, Create, Link, usize); _] = [
+            ("linked", create_new, link, 1),
+            ("renamed", create_new, no_link, 2),
+            ("copied", create_new, no_link, 3),
+            ("copied from elsewhere", no_file, link, 1),
+        ];
+        for (way, create, link, refused) in rows {
+            let (filled, checks) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+            let fill = |f: &mut File| f.write_all(b"new").map(|()| filled.set(true));
+            let check = || {
+                assert!(filled.get(), "{way}: the content is written first");
+                checks.set(checks.get() + 1);
+                if checks.get() == refused { Err(io::Error::other("too late")) } else { Ok(()) }
+            };
+            RENAME_REFUSED.set(way == "copied");
+            let r = write_new_staged(&d.join("new-refused.otf"), fill, create, check, link);
+            RENAME_REFUSED.set(false);
+            assert_eq!(r.unwrap_err().to_string(), "too late", "{way}");
+            assert_eq!(leftovers(&d, ""), [""; 0], "{way}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A new file is checked once its content is closed, just before it is created.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_checked_after_its_content_is_closed() {
+        for scoped in [false, true] {
+            let (d, root, _) = checked_folders("checked-new-closed");
+            let folder = root.join("inside");
+            let path = folder.join("doc.txt");
+            // The lock goes with the close.
+            let fill = |f: &mut File| f.lock().and_then(|()| f.write_all(b"new"));
+            let check = || {
+                let written = leftovers(&folder, "");
+                assert_eq!(written.len(), 1, "{written:?}");
+                Ok(File::open(folder.join(&written[0]))?.try_lock()?)
+            };
+            let r = if scoped { write_new_checked_with(&path, fill, under(&root), check) } else { write_new_with_check(&path, fill, check) };
+            r.unwrap_or_else(|e| panic!("scoped: {scoped}: {e}"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// A checked new file gets the same check.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_just_before_a_checked_new_file_is_created_creates_nothing() {
+        // Whether the folder takes no hard link and has no rename that replaces nothing, and the number of the check that
+        // refuses.
+        for (no_links, no_rename, refused) in [(false, false, 1), (true, false, 2), (true, true, 3)] {
+            let (d, root, _) = checked_folders("checked-new-refused");
+            let (filled, checks) = (std::cell::Cell::new(false), std::cell::Cell::new(0));
+            let fill = |f: &mut File| f.write_all(b"new").map(|()| filled.set(true));
+            let check = || {
+                assert!(filled.get(), "the content is written first");
+                checks.set(checks.get() + 1);
+                if checks.get() == refused { Err(io::Error::other("too late")) } else { Ok(()) }
+            };
+            LINK_REFUSED.set(no_links);
+            RENAME_REFUSED.set(no_rename);
+            let r = write_new_checked_with(&root.join("inside/doc.txt"), fill, under(&root), check);
+            LINK_REFUSED.set(false);
+            RENAME_REFUSED.set(false);
+            assert_eq!(r.unwrap_err().to_string(), "too late", "check {refused}");
+            assert_eq!(leftovers(&root.join("inside"), ""), [""; 0], "check {refused}");
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Another program's file that takes the name while the content is copied in stays, whether or not

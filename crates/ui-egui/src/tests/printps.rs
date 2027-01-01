@@ -57,10 +57,16 @@ fn desktop_print_refusal_keeps_an_earlier_script_print_failure() {
     assert_eq!(app.ui.status_notes, Some((DESKTOP_REFUSAL.to_string(), vec![DESKTOP_REFUSAL.to_string()])));
 }
 
+/// A print refused while a save is in progress is listed in the hover notes of the save, before its warnings.
 #[test]
 fn desktop_print_refusal_stays_with_successful_save_warnings() {
     let (mut app, release) = late_refusal_app();
-    app.services.write_shared = Some(Arc::new(|_, _| Ok(())));
+    let gate = super::background::Gate::default();
+    let held = gate.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        held.wait();
+        Ok(())
+    }));
     let print = app.run("file.print", json!({ "printer": "Engraver" })).unwrap();
     assert_eq!(print["background"], true);
     let save = app.run("file.save", json!({ "path": "/out/job.svg", "compress": true })).unwrap();
@@ -72,6 +78,7 @@ fn desktop_print_refusal_stays_with_successful_save_warnings() {
     release.send(()).unwrap();
     crate::background::wait_until(&mut app, |app| app.ui.status == DESKTOP_REFUSAL);
     assert_eq!(app.ui.status, DESKTOP_REFUSAL);
+    gate.open();
     crate::background::wait_all(&mut app);
 
     assert!(app.ui.status.starts_with("Saved /out/job.svg with "), "{}", app.ui.status);

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::recovery::{self, RecoveryStore};
 
 use crate::VectorcraftApp;
-use crate::background::{self, Writer};
+use crate::background::{self, Track, Writer};
 
 /// The shared recovery dialog always offers Discard. Never show that action for a read-only
 /// draft. Keep a distinct result type so another prompt can't answer this one.
@@ -89,7 +89,7 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         let waiting = waiting_for_fonts(app);
         // One whose save or last copy is still being written stays listed until that ends: [`write`]
         // starts no copy of it meanwhile.
-        let writable = |uid: &mut u64| !app.background.running_for(*uid);
+        let writable = |uid: &mut u64| !app.background.holds_copies_of(*uid);
         // A copy that is gone was made already: writing it again doesn't wait for the fonts, and
         // neither does an overdue one.
         let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., writable).collect();
@@ -170,7 +170,7 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     app.recovery.waited.extend(&waiting);
     // One left out before whose save or last copy is still being written gets no copy in this round
     // either: it stays listed for [`frame`].
-    app.recovery.left_out.retain(|uid| app.background.running_for(*uid));
+    app.recovery.left_out.retain(|uid| app.background.holds_copies_of(*uid));
     app.recovery.overdue = app.recovery.left_out.iter().copied().filter(|uid| overdue.contains(uid)).collect();
     app.recovery.left_out.extend(waiting);
     write(app, &store, |_| true, &overdue)
@@ -194,7 +194,7 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
     let jobs = match recovery::round_jobs(&mut app.session, store, overdue) {
         // A document whose save or last copy is still being written waits for the next round. One whose save
         // is only queued does not: a dialog or a drag can hold that save back.
-        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),
+        Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.holds_copies_of(j.uid)).collect::<Vec<_>>(),
         Err(e) => {
             failed(app, place.as_ref(), &e.to_string());
             return 0;
@@ -237,8 +237,8 @@ fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn
                 }
             }
         };
-        // Its own store, not the file writer: this only decides whether it runs on the worker.
-        if let Err(e) = background::run(app, true, label, Some(uid), work, then) {
+        // Its own store, not the file writer: this only decides whether it runs on the worker. No save waits for it.
+        if let Err(e) = background::run_on(app, Track::Recovery, true, label, Some(uid), work, then) {
             failed(app, place.as_ref(), &e);
         }
         started += 1;

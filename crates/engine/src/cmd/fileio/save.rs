@@ -1398,7 +1398,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
 
 /// The file that a write to `path`, which is not there, creates, compared without the case and the Unicode normalization of
 /// its name: a file system such as APFS takes `é` and `e` with a combining accent for one name.
-fn created_file_key(path: &str) -> std::path::PathBuf {
+pub(super) fn created_file_key(path: &str) -> std::path::PathBuf {
     use unicode_normalization::UnicodeNormalization as _;
     // Decomposed before the case is folded: a composed letter can lack an upper case that its base letter has.
     super::export_names::destination_key_by(path, |name| super::screens::fold(&name.nfd().collect::<String>()))
@@ -1824,7 +1824,7 @@ impl SaveJob {
             put?;
             self.note_written(p, unflushed, || Some(FileVersion::holding(p, bytes)));
         }
-        self.flush_images(files.iter().enumerate().filter(|(i, _)| untouched.contains(i)).map(|(_, (p, bytes))| (p.as_str(), &**bytes)));
+        self.flush_images(untouched.iter().filter_map(|&i| files.get(i)).map(|(p, bytes)| (p.as_str(), &**bytes)));
         let bytes = files.first().map_or(0, |f| f.1.len());
         let mut out = super::merge(json!({ "path": path, "bytes": bytes }), extra);
         let (main, linked) = files.split_at(enc.files.len().min(files.len()));

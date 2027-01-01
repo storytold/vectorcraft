@@ -17,12 +17,12 @@ use crate::io::save::ReplaceAsk;
 use crate::{Services, VectorcraftApp};
 
 /// The Asset Export panel's export of picture and 3D assets at once.
-const JOINT: &str = "joint";
+pub(super) const JOINT: &str = "joint";
 
 /// An app that writes real files, on the background thread when `background`, with a document of
 /// two artboards: a star, collected as a picture asset, and an extruded box, collected as a 3D
 /// asset.
-fn app(background: bool) -> VectorcraftApp {
+pub(super) fn app(background: bool) -> VectorcraftApp {
     let write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
     let services = Services {
         write: Some(Box::new(write)),
@@ -47,7 +47,7 @@ fn app(background: bool) -> VectorcraftApp {
 }
 
 /// Starts the export `id`.
-fn start(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<(), String> {
+pub(super) fn start(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<(), String> {
     match id {
         JOINT => stage_joint_assets(app, p.clone(), ("assets.export", p.clone())).and_then(|staged| {
             let asking = ReplaceAsk::new(app, "");
@@ -72,7 +72,7 @@ fn opened_with_losses(app: &mut VectorcraftApp, source: &Path) {
 }
 
 /// The files under `dir`, sorted.
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = vec![];
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();

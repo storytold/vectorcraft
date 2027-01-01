@@ -249,16 +249,16 @@ fn a_later_copy_replaces_formats_not_written_yet() {
     assert_eq!(app.ui.status, "Ready");
 }
 
-/// While the worker saves (or exports, prints, keeps a recovery copy), Copy makes and writes the
-/// formats at once: they don't wait for that work.
+/// The formats of a Copy are made and written while a save is still in progress: they do not wait for it.
 #[test]
-fn a_copy_while_the_worker_saves_writes_the_formats_at_once() {
+fn a_copys_formats_do_not_wait_for_a_save() {
     let (mut app, board, hold) = app_with_busy_worker("Saving a.vectorcraft");
     copy_elsewhere(&board, vec![(TEXT, b"Words another app copied".to_vec())]);
     copy_rect(&mut app);
+    background::wait_until(&mut app, |app| app.background.jobs.len() == 1);
     assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, TEXT]);
     assert_eq!(published(&board), made(&app));
-    assert_eq!(app.background.jobs.len(), 1, "only the save");
+    assert_eq!(app.background.jobs[0].label, "Saving a.vectorcraft", "the save is still in progress");
     drop(hold);
     background::wait_all(&mut app);
     assert_eq!(board.lock().unwrap().writes, 1);
@@ -485,32 +485,29 @@ fn run_copy_script_past_recording_limit(app: &mut VectorcraftApp) {
     assert!(!app.session.script_running(), "the script ends");
 }
 
-/// While the worker has a save to finish, a script's Copy writes its formats at once: their note
-/// does not replace the recording limit's message either.
+/// Without a background worker a script's Copy writes its formats at once: their note does not
+/// replace the recording limit's message either.
 #[test]
 fn a_copy_note_written_at_once_does_not_replace_a_scripts_recording_limit() {
-    let (mut app, board, hold) = app_with_busy_worker("Saving a.vectorcraft");
+    let (mut app, board) = app();
     vectorcraft_testkit::fixtures::place_cut_png(&mut app.session, &cut_short_png(), json!({}));
     run_copy_script_past_recording_limit(&mut app);
-    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, TEXT], "the formats are written before the save ends");
+    assert!(app.background.jobs.is_empty(), "no formats wait to be written");
+    assert_eq!(written(&board), [PRIVATE, OBJECTS, SVG, PNG, TEXT]);
     let limit = "the action already has 10,000 steps";
     assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), (limit, &None), "the Copy's note does not replace the limit");
-    drop(hold);
-    background::wait_all(&mut app);
-    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), (limit, &None), "the save's end leaves the limit");
 }
 
-/// While the worker has a save to finish, a script's Copy whose formats cannot be written says so
-/// in place of the recording limit's message.
+/// Without a background worker, a script's Copy whose formats cannot be written says so in place of
+/// the recording limit's message.
 #[test]
 fn a_copy_written_at_once_that_fails_is_reported_over_a_scripts_recording_limit() {
-    let (mut app, board, hold) = app_with_busy_worker("Saving a.vectorcraft");
+    let (mut app, board) = app();
     vectorcraft_testkit::fixtures::place_cut_png(&mut app.session, &cut_short_png(), json!({}));
     refuse_writes(&board, true);
     run_copy_script_past_recording_limit(&mut app);
+    assert!(app.background.jobs.is_empty(), "no formats wait to be written");
     assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard: "), "the failure is shown: {}", app.ui.status);
-    drop(hold);
-    background::wait_all(&mut app);
 }
 
 /// A script run in automation read roots whose Copy holds a linked image without its pixels, its

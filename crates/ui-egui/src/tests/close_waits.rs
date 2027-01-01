@@ -14,6 +14,9 @@ use super::background::{Files, Gate, app, written};
 use crate::unsaved::WaitPrompt;
 use crate::{VectorcraftApp, background, export_progress};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod unended;
+
 include!("../tests/support/tests/close_waits.rs");
 
 /// Makes the jobs in progress old enough for the prompt.

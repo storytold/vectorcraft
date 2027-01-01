@@ -13,6 +13,7 @@ use vectorcraft_doc::Node;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, OBJECTS, PASTE_ORDER, PRIVATE, PUBLIC_ORDER, SVG, TEXT};
 
+use crate::background::Track;
 use crate::sysclip::{OfferState, engine_flavour};
 use crate::{Services, VectorcraftApp, background};
 
@@ -432,24 +433,32 @@ pub fn app_with_worker() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     (app, board)
 }
 
-/// [`app_with_worker`], its worker busy with a job labeled `label` (none: another Copy's formats)
-/// until the sender is dropped.
+/// [`app_with_worker`], busy with a job labeled `label` ([`hold_worker`]) until the sender is dropped.
 pub fn app_with_busy_worker(label: &str) -> (VectorcraftApp, Arc<Mutex<Board>>, Sender<()>) {
     let (mut app, board) = app_with_worker();
     let hold = hold_worker(&mut app, label);
     (app, board, hold)
 }
 
-/// Start a job labeled `label` that holds the worker until the sender is dropped (also when the
-/// test panics). No time limit: a test slowed past one by a loaded machine would see the held
-/// work run early.
+/// Start a job labeled `label` that holds the lane of saves and exports, or without a label the one that makes the
+/// formats of a Copy, until the sender is dropped (also when the test panics). No time limit: a test slowed past one by
+/// a loaded machine would see the held work run early.
 pub fn hold_worker(app: &mut VectorcraftApp, label: &str) -> Sender<()> {
+    hold_track(app, if label.is_empty() { Track::Clipboard } else { Track::Files }, label)
+}
+
+/// [`hold_worker`] for the lane that writes the recovery copies.
+pub fn hold_recovery(app: &mut VectorcraftApp, label: &str) -> Sender<()> {
+    hold_track(app, Track::Recovery, label)
+}
+
+fn hold_track(app: &mut VectorcraftApp, track: Track, label: &str) -> Sender<()> {
     let (hold, held) = channel::<()>();
     let work = move |_: background::Writer| {
         let _ = held.recv();
         Ok(Value::Null)
     };
-    background::run(app, true, label.into(), None, work, |_, r| r).unwrap();
+    background::run_on(app, track, true, label.into(), None, work, |_, r| r).unwrap();
     hold
 }
 

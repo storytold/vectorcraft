@@ -5144,7 +5144,7 @@ fn folder_has_file(folder: &std::path::Path, id: (u64, u64)) -> Option<bool> {
 /// What the names of the file at `path` (hard links) have in common: its device and inode on Unix,
 /// its volume serial number and file index on Windows, where it is opened for them with no read or
 /// write access. None where the system gives none.
-fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+pub(super) fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
     file_identity(path).map(|(id, _)| id)
 }
 

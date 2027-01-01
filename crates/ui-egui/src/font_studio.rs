@@ -727,6 +727,9 @@ impl Studio {
                     };
                     // A file in the UFO folder that an open drawing was imported from can hold rules that the import left out.
                     if let Some(source) = imports_replaced(app, &path, &params) {
+                        if fileio::is_unended(&path) {
+                            return Err(fileio::UNENDED_WRITE.into());
+                        }
                         let mut params = params.clone();
                         params["acknowledgeLoss"] = true.into();
                         let (mut write, target) = (writing(params), path.clone());
@@ -2920,7 +2923,8 @@ mod tests {
         Ok(())
     }
 
-    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question.
+    /// A feature file inside the UFO folder that the drawing came from is replaced only after its own question. It is refused
+    /// without one while a save or export given up on can still replace it.
     #[test]
     fn a_feature_file_of_the_imported_folder_is_replaced_after_a_question() -> Result<(), String> {
         use crate::tests::picks;
@@ -2938,6 +2942,12 @@ mod tests {
             let picker = picks::scripted(&mut app);
             let mut studio = Studio { open: true, uid: Some(uid), sequence: "AV".into(), pairs: "AV -20".into(), ..Default::default() };
             app.ui.font_studio = Some(Studio { open: true, uid: Some(uid), ..Default::default() });
+            studio.perform_action(&mut app, "fea-export");
+            picker.answer_saved(&path, None);
+            crate::testing::background::with_unended_write(&path, || file_asks::poll(&mut app));
+            assert!(!crate::dialogs::confirm::asking(&app));
+            let error = app.ui.font_import_error.clone().ok_or("No error")?;
+            assert!(error.contains(vectorcraft_engine::cmd::fileio::UNENDED_WRITE), "{error}");
             studio.perform_action(&mut app, "fea-export");
             // A save of the drawing that is being written meanwhile goes on.
             let saving = (!proceed).then(|| {

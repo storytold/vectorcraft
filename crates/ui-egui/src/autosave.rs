@@ -29,6 +29,7 @@
 use std::path::{Path, PathBuf};
 
 use craft::platform::watch::FileStamp;
+use vectorcraft_engine::cmd::fileio;
 
 use crate::VectorcraftApp;
 use crate::io;
@@ -66,6 +67,11 @@ pub(crate) fn saving(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.saving.contains(&uid)
 }
 
+/// Whether the save that starts now is the timer's own.
+pub(crate) fn starts(app: &VectorcraftApp) -> bool {
+    app.autosave.starting
+}
+
 /// Document `uid`'s save compares its file again, because another version is there than the one it compared first. What
 /// would have canceled its automatic save then, if it is one, cancels it now too ([`overtaken`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,15 +106,20 @@ pub(crate) fn hand_over(app: &mut VectorcraftApp, uid: u64) {
     timer.refused.retain(|(u, _)| *u != uid);
 }
 
-/// The save of document `uid` to `path` ended, with `failed` when it wrote nothing → whether the
+/// The save of document `uid` to `path` ended, with `failure` when it wrote nothing → whether the
 /// failure is left unreported: an automatic save that was refused before, for this document and
-/// file, says nothing again, and the timer skips the document until a save the user asks for.
-pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed: bool) -> bool {
+/// file, says nothing again, and the timer skips the document until a save the user asks for. A file
+/// that a canceled save or export can still replace refuses the automatic save only until that write
+/// ends ([`fileio::UNENDED_WRITE`]): the status bar alone says so, and the next round tries again.
+pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failure: Option<&str>) -> bool {
     let timer = &mut app.autosave;
     let automatic = timer.saving.contains(&uid);
     timer.saving.retain(|u| *u != uid);
-    if !automatic || !failed {
-        return false;
+    let Some(reason) = failure.filter(|_| automatic) else { return false };
+    if reason.contains(fileio::UNENDED_WRITE) {
+        let title = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.title()).unwrap_or_default();
+        show_failure(app, &title, reason);
+        return true;
     }
     let refused = (uid, path.to_string());
     if timer.refused.contains(&refused) {
@@ -116,6 +127,13 @@ pub(crate) fn save_ended(app: &mut VectorcraftApp, uid: u64, path: &str, failed:
     }
     timer.refused.push(refused);
     false
+}
+
+/// Says in the status bar why the document `title` was not saved automatically.
+fn show_failure(app: &mut VectorcraftApp, title: &str, reason: &str) {
+    let line = crate::i18n::fmt("Couldn't save {title} automatically: {error}", &[("title", title), ("error", reason)]);
+    log::warn!("vectorcraft: {line}");
+    app.status(line);
 }
 
 /// A save of document `uid` wrote the file at `path`: when its automatic save to that file was
@@ -349,9 +367,7 @@ pub(crate) fn save_front(app: &mut VectorcraftApp) -> bool {
         }
         Err(e) => {
             app.autosave.saving.retain(|u| *u != uid);
-            let line = crate::i18n::fmt("Couldn't save {title} automatically: {error}", &[("title", &title), ("error", &e)]);
-            log::warn!("vectorcraft: {line}");
-            app.status(line);
+            show_failure(app, &title, &e);
             false
         }
     }
