@@ -218,7 +218,7 @@ fn last_word(head: &[u8]) -> &[u8] {
 }
 
 /// The statement, or the arm of a `match`, that holds `at` in the block whose code starts at `from`.
-fn statement(m: &[u8], from: usize, at: usize) -> Span {
+pub(super) fn statement(m: &[u8], from: usize, at: usize) -> Span {
     let is_let = |start: usize| is_word(m, first_word(m, start), "let");
     let (mut start, mut next) = (from, from);
     while next < at {
@@ -273,7 +273,7 @@ fn ends_with_block(m: &[u8], start: usize, open: usize, close: usize) -> bool {
 }
 
 /// Where the statement at `start` begins, after its attributes and its label.
-fn first_word(m: &[u8], start: usize) -> usize {
+pub(super) fn first_word(m: &[u8], start: usize) -> usize {
     let mut at = skip_ws(m, start);
     while m.get(at) == Some(&b'#') {
         let Some(close) = matching(m, skip_ws(m, at + 1)) else { return at };

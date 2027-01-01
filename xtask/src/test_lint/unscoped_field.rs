@@ -1,0 +1,495 @@
+//! The `unscoped-field` rule: a field that records an undo step for each value that is typed in it.
+//!
+//! A number field gives a value for each digit, each step of a drag and each repeat of an arrow key.
+//! `if let Some(v) = field.show(ui).edit.events.landed() { run(app, "stroke.set", json!({ "width": v })) }`
+//! runs the command for each of them, so typing `125` records three undo steps. The functions of `edits.rs`
+//! that apply an edit as a gesture ([`gestures`]) record one.
+//!
+//! The rule reads the code of the desktop app that ships, without its dialogs, which change a copy of the
+//! settings until OK. It follows each value that `landed()` or `value()` reads from an edit through the
+//! locals, the functions and the closures of the file. It reports the read when the value, or a condition on
+//! it, leads to a call that gets the ID of a command and whose name begins with `run`, `execute` or `invoke`.
+//! It leaves out:
+//!
+//! - controls that give one value for each click ([`PICKS`]), also when a local holds one;
+//! - code that looks for the end of the edit ([`ENDS`]);
+//! - commands that set a preference or an option of a tool ([`OPTIONS`]), which record no undo step.
+//!
+//! It does not find a field that is bound to a local (`Bind::bound`), code that goes through the events itself
+//! or gets the edit as a parameter, a value that goes on through a name in an arm of a `match` or that is kept
+//! in a field of a struct or in a list, a command that a method or another file runs, or an ID that is not
+//! written in its call.
+
+use std::collections::{HashSet, VecDeque};
+
+use super::command_params::literal;
+use super::double_borrow::{first_word, statement};
+use super::flow::{
+    Callable, Source, Span, arguments, binding, block_expression, callables, called, calls_of, closure_body, is_declared, locals, name_before,
+    plain_let, receiver,
+};
+use super::loops::{is_word, shipped};
+use super::thread_spawn::ends_with_word;
+use super::unknown_command::is_id;
+use super::untargeted_field::{gestures, in_panel};
+use super::{
+    File, Hit, Rule, block_after, calls_at, enclosing_open, is_assignment, is_ident, let_pattern_end, matching, name_at, pattern_names, skip_ws,
+    words,
+};
+
+/// The methods that read a value of an edit.
+const READS: [&str; 2] = ["landed", "value"];
+
+/// The controls that give one value for each click. `Select` is not one: the arrow keys and the wheel go through its entries.
+const PICKS: [&str; 8] = ["Checkbox", "RadioGroup", "ReferencePoint", "Segmented", "Swatch", "Switch", "ToggleButton", "link_toggle"];
+
+/// The names of what tells where an edit ends.
+const ENDS: [&str; 4] = ["Commit", "committed", "ended", "phase"];
+
+/// The first word in the name of a function that runs a command.
+const RUNS: [&str; 3] = ["execute", "invoke", "run"];
+
+/// The start of the IDs of the commands that set a preference or an option of a tool.
+const OPTIONS: [&str; 3] = ["magicWand.", "prefs.", "tool."];
+
+/// A call: where its name starts, the name, and whether it is a method.
+type Call = (usize, String, bool);
+
+pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
+    if !in_panel(file.path) {
+        return vec![];
+    }
+    let Some(m) = shipped(file, module_cfgs) else { return vec![] };
+    let mut reads = calls_at(&m, 0, m.len());
+    reads.retain(|(_, name, method)| *method && READS.contains(&name.as_str()));
+    if reads.is_empty() {
+        return vec![];
+    }
+    let code = Code { file, all: callables(&m), m };
+    let mut hits = vec![];
+    for (at, name, _) in reads {
+        let value = (at, at + name.len());
+        let Some(place) = code.place(value).filter(|_| code.is_read(at, &name)) else { continue };
+        let start = first_word(&code.m, place.statement.0);
+        if code.is_pick((start, at)) {
+            continue;
+        }
+        let Some(id) = code.command_with(value) else { continue };
+        let note = format!("each value that is typed here runs `{id}` and records an undo step");
+        let mut hit = file.hit(at, Rule::UnscopedField, "", note);
+        hit.first = file.lines.of(start);
+        hits.push(hit);
+    }
+    hits
+}
+
+/// The code of a file that ships, with its functions and its named closures.
+struct Code<'a> {
+    file: &'a File<'a>,
+    m: Vec<u8>,
+    all: Vec<Callable>,
+}
+
+/// Where an expression is.
+struct Place {
+    /// The bracket around the statement.
+    open: usize,
+    /// The statement, the arm of a `match`, or the assignment that is the body of a closure.
+    statement: Span,
+    /// The expression with the brackets around it in the statement.
+    outer: Span,
+    /// The calls that have the expression in their arguments.
+    calls: Vec<Call>,
+}
+
+/// What a value leads to.
+enum Next {
+    /// The ID of the command that it runs.
+    Command(String),
+    /// The places where it goes on.
+    Values(Vec<Span>),
+}
+
+impl Code<'_> {
+    /// Whether the method `name` at `at` reads a value of an edit.
+    fn is_read(&self, at: usize, name: &str) -> bool {
+        name == "landed" || self.is_edit(receiver(&self.m, at).1)
+    }
+
+    /// Whether the expression that ends at `end` is an edit or its events: `field.show(ui)`, `out.edit`,
+    /// `edit.events`, or a local that holds one.
+    fn is_edit(&self, mut end: usize) -> bool {
+        let m = &self.m;
+        let mut seen = HashSet::new();
+        while seen.insert(end) {
+            let head = m[..end].trim_ascii_end();
+            if head.ends_with(b")") {
+                return enclosing_open(m, head.len() - 1).is_some_and(|open| is_member(m[..open].trim_ascii_end(), "show"));
+            }
+            if ends_with_word(head, "events") || is_member(head, "edit") {
+                return true;
+            }
+            let Some(start) = name_before(head) else { return false };
+            let before = m[..start].trim_ascii_end();
+            if before.ends_with(b".") || before.ends_with(b"::") {
+                return false;
+            }
+            let name = String::from_utf8_lossy(&head[start..]);
+            let Some((_, Some(Source::Let((_, to))))) = binding(m, &self.all, &name, start) else { return false };
+            end = to;
+        }
+        false
+    }
+
+    /// Whether the code names a control that gives one value for each click, also through the locals in it.
+    fn is_pick(&self, code: Span) -> bool {
+        let m = &self.m;
+        let mut seen = HashSet::from([code]);
+        let mut spans = vec![code];
+        while let Some((from, to)) = spans.pop() {
+            if PICKS.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty()) {
+                return true;
+            }
+            for (at, name) in locals(m, (from, to)) {
+                // The value of its `let`, also when the local is set again: `button = button.icon(icon)`.
+                let bound = binding(m, &self.all, &name, at).map(|(own, _)| own).filter(|&own| is_word(m, own, b"let"));
+                if let Some((_, value)) = bound.and_then(|own| plain_let(m, own))
+                    && seen.insert(value)
+                {
+                    spans.push(value);
+                }
+            }
+        }
+        false
+    }
+
+    /// The ID of the command that runs with the value, or because of it.
+    fn command_with(&self, value: Span) -> Option<String> {
+        let mut seen = HashSet::from([value]);
+        let mut values = VecDeque::from([value]);
+        while let Some(value) = values.pop_front() {
+            match self.next(value) {
+                Next::Command(id) => return Some(id),
+                Next::Values(next) => values.extend(next.into_iter().filter(|value| seen.insert(*value))),
+            }
+        }
+        None
+    }
+
+    /// Where the value is. `None` outside a block.
+    fn place(&self, value: Span) -> Option<Place> {
+        let m = &self.m;
+        let (mut outer, mut calls) = (value, vec![]);
+        loop {
+            let open = enclosing_open(m, outer.0)?;
+            let head = m[..open].trim_ascii_end();
+            // Braces after a `(`, a `[`, a `,` or a `:` are part of an expression: `json!({ "width": v })`.
+            if m[open] == b'{' && !matches!(head.last(), Some(b'(' | b'[' | b',' | b':')) {
+                return Some(Place { open, statement: statement(m, open + 1, outer.0), outer, calls });
+            }
+            if let Some(start) = name_before(head).filter(|_| m[open] == b'(') {
+                let argument = arguments(m, start).into_iter().find(|(from, to)| (*from..*to).contains(&outer.0));
+                let body = argument.and_then(|argument| Some((closure_body(m, argument)?, argument.1)));
+                // `|ui| width = field.show(ui).value()`
+                if let Some(statement) = body.filter(|(from, _)| assigned(m, *from).is_some()) {
+                    return Some(Place { open, statement, outer, calls });
+                }
+                let before = m[..start].trim_ascii_end();
+                let method = before.ends_with(b".") && !before.ends_with(b"..");
+                calls.push((start, String::from_utf8_lossy(&head[start..]).into_owned(), method));
+            }
+            outer = (open, matching(m, open)? + 1);
+        }
+    }
+
+    /// The command that runs in the statement of the value or in the block of a condition on it, or else where the
+    /// value goes on.
+    fn next(&self, value: Span) -> Next {
+        let m = &self.m;
+        let Some(Place { open, statement: (start, end), outer, calls }) = self.place(value) else { return Next::Values(vec![]) };
+        if self.waits(value.0) || calls.iter().any(|(_, name, _)| gestures().contains(name)) {
+            return Next::Values(vec![]);
+        }
+        let first = first_word(m, start);
+        let last = |word: &str| self.own_words(word, (first, outer.0), open).pop();
+        let condition = ["for", "if", "match", "while"].into_iter().filter_map(last).max();
+        let body = condition.and_then(|_| block_after(m, outer.1));
+        let close = matching(m, open).unwrap_or(m.len());
+        // `let Some(v) = … else { return };`: the code after it runs only with a value.
+        let refuses = || is_word(m, first, b"let") && !self.own_words("else", (outer.1, end), open).is_empty();
+        let to = match body {
+            Some((_, close)) => close,
+            None if refuses() => close,
+            None => end,
+        };
+        if !self.looks_at_end((first, to)) {
+            let calls = calls.into_iter().chain(self.calls_in((value.1, to))).collect();
+            if let Some(id) = self.command_of(calls) {
+                return Next::Command(id);
+            }
+        }
+        let Some(own) = last("let") else { return Next::Values(self.passed_on(open, (start, end))) };
+        let pattern = own + "let".len();
+        let names: Vec<String> = pattern_names(&String::from_utf8_lossy(&m[pattern..let_pattern_end(m, pattern)])).collect();
+        // The names of an `if let` are for its block.
+        let inside = body.filter(|_| condition < Some(own));
+        Next::Values(self.uses(&names, own, inside.unwrap_or((end, close))))
+    }
+
+    /// Where the word is in the span, outside the brackets that open in the one at `open`.
+    fn own_words(&self, word: &str, (from, to): Span, open: usize) -> Vec<usize> {
+        words(&self.m, word.as_bytes(), from, to).into_iter().filter(|&at| enclosing_open(&self.m, at) == Some(open)).collect()
+    }
+
+    /// Where the value of a statement goes on: in the local that the statement sets, or after the function, the
+    /// closure, the `if` or the `match` that gives it, when the statement is the last one or an arm.
+    fn passed_on(&self, open: usize, (start, end): Span) -> Vec<Span> {
+        let m = &self.m;
+        let first = first_word(m, start);
+        if let Some(name) = assigned(m, first) {
+            let around = self.all.iter().filter(|c| c.scope.is_none() && c.body.0 < first && first < c.body.1).map(|c| c.body.1).max();
+            let Some((own, close)) = binding(m, &self.all, &name, first).map(|(own, _)| own).zip(around) else { return vec![] };
+            return self.uses(&[name], own, (end, close));
+        }
+        if !m[..start].ends_with(b"=>") && matching(m, open) != Some(skip_ws(m, end)) {
+            return vec![];
+        }
+        let Some(own) = self.all.iter().position(|c| c.scope.is_none() && c.body.0 == open) else {
+            return block_expression(m, open).into_iter().collect();
+        };
+        // The calls in tests, which `m` leaves blank, do not count.
+        let calls = calls_of(self.file, &self.all, own).into_iter().filter(|(at, _)| is_ident(m[*at]));
+        calls.map(|(at, _)| (at, name_at(m, at).1)).collect()
+    }
+
+    /// Where the span uses the names that the binding at `own` gives.
+    fn uses(&self, names: &[String], own: usize, span: Span) -> Vec<Span> {
+        let m = &self.m;
+        // A name in the pattern of a `let` or in front of a `=` gets another value there.
+        let lets = words(m, b"let", span.0, span.1);
+        let patterns: Vec<Span> = lets.into_iter().map(|at| (at, let_pattern_end(m, at + "let".len()))).collect();
+        let is_set = |at: usize| patterns.iter().any(|(from, to)| (*from..*to).contains(&at)) || assigned(m, at).is_some();
+        let calls = calls_at(m, span.0, span.1).into_iter().filter(|(_, _, method)| !method).map(|(at, name, _)| (at, name));
+        let named = locals(m, span).into_iter().chain(calls).filter(|(at, name)| names.contains(name) && !is_set(*at));
+        let own_names = named.filter(|(at, name)| binding(m, &self.all, name, *at).is_some_and(|(from, _)| from == own));
+        own_names.map(|(at, name)| (at, at + name.len())).collect()
+    }
+
+    /// Whether the code at `at` is in a block whose head looks for the end of the edit.
+    fn waits(&self, at: usize) -> bool {
+        let m = &self.m;
+        let in_function = |open: &usize| !self.all.iter().any(|c| c.scope.is_none() && c.body.0 == *open);
+        let mut around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(in_function);
+        around.any(|open| {
+            let from = enclosing_open(m, open).map_or(0, |outer| outer + 1);
+            m[open] == b'{' && self.looks_at_end((statement(m, from, open).0, open))
+        })
+    }
+
+    /// Whether the code names something that tells where an edit ends.
+    fn looks_at_end(&self, (from, to): Span) -> bool {
+        ENDS.iter().any(|name| !words(&self.m, name.as_bytes(), from, to).is_empty())
+    }
+
+    /// The calls in the span, without the ones in the arguments of a function that applies an edit as a gesture.
+    fn calls_in(&self, (from, to): Span) -> Vec<Call> {
+        let m = &self.m;
+        let mut calls = calls_at(m, from, to);
+        let applied: Vec<Span> = calls.iter().filter(|(_, name, _)| gestures().contains(name)).flat_map(|(at, ..)| arguments(m, *at)).collect();
+        calls.retain(|(at, name, _)| !name.ends_with('!') && !is_declared(m, *at) && !applied.iter().any(|(from, to)| (*from..*to).contains(at)));
+        calls
+    }
+
+    /// The ID of the first command that the calls run, also through the functions and the closures of the file.
+    fn command_of(&self, calls: Vec<Call>) -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut calls = VecDeque::from(calls);
+        while let Some((at, name, method)) = calls.pop_front() {
+            let id = self.command(at, &name);
+            if id.is_some() {
+                return id;
+            }
+            if method {
+                continue;
+            }
+            for own in called(self.file, &self.all, &name, at) {
+                let body = self.all[own].body;
+                if seen.insert(own) && !self.looks_at_end(body) {
+                    calls.extend(self.calls_in(body));
+                }
+            }
+        }
+        None
+    }
+
+    /// The ID of the command that the call of `name` at `at` runs.
+    fn command(&self, at: usize, name: &str) -> Option<String> {
+        if !RUNS.contains(&name.split('_').next().unwrap_or_default()) {
+            return None;
+        }
+        // The app or the session can come before the ID.
+        let first = arguments(&self.m, at).into_iter().take(3);
+        let mut ids = first.filter_map(|argument| literal(self.file.src, &self.m, argument)).filter(|text| is_id(text));
+        ids.find(|id| !OPTIONS.iter().any(|start| id.starts_with(start)))
+    }
+}
+
+/// Whether the code ends with the field or the method `name`.
+fn is_member(code: &[u8], name: &str) -> bool {
+    code.strip_suffix(name.as_bytes()).is_some_and(|before| before.trim_ascii_end().ends_with(b"."))
+}
+
+/// The local that gets a value in the assignment at `at`: `width` in `width = Some(v)`.
+fn assigned(m: &[u8], at: usize) -> Option<String> {
+    let (start, end) = name_at(m, at);
+    (end > start && is_assignment(m, skip_ws(m, end))).then(|| String::from_utf8_lossy(&m[start..end]).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, counts_unchanged, finish, lint_file};
+    use super::Hit;
+
+    const PANEL: &str = "crates/ui-egui/src/panels/fold.rs";
+
+    fn hits_in(path: &str, src: &str) -> Vec<Hit> {
+        lint_file(path, src, &Ctx::default()).into_iter().filter(|h| h.rule.id() == "unscoped-field").collect()
+    }
+
+    /// A panel with the code, in which `field` is a number field and `RUN` runs a command with `v`.
+    fn panel(code: &str) -> String {
+        let code = code.replace("RUN", "run(app, \"stroke.set\", json!({ \"width\": v }))");
+        format!("fn show(app: &mut App, ui: &mut Ui) {{\n    let field = NumberField::new(tl!(\"Width\"), Bind::given(Some(w)));\n    {code}\n}}\n")
+    }
+
+    /// Asserts that the one read of a value in the code is reported.
+    fn assert_reported(code: &str) {
+        let src = panel(code);
+        let reads: Vec<usize> =
+            (1..).zip(src.lines()).filter(|(_, line)| line.contains("landed()") || line.contains("value()")).map(|(n, _)| n).collect();
+        assert_eq!(reads.len(), 1, "{code}");
+        assert_eq!(hits_in(PANEL, &src).iter().map(|hit| hit.line).collect::<Vec<_>>(), reads, "{code}");
+    }
+
+    #[test]
+    fn a_command_that_runs_for_each_value_is_reported() {
+        for code in [
+            "if let Some(v) = field.show(ui).edit.events.landed() { RUN; }",
+            "if let Some(v) = field.show(ui).edit.value() { RUN; }",
+            "if let Some(v) = field.show(ui).value().copied().flatten() { RUN; }",
+            "if wide && let Some(v) = field.show(ui).value() { RUN; }",
+            "if field.show(ui).value().is_some() { RUN; }",
+            "for v in field.show(ui).value() { RUN; }",
+            "match field.show(ui).value() { Some(v) => RUN, None => {} }",
+            "field.show(ui).value().map(|v| RUN);",
+            "app.run(\"stroke.set\", json!({ \"width\": field.show(ui).value() })).ok();",
+            "if let Some(v) = field.show(ui).value() { crate::menus::invoke(app, \"stroke.set\", json!({ \"width\": v })); }",
+            "if let Some(v) = field.show(ui).value() { app.session.execute(\"stroke.set\", &json!({ \"width\": v })).ok(); }",
+            // The arrow keys and the wheel go through the entries of a menu.
+            "if let Some(v) = Select::new(tl!(\"Cap\"), Bind::given(cap), &caps).show(ui).events.landed() { RUN; }",
+            "labeled(ui, tl!(\"Width\"), |ui| { if let Some(v) = field.show(ui).value() { RUN; } });",
+        ] {
+            assert_reported(code);
+        }
+    }
+
+    #[test]
+    fn a_value_is_followed_through_locals() {
+        for code in [
+            "let Some(v) = field.show(ui).value() else { return };\n    RUN;",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { RUN; }",
+            "let out = field.show(ui);\n    let edit = out;\n    if let Some(v) = edit.value() { RUN; }",
+            "let landed = field.show(ui).edit.events.landed().copied();\n    if let Some(v) = landed { RUN; }",
+            "let v = match field.show(ui).value() { Some(v) => *v, None => return };\n    RUN;",
+            "let v = if wide { field.show(ui).value() } else { None };\n    if v.is_some() { RUN; }",
+            "let v = match kind { Kind::Width => field.show(ui).value(), Kind::Gap => None };\n    if v.is_some() { RUN; }",
+            "let mut wanted = None;\n    if let Some(v) = field.show(ui).value() { wanted = Some(v); }\n    if let Some(v) = wanted { RUN; }",
+            "let mut wanted = None;\n    row(ui, |ui, _| { wanted = field.show(ui).value(); });\n    if let Some(v) = wanted { RUN; }",
+            "let mut wanted = None;\n    row(ui, |ui, _| wanted = field.show(ui).value());\n    if let Some(v) = wanted { RUN; }",
+            "let wanted = row(ui, |ui, _| field.show(ui).value());\n    if let Some(v) = wanted { RUN; }",
+            "let wanted = row(ui, |ui, _| {\n        ui.space();\n        field.show(ui).value()\n    });\n    if let Some(v) = wanted { RUN; }",
+        ] {
+            assert_reported(code);
+        }
+    }
+
+    #[test]
+    fn a_value_is_followed_through_the_functions_and_closures_of_the_file() {
+        for code in [
+            "let read = |ui: &mut Ui| field.show(ui).value();\n    if let Some(v) = read(ui) { RUN; }",
+            "let set = |app: &mut App, v: f64| RUN;\n    if let Some(v) = field.show(ui).value() { set(app, v); }",
+            "if let Some(v) = field.show(ui).value() { set(app, v); }\n}\n\nfn set(app: &mut App, v: f64) {\n    send(app, v);\n}\n\n\
+             fn send(app: &mut App, v: f64) {\n    RUN;",
+            "if let Some(v) = gap(ui) { RUN; }\n}\n\nfn gap(ui: &mut Ui) -> Option<f64> {\n    \
+             NumberField::new(tl!(\"Gap\"), Bind::given(None)).show(ui).value()",
+            "set(app, field.show(ui).value());\n}\n\nfn set(app: &mut App, v: Option<f64>) {\n    if v.is_some() { RUN; }",
+        ] {
+            assert_reported(code);
+        }
+    }
+
+    #[test]
+    fn an_edit_with_one_undo_step_is_not_reported() {
+        for code in [
+            // The edit is applied as a gesture.
+            "let edit = field.show(ui).edit;\n    if edit.value().is_some() { apply_scoped_number(app, &edit.events, |app, v| RUN); }",
+            // One value for each click.
+            "if let Some(v) = Checkbox::new(Bind::given(on)).show(ui).value() { RUN; }",
+            "let link = link_toggle(tl!(\"Link\"), Bind::given(on));\n    let out = link.show(ui);\n    if let Some(v) = out.value() { RUN; }",
+            "let mut link = ToggleButton::new(tl!(\"Link\"), Bind::given(on));\n    link = link.tooltip(tip);\n    \
+             if let Some(v) = link.show(ui).value() { RUN; }",
+            // The command runs at the end of the edit.
+            "let edit = field.show(ui).edit;\n    if edit.events.committed().is_some() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit;\n    if edit.events.ended().is_some() {\n        if let Some(v) = edit.value() { RUN; }\n    }",
+            "let edit = field.show(ui).edit;\n    let Some(v) = edit.value() else { return };\n    if edit.events.committed().is_some() { RUN; }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, edit.events.committed().is_some()); }\n}\n\n\
+             fn set(app: &mut App, v: f64, done: bool) {\n    if done { RUN; }",
+            // These commands record no undo step.
+            "if let Some(v) = field.show(ui).value() { run(app, \"tool.setOption\", json!({ \"gap\": v })); }",
+            "if let Some(v) = field.show(ui).value() { run(app, \"prefs.set\", json!({ \"value\": v })); }",
+            "if let Some(v) = field.show(ui).value() { run(app, \"magicWand.set\", json!({ \"tolerance\": v })); }",
+        ] {
+            assert_eq!(hits_in(PANEL, &panel(code)), [], "{code}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_runs_without_the_value_is_not_reported() {
+        for code in [
+            "if let Some(v) = field.show(ui).value() { app.ui.width = v; }\n    RUN;",
+            // The name gets another value.
+            "let v = field.show(ui).value();\n    app.ui.width = v;\n    let v = 1.0;\n    RUN;",
+            "let mut done = field.show(ui).value().is_some();\n    app.ui.done = done;\n    done = run(app, \"stroke.set\", json!({}));",
+            "let wide = match kind { Kind::Width => field.show(ui).value(), Kind::Gap => { RUN; None } };\n    app.ui.width = wide;",
+            "let wide = field.show(ui).value().map_or(0.0, |v| if v > 1.0 { v } else { 1.0 });\n    app.ui.width = wide;\n    RUN;",
+            // No edit gives this value.
+            "if let Some(v) = cell.value() { RUN; }",
+        ] {
+            assert_eq!(hits_in(PANEL, &panel(code)), [], "{code}");
+        }
+    }
+
+    #[test]
+    fn dialogs_other_crates_and_tests_are_not_read() {
+        let src = panel("if let Some(v) = field.show(ui).value() { RUN; }");
+        assert_eq!(hits_in(PANEL, &src).len(), 1);
+        for path in ["crates/ui-egui/src/dialogs/fold.rs", "crates/ui-egui/src/prefs_dialog/rows.rs", "crates/ui-dialogs/src/fold.rs"] {
+            assert_eq!(hits_in(path, &src), [], "{path}");
+        }
+        assert_eq!(hits_in(PANEL, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
+    }
+
+    #[test]
+    fn the_hit_names_the_command_and_takes_a_reason() {
+        // The value is read in the second line of its statement.
+        let src = panel("if let (Some(v), Some(style)) =\n        (field.show(ui).value(), style) { RUN; }");
+        let hits = hits_in(PANEL, &src);
+        assert_eq!(hits.iter().map(|hit| (hit.first, hit.line)).collect::<Vec<_>>(), [(3, 4)]);
+        assert!(counts_unchanged(&hits[0]), "a function on another line can lose its gesture");
+        let failed = finish(&hits, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("unscoped-field") && failed.contains("`stroke.set`") && failed.contains("apply_scoped_number"), "{failed}");
+        let allowed = src.replace("    if let", "    // test-lint: allow unscoped-field it records no step\n    if let");
+        assert_ne!(src, allowed);
+        assert_eq!(hits_in(PANEL, &allowed), []);
+    }
+}

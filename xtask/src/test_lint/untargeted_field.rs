@@ -6,32 +6,51 @@
 //! value to that object. With `.edit_target(selection_target(app))` the field drops the value.
 //!
 //! The rule reads the code of the desktop app that ships, without its dialogs, which keep the selection
-//! while they are open. In a file that applies edits as gestures ([`GESTURES`]), as the panels do for a
+//! while they are open. In a file that applies edits as gestures ([`gestures`]), as the panels do for a
 //! value of the document, it reports each `NumberField` made with `Bind::given`, and each `size_field`,
 //! in a function that names no `edit_target`. A function that returns the field is left out, since its
 //! caller can set the target. The rule does not read a file that only sets options of a tool or a panel,
 //! and it does not find a field without a target in a function that gives one to another field.
 
+use std::sync::OnceLock;
+
 use super::flow::{arguments, path_start};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, item_at, matching, norm, words};
+use super::{File, Hit, Rule, calls_at, contains, item_at, mask, matching, norm, words};
 
-/// The functions of `edits.rs` that apply the edits of a field to the document.
-const GESTURES: [&str; 4] = ["apply_edits", "apply_event", "apply_number", "apply_number_event"];
+/// The file with the functions that apply the edits of a field to the document.
+const EDITS: &str = include_str!("../../../crates/ui-egui/src/edits.rs");
 
 /// The desktop app's code, and the folders and files in it that hold dialogs.
 const APP: &str = "crates/ui-egui/src/";
 const DIALOGS: [&str; 3] = ["dialogs/", "dialogs.rs", "prefs_dialog"];
 
+/// The functions of `edits.rs` that apply the edits of a field to the document, each as one undo step.
+pub(super) fn gestures() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| names_in(EDITS))
+}
+
+/// The names of the functions in `src` that begin with `apply_`.
+fn names_in(src: &str) -> Vec<String> {
+    let m = mask(src);
+    let functions = words(&m, b"fn", 0, m.len()).into_iter().filter_map(|at| item_at(&m, at));
+    functions.map(|(name, ..)| String::from_utf8_lossy(name).into_owned()).filter(|name| name.starts_with("apply_")).collect()
+}
+
+/// Whether the file holds code of the desktop app outside its dialogs.
+pub(super) fn in_panel(path: &str) -> bool {
+    path.strip_prefix(APP).is_some_and(|place| !DIALOGS.iter().any(|dialog| place.starts_with(dialog)))
+}
+
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
-    let Some(place) = file.path.strip_prefix(APP) else { return vec![] };
-    if DIALOGS.iter().any(|dialog| place.starts_with(dialog)) || !GESTURES.iter().any(|name| contains(&file.m, name.as_bytes())) {
+    if !in_panel(file.path) || !gestures().iter().any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
     let calls = calls_at(m, 0, m.len());
-    if !calls.iter().any(|(_, name, method)| !method && GESTURES.contains(&name.as_str())) {
+    if !calls.iter().any(|(_, name, method)| !method && gestures().contains(name)) {
         return vec![];
     }
     let functions: Vec<_> =
@@ -87,7 +106,7 @@ fn returns_field(m: &[u8], start: usize, open: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, counts_unchanged, finish, lint_file, parse_diff, touches};
-    use super::Hit;
+    use super::{Hit, names_in};
 
     const PANEL: &str = "crates/ui-egui/src/panels/fold.rs";
 
@@ -120,6 +139,17 @@ mod tests {
         // Another function's target is not this field's.
         let other = format!("{}fn other(ui: &mut Ui) {{\n    field.edit_target(1).show(ui);\n}}\n", panel(LENGTH));
         assert_eq!(hits_in(PANEL, &other).len(), 1);
+    }
+
+    #[test]
+    fn each_function_that_applies_an_edit_is_a_gesture() {
+        for gesture in ["apply_edits", "apply_event", "apply_number", "apply_number_event", "apply_scoped_number"] {
+            let src = panel(LENGTH).replace("apply_edits(", &format!("{gesture}("));
+            assert_eq!(hits_in(PANEL, &src).iter().map(|hit| hit.line).collect::<Vec<_>>(), [3], "{gesture}");
+        }
+        let src = "pub(crate) fn apply_edits<V: Clone>(\n    edit: &Edit<V>,\n    mut apply: impl FnMut(V),\n) {\n    apply_all(edit);\n}\n\n\
+                   fn applied() {}\n\n// fn apply_old() {}\nfn apply_angle(v: f64) {}\n";
+        assert_eq!(names_in(src), ["apply_edits", "apply_angle"]);
     }
 
     #[test]
