@@ -4611,8 +4611,8 @@ impl Drop for CopiedWhole {
 
 /// The objects in the keys of `blend` that its steps copy whole from the nearer key: those that don't pair with
 /// the object at their place in the next key, by their members, their path or their placement. Paths and plain
-/// groups are left out: beside an object that stays one, they are copied whole too. So are groups that pair by
-/// their members with those of the key on the other side. Instances of two symbols are here although they pair by
+/// groups are left out: beside an object that stays one, they are copied whole too. So are objects that
+/// pair with the one in the key on the other side. Instances of two symbols are here although they pair by
 /// their placement: their art has nothing to pair, so its steps go by its bounds.
 fn copied_whole(blend: &Node) -> HashSet<NodeId> {
     /// Does `a` blend with `b` as objects of one kind?
@@ -4636,7 +4636,9 @@ fn copied_whole(blend: &Node) -> HashSet<NodeId> {
                     add(x, y, out, paired);
                 }
             }
-        } else if !alike(a, b) {
+        } else if alike(a, b) {
+            paired.extend([a.id, b.id]);
+        } else {
             let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             let plain = |n: &Node| path(n) || (matches!(n.kind, NodeKind::Group { clip: false, .. }) && !n.is_compound_shape());
             // A path and a group that are too heavy to pair member by member can pair once they are baked.
@@ -4656,9 +4658,27 @@ fn copied_whole(blend: &Node) -> HashSet<NodeId> {
 /// all have the id 0: [`copied_whole`] tells them apart by their ids.
 #[inline(never)]
 fn with_own_ids(d: &mut Document, n: &Node) -> Option<Box<Node>> {
+    /// Gives the objects in `n` without an id one. A Transform effect with Random on takes its values by the id,
+    /// so it gets those that the object draws with now first.
+    fn give(d: &mut Document, n: &mut Node) {
+        n.remap_blend_child_ids(|n| {
+            for c in n.children_mut().into_iter().flatten() {
+                let c = Arc::make_mut(c);
+                if c.id == NodeId(0) {
+                    vectorcraft_doc::random_transform::settle_own(c);
+                    d.set_fresh_id(c);
+                }
+                give(d, c);
+            }
+        });
+    }
     let mut nameless = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| nameless |= c.id == NodeId(0));
-    nameless.then(|| Box::new(d.reid_drawn_with_connectors(n.clone(), n.id)))
+    n.walk(&mut |c| nameless |= c.id == NodeId(0));
+    nameless.then(|| {
+        let mut own = Box::new(n.clone());
+        give(d, &mut own);
+        own
+    })
 }
 
 /// `art`, which takes the place of object `n` in a key of a blend, as a Repeat that draws it once where

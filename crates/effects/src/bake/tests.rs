@@ -8278,6 +8278,44 @@ fn a_blend_copies_objects_of_different_kinds_whole() {
         // A path pairs with a group, or with the only member of one.
         assert_eq!(of(&in_group(&a, 30), &in_group(&b, 40)), want, "{what}, in groups");
     }
+    // A middle key that pairs with one neighbor is not copied whole for the other.
+    for (what, keys) in [
+        ("type, type and a group", [text(10), text(20), group(30, false)]),
+        ("two instances of a symbol and a group", [symbol(10, "S"), symbol(20, "S"), group(30, false)]),
+    ] {
+        let mut n = blend(keys[0].clone());
+        *n.children_mut().unwrap() = keys.map(Arc::new).to_vec();
+        assert!(copied_whole(&n).is_empty(), "{what}");
+    }
+}
+
+/// Random moves the key of a kept blend by the same amount in every copy of a Repeat, as in composite output.
+#[test]
+fn random_moves_a_key_of_a_kept_spot_blend_alike_in_the_copies_of_a_repeat() {
+    let square = |id: u64, swatch: Option<String>| {
+        let paint = Paint::Solid { color: Color::BLACK, swatch, tint: 1.0 };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mut first = square(820, Some("Ink A".into()));
+    first.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "random": true})));
+    let mut last = square(840, None);
+    last.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+    let mut n = blend(first.clone());
+    *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
+    let mut d = doc_with(grid(n));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let composite = drawn_boxes(&d, 800, false);
+    let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, ALL)))).unwrap();
+    let mut moves = vec![];
+    out.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            let [from, to] = [0, 1].map(|i| n.children().unwrap()[i].geometric_bounds().unwrap());
+            assert!(composite.contains(&[from.x0, from.y0, from.x1, from.y1].map(|v| v.round() as i64)), "{from:?}: {composite:?}");
+            moves.push(((from.x0 - to.x0) * 1000.0).round());
+        }
+    });
+    assert_eq!(moves, [moves[0]; 9]);
+    assert!(moves[0].abs() > 100.0, "{moves:?}");
 }
 
 /// The boxes of the filled paths and the images that object `id` of `d` draws once it is baked, with the steps of the
