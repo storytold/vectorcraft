@@ -1575,6 +1575,13 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
         // The picker opens again before the document's work that waited for this save.
         return background::ahead(app, |app| ask_again(app, mode, &params, ask, target, retrying, (name, folder)));
     }
+    // Asked before the question whether to replace the file, whose OK could not save there.
+    let mut picked = first;
+    picked.format = fileio::format_for_name(&path).unwrap_or(picked.format);
+    picked.path = Some(path.clone());
+    if let Some(r) = ask_for_another_name(app, mode, &picked, &params, ask) {
+        return r;
+    }
     let source = app.session.active().map(|d| (d.uid, d.reverts)).ok_or("no document")?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         // A control request can make another document active, or close or revert this one, while the question is open.
@@ -2671,6 +2678,9 @@ pub(super) fn save_suggesting(
         return Ok(dialogs::save_options::open(app, mode.command(), first.format, &first.name, true));
     }
     if let Some(path) = first.path.clone() {
+        if let Some(r) = ask_for_another_name(app, mode, &first, p, ask_options) {
+            return r;
+        }
         if let Some(r) = ask_before_losing(app, &path, save_command(mode), p) {
             return Ok(r);
         }
@@ -3308,6 +3318,59 @@ pub(crate) fn ask_before_losing_then(
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
+/// Refuses `plan`, a save of the active document, when it would give the document a file that another open document has or
+/// that a running save is giving one ([`fileio::check_not_open_elsewhere`]). A download on the web takes no file.
+fn check_not_open_elsewhere(app: &mut VectorcraftApp, plan: &SavePlan) -> vectorcraft_engine::Result<()> {
+    if is_web(app) {
+        return Ok(());
+    }
+    tell_saving_files(app);
+    fileio::check_not_open_elsewhere(&app.session, plan)
+}
+
+/// Gives the session the files that running saves make their documents' own ([`vectorcraft_engine::Session::saving_files`]),
+/// when such a save starts or ends and before a command that can save: the steps of a batch, a script and a script
+/// palette's handler save in the engine.
+pub(crate) fn tell_saving_files(app: &mut VectorcraftApp) {
+    app.session.saving_files = app.background.own_files().map(|(uid, file)| (uid, file.to_string())).collect();
+}
+
+/// The error message `e` of a refused save for the message window, which names the command nowhere.
+fn refusal_reason(e: &EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg.clone(),
+        e => e.to_string(),
+    }
+}
+
+/// The answer to a save (`mode`, `p`), planned as `plan`, to a file that another open document has
+/// ([`check_not_open_elsewhere`]), `None` for any other save. A person is asked for another name: the question's button opens
+/// the save panel again in the folder of that file, for the same format and options (`ask_options` as in [`save`]). The save
+/// of a client, or one without a window to ask in, fails.
+#[cfg(not(target_arch = "wasm32"))]
+fn ask_for_another_name(app: &mut VectorcraftApp, mode: SaveMode, plan: &SavePlan, p: &Value, ask_options: bool) -> Option<Result<Value, String>> {
+    let path = plan.path.clone()?;
+    let refused = check_not_open_elsewhere(app, plan).err()?;
+    if app.automation_asked() || replacement_window(app).is_err() {
+        report_write_error(app, false, &path, &refusal_reason(&refused));
+        return Some(Err(refused.to_string()));
+    }
+    let message = crate::i18n::fmt(tl!("“{name}” is already open."), &[("name", &fileio::file_name(&path))]);
+    let detail = tl!("Save this document under another name, or close the other one first.");
+    let name = format!("{}.{}", fileio::file_stem(&plan.name), plan.format.extensions[0]);
+    let folder = Path::new(&path).parent().filter(|folder| !folder.as_os_str().is_empty()).map(Path::to_path_buf);
+    let params = with_path(p, &path);
+    let again = move |app: &mut VectorcraftApp| ask_again(app, mode, &params, ask_options, SaveTarget::As, true, (name, folder));
+    dialogs::confirm::ask_in_document_to(app, &message, detail, tl!("Save As…"), Box::new(again));
+    Some(Ok(json!({ "pending": dialogs::confirm::KIND })))
+}
+
+/// The web downloads a file under its name whatever other documents are called.
+#[cfg(target_arch = "wasm32")]
+fn ask_for_another_name(_: &mut VectorcraftApp, _: SaveMode, _: &SavePlan, _: &Value, _: bool) -> Option<Result<Value, String>> {
+    None
+}
+
 /// The question asked before writing `path` over the file a document was read from, whose reading
 /// gave these `losses`.
 fn losing_question(path: &str, losses: &[String]) -> (String, String) {
@@ -3563,6 +3626,8 @@ fn check_host_outputs(paths: &[&str], content_named: Range<usize>, occupied: &Ha
 
 /// Validate before discarding a dialog preview or applying a pending draft, then snapshot the save.
 fn prepare_save(app: &mut VectorcraftApp, plan: SavePlan) -> vectorcraft_engine::Result<(fileio::SaveJob, Option<&'static str>)> {
+    // Another document can have taken the file while this save waited in the queue or for an answer.
+    check_not_open_elsewhere(app, &plan)?;
     let draft_note = crate::panels::svg_source::prepare_for_save(app, |session| plan.validate(session))?;
     let job = fileio::save_job(&mut app.session, plan)?;
     Ok((job, draft_note))
@@ -3792,11 +3857,7 @@ fn write_claimed(
     let source_files = plan.lossy_source.clone().filter(|source| source.has_losses() && !quiet && !is_web(app) && replacement_window(app).is_ok());
     let mode = plan.mode;
     let (job, draft_note) = prepare_save(app, plan).map_err(|e| {
-        let reason = match &e {
-            EngineError::BadParams { msg, .. } => msg.clone(),
-            e => e.to_string(),
-        };
-        report_write_error(app, false, &refused, &reason);
+        report_write_error(app, false, &refused, &refusal_reason(&e));
         e.to_string()
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
@@ -4115,12 +4176,14 @@ fn write_claimed(
         out
     };
     let source = app.session.active().filter(|st| retargets && st.uid == uid).map(|st| st.doc.clone());
+    let own_file = target.clone().filter(|_| retargets);
     let queued_label = label.clone();
     let start = move |app: &mut VectorcraftApp| {
         starting_sets.set(app.ui.status_sets);
         let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
         if r["background"] == true {
-            app.background.note_save(source, flow);
+            app.background.note_save(source, own_file, flow);
+            tell_saving_files(app);
         }
         Ok(r)
     };

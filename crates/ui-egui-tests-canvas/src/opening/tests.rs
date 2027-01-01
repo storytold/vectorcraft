@@ -363,6 +363,12 @@ fn a_file_read_off_the_ui_thread_has_its_links_and_type_as_one_read_at_once() {
     let path = file(&after, "poster.vectorcraft");
     let bytes = std::fs::read(&path).unwrap();
     let asked = |app: &VectorcraftApp| open_dialogs(app).pop().map(|d| (d.key, d.fields));
+    // A read of a file that an open document has brings that document to the front, so each open starts without one.
+    let close = |app: &mut VectorcraftApp| {
+        let open = open_dialogs(app).pop().map(|d| d.id).expect("the links question is open");
+        cancel_dialog(app, open);
+        app.session.execute("file.close", &json!({})).unwrap();
+    };
     for update in ["askWhenModified", "automatically"] {
         app.session.prefs.update_links = update.into();
         let r = crate::io::open_bytes(&mut app, &path, &bytes, Some(path.clone())).unwrap();
@@ -370,8 +376,7 @@ fn a_file_read_off_the_ui_thread_has_its_links_and_type_as_one_read_at_once() {
         assert_eq!(rows[0]["name"], "changed.png", "{update}: {r}");
         let (at_once, question) = (app.session.doc().unwrap().doc.clone(), asked(&app));
         assert!(question.as_ref().and_then(|(_, f)| f.as_ref()).is_some_and(|f| f["missing"][0]["name"] == "gone.png"), "{update}: {question:?}");
-        let open = open_dialogs(&app).pop().map(|d| d.id).expect("the links question is open");
-        cancel_dialog(&mut app, open);
+        close(&mut app);
         start(&mut app, &path, bytes.clone());
         open_ready(&mut app);
         let st = app.session.doc().unwrap();
@@ -380,6 +385,7 @@ fn a_file_read_off_the_ui_thread_has_its_links_and_type_as_one_read_at_once() {
         assert!(*st.doc == *at_once, "{update}: the same document");
         assert!(st.history.undo.is_empty() && !st.is_dirty(), "{update}");
         assert_eq!(asked(&app), question, "{update}");
+        close(&mut app);
     }
 }
 

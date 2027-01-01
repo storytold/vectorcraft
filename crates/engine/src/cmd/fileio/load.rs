@@ -98,6 +98,15 @@ impl Loaded {
         self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
     }
 
+    /// Does the document opened from the file with `opts` have it as its own file, which Save writes back? Only in a format
+    /// that Save writes, only a whole PDF ([`LoadOptions::is_partial`]), a .ai file only when it carried the native document
+    /// (Save writes .ai that way), and no template.
+    fn saves_back(&self, opts: &LoadOptions) -> bool {
+        let partial = self.format.id == "pdf" && opts.is_partial();
+        let lossy_ai = self.format.id == "ai" && !self.restored;
+        !self.is_template() && !partial && !lossy_ai && SAVE_FORMATS.contains(&self.format.id)
+    }
+
     /// Were the layers of the file read this time, a PSD's own or those of a PDF's or `.ai`'s editing copy, when they
     /// were in `first`, an earlier read of it?
     pub(super) fn has_layers_of(&self, first: &Loaded) -> bool {
@@ -3631,6 +3640,11 @@ impl ReadFile {
         self.as_template
     }
 
+    /// Does the document it opens as have the file it was read from as its own ([`crate::DocState::path`])?
+    pub fn keeps_its_file(&self) -> bool {
+        self.path.is_some() && !self.as_template && self.loaded.saves_back(&self.opts)
+    }
+
     /// Whether this open can offer editable layers alongside its PDF fallback.
     pub fn has_editable_alternative(&self) -> bool {
         self.editable_alternative.is_some()
@@ -4431,6 +4445,7 @@ fn open_loaded(
     policy_changed: bool,
 ) -> Result<Value> {
     let template = as_template || loaded.is_template();
+    let saves_back = path.is_some() && !as_template && loaded.saves_back(opts);
     let Loaded {
         mut doc,
         format,
@@ -4462,14 +4477,8 @@ fn open_loaded(
     if matches!(format.id, "ai" | "ait") && !restored && doc.layers_open.is_none() {
         doc.layers_open = Some(vec![]);
     }
-    // Save writes the file back only in a format it writes, only a whole PDF (see
-    // [`LoadOptions::is_partial`]), and a .ai file only when it carried the native document (Save
-    // writes .ai that way).
-    let partial = format.id == "pdf" && opts.is_partial();
-    let lossy_ai = format.id == "ai" && !restored;
     let read_from = path.clone();
-    let path = path.filter(|_| !template && !partial && !lossy_ai && SAVE_FORMATS.contains(&format.id));
-    let saves_back = path.is_some();
+    let path = path.filter(|_| saves_back);
     let converted = saves_back && converted && s.prefs.append_converted;
     let index = s.add_document(doc, path);
     let st = s.doc_mut()?;

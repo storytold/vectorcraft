@@ -923,10 +923,14 @@ impl VectorcraftApp {
             self.set_command_error(id, &e);
             return Err(e);
         }
+        io::save::tell_saving_files(self);
         let draft_note = if id == "document.save" {
-            let note =
-                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
-                    .map_err(|error| error.to_string())?;
+            let note = panels::svg_source::prepare_for_save(self, |session| {
+                let plan = fileio::save_plan(session, fileio::SaveMode::Save, &params)?;
+                plan.validate(session)?;
+                fileio::check_not_open_elsewhere(session, &plan)
+            })
+            .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
                 return Err(e);
