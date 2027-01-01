@@ -6697,8 +6697,8 @@ fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canv
 }
 
 /// The window's pointer leaves the canvas while a press that `ui.pointer` sent holds the tool. The press goes on, and the
-/// tool hears that the pointer left once the press is over: its brush then shows no circle. A move sent after the release
-/// is a hover of its own, whose circle stays.
+/// tool hears that the pointer left once the press is over: its brush then shows no circle. A move sent after the release,
+/// or in place of one, is a hover of its own, whose circle stays.
 #[test]
 fn a_pointer_that_leaves_during_a_sent_press_ends_the_hover_after_the_release() {
     let (mut app, ctx, view) = rectangle_tool();
@@ -6713,7 +6713,7 @@ fn a_pointer_that_leaves_during_a_sent_press_ends_the_hover_after_the_release() 
         let reply = crate::testing::control_reply(app, "ui.pointer", json!({"events": events}));
         assert_eq!(reply["ok"], true, "{reply}");
     };
-    for (release, shown) in [(&["up"][..], false), (&["up", "move"][..], true)] {
+    for (release, shown) in [(&["up"][..], false), (&["up", "move"][..], true), (&["move"][..], true)] {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(view.to_screen(at))]);
         assert!(circle(&mut app), "the pointer is over the canvas");
         send(&mut app, &["down"]);

@@ -449,11 +449,30 @@ type ItemList = (u64, Arc<Document>, Rc<Vec<NodeId>>);
 
 /// A path in [`State`]'s `clip_marks`: its document's uid and revert generation, and its id. The art
 /// a revert loads can have the ids of the art before it.
-type ClipMark = (u64, u64, NodeId);
+pub(super) type ClipMark = (u64, u64, NodeId);
 
 /// The [`ClipMark`] of the object `id` of `st`.
 fn clip_mark(st: &DocState, id: NodeId) -> ClipMark {
     (st.uid, st.reverts, id)
+}
+
+/// Whether the path of a mark clips no group or layer yet, in one of `docs` that was not reverted since.
+fn waits_to_clip(docs: &[DocState], &(uid, reverts, id): &ClipMark) -> bool {
+    let st = docs.iter().find(|st| (st.uid, st.reverts) == (uid, reverts));
+    st.is_some_and(|st| st.doc.node(id).is_none_or(|n| !paths::clips_parent(&st.doc, n)))
+}
+
+/// The marks when a batch starts, whose steps settle them ([`settle_batch_marks`]). `None` without a mark.
+pub(super) fn held_clip_marks(h: &Host) -> Option<HashSet<ClipMark>> {
+    let marks = h.dom.clip_marks.borrow();
+    (!marks.is_empty()).then(|| marks.clone())
+}
+
+/// After a step of a batch, drops from `marks` what [`settle_clip_marks`] drops after a command. → how many it checked.
+pub(super) fn settle_batch_marks(docs: &[DocState], marks: &mut HashSet<ClipMark>) -> u64 {
+    let checked = marks.len() as u64;
+    marks.retain(|mark| waits_to_clip(docs, mark));
+    checked
 }
 
 /// Before and after a command the script names, drops marks for paths that clip their group or
@@ -465,10 +484,7 @@ pub(super) fn settle_clip_marks(h: &Host) -> std::result::Result<(), HostError> 
     }
     h.charge_call(marks.len() as u64)?;
     let s = h.session.borrow();
-    marks.retain(|&(uid, reverts, id)| {
-        let st = s.documents().iter().find(|st| (st.uid, st.reverts) == (uid, reverts));
-        st.is_some_and(|st| st.doc.node(id).is_none_or(|n| !paths::clips_parent(&st.doc, n)))
-    });
+    marks.retain(|mark| waits_to_clip(s.documents(), mark));
     Ok(())
 }
 
@@ -1134,9 +1150,10 @@ fn ends_run(e: &HostError) -> bool {
 /// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
 /// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
 /// removed. No text is selected any more after a batch with a step that ended the text selection, or
-/// one that selected objects of its document.
+/// one that selected objects of its document. A path that a step of a batch gave a group or layer to
+/// clip has no mark any more.
 pub(super) fn after_kept_command(h: &Host) {
-    let (taken, scanned, ends_text_selection, objects_chosen) = {
+    let (taken, scanned, ends_text_selection, objects_chosen, clip_marks) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
         (
@@ -1144,8 +1161,12 @@ pub(super) fn after_kept_command(h: &Host) {
             std::mem::take(&mut trail.resources_scanned),
             trail.ends_text_selection,
             std::mem::take(&mut trail.objects_chosen),
+            trail.clip_marks.take(),
         )
     };
+    if let Some(waiting) = clip_marks {
+        h.dom.clip_marks.borrow_mut().retain(|mark| waiting.contains(mark));
+    }
     if ends_text_selection {
         text::selection::end_for_objects(h);
     }

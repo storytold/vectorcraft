@@ -873,6 +873,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     // The passes of an `action.batch` are batches too.
     if matches!(id, "command.batch" | "action.batch") {
         s.script_style_trail.text_selection = dom::held_text_selection(host);
+        s.script_style_trail.clip_marks = dom::held_clip_marks(host);
     }
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
@@ -1087,7 +1088,8 @@ pub(crate) struct StyleTrail {
     /// [`note_resources`].
     pub(crate) relinked: bool,
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceGone, String)>,
-    /// The resource names the steps compared, charged to the run with the check that follows.
+    /// The resource names the steps compared and the clipping marks they checked, charged to the run
+    /// with the check that follows.
     pub(crate) resources_scanned: u64,
     /// For a batch: the uid of the document the run has text selected in, that document's selection,
     /// and its selections while the text was in other frames ([`dom::held_text_selection`]).
@@ -1097,6 +1099,9 @@ pub(crate) struct StyleTrail {
     /// The uids of the documents a step of the batch chose the selected objects of
     /// ([`dom::selects_objects`]).
     objects_chosen: std::collections::HashSet<u64>,
+    /// For a batch: the paths the run set to clip that no step gave a group or layer to clip
+    /// ([`note_clipping_step`]). `None` without one.
+    clip_marks: Option<std::collections::HashSet<dom::ClipMark>>,
 }
 
 impl StyleTrail {
@@ -1183,6 +1188,19 @@ pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, rep
         std::mem::swap(objects, then);
     }
     s.script_style_trail.ends_text_selection = st.is_none_or(|st| st.selection != *objects);
+}
+
+/// After a step of a batch: drops the clipping marks of the paths the step gave a group or layer to
+/// clip, as the same command on its own does, also when a later step releases the mask
+/// ([`dom::after_kept_command`]). The steps of a preview, which is canceled, drop none.
+pub(crate) fn note_clipping_step(s: &mut Session) {
+    if s.previewing {
+        return;
+    }
+    let trail = &mut s.script_style_trail;
+    if let Some(marks) = &mut trail.clip_marks {
+        trail.resources_scanned = trail.resources_scanned.saturating_add(dom::settle_batch_marks(&s.docs, marks));
+    }
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,

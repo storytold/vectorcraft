@@ -271,7 +271,8 @@ fn a_document_that_stops_ends_what_its_tool_started_between_clicks() {
     assert!(!busy_tool(&app), "no pick holds up the shortcuts");
 }
 
-/// `ui.inspect` gives no rectangle for the bars of a canvas that stopped: its error shows in their place.
+/// `ui.inspect` gives no rectangle for the bars of a canvas that stopped: its error shows in their place. After Try Again
+/// it gives none until the canvas draws them.
 #[test]
 fn inspection_hides_the_bars_of_a_stopped_canvas() {
     let fails = Rc::new(Cell::new(false));
@@ -293,11 +294,19 @@ fn inspection_hides_the_bars_of_a_stopped_canvas() {
     }
     fails.set(true);
     assert_eq!(window.caught_in(4), ["the document failed", "the document failed"]);
-    let app = window.app.borrow();
-    assert!(crate::doc_windows::current_stopped(&app));
-    let inspected = crate::control::inspect(&app, window.fixture.ctx());
-    for field in fields {
-        assert_eq!(inspected.pointer(field), Some(&serde_json::Value::Null));
+    for stopped in [true, false] {
+        if !stopped {
+            fails.set(false);
+            let again = window.fixture.by_label("Try Again").expect("the document has a Try Again button");
+            window.fixture.click(&again);
+            window.fixture.settle();
+        }
+        let app = window.app.borrow();
+        assert_eq!(crate::doc_windows::current_stopped(&app), stopped);
+        let inspected = crate::control::inspect(&app, window.fixture.ctx());
+        for field in fields {
+            assert_eq!(inspected.pointer(field), Some(&serde_json::Value::Null), "{field}, stopped: {stopped}");
+        }
     }
 }
 

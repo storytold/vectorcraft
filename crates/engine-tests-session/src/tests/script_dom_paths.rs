@@ -3415,6 +3415,32 @@ fn releasing_a_mask_that_a_command_made_clears_the_clipping_of_its_path() {
     }
 }
 
+/// The steps of one batch that clip a group and release it leave the path's `clipping` false, as the same commands on their
+/// own do. A batch that fails puts the value back with the document.
+#[test]
+fn a_batch_that_clips_and_releases_clears_the_clipping_of_its_path() {
+    for (last, want, mask) in [
+        ("{command: 'select.none'}", [json!([false, false]), json!([true, false])], true),
+        ("{command: 'layer.clippingMask.toggle', params: {id: 999}}", [json!([false, true]), json!([true, true])], false),
+    ] {
+        let (mut s, a, b) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, p = d.pathItems[0]; p.clipping = true; d.selection = [p, d.pathItems[1]];\
+                 var id = vc.run('object.group').id, g = d.groupItems[0], clip = {{command: 'layer.clippingMask.toggle', params: {{id: id}}}};\
+                 try {{ vc.run('command.batch', {{commands: [clip, clip, {last}]}}); }} catch (e) {{}}\
+                 vc.log([g.clipped, p.clipping]);\
+                 p.zOrder(ZOrderMethod.SENDTOBACK); g.clipped = true; vc.log([g.clipped, p.clipping]);"
+            ),
+        );
+        assert_eq!(out, want, "{last}");
+        let group = s.active().unwrap().doc.parent_of(a).unwrap();
+        let clipped_by_top = (vec![a, b], Some(b));
+        assert_eq!(members_and_clip(&s, group), if mask { clipped_by_top } else { (vec![b, a], Some(a)) }, "{last}");
+    }
+}
+
 /// A path directly in a blend or live trace refuses clipping and keeps its value and the document.
 #[test]
 fn paths_in_blends_and_live_traces_refuse_clipping() {

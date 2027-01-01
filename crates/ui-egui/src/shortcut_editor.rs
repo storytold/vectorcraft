@@ -1779,7 +1779,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if let Some(window) = commands::keymap(ui.ctx()).filter(|w| current.window.as_ref().is_none_or(|was| !Arc::ptr_eq(was, w))) {
         let fresh = match current.keymap.take() {
             Some(edited) if edited.catalog().iter().map(Cow::Borrowed).eq(editable_commands(&window)) => edited,
-            edited => editable_keymap(&window, edited.map_or_else(|| window.overrides().clone(), |edited| edited.overrides().clone())),
+            edited => editable_keymap(&window, edited.map_or_else(|| Overrides::clone(&app.shortcut_overrides), |edited| edited.overrides().clone())),
         };
         current.keymap = Some(fresh);
         current.window = Some(window);

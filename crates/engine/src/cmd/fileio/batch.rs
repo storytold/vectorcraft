@@ -964,6 +964,7 @@ fn run_steps(
             Ok(done) => {
                 s.follow_bookmarks();
                 crate::script::note_selecting_step(s, &id, &params, &done.0);
+                crate::script::note_clipping_step(s);
                 done
             }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {

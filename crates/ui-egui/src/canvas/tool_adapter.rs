@@ -1928,10 +1928,6 @@ pub(crate) fn view_tool_held(app: &VectorcraftApp) -> bool {
 
 /// Send a pointer event to the active tool and act on UI requests (dialogs, tool switches).
 pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
-    // A move that `ui.pointer` sends after the release is a hover of its own, which the tool keeps.
-    if ev.kind == PointerKind::Move && app.canvas.tool_hover == ToolHover::Ending && !app.session.tool_holds_press() {
-        app.canvas.tool_hover = ToolHover::None;
-    }
     if ev.kind == PointerKind::Down && crate::panels::image_trace::discard_stale_ignore_click(app) {
         return;
     }
@@ -1944,6 +1940,10 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     }
     let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
+    // A move that `ui.pointer` sends ends the press it had sent, and is a hover of its own, which the tool keeps.
+    if ev.kind == PointerKind::Move && app.canvas.tool_hover == ToolHover::Ending && !app.session.tool_holds_press() {
+        app.canvas.tool_hover = ToolHover::None;
+    }
     // This press began a stroke that takes the time held; the canvas marks its own after this. The stroke before goes on
     // when a running script refused the press or its Alt sizes the brush.
     if ev.kind == PointerKind::Down && app.session.tool_wants_ticks() && !app.session.script_running() {

@@ -105,6 +105,10 @@ impl VectorcraftApp {
     /// document with one call stays for its next call.
     fn end_work_behind_an_error(&mut self, ctx: &Context) {
         let behind = self.part_behind_an_error();
+        if behind.is_some() {
+            // The error shows in place of the canvas's bars too: none has a place again until the canvas draws.
+            self.canvas.bars = Default::default();
+        }
         if behind == self.caught.behind {
             return;
         }

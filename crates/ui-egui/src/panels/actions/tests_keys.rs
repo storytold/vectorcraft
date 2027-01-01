@@ -150,6 +150,48 @@ fn action_keys_take_priority_over_clear_and_select_all() {
     }
 }
 
+/// Select All with two keys, one of which plays an action, keeps the other: that key runs the command, which shows no other
+/// one. Keyboard Shortcuts has both, and the command shows both once the action has no key.
+#[test]
+fn select_all_keeps_the_key_that_plays_no_action() {
+    let mut app = app_with_sets();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    for x in [10, 40] {
+        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap();
+    }
+    let both = ["F14".to_string(), "F15".to_string()];
+    let mut keys = craft::keymap::Overrides::clone(&app.shortcut_overrides);
+    assert!(keys.insert("select.all", both.to_vec()));
+    app.shortcut_overrides = std::sync::Arc::new(keys);
+    give_key(&mut app, 1, 0, FunctionKey { key: 14, cmd: false, shift: false });
+
+    let ctx = ready(&mut app);
+    let all = CommandRef::new("select.all");
+    let shown = |app: &VectorcraftApp| -> Vec<String> {
+        let chords =
+            [commands::chords(&ctx, &all), crate::menus::command_chords(app)(&all)].map(|chords| chords.iter().map(ToString::to_string).collect());
+        let [window, menus]: [Vec<String>; 2] = chords;
+        assert_eq!(window, menus);
+        window
+    };
+    assert_eq!(shown(&app), ["F15"]);
+    let selected = |app: &VectorcraftApp| app.session.active().unwrap().selection.objects.len();
+    app.run("select.none", json!({})).unwrap();
+    key_frame(&mut app, &ctx, tap(egui::Key::F15, egui::Modifiers::NONE));
+    assert_eq!(selected(&app), 2, "F15 selects all");
+    key_frame(&mut app, &ctx, tap(egui::Key::F14, egui::Modifiers::NONE));
+    assert_eq!(last(&app), Some("Nudge".to_string()), "F14 plays the action");
+
+    app.run("edit.keyboardShortcuts", json!({})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    let edited = app.shortcuts_dialog.take().and_then(|open| open.keymap).expect("the dialog has the window's keymap");
+    assert_eq!(edited.overrides().get("select.all"), Some(&both[..]), "the dialog edits both keys");
+
+    app.run(ACTION_OPTIONS, json!({"set": 1, "action": 0, "key": 0})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&app), both);
+}
+
 /// Off macOS, an action's Cmd function key and a command's Ctrl shortcut share the chord.
 #[test]
 fn an_action_keeps_a_commands_ctrl_shortcut_for_a_cmd_function_key() {

@@ -8,7 +8,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, ModalRule, Mods, Scope, Trigger, TypingRule};
+use craft::keymap::{Binding, CommandDef, CommandKind, CommandRef, Dispatch, Keymap, ModalRule, Mods, Overrides, Scope, Trigger, TypingRule};
 use craft::menu::{Item, LayoutOptions, Menu, MenuBar, MenuRole, Node, Target, layout};
 use craft::tracked::Tracked;
 use craft::ui::list::ThumbAspect;
@@ -88,6 +88,9 @@ pub(crate) struct Menus {
     /// The states of the catalogued commands and of every menu item's reference.
     pub(crate) states: Tracked<CommandStates>,
     catalog: Option<AppCatalog>,
+    /// The user's shortcuts that `catalog` was made with, and those the window's keymap takes for them
+    /// ([`window_overrides`]).
+    window_keys: Option<(Arc<Overrides>, Arc<Overrides>)>,
     /// The rows `catalog` was made from, kept while what they are made from stays the same.
     rows: Option<CatalogRows>,
     /// The answers the last rebuild got, for [`refreshed_checks`].
@@ -698,14 +701,21 @@ pub(crate) fn recording_shortcut(app: &VectorcraftApp) -> bool {
 /// leaving it.
 pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     let prefs = &app.session.prefs;
-    let mut input = CommandInput::new()
-        .states(&app.menus.states)
-        .overrides(app.shortcut_overrides.clone())
-        .holds(prefs.hold_shortcuts.then(|| prefs.key_hold_delay()));
+    let mut input =
+        CommandInput::new().states(&app.menus.states).overrides(window_overrides(app)).holds(prefs.hold_shortcuts.then(|| prefs.key_hold_delay()));
     if let Some(catalog) = &app.menus.catalog {
         input = input.catalog(catalog.clone());
     }
     input.gate(CommandGate::new(gate_state(app), gate_open))
+}
+
+/// The user's shortcuts as the window's keymap takes them: all of them, except a key of Select All or Clear that plays an
+/// action while the command keeps another key ([`build_catalog`]).
+pub(crate) fn window_overrides(app: &VectorcraftApp) -> Arc<Overrides> {
+    match &app.menus.window_keys {
+        Some((set, window_keys)) if Arc::ptr_eq(set, &app.shortcut_overrides) => window_keys.clone(),
+        _ => app.shortcut_overrides.clone(),
+    }
 }
 
 /// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
@@ -920,10 +930,11 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
         Some(rows) => CatalogRows { inputs, ..rows },
         None => {
             let (defs, known) = catalog_defs(&inputs);
-            let catalog = build_catalog(app, listed, &inputs.plays, defs.clone());
-            let accepted = catalog.is_some();
-            if catalog.is_some() {
-                app.menus.catalog = catalog;
+            let built = build_catalog(app, listed, &inputs.plays, defs.clone());
+            let accepted = built.is_some();
+            if let Some((catalog, window_keys)) = built {
+                app.menus.catalog = Some(catalog);
+                app.menus.window_keys = Some((inputs.overrides.clone(), window_keys));
             }
             CatalogRows { inputs, defs, known, accepted }
         }
@@ -1045,26 +1056,39 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
     (defs, known)
 }
 
-/// The catalog made from `defs`, or `None` when it refuses them.
-fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
+/// The catalog made from `defs` and the shortcuts the window's keymap takes with it ([`window_overrides`]), or `None` when
+/// the catalog refuses them.
+fn build_catalog(
+    app: &VectorcraftApp,
+    listed: &Listed,
+    plays: &[(String, craft::keymap::Chord)],
+    defs: Vec<CommandDef>,
+) -> Option<(AppCatalog, Arc<Overrides>)> {
     let platform = crate::keymap::platform();
     let action_keys: HashSet<_> = plays.iter().map(|(_, chord)| Trigger::single(*chord).effective(platform)).collect();
     let mut copy_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let mut defs = defs;
     // The framework's Select All and Delete come before the actions in the keymap, so they get no key that plays an action.
-    // A copy with all of its app command's keys runs each of them: the keymap then shows the keys for the app command
-    // without matching them to it. While an action plays one of them, the keymap leaves out the keys that another command
-    // takes first.
+    // They run the other keys of their app command, which the keymap shows for the app command without matching them to it.
+    // It shows every key such a command has, so the window's shortcuts leave out the ones that play an action. A command
+    // whose keys all play actions stays the keymap's own, which shows no key that another command takes first.
+    let mut window_keys = None;
     for (id, keys) in &mut copy_keys {
         let Some(command) = crate::shortcuts::engine_id(id) else { continue };
         let given = keys.len();
         keys.retain(|key| key.scope.is_some() || !action_keys.contains(&key.trigger.effective(platform)));
-        if keys.len() == given
-            && let Some(def) = defs.iter_mut().find(|def| def.command.id == command)
-        {
+        if keys.is_empty() && given > 0 {
+            continue;
+        }
+        if keys.len() < given {
+            let window_keys = window_keys.get_or_insert_with(|| Overrides::clone(&app.shortcut_overrides));
+            window_keys.insert(command, keys.iter().map(Binding::to_string).collect());
+        }
+        if let Some(def) = defs.iter_mut().find(|def| def.command.id == command) {
             def.dispatch = Dispatch::App;
         }
     }
+    let window_keys = window_keys.map_or_else(|| app.shortcut_overrides.clone(), Arc::new);
     // Zoom In and Zoom Out fire while a dialog holds the canvas open, as the canvas's own commands did. Whether a
     // dialog covers the canvas or keeps it open is the framework's call: the zoom keys follow the canvas's own view
     // commands (`shortcuts::run_fired`).
@@ -1093,7 +1117,7 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
             let catalog = canvas_zoom.into_iter().fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()));
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
-            Some(copy_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))
+            Some((copy_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)), window_keys))
         }
         // A refused catalog is a bug in the rows; the last good one keeps the commands working.
         Err(e) => {
