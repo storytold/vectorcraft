@@ -84,11 +84,13 @@ use vectorcraft_plugins::picked::PickedFiles;
 mod context;
 mod mapped_art;
 mod reshaped;
+mod waiting;
 pub use context::{CONTEXT_FUEL_PER_ITEM, MAX_CONTEXT_BYTES, MAX_CONTEXT_ITEMS};
 #[cfg(test)]
 pub(crate) use mapped_art::GeometryLimit;
 use mapped_art::GivenSymbols;
 pub(crate) use mapped_art::MappedArt;
+pub use waiting::WaitingRun;
 
 /// What a plug-in error looks like to the user. A run the caller cancelled changed nothing.
 fn err(e: vectorcraft_plugins::Error) -> EngineError {
@@ -544,14 +546,21 @@ impl FilterRun {
     /// as it was? An edit the active tool computes on another thread is not in the document yet:
     /// apply it first ([`Session::finish_tool_edit`]).
     pub fn current(&self, s: &Session) -> bool {
-        let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
-        installed
-            && s.active().is_some_and(|st| {
-                (st.uid, st.revision) == self.document
-                    && (!self.has_scoped_input() || (st.isolation == self.isolation && st.insertion_parent() == self.parent))
-                    && (self.scope != InputScope::ActiveLayer || st.current_layer() == self.active_layer)
-                    && self.locked_new_art.iter().all(|id| st.selection.new_art.contains(id))
-            })
+        self.installed() && s.active().is_some_and(|st| (st.uid, st.revision) == self.document && self.same_scope(st))
+    }
+
+    /// Is the plug-in still installed as it was?
+    fn installed(&self) -> bool {
+        registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial())
+    }
+
+    /// Does `st`, the document it was made from, still have what its input was chosen by that can
+    /// change without a new revision: the isolated object with the container new objects go in, the
+    /// current layer, and the new art that stays editable on locked artboards?
+    fn same_scope(&self, st: &crate::DocState) -> bool {
+        (!self.has_scoped_input() || (st.isolation == self.isolation && st.insertion_parent() == self.parent))
+            && (self.scope != InputScope::ActiveLayer || st.current_layer() == self.active_layer)
+            && self.locked_new_art.iter().all(|id| st.selection.new_art.contains(id))
     }
 
     /// Runs the plug-in → its output, or why it failed or stopped. It touches no document, so it
@@ -658,11 +667,16 @@ impl FilterRun {
     /// with it, since the run is the same only with them; [`Session::clear_plugin_files`] drops them
     /// when no run took them.
     pub fn hand_in(self, s: &mut Session, output: Vec<u8>) {
-        if let Some(files) = self.files {
-            let command = self.command.as_ref().map_or_else(|| "plugin.run".to_string(), |c| command_id(self.plugin.id(), &c.id));
-            s.hand_plugin_files(&command, files);
-        }
+        self.hand_files(s);
         s.plugin_output = Some(HandedIn { serial: self.plugin.serial(), input: self.input, params: self.params, output });
+    }
+
+    /// Hands the files picked for it over again, to the next run of its command.
+    fn hand_files(&self, s: &mut Session) {
+        if let Some(files) = &self.files {
+            let command = self.command.as_ref().map_or_else(|| "plugin.run".to_string(), |c| command_id(self.plugin.id(), &c.id));
+            s.hand_plugin_files(&command, Arc::clone(files));
+        }
     }
 
     /// Applies the plug-in's `output` to the active document as one undo step: its objects, and what

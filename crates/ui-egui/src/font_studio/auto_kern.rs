@@ -465,10 +465,11 @@ mod tests {
     fn a_font_scan_during_a_run_keeps_its_result() {
         let jobs = Arc::new(ManualJobs::new());
         let mut panel = kerning_tab(&jobs);
+        panel.app().run("text.create", serde_json::json!({"x": 2000, "y": 2000, "text": "Type"})).unwrap();
         panel.click(LABEL);
         panel.frame();
-        // A scan counts a revision of each open drawing, and leaves one without type as it is.
-        panel.app().session.active_mut().unwrap().revision += 1;
+        // A scan counts a revision of a drawing with type, and leaves it as it is when the type measures as before.
+        crate::testing::lay_type_out_again(&mut panel.app());
         finish_jobs(&mut panel, &jobs);
         assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
     }

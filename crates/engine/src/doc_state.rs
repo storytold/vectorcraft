@@ -164,6 +164,8 @@ pub struct DocState {
     /// Increments on every change (also selection and view-only changes); UIs re-render when it
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
+    /// How many of the revisions only laid type out again ([`DocState::revision_but_for_type`]).
+    pub(crate) type_revisions: u64,
     /// Increments each time the selection is set through [`crate::Session::select`] and the other
     /// selection entries, even when it ends as it was. Not saved, not undoable.
     pub selections: u64,
@@ -836,7 +838,36 @@ impl SameContent {
     }
 }
 
+/// A document with the content it had when this was taken ([`DocState::content_stamp`]), for work that
+/// goes on later and no longer fits a document edited meanwhile, such as a file picked for it. The
+/// document's revision does not tell: type laid out again at the end of the fonts' first scan moves it
+/// too.
+#[derive(Clone, Debug)]
+pub struct ContentStamp {
+    uid: u64,
+    doc: Arc<Document>,
+}
+
 impl DocState {
+    /// The document with its content now, to compare with [`DocState::has_content`].
+    pub fn content_stamp(&self) -> ContentStamp {
+        ContentStamp { uid: self.uid, doc: Arc::clone(&self.doc) }
+    }
+
+    /// Whether this is the document `stamp` was taken of, with the same content
+    /// ([`DocState::same_content`]).
+    pub fn has_content(&self, stamp: &ContentStamp) -> bool {
+        self.uid == stamp.uid && self.same_content(&stamp.doc)
+    }
+
+    /// [`DocState::revision`] without the revisions that only laid type out again in the fonts
+    /// ([`crate::Session::poll_fonts`]), which the Type tool's selection follows to another frame. It
+    /// moves on every other change, also of the selection, so a pick armed on the document as it is
+    /// compares it.
+    pub fn revision_but_for_type(&self) -> u64 {
+        self.revision.saturating_sub(self.type_revisions)
+    }
+
     /// Keep the document fonts used by this document alive while a snapshot uses them.
     pub fn document_fonts(&self) -> Option<Arc<cmd::documentfonts::DocumentFonts>> {
         cmd::documentfonts::snapshot_fonts(self)
@@ -924,6 +955,7 @@ impl DocState {
             history: History { limit: 500, ..Default::default() },
             path,
             revision: 1,
+            type_revisions: 0,
             selections: 0,
             active_layer,
             layer_rows: vec![],
@@ -1218,6 +1250,13 @@ impl DocState {
     /// that changes that are not edits to save replaced since ([`DocState::change_unsaved`]).
     pub fn same_content(&self, doc: &Arc<Document>) -> bool {
         Arc::ptr_eq(&self.doc, doc) || self.unsaved_changes.holds(&self.doc, doc)
+    }
+    /// Whether the document has the same content and the same layer object for each id, or the
+    /// same node if it has no layer object. A member edit or layout replaces its enclosing object,
+    /// whose bounds determine whether its members are on a locked artboard.
+    pub fn same_objects(&self, doc: &Arc<Document>, ids: &[NodeId]) -> bool {
+        let object = |doc: &Document, id: &NodeId| doc.layer_object(*id).or_else(|| doc.node(*id)).map(std::ptr::from_ref);
+        Arc::ptr_eq(&self.doc, doc) || (self.same_content(doc) && ids.iter().all(|id| object(&self.doc, id) == object(doc, id)))
     }
     /// The document a save or a recovery copy writes: the one now, or while a dialog's live preview
     /// is on show ([`Interaction::dialog_preview`]) the one the preview started from, since the

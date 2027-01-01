@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_plugins::picked::PickedFiles;
 use vectorcraft_plugins::{registry, wat as tpl};
 
-use crate::cmd::plugin::{FilterRun, command_id};
+use crate::cmd::plugin::{FilterRun, WaitingRun, command_id};
 use crate::*;
 
 const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
@@ -167,5 +167,22 @@ fn a_run_made_in_the_background_reads_its_files_once() {
         s.execute(&command, &params).unwrap();
         assert_eq!(steps(&s), before + 1, "{command}");
     }
+    registry::remove(id);
+}
+
+/// A run that waited for its document to be laid out in the fonts reads the files it was confirmed
+/// with, and no other run does.
+#[test]
+fn a_run_that_waited_for_the_fonts_reads_its_files() {
+    let id = "test.engine.files.waiting";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    let params = json!({"id": id});
+    let files = picked(&s, id, &file);
+    s.hand_plugin_files("plugin.run", files);
+    let waiting = WaitingRun::new(&s, FilterRun::prepare(&s, &params).unwrap(), params.clone()).unwrap();
+    s.clear_plugin_files();
+    let output = waiting.prepare(&mut s).unwrap().run().unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), serde_json::from_str::<Value>(TRIANGLE).unwrap());
+    assert!(!draws(&mut s, "plugin.run", &params), "the next run read the files too");
     registry::remove(id);
 }

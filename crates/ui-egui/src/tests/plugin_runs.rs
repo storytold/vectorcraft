@@ -157,6 +157,180 @@ fn a_finished_filter_waits_until_the_press_is_released() {
     assert_eq!(st.history.undo.last().unwrap().label, format!("Test {id}"));
 }
 
+/// Opens a native file with one line of type in `family`, which is then selected → the type's id.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_type(app: &mut VectorcraftApp, family: &str) -> vectorcraft_doc::NodeId {
+    use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let text = TextObject::point((20.0, 60.0).into(), "Wide words", CharStyle { font_family: family.into(), ..Default::default() });
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    let file = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&doc));
+    app.session.execute("document.open", &json!({"name": "type.vectorcraft", "dataBase64": file})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.session.doc().unwrap().selection.objects[0]
+}
+
+/// A heavy filter `id` that is given type and returns the object `text` with a path beside it. The path's
+/// name says whether the input had the bounds `b`.
+#[cfg(not(target_arch = "wasm32"))]
+fn telling_bounds(id: &str, text: vectorcraft_doc::NodeId, b: craft_geom::Rect) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","budget":"heavy","api":2,"permissions":["doc.read","doc.write"],"inputs":["type"]}}"#
+    );
+    let path = serde_json::from_str::<serde_json::Value>(TRIANGLE).unwrap()["objects"][0]["path"].clone();
+    let output = |name: &str| json!({"objects": [{"id": text.0}, {"path": path, "name": name}]}).to_string();
+    let given = format!(r#""bounds":{}"#, json!([b.x0, b.y0, b.x1, b.y1]));
+    wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, &given, &output("These bounds"), &output("Other bounds"))).unwrap()
+}
+
+/// Runs the plug-in of the run that computes in `app` and applies its output, as the frames do, which lay
+/// type out in new fonts first → the names of the objects it made.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_held_filter(app: &mut VectorcraftApp, jobs: &ManualJobs) -> Vec<String> {
+    app.session.poll_fonts();
+    assert_eq!(jobs.run_all(), 1, "{}", app.ui.status);
+    plugin_runs::poll(app);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.history.undo.len(), 1, "{}", app.ui.status);
+    st.selection.objects.iter().filter_map(|id| st.doc.node(*id)?.name.clone()).collect()
+}
+
+/// A filter started while the installed fonts are still being read waits for them when its document has
+/// type. The plug-in is then given the type laid out in them, and its output applies. On a document
+/// without type it starts at once, and its output applies after the fonts were read too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_filter_started_during_the_font_scan_applies_after_it() {
+    use vectorcraft_text::{FontDb, FontWait, test_fonts};
+    if !crate::testing::in_own_process("tests::plugin_runs::a_filter_started_during_the_font_scan_applies_after_it") {
+        return;
+    }
+    const FAMILY: &str = "Late Filter Sans";
+    let id = "test.ui.heavy.scan";
+    let dir = vectorcraft_testkit::TempDir::new("filter-font-scan");
+    let font = test_fonts::named_copy(true, (FAMILY, "Regular", "Version 1.000", "LateFilterSans-Regular")).unwrap();
+    std::fs::write(dir.join("Late.ttf"), font).unwrap();
+    let held = test_fonts::hold_global_scan(vec![dir.to_path_buf()]).expect("no font has been looked up yet");
+    let _window = FontWait::default().not_waiting().enter();
+
+    // The font is a copy of the bundled Inter, so type in it ends with the bounds it has in Inter.
+    let mut inter = app();
+    let text = open_type(&mut inter, "Inter");
+    let wasm = telling_bounds(id, text, inter.session.doc().unwrap().doc.bounds_of(&[text], false).unwrap());
+
+    let mut plain = app();
+    let plain_jobs = start_held_filter(&mut plain);
+    assert_eq!(plain_jobs.waiting(), 1, "nothing in the document waits for the fonts");
+    let mut early = app();
+    let early_jobs = hold_jobs(&mut early);
+    let approved = json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "allowHeavy": true, "grant": ["doc.read", "doc.write"]});
+    early.run("plugin.install", approved).unwrap();
+    open_type(&mut early, FAMILY);
+    early.run("plugin.dialog", json!({"id": id})).unwrap();
+    plugin_runs::poll(&mut early);
+    assert_eq!((early.plugin_runs.running.len(), early_jobs.waiting()), (1, 0), "{}", early.ui.status);
+    assert_eq!(plugin_runs::shown(&early).unwrap().step, "Loading fonts…");
+    assert_eq!(plugin_runs::inspect(&early)[0]["waitsForFonts"], true);
+    assert!(!early.fonts_held(), "the run that waits for the fonts keeps them from the document");
+    let mut late = app();
+    let late_jobs = hold_jobs(&mut late);
+    open_type(&mut late, FAMILY);
+    assert!(!FontDb::global().installed_fonts_ready(), "something waited for the scan");
+
+    drop(held);
+    FontDb::global().wait_for_installed();
+    finish_held_filter(&mut plain, &plain_jobs);
+    plugin_runs::poll(&mut early);
+    assert_eq!(plugin_runs::inspect(&early)[0]["waitsForFonts"], false, "{}", early.ui.status);
+    assert_eq!(finish_held_filter(&mut early, &early_jobs), ["These bounds"]);
+    // One that starts before a frame has laid the type out in the new fonts.
+    assert!(late.session.type_out_of_date());
+    plugin_runs::start(&mut late, json!({"id": id})).unwrap();
+    assert_eq!(finish_held_filter(&mut late, &late_jobs), ["These bounds"]);
+}
+
+/// An app whose heavy filter `id` waits to start: its document has type laid out in earlier fonts, and the
+/// Dimension tool, which waits for its second point, keeps it so.
+fn waiting_filter(id: &str) -> (VectorcraftApp, Arc<ManualJobs>) {
+    let mut app = crate::testing::windowed(app());
+    let jobs = hold_jobs(&mut app);
+    install(&mut app, id, 1, "{}");
+    app.run("text.create", json!({"x": 20, "y": 120, "text": "Type"})).unwrap();
+    app.select_tool("dimension");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        point(&mut app, kind, 20.0);
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    app.session.doc().unwrap().doc.type_measured.set(u64::MAX);
+    plugin_runs::start(&mut app, json!({"id": id, "ids": []})).unwrap();
+    assert_still_waits(&mut app, &jobs, "started");
+    (app, jobs)
+}
+
+/// Checks that the filter of [`waiting_filter`] still waits after another frame, and that no window takes the
+/// input that ends the wait.
+fn assert_still_waits(app: &mut VectorcraftApp, jobs: &ManualJobs, when: &str) {
+    plugin_runs::poll(app);
+    assert_eq!((app.plugin_runs.running.len(), jobs.waiting()), (1, 0), "{when}: {}", app.ui.status);
+    assert!(plugin_runs::shown(app).is_none(), "{when}");
+}
+
+/// A filter that waits for type to be laid out starts once it is, with no press held and no dialog open.
+#[test]
+fn a_filter_waits_while_its_type_cannot_be_laid_out() {
+    let id = "test.ui.heavy.layout";
+    let (mut app, jobs) = waiting_filter(id);
+    point(&mut app, PointerKind::Down, 80.0);
+    assert_still_waits(&mut app, &jobs, "the second point is pressed");
+    release(&mut app);
+    assert_still_waits(&mut app, &jobs, "the tool waits for its next click");
+    open_dialog(&app);
+    app.select_tool("selection");
+    assert_still_waits(&mut app, &jobs, "a dialog is open");
+    answer_open(&mut app, true);
+    plugin_runs::poll(&mut app);
+    assert_eq!(plugin_runs::shown(&app).map(|window| window.step).as_deref(), Some("The plug-in is computing…"), "{}", app.ui.status);
+    assert_eq!(jobs.run_all(), 1);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, format!("Test {id}"), "{}", app.ui.status);
+}
+
+/// Cancel, and any change of what it was started on, end the wait of a filter that has not started, and the
+/// plug-in does not run.
+#[test]
+fn a_filter_that_waits_ends_with_cancel_or_a_change() {
+    /// Typing whose text is not in the document yet, which leaves the document as it was.
+    fn type_ahead(app: &mut VectorcraftApp) {
+        let before = app.session.doc().unwrap().revision_but_for_type();
+        app.select_tool("type");
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.tool_text("B", vectorcraft_engine::ViewInfo::default()).unwrap();
+        super::synthetic::unapply_typing(app);
+        assert!(vectorcraft_engine::cmd::plugin::unapplied_typing(&app.session));
+        assert_eq!(app.session.doc().unwrap().revision_but_for_type(), before);
+    }
+    let id = "test.ui.heavy.waitends";
+    let changed = format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again");
+    let canceled = vectorcraft_engine::EngineError::Cancelled.to_string();
+    let changes: [(&str, fn(&mut VectorcraftApp), &str); _] = [
+        ("Cancel", |app| assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1), &canceled),
+        ("another selection", |app| app.session.select(|_, selection| selection.set(vec![])).unwrap(), &changed),
+        ("typing", type_ahead, &changed),
+    ];
+    for (change, make, status) in changes {
+        let (mut app, jobs) = waiting_filter(id);
+        make(&mut app);
+        let doc = app.session.doc().unwrap().doc.clone();
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty(), "{change}");
+        assert_eq!((jobs.waiting(), app.ui.status.as_str()), (0, status), "{change}");
+        assert_eq!(app.session.doc().unwrap().doc, doc, "{change}: nothing else changed");
+    }
+}
+
 /// A filter started over typing whose text is in the document applies while the typing is still open,
 /// with no press held: waiting for the typing to end would drop its output.
 #[test]
