@@ -12770,6 +12770,33 @@ fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
     assert_eq!(lost, 0, "measuring leaves nothing out");
 }
 
+/// The strokes looked at for an incomplete effect share a limit on what the effects in their brush art make,
+/// apart from that of the strokes written. The copies of one that no longer fits are the last made.
+#[test]
+fn looking_for_incomplete_effects_in_many_strokes_makes_no_more_than_the_limit() {
+    const COPIES: usize = 50;
+    let d = doc_with(copied_square(900, 1));
+    let stroke = |x: f64| {
+        let mut n = copied_square(0, COPIES);
+        n.transform(Affine::translate((x, 0.0)), false);
+        n
+    };
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let lost = art_left_out();
+    crate::distort::COPIES_MADE.set(0);
+    for x in 0..20 {
+        baker.note_incomplete(&d, &stroke(20.0 * f64::from(x)), || true);
+    }
+    let made = crate::distort::COPIES_MADE.get();
+    let lost = art_left_out() - lost;
+    let baked = baker.bake(&d, vec![stroke(0.0)])[0].count();
+    made::LIMIT.set(before);
+    assert!((COPIES..=2 * COPIES).contains(&made), "only the first stroke fits in the limit: {made} copies");
+    assert!(baked > COPIES, "looking takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "looking leaves nothing out");
+}
+
 /// Brush art is looked for in a symbol that shows itself, in its own art or through another symbol, as in
 /// any other: one without a brush adds no reach, and a brush is found from each symbol that shows it.
 #[test]

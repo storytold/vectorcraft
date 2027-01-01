@@ -45,6 +45,9 @@ struct State {
     /// The limits of the strokes that [`BrushArtBaker::reach`] and [`BrushArtBaker::reach_past_paths`] measure,
     /// which take nothing from `limits`.
     reach_limits: Limits,
+    /// The limits of the strokes that [`BrushArtBaker::note_incomplete`] looks at, which take nothing from the
+    /// others.
+    note_limits: Limits,
 }
 
 /// What the strokes that share limits have left of them.
@@ -67,6 +70,8 @@ enum Takes {
     Written,
     /// What it makes, from the limits of the strokes whose reach is measured ([`State::reach_limits`]).
     Reach,
+    /// What it makes, from the limits of the strokes looked at for an incomplete effect ([`State::note_limits`]).
+    Notes,
     Nothing,
 }
 
@@ -138,9 +143,12 @@ impl BrushArtBaker {
 
     /// Count a stroke whose brush art `art` has an effect left incomplete in [`crate::incomplete_brush_art`],
     /// for a caller that takes the art apart and doesn't [`Self::bake`] it. It counts only when `shows` says
-    /// that the output shows the stroke. This takes nothing from the limits.
+    /// that the output shows the stroke. The strokes looked at share limits of their own, as large as those of
+    /// the written ones: looking at many strokes makes no more than writing them, and takes nothing from what is
+    /// written.
     pub fn note_incomplete(&self, doc: &Document, art: &Node, shows: impl FnOnce() -> bool) {
-        if may_need_baking(art) && crate::geometry::probe_incomplete_effects(|| drop(self.measure(doc, vec![art.clone()]))) && shows() {
+        let look = || drop(measuring(|| self.baked(doc, vec![art.clone()], Takes::Notes)));
+        if may_need_baking(art) && crate::geometry::probe_incomplete_effects(look) && shows() {
             crate::geometry::note_incomplete_brush_art();
         }
     }
@@ -233,12 +241,11 @@ impl BrushArtBaker {
         }
         let mut state = self.state.borrow_mut();
         if let Some(old) = state.take_if(|state| !state.is_of(doc)) {
-            *state = Some(State { limits: old.limits, reach_limits: old.reach_limits, ..State::of(doc) });
+            let State { limits, reach_limits, note_limits, .. } = old;
+            *state = Some(State { limits, reach_limits, note_limits, ..State::of(doc) });
         }
         let state = state.get_or_insert_with(|| State::of(doc));
-        if takes == Takes::Reach {
-            state.swap_limits();
-        }
+        state.swap_limits(takes);
         let rest = state.limits.left;
         let stroke = key(&pieces);
         let first = state.limits.before.get(&stroke).copied();
@@ -259,9 +266,7 @@ impl BrushArtBaker {
         if first.is_some() || takes == Takes::Nothing {
             state.limits.left = rest;
         }
-        if takes == Takes::Reach {
-            state.swap_limits();
-        }
+        state.swap_limits(takes);
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
         pieces
     }
@@ -293,9 +298,13 @@ fn box_along_with(
 }
 
 impl State {
-    /// Makes the limits for [`BrushArtBaker::reach`] the ones that baking takes from, and back.
-    fn swap_limits(&mut self) {
-        std::mem::swap(&mut self.limits, &mut self.reach_limits);
+    /// Makes the limits that `takes` names the ones that baking takes from, and back.
+    fn swap_limits(&mut self, takes: Takes) {
+        match takes {
+            Takes::Reach => std::mem::swap(&mut self.limits, &mut self.reach_limits),
+            Takes::Notes => std::mem::swap(&mut self.limits, &mut self.note_limits),
+            Takes::Written | Takes::Nothing => {}
+        }
     }
 
     fn of(doc: &Document) -> Self {
@@ -317,6 +326,7 @@ impl State {
             doc: scratch,
             limits: Limits::whole(),
             reach_limits: Limits::whole(),
+            note_limits: Limits::whole(),
         }
     }
 
