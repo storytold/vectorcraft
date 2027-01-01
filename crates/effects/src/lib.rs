@@ -142,9 +142,9 @@ pub use group::{
     each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
     evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around,
     has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
-    keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, only_holds_members, own_paint_shapes,
-    paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances, replaces_members,
-    reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies, solids_may_carry_raster, takes_part,
+    keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, merged_from, only_holds_members,
+    own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances,
+    replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies, solids_may_carry_raster, takes_part,
     takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
@@ -178,7 +178,7 @@ pub use placed::{
     place_from_file, place_symbol_effects, placed_symbol_effects, plain_transforms, symbol_looks,
 };
 pub use placed_image::PlacedImage;
-pub use placement::pinned_gradient_item;
+pub use placement::{ShownGradients, fits_gradients_otherwise, keeps_fit, piece_look, pinned_gradient_item, pinned_shape_appearance};
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, OutlinePlacements, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET, below_only_from,
     blend_mode, changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in,

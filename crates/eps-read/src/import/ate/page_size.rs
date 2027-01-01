@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vectorcraft_doc::text::FONT_SIZE;
 use vectorcraft_doc::{CharStyle, Document, NodeKind, TextKind, TextObject, cancel};
 
+use super::super::ai;
 use super::super::native::{MAX_TEXT, letters};
 use super::super::text::postscript_form;
 use super::{FrameKind, Story, Style, Texts, Val, frame_turn};
@@ -16,8 +17,9 @@ use super::{FrameKind, Story, Style, Texts, Val, frame_turn};
 /// the sizes the page gives it.
 const MAX_SETTINGS: usize = 32;
 
-/// The most page units larger than a point that are tried.
-const MAX_UNITS: usize = 8;
+/// The maximum number of units larger than a point that [`agreed_sizes`] tries, counting the pages' units
+/// and the Large Canvas scale together. With more units, type keeps the sizes the page gives it.
+const MAX_UNITS: usize = 9;
 
 /// How far a drawn em may be from the text document's, in points, or as a share of it when that is
 /// more: a page rounds its matrices.
@@ -27,13 +29,14 @@ const EM_ROUNDING: (f64, f64) = (0.002, 1e-4);
 const LEADING_ROUNDING: f64 = 0.001;
 
 /// Recovers font sizes and character scales from the editing data when the letters, font, and drawn
-/// em match. `units` are the pages' user-space units in points. Ambiguous matches keep the page's sizes.
+/// em match. `units` are the pages' user-space units in points, and the data can be at its large canvas
+/// scale too ([`ai::data_units`]). Ambiguous matches keep the page's sizes.
 /// Cancellation can leave some type changed. The caller checks for cancellation.
 pub fn recover_ai_page_sizes(doc: &mut Document, decoded: &[u8], units: &[f64]) {
     if holds_sized_type(doc)
         && let Some(texts) = Texts::read(decoded)
     {
-        texts.recover_page_sizes(doc, units);
+        texts.recover_page_sizes(doc, &ai::data_units(units, ai::canvas_scale(decoded)));
     }
 }
 

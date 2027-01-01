@@ -117,6 +117,25 @@ fn order_moves_only_layers_into_the_layer_list() {
     assert_eq!(document(&mut s), before);
 }
 
+/// The art of an opacity mask is a plain group, so the layer it is edited on takes no layer. The object
+/// with the mask does not go into its own mask.
+#[test]
+fn order_moves_no_layer_into_an_opacity_mask_being_edited() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [a, b]})).unwrap();
+    let other = id(&s.execute("layer.new", &json!({})).unwrap());
+    let editing = s.execute("transparency.editOpacityMask", &json!({"id": a})).unwrap()["layer"].as_u64().unwrap();
+    let art = children(&s, editing)[0];
+    let before = document(&mut s);
+    for moved in [other, a] {
+        let e = patch(&mut s, &json!({"order": [{"parent": editing, "children": [art, moved]}]})).unwrap_err().to_string();
+        assert!(e.contains(vectorcraft_engine::cmd::STOP_EDITING_OPACITY_MASK), "{e}");
+        assert_eq!(document(&mut s), before);
+    }
+    patch(&mut s, &json!({"order": [{"parent": editing, "children": [art, c]}]})).unwrap();
+    assert_eq!(children(&s, editing), [art, c]);
+}
+
 #[test]
 fn a_failing_patch_changes_nothing() {
     let (mut s, layer, [a, b, c]) = three_rectangles();
