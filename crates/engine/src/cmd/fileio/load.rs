@@ -1715,7 +1715,7 @@ impl<'a> FileBytes<'a> {
         }?;
         let format = detect("", bytes).map_or("", |format| format.id);
         let stores_rgb = match format {
-            "tiff" => Some(vectorcraft_doc::cmyk::tiff_is_rgb(bytes)),
+            "tiff" => Some(super::tiffread::untagged_rgb(bytes)),
             "psd" | "psb" => Some(psdread::untagged_rgb(bytes)),
             // A Targa file has no signature. Its palette counts as RGB.
             "" if super::tgaread::is_targa(bytes) => Some(!super::tgaread::is_gray(bytes)),
