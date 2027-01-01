@@ -657,7 +657,9 @@ fn crop_area_active<'a>(lines: impl Iterator<Item = &'a [u8]>, forward: bool) ->
 }
 
 /// The palette of a `.ai` file's editing data, as [`palette`] reads it.
+#[derive(Default)]
 pub struct PaletteSwatches {
+    /// The swatches outside the groups, `[None]` first; empty without a palette, which leaves `notes` only.
     pub swatches: Vec<Swatch>,
     pub groups: Vec<vectorcraft_color::swatch::SwatchGroup>,
     /// The patterns the editing data defines that a swatch paints with, named apart from the given
@@ -869,7 +871,8 @@ fn pattern_tiles(patterns: &[PatternDef]) -> HashMap<&str, Rect> {
 /// layers aren't read: the swatches its PDF part has are the defaults (#4036). They come as
 /// [`read`] makes them, with pattern swatches only for the patterns in `patterns` and those the
 /// editing data defines, which are named apart from `patterns` ([`beside`]); `None` when the
-/// palette is empty or reading stops before it. Art the patterns give no color is black in the
+/// palette is empty or reading stops before it. Where definitions were left out for a limit, it has
+/// no swatches and the note on them in place of `None`. Art the patterns give no color is black in the
 /// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
 /// keeps the notes on those the swatches take.
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
@@ -878,7 +881,9 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     // The swatches come before the patterns are renamed: a name in the file is never one given here.
     let defined = std::mem::take(&mut r.doc.patterns);
     let mut palette_names = PaletteNameNotes::default();
-    let (mut swatches, mut groups) = r.palette_swatches(&defined, patterns, Some(&mut palette_names))?;
+    let Some((mut swatches, mut groups)) = r.palette_swatches(&defined, patterns, Some(&mut palette_names)) else {
+        return r.definitions_note().map(|note| PaletteSwatches { notes: vec![note.to_owned()], ..Default::default() });
+    };
     let (defined, renamed) = beside(defined, patterns);
     // A swatch of a pattern the editing data defines paints with that pattern, under the name it got.
     for s in swatches.iter_mut().chain(groups.iter_mut().flat_map(|g| &mut g.swatches)) {

@@ -1725,6 +1725,9 @@ struct Reader<'a> {
     /// The fewest objects the file would have had with art left out for lack of room, excluding the graph
     /// designs made before that art. The value is `usize::MAX` when no art was left out for lack of room.
     refused_nodes: usize,
+    /// Whether the symbol or brush art that this reader reads is left out because a placed PDF in it is past
+    /// a limit, which doesn't stop the reading.
+    definition_past_limit: bool,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
     designs_plain: bool,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
@@ -2147,6 +2150,7 @@ impl<'a> Reader<'a> {
             design_past_limit: false,
             design_objects: 0,
             refused_nodes: usize::MAX,
+            definition_past_limit: false,
             designs_plain: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),

@@ -17523,6 +17523,26 @@ fn symbols_read_beside_a_page_say_when_some_are_past_the_limit() {
     assert!(crate::is_loss(read::DEFINITIONS_LEFT_OUT), "writing over the file would lose them");
 }
 
+/// A file that opens from its page has one note when it has more patterns than are read, with a palette and without one.
+/// The page keeps its own swatches where there is no palette.
+#[test]
+fn a_file_read_beside_a_page_says_when_patterns_are_past_the_limit() {
+    let white = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\nPB\n%AI5_EndPalette\n";
+    for (more, palette) in [(0, ""), (1, ""), (1, white)] {
+        let defs: String = (0..read::MAX_PATTERNS + more).map(|i| DOTS.replace("(Dots)", &format!("(P{i})"))).collect();
+        let private = crate::import::tests_native::private(&stream(&format!("{defs}{palette}")));
+        let page = Document::new(100.0, 100.0);
+        let own: Vec<String> = page.swatches.iter().map(|s| s.name.clone()).collect();
+        let (doc, warnings, read) = crate::layered_ai(&private, page, vec![], false, true, 1.0).unwrap();
+        assert!(!read, "{warnings:?}");
+        let notes = warnings.iter().filter(|w| *w == read::DEFINITIONS_LEFT_OUT).count();
+        assert_eq!(notes, more, "a palette of {} bytes: {warnings:?}", palette.len());
+        let names: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+        let want: Vec<&str> = if palette.is_empty() { own.iter().map(String::as_str).collect() } else { vec!["[None]", "White"] };
+        assert_eq!(names, want, "{more} past the limit");
+    }
+}
+
 /// The symbols read for a file that opens from its page come with a note when a font name in them was cut short.
 #[test]
 fn symbols_read_beside_a_page_say_when_a_font_name_was_cut_short() {
