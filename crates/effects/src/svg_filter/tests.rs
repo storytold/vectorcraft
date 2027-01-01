@@ -1323,6 +1323,10 @@ fn the_sum_of_a_filter_form_tells_which_filters_one_on_an_object_can_be() {
     let user = Units { box_lengths: Some(false), box_region: Some(false), subregions: false };
     let sums = ["10", "10.001"].map(|dx| form(region, &format!(r#"dx="{dx}" dy="2""#)).sum(user));
     assert_eq!(sums.map(|sum| drawn.sums_of(user, object).contains(&sum)), [true, false]);
+    // The sides of a subregion are the same numbers there too.
+    let all_user = Units { subregions: true, ..user };
+    let sums = ["24", "24.1"].map(|width| form(region, &format!(r#"dx="10" dy="2" x="96" y="48" width="{width}" height="24""#)).sum(all_user));
+    assert_eq!(sums.map(|sum| cut.sums_of(all_user, object).contains(&sum)), [true, false]);
     // No length is a fraction of a box without a width, so each filter can be the one on it.
     let flat = Rect::new(100.0, 50.0, 100.0, 70.0);
     assert_eq!(drawn.sums_of(units, flat), f64::NEG_INFINITY..=f64::INFINITY);

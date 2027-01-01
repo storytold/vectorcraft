@@ -470,6 +470,17 @@ mod tests {
         }
     }
 
+    /// usvg also reads attributes in the SVG, XLink and XML namespaces by their local names.
+    #[test]
+    fn a_copy_of_a_filter_with_a_prefixed_result_is_found() {
+        let namespaces = r#"xmlns:s="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink""#;
+        for prefix in ["s", "xlink", "xml"] {
+            let filter = format!(r#"<filter id="f0" {namespaces}><feOffset in="SourceGraphic" {prefix}:result="result" dx="3"/></filter>"#);
+            let (effects, _) = on_squares(1, |_| filter.clone());
+            assert_eq!(params(&effects, "name"), ["f0", "f0"], "{prefix}");
+        }
+    }
+
     /// The regions of these shadows depend on the viewport, so the copy is close to all of them. When they are too
     /// many to compare, the blend mode that export recorded on its own one can't be told.
     #[test]

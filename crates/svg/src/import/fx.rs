@@ -164,7 +164,7 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
 pub(crate) struct Source {
     xml: String,
     primitives: Vec<String>,
-    /// Whether a primitive has an explicit `result="result"` attribute.
+    /// Whether a primitive has an explicit `result="result"` attribute, as usvg reads it ([`super::budget::value`]).
     names_result: bool,
     /// Whether its primitives measure lengths in the object's box (`primitiveUnits="objectBoundingBox"`).
     box_units: bool,
@@ -306,7 +306,7 @@ fn sources_matching(
                 .children()
                 .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && PRIMITIVES.contains(&p.tag_name().name()))
                 .map(|p| {
-                    names_result |= p.attribute("result") == Some("result");
+                    names_result |= super::budget::value(p, "result") == Some("result");
                     has_subregions |= REGION_SIDES.iter().any(|&side| p.has_attribute(side));
                     in_units += usize::from(vectorcraft_effects::svg_filter::measured_sides(p).next().is_some());
                     p.tag_name().name().to_string()
