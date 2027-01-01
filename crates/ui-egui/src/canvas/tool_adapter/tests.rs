@@ -442,43 +442,43 @@ fn dashed_guides(app: &mut VectorcraftApp) -> usize {
 }
 
 /// A plug-in's hover guides follow the pointer while a panel shows in its icon column's flyout, as beside a docked
-/// panel, but not while a popup is open too, drawn before the flyout or after it.
+/// panel, but not while a popup is open too. The popup has the keys above the flyout and under it.
 #[test]
 fn a_plugin_tool_hovers_while_a_panel_shows_in_its_flyout() {
     use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
     use craft::ui::display::Text;
     use craft::ui::popover::Popover;
+    use craft::ui::runtime::overlay;
 
     let id = "test.ui.tool.hovers.flyout";
     let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app_with_a_hovering_tool(id));
     let ctx = app.ui_ctx().clone().expect("the app has a window");
     let at = app.canvas_view().expect("the canvas is laid out").to_screen(Point::new(100.0, 100.0));
-    let popup = |ui: &mut egui::Ui| {
-        Popover::new("Options", Bind::given(true)).at_point(at + egui::vec2(0.0, 300.0)).show(ui, |ui, _| {
-            Text::new("Elsewhere").show(ui);
-        });
-    };
+    let flyout = *crate::panel_docking::panel_layers(&app).first().expect("the flyout is open");
     let mut time = 1.0;
-    for (before, after) in [(false, false), (true, false), (false, false), (false, true)] {
+    // With `raised` the flyout goes above the popup, as it does when it is pressed.
+    for (popup, raised) in [(false, false), (true, false), (true, true), (false, false)] {
         for by in [0.0, 1.0, 2.0] {
             time += 0.05;
             let events = vec![egui::Event::PointerMoved(at + egui::vec2(by, 0.0))];
             crate::testing::part_frame(&mut app, &ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |app, ui| {
-                if before {
-                    popup(ui);
+                if popup {
+                    Popover::new("Options", Bind::given(true)).at_point(at + egui::vec2(0.0, 300.0)).show(ui, |ui, _| {
+                        Text::new("Elsewhere").show(ui);
+                    });
+                }
+                if raised {
+                    overlay::raise(ui.ctx(), flyout);
                 }
                 app.tick(ui.ctx());
                 app.ui(ui);
-                if after {
-                    popup(ui);
-                }
             });
         }
-        let alone = !before && !after;
-        if alone {
-            crate::opening::tests::assert_only_the_flyout(&app);
-        }
-        assert_eq!(dashed_guides(&mut app), usize::from(alone), "a popup before the flyout: {before}, after it: {after}");
+        let case = format!("a popup is open: {popup}, the flyout is above it: {raised}");
+        assert!(app.any_dialog_open(), "the flyout is open, {case}");
+        assert_eq!(overlay::top(&ctx) == Some(flyout), !popup || raised, "the top layer, {case}");
+        assert_eq!(app.dialog_has_keys(), popup, "the popup has the keys, {case}");
+        assert_eq!(dashed_guides(&mut app), usize::from(!popup), "the guides, {case}");
     }
     app.run("plugin.remove", serde_json::json!({"id": id})).unwrap();
 }

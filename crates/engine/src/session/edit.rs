@@ -3071,7 +3071,8 @@ impl Session {
     /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
     /// The shown selection stays when it names the same art in the confirmed document. When the preview selected art it
     /// made, or points of a path it recut ([`shown_base_selection`] leaves those out), or took art or points out of the
-    /// selection ([`left_of_selection`]), the selection the dialog began with is back, as after Cancel.
+    /// selection ([`left_of_selection`]), the selection the dialog began with is back, as after Cancel. What a command
+    /// selected or deselected during the preview stays ([`Interaction::preview_selection_changed`]).
     /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
     pub(crate) fn leave_dialog_preview(&mut self) -> Result<bool> {
         if self.previewing || !self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) {
@@ -3086,11 +3087,13 @@ impl Session {
     pub(crate) fn cancel_dialog_preview_for_tool(&mut self) -> Result<()> {
         let st = self.doc()?;
         let (shown, selection) = (st.doc.clone(), st.selection.clone());
+        let chosen = st.interaction.as_ref().is_some_and(|it| it.preview_selection_changed);
         self.discard_dialog_preview()?;
         let st = self.doc_mut()?;
         let mut confirmed = selection.clone();
         shown_base_selection(&mut confirmed, &shown, &st.doc);
-        if confirmed != selection || st.selection == selection || left_of_selection(&selection, &st.selection, &shown, &st.doc) {
+        let left = || !chosen && left_of_selection(&selection, &st.selection, &shown, &st.doc);
+        if confirmed != selection || st.selection == selection || left() {
             return Ok(());
         }
         let steps = selection_steps(&selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());

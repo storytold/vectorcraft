@@ -652,19 +652,15 @@ impl VectorcraftApp {
     }
 }
 
-/// Whether the last pass showed a layer matching the filter, or a popup that is not one of `left_out` on top.
+/// Whether the last pass showed a layer matching the filter, or a popup that is not one of `left_out`, also under one of
+/// them.
 pub(crate) fn layer_open(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id]) -> bool {
     layer_open_for(ctx, filter, left_out, false)
 }
 
 fn layer_open_for(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id], menu_pick: bool) -> bool {
     // A delivered menu command leaves out the entire menu family, but other popups still own keys.
-    if menu_pick {
-        return overlay::any_open(ctx, filter)
-            || overlay::open_popups(ctx).iter().any(|(id, _, _)| !left_out.contains(id) && !craft::ui::menu::bar::owns_popup(ctx, *id));
-    }
-    // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-    let popup =
-        || overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup && !left_out.contains(&e.id));
-    overlay::any_open(ctx, filter) || popup()
+    // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing: it is no popup.
+    let counts = |id: egui::Id| !left_out.contains(&id) && !(menu_pick && craft::ui::menu::bar::owns_popup(ctx, id));
+    overlay::any_open(ctx, filter) || overlay::open_popups(ctx).iter().any(|(id, _, _)| counts(*id))
 }

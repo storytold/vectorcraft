@@ -1396,30 +1396,50 @@ fn a_press_after_a_preview_that_removed_selected_art_keeps_the_selection_before_
 }
 
 /// What a command selected or deselected while a dialog's preview showed stays after the press that takes the preview
-/// off, also when the preview removed other selected art.
+/// off, in the session and in a replay of its journal: also when the preview removed other selected art, and when the
+/// command selected what the preview had left.
 #[test]
 fn a_press_after_a_preview_keeps_what_a_command_selected_during_it() {
-    let (mut s, _, _) = two_squares(true);
-    s.select_tool("rectangle", view()).unwrap();
-    s.begin_interaction("Move").unwrap();
-    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    let both_selected = || {
+        let (mut s, target, other) = two_squares(true);
+        s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+        s.select_tool("rectangle", view()).unwrap();
+        s.begin_interaction("Preview").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        (s, target, other)
+    };
+    let press = |s: &mut Session| {
+        pointer(s, PointerKind::Down, 300.0, 300.0);
+        let selection = s.doc().unwrap().selection.clone();
+        let mut replayed = Session::new();
+        replay_from(s, 0, &mut replayed);
+        assert_eq!(replayed.doc().unwrap().selection.objects, selection.objects, "the replay has the same objects selected");
+        selection
+    };
+
+    let (mut s, _, _) = both_selected();
     s.preview("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
-    pointer(&mut s, PointerKind::Down, 300.0, 300.0);
-    assert!(s.doc().unwrap().selection.is_empty(), "nothing is selected");
+    assert!(press(&mut s).is_empty(), "deselected while both squares showed");
 
-    let (mut s, target, other) = two_squares(true);
-    s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
-    s.select_tool("rectangle", view()).unwrap();
-    s.begin_interaction("Preview").unwrap();
-    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    let (mut s, _, _) = both_selected();
+    s.preview("edit.clear", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(press(&mut s).is_empty(), "deselected while neither square showed");
+
+    let (mut s, target, other) = both_selected();
+    s.preview("edit.clear", &json!({"ids": [target.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [other], "the preview leaves the other square selected");
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert_eq!(press(&mut s).objects, [other], "the square that was picked while it alone showed");
+
+    let (mut s, target, other) = both_selected();
     let cleared_and_picked = json!({"commands": [
         {"command": "edit.clear", "params": {"ids": [target.0]}},
         {"command": "select.anchors", "params": {"id": other.0, "anchors": [[0, 1]], "mode": "set"}}
     ]});
     s.preview("command.batch", &cleared_and_picked).unwrap();
-    pointer(&mut s, PointerKind::Down, 300.0, 300.0);
-    let selection = &s.doc().unwrap().selection;
+    let selection = press(&mut s);
     assert_eq!(selection.objects, [other], "the other square alone");
     assert_eq!(selection.anchors[&other], std::collections::BTreeSet::from([(0, 1)]), "with its point");
 }
