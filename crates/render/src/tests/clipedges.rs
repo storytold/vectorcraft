@@ -4,9 +4,10 @@
 
 use super::clip::with_effect;
 use super::meshwarp::png_of;
-use crate::group::{CLIPS_PUSHED_AGAIN, PIECE_LAYERS};
+use crate::geometry::{EDGE_SEGMENTS_READ, FillEdge};
+use crate::group::{CLIPS_PUSHED_AGAIN, ClipPath, PIECE_LAYERS};
 use crate::*;
-use craft_geom::{PathData, Point, SubPath, shapes};
+use craft_geom::{PathData, Point, SubPath, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
@@ -210,6 +211,32 @@ fn a_distorted_image_leaves_a_clip_path_without_an_edge_in_it_on_the_context() {
     }
 }
 
+/// The outline of a long clip path is read once to find the objects on its edge, however many objects lie inside it.
+#[test]
+fn a_long_clip_path_is_read_once_for_all_its_objects() {
+    const LINES: usize = 2000;
+    let art: Art = |d, blend| {
+        let corner = |i: usize| Point::new(50.0, 50.0) + Vec2::from_angle((360.0 * i as f64 / LINES as f64).to_radians()) * 45.0;
+        let clip = PathData::single(SubPath::polyline(&(0..LINES).map(corner).collect::<Vec<_>>(), true));
+        // Each stroke is drawn in a layer that its path clips. Twenty paths lie in the middle of the clip, and the last one lies
+        // across its left side.
+        let inside = (0..20).map(|i| Rect::new(30.0 + f64::from(i), 40.0, 40.0 + f64::from(i), 60.0));
+        let mut art = vec![small_square(d, blend)];
+        for path in inside.chain([Rect::new(0.0, 45.0, 10.0, 55.0)]) {
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+            st.align = StrokeAlign::Inside;
+            art.push(stroked(d, shapes::rectangle(path), st));
+        }
+        clip_group(d, clip, art)
+    };
+    EDGE_SEGMENTS_READ.set(0);
+    CLIPS_PUSHED_AGAIN.set(0);
+    render(&page(art, BlendMode::Multiply, AROUND), Affine::IDENTITY, 0);
+    assert_eq!(CLIPS_PUSHED_AGAIN.get(), 1, "the clip paths that the strokes take off the context");
+    let read = EDGE_SEGMENTS_READ.get();
+    assert!(read < 2 * LINES, "{read} segments read for 21 strokes");
+}
+
 /// An object that lies inside a clip is a few pixels from its edge. A glow from the sides of the object is as strong there
 /// as it is where the clip cuts the finished art.
 #[test]
@@ -309,8 +336,8 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
         path
     };
     let clip_paths = vec![
-        (with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned),
-        (shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY),
+        ClipPath::new(with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned),
+        ClipPath::new(shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY),
     ];
     let art = with_hole(SQUARE, Rect::new(40.0, 50.0, 50.0, 60.0));
     let drawn = |layer: Option<Rect>| {
@@ -346,8 +373,8 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
     }
 }
 
-/// The edge of a shape lies in a box that its outline runs through. It does not lie in a box that is inside the shape,
-/// outside it, or only in the bounds of one of its segments.
+/// The edge of a shape lies in a box that its outline runs through, also in a shape with a long outline. It does not
+/// lie in a box that is inside the shape, outside it, or only in the bounds of one of its segments.
 #[test]
 fn the_edge_of_a_shape_lies_where_its_outline_runs() {
     let at = |x: f64, y: f64| Rect::new(x - 2.0, y - 2.0, x + 2.0, y + 2.0);
@@ -372,6 +399,12 @@ fn the_edge_of_a_shape_lies_where_its_outline_runs() {
         ("the way from the diamond to the square", &two, at(150.0, 12.5), false),
         ("a path without points", &BezPath::new(), at(0.0, 0.0), false),
     ] {
-        assert_eq!(crate::geometry::edge_may_meet(shape, area), expected, "{what}");
+        assert_eq!(FillEdge::new(shape).may_meet(area), expected, "{what}");
     }
+    // The arc covers three quarters of a circle in 750 lines. A fill closes it with a line from the top to the right side.
+    let arc: Vec<Point> = (0..=750).map(|i| Point::new(50.0, 50.0) + Vec2::from_angle((0.36 * f64::from(i)).to_radians()) * 50.0).collect();
+    let edge = FillEdge::new(&path(&arc, false));
+    assert_eq!(arc.iter().position(|p| !edge.may_meet(at(p.x, p.y))), None, "the points of a long arc");
+    let others = [(75.0, 25.0), (50.0, 50.0), (90.0, 10.0)].map(|(x, y)| edge.may_meet(at(x, y)));
+    assert_eq!(others, [true, false, false], "the line that closes the arc, the middle of the circle, and a place beyond that line");
 }

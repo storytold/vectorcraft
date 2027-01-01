@@ -3,7 +3,7 @@
 //! non-isolated group whose content blends is drawn offscreen over a copy of its backdrop, so its
 //! children blend with the art below it, then mixed back in (backdrop-copy compositing).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::kurbo::Shape as _;
 use craft_geom::{Affine, BezPath, FillRule, Rect};
@@ -12,6 +12,7 @@ use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, Shared, SymbolBo
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
+use crate::geometry::FillEdge;
 use crate::{Frame, RasterizeBand, Renderer, blend_mode, fill_rule};
 
 /// How a group composites onto what is below it.
@@ -66,8 +67,27 @@ pub(crate) enum Mask {
 /// The callback must leave its captures usable for the next call.
 pub(crate) type Content<'d> = dyn FnMut(&mut Renderer, &mut RenderContext, &Frame) + 'd;
 
-/// A clip path pushed on a context: path, rule and transform.
-pub(crate) type ClipPath = (BezPath, FillRule, Affine);
+/// A clip path pushed on a context.
+#[derive(Clone)]
+pub(crate) struct ClipPath {
+    path: BezPath,
+    rule: FillRule,
+    transform: Affine,
+    /// The edge of `path`, measured when a layer first asks where it runs.
+    edge: OnceLock<FillEdge>,
+}
+
+impl ClipPath {
+    pub(crate) fn new(path: BezPath, rule: FillRule, transform: Affine) -> Self {
+        Self { path, rule, transform, edge: OnceLock::new() }
+    }
+
+    /// Can an edge of the clip path lie in `pixels` of its context?
+    fn edge_may_meet(&self, pixels: Rect) -> bool {
+        let edge = self.edge.get_or_init(|| FillEdge::new(&self.path));
+        edge.may_meet(self.transform.inverse().transform_rect_bbox(pixels))
+    }
+}
 
 /// The clip paths that [`Renderer::push_clipped_layer`] or [`Renderer::push_blur_layer`] takes off its context.
 /// [`Renderer::pop_clipped_layer`] pushes them again.
@@ -128,7 +148,7 @@ impl Renderer {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(rule));
             ctx.push_clip_path(path);
-            self.clip_paths.push((path.clone(), rule, f.view));
+            self.clip_paths.push(ClipPath::new(path.clone(), rule, f.view));
             draw(self, ctx, f);
             self.clip_paths.pop();
             ctx.pop_clip_path();
@@ -532,7 +552,7 @@ impl Renderer {
     /// touches.
     fn first_clip_near(&self, area: Rect) -> Option<usize> {
         let pixels = area.inflate(1.0, 1.0);
-        self.clip_paths.iter().position(|(path, _, xf)| crate::geometry::edge_may_meet(path, xf.inverse().transform_rect_bbox(pixels)))
+        self.clip_paths.iter().position(|clip| clip.edge_may_meet(pixels))
     }
 
     /// Close the layer that [`Self::push_clipped_layer`] or [`Self::push_blur_layer`] opened and push the clip paths it
@@ -1011,10 +1031,10 @@ fn group_pixmaps(isolated: bool, blend: Blend) -> u64 {
 
 /// Push `clips` on `ctx` in their order.
 fn push_clips(ctx: &mut RenderContext, clips: &[ClipPath]) {
-    for (path, rule, xf) in clips {
-        ctx.set_transform(*xf);
-        ctx.set_fill_rule(fill_rule(*rule));
-        ctx.push_clip_path(path);
+    for clip in clips {
+        ctx.set_transform(clip.transform);
+        ctx.set_fill_rule(fill_rule(clip.rule));
+        ctx.push_clip_path(&clip.path);
     }
 }
 

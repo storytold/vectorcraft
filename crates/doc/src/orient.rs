@@ -620,19 +620,18 @@ mod tests {
     /// group's own paint make needless.
     #[test]
     fn a_shown_member_answers_before_the_clipping_path_is_copied() {
-        let copies = |group: &Node| {
-            let before = crate::node::NODES_CLONED.with(std::cell::Cell::get);
-            assert!(group.shows_art());
-            crate::node::NODES_CLONED.with(std::cell::Cell::get) - before
-        };
-        let marked = clip_of_hidden_art(marks(true));
-        assert!(copies(&marked) > 0, "only the clipping path's marks show");
-        let mut shown = marked.clone();
+        let cloned = || crate::node::NODES_CLONED.with(std::cell::Cell::get);
+        let mut shown = clip_of_hidden_art(marks(true));
+        let before = cloned();
+        let mut painted = shown.clone();
+        assert_eq!(cloned() - before, 1, "a copy of the group counts");
         Arc::make_mut(&mut shown.children_mut().unwrap()[1]).visible = true;
-        assert_eq!(copies(&shown), 0, "a shown member");
-        let mut painted = marked.clone();
         painted.appearance = Appearance::default_art().into();
-        assert_eq!(copies(&painted), 0, "the group's own paint");
+        for (what, group) in [("a shown member", shown), ("the group's own paint", painted)] {
+            let before = cloned();
+            assert!(group.shows_art(), "{what}");
+            assert_eq!(cloned() - before, 0, "{what}: the objects copied");
+        }
     }
 
     #[test]

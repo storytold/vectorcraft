@@ -1,4 +1,5 @@
 use super::{BezPath, Rect, kurbo};
+use crate::kept_paths::{RUN, segment_controls};
 
 /// Most dashes a dotted guide is drawn with (1.5 on, 2.5 off on screen); a longer one is solid.
 pub(crate) const MAX_GUIDE_DASHES: f64 = 100_000.0;
@@ -62,25 +63,60 @@ pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Can an edge of the area that `path` fills lie in `r`? False only when none does: an edge that passes close to
-/// `r` can count as well, since a segment is halved at most six times to follow it.
-pub(crate) fn edge_may_meet(path: &BezPath, r: Rect) -> bool {
-    fn may_meet(segment: kurbo::PathSeg, r: Rect, halvings: u32) -> bool {
-        if !rects_overlap(crate::kept_paths::segment_controls(segment), r) {
-            return false;
-        }
-        if halvings == 0 {
-            return true;
-        }
-        let (a, b) = kurbo::ParamCurve::subdivide(&segment);
-        may_meet(a, r, halvings - 1) || may_meet(b, r, halvings - 1)
+#[cfg(test)]
+thread_local! {
+    /// How many segments each [`FillEdge`] read on this thread: all of its path once, and those of a run again for
+    /// each area that meets the box of the run.
+    pub(crate) static EDGE_SEGMENTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The edge of the area that a path fills. [`Self::may_meet`] skips each run of segments whose box is not near.
+#[derive(Clone)]
+pub(crate) struct FillEdge {
+    /// The segments of the path and the lines that close its subpaths.
+    segments: Vec<kurbo::PathSeg>,
+    /// The box around each run of [`RUN`] segments. The last run can be shorter.
+    runs: Vec<Rect>,
+}
+
+impl FillEdge {
+    pub(crate) fn new(path: &BezPath) -> Self {
+        // A fill closes each subpath with a line from its last point to its first.
+        let els = path.elements();
+        let closed = els.iter().enumerate().flat_map(|(i, el)| {
+            let ends_another = i > 0 && matches!(el, kurbo::PathEl::MoveTo(_));
+            ends_another.then_some(kurbo::PathEl::ClosePath).into_iter().chain([*el])
+        });
+        let end = (!els.is_empty()).then_some(kurbo::PathEl::ClosePath);
+        let segments: Vec<_> = kurbo::segments(closed.chain(end)).collect();
+        #[cfg(test)]
+        EDGE_SEGMENTS_READ.set(EDGE_SEGMENTS_READ.get() + segments.len());
+        let runs = segments.chunks(RUN).filter_map(|run| run.iter().copied().map(segment_controls).reduce(|a, b| a.union(b))).collect();
+        Self { segments, runs }
     }
-    // A fill closes each subpath with a line from its last point to its first.
-    let els = path.elements();
-    let closed = els.iter().enumerate().flat_map(|(i, el)| {
-        let ends_another = i > 0 && matches!(el, kurbo::PathEl::MoveTo(_));
-        ends_another.then_some(kurbo::PathEl::ClosePath).into_iter().chain([*el])
-    });
-    let end = (!els.is_empty()).then_some(kurbo::PathEl::ClosePath);
-    kurbo::segments(closed.chain(end)).any(|segment| may_meet(segment, r, 6))
+
+    /// Can the edge lie in `r`? False only when none of it does: an edge that passes close to `r` can count as well,
+    /// since a segment is halved at most six times to follow it.
+    pub(crate) fn may_meet(&self, r: Rect) -> bool {
+        self.segments.chunks(RUN).zip(&self.runs).any(|(run, bounds)| {
+            if !rects_overlap(*bounds, r) {
+                return false;
+            }
+            #[cfg(test)]
+            EDGE_SEGMENTS_READ.set(EDGE_SEGMENTS_READ.get() + run.len());
+            run.iter().any(|segment| segment_may_meet(*segment, r, 6))
+        })
+    }
+}
+
+/// Can `segment` lie in `r`? It is halved at most `halvings` times to follow it.
+fn segment_may_meet(segment: kurbo::PathSeg, r: Rect, halvings: u32) -> bool {
+    if !rects_overlap(segment_controls(segment), r) {
+        return false;
+    }
+    if halvings == 0 {
+        return true;
+    }
+    let (a, b) = kurbo::ParamCurve::subdivide(&segment);
+    segment_may_meet(a, r, halvings - 1) || segment_may_meet(b, r, halvings - 1)
 }
