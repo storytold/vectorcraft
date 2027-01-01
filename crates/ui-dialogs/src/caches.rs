@@ -1,4 +1,8 @@
 //! What the dialogs and panels of this crate use of the app's `caches`.
 
-/// `CanvasCache::artboard_thumbs`: thumbnails keyed by document UID, revision, and stroke trimming key.
-pub type ArtboardThumbsCache = ((u64, u64, u64), Vec<Option<egui::TextureHandle>>);
+/// What the artboard thumbnails of a document are kept under ([`crate::export_for_screens::artboards_key`]): its UID and
+/// revision, the stroke trimming key, and what pictures show besides the document.
+pub type ArtboardsKey = (u64, u64, u64, u64);
+
+/// `CanvasCache::artboard_thumbs`: the thumbnails of the artboards of one document, by [`ArtboardsKey`].
+pub type ArtboardThumbsCache = (ArtboardsKey, Vec<Option<egui::TextureHandle>>);
