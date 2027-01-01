@@ -12902,7 +12902,9 @@ already walks Image Trace. Short agent entry points:
   color?, closeGaps?}` (Object › Live Paint › Gap Options). Make gives each covered face the fill rows that draw of
   its front-most covering source that has one, including compound paths with shared curved boundaries, and each edge
   the stroke rows that draw of its source. An edge made by a clipping mask takes the stroke rows of the front-most
-  source behind it whose own outline shows there and has a stroke that draws, if any. A row draws when it is shown
+  source behind it whose own outline shows there and has a stroke that draws, if any. A selected clipping path counts
+  with its whole outline: the group made of it alone takes its place as the clipping path, and one made of it and
+  other paths releases the clip. A row draws when it is shown
   and has paint and an opacity above 0; a stroke also needs a weight above 0, and a source whose opacity is 0 has no
   rows that draw. The rows keep their order
   and settings (opacity, blending mode, effects, overprint, and a stroke's weight, caps, joins, dashes and alignment),

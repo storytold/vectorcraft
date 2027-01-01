@@ -2266,6 +2266,50 @@ fn moving_art_into_nested_live_paint_releases_both_clips_before_rebuilding() {
     assert!(opaque(&render(&s), 80, 65), "the outer clip's other art shows");
 }
 
+/// Live Paint takes the outline of a clipping path that is a path. A group made of that path alone clips in its place. A
+/// group made of it and other art, and one that it goes into, get its face, and the clip is released.
+#[test]
+fn live_paint_takes_the_outline_of_a_path_that_clips() {
+    use vectorcraft_tools::builder::{faces, is_live_paint, sources};
+
+    let mut s = session();
+    let rect = |s: &mut Session, x: i32, y: i32, width: i32, height: i32| {
+        id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": width, "height": height})).unwrap())
+    };
+    let (outside, art, mask) = (rect(&mut s, 80, 0, 10, 10), rect(&mut s, 0, 0, 40, 100), rect(&mut s, 20, 40, 40, 40));
+    let inner = id_of(&s.execute("object.group", &json!({"ids": [outside.0]})).unwrap());
+    let live = id_of(&s.execute("livePaint.make", &json!({"ids": [inner.0]})).unwrap());
+    let src = sources(s.doc().unwrap().doc.node(live).unwrap()).unwrap().id;
+    select(&mut s, &[art, mask]);
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [mask.0], "color": "#000000"})).unwrap();
+    for (command, params, made, clips) in [
+        ("livePaint.make", json!({"ids": [mask.0]}), 1, true),
+        ("livePaint.fill", json!({"ids": [mask.0], "point": [50, 60], "color": "#ff0000"}), 1, true),
+        // The art beside the mask, the mask beside the art, and where they overlap.
+        ("livePaint.make", json!({"ids": [art.0, mask.0]}), 3, false),
+        ("livePaint.merge", json!({"ids": [live.0, mask.0]}), 2, false),
+        ("layer.move", json!({"ids": [mask.0], "target": live.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": live.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": src.0}), 2, false),
+        ("node.move", json!({"id": mask.0, "parent": inner.0}), 2, false),
+    ] {
+        let what = format!("{command} {params}");
+        s.execute(command, &params).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let around = d.ancestry(mask).unwrap();
+        let group = around.iter().filter_map(|id| d.node(*id)).find(|n| is_live_paint(n)).expect("the mask is among a group's paths");
+        assert_eq!(faces(group).len(), made, "{what}");
+        assert_eq!(clips_by(&s, clip), clips.then_some(group.id), "{what}");
+        let shown = render(&s);
+        assert_eq!(opaque(&shown, 10, 10), !clips, "{what}: the art outside the mask");
+        // Only the mask's own face is there, which a released clip shows.
+        assert!(clips || opaque(&shown, 50, 60), "{what}: the mask's face");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, clip), Some(mask), "{what}: undo");
+    }
+}
+
 #[test]
 fn pathfinder_unite_preserves_the_replaced_mask() {
     check_mask_conversion("object.pathfinder.unite", json!({}));
