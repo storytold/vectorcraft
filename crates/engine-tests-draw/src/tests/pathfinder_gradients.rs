@@ -146,9 +146,13 @@ fn a_gradient_of_letters_that_a_line_cuts_looks_as_before() {
     assert!(fills(&s).len() > 4, "the line cuts the letters");
     let after = render(&s);
     let places = (0..before.height).flat_map(|y| (0..before.width).map(move |x| (x, y)));
-    let inside: Vec<_> = places.map(|(x, y)| (before.pixel(x, y), after.pixel(x, y))).filter(|(a, b)| a[3] == 255 && b[3] == 255).collect();
+    let pixels: Vec<_> = places.map(|(x, y)| ((x, y), before.pixel(x, y), after.pixel(x, y))).collect();
+    // An edge that Divide moves by its precision covers a little more or less of its pixels.
+    let uncovered = pixels.iter().find(|(_, a, b)| a[3].abs_diff(b[3]) > 16);
+    assert_eq!(uncovered, None, "the pieces cover what the letters cover");
+    let inside: Vec<_> = pixels.iter().filter(|(_, a, b)| a[3] == 255 && b[3] == 255).collect();
     assert!(inside.len() >= 500, "{} pixels", inside.len());
-    let differs = inside.iter().find(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 1));
+    let differs = inside.iter().find(|(_, a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 1));
     assert_eq!(differs, None);
 }
 

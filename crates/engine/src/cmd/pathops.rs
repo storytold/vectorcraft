@@ -2069,6 +2069,79 @@ impl Look {
         let shown = path.bounds().map(|bounds| ShownGradients { bounds, placed, fit_bounds });
         Look { style, shown }
     }
+
+    /// Where the shape shows its gradients, as the bits of four numbers: the box of a shape with [`Self::shown`], or
+    /// the start and end of the first gradient that has a place. `None` without either. The box does not count for
+    /// Merge (`merges`), which goes by the style alone. This is the same for all looks of one key.
+    fn gradient_place(&self, merges: bool) -> Option<[u64; 4]> {
+        let ends = |i: &AppearanceItem| match i.paint() {
+            Paint::Gradient(g) => g.geom.map(|g| [g.start.x, g.start.y, g.end.x, g.end.y]),
+            _ => None,
+        };
+        let fitted = self.shown.as_ref().filter(|_| !merges).map(|s| [s.bounds.x0, s.bounds.y0, s.bounds.x1, s.bounds.y1]);
+        let place = fitted.or_else(|| self.style.appearance.items.iter().find_map(ends))?;
+        // Adding 0 makes a negative zero positive.
+        Some(place.map(|v| (v + 0.0).to_bits()))
+    }
+}
+
+/// The looks of the shapes that take part in an operation of the panel, and the keys of these shapes.
+#[derive(Default)]
+struct Looks {
+    /// The key of a shape is the place of its look here.
+    all: Vec<Look>,
+    /// The places in `all` that are the key of a shape, by the [`Look::gradient_place`] of the look there.
+    keys: HashMap<Option<[u64; 4]>, Vec<usize>>,
+}
+
+impl Looks {
+    /// Adds a shape with `look` and gives its key, which is that of the first shape with the same look. Merge
+    /// (`merges`) joins the shapes of one key. For it, the same style is enough, and each shape has its own look at
+    /// its own place in `all`.
+    fn add(&mut self, look: Look, merges: bool) -> usize {
+        let keys = self.keys.entry(look.gradient_place(merges)).or_default();
+        let alike = |key: &usize| self.all.get(*key).is_some_and(|x| x.style == look.style && (merges || x.shown == look.shown));
+        let found = keys.iter().copied().find(alike);
+        let key = found.unwrap_or(self.all.len());
+        if found.is_none() {
+            keys.push(key);
+        }
+        if merges || found.is_none() {
+            self.all.push(look);
+        }
+        key
+    }
+}
+
+/// A look is compared only with those that show a gradient in the same place. Shapes with one gradient in one place
+/// have one key, and for Merge so do all shapes that one gradient fits.
+#[cfg(test)]
+#[test]
+fn looks_with_a_gradient_in_different_places_are_not_compared() {
+    use vectorcraft_color::GradientPaint;
+
+    let d = Document::new(200.0, 200.0);
+    // The keys of five shapes, the last two where others are, and the most looks that one of them is compared with.
+    let keys = |op: PathfinderOp, placed: bool| {
+        let mut looks = Looks::default();
+        let key = |x: f64| {
+            let place = Rect::new(x, 0.0, x + 10.0, 10.0);
+            let mut gradient = GradientPaint::new(Default::default());
+            if placed {
+                gradient.pin(place);
+            }
+            let path = craft_geom::shapes::rectangle(place);
+            let source = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 0.0));
+            looks.add(Look::of(&d, &source, &path, op, false), op == PathfinderOp::Merge)
+        };
+        let keys = [0.0, 20.0, 40.0, 20.0, -0.0].map(key);
+        (keys, looks.keys.values().map(Vec::len).max())
+    };
+    let apart = ([0, 1, 2, 1, 0], Some(1));
+    assert_eq!(keys(PathfinderOp::Divide, false), apart);
+    assert_eq!(keys(PathfinderOp::Divide, true), apart);
+    assert_eq!(keys(PathfinderOp::Merge, true), apart);
+    assert_eq!(keys(PathfinderOp::Merge, false), ([0; 5], Some(1)));
 }
 
 /// The objects for `results`, what `op` with `precision` leaves of the shapes with `looks`, the key of each being the
@@ -2176,11 +2249,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let mut no_area = false;
         let mut gaps_left = false;
         let mut gradients_moved = None;
-        // The key of a shape is the place of its look here. Merge joins the shapes of one key, so those that look the
-        // same have that of the first of them there, and each keeps its own look at its own place.
-        let mut looks: Vec<Look> = vec![];
-        // The places there that are the key of a shape.
-        let mut keys: Vec<usize> = vec![];
+        let mut looks = Looks::default();
         let merges = op == PathfinderOp::Merge;
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names = vec![];
@@ -2217,16 +2286,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     return Ok(());
                 }
             }
-            let alike = |key: &usize| looks.get(*key).is_some_and(|x| x.style == look.style && (merges || x.shown == look.shown));
-            let found = keys.iter().copied().find(alike);
-            let key = found.unwrap_or(looks.len());
-            if found.is_none() {
-                keys.push(key);
-            }
-            if merges || found.is_none() {
-                looks.push(look);
-            }
-            shapes.push(po::Shape::new(path, rule, key as u64));
+            shapes.push(po::Shape::new(path, rule, looks.add(look, merges) as u64));
             names.push(name);
             woven.push(source.extras().woven.clone());
             empty_line_groups.push(empty_line_group);
@@ -2298,6 +2358,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 }
             }
         }
+        let looks = looks.all;
         let leaves = || prepared.iter().flat_map(|(_, lv)| lv);
         if shapes.is_empty() || leaves().all(|(l, _)| is_empty_operand(l)) {
             return Err(no_shapes_error(label, leaves()));
