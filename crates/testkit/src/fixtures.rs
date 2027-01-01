@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_engine::Session;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_engine::{ProcessInputs, Session};
 pub use vectorcraft_testkit_core::fixtures::*;
 
 /// Execute a command and panic with context on error.
@@ -126,6 +126,54 @@ impl Fixture {
     }
 }
 
+/// The start of many calls: it builds a [`Fixture`]'s session once and gives each call a fork of it
+/// ([`Session::fork`]), so no call sees what another one changed in its session. When a call changed
+/// something that documents of the whole process depend on, such as the fonts
+/// ([`ProcessInputs`]), the next call gets a session built again.
+pub struct FixtureStart {
+    fixture: Fixture,
+    built: Option<(ProcessInputs, Session)>,
+    builds: usize,
+}
+
+impl FixtureStart {
+    pub fn new(fixture: Fixture) -> Self {
+        Self { fixture, built: None, builds: 0 }
+    }
+
+    /// A session in the fixture's state.
+    #[track_caller]
+    pub fn session(&mut self) -> Session {
+        self.session_at(ProcessInputs::now())
+    }
+
+    #[track_caller]
+    fn session_at(&mut self, now: ProcessInputs) -> Session {
+        let fixture = self.fixture;
+        let built = match self.built.take() {
+            Some((inputs, s)) if inputs == now => s,
+            _ => {
+                self.builds += 1;
+                fixture.session()
+            }
+        };
+        let fork = built.fork().unwrap_or_else(|| panic!("the {fixture:?} session has no fork"));
+        self.built = Some((now, built));
+        fork
+    }
+
+    /// The document that the sessions given last started with, which a call that edits nothing leaves
+    /// in place.
+    pub fn document(&self) -> Option<&Arc<Document>> {
+        self.built.as_ref().and_then(|(_, s)| s.active()).map(|st| &st.doc)
+    }
+
+    /// How many times the fixture's session was built.
+    pub fn builds(&self) -> usize {
+        self.builds
+    }
+}
+
 /// A document touching most node kinds and appearance features, built through commands (so its
 /// history is non-trivial). Selection is left empty.
 pub fn rich_session() -> Session {
@@ -197,4 +245,204 @@ pub fn rich_session() -> Session {
     let _ = (a, b, c, l);
     exec(&mut s, "select.none", json!({}));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::stroke_geometry::{trims_inner_lobes, with_trim_inner_lobes};
+
+    use super::*;
+    use crate::invariants::doc_json;
+
+    /// What a person or a command sees of a session: its choices, its journal, and each document with
+    /// its selection and every undo and redo step. Without the documents' uids, which no two
+    /// documents share: the paints name the document in front by its uid, which reads `own` here.
+    fn state(s: &Session) -> Value {
+        let paint = format!("{:?}", s.paint).replace(&format!("front: Some({})", uid(s)), "front: own");
+        let steps = |steps: &[vectorcraft_engine::HistoryEntry]| -> Vec<Value> {
+            steps.iter().map(|e| json!([e.label, doc_json(&e.doc), format!("{:?}", e.selection)])).collect()
+        };
+        let documents: Vec<Value> = s
+            .documents()
+            .iter()
+            .map(|d| {
+                json!({
+                    "title": d.title(),
+                    "document": doc_json(&d.doc),
+                    "dirty": d.is_dirty(),
+                    "selection": format!("{:?}", d.selection),
+                    "layer": format!("{:?}", d.active_layer),
+                    "revision": d.revision,
+                    "undo": steps(&d.history.undo),
+                    "redo": steps(&d.history.redo),
+                    "limit": d.history.limit,
+                })
+            })
+            .collect();
+        json!({
+            "documents": documents,
+            "active": s.active_index(),
+            "activations": s.activations(),
+            "untitled": s.peek_untitled(),
+            "tool": s.tool_id(),
+            "paint": format!("{paint} {} {:?} {:?}", s.fill_active, s.last_solid, s.last_gradient),
+            "recent": format!("{:?}", s.recent_colors),
+            "drawMode": format!("{:?} {:?}", s.draw_mode, s.draw_inside),
+            "prefs": serde_json::to_value(&s.prefs).unwrap(),
+            "journal": s.journal.iter().collect::<Vec<_>>(),
+        })
+    }
+
+    fn uid(s: &Session) -> u64 {
+        s.active().unwrap().uid
+    }
+
+    /// A fork of each fixture is as a session built by the commands is, and the same commands that go
+    /// on from the history, the clipboard, the paints and the document count give the same in both.
+    #[test]
+    fn a_fork_equals_a_newly_built_session() {
+        for fx in Fixture::ALL {
+            let (mut built, mut fork) = (fx.session(), FixtureStart::new(fx).session());
+            assert_eq!(state(&fork), state(&built), "{fx:?}");
+            for (id, params) in [
+                ("edit.undo", json!({})),
+                ("edit.redo", json!({})),
+                ("edit.copy", json!({})),
+                ("edit.paste", json!({})),
+                ("paint.setFill", json!({"color": "#22aa44"})),
+                ("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})),
+                ("file.new", json!({"width": 50, "height": 50, "created": CREATED})),
+            ] {
+                let run = |s: &mut Session| s.execute(id, &params).map_err(|e| e.to_string());
+                assert_eq!(run(&mut fork), run(&mut built), "{fx:?}: {id}");
+                assert_eq!(state(&fork), state(&built), "{fx:?}: after {id}");
+            }
+        }
+    }
+
+    /// What one call changes in its session is seen neither in a session given before it nor in one
+    /// given after it, and no two of the sessions have a document with the same uid.
+    #[test]
+    fn a_change_in_one_fork_is_not_seen_in_another() {
+        let mut start = FixtureStart::new(Fixture::Multi);
+        let (mut changed, before) = (start.session(), start.session());
+        let expected = state(&before);
+        exec(&mut changed, "paint.setFill", json!({"color": "#22aa44"}));
+        exec(&mut changed, "prefs.set", json!({"key": "historyStates", "value": 60}));
+        exec(&mut changed, "edit.undo", json!({}));
+        exec(&mut changed, "edit.undo", json!({}));
+        exec(&mut changed, "select.none", json!({}));
+        rect(&mut changed, 1.0, 2.0, 3.0, 4.0);
+        open_second(&mut changed);
+        let after = start.session();
+        assert_ne!(state(&changed), expected);
+        assert_eq!(state(&before), expected);
+        assert_eq!(state(&after), expected);
+        let uids: std::collections::HashSet<u64> = [&changed, &before, &after].iter().flat_map(|s| s.documents()).map(|d| d.uid).collect();
+        assert_eq!(uids.len(), 4, "{uids:?}");
+    }
+
+    /// Opens a second document in `s`.
+    fn open_second(s: &mut Session) {
+        exec(s, "file.new", json!({"width": 50, "height": 50, "created": CREATED}));
+    }
+
+    /// The journal of a fork names the fork's documents: taking back its last entry takes the step
+    /// out of its own Action Studio list, and the list of the session it was made from stays.
+    #[test]
+    fn a_fork_takes_back_its_own_recorded_step() {
+        let recorded = |s: &Session| s.active().unwrap().action_studio.entry_count();
+        let mut s = session();
+        open_second(&mut s);
+        Arc::make_mut(&mut s.doc_mut().unwrap().action_studio).recording_paused = false;
+        rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let mut fork = s.fork().unwrap();
+        assert_eq!([recorded(&s), recorded(&fork)], [1, 1]);
+        assert_ne!(uid(&s), uid(&fork));
+        let taken = fork.take_back_journaled(0, "shape.rectangle").unwrap();
+        assert_eq!(taken["width"], json!(20.0));
+        assert_eq!([recorded(&s), recorded(&fork)], [1, 0]);
+    }
+
+    /// A session in the middle of something has no fork, and has one again when that has ended.
+    #[test]
+    fn a_session_in_the_middle_of_an_edit_has_no_fork() {
+        let mut s = Fixture::Single.session();
+        s.begin_interaction("Drag").unwrap();
+        assert!(s.fork().is_none(), "an interaction is open");
+        s.cancel_interaction().unwrap();
+        assert!(s.fork().is_some(), "the interaction has ended");
+        exec(&mut s, "edit.undoGroup.begin", json!({}));
+        assert!(s.fork().is_none(), "an undo group is open");
+        exec(&mut s, "edit.undoGroup.end", json!({}));
+        assert!(s.fork().is_some(), "the undo group has ended");
+        s.doc_mut().unwrap().path = Some("art.vectorcraft".into());
+        assert!(s.fork().is_none(), "the document has a file");
+    }
+
+    /// The paints of a fork name the fork's documents: new art is linked to the graphic style chosen
+    /// for it, and Redo gives the fill its pattern back, as in the session it was made from.
+    #[test]
+    fn the_paints_of_a_fork_name_its_own_documents() {
+        let mut s = Fixture::Single.session();
+        exec(&mut s, "graphicStyle.new", json!({"name": "Plain"}));
+        exec(&mut s, "select.none", json!({}));
+        exec(&mut s, "graphicStyle.apply", json!({"name": "Plain"}));
+        assert_eq!(s.new_art_transparency().2, Some("Plain"));
+        assert_eq!(s.fork().unwrap().new_art_transparency().2, Some("Plain"));
+
+        let mut s = session();
+        exec(&mut s, "pattern.new", json!({"name": "Dots"}));
+        exec(&mut s, "paint.setFill", json!({"pattern": "Dots"}));
+        let dots = s.paint.fill.clone();
+        exec(&mut s, "edit.undo", json!({}));
+        assert_ne!(s.paint.fill, dots, "Undo took the pattern away");
+        let mut fork = s.fork().unwrap();
+        for s in [&mut s, &mut fork] {
+            exec(s, "edit.redo", json!({}));
+            assert_eq!(s.paint.fill, dots);
+        }
+    }
+
+    /// An action that records art and an undo step that keeps a selected gradient stop or Appearance
+    /// row name the document, so the session has no fork, also once the stop or row is not selected.
+    #[test]
+    fn a_session_whose_steps_name_a_document_has_no_fork() {
+        let mut s = session();
+        s.journal.hold(Some(0));
+        rect(&mut s, 1.0, 2.0, 3.0, 4.0);
+        s.journal.hold(None);
+        assert!(s.fork().is_none(), "the journal holds recorded art");
+
+        for (select, params) in [("gradient.selectStop", json!({"index": 1})), ("appearance.setActiveItem", json!({"index": 0}))] {
+            let mut s = Fixture::Single.session();
+            exec(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear"}}));
+            assert!(s.fork().is_some(), "before {select}");
+            exec(&mut s, select, params);
+            exec(&mut s, "transparency.set", json!({"opacity": 60}));
+            exec(&mut s, select, json!({"index": null}));
+            assert!(s.fork().is_none(), "a step after {select}");
+        }
+    }
+
+    /// The fixture is built for the first call, and again only when something outside the documents
+    /// that they depend on has changed.
+    #[test]
+    fn the_start_session_is_built_again_only_when_the_process_changed() {
+        let mut start = FixtureStart::new(Fixture::Single);
+        assert!(start.document().is_none());
+        let first = ProcessInputs::now();
+        let given: Vec<Session> = (0..3).map(|_| start.session_at(first.clone())).collect();
+        assert_eq!((start.builds(), given.len()), (1, 3));
+        let document = start.document().unwrap().clone();
+        assert!(given.iter().all(|s| Arc::ptr_eq(&s.active().unwrap().doc, &document)));
+
+        let second = with_trim_inner_lobes(!trims_inner_lobes(), ProcessInputs::now);
+        assert_ne!(second, first);
+        for _ in 0..2 {
+            start.session_at(second.clone());
+        }
+        assert_eq!(start.builds(), 2);
+        assert!(!Arc::ptr_eq(start.document().unwrap(), &document));
+    }
 }

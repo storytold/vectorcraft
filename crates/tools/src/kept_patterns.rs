@@ -208,6 +208,15 @@ impl Patterned for Option<Appearance> {
 }
 
 impl<T> Slot<T> {
+    /// Name each document by what `to` gives for its session id.
+    #[cfg(feature = "test-access")]
+    fn rename_documents(&mut self, to: impl Fn(u64) -> u64) {
+        self.front = self.front.map(&to);
+        for kept in &mut self.absent {
+            kept.home = to(kept.home);
+        }
+    }
+
     fn chosen(&mut self) {
         self.absent.clear();
         self.untouched = None;
@@ -336,6 +345,16 @@ impl<T: Patterned> Slot<T> {
 }
 
 impl PaintDefaults {
+    /// Name each document these paints refer to by what `to` gives for its session id, for a copy of
+    /// the session whose documents have other ids.
+    #[cfg(feature = "test-access")]
+    pub fn rename_documents(&mut self, to: impl Fn(u64) -> u64) {
+        self.style_doc = self.style_doc.map(&to);
+        self.patterns.fill.rename_documents(&to);
+        self.patterns.stroke.rename_documents(&to);
+        self.patterns.template.rename_documents(&to);
+    }
+
     /// Choose the fill or stroke for new art, including when taking it from a selected object,
     /// even if it already has this paint.
     pub fn choose(&mut self, fill: bool, paint: Paint) {

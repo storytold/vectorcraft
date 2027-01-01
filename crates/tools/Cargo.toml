@@ -10,6 +10,9 @@ workspace = true
 
 [features]
 testing = []
+# The paints of a copied session (`PaintDefaults::rename_documents`). vectorcraft-engine's feature of
+# that name turns it on.
+test-access = []
 
 [dependencies]
 craft-geom = { workspace = true }

@@ -10,6 +10,8 @@ mod definitions;
 mod dispatch;
 mod handlers;
 
+#[cfg(test)]
+pub(crate) use definitions::DEFINITION_BUILDS;
 pub use definitions::tool_definitions;
 #[cfg(test)]
 pub(crate) use dispatch::MAX_COMMAND_BATCH_STEPS;
