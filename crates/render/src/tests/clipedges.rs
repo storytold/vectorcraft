@@ -1,0 +1,271 @@
+//! Clipped art beside art that blends with what is below it, in a clipping layer or in a clip group. The clip is then a
+//! clip path of each object, and every object still fades once along the edge of the clip, as it does where the clip
+//! cuts the finished art.
+
+use super::meshwarp::png_of;
+use crate::*;
+use craft_geom::{PathData, Point, SubPath, shapes};
+use serde_json::{Value, json};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Arrowhead, Effect, ImageBlob, ImageObject, LayerColor, StrokeAlign, StrokeGradientMode, StrokeLayer, Symbol,
+};
+
+/// The box of the circle that clips the art. Its edge runs through pixels.
+const CIRCLE: Rect = Rect::new(25.4, 24.6, 75.4, 74.6);
+/// The box of a circle that holds the whole page.
+const AROUND: Rect = Rect::new(-100.0, -100.0, 200.0, 200.0);
+/// A square that holds [`CIRCLE`].
+const SQUARE: Rect = Rect::new(10.0, 10.0, 90.0, 90.0);
+
+/// Makes the art to clip. A clip group in it also holds a small square drawn with the blend mode.
+type Art = fn(&mut Document, BlendMode) -> Node;
+
+/// A page whose layer clips what `art` makes, and a small black square over it drawn with `blend`, to the ellipse in
+/// `clip`. A square that multiplies makes the clip a clip path of each object. With a square in Normal mode the clip
+/// cuts the finished art.
+fn page(art: Art, blend: BlendMode, clip: Rect) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.outline_images = true;
+    let clip = Node::path(d.alloc_id(), shapes::ellipse(clip), Appearance::default());
+    let children = [clip, art(&mut d, blend), small_square(&mut d, blend)].map(Arc::new);
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.children_mut().unwrap().extend(children);
+    layer.set_clips(true);
+    d
+}
+
+/// `d` over white on `threads` worker threads, or on the calling thread alone when there are none.
+fn render(d: &Document, view: Affine, threads: u16) -> Rendered {
+    let mut r = Renderer::new();
+    r.threads = threads;
+    let options = RenderOptions { background: Some([255, 255, 255, 255]), mark_undecoded_images: true, ..Default::default() };
+    r.render(d, 100, 100, view, &options)
+}
+
+/// The most that a value of a pixel differs between `a` and `b`, and the place of that pixel.
+fn most_apart(a: &Rendered, b: &Rendered) -> (u8, (u32, u32)) {
+    let places = (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y)));
+    let apart = |(x, y)| (0..4).map(|c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c])).max().unwrap();
+    places.map(|at| (apart(at), at)).max().unwrap()
+}
+
+/// A rectangle over `area` filled with `color`.
+fn filled(d: &mut Document, area: Rect, color: Color) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+}
+
+/// A small black square in the middle of the page drawn with `blend`.
+fn small_square(d: &mut Document, blend: BlendMode) -> Node {
+    let mut n = filled(d, Rect::new(48.0, 48.0, 52.0, 52.0), Color::BLACK);
+    n.blend = blend;
+    n
+}
+
+/// A group that clips `art` to `clip`.
+fn clip_group(d: &mut Document, clip: PathData, art: Vec<Node>) -> Node {
+    let clip = Node::path(d.alloc_id(), clip, Appearance::default());
+    let children = std::iter::once(clip).chain(art).map(Arc::new).collect();
+    Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+}
+
+/// A black square clipped to [`SQUARE`].
+fn clipped_square(d: &mut Document) -> Node {
+    let art = filled(d, SQUARE.inflate(5.0, 5.0), Color::BLACK);
+    clip_group(d, shapes::rectangle(SQUARE), vec![art])
+}
+
+/// `path` with the stroke `st` and no fill.
+fn stroked(d: &mut Document, path: PathData, st: StrokeLayer) -> Node {
+    Node::path(d.alloc_id(), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() })
+}
+
+/// An image of `side` by `side` pixels placed by `xf`, whose file is `png`.
+fn image(d: &mut Document, png: Vec<u8>, side: u32, xf: Affine) -> Node {
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let im = ImageObject { key: "pic".into(), width: side, height: side, xf, link: None, placement: Default::default(), pixels: None };
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+}
+
+/// A black image, every pixel `alpha` opaque, distorted over the page.
+fn distorted(d: &mut Document, alpha: u8) -> Node {
+    let mut n = image(d, png_of(32, [0, 0, 0, alpha]), 32, Affine::IDENTITY);
+    n.set_image_corners([(-20.0, 3.3), (97.0, 0.0), (90.0, 95.0), (10.0, 99.5)].map(|(x, y)| Point::new(x, y))).unwrap();
+    n
+}
+
+/// `n` with the effect `id`.
+fn with_effect(mut n: Node, id: &str, params: Value) -> Node {
+    n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+    n
+}
+
+/// `n` with a glow that is black in its middle.
+fn glowing(n: Node) -> Node {
+    with_effect(n, "stylize.innerGlow", json!({"source": "center", "blur": 4, "opacity": 100, "color": "#000000", "mode": "normal"}))
+}
+
+/// Each kind of object that is drawn in clipped layers or blurred fades once along the edge of a clip, whether the
+/// clip is a clip path of the object or cuts the finished art, also in a turned view and with worker threads.
+#[test]
+fn an_object_fades_once_along_the_edge_of_a_clip() {
+    let rows: [(&str, Art); _] = [
+        ("a distorted image", |d, _| distorted(d, 255)),
+        ("a distorted image that is partly transparent", |d, _| distorted(d, 160)),
+        ("a distorted image in a layer whose Preview is off", |d, _| {
+            let image = Arc::new(distorted(d, 255));
+            let mut layer = Node::layer(d.alloc_id(), "Outlined", LayerColor::Preset(0));
+            let NodeKind::Layer { children, preview, .. } = &mut layer.kind else { panic!("a layer") };
+            children.push(image);
+            *preview = false;
+            layer
+        }),
+        ("a clip group", |d, _| clipped_square(d)),
+        ("a clip group in a clip group", |d, blend| {
+            let art = vec![clipped_square(d), small_square(d, blend)];
+            clip_group(d, shapes::ellipse(Rect::new(5.4, 24.6, 65.4, 84.6)), art)
+        }),
+        ("a stroke inside its path", |d, _| {
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 60.0);
+            st.align = StrokeAlign::Inside;
+            stroked(d, shapes::rectangle(SQUARE), st)
+        }),
+        ("a stroke outside its path", |d, _| {
+            // The stroke crosses the left side of the circle. The rest of the circle lies inside the path.
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+            st.align = StrokeAlign::Outside;
+            stroked(d, shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0)), st)
+        }),
+        ("a gradient along a line with an arrowhead", |d, _| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+            let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+            let mut st = StrokeLayer::new(Paint::Gradient(Box::new(gradient)), 6.0);
+            st.gradient_mode = StrokeGradientMode::Along;
+            // The arrowhead lies inside the circle.
+            st.end_arrow = Some(Arrowhead::Triangle);
+            stroked(d, PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(70.0, 50.0)], false)), st)
+        }),
+        ("an inner glow of a path", |d, _| glowing(filled(d, SQUARE, Color::WHITE))),
+        ("an inner glow of an image", |d, _| glowing(image(d, png_of(32, [255; 4]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5)))),
+        ("a shadow of a symbol instance", |d, _| {
+            // The shadow lies on the edge of the circle, and the instance lies inside the circle.
+            let art = Arc::new(filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK));
+            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
+            let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+            let shadow = json!({"x": -30, "y": 0, "blur": 2.5, "opacity": 100, "color": "#000000", "mode": "normal"});
+            with_effect(n, "stylize.dropShadow", shadow)
+        }),
+        ("the mark of an image that can't be decoded", |d, _| {
+            // The lines from corner to corner cross in the pixel (25, 49).
+            let n = image(d, vec![1, 2, 3], 200, Affine::translate((-74.5, -50.5)));
+            clip_group(d, shapes::rectangle(SQUARE), vec![n])
+        }),
+    ];
+    let middle = Affine::translate((50.0, 50.0));
+    let turned = middle * craft_geom::rotate_deg(30.0) * Affine::scale(1.2) * middle.inverse();
+    for (what, art) in rows {
+        // The circle covers a part of the pixel (25, 49), and the art covers all of it.
+        let [cut, whole] = [CIRCLE, AROUND].map(|clip| render(&page(art, BlendMode::Normal, clip), Affine::IDENTITY, 0).pixel(25, 49)[0]);
+        assert!(whole.saturating_add(20) < cut && cut < 235, "{what}: {cut} at the edge of the circle, {whole} inside a clip");
+        for (view, threads) in [(Affine::IDENTITY, 0), (Affine::IDENTITY, 2), (turned, 0)] {
+            let [each, finished] = [BlendMode::Multiply, BlendMode::Normal].map(|blend| render(&page(art, blend, CIRCLE), view, threads));
+            let (most, at) = most_apart(&each, &finished);
+            assert!(most <= 6, "{what}, {threads} threads, {view:?}: {most} levels apart at {at:?}");
+        }
+    }
+}
+
+/// An object that lies inside a clip is a few pixels from its edge. A glow from the sides of the object is as strong there
+/// as it is where the clip cuts the finished art.
+#[test]
+fn a_glow_is_whole_beside_the_edge_of_a_clip() {
+    let art: Art = |d, _| {
+        let glow = json!({"source": "edge", "blur": 10, "opacity": 100, "color": "#000000", "mode": "normal"});
+        with_effect(filled(d, Rect::new(29.0, 46.0, 71.0, 54.0), Color::WHITE), "stylize.innerGlow", glow)
+    };
+    let [each, finished] = [BlendMode::Multiply, BlendMode::Normal].map(|blend| render(&page(art, blend, CIRCLE), Affine::IDENTITY, 0));
+    let side = finished.pixel(29, 50)[0];
+    assert!(side < 150, "the glow darkens the side of the object: {side}");
+    let (most, at) = most_apart(&each, &finished);
+    assert!(most <= 6, "{most} levels apart at {at:?}");
+}
+
+/// Once a layer with a clip is closed, the clip paths of its context cut what is drawn next, in the transform and with
+/// the fill rule that were set last. While the layer is open, the clip paths are off the context when an edge of one may
+/// lie in the pixels of the layer's clip, and else they stay.
+#[test]
+fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
+    let middle = Affine::translate((50.0, 50.0));
+    let turned = middle * craft_geom::rotate_deg(20.0) * middle.inverse();
+    // Both squares run the same way around: only the even-odd rule makes the smaller one a hole.
+    let with_hole = |square: Rect, hole: Rect| {
+        let mut path = shapes::rectangle(square).to_bezpath();
+        path.extend(shapes::rectangle(hole).to_bezpath().iter());
+        path
+    };
+    let clip_paths = vec![
+        (with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned),
+        (shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY),
+    ];
+    let art = with_hole(SQUARE, Rect::new(40.0, 50.0, 50.0, 60.0));
+    let drawn = |layer: Option<Rect>| {
+        let mut r = Renderer::new();
+        let mut ctx = crate::single_threaded_context(100, 100);
+        r.clip_paths.clone_from(&clip_paths);
+        r.push_clip_paths(&mut ctx);
+        ctx.set_transform(turned);
+        let taken = layer.map(|area| {
+            let clip = shapes::rectangle(area).to_bezpath();
+            r.push_clipped_layer(&mut ctx, Some((&clip, FillRule::NonZero)), peniko::BlendMode::default(), 1.0)
+        });
+        let open = r.clip_paths.len();
+        ctx.set_fill_rule(peniko::Fill::EvenOdd);
+        if let Some(taken) = taken {
+            r.pop_clipped_layer(&mut ctx, taken);
+        }
+        ctx.set_paint(peniko::Color::BLACK);
+        ctx.fill_path(&art);
+        let pixels = r.finish(&mut ctx, Default::default()).data().to_vec();
+        (pixels, [open, r.clip_paths.len()])
+    };
+    let (alone, _) = drawn(None);
+    assert!(alone.iter().any(|p| p.a == 255) && alone.iter().any(|p| p.a == 0), "the art has places inside and outside the clip paths");
+    for (what, layer, clip_paths) in [
+        ("a layer over the edges of the hole", Rect::new(45.0, 45.0, 70.0, 70.0), [0, 2]),
+        ("a layer between the edges", Rect::new(40.0, 40.0, 48.0, 48.0), [2, 2]),
+    ] {
+        let (after, counts) = drawn(Some(layer));
+        assert_eq!(counts, clip_paths, "{what}: the clip paths on the context while it is open and after it");
+        assert!(after == alone, "{what}: the art drawn after it");
+    }
+}
+
+/// The edge of a shape lies in a box that its outline runs through. It does not lie in a box that is inside the shape,
+/// outside it, or only in the bounds of one of its segments.
+#[test]
+fn the_edge_of_a_shape_lies_where_its_outline_runs() {
+    let at = |x: f64, y: f64| Rect::new(x - 2.0, y - 2.0, x + 2.0, y + 2.0);
+    let corners = [(50.0, 0.0), (100.0, 50.0), (50.0, 100.0), (0.0, 50.0)].map(|(x, y)| Point::new(x, y));
+    let path = |points: &[Point], closed: bool| PathData::single(SubPath::polyline(points, closed)).to_bezpath();
+    let (circle, diamond, open) = (shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath(), path(&corners, true), path(&corners, false));
+    let mut two = open.clone();
+    two.extend(shapes::rectangle(Rect::new(200.0, 0.0, 300.0, 100.0)).to_bezpath().iter());
+    for (what, shape, area, expected) in [
+        ("the middle of a circle", &circle, at(50.0, 50.0), false),
+        ("the left side of a circle", &circle, at(0.0, 50.0), true),
+        ("a corner of a circle's bounds", &circle, at(6.0, 6.0), false),
+        ("a place beside a circle", &circle, at(-20.0, 50.0), false),
+        ("a box around a circle", &circle, at(50.0, 50.0).inflate(60.0, 60.0), true),
+        ("the middle of a diamond", &diamond, at(50.0, 50.0), false),
+        ("a side of a diamond", &diamond, at(75.0, 25.0), true),
+        ("a corner of a diamond's bounds", &diamond, at(90.0, 10.0), false),
+        // A fill closes the path from its last point to its first.
+        ("the open side of a diamond", &open, at(25.0, 25.0), true),
+        ("the middle of an open diamond", &open, at(50.0, 50.0), false),
+        ("the open side of a diamond beside a square", &two, at(25.0, 25.0), true),
+        ("the way from the diamond to the square", &two, at(150.0, 12.5), false),
+        ("a path without points", &BezPath::new(), at(0.0, 0.0), false),
+    ] {
+        assert_eq!(crate::geometry::edge_may_meet(shape, area), expected, "{what}");
+    }
+}
