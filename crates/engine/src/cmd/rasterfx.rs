@@ -345,6 +345,8 @@ pub(crate) struct LeftOut {
     art: u64,
     /// [`effects::incomplete_bakes`].
     incomplete: u64,
+    /// [`effects::incomplete_brush_art`].
+    incomplete_brush_art: u64,
 }
 
 impl LeftOut {
@@ -355,10 +357,11 @@ impl LeftOut {
             files: effects::files_shown_unbaked(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
+            incomplete_brush_art: effects::incomplete_brush_art(),
         }
     }
 
-    /// Whether baking has left an effect incomplete since then.
+    /// Whether [`effects::incomplete_bakes`] has changed since then.
     pub(crate) fn left_incomplete(self) -> bool {
         effects::incomplete_bakes() != self.incomplete
     }
@@ -378,7 +381,8 @@ impl LeftOut {
         self.without_incomplete_effects()
     }
 
-    /// `self`, with the effects left incomplete so far forgotten.
+    /// Forget incomplete effects so far while keeping the brush art count. A writer bakes only
+    /// the brush art it writes.
     pub(crate) fn without_incomplete_effects(self) -> Self {
         Self { incomplete: effects::incomplete_bakes(), ..self }
     }
@@ -415,7 +419,7 @@ pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item =
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
     let (mut blend_steps, mut art) = (now.blend_steps != before.blend_steps, now.art != before.art);
-    let mut incomplete = now.incomplete != before.incomplete;
+    let mut incomplete = now.incomplete != before.incomplete || now.incomplete_brush_art != before.incomplete_brush_art;
     for w in given {
         undistorted &= w != effects::REPEATER_UNDISTORTED;
         group_effects &= w != effects::REPEATER_UNDISTORTED && w != effects::GROUP_EFFECTS_LEFT_OUT;
@@ -507,6 +511,7 @@ pub fn with_png_export_warnings<R>(
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -1802,20 +1807,18 @@ fn own_below(n: &Node) -> bool {
 /// Do the fills and strokes of `n`, a path, a compound path or type, become objects of their own so
 /// that they keep the blend modes that one image of them all loses ([`loses_blend`])? A path needs
 /// something to take apart: several fills and strokes, or one under a shadow of the object or with a
-/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). Not for an object with a
-/// stroke of no weight whose raster effects draw, which an export can still take apart
-/// ([`splits_items`]), for one whose own effects draw its content as pixels, or for one with a fill or
-/// stroke whose image would mix blend modes ([`mixes_blends`]).
+/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). A stroke of no weight whose
+/// raster effects draw ([`effects::draws`]) counts as any other stroke. Not for an object whose own
+/// effects draw its content as pixels, or for one with a fill or stroke whose image would mix blend modes
+/// ([`mixes_blends`]).
 pub(crate) fn splits_for_blends(n: &Node) -> bool {
     let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
-    let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
+    let items = || n.appearance.items.iter().filter(|i| effects::draws(i));
     let goes_on_object = |i: &AppearanceItem| i.blend() != BlendMode::Normal && effects::hoists_blend(i);
     let apart = || items().count() > 1 || items().any(goes_on_object) || !effects::raster_effects(&n.appearance.effects).is_empty();
-    let unpainted = || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && !effects::paints(i) && raster(i));
     loses_row_or_shadow_blend(n)
         && own_below(n)
         && items().any(raster)
-        && !unpainted()
         && !mixes_blends(n)
         && match n.kind {
             NodeKind::Text(_) => !image_needs_frame(n),
@@ -1834,7 +1837,7 @@ fn mixes_blends(n: &Node) -> bool {
 
 /// [`mixes_blends`] for fill or stroke `item`, painted with `blend`.
 fn item_mixes_blends(item: &AppearanceItem, blend: BlendMode) -> bool {
-    if !effects::paints(item) {
+    if !effects::draws(item) {
         return false;
     }
     let mut fx = effects::raster_effects(item.effects());
@@ -1863,7 +1866,7 @@ fn note_split_losses(n: &Node, split: &Node, report: &mut FlattenReport) {
 /// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
 /// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
 /// object change its shadows too, and the group has none, so an object with such effects casts from
-/// itself when its lowest fill or stroke that paints has a shadow of its own ([`shadows_hold_row`]).
+/// itself when its lowest fill or stroke that draws has a shadow of its own ([`shadows_hold_row`]).
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
     effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
@@ -1883,9 +1886,9 @@ pub(crate) fn casting_group(d: &mut Document, n: &Node) -> Node {
 }
 
 /// Does the pass that draws the shadows of `n` alone ([`Holds::Shadows`]) draw those of a fill or
-/// stroke from `row` up too, the lowest one that paints?
+/// stroke from `row` up too, the lowest one that draws?
 pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
-    let Some(lowest) = n.appearance.items.iter().position(effects::paints) else { return false };
+    let Some(lowest) = n.appearance.items.iter().position(effects::draws) else { return false };
     let drawn = match n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => lowest < n.appearance.contents_at() && !effects::has_painted_type_frame(n),
@@ -3619,8 +3622,8 @@ fn staged_symbol(out: &mut Document, art: &Node, report: &mut FlattenReport) -> 
     made
 }
 
-/// The names of the symbols whose instances in `d` change parts of their art
-/// ([`vectorcraft_doc::SymbolOverride`]) or recolor it, and of the symbols that the art of those
+/// The names of the symbols whose instances in `d`, in the files placed in it or in brush art change parts of
+/// their art ([`vectorcraft_doc::SymbolOverride`]) or recolor it, and of the symbols that the art of those
 /// shows, which takes the new colors too.
 fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     fn collect(n: &Node, sampled: bool, names: &mut BTreeSet<String>) {
@@ -3655,6 +3658,20 @@ fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     let art = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
     for root in art {
         collect(root, false, &mut names);
+    }
+    // The art of a placed file, and that of its brushes, takes the names that this document has for the file's
+    // symbols once it is taken out.
+    let changes = |art: &Node| {
+        let mut found = BTreeSet::new();
+        collect(art, false, &mut found);
+        !found.is_empty()
+    };
+    for art in d.placed_files_where(changes).iter().filter_map(|key| d.placed_file_art(key)) {
+        collect(&art, false, &mut names);
+    }
+    let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
+    for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
+        brush.art().into_iter().for_each(|art| collect(art, false, &mut names));
     }
     // Reversed: the first symbol of a name stays in the map.
     let art_of: HashMap<&str, &Node> = d.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
@@ -4127,6 +4144,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let hidden = pdf_hidden_artwork(doc, opts)?;
@@ -4156,8 +4174,8 @@ pub(super) fn export_pdf_noting(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    // The caller tells of blends and incomplete effects, as it knows which of them the pages show.
-    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), incomplete: effects::incomplete_bakes(), ..left_out };
+    // The caller checks which blends and document effects the pages show.
+    let left_out = LeftOut { blend_steps: effects::blend_steps_left_out(), ..left_out.without_incomplete_effects() };
     note_left_out(left_out, &mut exported.warnings);
     Ok((exported, lost))
 }
@@ -5427,27 +5445,12 @@ mod tests {
     /// images are made.
     #[test]
     fn a_symbol_with_changed_parts_keeps_its_adjusted_groups() {
-        use std::sync::Arc;
-        use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol, SymbolOverride};
+        use vectorcraft_doc::Document;
         use vectorcraft_render::effects;
 
         for changed in [true, false] {
             let mut doc = Document::new(100.0, 100.0);
-            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
-            let mut turned = Node::path(doc.alloc_id(), square.clone(), Appearance::default_art());
-            turned.appearance.effects = vec![
-                Effect { id: "rasterize".into(), params: json!({}), visible: true },
-                Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
-            ];
-            let plain = Node::path(doc.alloc_id(), square, Appearance::default_art());
-            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(plain)]);
-            art.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
-            doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
-            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
-            if changed {
-                let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
-                instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill, ..Default::default() }];
-            }
+            let instance = instance_of_an_adjusted_symbol(&mut doc, changed);
             doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
 
             let mut report = super::FlattenReport::new(super::Which::All, &doc);
@@ -5460,6 +5463,52 @@ mod tests {
             assert_eq!(matches!(shown.kind, NodeKind::Group { .. }), changed);
             assert_eq!((images_and_effects(shown).0, adjusted_containers(shown)), (usize::from(changed), 0), "changed: {changed}");
         }
+    }
+
+    /// An instance that changes a part of its symbol counts in a placed file and in the art of a brush too: the
+    /// adjusted group in the symbol stays live for it.
+    #[test]
+    fn instances_in_placed_files_and_brush_art_keep_the_changed_parts_of_their_symbol() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::Document;
+
+        for (bytes, changed) in [(71, true), (72, false)] {
+            let mut file = Document::new(100.0, 100.0);
+            let instance = instance_of_an_adjusted_symbol(&mut file, changed);
+            let (placed, _) = placing(&format!("engine-changed-parts-{changed}"), bytes, file.clone(), vec![instance.clone()]);
+            let kind = BrushKind::Scatter(Scatter { art: instance, ..Default::default() });
+            vectorcraft_brush::store(&mut file, &[Brush { name: "Dots".into(), kind }]);
+            for (what, doc) in [("a placed file", placed), ("a brush", file)] {
+                let mut report = super::FlattenReport::new(super::Which::All, &doc);
+                let out = super::staged_document(&doc, &mut report).unwrap();
+                let symbol = out.symbols.iter().find(|s| s.name.ends_with('S')).expect("the symbol of the instance");
+                assert_eq!(vectorcraft_render::effects::has_adjustment(&symbol.art), changed, "{what}, changed: {changed}");
+            }
+        }
+    }
+
+    /// An instance of a new symbol of `doc`, a group with Invert that holds a square with a turned Rasterize
+    /// image and a plain square. With `changed`, the instance gives the plain square another fill.
+    fn instance_of_an_adjusted_symbol(doc: &mut vectorcraft_doc::Document, changed: bool) -> vectorcraft_doc::Node {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, Symbol, SymbolOverride};
+
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let mut turned = Node::path(doc.alloc_id(), square.clone(), Appearance::default_art());
+        turned.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
+        ];
+        let plain = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(plain)]);
+        art.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
+        let mut instance = instance_of(doc, "S");
+        if changed {
+            let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+            instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill, ..Default::default() }];
+        }
+        instance
     }
 
     /// How many images `n` holds, and the ids of the effects in it.

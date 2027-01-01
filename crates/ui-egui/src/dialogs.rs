@@ -129,6 +129,7 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
+mod offset_preview;
 pub(crate) mod effect_adjust {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;
@@ -213,6 +214,12 @@ pub mod graph_design;
 pub mod graph_type;
 pub mod graphic_style_options {
     pub use vectorcraft_ui_dialogs::graphic_style_options::*;
+
+    #[cfg(test)]
+    mod tests;
+}
+pub mod guide_grid {
+    pub use vectorcraft_ui_dialogs::guide_grid::*;
 
     #[cfg(test)]
     mod tests;

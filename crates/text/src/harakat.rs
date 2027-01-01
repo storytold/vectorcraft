@@ -69,6 +69,7 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,

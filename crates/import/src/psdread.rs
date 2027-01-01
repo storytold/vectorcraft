@@ -22,6 +22,7 @@ use vectorcraft_color::{
     Color,
     cms::{self, CmsError, IccProfile, Intent, Lab, PROCESS_PLATES, ProfileKind, lab::lab_to_srgb},
 };
+use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::{MAX_ICC, TooLarge, copied, icc_color_space, reserved, valid_icc, zeroed};
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 
@@ -813,6 +814,44 @@ pub(super) fn check_merged_packbits(file: &PsdSource<'_>, max_alloc: u64) -> Res
         channel_data(h, channels, row, true)?;
     }
     Ok(())
+}
+
+/// The note of a file whose merged image, the last part of the file, isn't all there.
+pub const MERGED_CUT_SHORT: &str = "this PSD file ends early: part of its merged image is missing";
+
+/// Checks whether `file` ends inside its merged image. A file that ends before the image has none.
+pub fn merged_cut_short<'a>(file: impl Into<PsdSource<'a>>) -> Result<bool, cancel::Cancelled> {
+    let file = file.into();
+    let ends_early = |h| merged_ends_early(h, file.raster_allowance()).unwrap_or(true);
+    let cut_short = file.header().is_ok_and(|h| h.merged.len() > 0 && ends_early(h));
+    cancel::check()?;
+    Ok(cut_short && file.is_readable())
+}
+
+/// Is the merged image of the file with header `h` shorter than its header and row lengths say? An error
+/// when it ends inside the row lengths, or its zipped data is damaged. Of zipped data, the first `allowance`
+/// bytes it unpacks to are checked.
+fn merged_ends_early(h: &Header<'_>, allowance: u64) -> Result<bool, String> {
+    let (method, data) = h.merged.split_u16()?;
+    let (channels, rows) = (h.channels as u64, u64::from(h.height));
+    let samples = (channels * rows).saturating_mul(row_bytes(h.width as usize, h.depth) as u64);
+    match method {
+        0 => Ok(data.len() < samples),
+        // Zipped data is unpacked to find its end, up to what decoding the file may take.
+        2 | 3 => data.inflates_short_of(samples.min(allowance)),
+        1 => {
+            let size = if h.psb { 4 } else { 2 };
+            let mut r = data.scan_samples();
+            let mut packed = 0u64;
+            for _ in 0..channels {
+                let counts = r.part(rows * size as u64)?.bytes()?;
+                let count = |n: &[u8]| n.iter().fold(0u64, |n, &b| n << 8 | u64::from(b));
+                packed = counts.chunks_exact(size).map(count).fold(packed, u64::saturating_add);
+            }
+            Ok(r.rest().len() < packed)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// `wanted` bytes of zipped image data, rows of `row` bytes; with `predicted`, each row stores the

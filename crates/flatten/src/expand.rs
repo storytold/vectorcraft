@@ -14,6 +14,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
 
 use crate::clipping::as_clipping_path;
+use crate::gradient_inks::{bake_noting_inks, in_one_set, note_inks, noting_inks};
 use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
     without_paint,
@@ -760,7 +761,7 @@ pub(crate) enum TilesWritten<'a> {
 /// the fill moves is not measured, as the writers draw its tiles where the effect puts them.
 fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritten<'_>) -> bool {
     use vectorcraft_brush::BrushLookup;
-    use vectorcraft_render::effects::{TileWork, TileWriter, TypeStrokes, copied_size, moves_patterns};
+    use vectorcraft_render::effects::{BrushArtBaker, TileWork, TileWriter, TypeStrokes, copied_size, moves_patterns};
 
     let moved = moves_patterns(&l.appearance.effects) || moves_patterns(item.effects());
     let written = if moved { TilesWritten::All } else { written };
@@ -790,10 +791,12 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
         ..TileWriter::default()
     }
     .drawn_under(xf);
-    let brushes = BrushLookup::default();
+    let (brushes, effects) = (BrushLookup::default(), BrushArtBaker::default());
     let mut brush_art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
         let (brush, path) = (brushes.stroke(d, st)?, path?);
-        Some(vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left))
+        let pieces = vectorcraft_brush::stroke_pieces_within(d, &brush, path, st, left);
+        // Pieces that already hold too much are measured as they are.
+        Some(if *left == 0 { pieces } else { effects.measure(d, pieces) })
     };
     let mut fit = |area: Rect| {
         let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
@@ -1206,18 +1209,21 @@ fn expand_piece_patterns(
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
-        let mut image_kept = PatternsKept::default();
-        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room, &mut image_kept)));
-        *kept = kept.union(image_kept);
-        // A tile limit or unplaced tile art leaves the budget available for later fills.
-        full |= image.is_some() && placed.is_none() && budget < usize::MAX && !image_kept.has_reason();
-        let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
-            let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
-            let t = pattern_tiles(d, &def, xf, bounds, room).map_err(|reason| kept.note(reason));
-            full |= matches!(t, Err(NoTiles::Budget));
-            t.ok().filter(|t| !t.nodes.is_empty()).map(|t| (f, fl, t, def))
+        let (art, inks) = noting_inks(|| {
+            let mut image_kept = PatternsKept::default();
+            let placed =
+                image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room, &mut image_kept)));
+            *kept = kept.union(image_kept);
+            // A tile limit or unplaced tile art leaves the budget available for later fills.
+            full |= image.is_some() && placed.is_none() && budget < usize::MAX && !image_kept.has_reason();
+            let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
+                let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;
+                let t = pattern_tiles(d, &def, xf, bounds, room).map_err(|reason| kept.note(reason));
+                full |= matches!(t, Err(NoTiles::Budget));
+                t.ok().filter(|t| !t.nodes.is_empty()).map(|t| (f, fl, t, def))
+            });
+            placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, t, &def)))
         });
-        let art = placed.or_else(|| tiles.and_then(|(f, fl, t, def)| tile_art(d, &fl, f, t, &def)));
         full |= art.as_ref().is_some_and(|a| a.count_with_masks() > room);
         let Some(art) = art.filter(|a| a.count_with_masks() <= room) else {
             definitions.restore(d);
@@ -1230,6 +1236,7 @@ fn expand_piece_patterns(
             }
             continue;
         };
+        note_inks(inks);
         left -= art.count_with_masks();
         if !rest.is_empty() {
             parts.push(unexpanded_copy(d, l, placing.as_ref(), &std::mem::take(&mut rest)));
@@ -1457,7 +1464,7 @@ pub fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
         if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             return None;
         }
-        vectorcraft_render::effects::try_bake_appearance(Some(d), n).ok()??
+        bake_noting_inks(d, n).ok()??
     } else {
         n.clone()
     };
@@ -1514,7 +1521,7 @@ fn prepare_masks(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut
 fn outline_brushed(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Option<()> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         let brushed = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()));
-        if brushed && let Some(o) = try_outline_strokes(d, brushes, n).ok()? {
+        if brushed && let Some(o) = in_one_set(|| try_outline_strokes(d, brushes, n)).ok()? {
             *n = o;
         }
         return Some(());
@@ -1537,7 +1544,7 @@ fn scales_evenly(a: Affine) -> bool {
 /// ([`try_bake_appearance`](vectorcraft_render::effects::try_bake_appearance)), with the swatches and
 /// patterns that live-effect plug-ins painting their pieces name looked up in `d`. `None` if outlining fails.
 fn baked(d: &Document, n: &Node) -> Option<Node> {
-    if let Some(b) = vectorcraft_render::effects::try_bake_appearance(Some(d), n).ok()? {
+    if let Some(b) = bake_noting_inks(d, n).ok()? {
         return Some(b);
     }
     let mut n = n.clone();

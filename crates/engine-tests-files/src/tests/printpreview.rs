@@ -1833,14 +1833,15 @@ fn the_brush_of_laid_out_type_takes_its_layout() {
     let NodeKind::Text(t) = &n.kind else { panic!("expected type") };
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let brushes = vectorcraft_brush::BrushLookup::default();
-    assert!(brushes.get(d, "Words").is_some(), "the library is read before the layouts are counted");
-    let layouts = [Some(&layout), None].map(|layout| {
+    let _fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    // The first check also lays out the type in the art of the brush, whose width is then kept: it is not counted.
+    let [_, given, own] = [Some(&layout), Some(&layout), None].map(|layout| {
         let (before, mut copies) = (layouts_on_this_thread(), 0);
         vectorcraft_render::each_brushed_stroke(&brushes, d, n, layout, &mut |_, _, pieces| copies += pieces.len());
         assert!(copies > 0, "the brush draws along the characters");
         layouts_on_this_thread() - before
     });
-    assert!(layouts[0] < layouts[1], "{layouts:?}");
+    assert_eq!((given, own), (0, 1), "the layouts of a check that has the layout, and of one that does not");
 }
 
 #[test]

@@ -1032,10 +1032,20 @@ impl Builder<'_> {
     /// are not cut by each other as [`po::regions`] cuts them, so art too complex for an
     /// arrangement has a silhouette too. Empty when nothing painted has an area. A canceled
     /// operation leaves shapes out. Also returns the bounds of each outline that can cover more
-    /// than its shape paints ([`Outline::exact`]). The shapes before `first` are left out.
+    /// than its shape paints ([`Outline::exact`]). The shapes before `first` are left out, and so are
+    /// those inside one of the [`BACKGROUNDS`] largest upright rectangles that no clipping path cuts:
+    /// the outline of that rectangle covers them.
     pub(super) fn silhouette(&self, elems: &[Elem], first: usize) -> (PathData, Vec<PathData>) {
         let paints = self.painting(elems);
-        let shapes = (first..self.shapes.len()).filter(|&i| paints[i]).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
+        let bounds = |i: usize| self.shapes[i].path.bounds();
+        let painting = || (first..self.shapes.len()).filter(|&i| paints[i]);
+        let boxes = painting().filter(|&i| self.clip_of[i].is_none() && is_box(&self.shapes[i].path));
+        let mut largest: Vec<(usize, Rect)> = boxes.filter_map(|i| bounds(i).map(|b| (i, b))).collect();
+        largest.sort_by(|(_, a), (_, b)| b.area().total_cmp(&a.area()));
+        largest.truncate(BACKGROUNDS);
+        // A rectangle is covered by those before it only, so one of two equal ones stays.
+        let covered = |i: usize| bounds(i).is_some_and(|b| largest.iter().take_while(|(k, _)| *k != i).any(|(_, over)| over.union(b) == *over));
+        let shapes = painting().take_while(|_| !vectorcraft_doc::cancel::is_cancelled()).filter(|&i| !covered(i));
         let (mut silhouette, mut loose) = (PathData::default(), vec![]);
         for outline in shapes.map(|i| self.outline(i)) {
             if !outline.exact {
@@ -1376,12 +1386,23 @@ fn lies_in(shape: &po::Shape, over: &po::Shape, work: &mut usize) -> bool {
     enough && po::try_boolean_checked(&shape.path, shape.rule, &over.path, over.rule, po::BoolOp::Difference, THIN).is_ok_and(|rest| rest.is_empty())
 }
 
-/// Whether `path` is an upright rectangle: one contour of four anchors that fills its bounds.
+/// Whether `path` is an upright rectangle: one contour of four anchors with straight sides that fills
+/// its bounds.
 pub(super) fn is_box(path: &PathData) -> bool {
     let [sp] = path.subpaths.as_slice() else { return false };
     let area = path.bounds().map_or(0.0, |b| b.area());
-    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area
+    // The handles of a straight side lie on it.
+    let upright = |from: usize, to: usize| {
+        let (a, b) = (&sp.anchors[from], &sp.anchors[to]);
+        let side = Rect::from_points(a.p, b.p);
+        let on_side = |p: Point| side.x0 <= p.x && p.x <= side.x1 && side.y0 <= p.y && p.y <= side.y1;
+        side.width().min(side.height()) <= 1e-9 * side.width().max(side.height()) && on_side(a.h_out) && on_side(b.h_in)
+    };
+    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area && (0..4).all(|i| upright(i, (i + 1) % 4))
 }
+
+/// How many rectangles [`Builder::silhouette`] compares each shape with.
+const BACKGROUNDS: usize = 8;
 
 /// The precision for resolving silhouette outlines and intersecting them with clipping paths.
 /// It preserves hairlines that the default precision would drop.
@@ -3163,6 +3184,52 @@ mod tests {
         for (point, covered) in [(Point::new(1205.0, 5.0), true), (Point::new(1170.0, 5.0), false)] {
             assert_eq!(straight.winding(point) != 0, covered, "{point:?}");
             assert_eq!(with_handles.winding(point) != 0, covered, "{point:?}");
+        }
+    }
+
+    /// A rectangle is a box, also with handles on its sides. A path with a curved side is none, even when
+    /// it has the bounds and the area of one.
+    #[test]
+    fn only_a_rectangle_with_straight_sides_is_a_box() {
+        let with_top = |out: Point, back: Point| {
+            let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+            let anchors = &mut path.subpaths[0].anchors;
+            let at = |p: Point| (0..4).find(|&i| anchors[i].p == p).unwrap();
+            let (left, right) = (at(Point::ORIGIN), at(Point::new(1.0, 0.0)));
+            assert_eq!(right, (left + 1) % 4, "the top side runs to the right");
+            anchors[left].h_out = out;
+            anchors[right].h_in = back;
+            path
+        };
+        assert!(is_box(&with_top(Point::ORIGIN, Point::new(1.0, 0.0))));
+        assert!(is_box(&with_top(Point::new(0.25, 0.0), Point::new(0.75, 0.0))));
+        let curved = with_top(Point::new(2.0, 1.0), Point::new(-1.0, 1.0));
+        let area = curved.subpaths[0].signed_area().abs();
+        assert!((area - curved.bounds().unwrap().area()).abs() <= 1e-9 && !is_box(&curved), "an area of {area}");
+    }
+
+    /// The outline of a background stands for the shapes inside it, an equal background included. A shape
+    /// that reaches past the background keeps its own outline, and so does each shape when a clipping path
+    /// cuts the background.
+    #[test]
+    fn a_silhouette_leaves_out_the_shapes_inside_a_background() {
+        let square = |id: u64, x: f64, size: f64| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, x, x + size, x + size)), look))
+        };
+        let art = || vec![square(1, 0.0, 100.0), square(2, 10.0, 20.0), square(3, 0.0, 100.0), square(4, 90.0, 20.0)];
+        let mut clip = (*square(5, 0.0, 40.0)).clone();
+        clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        let clipped = std::iter::once(Arc::new(clip)).chain(art()).collect();
+        for (group, contours) in [
+            (Node::group(NodeId(10), art()), 2),
+            // The square at (90, 90) lies outside the clipping path.
+            (Node::new(NodeId(10), NodeKind::Group { children: clipped, clip: true }), 3),
+        ] {
+            let mut builder = Builder::default();
+            let elem = builder.elem(&group).unwrap();
+            let (outline, loose) = builder.silhouette(&[elem], 0);
+            assert_eq!((outline.subpaths.len(), loose.len()), (contours, 0));
         }
     }
 

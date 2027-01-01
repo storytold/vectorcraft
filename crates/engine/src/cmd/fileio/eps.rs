@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, ReadError};
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
@@ -403,12 +404,12 @@ fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
 /// several artboards), with linked images whole when `include_linked`, and without an Export for
 /// Screens folder outside the read roots ([`super::access::for_native_file`]).
-fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::result::Result<Vec<u8>, vectorcraft_format::FormatError> {
+fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> super::native::SavedAttachment {
     let doc = &*super::access::for_native_file(doc, include_linked);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {
-        return vectorcraft_format::save_with(doc, &options);
+        return super::native::save_attachment(doc, &options);
     }
     let mut d = doc.clone();
     if let Some(a) = several.and_then(|b| doc.artboards.get(b)) {
@@ -420,7 +421,7 @@ fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::re
             blob.proxy = None;
         }
     }
-    vectorcraft_format::save_with(&d, &options)
+    super::native::save_attachment(&d, &options)
 }
 
 /// Encode `doc` as EPS: one file of the visible art, or with Use Artboards one per chosen
@@ -596,6 +597,10 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     if flat_notes.spots {
         enc.warnings.push(SPOTS_IN_PROCESS.into());
     }
+    enc.warnings.extend(flat_notes.stroke_inks_lost.then(|| SPOTS_TO_PROCESS.to_owned()));
+    if flat_notes.shifted {
+        enc.warnings.push(MIXES_SHIFTED.into());
+    }
     // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
@@ -608,6 +613,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
+    let mut thumbnails = vectorcraft_render::Renderer::for_pictures();
     let mut carries_editing = false;
     let mut carries_native = false;
     for (board, region, origin) in pages {
@@ -644,7 +650,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         let thumbnail = match (set.thumbnails, &shown) {
             (false, _) => None,
             (true, Some(img)) => Some(thumbnail_of(img, rect)?),
-            (true, None) => Some(straight(&render(&mut renderer, doc, rect, THUMBNAIL, false)?)),
+            (true, None) => Some(straight(&render(&mut thumbnails, doc, rect, THUMBNAIL, false)?)),
         };
         let preview = shown.as_ref().map(straight);
         drop(shown);

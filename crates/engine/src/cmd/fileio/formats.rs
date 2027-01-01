@@ -1393,14 +1393,29 @@ pub fn file_stem(name: &str) -> String {
 }
 
 /// A document title without the file extension it can end in: `Poster.svg` gives `Poster`, while
-/// `project.v2` stays whole, because `v2` is not the extension of a format the app knows. A format's
-/// id that is no extension of it (`template`) stays too, as does `drafts/.svg`, whose last path
-/// component starts with its only dot.
+/// `project.v2` stays whole, because `v2` is not the extension of a format the app knows or of a
+/// file that File › Open reads ([`OPEN_EXTS`], [`TEXT_DOCUMENT_EXTS`]). A format's id that is no
+/// extension of it (`template`) stays too, as does `drafts/.svg`, whose last path component starts
+/// with its only dot.
 pub fn title_stem(title: &str) -> String {
-    let known = |ext: &str| format(ext).is_some_and(|f| f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)));
+    let known = |ext: &str| {
+        let of_format = format(ext).map_or(&[][..], |f| f.extensions);
+        of_format.iter().chain(OPEN_EXTS).chain(TEXT_DOCUMENT_EXTS).any(|e| e.eq_ignore_ascii_case(ext))
+    };
     match title.rsplit_once('.') {
         Some((stem, ext)) if std::path::Path::new(title).extension().is_some() && known(ext) => stem.to_string(),
         _ => title.to_string(),
+    }
+}
+
+/// The name a file takes from a document's `title`: its last path component without a known file
+/// extension ([`title_stem`]), or with it when the title is `whole`, as one Data Recovery gave is.
+/// `Untitled` for a title that names no file, such as an empty one or `/`.
+pub fn title_file_stem(title: &str, whole: bool) -> String {
+    match std::path::Path::new(title).file_name().and_then(|name| name.to_str()) {
+        Some(name) if whole => name.to_string(),
+        Some(name) => title_stem(name),
+        None => "Untitled".into(),
     }
 }
 
@@ -1514,6 +1529,31 @@ fn formats_in(decoders: Decoders, open_extensions: &[&str]) -> Value {
         "openExtensions": open_extensions,
         "unsupported": UNSUPPORTED.iter().map(Unsupported::to_json).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    /// A title loses the extension of any file that File › Open reads, those that no format lists as
+    /// its own (`.jfif`, `.rtf`) included, and any folder, and keeps every other part with a dot.
+    #[test]
+    fn a_title_loses_only_a_known_file_extension_and_its_folder() {
+        let rows = [
+            ("project.v2", false, "project.v2"),
+            ("Poster.SVG", false, "Poster"),
+            ("photo.jfif", false, "photo"),
+            ("letter.rtf", false, "letter"),
+            ("art/project.v2", false, "project.v2"),
+            ("card.template", false, "card.template"),
+            ("logo.svg", true, "logo.svg"),
+            ("", false, "Untitled"),
+            ("/", true, "Untitled"),
+        ];
+        for (title, whole, stem) in rows {
+            assert_eq!(title_file_stem(title, whole), stem, "{title}, whole: {whole}");
+        }
+    }
 }
 
 #[cfg(test)]

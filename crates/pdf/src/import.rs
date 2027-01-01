@@ -43,6 +43,7 @@ mod cover;
 mod device;
 mod entry;
 mod layer_clips;
+mod note_kind;
 mod overlap;
 mod reshaped;
 mod state;
@@ -70,6 +71,7 @@ pub use entry::{
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
+pub use note_kind::is_loss;
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
 #[cfg(test)]
 pub(crate) use turns::TEST_MAX_COMPARISONS;

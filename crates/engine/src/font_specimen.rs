@@ -15,7 +15,7 @@ use vectorcraft_text::{
     line_breaks,
 };
 
-use crate::cmd::{bad, fileio};
+use crate::cmd::bad;
 use crate::font_export::{Features, KEY, Letters, Placed, ShapeData, proof_font, proof_instance, shape_line};
 
 /// The command.
@@ -834,27 +834,13 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
 
 /// `document.exportFontSpecimen`: the font settings as `document.exportFont` reads them, plus `sizes`.
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
-    use crate::font_export::{FontOptions, parse_font_options};
+    use crate::font_export::{Destination, FontOptions, parse_font_options};
 
     const C: &str = COMMAND;
     let sizes = parse_options(p)?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(C, "Specify a nonempty path."))).transpose()?;
-    if let Some(dest) = path {
-        crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        // A drawing saved under a new name keeps the file it was read from in `links_from`.
-        if session
-            .documents()
-            .iter()
-            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
-            .flatten()
-            .any(|path| fileio::same_file(path, dest))
-        {
-            return Err(bad(C, "Choose a specimen destination other than an open drawing."));
-        }
-        for doc in session.documents() {
-            fileio::check_not_lossy_overwrite(doc, dest, p, C)?;
-        }
-    }
+    let destination = Destination { path, params: p, cmd: C, refusal: "Choose a specimen destination other than an open drawing." };
+    destination.check(session)?;
     let st = session.doc()?;
     let saved = st.doc.unknown.get(KEY);
     let FontOptions { family, sequence, pairs, sample, baseline, auto_space, margin, features } = parse_font_options(p, saved, C, true, true)?;
@@ -866,8 +852,8 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         SpecimenError::Cancelled(_) | SpecimenError::Pdf(vectorcraft_pdf::PdfError::Cancelled) => crate::EngineError::Cancelled,
         error => bad(C, error),
     })?;
-    let output = fileio::write_or_return(
-        path,
+    let output = destination.write(
+        session,
         &result.bytes,
         json!({"format": "pdf", "pages": result.pages, "glyphs": letters.len(), "sizes": result.sizes, "comparisonSize": result.comparison_size}),
     )?;

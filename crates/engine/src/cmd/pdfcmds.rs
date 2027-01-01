@@ -25,6 +25,14 @@ pub(crate) struct PresetFile {
     pub(crate) presets: Vec<PdfPreset>,
 }
 
+/// The presets of saved preferences, without `tagged` ([`untagged_presets`]) and with their names trimmed
+/// ([`crate::prefs::trim_preset_names`]).
+pub(crate) fn saved_presets<'de, D: serde::Deserializer<'de>>(saved: D) -> std::result::Result<Vec<PdfPreset>, D::Error> {
+    let mut presets = untagged_presets::deserialize(saved)?;
+    crate::prefs::trim_preset_names(presets.iter_mut().map(|preset| &mut preset.name));
+    Ok(presets)
+}
+
 /// The presets of a presets file or of saved preferences without `tagged`, which no preset keeps: it is
 /// not written, and is ignored whatever its value when read.
 pub(crate) mod untagged_presets {
@@ -256,9 +264,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = presets.len();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

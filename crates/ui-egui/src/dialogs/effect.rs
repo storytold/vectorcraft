@@ -26,6 +26,7 @@ use vectorcraft_effects::pixel::{LOADED, TEXTURE_IMAGE, texture};
 use super::effect_params::{EffectCx, effect_params, heading, label};
 use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, open_held_with};
+use super::offset_preview::OffsetPreview;
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -92,6 +93,8 @@ pub(crate) struct Open {
     /// The live preview OK keeps and Cancel rolls back.
     pub preview: LivePreview,
     preview_owner: Option<PreviewOwner>,
+    /// The offsets that the preview of an Offset Path effect draws, made off the UI thread.
+    offsets: OffsetPreview,
     /// What the rows need from the app.
     pub cx: EffectCx,
     /// Whether the Edit or Add New question is still open.
@@ -173,7 +176,8 @@ impl Open {
             })
     }
 
-    fn cancel_preview(self, app: &mut VectorcraftApp) {
+    fn cancel_preview(mut self, app: &mut VectorcraftApp) {
+        self.offsets.stop(app);
         if self.owns_preview(app) {
             self.preview.cancel(app);
         }
@@ -256,6 +260,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
+        offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, id, false),
         asking: false,
         action_studio_entry: None,
@@ -336,6 +341,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
+        offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, effect, false),
         asking: false,
         action_studio_entry: None,
@@ -373,6 +379,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
+        offsets: OffsetPreview::default(),
         cx: EffectCx::new(app, effect, true),
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
@@ -468,14 +475,15 @@ pub(super) fn step_values(app: &VectorcraftApp, id: &str, recorded: Map<String, 
     normalized(app, id, values.as_object().cloned().unwrap_or_default(), true)
 }
 
-/// `values` as the dialog's rows show them: in the effect's current form, a Pathfinder effect's
-/// options filled in, Duotone's tones padded, Radial Blur's centre within its bounds and Rasterize's
-/// resolution as its preset.
+/// `values` as the dialog's rows show them: in the effect's current form, with the numbers and switches that
+/// it draws with ([`vectorcraft_effects::type_params`]), a Pathfinder effect's options filled in, Duotone's
+/// tones padded, Radial Blur's centre within its bounds and Rasterize's resolution as its preset.
 fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh: bool) -> Map<String, Value> {
     let mut values = match vectorcraft_effects::upgrade_params(id, &Value::Object(values)) {
         Value::Object(m) => m,
         _ => Map::new(),
     };
+    vectorcraft_effects::type_params(id, &mut values);
     fill_pathfinder_options(app, id, &mut values, fresh);
     if id == vectorcraft_effects::addons::duotone::DUOTONE {
         super::duotone::pad_tones(&mut values);
@@ -681,6 +689,10 @@ fn finish(
     if let Err(why) = ready {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
+    }
+    // Commit refuses OK during a gesture that suspended the preview, so nothing waits for offsets then.
+    if !app.session.dialog_preview_suspended() {
+        open.offsets.finish(app, cmd, &params);
     }
     let preview = std::mem::take(&mut open.preview);
     match preview.commit(app, cmd, params.clone()) {
@@ -961,10 +973,37 @@ fn show_stored(cx: &EffectCx, d: &mut HostedParamDialog) {
     }
 }
 
+/// Previews the dialog's values while `previewing`, or takes its preview back. The preview of an Offset Path effect
+/// waits until its offsets are made, with the art or the last preview on show.
+fn preview(app: &mut VectorcraftApp, open: &mut Open, fields: &DialogFields, previewing: bool) {
+    let (cmd, params) = command(open, fields);
+    if !open.preview.due(app, previewing, cmd, &params) {
+        if previewing {
+            open.offsets.stop(app);
+        } else {
+            open.offsets.clear(app);
+            open.preview_owner = None;
+        }
+        return;
+    }
+    if !open.offsets.ready(app, cmd, &params) {
+        return;
+    }
+    let english = vectorcraft_effects::effect_info(&open.cx.id).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_default();
+    if open.preview.run(app, previewing, &english, cmd, &params).is_some() {
+        open.preview_owner = app
+            .session
+            .active()
+            .and_then(|doc| doc.interaction.as_ref())
+            .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), command: interaction.preview.clone() });
+    }
+}
+
 /// One frame of the open dialog: the preview of its values, and the requests its rows filed.
 fn drive(app: &mut VectorcraftApp, mut open: Open) {
     let Some(dialogs) = app.dialogs() else { return };
     if open.check_source(app).is_err() {
+        open.offsets.clear(app);
         app.effect_dialogs.effect = Some(open);
         return;
     }
@@ -981,23 +1020,15 @@ fn drive(app: &mut VectorcraftApp, mut open: Open) {
     let previewing = previewing && ReadEffects::check(open.read.as_ref(), app, &open.edit_target).is_ok();
     if previewing || open.owns_preview(app) {
         match open.ready_to_edit(app) {
-            Ok(true) => {
-                let (cmd, params) = command(&open, &fields);
-                let english = vectorcraft_effects::effect_info(&open.cx.id).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_default();
-                let ran = open.preview.run(app, previewing, &english, cmd, &params);
-                if !previewing {
-                    open.preview_owner = None;
-                } else if ran.is_some() {
-                    open.preview_owner = app
-                        .session
-                        .active()
-                        .and_then(|doc| doc.interaction.as_ref())
-                        .map(|interaction| PreviewOwner { selection: Arc::downgrade(&interaction.selection), command: interaction.preview.clone() });
-                }
+            Ok(true) => preview(app, &mut open, &fields, previewing),
+            Ok(false) => open.offsets.clear(app),
+            Err(why) => {
+                open.offsets.clear(app);
+                app.status(why);
             }
-            Ok(false) => {}
-            Err(why) => app.status(why),
         }
+    } else {
+        open.offsets.clear(app);
     }
     if let Some(request) = path {
         let (id, key) = (open.id, request.key);
@@ -1067,7 +1098,7 @@ pub(super) fn texture_fields(bytes: &[u8]) -> Result<[(&'static str, FieldValue)
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_params::{DROP_SHADOW, GLASS, RADIAL_BLUR, ROUGH_PASTELS, TEXTURIZER, choices, own_choices};
+    use super::super::effect_params::{DROP_SHADOW, GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, TEXTURIZER, choices, own_choices};
     use super::*;
 
     include!("../tests/support/dialogs/effect/tests.rs");
@@ -1141,6 +1172,38 @@ mod tests {
             stored.get("effect").is_none() && stored.get("ids").is_none() && stored.get("params").is_none() && stored.get("sliders").is_none(),
             "no step or UI-only keys leak into effect params: {stored}"
         );
+    }
+
+    /// The rows show the numbers and switches that the effect draws with, whichever way a file stores them.
+    /// Opening the dialog and its OK without an edit keep the stored values and record no undo step.
+    #[test]
+    fn the_rows_show_text_and_numbers_for_switches_as_the_effect_draws_them() {
+        use vectorcraft_effects::RASTERIZE;
+
+        let shown = |effect: &str, stored: &Value, row: &str| {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null})).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            doc.node_mut(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params = stored.clone();
+            let before = steps(&app);
+            app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            let values = form::json_of(&[], &fields(&app, id(&app)));
+            ok(&mut app);
+            assert_eq!((&params(&app, node), steps(&app)), (stored, before), "{effect}");
+            values[row].clone()
+        };
+        let radii = [json!({"radius": "8 pt"}), json!({"radius": 8.0})].map(|stored| shown(GAUSSIAN_BLUR, &stored, "radius"));
+        assert_eq!(radii, [json!(8), json!(8)]);
+        let presets = [
+            json!({"useDocumentResolution": 1}),
+            json!({"useDocumentResolution": true}),
+            json!({"useDocumentResolution": 0, "resolution": "300 ppi"}),
+            json!({"useDocumentResolution": false, "resolution": 300}),
+        ]
+        .map(|stored| shown(RASTERIZE, &stored, "resolutionPreset"));
+        assert_eq!(presets, ["document", "document", "300", "300"].map(Value::from));
     }
 
     #[test]
@@ -1340,6 +1403,223 @@ mod tests {
             assert!(app.session.active().unwrap().interaction.is_none(), "{effect}");
             assert_eq!(params(&app, node), preview, "{effect}");
         }
+    }
+
+    /// An app that makes the offsets of previews off the UI thread, with the Offset Path dialog open on two rectangles and
+    /// its Preview on → the app and the rectangles.
+    fn offset_dialog() -> (VectorcraftApp, [u64; 2]) {
+        let mut app = app();
+        app.trace_runs.off_the_ui_thread = true;
+        let nodes = [rect(&mut app, 10), rect(&mut app, 90)];
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.dialog", json!({"effect": "path.offsetPath", "item": null})).unwrap();
+        set(&mut app, "preview", json!(true));
+        (app, nodes)
+    }
+
+    fn offsets(app: &mut VectorcraftApp) -> &mut OffsetPreview {
+        &mut app.effect_dialogs.effect.as_mut().expect("an effect dialog is open").offsets
+    }
+
+    /// The offset of each of `nodes` in the document as it shows, and `None` for one without the effect.
+    fn shown_offsets(app: &VectorcraftApp, nodes: [u64; 2]) -> [Option<f64>; 2] {
+        nodes.map(|node| effects_of(app, node, None).first().and_then(|e| e.params["offset"].as_f64()))
+    }
+
+    /// Measures the effect and drawing bounds of both rectangles in the document as it shows.
+    fn measure_offsets(app: &VectorcraftApp, nodes: [u64; 2]) {
+        let doc = &app.session.doc().unwrap().doc;
+        let symbols = doc.symbol_boxes();
+        for node in nodes {
+            let node = doc.node(vectorcraft_doc::NodeId(node)).unwrap();
+            vectorcraft_render::effect_bounds(&symbols, node).unwrap();
+            vectorcraft_render::drawn_bounds_with(&symbols, node).unwrap();
+        }
+    }
+
+    const UPDATING: &str = "Updating the preview…";
+
+    /// The window goes on while the offsets of a preview are made, a new value cancels those of the old one, and the
+    /// preview then draws without making any on the UI thread. OK keeps it as one step.
+    #[test]
+    fn offset_path_preview_makes_its_offsets_off_the_ui_thread() {
+        let (mut app, nodes) = offset_dialog();
+        let undo = steps(&app);
+        let gate = offsets(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "offset", json!(5.25));
+        effect_frame(&mut app);
+        let first = offsets(&mut app).token().expect("offsets are in progress");
+        assert_eq!(app.ui.status, UPDATING);
+        effect_frame(&mut app);
+        assert!(!first.is_cancelled(), "the same values go on");
+        assert_eq!(shown_offsets(&app, nodes), [None, None]);
+
+        set(&mut app, "offset", json!(6.25));
+        effect_frame(&mut app);
+        assert!(first.is_cancelled(), "the offsets of the old value stop");
+        assert_eq!(offsets(&mut app).started, 1, "the canceled ones end before others start");
+        drop(held);
+        offsets(&mut app).wait();
+        let held = gate.lock().unwrap();
+        effect_frame(&mut app);
+        assert_eq!(offsets(&mut app).started, 2);
+        assert_eq!(shown_offsets(&app, nodes), [None, None]);
+        drop(held);
+        offsets(&mut app).wait();
+
+        let before = vectorcraft_effects::offsets_made();
+        effect_frame(&mut app);
+        assert_eq!(shown_offsets(&app, nodes), [Some(6.25); 2]);
+        assert_eq!(app.ui.status, "");
+        measure_offsets(&app, nodes);
+        assert_eq!(vectorcraft_effects::offsets_made(), before, "the preview draws the offsets made for it");
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK closes the dialog");
+        assert_eq!((shown_offsets(&app, nodes), steps(&app)), ([Some(6.25); 2], undo + 1));
+
+        // Values that nothing was made for are offset where they are drawn.
+        app.run("effect.setParams", json!({"index": 0, "params": {"offset": 7.75}})).unwrap();
+        measure_offsets(&app, nodes);
+        assert!(vectorcraft_effects::offsets_made() > before);
+    }
+
+    /// Preview off and Cancel each stop the offsets in progress and leave the document as it was.
+    #[test]
+    fn offset_path_preview_stops_with_the_dialog() {
+        let (mut app, nodes) = offset_dialog();
+        let undo = steps(&app);
+        let gate = offsets(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        effect_frame(&mut app);
+        let first = offsets(&mut app).token().expect("offsets are in progress");
+        set(&mut app, "preview", json!(false));
+        effect_frame(&mut app);
+        assert!(first.is_cancelled());
+        assert_eq!(app.ui.status, "");
+        drop(held);
+        offsets(&mut app).wait();
+
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        effect_frame(&mut app);
+        let second = offsets(&mut app).token().expect("offsets are in progress");
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id(&app));
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
+        effect_frame(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "Cancel closes the dialog");
+        assert!(second.is_cancelled());
+        assert_eq!(app.ui.status, "");
+        drop(held);
+        assert_eq!((shown_offsets(&app, nodes), steps(&app)), ([None, None], undo));
+    }
+
+    /// OK before the offsets are made waits for them and applies the effect as one step.
+    #[test]
+    fn ok_waits_for_the_offsets_in_progress() {
+        let (mut app, nodes) = offset_dialog();
+        let undo = steps(&app);
+        let gate = offsets(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "offset", json!(8.5));
+        effect_frame(&mut app);
+        let token = offsets(&mut app).token().expect("offsets are in progress");
+        let before = vectorcraft_effects::offsets_made();
+        release.send(()).unwrap();
+        ok(&mut app);
+        holder.join().unwrap();
+        assert!(app.effect_dialogs.effect.is_none(), "OK closes the dialog");
+        assert!(app.ui.status != UPDATING && token.is_cancelled());
+        assert_eq!((shown_offsets(&app, nodes), steps(&app)), ([Some(8.5); 2], undo + 1));
+        measure_offsets(&app, nodes);
+        assert_eq!(vectorcraft_effects::offsets_made(), before, "OK draws the offsets made for it");
+    }
+
+    /// OK cancels the pending offsets for older values and applies the current values as one step.
+    #[test]
+    fn ok_applies_new_values_while_offsets_are_pending() {
+        let (mut app, nodes) = offset_dialog();
+        let undo = steps(&app);
+        let gate = offsets(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "offset", json!(10.5));
+        effect_frame(&mut app);
+        let pending = offsets(&mut app).token().expect("offsets are in progress");
+
+        set(&mut app, "offset", json!(11.5));
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id(&app));
+        let opening = app.effect_dialogs.effect.as_ref().unwrap().opening.clone();
+        // Take the answer before another preview frame can cancel the pending run.
+        let answer = app.dialogs().unwrap().with(|host| {
+            host.confirm_by_id(&ctx, dialog);
+            host.get_mut_by_id::<HostedParamDialog>(dialog).unwrap().take_ok().unwrap()
+        });
+        finish(&mut app, &ctx, &opening, &answer, false).unwrap();
+        assert!(pending.is_cancelled());
+        drop(held);
+        assert!(app.effect_dialogs.effect.is_none());
+        assert_eq!((shown_offsets(&app, nodes), steps(&app)), ([Some(11.5); 2], undo + 1));
+    }
+
+    /// Turning Preview off restores the art and clears the status while canceling the new offsets.
+    #[test]
+    fn preview_off_restores_the_art_while_offsets_are_pending() {
+        let (mut app, nodes) = offset_dialog();
+        let undo = steps(&app);
+        let original = app.session.doc().unwrap().doc.clone();
+        let gate = offsets(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "offset", json!(12.5));
+        effect_frame(&mut app);
+        drop(held);
+        offsets(&mut app).wait();
+        effect_frame(&mut app);
+        assert_eq!(shown_offsets(&app, nodes), [Some(12.5); 2]);
+
+        let held = gate.lock().unwrap();
+        set(&mut app, "offset", json!(13.5));
+        effect_frame(&mut app);
+        let pending = offsets(&mut app).token().expect("offsets are in progress");
+        assert_eq!(shown_offsets(&app, nodes), [Some(12.5); 2]);
+        assert_eq!(app.ui.status, UPDATING);
+
+        set(&mut app, "preview", json!(false));
+        effect_frame(&mut app);
+        assert!(pending.is_cancelled());
+        assert_eq!(app.session.doc().unwrap().doc, original);
+        assert_eq!(steps(&app), undo);
+        assert_eq!(app.ui.status, "");
+        drop(held);
+        offsets(&mut app).wait();
+    }
+
+    /// A thread that ends without its offsets leaves them to the preview, and the preview of another effect starts none.
+    #[test]
+    fn a_preview_runs_without_offsets_made_for_it() {
+        let (mut app, nodes) = offset_dialog();
+        let gate = offsets(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "offset", json!(9.5));
+        effect_frame(&mut app);
+        offsets(&mut app).lose_result();
+        effect_frame(&mut app);
+        assert_eq!(shown_offsets(&app, nodes), [Some(9.5); 2]);
+        assert!(offsets(&mut app).token().is_none());
+        drop(held);
+        ok(&mut app);
+
+        app.run("effect.dialog", json!({"effect": "distort.roughen", "item": null})).unwrap();
+        set(&mut app, "preview", json!(true));
+        effect_frame(&mut app);
+        assert_eq!(nodes.map(|node| effects_of(&app, node, None).len()), [2, 2]);
+        assert_eq!(offsets(&mut app).started, 0);
     }
 
     #[test]

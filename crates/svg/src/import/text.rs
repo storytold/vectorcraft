@@ -124,11 +124,15 @@ struct ExportedFace {
     italic: bool,
 }
 
+/// Longest name of a font family or style read, in bytes: every character of a text holds a copy of
+/// the names of its font.
+const MAX_FAMILY_BYTES: usize = 1024;
+
 /// Longest [`FACE`] attribute read, in bytes: every element that inherits its list reads it again.
 const MAX_FACE_LEN: usize = 4096;
 
 /// Reads a [`FACE`] attribute with three nonempty strings, a valid weight and a slant. `None` for
-/// one longer than [`MAX_FACE_LEN`].
+/// one longer than [`MAX_FACE_LEN`] or with a string longer than [`MAX_FAMILY_BYTES`].
 fn exported_face(v: &str) -> Option<ExportedFace> {
     if v.len() > MAX_FACE_LEN {
         return None;
@@ -147,7 +151,7 @@ fn exported_face(v: &str) -> Option<ExportedFace> {
         return None;
     }
     let face = ExportedFace { first, family, style, weight, italic };
-    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+    [&face.first, &face.family, &face.style].iter().all(|s| (1..=MAX_FAMILY_BYTES).contains(&s.len())).then_some(face)
 }
 
 /// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
@@ -185,22 +189,26 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 /// and style are its, unless the first name is one of another installed family. A PostScript name
 /// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
 /// the first name isn't installed and the family is, they are the family and the style its
-/// PostScript name gives. `None` when the first is empty.
+/// PostScript name gives. Names longer than [`MAX_FAMILY_BYTES`] are left out of the list. `None` when
+/// the first of the others is empty or there is none.
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
-    let mut families = Vec::new();
+    let mut families: Vec<String> = Vec::new();
     let mut rest = v;
+    // The first four names, those left out as too long among them: every element that inherits the
+    // list reads it again.
     for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
-                families.push(name);
+                families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES));
                 let Some(next) = tail.strip_prefix(',') else { break };
                 rest = next;
                 continue;
             }
         }
         let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
-        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let name = name.trim().trim_matches(['\'', '"']);
+        families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES).map(str::to_string));
         let Some(next) = next else { break };
         rest = next;
     }

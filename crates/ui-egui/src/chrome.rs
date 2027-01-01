@@ -37,6 +37,8 @@ pub(crate) use control_bar::{
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
+pub(crate) use hints::bar_segments;
+#[cfg(test)]
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};

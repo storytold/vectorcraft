@@ -1,4 +1,60 @@
-use super::{BidiInfo, Level, ParaDirection, Range, SGlyph};
+use super::{BidiInfo, CharStyle, Level, ParaDirection, Range, SGlyph, TextKind, TextObject, char_directions};
+
+/// The bytes of a type object's text where a bracket is drawn as the one that mirrors it: those set right
+/// to left, except in a paragraph whose composer sets complex scripts letter by letter
+/// ([`crate::OtFeatures::unshaped_complex`]). A font needs a glyph for either bracket of the pair there
+/// ([`crate::FontFace::draws_char`]).
+#[derive(Clone, Debug, Default)]
+pub struct MirroredBytes(Vec<Range<usize>>);
+
+impl MirroredBytes {
+    /// Those of `t`, with the directions the layout gives its paragraphs and characters.
+    pub fn of(t: &TextObject) -> Self {
+        let rtl = Some(ParaDirection::RightToLeft);
+        let in_runs = t.runs.iter().any(|r| r.style.char_direction == rtl || r.text.chars().any(starts_bidi));
+        if !in_runs && !std::iter::once(&t.para).chain(&t.paras).any(|p| p.direction == rtl) {
+            return Self::default();
+        }
+        let text = t.plain_text();
+        let mut end = 0;
+        let runs: Vec<(Range<usize>, &CharStyle)> = t
+            .runs
+            .iter()
+            .map(|r| {
+                let start = end;
+                end += r.text.len();
+                (start..end, &r.style)
+            })
+            .collect();
+        // Type on a path is one line, in the direction of its first paragraph.
+        let on_path = matches!(t.kind, TextKind::OnPath { .. });
+        let mut found = vec![];
+        let mut start = 0;
+        for (i, paragraph) in text.split('\n').enumerate() {
+            let range = start..start + paragraph.len();
+            start = range.end + 1;
+            if !t.para_at(i).composer.shapes_complex_scripts() {
+                continue;
+            }
+            let direction = t.para_at(if on_path { 0 } else { i }).direction;
+            let Some(bidi) = para_bidi_with(paragraph, direction, &char_directions(&runs, &range)) else { continue };
+            let mut at = range.start;
+            for stretch in bidi.levels.chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
+                let end = at + stretch.len();
+                if stretch.first().is_some_and(Level::is_rtl) {
+                    found.push(at..end);
+                }
+                at = end;
+            }
+        }
+        Self(found)
+    }
+
+    /// Is byte `at` of the text one of them?
+    pub fn holds(&self, at: usize) -> bool {
+        self.0.get(self.0.partition_point(|r| r.end <= at)).is_some_and(|r| r.start <= at)
+    }
+}
 
 /// The bidirectional resolution (UAX #9) of paragraph `text`, its base direction `direction` or,
 /// without one, from its first strong character. `None` for the usual paragraph with nothing right
@@ -20,7 +76,7 @@ pub(crate) fn starts_bidi(c: char) -> bool {
 }
 
 /// [`para_bidi`] for a paragraph whose characters in `set` (byte ranges of `text`, in order and not
-/// overlapping, from [`Ctx::char_directions`]) have a Character Direction: each range is resolved
+/// overlapping, from [`char_directions`]) have a Character Direction: each range is resolved
 /// as a Unicode bidi embedding, as if an LRE or RLE stood before it and a PDF after it (UAX #9 X2,
 /// X3, X7). The levels, classes and paragraphs come back for the bytes of `text`. The paragraph's own
 /// direction is unchanged: the first strong character is found inside embeddings too (P2).

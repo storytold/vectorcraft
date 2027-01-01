@@ -42,7 +42,7 @@ pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
-pub use id_index::{path_copies, path_lookups, tree_walks};
+pub use id_index::{IdMap, IdSet, path_copies, path_lookups, tree_walks};
 pub mod ink_names;
 pub mod inks;
 mod inline;
@@ -79,6 +79,7 @@ mod mem;
 pub use mem::{appearance_heap_bytes, paint_heap_bytes};
 pub mod metadata;
 pub mod mockup;
+mod mojikumi_names;
 mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
@@ -98,7 +99,7 @@ pub mod png_rows;
 pub mod ppi;
 pub mod process_setting;
 pub mod profiles;
-mod pucker_bloat;
+pub mod pucker_bloat;
 pub mod puppet;
 pub mod random_transform;
 pub mod range;
@@ -178,7 +179,7 @@ pub use graph::{
     SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
-pub use links::{LinkInfo, PlacementOptions};
+pub use links::{LinkInfo, LinkedPixels, PlacementOptions};
 pub use live::{
     BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
     GradientMesh, MeshPoint,

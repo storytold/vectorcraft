@@ -54,7 +54,7 @@ fn style_collections_list_the_normal_style_first_and_add_find_and_remove() {
     assert_eq!(out[1], json!([2, "Body", "Body", "Body", "Body", "Document"]));
     assert_eq!(out[2], json!([2, "Lead", true]));
     assert_eq!(out[3], json!([1, 1, NORMAL_CHAR]));
-    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(undo_steps(&s), before, "the script removed every style it added");
     let undo = undo_steps(&s);
     for (src, says) in [
         ("cs.getByName('Nope');", "Not found"),

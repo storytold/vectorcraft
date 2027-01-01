@@ -17,7 +17,7 @@ use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
-    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
+    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, NodeId, Unit,
 };
 pub use vectorcraft_engine_base::MAX_ARTBOARDS;
 
@@ -1283,7 +1283,7 @@ impl Session {
         // The color profiles the file carries are installed where missing, as opening it installs
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes)?;
-        super::fileio::wait_for_native_type_fonts(&doc);
+        super::fileio::wait_for_native_type_fonts(&doc)?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
@@ -1437,7 +1437,8 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
         None => vec![],
     };
-    let apply = |d: &mut Document| -> Result<Vec<String>> {
+    // The warnings, and the objects that took the new style.
+    let apply = |d: &mut Document| -> Result<(Vec<String>, Vec<NodeId>)> {
         if let Some(after) = &fonts {
             super::compositefonts::set_fonts(d, after, &fonts_changed)?;
         }
@@ -1452,25 +1453,28 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
                 .attrs
         };
         let new = GraphicStyle { appearance, ..look.clone() };
-        match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {
-            Some(i) if d.graphic_styles[i].same_look(&new) => {}
+        let followed = match d.graphic_style_index(DEFAULT_GRAPHIC_STYLE) {
+            Some(i) if d.graphic_styles[i].same_look(&new) => vec![],
             Some(i) => super::style::redefine_in(d, &before, i, new, None, chars),
             None => {
                 let id = d.next_graphic_style_id();
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
+                vec![]
             }
-        }
+        };
         super::textstyles::redefine_normal_char(d, &attrs)?;
-        Ok(warnings)
+        Ok((warnings, followed))
     };
     // An undo step only when the document changes; Undo puts the new-art paints back too.
     let paint_before = super::colormgmt::new_art_colors_before(s)?;
     let mut run = || -> Result<(bool, Vec<String>)> {
         let mut trial = (*s.doc()?.doc).clone();
-        let mut warnings = apply(&mut trial)?;
+        let (mut warnings, _) = apply(&mut trial)?;
         let changed = trial != *s.doc()?.doc;
         if changed {
-            warnings = s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            let followed;
+            (warnings, followed) = s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            s.note_replaced_looks(&followed);
         }
         Ok((changed, warnings))
     };

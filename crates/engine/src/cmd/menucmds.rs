@@ -913,13 +913,14 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         Ok(targets)
     };
     let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if crate::history::TransformAgain::keeps_step(st, in_batch) {
         let mut params = repeated_each_params(p, st.doc.coord_limit());
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
+        crate::history::TransformAgain::record_step(st, in_batch, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -940,8 +941,7 @@ fn render_pixels(
     if region.width() * region.height() * scale * scale > MAX_PIXELS || w > side || h > side {
         return Err(EngineError::Other("image would be too large; lower the resolution".into()));
     }
-    let mut r = vectorcraft_render::Renderer::new();
-    let mut img = r.render_region_with(doc, region, scale, opts);
+    let mut img = vectorcraft_render::Renderer::for_pictures().render_region_with(doc, region, scale, opts);
     color.convert_pixels(&mut img.pixels, opts.background.is_some());
     Ok(img)
 }
@@ -988,7 +988,7 @@ fn cmyk_raster(
     opts: &vectorcraft_render::RenderOptions,
     img: &vectorcraft_render::Rendered,
 ) -> Result<(vectorcraft_doc::ImageBlob, Option<Vec<u8>>)> {
-    let inks = vectorcraft_render::Renderer::new().render_region_inks(doc, region, scale, opts);
+    let inks = vectorcraft_render::Renderer::for_pictures().render_region_inks(doc, region, scale, opts);
     let alpha = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     let pixels = super::rasterfx::InkPixels::new(img.width, img.height, inks, alpha);
     let blob = pixels.image().ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;

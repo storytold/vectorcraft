@@ -151,7 +151,7 @@ pub use ai::{
 };
 pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub use ai::{ImageLook, outlines_countable, save_work};
+pub use ai::{ImageLook, effects_countable, outlines_countable, save_work};
 pub use ai::{
     LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, PLACED_COPIES_LEFT_OUT, STYLES_UNREAD, UNKNOWN_OPERATORS, UNKNOWN_PART,
     UNREAD_KINDS,
@@ -159,17 +159,17 @@ pub use ai::{
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
-pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
-#[cfg(any(test, feature = "work-count"))]
-pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use ai::{MAX_FILE_LOOK_PAIRS, MAX_OUTLINE_LINES, measure_with_strokes};
 pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, page_comparisons, shown_in_masks};
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
 pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
     MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
     MAX_SPACING_NUMBER, MAX_STORY, MAX_STORY_TABS, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES,
-    NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent,
-    length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
+    NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, holds_sized_type,
+    justification_percent, length_fraction, linked_own_scales, record_version, recover_ai_page_sizes, spacing_share, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
@@ -179,7 +179,7 @@ pub use native::{
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{
-    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols,
+    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols, scale_symbol_art,
 };
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
