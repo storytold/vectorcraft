@@ -2613,7 +2613,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     // A details entry that is missing or can't be parsed does not say whether a script's command
     // changed the document: the copy restores as one a script opened, and the details written for
     // it say so.
-    let read = try_read_meta(store, file);
+    let read = try_read_meta(store.as_ref(), file);
     let missing_details = read.is_none();
     let mut meta = read.unwrap_or_else(|| Meta { by_script: true, ..Meta::default() });
     // The restored document is unsaved work, whatever the files on disk hold.
