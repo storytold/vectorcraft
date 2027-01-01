@@ -1923,9 +1923,14 @@ impl Shows<'_, '_> {
 
     /// Do the effects of layer or group `n` draw a background under what it holds, also where that draws
     /// nothing, as a white Rasterize does? An image has it around hidden objects too, and not around guides.
-    fn draws_background(&self, n: &Node) -> bool {
-        vectorcraft_effects::paints_without_input(&n.appearance.effects)
-            && n.without_guides().as_ref().unwrap_or(n).visual_bounds_with(self.boxes).is_some()
+    /// Measuring looks at all the objects in `n`, and past the limit it counts as drawing one.
+    fn draws_background(&mut self, n: &Node) -> bool {
+        if !vectorcraft_effects::paints_without_input(&n.appearance.effects) {
+            return false;
+        }
+        let rest = self.left.checked_sub(n.count_with_masks());
+        *self.left = rest.unwrap_or(0);
+        rest.is_none() || n.without_guides().as_ref().unwrap_or(n).visual_bounds_with(self.boxes).is_some()
     }
 
     /// Does layer or group `n` draw Crop Marks around what it holds?
@@ -2004,8 +2009,9 @@ fn keep_hidden(
         let children = art.children_mut().map(std::mem::take).unwrap_or_default();
         art.kind = NodeKind::Group { children, clip: false };
     }
+    let regrouped = was_layer && !art.is_layer();
     for c in art_children_mut(&mut art) {
-        with_hidden_areas(c, was_layer, shows.boxes, new_id);
+        with_hidden_areas(c, regrouped, shows.boxes, new_id);
     }
     if let Some(children) = holder.children_mut() {
         *children = below.into_iter().chain([Arc::new(art)]).chain(above).collect();
@@ -2205,19 +2211,27 @@ fn unpainted_area(id: NodeId, bounds: Option<Rect>) -> Node {
     area
 }
 
-/// Replace hidden objects with unpainted rectangles of the same size, or empty groups for direct
-/// layer members, which are excluded from layer bounds. What live objects make their art from stays.
-fn with_hidden_areas(n: &mut Arc<Node>, in_layer: bool, boxes: &SymbolBoxes, new_id: &mut dyn FnMut() -> NodeId) {
+/// Replace hidden objects with hidden unpainted rectangles of the same size. `regrouped`: `n` is a member of a
+/// layer that has become a group. A layer's hidden objects are in its visual bounds, which its Crop Marks go
+/// around, and not in its geometric bounds, so the rectangle is in a layer of its own there. What live objects
+/// make their art from stays.
+fn with_hidden_areas(n: &mut Arc<Node>, regrouped: bool, boxes: &SymbolBoxes, new_id: &mut dyn FnMut() -> NodeId) {
     if is_hidden_art(n) {
-        let mut area = unpainted_area(new_id(), (!in_layer).then(|| n.geometric_bounds_with(boxes)).flatten());
+        let mut area = unpainted_area(new_id(), n.geometric_bounds_with(boxes));
         area.visible = false;
+        if regrouped {
+            let inside = std::mem::replace(&mut area, Node::layer(new_id(), "", vectorcraft_doc::LayerColor::Preset(0)));
+            (area.visible, area.opacity) = (false, 0.0);
+            if let Some(members) = area.children_mut() {
+                members.push(Arc::new(inside));
+            }
+        }
         *n = Arc::new(area);
         return;
     }
     if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && has_hidden_art(n) {
-        let in_layer = n.is_layer();
         for c in art_children_mut(Arc::make_mut(n)) {
-            with_hidden_areas(c, in_layer, boxes, new_id);
+            with_hidden_areas(c, false, boxes, new_id);
         }
     }
 }

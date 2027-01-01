@@ -6628,21 +6628,47 @@ fn hidden_objects_after_a_group_fill_that_paints_nothing_stay_below_the_image() 
     }
 }
 
+/// A layer or group of `members` with `effects`.
+fn dressed(doc: &mut Document, layer: bool, members: Vec<Node>, effects: Vec<vectorcraft_doc::Effect>) -> Node {
+    let id = doc.alloc_id();
+    let mut n = if layer { Node::layer(id, "Layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
+    *n.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+    n.appearance.effects = effects;
+    n
+}
+
+/// Put `n`, a layer or group, in `doc`, which is empty but for a layer.
+fn place_dressed(doc: &mut Document, n: Node) {
+    if n.is_layer() {
+        doc.layers = vec![Arc::new(n)];
+    } else {
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+    }
+}
+
+/// An unpainted square with its corners at `from` and `to`, or a guide of its outline.
+fn bare_square(doc: &mut Document, from: f64, to: f64, as_guide: bool) -> Node {
+    let mut path = shape(doc, shapes::rectangle(Rect::new(from, from, to, to)), Paint::None, Paint::None);
+    if let NodeKind::Path { guide, .. } = &mut path.kind {
+        *guide = as_guide;
+    }
+    path
+}
+
+/// The pixels of an image of `doc`, 100 by 100.
+fn image_pixels(doc: &Document) -> Vec<u8> {
+    let options = vectorcraft_render::RenderOptions { background: None, skip_templates: true, ..Default::default() };
+    vectorcraft_render::Renderer::for_pictures().render_region_with(doc, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &options).pixels
+}
+
 /// What the effects of a group or sublayer in a blurred one draw where its members have no paint counts as shown, as
-/// it does in the picture of the two (`draws`): a hidden object after it goes over the image. One in it stays under
-/// its Crop Marks and over its white background. An effect that draws nothing there leaves it under.
+/// it does in an image of the two (`draws`): a hidden object after it goes over the image. One in it stays under
+/// its Crop Marks and over its white background. An effect that draws nothing there leaves it under. The image stays
+/// the same without the hidden objects, which the effects are measured with.
 #[test]
 fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     let marks = |visible| vectorcraft_doc::Effect { visible, ..effect("cropMarks", serde_json::json!({})) };
     let white = || effect("rasterize", serde_json::json!({"background": "white"}));
-    let dressed = |doc: &mut Document, layer: bool, members: Vec<Arc<Node>>, e: vectorcraft_doc::Effect| {
-        let id = doc.alloc_id();
-        let mut n = if layer { Node::layer(id, "Layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
-        *n.children_mut().unwrap() = members;
-        n.appearance.effects.push(e);
-        n
-    };
-    let options = vectorcraft_render::RenderOptions { background: None, skip_templates: true, ..Default::default() };
     for layers in [false, true] {
         for (drawing, held, within, draws, over) in [
             (marks(true), "a path", false, true, true),
@@ -6661,35 +6687,24 @@ fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
         ] {
             let what = format!("{drawing:?} around {held}, a hidden object in it: {within}, layers: {layers}");
             let mut doc = Document::new(100.0, 100.0);
-            let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
             let mut inside = match held {
                 "nothing" => vec![],
-                "an empty white group" => vec![Arc::new(dressed(&mut doc, false, vec![], white()))],
-                _ => {
-                    let mut path = shape(&mut doc, square.clone(), Paint::None, Paint::None);
-                    if let NodeKind::Path { guide, .. } = &mut path.kind {
-                        *guide = held == "a guide";
-                    }
-                    vec![Arc::new(path)]
-                }
+                "an empty white group" => vec![dressed(&mut doc, false, vec![], vec![white()])],
+                _ => vec![bare_square(&mut doc, 30.0, 70.0, held == "a guide")],
             };
-            let mut off = shape(&mut doc, square, red(), Paint::None);
+            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
             off.visible = false;
             let mut beside = vec![];
-            (if within { &mut inside } else { &mut beside }).push(Arc::new(off));
-            let inner = dressed(&mut doc, layers, inside, drawing);
-            beside.insert(0, Arc::new(inner));
-            let outer = dressed(&mut doc, layers, beside, effect("blur.gaussian", serde_json::json!({})));
+            (if within { &mut inside } else { &mut beside }).push(off);
+            beside.insert(0, dressed(&mut doc, layers, inside, vec![drawing]));
+            let outer = dressed(&mut doc, layers, beside, vec![effect("blur.gaussian", serde_json::json!({}))]);
             let id = outer.id;
-            if layers {
-                doc.layers = vec![Arc::new(outer)];
-            } else {
-                doc.insert(doc.default_layer(), 0, outer).unwrap();
-            }
-            let picture = vectorcraft_render::Renderer::for_pictures().render_region_with(&doc, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &options);
-            assert_eq!(picture.pixels.iter().any(|&p| p != 0), draws, "{what}");
+            place_dressed(&mut doc, outer);
+            let pixels = image_pixels(&doc);
+            assert_eq!(pixels.iter().any(|&p| p != 0), draws, "{what}");
 
             assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+            assert!(image_pixels(&doc) == pixels, "{what}");
             let mut image = None;
             doc.layers[0].walk(&mut |n| image = image.or(n.children().and_then(|members| members.iter().position(|c| c.id == id))));
             assert_eq!(image, Some(usize::from(!over)), "{what}");
@@ -6697,28 +6712,53 @@ fn hidden_objects_keep_their_side_of_what_the_effects_of_a_group_draw() {
     }
 }
 
-/// One limit holds for all that a file looks at to find what its blurred groups show. What is past it counts as
-/// shown, so a hidden object after it goes over the image.
+/// The Crop Marks of a blurred layer or group go around its hidden objects too. They stay there in the image when the
+/// hidden objects are kept beside it. A Transform effect of a layer is measured without them, and that of a
+/// group with them.
+#[test]
+fn effects_of_a_blurred_layer_or_group_stay_measured_as_with_its_hidden_objects() {
+    for layers in [false, true] {
+        for e in [effect("cropMarks", serde_json::json!({})), effect("distort.transform", serde_json::json!({"scaleH": 50.0}))] {
+            let what = format!("{e:?}, layers: {layers}");
+            let mut doc = Document::new(100.0, 100.0);
+            let small = shape(&mut doc, shapes::rectangle(Rect::new(30.0, 30.0, 40.0, 40.0)), red(), Paint::None);
+            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+            off.visible = false;
+            let outer = dressed(&mut doc, layers, vec![small, off], vec![e, effect("blur.gaussian", serde_json::json!({}))]);
+            place_dressed(&mut doc, outer);
+            let pixels = image_pixels(&doc);
+            assert_eq!(keep_hidden_members(&mut doc, HiddenObjects::Layer), (false, false), "{what}");
+            assert!(image_pixels(&doc) == pixels, "{what}");
+        }
+    }
+}
+
+/// One limit holds for all that a file looks at to find what its blurred groups show, also to find the size of
+/// a white background. What is past it counts as shown, so a hidden object after it goes over the image.
 #[test]
 fn what_blurred_groups_show_is_looked_for_within_one_limit() {
-    let mut doc = Document::new(100.0, 100.0);
-    for _ in 0..2 {
-        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
-        let bare = [(); 4].map(|()| Arc::new(shape(&mut doc, square.clone(), Paint::None, Paint::None)));
-        let mut off = shape(&mut doc, square, red(), Paint::None);
-        off.visible = false;
-        let mut group = Node::group(doc.alloc_id(), bare.into_iter().chain([Arc::new(off)]).collect());
-        group.appearance.effects.push(effect("blur.gaussian", serde_json::json!({})));
-        doc.insert(doc.default_layer(), 0, group).unwrap();
-    }
-    let source = doc.clone();
-    let mut layer = source.layers[0].clone();
-    let mut left = 4;
-    let mut shows = Shows { doc: &source, boxes: &source.symbol_boxes(), left: &mut left };
-    keep_hidden(&mut shows, &mut layer, &mut HashSet::new(), &mut || doc.alloc_id(), Applied::expanded(&source));
+    // Four unpainted squares, or a group on white that only holds a guide, which is looked at twice.
+    for (white, mut left) in [(false, 4), (true, 3)] {
+        let mut doc = Document::new(100.0, 100.0);
+        for _ in 0..2 {
+            let mut members: Vec<_> = (0..if white { 1 } else { 4 }).map(|_| bare_square(&mut doc, 20.0, 80.0, white)).collect();
+            if white {
+                members = vec![dressed(&mut doc, false, members, vec![effect("rasterize", serde_json::json!({"background": "white"}))])];
+            }
+            let mut off = bare_square(&mut doc, 20.0, 80.0, false);
+            off.visible = false;
+            members.push(off);
+            let group = dressed(&mut doc, false, members, vec![effect("blur.gaussian", serde_json::json!({}))]);
+            place_dressed(&mut doc, group);
+        }
+        let source = doc.clone();
+        let mut layer = source.layers[0].clone();
+        let mut shows = Shows { doc: &source, boxes: &source.symbol_boxes(), left: &mut left };
+        keep_hidden(&mut shows, &mut layer, &mut HashSet::new(), &mut || doc.alloc_id(), Applied::expanded(&source));
 
-    let hidden_first: Vec<_> = layer.children().unwrap().iter().map(|holder| !holder.children().unwrap()[0].visible).collect();
-    assert_eq!(hidden_first, [true, false]);
+        let hidden_first: Vec<_> = layer.children().unwrap().iter().map(|holder| !holder.children().unwrap()[0].visible).collect();
+        assert_eq!(hidden_first, [true, false], "on white: {white}");
+    }
 }
 
 /// A copied clipping path keeps its outline with randomized Transform effects.
