@@ -23,6 +23,7 @@ pub mod cancel;
 pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
+pub mod coarse_images;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;

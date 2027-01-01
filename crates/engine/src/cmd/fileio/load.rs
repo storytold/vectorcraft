@@ -2361,7 +2361,8 @@ fn loaded(
                         // pages that draw nothing at all: there is no page art to check the layers
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
-                        // decoded draws nothing either): its notes are at most the page's own.
+                        // decoded draws nothing either): its notes are at most the page's own. A link is no
+                        // art, and the warning for those left out is in `r.links`.
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -2374,7 +2375,7 @@ fn loaded(
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read, mismatch) = match alone {
+                        let (mut doc, mut warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true, false)
@@ -2404,6 +2405,11 @@ fn loaded(
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
+                        // The objects of the editor's copy have their own links as URLs, also those that
+                        // take type or art from the pages. Links left out of the pages are no loss to them.
+                        if !read {
+                            r.links.add_to(&mut doc, &mut warnings);
+                        }
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
@@ -2458,6 +2464,7 @@ fn loaded(
                 let sized_by = recover_type_sizes(o, &fallback, &mut read.0)?;
                 let copy = || sized_by.filter(|_| reads_editing_copy(&fallback)).or_else(|| editing_copy(o, &fallback)?.ok());
                 vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
+                imported.links.add_to(&mut read.0, &mut read.1);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }

@@ -1,7 +1,9 @@
 use super::actual_text::Waiting;
+use super::art_size::ArtSize;
 use super::cid::{CidText, FontInfo, Undecided};
 use super::entry::max_kept_length;
 use super::layer_clips::SharedClip;
+use super::pattern_readings::PatternReadings;
 use super::reshaped::CarriedType;
 use super::stretched::same_ctm;
 use super::{
@@ -955,32 +957,6 @@ impl HeldStroke {
     }
 }
 
-/// A swatch made for a tiling pattern: the art its reading drew (as its paints), its name, and the
-/// [`Builder::enlarged`] the art was drawn for when that shaped it.
-pub(super) struct PatternReading {
-    pub(super) paints: Vec<Paint>,
-    pub(super) name: String,
-    pub(super) size: Option<f64>,
-    /// How often the pattern was read and drew this art.
-    pub(super) times: u32,
-    /// The blend mode that all of the art has ([`Builder::tiling`]), or Normal.
-    pub(super) blend: BlendMode,
-    /// Whether the objects painted with the swatch have that blend mode rather than its art.
-    pub(super) lifted: bool,
-}
-
-impl PatternReading {
-    /// Is its art as it would be drawn for a pattern shown `enlarged` times larger?
-    pub(super) fn fits(&self, enlarged: f64) -> bool {
-        self.size.is_none_or(|s| s == enlarged)
-    }
-
-    /// The blend mode of an object painted with the swatch.
-    pub(super) fn object_blend(&self) -> BlendMode {
-        if self.lifted { self.blend } else { BlendMode::Normal }
-    }
-}
-
 /// A run of Type 3 glyph graphics preserved inside a named group.
 #[derive(Clone, Debug)]
 pub(super) struct Type3Run {
@@ -1156,6 +1132,8 @@ pub(super) struct Builder<'p> {
     pub(super) intent_cmyk: Option<Vec<u8>>,
     /// Whether this app wrote the file ([`crate::file_info::written_here`]).
     pub(super) written_here: bool,
+    /// Whether this app wrote the file as PDF/A ([`crate::file_info::is_pdf_a`]).
+    pub(super) pdf_a_here: bool,
     /// The clip to the box of a layer's form comes next ([`Scan::layer_forms`]).
     pub(super) layer_begins: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
@@ -1211,11 +1189,11 @@ pub(super) struct Builder<'p> {
     pub(super) gray_masks: HashSet<NodeId>,
     /// What a copy of each mask holds, by its art ([`Builder::fresh_mask`]).
     pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
-    /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
-    pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
+    /// (Each with the [`art_size`](Self::art_size) its art was read at.)
+    pub(super) masks: HashMap<u128, (Arc<MaskSpec>, ArtSize)>,
     /// Pattern swatches made, and per (pattern, stroke, white) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool, bool), Vec<PatternReading>>,
+    pub(super) pattern_keys: HashMap<(u128, bool, bool), PatternReadings>,
     /// The swatches of `patterns` whose cells blend with what is below the pattern.
     pub(super) cell_blends: CellBlends,
     /// The swatches of `patterns` whose art hides what is below each of its objects.
@@ -1316,11 +1294,8 @@ pub(super) struct Builder<'p> {
     pub(super) line_outlines: bool,
     /// The path elements of the outlines made of lines so far.
     pub(super) outlined: usize,
-    /// How many times larger than drawn the art read now is shown: more than 1 in the cell of a
-    /// tiling pattern that is placed enlarged.
-    pub(super) enlarged: f64,
-    /// Whether the art read now depends on [`enlarged`](Self::enlarged).
-    pub(super) sized: bool,
+    /// The size that the art read now is shown at.
+    pub(super) art_size: ArtSize,
     /// Each path that is the outline of a line, as the line it is of.
     pub(super) outlined_lines: OutlinedLines,
 }
@@ -1528,19 +1503,6 @@ pub(super) fn stroke_area(path: &BezPath, transform: Affine, p: &StrokeProps, al
 
 pub(crate) fn round3(v: f32) -> f32 {
     (v * 1000.0).round() / 1000.0
-}
-
-/// The paints of `nodes`' leaves, in order, colorized images' colors included: what tells two
-/// readings of a pattern cell apart.
-pub(super) fn paints(nodes: &[Arc<Node>]) -> Vec<Paint> {
-    let mut out = vec![];
-    for n in nodes {
-        n.walk(&mut |c| {
-            out.extend(c.appearance.items.iter().map(|i| i.paint().clone()));
-            out.extend(c.extras().colorize.as_deref().cloned());
-        });
-    }
-    out
 }
 
 /// Does `b` overlap or touch `page`?

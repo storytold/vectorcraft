@@ -4569,7 +4569,11 @@ Placing the original TIFF file again uses the plate names from that file. When t
 image whose plates it cannot retain, it reports a warning and uses the alternate appearance if it can decode the image.
 A bounded scan checks named image spaces in visible tiling cell content, luminosity masks, and Type 3 glyph procedures.
 The scan follows the encoded Type 3 procedure in the resources in scope when the glyph is shown. It checks a luminosity
-mask in the resources captured when the mask was set, once paint uses that mask.
+mask in the resources captured when the mask was set, once paint uses that mask. It follows a tiling cell that paints a
+path, type or an image mask. For an image that names its color space and that the scan did not reach within its limits,
+the importer reports an unresolved color space. It does not for an inline image of at most 4,194,304 pixels that it can
+decode: there it reports a mixed DeviceN image when the color space mixes a spot ink with other inks, and gives neither
+warning when it does not.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
@@ -4584,6 +4588,15 @@ Outside Alpha soft-mask groups,
 decoded DeviceGray images open as grayscale images of their gray levels, with an alpha channel when masked, at any bit depth.
 Transfer functions that tint decoded grays leave the image in RGB. Inside Alpha soft-mask groups,
 import stores white RGBA pixels instead. PDF export writes stored grayscale images in DeviceGray.
+An image opens marked pixelated, with hard pixels, when its samples are 2 pt or more across in both directions on the page
+and its dictionary does not set `Interpolate` to true. Its mask follows the same rule by its own samples and its own
+entry. A mask that has more samples than its image across or down, or fewer but with hard pixels, opens as the image's
+opacity mask at its own resolution, and so does one of which the pixels are hard where the image is smooth or smooth
+where the image's are hard. An image in a pattern's cell counts at the size the pattern draws it, and a pattern drawn
+at two sizes gets a swatch for each when one of its images is pixelated at only one of them. The importer reads the cell
+of a colored pattern at most 32 times, or 33 times when its art has a blend mode. A use of the pattern at yet another
+size then takes the swatch of the nearest size, with a warning. The images of a PDF/A file that VectorCraft wrote stay
+smooth.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -4639,8 +4652,10 @@ art, with a warning where that isn't exact. The inks of a mask's art weigh as th
 stop opacity: through the file's CMYK profile when an imported page paints with it, whatever the color management policies
 are, else through the working CMYK space for a file that is opened, or the color settings of the document that takes in
 a file that is placed), transparency groups keep isolation and knockout, tiling patterns become pattern swatches, patch
-and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path stops where the
-shading doesn't extend (over the background color of a shading pattern) and at its box.
+and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path or in an image
+mask stops where the shading doesn't extend (over the background color of a shading pattern) and at its box. The
+background of an overprinting gradient fills only the part of the shape that the gradient leaves. Web links become the
+URLs of objects (see [Attributes, URLs and image maps](#attributes-urls-and-image-maps)).
 Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
@@ -17672,6 +17687,30 @@ paths and compound paths, and `path.reverse {reversed?}` makes subpaths run coun
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
 A PDF 1.3 file whose transparency is flattened has a link over each object with a web or mail URL, as other PDF files do.
 PDF/X files have no such links.
+PDF import reads each link annotation that shows and opens an `http:`, `https:` or `mailto:` address. A link whose area
+closely fits one object becomes the URL of that object. Each edge of the area must be within a quarter of the object's
+shorter side of the same edge of the object's box, where 1 pt is always near enough and more than 4 pt never is. The two
+must also share at least three quarters of the box around both. For type, 0.3 times the shorter side (at least 1 pt) and
+half of that box are enough. Any other link, such as one on a part of a line of type or one that reaches far past the
+object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
+`<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
+it does not move with the object below it. Where two links with different addresses overlap, the upper one becomes a
+rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
+can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
+the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
+that area. A link inside a lower link with the same address is left out when both fit the same object, or when that
+address still opens on at least three quarters of it without the link. It is kept, also when both fit the same object,
+when a link with another address lies between the two and overlaps it. The area of a link that is left out this way
+still counts where the object of a later link would cover it.
+A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
+pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
+It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
+that takes more than 32,767 bytes after percent encoding. That encoding writes each byte of a space, a control character
+or a character past ASCII as three, so an address that is shorter in the file can be too long.
+The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
+file, and the rectangles past the number of objects that an import can make. A file that opens from its editing data
+does not give this warning, and neither does a PDF that is placed in that data, as the links of their pages are not
+used.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,
