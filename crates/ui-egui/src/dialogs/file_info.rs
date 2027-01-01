@@ -54,6 +54,8 @@ const PURPOSE: &str = "metadata-template";
 
 /// What `file.info` reports and takes back: field name to value.
 type Info = Map<String, Value>;
+/// What OK files for the app to write: the edited fields and the keyword being typed.
+type Filed = (Info, String);
 
 /// Open File Info on the active document's.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
@@ -77,6 +79,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 fn document_fields(app: &mut VectorcraftApp) -> Result<Info, String> {
     let fields = app.session.execute("file.info", &json!({})).map_err(|e| e.to_string())?;
     fields.as_object().cloned().ok_or_else(|| "file.info gave no fields".into())
+}
+
+/// The entries of `fields` that were edited in the dialog: those that differ from `opened`
+/// ([`FileInfoDialog::opened`]).
+fn edits(opened: &Info, fields: &Info) -> Info {
+    fields.iter().filter(|(key, value)| opened.get(*key) != Some(*value)).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 /// The keywords in `fields`.
@@ -271,7 +279,7 @@ pub(crate) struct FileInfoDialog {
     /// The merge choice for [`import`](Self::import).
     import_mode: &'static str,
     templates: Templates,
-    held: HeldAnswer<Info>,
+    held: HeldAnswer<Filed>,
 }
 
 impl FileInfoDialog {
@@ -291,14 +299,9 @@ impl FileInfoDialog {
         }
     }
 
-    /// The fields OK files: the form's, with the typed keyword kept.
+    /// The form's fields with the typed keyword added.
     fn filed_fields(&self) -> Info {
         with_keywords(&self.value, &self.keyword)
-    }
-
-    /// The entries of `fields` that were edited in the dialog: those that differ from [`opened`](Self::opened).
-    fn edited(&self, fields: Info) -> Info {
-        fields.into_iter().filter(|(key, value)| self.opened.get(key) != Some(value)).collect()
     }
 
     /// The requests filed since the last call.
@@ -440,13 +443,8 @@ impl HoldsOk for FileInfoDialog {
     }
 
     fn take_ok(&mut self) -> Option<Self::Answer> {
-        let fields = self.held.take()?;
-        let mut edited = self.edited(fields);
-        // The keyword being typed joins the document's keywords, unless the list in the form replaces them.
-        if self.value.get("keywords") == self.opened.get("keywords") {
-            edited.remove("keywords");
-        }
-        Some((self.document, edited, self.keyword.clone()))
+        let (edited, typed) = self.held.take()?;
+        Some((self.document, edited, typed))
     }
 
     fn answer_ok(&mut self, answer: Result<(), Label>) {
@@ -462,7 +460,7 @@ impl StackDialog for FileInfoDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<Info>> {
-        let FileInfoDialog { open, hold, value, keyword, import, import_mode, templates, held, .. } = self;
+        let FileInfoDialog { open, hold, value, opened, keyword, import, import_mode, templates, held, .. } = self;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !measure::active(ui.ctx());
         let refusal = held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
@@ -483,7 +481,7 @@ impl StackDialog for FileInfoDialog {
             if import.is_some() {
                 answered = import_options(ui, import_mode);
             }
-            let filed = with_keywords(fields, keyword);
+            let filed = (edits(opened, fields), keyword.clone());
             if let Some((reason, _)) = refusal.as_ref().filter(|(_, refused)| *refused == filed) {
                 Notice::new(Tone::Bad, reason.clone()).layout(NoticeLayout::Inline).show(ui);
             }
@@ -497,7 +495,7 @@ impl StackDialog for FileInfoDialog {
             Some(false) => *import = None,
             None => {}
         }
-        let filed = with_keywords(value, keyword);
+        let filed = (edits(opened, value), keyword.clone());
         if held.refusal().is_some_and(|(_, refused)| *refused != filed) {
             held.clear_refusal();
         }
@@ -506,7 +504,7 @@ impl StackDialog for FileInfoDialog {
             held.file(filed);
         }
         if finish && shown.closed == Some(CloseReason::Activated) {
-            return Some(held.finish().map_or(DialogResult::Cancel, DialogResult::Ok));
+            return Some(held.finish().map_or(DialogResult::Cancel, |_| DialogResult::Ok(with_keywords(value, keyword))));
         }
         let accepted = shown.accepted.filter(|_| !*hold).map(|fields| DialogResult::Ok(with_keywords(&fields, keyword)));
         accepted.or(shown.closed.map(|_| DialogResult::Cancel))
@@ -516,21 +514,20 @@ impl StackDialog for FileInfoDialog {
         Some(KEY)
     }
 
-    /// OK as the button: a held dialog files the fields and answers none, and answers the held fields once the app
-    /// accepted them. None while a template waits for its merge choice.
+    /// OK as the button: a held dialog files its edits and answers none, and answers the form's fields once the app
+    /// accepted the edits. None while a template waits for its merge choice.
     fn confirm(&mut self, _: &egui::Context) -> Option<Info> {
         if self.held.is_accepted() {
-            return self.held.finish();
+            return self.held.finish().map(|_| self.filed_fields());
         }
         if self.held.is_waiting() || self.import.is_some() {
             return None;
         }
-        let fields = self.filed_fields();
         if self.hold {
-            self.held.file(fields);
+            self.held.file((edits(&self.opened, &self.value), self.keyword.clone()));
             return None;
         }
-        Some(fields)
+        Some(self.filed_fields())
     }
 
     fn held_state(&self) -> Option<HeldOk> {
@@ -670,7 +667,7 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
     let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
     if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
-        let edited = d.edited(d.value.clone());
+        let edited = edits(&d.opened, &d.value);
         opened = document_fields(app)?;
         fields = opened.clone();
         opened.retain(|key, _| !edited.contains_key(key));
@@ -978,6 +975,28 @@ mod tests {
             let metadata = &app.session.active().unwrap().doc.metadata;
             assert_eq!(json!(metadata.keywords), written, "typed {typed:?}, edited {edited:?}");
         }
+    }
+
+    /// OK writes the edits and the typed keyword that the dialog has when OK is pressed. Fields that automation sets
+    /// before the app takes the answer change nothing in it.
+    #[test]
+    fn ok_writes_what_the_dialog_held_when_it_was_pressed() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("file.info", json!({"author": "Ada", "keywords": ["poster"]})).unwrap();
+        app.run("ui.fileInfoDialog", json!({})).unwrap();
+        set(&app, PENDING, json!("print")).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        assert!(!app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog_id(KEY))), "the edit waits for the application");
+
+        app.run("file.info", json!({"author": "Grace", "keywords": ["draft"]})).unwrap();
+        for (field, value) in [("author", json!("Hedy")), ("keywords", json!(["late"])), (PENDING, json!("later"))] {
+            set(&app, field, value).unwrap();
+        }
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let metadata = &app.session.active().unwrap().doc.metadata;
+        assert_eq!(metadata.author, "Grace");
+        assert_eq!(metadata.keywords, ["draft", "print"]);
     }
 
     /// A template merges with the fields the document has when it is imported.
