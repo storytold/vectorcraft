@@ -1,10 +1,11 @@
 use super::paint::{Ends, Part, ends_key, shading_area};
 use super::state::{GState, ccw_turn, turn};
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, ColorCounts, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE,
-    MAX_NEST, MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Unsure, Vec2,
-    deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, ColorCounts, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineCap, LineJoin,
+    MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer,
+    Unsure, Vec2, deep_clips, ps_err,
 };
+use craft_geom::bez::has_length;
 use vectorcraft_doc::miter_limit_in_range;
 use vectorcraft_doc::stroke_geometry::stretched::{FileLine, MEAN_WEIGHTS};
 
@@ -265,7 +266,10 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
-        let Some(clips) = self.painted_clips(bp.bounding_box())? else { return Ok(()) };
+        let area = bp.bounding_box();
+        // A fill without an area, such as that of a straight line, shows nothing.
+        let shown = if self.awaits_first_art() && !self.covers_area(&bp, rule)? { Rect::ZERO } else { area };
+        let Some(clips) = self.painted_clips_through(area, shown)? else { return Ok(()) };
         // Each object drawn has a copy of its paint: a gradient's stops can take far more than its path.
         let bytes = super::paint_bytes(&self.g.paint);
         self.spend_bytes(bytes)?;
@@ -322,16 +326,12 @@ impl Interp<'_> {
                 clips.push(clip.clone());
             }
         }
-        let painted = match &ends.paints {
-            Some(p) if self.awaits_first_art() => shown.intersect(p.path.bounding_box()),
-            _ => shown,
-        };
-        self.out.ends = Some(ends);
-        if part == Part::Nothing {
-            return Ok(None);
+        let paints = part != Part::Nothing;
+        if paints {
+            self.note_gradient(shown, ends.paints.as_ref())?;
         }
-        self.note_art(painted)?;
-        Ok(Some(clips))
+        self.out.ends = Some(ends);
+        Ok(paints.then_some(clips))
     }
 
     /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
@@ -400,7 +400,10 @@ impl Interp<'_> {
         st.keep_in_range();
         // As far as a miter join or the corner of a square cap reaches.
         let reach = st.width / 2.0 * if st.join == LineJoin::Miter { st.miter_limit.max(2.0) } else { 2.0 };
-        let Some(clips) = self.painted_clips(bp.bounding_box().inflate(reach, reach))? else { return Ok(()) };
+        let area = bp.bounding_box().inflate(reach, reach);
+        // Butt caps leave nothing of a line without length.
+        let shown = if st.cap == LineCap::Butt && !bp.segments().any(|seg| has_length(&seg)) { Rect::ZERO } else { area };
+        let Some(clips) = self.painted_clips_through(area, shown)? else { return Ok(()) };
         let bytes = super::paint_bytes(&st.paint);
         self.keep(bytes)?;
         if !self.out.stroke(bp, st, &clips) {

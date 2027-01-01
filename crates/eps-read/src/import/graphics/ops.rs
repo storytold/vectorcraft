@@ -569,7 +569,7 @@ impl Interp<'_> {
                 Some(p) => (p.path.clone(), p.rule),
                 None => (area.to_path(0.1), FillRule::NonZero),
             };
-            self.note_art(painted.as_ref().map_or(area, |p| area.intersect(p.path.bounding_box())))?;
+            self.note_gradient(area, painted.as_ref())?;
             let paint = Paint::Gradient(Box::new(g));
             let bytes = super::paint_bytes(&paint);
             self.keep(bytes)?;

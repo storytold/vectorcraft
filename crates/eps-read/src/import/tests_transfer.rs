@@ -36,8 +36,15 @@ fn shading(axis: &str) -> String {
     )
 }
 
-/// Paints a triangle in a mesh shading, 10 points wide and high from the origin.
-const MESH: &str = "<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource [0 0 0 0 0 10 0 1 0 0 10 0] >> shfill";
+/// Sets the color to a pattern of `shading`.
+fn pattern(shading: &str) -> String {
+    format!("<< /PatternType 2 /Shading {shading} >> matrix makepattern setpattern")
+}
+
+/// A mesh shading of a triangle with the corners `a`, `b` and `c`.
+fn triangle([a, b, c]: [&str; 3]) -> String {
+    format!("<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource [0 {a} 0 0 {b} 1 0 {c} 0] >>")
+}
 
 /// A mesh shading of 4098 triangles, which is left out with a warning: it has more than are read.
 const LARGE_MESH: &str = "<< /ShadingType 5 /ColorSpace /DeviceGray /VerticesPerRow 2 /BitsPerCoordinate 8 /BitsPerComponent 8 \
@@ -175,7 +182,7 @@ fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
         "0 0 moveto 5 5 lineto stroke",
         "/Helvetica findfont 9 scalefont setfont 0 0 moveto (a) show",
         &format!("{} shfill", shading("0 0 9 0")),
-        MESH,
+        &format!("{} shfill", triangle(["0 0", "10 0", "0 10"])),
         "gsave 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore",
         "erasepage",
         "gsave newpath clip erasepage grestore",
@@ -228,10 +235,9 @@ fn art_that_the_data_of_an_image_paints_comes_before_the_image() {
 /// pixels are none.
 #[test]
 fn the_clear_pixels_of_an_image_are_not_the_first_art_under_the_functions() {
-    let pattern = |shading: &str| format!("<< /PatternType 2 /Shading {shading} >> matrix makepattern setpattern");
-    let mesh = "<< /ShadingType 4 /ColorSpace /DeviceGray /DataSource [0 0 0 0 0 80 0 1 0 0 10 0] >>";
+    let mesh = triangle(["0 0", "80 0", "0 10"]);
     // The left half of each of these masks paints, 40 points wide.
-    for paint in [String::new(), pattern(&shading("0 0 80 0")), pattern(mesh), pattern(LARGE_MESH)] {
+    for paint in [String::new(), pattern(&shading("0 0 80 0")), pattern(&mesh), pattern(LARGE_MESH)] {
         for (left, want) in [(30, SAMPLES), (50, INVERTED)] {
             let mask = format!("gsave {left} 0 10 10 rectclip {paint} 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore");
             let r = read(&format!("{{1 exch sub}} settransfer {mask} {}", gray_image(DATA)));
@@ -253,9 +259,30 @@ fn the_clear_pixels_of_an_image_are_not_the_first_art_under_the_functions() {
     }
 }
 
+/// A shading is art only where it paints what a mask or the clips show of it. The bounds of a strip across the
+/// page and of a triangle hold more than they paint.
+#[test]
+fn a_shading_is_the_first_art_only_where_it_paints_what_shows() {
+    for painted in [shading("30 30 50 50"), triangle(["80 0", "80 80", "0 80"])] {
+        // Both paint in the square of 10 points at 40 40, and neither does in the one at the origin.
+        for (corner, mask, want) in [(0, "8000000000000000", INVERTED), (40, "0000000008000000", SAMPLES)] {
+            let clips = format!("{corner} {corner} 10 10 rectclip 0 0 80 80 rectclip");
+            for art in [
+                format!("{} 80 80 scale 8 8 true [8 0 0 8 0 0] <{mask}> imagemask", pattern(&painted)),
+                format!("{clips} {} 0 0 80 80 rectfill", pattern(&painted)),
+                format!("{clips} {painted} shfill"),
+            ] {
+                let r = read(&format!("{{1 exch sub}} settransfer gsave {art} grestore {}", gray_image(DATA)));
+                assert_eq!(grays(&r), want, "{art}: {:?}", r.warnings);
+            }
+        }
+    }
+}
+
 /// What paints nothing isn't the first art that the functions paint: an image in the ink None or with clear
 /// pixels alone, an image mask without a bit that paints, a gradient that ends before the art or outside the
-/// clip, art outside the clip, or art on the null device.
+/// clip, a fill, a mesh or a clip without an area, a line without length that has butt caps, art outside the
+/// clip, or art on the null device.
 #[test]
 fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let past = shading("500 0 600 0");
@@ -263,7 +290,24 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     let to_20 = "0 0 20 10 rectclip";
     let clear = image_dict(8, "0040").replace("/ImageType 1", "/ImageType 4 /MaskColor [0 255]");
     let clip = "50 50 10 10 rectclip";
+    let mesh = triangle(["0 0", "10 0", "0 10"]);
+    let line = "0 0 moveto 10 10 lineto";
+    let twice = "2 {0 0 moveto 5 0 lineto 5 5 lineto 0 5 lineto closepath} repeat";
+    let dot = "5 5 moveto 5 5 lineto stroke";
     for (first, want) in [
+        (format!("{line} fill"), INVERTED),
+        ("gsave 45 rotate 0 0 10 0 rectfill grestore".into(), INVERTED),
+        // The square covers nothing by the even-odd rule.
+        (format!("{twice} eofill"), INVERTED),
+        (format!("{twice} fill"), SAMPLES),
+        // A path of more than 50 elements isn't measured.
+        ("0 0 moveto 1 1 49 {dup lineto} for fill".into(), INVERTED),
+        ("0 0 moveto 1 1 50 {dup lineto} for fill".into(), SAMPLES),
+        (format!("gsave {} {line} fill grestore", pattern(&mesh)), INVERTED),
+        (format!("{} shfill", triangle(["0 0", "10 10", "5 5"])), INVERTED),
+        (format!("gsave {line} clip newpath 0 0 5 5 rectfill grestore"), INVERTED),
+        (dot.into(), INVERTED),
+        (format!("gsave 1 setlinecap {dot} grestore"), SAMPLES),
         (
             format!("gsave [/Separation /None /DeviceCMYK {{dup dup dup}}] setcolorspace {} image grestore 0 0 5 5 rectfill", image_dict(8, "0040")),
             SAMPLES,
@@ -276,7 +320,7 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
         (format!("gsave {to_20} 0 0 50 10 rectclip {from_30} shfill grestore"), INVERTED),
         (format!("gsave {clip} 0 0 5 5 rectfill grestore"), INVERTED),
         (format!("gsave {clip} /Helvetica findfont 9 scalefont setfont 0 0 moveto (a) show grestore"), INVERTED),
-        (format!("gsave {clip} {MESH} grestore"), INVERTED),
+        (format!("gsave {clip} {mesh} shfill grestore"), INVERTED),
         (format!("gsave {clip} {} grestore", large_mesh_mask()), INVERTED),
         (format!("gsave {clip} {} grestore 0 0 5 5 rectfill", gray_image(DATA)), SAMPLES),
         ("gsave 2 2 10 10 rectclip 0 0 5 5 rectfill grestore".into(), SAMPLES),

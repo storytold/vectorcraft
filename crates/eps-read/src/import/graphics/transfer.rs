@@ -7,11 +7,16 @@
 use std::cell::Cell;
 
 use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_doc::live::GradientMesh;
+use vectorcraft_effects::preview::encloses_area;
 
-use super::{HashMap, Interp, Live, Obj, Op, Rc, Rect, Res, Shape, Space, ps_err};
+use super::paint::{Painted, Part};
+use super::{BezPath, FillRule, HashMap, Interp, Live, Obj, Op, Rc, Rect, Res, Shape, Space, ps_err};
 
 /// The warning for an image whose transfer functions fail, or take too long.
 pub(crate) const TRANSFER_UNREAD: &str = "images whose transfer functions couldn't be read came in without them";
+/// The longest path, in elements, that [`Interp::covers_area`] measures.
+const MAX_MEASURED: usize = 50;
 
 /// The transfer functions a program set.
 #[derive(Debug)]
@@ -84,12 +89,44 @@ impl Interp<'_> {
 
     /// Note that an image is painted within `area` (document space), for [`Transfer::for_images`].
     pub(crate) fn note_image(&mut self, area: Rect) -> Res {
-        self.note_painted(true, area)
+        self.note_painted(true, area, |_, _| Ok(true))
     }
 
     /// Note that art other than an image is painted within `area` (document space).
     pub(crate) fn note_art(&mut self, area: Rect) -> Res {
-        self.note_painted(false, area)
+        self.note_painted(false, area, |_, _| Ok(true))
+    }
+
+    /// [`Self::note_art`] for art in a gradient: one that stops at an end paints only `painted`, and another one
+    /// all of the art.
+    pub(super) fn note_gradient(&mut self, area: Rect, painted: Option<&Painted>) -> Res {
+        self.note_painted(false, area, |it, shown| {
+            let Some(painted) = painted else { return Ok(true) };
+            it.spend(painted.work())?;
+            Ok(painted.part_of(shown) != Part::Nothing)
+        })
+    }
+
+    /// [`Self::note_art`] for `meshes`, which an image mask shows only within `mask`. They are art only where one
+    /// of them paints: the bounds of them all hold more.
+    pub(crate) fn note_meshes(&mut self, meshes: &[GradientMesh], mask: Option<Rect>) -> Res {
+        if !self.awaits_first_art() {
+            return Ok(());
+        }
+        // The bounds of a mesh are those of its points and their four handles.
+        self.spend(meshes.iter().map(|mesh| 5 * mesh.points.len() as u64).sum())?;
+        let meshes: Vec<(&GradientMesh, Rect)> = meshes.iter().filter_map(|mesh| Some((mesh, mesh.bounds()?))).collect();
+        let Some(bounds) = meshes.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)) else { return Ok(()) };
+        self.note_painted(false, mask.map_or(bounds, |mask| bounds.intersect(mask)), |it, shown| {
+            for (mesh, _) in meshes.iter().filter(|(_, bounds)| bounds.overlaps(shown)) {
+                let outline = Painted::new(mesh.outline().to_bezpath(), FillRule::NonZero, shown);
+                it.spend(outline.work())?;
+                if outline.part_of(shown) != Part::Nothing && it.covers_area(&outline.path, outline.rule)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 
     /// Note that the whole page is painted, as `erasepage` does whatever the clip is.
@@ -100,20 +137,41 @@ impl Interp<'_> {
     }
 
     /// Note that an `image` or other art is painted within `area`, unless the bounds of the clips leave
-    /// none of it.
-    fn note_painted(&mut self, image: bool, mut area: Rect) -> Res {
-        if !self.awaits_first_art() {
+    /// none of it or a clip has no area. `paints` tells whether the art paints any of the part they leave.
+    fn note_painted(&mut self, image: bool, mut area: Rect, paints: impl FnOnce(&mut Self, Rect) -> Res<bool>) -> Res {
+        if area.is_zero_area() || !self.awaits_first_art() {
             return Ok(());
         }
-        for clip in self.g.clips.clone() {
-            let Some((path, _)) = &clip.region else { continue };
+        let clips = self.g.clips.clone();
+        let regions = || clips.iter().filter_map(|clip| clip.region.as_ref());
+        for (path, _) in regions() {
             self.spend_elements(path.elements().len())?;
             area = area.intersect(path.bounding_box());
         }
-        if !area.is_zero_area() {
+        if area.is_zero_area() {
+            return Ok(());
+        }
+        for (path, rule) in regions() {
+            if !self.covers_area(path, *rule)? {
+                return Ok(());
+            }
+        }
+        if paints(self, area)? {
             self.note_first(image);
         }
         Ok(())
+    }
+
+    /// Does the fill of `path` by `rule` cover any area ([`encloses_area`])? That of a straight line covers none. A
+    /// path of more than [`MAX_MEASURED`] elements counts as one that does.
+    pub(super) fn covers_area(&mut self, path: &BezPath, rule: FillRule) -> Res<bool> {
+        let elements = path.elements().len();
+        if elements > MAX_MEASURED {
+            return Ok(true);
+        }
+        // Each of its edges can be compared with all the others.
+        self.spend_elements(elements * elements)?;
+        Ok(encloses_area(path, rule))
     }
 
     /// Note whether the first art that the functions in force paint is an `image`.

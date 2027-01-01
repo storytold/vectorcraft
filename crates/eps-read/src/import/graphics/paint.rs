@@ -1009,7 +1009,8 @@ pub(crate) struct Painted {
 }
 
 impl Painted {
-    fn new(path: kurbo::BezPath, rule: FillRule, area: Rect) -> Self {
+    /// What `path` paints by `rule`, for art in `area`.
+    pub(super) fn new(path: kurbo::BezPath, rule: FillRule, area: Rect) -> Self {
         // A few thousand lines at most, however large the area is.
         let tolerance = (area.width().max(area.height()) * 3e-7).max(END_TOLERANCE);
         let mut edges = vec![];

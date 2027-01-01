@@ -137,11 +137,7 @@ impl Interp<'_> {
             self.out.warn(TOO_MANY_PATCHES);
             return Ok(None);
         };
-        // The bounds of a mesh are those of its points and their four handles.
-        let note = self.awaits_first_art();
-        if note {
-            self.spend(meshes.iter().map(|mesh| 5 * mesh.points.len() as u64).sum())?;
-        }
+        self.note_meshes(&meshes, mask_area)?;
         let mut nodes: Vec<Node> = meshes.into_iter().map(|g| Node::new(NodeId(0), NodeKind::Mesh(g))).collect();
         let node = match nodes.len() {
             0 => return Ok(None),
@@ -157,9 +153,6 @@ impl Interp<'_> {
                 Node::group(NodeId(0), children)
             }
         };
-        if note && let Some(area) = node.geometric_bounds() {
-            self.note_art(mask_area.map_or(area, |mask| area.intersect(mask)))?;
-        }
         Ok(Some((node, space.mode())))
     }
 
