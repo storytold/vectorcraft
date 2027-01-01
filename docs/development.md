@@ -1255,6 +1255,10 @@ The other builds and the full tests start when a person with triage access to th
 | `run-ci` | The tests of the crates that the changes reach, and the platform workflows whose files the pull request changes |
 | `full-ci` | The tests of every crate, the same platform workflows, and the macOS nightly build |
 
+For a pull request from a branch named `group/…`, which joins several pull requests, both labels also start the
+workspace's tests on Windows (`windows-tests.yml`). They take the place of `windows-paths.yml`, which tests the engine's
+file paths on Windows for the other pull requests.
+
 1. The author answers the review, and every review thread is resolved. An outdated thread also has to be resolved.
 2. The person adds the label. The check `start / review threads` fails when a thread is unresolved or the threads
    cannot be read, and then no test starts. Its log has the number of unresolved threads and a link to each one, or
