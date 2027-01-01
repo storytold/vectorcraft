@@ -12,13 +12,11 @@ const ROOM: usize = 4;
 
 /// A result with what it was made from.
 #[derive(Debug)]
-pub struct Made<F, R> {
-    /// What the result was made from.
-    pub from: F,
-    /// The result.
-    pub result: R,
+struct Made<F, R> {
+    from: F,
+    result: R,
     /// The bytes that `from` and `result` keep allocated.
-    pub bytes: usize,
+    bytes: usize,
 }
 
 /// One result that is kept.
@@ -54,12 +52,17 @@ impl<F, R> Kept<F, R> {
         if self.rooms > 0 { self.budget * ROOM } else { self.budget }
     }
 
+    /// Whether a result that takes `bytes` with what it was made from can be kept.
+    fn takes(&self, bytes: usize) -> bool {
+        size_of::<Entry<F, R>>() + bytes <= self.limit()
+    }
+
     fn insert(&mut self, key: u64, Made { from, result, bytes }: Made<F, R>) {
-        let bytes = size_of::<Entry<F, R>>() + bytes;
-        let limit = self.limit();
-        if bytes > limit {
+        if !self.takes(bytes) {
             return;
         }
+        let bytes = size_of::<Entry<F, R>>() + bytes;
+        let limit = self.limit();
         self.remove(key);
         while self.bytes + bytes > limit
             && let Some((_, &oldest)) = self.used.first_key_value()
@@ -137,14 +140,19 @@ impl<F, R> KeptResults<F, R> {
 
 impl<F, R: Clone> KeptResults<F, R> {
     /// The result that was made before from what `same` recognizes, kept under its hash `key`, or what `make`
-    /// makes now. `make` runs without the lock: threads that ask for the same result at once each make it.
-    pub fn get_or_make(&self, key: u64, same: impl FnOnce(&F) -> bool, make: impl FnOnce() -> Made<F, R>) -> R {
+    /// makes now. `make` also gives the bytes that copies of the result and of what it is made from keep
+    /// allocated, and `from` copies the latter when there is room for both. Neither runs with the lock:
+    /// threads that ask for the same result at once each make it.
+    pub fn get_or_make(&self, key: u64, same: impl FnOnce(&F) -> bool, make: impl FnOnce() -> (R, usize), from: impl FnOnce() -> F) -> R {
         if let Some(result) = self.locked().get(key, same) {
             return result;
         }
-        let made = make();
-        let result = made.result.clone();
-        self.locked().insert(key, made);
+        let (result, bytes) = make();
+        let takes = self.locked().takes(bytes);
+        if takes {
+            let made = Made { from: from(), result: result.clone(), bytes };
+            self.locked().insert(key, made);
+        }
         result
     }
 }
@@ -244,6 +252,20 @@ mod tests {
         assert_eq!([1, 2].map(|from| get(&mut kept, from)), [Some(10), None]);
     }
 
+    #[test]
+    fn what_a_result_over_the_budget_was_made_from_is_not_copied() {
+        let results = KeptResults::<u32, u32>::new(room_for(1).budget);
+        let copies = std::cell::Cell::new(0);
+        let ask = |bytes: usize| {
+            let copy = || {
+                copies.set(copies.get() + 1);
+                1
+            };
+            (results.get_or_make(1, |_| false, || (10, bytes), copy), copies.get())
+        };
+        assert_eq!([BYTES + 1, BYTES].map(ask), [(10, 0), (10, 1)]);
+    }
+
     /// Results whose hashes are the same take each other's place and are never given for one another.
     #[test]
     fn a_result_is_only_given_for_what_it_was_made_from() {
@@ -252,9 +274,9 @@ mod tests {
         let ask = |from: u32| {
             let make = || {
                 times.set(times.get() + 1);
-                made(from)
+                (from * 10, BYTES)
             };
-            results.get_or_make(7, |f| *f == from, make)
+            results.get_or_make(7, |f| *f == from, make, || from)
         };
         assert_eq!([1, 1, 2, 2, 1].map(ask), [10, 10, 20, 20, 10]);
         assert_eq!(times.get(), 3);

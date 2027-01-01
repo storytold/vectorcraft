@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use craft_geom::PathData;
 use kurbo::{BezPath, PathEl, Point};
 
-use crate::kept_results::{KeptResults, Made, path_bytes};
+use crate::kept_results::{KeptResults, path_bytes};
 
 /// The most bytes that [`REGIONS`] holds of outlines and their areas.
 const BUDGET: usize = 64 << 20;
@@ -27,14 +27,15 @@ pub fn regions_made() -> u64 {
 /// makes it. The latest areas are given again without making them again.
 #[must_use]
 pub fn kept_region(outline: &BezPath) -> PathData {
-    REGIONS.get_or_make(key_of(outline), |from| from == outline, || make(outline))
+    REGIONS.get_or_make(key_of(outline), |from| from == outline, || make(outline), || outline.clone())
 }
 
-fn make(outline: &BezPath) -> Made<BezPath, PathData> {
+/// The area of `outline`, and the bytes that copies of both take.
+fn make(outline: &BezPath) -> (PathData, usize) {
     REGIONS_MADE.set(REGIONS_MADE.get() + 1);
-    let result = craft_pathops::stroke_region(std::slice::from_ref(outline));
-    let bytes = size_of_val(outline.elements()) + path_bytes(&result);
-    Made { from: outline.clone(), result, bytes }
+    let region = craft_pathops::stroke_region(std::slice::from_ref(outline));
+    let bytes = size_of_val(outline.elements()) + path_bytes(&region);
+    (region, bytes)
 }
 
 /// A hash of `outline`.

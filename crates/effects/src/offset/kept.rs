@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use craft_geom::{FillRule, PathData};
 use craft_pathops::{Join, PathOpsError};
-use vectorcraft_doc::kept_results::{self, KeptResults, Room, path_bytes};
+use vectorcraft_doc::kept_results::{KeptResults, Room, path_bytes};
 
 /// The most bytes that [`KEPT`] holds of paths and their offsets. The results used least recently make
 /// room for new ones.
@@ -77,9 +77,9 @@ pub(super) fn kept_or(path: &PathData, values: Values, make: impl FnOnce() -> Ma
         OFFSETS_MADE.set(OFFSETS_MADE.get() + 1);
         let result = make();
         let bytes = path_bytes(path) + result.as_ref().map_or(0, |(offset, _)| path_bytes(offset));
-        kept_results::Made { from: (path.clone(), values), result, bytes }
+        (result, bytes)
     };
-    KEPT.get_or_make(key_of(path, values), |(p, v)| *v == values && p == path, make)
+    KEPT.get_or_make(key_of(path, values), |(p, v)| *v == values && p == path, make, || (path.clone(), values))
 }
 
 #[cfg(test)]
