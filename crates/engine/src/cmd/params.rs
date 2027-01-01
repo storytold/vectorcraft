@@ -303,12 +303,71 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|key| {
-        let key = key.as_str();
-        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
-    }) {
+    match given.keys().find(|key| !takes_given(id, keys, key)) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
+    }
+}
+
+/// Whether [`check_keys`] lets command `id`, whose description names `keys`, have the given `key`. The description of
+/// `select.segments` leaves out the endpoints that a saved step keeps of its segments.
+fn takes_given(id: &str, keys: &[&str], key: &str) -> bool {
+    keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS
+}
+
+/// The params that run the preview of command `id` again. `params` holds the params of the preview and what it noted for a
+/// replay ([`crate::Session::note_journal`]). A noted key that the description of the command names stays, so that the
+/// preview edits the same row, fill or stroke again. A noted key that the description leaves out is removed: only a
+/// replay reads it, and [`check_keys`] refuses it. The steps of a batch and of a shape trail are handled the same way.
+pub(crate) fn params_to_run_again(id: &str, params: &Value) -> Value {
+    let mut params = params.clone();
+    remove_replay_keys(id, &mut params);
+    params
+}
+
+/// The keys that no description names and that a run outside a replay reads all the same. A batch reads the marks and
+/// references of art and the new art to select in its steps. A plug-in run that was given picked files carries a mark that
+/// makes it fail when it runs again.
+const READ_UNLISTED_KEYS: [&str; 4] =
+    [crate::action_art::MADE_ART, crate::action_art::PICKED_ART, super::select::RESTORED_NEW_ART, super::plugin::RECORDED_PICKED_FILES];
+
+/// Removes from `params` what [`params_to_run_again`] leaves out.
+fn remove_replay_keys(id: &str, params: &mut Value) {
+    let Some(given) = params.as_object_mut() else { return };
+    // The noted `item` is then the same row of every type path. With `aligned` it is a row of the first one, which stands
+    // for the row of that rank in the others.
+    if given.contains_key("recordedLiteralTypePathRow") {
+        given.remove("aligned");
+    }
+    // The noted `item` is then one fill or one stroke, which a run that sets both refuses. Without it the run takes the
+    // active row.
+    if given.contains_key(super::overprint::ROW_IS_FILL) {
+        given.remove("item");
+    }
+    // The noted `index` is then the selected freeform point of the one type path that shows it, and `item` is its row. A run
+    // without them finds the selected point again. A run with them edits that point of every selected type path.
+    let several = given.contains_key("recordedTypePathAt");
+    if several || given.contains_key("recordedSingleTypePath") {
+        given.remove("index");
+    }
+    if several {
+        given.remove("item");
+    }
+    // A run with the source works out what it records.
+    if id == "document.editSvgSource" && given.contains_key("source") {
+        given.remove("recorded");
+    }
+    if let Some(keys) = find_command(id).and_then(|spec| accepted_keys(spec.params)) {
+        given.retain(|key, _| takes_given(id, &keys, key) || READ_UNLISTED_KEYS.contains(&key.as_str()));
+    }
+    if !matches!(id, "command.batch" | "action.batch" | "shape.drawTrail") {
+        return;
+    }
+    for step in given.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(step_id) = step.get("command").and_then(Value::as_str).map(str::to_owned) else { continue };
+        if let Some(step_params) = step.get_mut("params") {
+            remove_replay_keys(&step_id, step_params);
+        }
     }
 }
 

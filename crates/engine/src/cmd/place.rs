@@ -2586,20 +2586,19 @@ impl Session {
     /// the art is placed against the artboard under `at` as it is when [`Session::place_read`]
     /// places it.
     pub fn prepare_place(&self, params: &Value) -> Result<PlaceJob> {
-        self.check_place_files(PLACE, params)?;
+        self.check_place_params(PLACE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(PLACE.into(), why))?;
         prepare(self, params)
     }
 
-    /// Checks the types of the files that `params` give the place command `id`. A saved step that is played can hold a
-    /// key the command no longer reads, which passes as it does when the command runs.
-    fn check_place_files(&self, id: &str, params: &Value) -> Result<()> {
-        let spec = super::find_command(id).ok_or_else(|| super::params::unknown_command(id))?;
-        if self.replaying() {
-            super::params::check_saved_file_values(id, spec.params, params)
-        } else {
-            super::params::check_file_values(id, spec.params, params)
+    /// Checks `params` of the place command `id` before its files are read, as a run of the command checks them. A saved
+    /// step that is played can hold a key that the command does not take, so only the types of its files are checked.
+    fn check_place_params(&self, id: &str, params: &Value) -> Result<()> {
+        if !self.replaying() {
+            return self.check_params(id, params);
         }
+        let spec = super::find_command(id).ok_or_else(|| super::params::unknown_command(id))?;
+        super::params::check_saved_file_values(id, spec.params, params)
     }
 
     /// Run `file.place` with the params of `read` as a command (checked and journaled as any
@@ -3275,7 +3274,7 @@ impl Session {
     /// `params` → what reads the files ([`QueueJob::read`]; on the
     /// desktop the Place dialog's OK with several files does this off the UI thread).
     pub fn prepare_place_queue(&self, params: &Value) -> Result<QueueJob> {
-        self.check_place_files(QUEUE, params)?;
+        self.check_place_params(QUEUE, params)?;
         has_doc(self).map_err(|why| EngineError::Disabled(QUEUE.into(), why))?;
         check_switches(params, &["link", "template", "layers", "hiddenLayers", "importSlices"], QUEUE)?;
         check_numbers(params, &["thumbnail"], QUEUE)?;

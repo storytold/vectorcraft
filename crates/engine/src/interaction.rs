@@ -77,6 +77,9 @@ pub struct Interaction {
     /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
+    /// The command and params of the preview. The params of a preview that ran also hold what it noted for a replay
+    /// ([`crate::Session::note_journal`]), so code that runs the preview again, alone or as a step, takes
+    /// [`Interaction::preview_to_run`].
     pub preview: Option<(String, Value)>,
     /// The `object.setBounds` request that the matrix in [`Interaction::preview`] was found for. On another baseline
     /// the request is applied again, since the same matrix gives art of another size other bounds.
@@ -253,14 +256,21 @@ impl Interaction {
         }
     }
 
+    /// The command and params that run the preview again: those of [`Interaction::preview`] without the keys that only a
+    /// replay reads. A queued preview has not run yet, so its params are the ones it was given.
+    pub fn preview_to_run(&self) -> Option<(String, Value)> {
+        let (cmd, params) = self.preview.as_ref()?;
+        let params = if self.preview_queued { params.clone() } else { crate::cmd::params::params_to_run_again(cmd, params) };
+        Some((cmd.clone(), params))
+    }
+
     /// The command and params that apply the preview again on another baseline, and whether to report pixel alignment
     /// for them. A request ([`Interaction::preview_request`]) decides that itself.
     pub(crate) fn preview_to_repeat(&self) -> Option<((String, Value), bool)> {
-        let preview = self.preview.as_ref()?;
-        Some(match &self.preview_request {
-            Some(request) => (request.clone(), false),
-            None => (preview.clone(), self.preview_warn_on_snap),
-        })
+        match self.preview_request.as_ref().filter(|_| self.preview.is_some()) {
+            Some(request) => Some((request.clone(), false)),
+            None => Some((self.preview_to_run()?, self.preview_warn_on_snap)),
+        }
     }
 
     /// Whether what is on show follows the active tool's drag: its preview is the latest, or the drag it began has none.

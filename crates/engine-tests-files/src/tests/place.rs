@@ -352,6 +352,27 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     assert_eq!(s.prepare_place(&q).err().map(|e| e.to_string()), Some(expected));
 }
 
+/// A misspelled key of a Place command is refused when the files are read apart from the session too, before anything reads
+/// them. A saved step that is played keeps the key.
+#[test]
+fn a_file_read_apart_from_the_session_refuses_a_misspelled_key_before_it_is_read() {
+    let mut s = session();
+    let picture = file("red.png", &png(2, 2, [0; 4], None));
+    for (command, given) in [("file.place", picture.clone()), ("file.place.queue", json!({"files": [picture]}))] {
+        let p = with(given, json!({"lnk": false}));
+        let prepared = |s: &Session| match command {
+            "file.place" => s.prepare_place(&p).err(),
+            _ => s.prepare_place_queue(&p).err(),
+        };
+        let expected = s.execute(command, &p).unwrap_err().to_string();
+        assert!(expected.contains("`lnk`; did you mean `link`?"), "{command}: {expected}");
+        assert_eq!(prepared(&s).map(|e| e.to_string()), Some(expected));
+        let outer = s.set_replaying(true);
+        assert_eq!(prepared(&s).map(|e| e.to_string()), None, "{command}: a saved step");
+        s.set_replaying(outer);
+    }
+}
+
 /// Replace swaps the object selected when Place started, even when another one is selected by the
 /// time the file has been read, and the journal replays the same; when that object was deleted or
 /// changed meanwhile, nothing is placed.
@@ -1699,7 +1720,7 @@ fn a_saved_place_queue_step_plays_with_a_key_it_does_not_read() {
     let step = json!({"paths": [path.to_string_lossy()], "path": []});
     let mut s = session();
     let refused = s.prepare_place_queue(&step).map(drop).unwrap_err().to_string();
-    assert!(refused.contains("`path` must be a string"), "{refused}");
+    assert!(refused.contains("`path`; did you mean `paths`?"), "{refused}");
     s.replay("file.place.queue", &step).unwrap();
     assert_eq!(s.tool_id(), "place");
     assert_eq!(s.tool_options()["names"], json!(["image.png"]));

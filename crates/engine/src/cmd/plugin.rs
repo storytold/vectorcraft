@@ -222,7 +222,7 @@ const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 /// Marks the recorded step of a run that was given picked files ([`Session::hand_plugin_files`]).
 /// The files were for that run only, so the step fails when it runs again instead of running
 /// without them.
-const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
+pub(super) const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.

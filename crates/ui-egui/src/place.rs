@@ -302,8 +302,22 @@ fn given_paths(p: &Value) -> Result<Option<Vec<String>>, String> {
     paths.map(Some).ok_or_else(|| "paths must be strings".into())
 }
 
+/// The `file.place` params that the engine's command does not take: the files that the Place dialog lists, and what the app
+/// keeps for the OK of an import options dialog.
+const APP_PARAMS: [&str; 4] = ["paths", ASKED, DROPPED, SET_ASIDE];
+
+/// Refuses a key of `p` that `file.place` takes neither in the app nor in the engine, before a dialog opens. As in the
+/// engine, a saved step that is played keeps a key that the command does not read.
+fn check_place_keys(app: &VectorcraftApp, p: &Value) -> Result<(), String> {
+    let Some(spec) = vectorcraft_engine::find_command("file.place").filter(|_| !app.session.replaying()) else { return Ok(()) };
+    let given = p.as_object().into_iter().flat_map(|given| given.keys()).filter(|key| !APP_PARAMS.contains(&key.as_str()));
+    let keys: Value = given.map(|key| (key.clone(), Value::Null)).collect();
+    vectorcraft_engine::check_keys(spec.id, spec.params, &keys).map_err(|e| e.to_string())
+}
+
 fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Value, String> {
     crate::placing::check_given(app)?;
+    check_place_keys(app, p)?;
     let show = match p.get("showImportOptions") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),

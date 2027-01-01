@@ -286,7 +286,7 @@ fn editable_rows(s: &Session, p: &Value, ids: &[NodeId], editable: &[NodeId], fi
 }
 
 /// The key a saved step that sets the fill's and the stroke's overprint keeps the kind of its `item` row under.
-const ROW_IS_FILL: &str = "recordedTypePathRowIsFill";
+pub(super) const ROW_IS_FILL: &str = "recordedTypePathRowIsFill";
 
 /// Apply `jobs` to the rows of type paths in `d`, adding the type changed to `changed`.
 fn apply_to_type_paths(d: &mut Document, jobs: &[(bool, bool, TypePathRows)], changed: &mut BTreeSet<NodeId>) {

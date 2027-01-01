@@ -899,7 +899,8 @@ fn a_batch_checks_its_steps() {
             Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, expected)),
             other => panic!("{other:?}"),
         }
-        assert!(check_params("command.batch", &batch(Value::Null)).is_ok(), "{command}");
+        let left_out = check_params("command.batch", &batch(Value::Null));
+        assert!(left_out.is_ok(), "{command}: {left_out:?}");
     }
 }
 

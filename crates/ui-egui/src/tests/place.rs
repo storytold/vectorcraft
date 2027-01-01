@@ -396,6 +396,28 @@ fn place_takes_a_file_or_a_list_of_files() {
     }
 }
 
+/// A misspelled key of `file.place` is refused before the app asks for a file, opens a dialog or places the file. A saved
+/// step that is played keeps the key.
+#[test]
+fn place_refuses_a_misspelled_key_before_a_dialog_opens() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let dir = Folder::new("ui-place-misspelled-key");
+    let picture = dir.file("a.png", &png(30, 15, 72.0));
+    let notes = dir.file("notes.txt", b"Two lines\nof text");
+    for file in [json!({}), json!({"paths": [picture]}), json!({"path": notes}), json!({"path": picture})] {
+        let mut misspelled = file.clone();
+        misspelled["lnk"] = json!(false);
+        let error = app.run("file.place", misspelled).unwrap_err();
+        assert!(error.contains("`lnk`; did you mean `link`?"), "{file}: {error}");
+        assert_eq!((picker.requests().len(), dialog_kind(&app), images(&app, 0)), (0, None, 0), "{file}");
+    }
+    let mut saved = json!({"path": picture});
+    saved["lnk"] = json!(false);
+    app.replay("file.place", saved).unwrap();
+    assert_eq!(images(&app, 0), 1);
+}
+
 /// The centre of the Control bar's control whose accessible name starts with `name`, read from the accessibility tree
 /// of one Control bar frame.
 fn control_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) -> Pos2 {
