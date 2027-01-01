@@ -109,9 +109,12 @@
 //!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
-//!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
-//!   the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=` on the text
-//!   of a path, unless the other side is a literal;
+//!   `join` built from several names (`dir.join("a/b.png")`) or from a value that can hold several
+//!   (`dir.join(reply["path"].as_str().unwrap())`): Windows writes `\` between names. It follows the
+//!   text through locals, loops, the closures of an iterator chain, and lists and maps that are compared.
+//!   An `assert_eq!` or `assert_ne!` that gives only one side to `vectorcraft_testkit::portable_path` is
+//!   reported too. In the code that reads and writes files ([`os_paths`] lists it), also `==` or `!=`
+//!   on the text of a path, unless the other side is a literal;
 //! * `path-format`: `format!` that writes a separator after the text of a path
 //!   (`format!("{}/a.png", dir.display())`), in test code and in that file code;
 //! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
@@ -1213,7 +1216,9 @@ impl Rule {
             Rule::UnreadStroke => {
                 "start the closure with `stroke.brush.as_ref()?;`, which gives no art for a stroke without a brush, and give the stroke of the test a brush"
             }
-            Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
+            Rule::PathText => {
+                "compare `Path`s, give both sides to `vectorcraft_testkit::portable_path`, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names"
+            }
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
             Rule::VerbatimPath => {
                 "take the Windows `\\\\?\\` prefix off with `vectorcraft_engine::cmd::findfiles::plain` (or get the path from `real_path` there)"

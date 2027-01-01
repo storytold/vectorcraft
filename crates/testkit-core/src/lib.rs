@@ -56,6 +56,18 @@ fn running_dir(named: Option<std::ffi::OsString>, built: &str) -> std::path::Pat
     named.unwrap_or_else(|| built.into()).into()
 }
 
+/// The text of `path` for a comparison in a test, the same on every system: one `/` between two names. Windows
+/// writes a path that was joined with `a/b.png` with both `\` and `/`. Two paths that are equal as [`Path`]s and
+/// have their drive letter in one case have one text, so give both sides of the comparison to this function.
+///
+/// The function panics when the path is not valid Unicode.
+///
+/// [`Path`]: std::path::Path
+pub fn portable_path(path: impl AsRef<std::path::Path>) -> String {
+    let path: std::path::PathBuf = path.as_ref().components().collect();
+    path.to_str().expect("a path that a test compares is valid Unicode").replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 /// A per-process temporary directory for test output (created on first use). It is made with
 /// `create_dir` (owner-only on Unix), and a directory that already exists is reused only when it is
 /// a real directory, not a link, with no access for others and owned by this user: one pre-made in
@@ -227,6 +239,22 @@ mod tests {
         assert_eq!(super::running_dir(None, built), std::path::Path::new(built));
         let own = super::crate_dir(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         assert!(std::fs::read_to_string(&own).unwrap().contains("vectorcraft-testkit-core"), "{}", own.display());
+    }
+
+    /// The expected texts are written out: the same on every system, whichever separators the path was joined with.
+    #[test]
+    fn the_text_of_a_path_has_one_separator_on_every_system() {
+        let root = std::path::Path::new("out");
+        for path in [root.join("Links/blue.png"), root.join("Links").join("blue.png"), root.join("Links//./blue.png"), root.join("Links/blue.png/")] {
+            assert_eq!(super::portable_path(&path), "out/Links/blue.png", "{}", path.display());
+        }
+        assert_eq!(super::portable_path("/"), "/");
+        assert_eq!(super::portable_path(""), "");
+        assert_eq!(super::portable_path("../bücher/a b.png"), "../bücher/a b.png");
+        assert_ne!(super::portable_path("out/a.png"), super::portable_path("out/A.png"), "the letter case stays");
+        // On Linux and macOS `\` is a character of a name.
+        let drive = if cfg!(windows) { "C:/out/a.png" } else { "C:\\out\\a.png" };
+        assert_eq!(super::portable_path("C:\\out\\a.png"), drive);
     }
 
     #[test]

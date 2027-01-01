@@ -1801,7 +1801,8 @@ fn large_images_and_documents_placed_from_disk_keep_their_links() {
                 image.link.clone().unwrap()
             }
             NodeKind::PlacedDocument(placed) => {
-                assert_eq!(read, [path.as_str()], "{name}");
+                let read: Vec<_> = read.iter().map(vectorcraft_testkit::portable_path).collect();
+                assert_eq!(read, [vectorcraft_testkit::portable_path(&path)], "{name}");
                 placed.link.clone()
             }
             _ => panic!("{name}: not linked"),
