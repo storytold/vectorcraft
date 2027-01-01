@@ -36,7 +36,13 @@ pub(super) fn same_ctm(a: Affine, b: Affine, stroked: bool) -> bool {
 impl Builder<'_> {
     /// The line `p` draws under the matrix `ctm`.
     fn file_line(&self, ctm: Affine, p: &StrokeProps) -> FileLine {
-        FileLine { xf: ctm, width: f64::from(p.line_width), cap: line_cap(p.line_cap), dashed: !p.dash_array.is_empty(), enlarged: self.enlarged }
+        FileLine {
+            xf: ctm,
+            width: f64::from(p.line_width),
+            cap: line_cap(p.line_cap),
+            dashed: !p.dash_array.is_empty(),
+            enlarged: self.art_size.enlarged,
+        }
     }
 
     /// Does the matrix `ctm` stretch the line `p` along `bp` (document space) so that no stroke has
@@ -52,7 +58,7 @@ impl Builder<'_> {
     /// note), a line no stroke of one weight draws is a stroke of the mean weight.
     pub(super) fn draw_line(&mut self, bp: &BezPath, ctm: Affine, p: &StrokeProps) -> DrawnLine {
         let line = self.file_line(ctm, p);
-        self.sized |= line.stretch().is_some();
+        self.art_size.sized |= line.stretch().is_some();
         if let Some(scales) = line.one_weight(bp) {
             return DrawnLine::Stroke(scales);
         }

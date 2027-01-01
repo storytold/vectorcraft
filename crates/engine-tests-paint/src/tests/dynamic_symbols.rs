@@ -7,7 +7,7 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind, SYMBOL_VARIANTS};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -2337,9 +2337,15 @@ fn a_mapped_graphic_follows_a_renamed_variant() {
     s.execute("select.set", &json!({"ids": [solid.0]})).unwrap();
     s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
     s.execute("threeD.mapGraphic", &json!({"symbol": "Card [0: Star]", "ids": [solid.0]})).unwrap();
+    s.edit("Variant record", |d, _| {
+        d.unknown.get_mut(SYMBOL_VARIANTS).unwrap()["Card [0: Star]"]["later"] = json!(true);
+        Ok(())
+    })
+    .unwrap();
     s.execute("symbol.options", &json!({"name": "Star", "newName": "Sun"})).unwrap();
     assert_eq!(symbols(&s), ["Sun", "Dot", "Card", "Card [0: Sun]"]);
     assert_eq!(node(&s, solid).appearance.effects[0].params["graphics"][0]["symbol"], "Card [0: Sun]");
+    assert_eq!(s.doc().unwrap().doc.unknown[SYMBOL_VARIANTS]["Card [0: Sun]"]["later"], json!(true));
 }
 
 /// The variant goes with its last instance, whichever command removes that, and Undo brings both back.

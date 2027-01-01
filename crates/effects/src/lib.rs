@@ -39,6 +39,8 @@ pub mod addons;
 mod adjust;
 mod bake;
 mod brush_box;
+mod brush_overprint;
+pub mod carry;
 mod choices;
 mod clip;
 pub mod contour;
@@ -108,12 +110,12 @@ pub use bake::{
     expand_art, expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids,
     expand_with_undistorted_copies, finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend,
     holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols,
-    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, layers_left_incomplete,
-    leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush,
-    preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names,
-    resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects,
-    take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit, with_own_inline_symbols,
-    without_slice_clips, written_anchors,
+    is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, keeps_spot_blends_in_scope,
+    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice,
+    paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit,
+    with_own_inline_symbols, without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -121,6 +123,7 @@ pub use bake::{
     open_copied_clips, sized_clip_copies_pass_limit,
 };
 pub use brush_box::{BrushBox, brush_art_box};
+pub use brush_overprint::{darken_overprinting_art, drawn_brush_pieces};
 pub use choices::{ChoiceWords, choice_words};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
@@ -133,7 +136,7 @@ pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
     same_reference_maps, transform_growth, transform_move, valid_placement_map,
 };
-pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
+pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, crop_marks_draw, item_draws};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
@@ -144,8 +147,8 @@ pub use group::{
     has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
     keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, merged_from, only_holds_members,
     own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances,
-    replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies, solids_may_carry_raster, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    remakes_members, remakes_members_expanded, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
+    shape_art_with_raised_copies, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -196,7 +199,7 @@ pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
     add_instance_row_effects_to_parts, art_stage_maps, canvas_art, carry_marks_without_region, clip_region_path, clipping_text_outline,
-    clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, draw_print_members,
+    clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, darkens_as_picture, draw_print_members,
     drawn_inline_graphics_art, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels,
     framed_group_art_within, framed_group_copies, framed_type_group, geometry_copies, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,

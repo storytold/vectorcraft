@@ -116,9 +116,9 @@ pub(crate) use predicates::{
     without_own_effects,
 };
 pub(crate) use raster::{
-    BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
-    draws_in_bands, effects_in_source_colors, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks,
-    restore_rasterize_band_fallbacks,
+    BandFallbackImages, BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_fallback_images,
+    band_work_fallbacks, draws_from_whole_color, draws_in_bands, effects_in_source_colors, linear_key, note_band_fallback_image,
+    note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, set_band_fallback_images,
 };
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
