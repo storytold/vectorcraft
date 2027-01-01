@@ -615,7 +615,8 @@ mod tests {
             set(&app, id, "preview", json!(preview));
             frame(&mut app);
             let st = app.session.doc().unwrap();
-            assert_eq!(st.doc.is_editable(new_path), !preview, "the preview replaces the new-art selection");
+            // The previewed circle becomes the selected new art. In Draw Inside its clipping group does, with the path in it.
+            assert_eq!(st.doc.is_editable(new_path), !preview || draw_inside, "preview {preview}, Draw Inside {draw_inside}");
             assert_eq!(st.doc.parent_of(new_path) != parent, draw_inside, "only Draw Inside wraps the path");
             assert_eq!(count(&app), if preview && !draw_inside { 3 } else { 2 });
             assert_eq!(note(&app), None, "preview {preview}, Draw Inside {draw_inside}");
