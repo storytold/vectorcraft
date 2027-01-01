@@ -950,7 +950,7 @@ mod tests {
         let group = |krate: &str| cost(&format!("vectorcraft-{krate}")).group;
         let crates = ["engine", "engine-tests-draw", "ui-egui", "ui-egui-tests-canvas", "pdf", "graph", "engine-base"];
         assert_eq!(crates.map(group), ["engine", "engine-tests", "interface", "interface-tests", "formats", "rest", "rest"]);
-        for (krate, expected) in [("ui-egui-tests-canvas", &FOR_INTERFACE), ("cli", &FOR_INTERFACE), ("mcp", &FOR_ENGINE), ("doc", &FOR_OTHERS)] {
+        for (krate, expected) in [("ui-egui-tests-canvas", &FOR_INTERFACE), ("web", &FOR_INTERFACE), ("cli", &FOR_ENGINE), ("doc", &FOR_OTHERS)] {
             assert_eq!(libraries(&format!("vectorcraft-{krate}"), &meta), expected, "{krate}");
         }
         // The engine's library does not use the interface, its own test helpers or this crate.
