@@ -6032,6 +6032,31 @@ fn files_in_tiles_nested_too_deep_to_draw_are_not_drawn_files() {
     assert_eq!(found(&d, false), HashSet::from(keys));
 }
 
+/// A symbol can show itself through a pattern, as far as tiles draw inside one another. A file in the symbol counts
+/// for each of those places, also when an object before them shows the symbol in a tile too deep to draw.
+#[test]
+fn files_in_a_symbol_that_shows_itself_through_a_pattern_count_where_they_draw() {
+    let mut d = doc_with(patterned(700, "Loop"));
+    let file = placed_repeater(&mut d, "baked-first-loop", 701, Affine::IDENTITY);
+    add_symbol(&mut d, "S", Node::group(NodeId(702), vec![Arc::new(file), Arc::new(patterned(703, "Loop"))]));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Loop", vec![Arc::new(instance(704, "S", Affine::IDENTITY))]));
+    let files = |d: &Document| {
+        let d = d.with_placed_art();
+        shown_files(&d, &d.layers, None, false, true, true, &Default::default())
+    };
+    // The placed document is 5 deep in the first tile, and 3 deeper in each of the 3 tiles inside that one.
+    let want = [("baked-first-loop".to_owned(), 14)];
+    assert_eq!(files(&d), want);
+    let last = u64::from(vectorcraft_doc::pattern::MAX_TILE_DEPTH) + 1;
+    for tile in 1..=last {
+        let art = if tile == last { instance(710 + tile, "S", Affine::IDENTITY) } else { patterned(710 + tile, &format!("Tile {}", tile + 1)) };
+        d.patterns.push(vectorcraft_doc::PatternDef::new(&format!("Tile {tile}"), vec![Arc::new(art)]));
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, patterned(720, "Tile 1")).unwrap();
+    assert_eq!(files(&d), want, "after an object that shows the symbol in a deeper tile");
+}
+
 /// Some writers draw inline graphics more than [`vectorcraft_doc::MAX_INLINE_DEPTH`] deep in one another,
 /// so a placed document in one that deep takes the allowance before the Repeaters of the document too.
 #[test]
@@ -6571,17 +6596,23 @@ fn instances(n: &Node) -> usize {
     count
 }
 
+/// Object 701, a placed document read as `key`. Its file shows a distorted Repeater and an instance 2 levels
+/// below the placed document, whose square is 33 levels below it.
+fn placed_deep_symbol(d: &mut Document, key: &str) -> Node {
+    let mut file = Document::new(100.0, 100.0);
+    // The copies that its effect makes are one level deeper than the square.
+    add_symbol(&mut file, "S", in_groups(5000, 30, gradient_copies(5100)));
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
+    placed_in(d, key, 701, Affine::IDENTITY, (file, art))
+}
+
 /// The art of a placed document is baked for the deepest place that shows it: an instance in it whose
 /// baked art would draw too deep there stays an instance.
 #[test]
 fn placed_documents_are_baked_within_the_drawn_depth_of_their_deepest_place() {
     for deep in [false, true] {
         let mut d = doc_with(Node::group(NodeId(700), vec![]));
-        let mut file = Document::new(100.0, 100.0);
-        // The copies that its effect makes are one level deeper than the square.
-        add_symbol(&mut file, "S", in_groups(5000, 30, gradient_copies(5100)));
-        let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(900)), Arc::new(instance(920, "S", Affine::IDENTITY))]);
-        let n = placed_in(&mut d, "repeater-deep", 701, Affine::IDENTITY, (file, art));
+        let n = placed_deep_symbol(&mut d, "repeater-deep");
         let layer = d.layers[0].id;
         if deep {
             // The placed document is 2 + 3 × 31 = 95 deep here, the instance in it 97, and the square 128.
@@ -6597,6 +6628,36 @@ fn placed_documents_are_baked_within_the_drawn_depth_of_their_deepest_place() {
         let out = bake(&d, Some((true, u64::MAX, ALL))).unwrap();
         assert!(!found(&out, &n), "deep: {deep}");
         assert_eq!(instances(out.baked_placed_art("repeater-deep").unwrap()), usize::from(deep), "deep: {deep}");
+    }
+}
+
+/// A place in a mask or tile that the export leaves out, such as a tile inside four others, does not count for
+/// the depth that the art of a placed document is baked for. The instance in the art is baked for the other
+/// place, where its art has room.
+#[test]
+fn placed_documents_are_baked_without_the_depth_of_places_that_are_not_written() {
+    let (no_tiles, no_masks) = (WrittenLayers { tiles: false, ..ALL }, WrittenLayers { masks: false, ..ALL });
+    // How many tiles the deep place is in, one inside another, whether it is in a mask there, what the export
+    // writes, and whether that place counts.
+    for (tiles, masked, written, counts) in
+        [(4, false, ALL, true), (5, false, ALL, false), (4, false, no_tiles, false), (4, true, ALL, true), (4, true, no_masks, false)]
+    {
+        let mut d = doc_with(Node::group(NodeId(700), vec![]));
+        let n = placed_deep_symbol(&mut d, "repeater-not-written");
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        // The art of the first tile is 25 deep, and that of each other one 23 deeper than the tile around it. The
+        // placed document is 95 deep in the fourth, where the square in it is 128 deep.
+        let mut deep = if masked { masked_square(4000, n, false) } else { in_groups(4000, 1, n) };
+        for tile in (1..=tiles).rev() {
+            let name = format!("Tile {tile}");
+            d.patterns.push(vectorcraft_doc::PatternDef::new(&name, vec![Arc::new(deep)]));
+            deep = in_groups(100 * tile, 22, patterned(100 * tile + 50, &name));
+        }
+        d.insert(Some(layer), 0, deep).unwrap();
+        let out = bake(&d, Some((true, u64::MAX, written))).unwrap();
+        let left = instances(out.baked_placed_art("repeater-not-written").unwrap());
+        assert_eq!(left, usize::from(counts), "{tiles} tiles, masked: {masked}, {written:?}");
     }
 }
 

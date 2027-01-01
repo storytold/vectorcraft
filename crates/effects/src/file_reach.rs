@@ -75,13 +75,14 @@ pub fn file_art_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// whose art can paint past the box that the file is placed by ([`file_art_box`]) is the art that the object
 /// draws, so the pieces of that art count where they are, and the box does not. At most `left` objects and
 /// anchors are made for that art. Type, and an object whose art does not fit, count everywhere in their
-/// [`file_art_box`].
-pub fn with_outlying_files_as_art(doc: &Document, mut left: usize) -> Cow<'_, Document> {
+/// [`file_art_box`]. Besides that box, a placed file counts in the boxes that `beside` gives for it, which get
+/// the effects on the file, and any other object is in the document as it was, for what it paints past the box.
+pub fn with_outlying_files_as_art<'a>(doc: &'a Document, mut left: usize, beside: &dyn Fn(&Node) -> Vec<Rect>) -> Cow<'a, Document> {
     let mut shown = Cow::Borrowed(doc);
     if doc.has_placed() {
         let symbols = doc.symbol_boxes();
         for (at, layer) in doc.layers.iter().enumerate() {
-            if let Some(layer) = files_as_art(&symbols, layer, 0, &mut left) {
+            if let Some(layer) = files_as_art(&symbols, layer, 0, &mut left, beside) {
                 shown.to_mut().layers[at] = Arc::new(layer);
             }
         }
@@ -107,7 +108,7 @@ pub fn letters_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// The box of the letters that show in `n`, in the coordinates of `n` ([`letters_box`]).
 fn letters_in(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    if !n.visible || n.is_template() || n.clips() {
+    if !n.visible || n.opacity <= 0.0 || n.is_template() || n.clips() {
         return None;
     }
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return letters_box(symbols, n) };
@@ -136,7 +137,7 @@ fn tile_file_art(symbols: &SymbolBoxes, art: &[Arc<Node>], left: &mut usize) -> 
     art.iter().fold(None, |bounds, n| {
         let painted = match n.children() {
             Some(children) if plain(n) => tile_file_art(symbols, children, left),
-            _ => files_as_art(symbols, n, 0, left).and_then(|art| art.visual_bounds_with(symbols)),
+            _ => files_as_art(symbols, n, 0, left, &|_| vec![]).and_then(|art| art.visual_bounds_with(symbols)),
         };
         union_opt(bounds, painted)
     })
@@ -144,7 +145,7 @@ fn tile_file_art(symbols: &SymbolBoxes, art: &[Arc<Node>], left: &mut usize) -> 
 
 /// `n`, inside `depth` objects whose art was made, as [`with_outlying_files_as_art`] has it. `None` when nothing
 /// in it changes.
-fn files_as_art(symbols: &SymbolBoxes, n: &Node, depth: usize, left: &mut usize) -> Option<Node> {
+fn files_as_art(symbols: &SymbolBoxes, n: &Node, depth: usize, left: &mut usize, beside: &dyn Fn(&Node) -> Vec<Rect>) -> Option<Node> {
     // A placed file clips by its box.
     if !n.visible || n.is_template() || n.is_clipping_path() {
         return None;
@@ -164,15 +165,15 @@ fn files_as_art(symbols: &SymbolBoxes, n: &Node, depth: usize, left: &mut usize)
         };
         return match art {
             // The instances in that art are not expanded yet.
-            Some(art) => Some(files_as_art(symbols, &art, depth + 1, left).unwrap_or(art)),
-            None => file_art_box(symbols, n).map(|room| filled(n, room)),
+            Some(art) => Some(files_as_art(symbols, &art, depth + 1, left, beside).unwrap_or(art)),
+            None => file_art_box(symbols, n).map(|room| in_its_room(n, room, beside)),
         };
     }
     let mut copy = None;
     let clip = n.clipping_path_index();
     for (at, child) in n.children()?.iter().enumerate() {
         if Some(at) != clip
-            && let Some(child) = files_as_art(symbols, child, depth, left)
+            && let Some(child) = files_as_art(symbols, child, depth, left, beside)
             && let Some(children) = copy.get_or_insert_with(|| n.clone()).children_mut()
         {
             children[at] = Arc::new(child);
@@ -223,10 +224,21 @@ fn symbol_art(symbols: &SymbolBoxes, n: &Node, name: &str, xf: Affine, left: &mu
     Some(live::expanded_group_with_children(n, vec![placed]))
 }
 
-/// `n` as a filled box of `room`, the room that it can paint in.
-fn filled(n: &Node, room: Rect) -> Node {
+/// `n`, whose art is not made, as [`with_outlying_files_as_art`] has it. `room` is its [`file_art_box`].
+fn in_its_room(n: &Node, room: Rect, beside: &dyn Fn(&Node) -> Vec<Rect>) -> Node {
+    let mut boxes = vec![room];
+    if !matches!(n.kind, NodeKind::PlacedDocument(_)) {
+        return Node::group(n.id, vec![Arc::new(filled(n, boxes)), Arc::new(n.clone())]);
+    }
+    boxes.extend(beside(n));
+    filled(n, boxes)
+}
+
+/// `n` as filled `boxes`, with its transparency, opacity mask and effects.
+fn filled(n: &Node, boxes: Vec<Rect>) -> Node {
     let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-    let mut group = live::expanded_group_with_children(n, vec![Node::path(n.id, shapes::rectangle(room), look)]);
+    let boxes = boxes.into_iter().map(|b| Node::path(n.id, shapes::rectangle(b), look.clone())).collect();
+    let mut group = live::expanded_group_with_children(n, boxes);
     group.take_effects_as_group(n);
     group
 }

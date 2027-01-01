@@ -17489,9 +17489,10 @@ Exports and printing also count the art that an effect in the file of a linked p
 such a document, Skip Blank Artboards looks at where the art is and not at the box, and the page of Ignore Artboards holds both.
 Both also count the letters in a linked placed document that reach past its box.
 Printing and the exports that write pattern tiles also draw copies of a tile whose placed files paint into the filled area or the
-next tile. They leave out the copies that only such art reaches from when those would take the fill past 250,000 tile
-positions. The canvas, image exports, Print as Bitmap and envelopes with Distort Pattern Fills leave out all the copies that only
-such art reaches from.
+next tile. They leave out the copies that only such art reaches from when the fill would need more than 250,000 tile
+positions with them. That count includes a few positions on each side of the filled area where no copy draws, so these copies can
+be left out when fewer than 250,000 copies would draw. The canvas, image exports, Print as Bitmap and envelopes with Distort
+Pattern Fills leave out all the copies that only such art reaches from.
 
 ## Expand
 

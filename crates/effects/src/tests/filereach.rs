@@ -80,7 +80,7 @@ fn room(d: &Document, n: &Node) -> (f64, Option<Rect>) {
 fn shown_as_art(d: &Document, n: &Node, left: usize) -> Option<Document> {
     let mut d = d.clone();
     d.layers = vec![Arc::new(n.clone())];
-    match with_outlying_files_as_art(&d, left) {
+    match with_outlying_files_as_art(&d, left, &|_| vec![]) {
         Cow::Borrowed(_) => None,
         Cow::Owned(shown) => Some(shown),
     }
@@ -222,9 +222,31 @@ fn sliced_symbol_art_over_the_anchor_budget_counts_in_its_room() {
     let (_, held) = room(&d, &instance);
     let rough = shown_as_art(&d, &instance, art_size(&sliced) - 1).unwrap();
     assert!(same(rough.layers[0].visual_bounds_with(&rough.symbol_boxes()), held));
-    assert_eq!(rough.layers[0].count(), 2, "the group and its filled box");
+    assert_eq!(rough.layers[0].count(), 4, "a group of the instance and the group with its filled box");
     let exact = shown_as_art(&d, &instance, MAX_LOOKED_AT).unwrap();
     assert!(exact.layers[0].count() > rough.layers[0].count());
+}
+
+/// Where there is no room to make the art of a placed file, the file counts in the boxes that the caller gives for
+/// it too, with the effects on the file. Any other object stays as it was beside its box.
+#[test]
+fn objects_whose_art_is_not_made_count_for_what_they_paint_past_its_box() {
+    let p = placed("reach-beside", PAGE, Affine::IDENTITY);
+    let letters = super::typereach::wedge(Point::new(40.0, 100.0), true);
+    let mut d = mounted(&p, (Document::new(200.0, 200.0), (*letters).clone(), PAGE));
+    let mut file = node(&p);
+    file.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
+    let repeat = Node::new(NodeId(702), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(node(&p))], 0.0, 0.0)));
+    d.layers = vec![Arc::new(file.clone()), Arc::new(repeat.clone())];
+    let boxes = d.symbol_boxes();
+    let shown = with_outlying_files_as_art(&d, 0, &|n| letters_box(&boxes, n).into_iter().collect());
+    let [of_file, of_repeat] = &shown.layers[..] else { panic!("expected two objects") };
+    let painted: Vec<_> = of_file.children().unwrap().iter().map(|c| c.geometric_bounds()).collect();
+    assert_eq!(painted, [file_art_box(&boxes, &file), letters_box(&boxes, &file)]);
+    assert!(past_box(painted[1], painted[0]) > 0.0, "the letters reach past the box of the art: {painted:?}");
+    assert_eq!(of_file.appearance.effects, file.appearance.effects);
+    let [_, kept] = &of_repeat.children().unwrap()[..] else { panic!("expected the filled box and the Repeat") };
+    assert_eq!(**kept, repeat);
 }
 
 /// Print looks at the art in place of a file with the transparency and effects of the file. Files that it leaves
@@ -319,12 +341,14 @@ fn letters_in_a_placed_file_count_where_it_places_them() {
         |letters: &Arc<Node>, clip: bool| Node::new(NodeId(730), NodeKind::Group { children: vec![Arc::new(square(40.0)), letters.clone()], clip });
     let mut hidden = group(&letters, false);
     hidden.visible = false;
+    let clear = Node { opacity: 0.0, ..group(&letters, false) };
     let mut tilted = (*letters).clone();
     let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
     tilted.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
     let cases = [
         ("a group", group(&letters, false), want),
         ("hidden art", hidden, None),
+        ("art at 0% opacity", clear, None),
         ("a clip group", group(&letters, true), None),
         ("type in perspective", group(&Arc::new(tilted), false), None),
     ];

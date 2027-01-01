@@ -2226,9 +2226,10 @@ fn repeater_symbols(d: &Document, layers: WrittenLayers) -> RepeaterSymbols {
 /// left out. `clear`: also those at 0% opacity ([`undrawn`]), those of strokes that draw nothing, those among
 /// the original shapes of a Shaper group, those in a Repeater that makes no copies, those among the sources of a
 /// Template Repeater that no area draws, those only in pattern tiles nested too deep to draw
-/// ([`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]), and placements with an empty frame. `masks`: also those in
-/// enabled opacity masks, including a clipped Repeater's boundary and the parts a clipping path paints.
-/// `tiles`: also those in the tiles of the patterns that the art paints with. `brushes` reads the brushes.
+/// ([`vectorcraft_doc::pattern::MAX_TILE_DEPTH`]), and placements with an empty frame. A place in such a tile
+/// counts for the level only of a file without any other place. `masks`: also those in enabled opacity masks,
+/// including a clipped Repeater's boundary and the parts a clipping path paints. `tiles`: also those in the
+/// tiles of the patterns that the art paints with. `brushes` reads the brushes.
 fn shown_files<'a>(
     d: &Document,
     layers: impl IntoIterator<Item = &'a Arc<Node>>,
@@ -2284,45 +2285,54 @@ fn shown_files<'a>(
             at
         }
 
-        /// The places in `parts` that the layers show, each after those it shows.
-        fn order(&self) -> Vec<usize> {
-            let (mut order, mut seen) = (vec![], HashSet::from([0]));
-            // The parts from the layers to the one being looked at, with how many of those it shows are done.
-            let mut around = vec![(0, 0)];
-            while let Some((at, done)) = around.last_mut() {
-                let at = *at;
-                if let Some(&(shown, _)) = self.parts.get(at).and_then(|part| part.shows.get(*done)) {
-                    *done += 1;
-                    if seen.insert(shown) {
-                        around.push((shown, 0));
+        /// The places in `parts`, each after those it shows other than tiles. With `tiles` it is after the tiles
+        /// too, unless the art in one of them shows it again.
+        fn order(&self, tiles: bool) -> Vec<usize> {
+            let (mut order, mut seen) = (vec![], HashSet::new());
+            for first in 0..self.parts.len() {
+                if !seen.insert(first) {
+                    continue;
+                }
+                // The parts from that one to the one being looked at, with how many of those it shows are done.
+                let mut around = vec![(first, 0)];
+                while let Some((at, done)) = around.last_mut() {
+                    let at = *at;
+                    if let Some(&(shown, _)) = self.parts.get(at).and_then(|part| part.shows.get(*done)) {
+                        *done += 1;
+                        if (tiles || !self.parts[shown].tile) && seen.insert(shown) {
+                            around.push((shown, 0));
+                        }
+                    } else {
+                        order.push(at);
+                        around.pop();
                     }
-                } else {
-                    order.push(at);
-                    around.pop();
                 }
             }
             order
         }
 
-        /// Whether each of `parts` is somewhere in no more tiles, one inside another, than an export draws.
-        fn in_drawn_tiles(&self) -> Vec<bool> {
-            let mut drawn = vec![false; self.parts.len()];
+        /// How deep the root of each of `parts` starts at its deepest place in no more than `tiles` tiles, one
+        /// inside another, or in any number of them. `None` for a part without such a place.
+        fn starts(&self, tiles: Option<u32>) -> Vec<Option<usize>> {
+            let order = self.order(tiles.is_none());
+            let nowhere: Vec<Option<usize>> = vec![None; self.parts.len()];
+            let (mut deepest, mut starts) = (nowhere.clone(), nowhere.clone());
+            starts[0] = Some(0);
             // The parts in so many tiles, those in fewer first.
-            let mut left = vec![0];
-            for _ in 0..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
-                let mut deeper = vec![];
-                while let Some(at) = left.pop() {
-                    if std::mem::replace(&mut drawn[at], true) {
-                        continue;
-                    }
-                    for &(shown, _) in &self.parts[at].shows {
-                        let parts = if self.parts[shown].tile { &mut deeper } else { &mut left };
-                        parts.push(shown);
+            for _ in 0..=tiles.unwrap_or(0) {
+                let mut deeper = nowhere.clone();
+                // Each part is worked out before those it shows.
+                for &at in order.iter().rev() {
+                    let Some(start) = starts[at] else { continue };
+                    deepest[at] = deepest[at].max(Some(start));
+                    for &(shown, below) in &self.parts[at].shows {
+                        let places = if tiles.is_some() && self.parts[shown].tile { &mut deeper } else { &mut starts };
+                        places[shown] = places[shown].max(Some(start + below));
                     }
                 }
-                left = deeper;
+                starts = deeper;
             }
-            drawn
+            deepest
         }
 
         fn shows(&mut self, part: usize, shown: usize, below: usize) {
@@ -2529,17 +2539,10 @@ fn shown_files<'a>(
             None => files.parts[at].file = None,
         }
     }
-    let order = files.order();
-    // How deep the root of each part starts, worked out before those it shows.
-    let mut starts = vec![0; files.parts.len()];
-    for &at in order.iter().rev() {
-        for &(shown, below) in &files.parts[at].shows {
-            starts[shown] = starts[shown].max(starts[at] + below);
-        }
-    }
-    let drawn = files.in_drawn_tiles();
-    let counted = order.iter().filter(|&&at| clear || drawn[at]);
-    counted.filter_map(|&at| Some((files.parts[at].file.clone()?, starts[at] + 1))).collect()
+    let drawn = files.starts(Some(vectorcraft_doc::pattern::MAX_TILE_DEPTH));
+    let any = clear.then(|| files.starts(None));
+    let start = |at: usize| drawn[at].or_else(|| any.as_ref().and_then(|any| any[at]));
+    files.order(true).into_iter().filter_map(|at| Some((files.parts[at].file.clone()?, start(at)? + 1))).collect()
 }
 
 /// What [`PlacedFiles::bake`] bakes of the files it gets.
@@ -2595,7 +2598,8 @@ impl FileBake {
 struct PlacedFiles {
     /// [`FileBake::effects`].
     effects: bool,
-    /// The files that draw and are not baked yet, as [`shown_files`] gives them.
+    /// The files that draw and are not baked yet, in the order of [`shown_files`], each with the level of its
+    /// deepest place outside of the masks and tiles that the export leaves out.
     drawn: Vec<(String, usize)>,
     /// The files only at 0% opacity, in opacity masks or pattern tiles that the export leaves out, among the
     /// original shapes of a Shaper group, in a Repeater that makes no copies, or among the sources that a
@@ -2634,9 +2638,18 @@ impl PlacedFiles {
                     keys.extend(shown.into_iter().map(|(key, _)| key));
                 }
             }
-            // A file has one baked art for all its places, so the levels are those of all of them.
             let written = by_layer.iter().copied().reduce(WrittenLayers::and_what);
-            (drawn, others) = shown_files(d, &d.layers, written, true, true, true, &brushes).into_iter().partition(|(key, _)| keys.contains(key));
+            let mut files = shown_files(d, &d.layers, written, true, true, true, &brushes);
+            // A file has one baked art for all its places, so its level is that of the deepest one. Those in masks and
+            // tiles that the export leaves out do not count. It writes objects at 0% opacity, so those do.
+            let (in_masks, in_tiles) = written.map_or((masks, masks), |written| (masks && written.masks, written.tiles));
+            if !(in_masks && in_tiles) {
+                let levels: HashMap<String, usize> = shown_files(d, &d.layers, written, true, in_masks, in_tiles, &brushes).into_iter().collect();
+                for (key, level) in &mut files {
+                    *level = levels.get(key.as_str()).copied().unwrap_or(*level);
+                }
+            }
+            (drawn, others) = files.into_iter().partition(|(key, _)| keys.contains(key));
         }
         Self { effects, drawn, others, nodes: (0, 0), too_many: vectorcraft_doc::live::max_generated(), gave_back: false }
     }

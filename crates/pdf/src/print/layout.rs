@@ -82,7 +82,7 @@ pub struct TileGrid {
 
 /// Most objects and anchors made to measure the brush art of one job, and most made for the art that placed
 /// files paint past their boxes ([`measured_document`]). The objects past it are measured with the room for
-/// that art.
+/// that art. As many more are made to measure the brush art of the files among them.
 const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
 
 /// The warning for a page sized to its art, with Ignore Artboards, that holds brush art whose live effects can't
@@ -103,6 +103,9 @@ struct Measure<'a> {
     /// The brush art measured, by the object's address: each object is measured once for all the
     /// artboards.
     measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+    /// The box of the brush art in a placed file, in the coordinates of the file, by its key
+    /// ([`Self::file_brush_art`]).
+    in_files: RefCell<HashMap<String, Option<Rect>>>,
     /// How far live effects in brush art paint, by the object's address and the place of the fill or stroke that
     /// it is measured with alone (`None`: with all of them).
     reaches: RefCell<HashMap<(*const Node, Option<usize>), f64>>,
@@ -120,6 +123,7 @@ impl<'a> Measure<'a> {
             brush_effects: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
+            in_files: Default::default(),
             reaches: Default::default(),
             has_placed: doc.has_placed(),
         }
@@ -131,14 +135,31 @@ impl<'a> Measure<'a> {
         if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
             return *art;
         }
+        let art = self.measured_brush_art(n);
+        self.measured.borrow_mut().insert(n, art);
+        art
+    }
+
+    /// [`Self::brush_art`], measured each time, so `n` can be an object that the document does not hold.
+    fn measured_brush_art(&self, n: &Node) -> Option<Option<Rect>> {
         let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
         let mut left = most;
         let mut brush =
             |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
         let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
         self.left.set(self.left.get().saturating_sub(most - left));
-        self.measured.borrow_mut().insert(n, art);
         art
+    }
+
+    /// The box of the brush art in `n`, a placed file that the document has mounted, without the effects on `n`.
+    /// The art of a file is measured once for all its places. `None` without brush art and where it can't be
+    /// measured.
+    fn file_brush_art(&self, n: &Node) -> Option<Rect> {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return None };
+        let xf = p.art_xf(self.doc.mounted_placement(p)?.frame)?;
+        let in_file = || self.doc.placed_art_of(&p.key).and_then(|art| self.measured_brush_art(&art).flatten());
+        let art = *self.in_files.borrow_mut().entry(p.key.clone()).or_insert_with(in_file);
+        art.map(|b| xf.transform_rect_bbox(b))
     }
 
     /// The box of the brush art of `n` when `n` shows a placed file, itself, in an object in it or through a
@@ -235,9 +256,12 @@ fn has_own_effects_but(n: &Node, skipped: &dyn Fn(&Effect) -> bool) -> bool {
 }
 
 /// `doc` for finding the art in a region. A placed file whose art can paint past the box that it is placed by
-/// counts where that art is, and not in the box.
+/// counts where that art is, and not in the box. A file whose art is too large to make counts in the box of its
+/// art, and in the boxes of its letters and its brush art, which can reach past that one.
 fn measured_document(doc: &Document) -> Cow<'_, Document> {
-    vectorcraft_effects::with_outlying_files_as_art(doc, MAX_BRUSH_ART)
+    let measure = Measure::new(doc);
+    let beside = |n: &Node| -> Vec<Rect> { [measure.glyphs(n), measure.file_brush_art(n)].into_iter().flatten().collect() };
+    vectorcraft_effects::with_outlying_files_as_art(doc, MAX_BRUSH_ART, &beside)
 }
 
 /// Is there art that prints in `r`, the art brushes draw included?
