@@ -9,7 +9,8 @@
 //! The ≡ menu at the top saves the fields as a metadata template (`file.info.saveTemplate`), imports
 //! one (`file.info.applyTemplate`, after a choice of how to merge it into the fields), lists the
 //! templates of the metadata templates folder and shows that folder. Before merging a template,
-//! the dialog refreshes unedited fields from its document when that document is active.
+//! the dialog refreshes unedited fields from its document when that document is active. It also
+//! adds the keyword being typed to the keywords, which counts as an edit of them.
 //! The dialog files requests for listing, saving, merging and showing the folder for [`pump`] to run.
 
 use std::path::PathBuf;
@@ -255,7 +256,8 @@ pub(crate) struct FileInfoDialog {
     /// OK files its answer for the app instead of closing ([`HoldsOk::held_ok`]).
     hold: bool,
     value: Info,
-    /// The document's fields as the dialog last read them, excluding fields set through automation.
+    /// The document's fields as the dialog last read them. It leaves out the fields that count as edited whatever their
+    /// value is: those set through automation, and those already edited when a template was imported.
     opened: Info,
     /// The keyword being typed that automation set; OK keeps it with the chips.
     keyword: String,
@@ -652,14 +654,17 @@ fn download_template(app: &mut VectorcraftApp, fields: Info) -> Result<(), Strin
 }
 
 /// Merges the template into the draft using the requested mode. Unedited fields follow the active source document.
-/// Edited fields stay marked as edits, also when the document has the same value by now.
+/// The keyword being typed joins the keywords and counts as an edit of them. Edited fields stay marked as edits, also
+/// when the document has the same value by now.
 fn import(app: &mut VectorcraftApp, d: &mut FileInfoDialog, source: Info, mode: &str) -> Result<(), String> {
     let (mut opened, mut fields) = (d.opened.clone(), d.value.clone());
     if app.session.active().is_some_and(|st| (st.uid, st.reverts) == d.document) {
         let edited = d.edited(d.value.clone());
+        // OK would file the keyword being typed as well, so it marks the keywords as edited.
+        let filed = d.edited(d.filed_fields());
         opened = document_fields(app)?;
         fields = opened.clone();
-        opened.retain(|key, _| !edited.contains_key(key));
+        opened.retain(|key, _| !edited.contains_key(key) && !filed.contains_key(key));
         fields.extend(edited);
     }
     let mut p = Value::Object(source);
@@ -1003,6 +1008,39 @@ mod tests {
             assert!(press_ok(&mut app), "typed {typed}");
             let metadata = &app.session.active().unwrap().doc.metadata;
             assert_eq!(metadata.author, "Ada", "typed {typed}");
+        }
+    }
+
+    /// A template import counts the keyword being typed as an edit of the keywords, also when the document has it at the
+    /// import. It joins the keywords the document has then, and OK writes them although the document's keywords changed
+    /// again. With no keyword typed, OK leaves the document's keywords as they are.
+    #[test]
+    fn a_template_import_keeps_a_typed_keyword_that_the_document_has() {
+        for (typed, written) in [("print", json!(["poster", "print", "blue"])), ("", json!(["draft"]))] {
+            let dir = vectorcraft_testkit::TempDir::new("ui-file-info-template-keyword");
+            let mut app = windowed();
+            app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            // A template holds the document's fields: this one is saved before there are keywords.
+            app.run("file.info.saveTemplate", json!({"name": "Studio", "fields": {"rating": 3}})).unwrap();
+            app.run("file.info", json!({"keywords": ["poster"]})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            set(&app, PENDING, json!(typed)).unwrap();
+            app.run("file.info", json!({"keywords": ["poster", "print", "blue"]})).unwrap();
+            with_dialog(&app, |d| {
+                super::wait_for_template(&mut d.import, "Studio".into());
+                super::ask_import(&mut d.templates, &d.import, "keep");
+            })
+            .unwrap();
+            let ctx = app.ui_ctx.clone().unwrap_or_default();
+            super::pump(&mut app, &ctx);
+            let imported = with_dialog(&app, |d| (d.value["keywords"].clone(), d.keyword.clone())).unwrap();
+            assert_eq!(imported, (json!(["poster", "print", "blue"]), String::new()), "typed {typed:?}");
+
+            app.run("file.info", json!({"keywords": ["draft"]})).unwrap();
+            assert!(press_ok(&mut app), "typed {typed:?}");
+            let metadata = &app.session.active().unwrap().doc.metadata;
+            assert_eq!((json!(metadata.keywords), metadata.rating), (written, 3), "typed {typed:?}");
         }
     }
 
