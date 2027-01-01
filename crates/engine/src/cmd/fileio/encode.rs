@@ -356,7 +356,7 @@ struct RasterOptions {
 }
 
 /// `ppi` with its scale kept within 0.01–64 pixels per point.
-pub(super) fn clamped_ppi(ppi: f64) -> f64 {
+fn clamped_ppi(ppi: f64) -> f64 {
     (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 
@@ -2053,8 +2053,53 @@ const WEBP_SIDE: f64 = 16383.0;
 /// Fewest pixels a side the JPEG XL encoder writes.
 const JXL_MIN_SIDE: u32 = 2;
 
+/// The renderer's name of the raster format `f`.
+fn raster_format(f: &Format) -> RasterFormat {
+    match f.id {
+        "png" => RasterFormat::Png,
+        "jpg" => RasterFormat::Jpeg,
+        "jxl" => RasterFormat::Jxl,
+        "gif" => RasterFormat::Gif,
+        "png8" => RasterFormat::Png8,
+        "tiff" => RasterFormat::Tiff,
+        "bmp" => RasterFormat::Bmp,
+        "tga" => RasterFormat::Tga,
+        "psd" => RasterFormat::Psd,
+        _ => RasterFormat::WebP,
+    }
+}
+
+/// The pixels of the file that shows `region` in the raster format `f` with `settings`, which get the
+/// resolution that makes the file `size` when the export gives a width or a height. That scale comes
+/// first, as it was asked for. An error when the format, or this computer beside `held` bytes of other
+/// files of the export, can't write an image of that size.
+fn fitted_pixels(
+    f: &Format,
+    region: Rect,
+    size: Option<ScreenSize>,
+    settings: &mut RasterExportOptions,
+    held: u64,
+) -> Result<(Option<f64>, (u32, u32))> {
+    let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
+    if let Some(scale) = requested_scale {
+        settings.ppi = clamped_ppi(72.0 * scale);
+    }
+    let scale = settings.scale();
+    check_format_size(f, region.width() * scale, region.height() * scale)?;
+    let (width, height) = settings.pixel_size(region, raster_format(f), held).map_err(|e| bad(C, e))?;
+    check_jxl_size(f, width, height)?;
+    Ok((requested_scale, (width, height)))
+}
+
+/// Refuses an export of `region` of `doc` in the raster format `f` with the params `p` whose image has a
+/// size that [`encode_all`] refuses, without drawing it.
+pub(super) fn check_raster_file(doc: &Document, f: &Format, region: Rect, p: &Value) -> Result<()> {
+    let o: RasterOptions = options(f, p)?;
+    fitted_pixels(f, region, o.pixel_size()?, &mut o.settings(None, doc.raster_ppi())?, 0).map(drop)
+}
+
 /// Refuse a JPEG XL export of `width` × `height` pixels its encoder can't write.
-pub(super) fn check_jxl_size(f: &Format, width: u32, height: u32) -> Result<()> {
+fn check_jxl_size(f: &Format, width: u32, height: u32) -> Result<()> {
     if f.id == "jxl" && width.min(height) < JXL_MIN_SIDE {
         return Err(bad(
             C,
@@ -2485,18 +2530,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 3]);
             let mut settings = o.settings(page, doc.raster_ppi())?;
             let size = o.pixel_size()?;
-            let format = match f.id {
-                "png" => RasterFormat::Png,
-                "jpg" => RasterFormat::Jpeg,
-                "jxl" => RasterFormat::Jxl,
-                "gif" => RasterFormat::Gif,
-                "png8" => RasterFormat::Png8,
-                "tiff" => RasterFormat::Tiff,
-                "bmp" => RasterFormat::Bmp,
-                "tga" => RasterFormat::Tga,
-                "psd" => RasterFormat::Psd,
-                _ => RasterFormat::WebP,
-            };
+            let format = raster_format(f);
             if format == RasterFormat::WebP
                 && let Some(q) = o.quality()?.filter(|q| *q > 100)
             {
@@ -2546,14 +2580,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             for b in chosen {
                 let region = doc.artboards.get(b).ok_or_else(|| bad(C, format!("no artboard {}", b + 1)))?.rect;
                 // `width` or `height`: each file gets the scale that makes its region that size.
-                let requested_scale = size.map(|size| size.scale_for(C, region)).transpose()?;
-                if let Some(scale) = requested_scale {
-                    settings.ppi = clamped_ppi(72.0 * scale);
-                }
-                let scale = settings.scale();
-                check_format_size(f, region.width() * scale, region.height() * scale)?;
-                let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
-                check_jxl_size(f, width, height)?;
+                let (requested_scale, (width, height)) = fitted_pixels(f, region, size, &mut settings, held)?;
                 // Only grayscale TIFFs are checked against `held`: a byte a pixel.
                 held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));

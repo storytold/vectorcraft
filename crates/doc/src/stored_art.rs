@@ -1007,13 +1007,17 @@ impl Document {
         clips
     }
 
-    /// Whether each root of stored art, in the order of the layers and then of the art of symbols,
-    /// graph designs and patterns and of [`Document::mounted_art`], may be drawn in a knockout group.
-    /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
-    /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
+    /// Whether each root of the document's art, in the order of [`Document::art_roots`], may be drawn
+    /// in a knockout group. Instances of one symbol can be inside and outside such a group, so a
+    /// symbol's art may be, and so may a graph design's and mounted art. A pattern's tile is a picture
+    /// of its own, and so is the original of the pattern that is being edited.
     pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
         let on_page = self.layers_in_knockout_page();
-        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root, &on_page)).collect()
+        let mut may_be: Vec<bool> = self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root, &on_page)).collect();
+        let original = self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()).flat_map(|p| &p.art).count();
+        let mounted = may_be.len() - self.mounted_art.len();
+        may_be.splice(mounted..mounted, std::iter::repeat_n(false, original));
+        may_be
     }
 
     /// `on_page` tells whether a layer is in a knockout page ([`Self::layers_in_knockout_page`]).

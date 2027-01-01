@@ -336,6 +336,34 @@ fn a_jpeg_xl_row_too_small_to_write_leaves_no_files() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A raster file with a side past the limit of every format, or of its own, is refused before the folder is made and
+/// before an earlier row or artboard is written. Rows that fit are all written.
+#[test]
+fn a_raster_row_too_large_to_write_leaves_no_files() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 10, "height": 2})).unwrap();
+    s.execute("artboard.new", &json!({"x": 20, "y": 0, "width": 1000, "height": 2})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("screens-too-large");
+    let folder = dir.join("out");
+    let mut run = |rows: Value| s.execute("document.exportForScreens", &json!({"folder": folder.to_string_lossy(), "formats": rows}));
+    let limited = "raster exports are limited";
+    for (row, text) in [
+        (json!({"format": "png", "scale": 40}), limited),
+        (json!({"format": "jpg", "ppi": 10000}), limited),
+        (json!({"format": "tiff", "scale": 33}), limited),
+        (json!({"format": "webp", "scale": 20}), "too large for WebP"),
+        (json!({"format": "psd", "scale": 31}), "too large for PSD"),
+    ] {
+        for rows in [json!([{"format": "png"}, row]), json!([row])] {
+            let e = run(rows.clone()).unwrap_err().to_string();
+            assert!(e.contains(text) && e.contains("document.exportForScreens"), "{rows}: {e}");
+            assert!(!folder.exists(), "{rows}: {e}");
+        }
+    }
+    let rows = json!([{"format": "png"}, {"format": "webp", "scale": 2}, {"format": "psd", "ppi": 144}]);
+    assert_eq!(run(rows).unwrap()["files"].as_array().unwrap().len(), 6);
+}
+
 /// A prepared export uses the trimming preference captured before encoding.
 #[test]
 fn a_prepared_export_keeps_its_stroke_trimming_setting() {

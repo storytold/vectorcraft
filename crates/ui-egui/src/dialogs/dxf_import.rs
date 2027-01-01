@@ -2133,6 +2133,42 @@ pub(super) mod tests {
         (dir, plan)
     }
 
+    /// A drawing that another program replaces while it is converted is converted again when it is asked for again, and
+    /// opens as it is now. When the new file can't be read, the drawing from before opens, and the file counts as changed.
+    #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+    #[test]
+    fn a_drawing_replaced_while_it_is_converted_opens_as_it_is_now() {
+        vectorcraft_engine::dwg::allow_in_process();
+        let wider = String::from_utf8(drawing()).unwrap().replace("\n100\n", "\n200\n");
+        let wider = craft_dwg::dxf_to_dwg_as(wider.as_bytes(), "AC1018").unwrap();
+        let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
+        for (readable, width) in [(true, 200.0), (false, 100.0)] {
+            let (_dir, plan) = dwg_file("dxf-import-dwg-replaced");
+            crate::opening::tests::with_threads(|| {
+                let mut app = host::app();
+                app.services.read = Some(Box::new(read));
+                io::open_file(&mut app, &plan, true).unwrap();
+                std::fs::write(&plan, &wider).unwrap();
+                // The two files can have the same size. Their times differ also where a file keeps whole seconds.
+                crate::tests_folder::settle(&plan);
+                if !readable {
+                    app.services.read = Some(Box::new(|_: &str| Err("the file is in use".into())));
+                }
+                let asked = io::open_file(&mut app, &plan, true);
+                assert_eq!(asked.err().is_some_and(|e| e.contains("the file is in use")), !readable);
+                assert_eq!(app.opening.converting.len(), 1, "one conversion goes on");
+                finish_conversions(&mut app);
+                host::confirm(&mut app, KIND).unwrap();
+                let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
+                assert!((w - width * Unit::Millimeters.points()).abs() < 1e-6, "the new file can be read: {readable}, {w}");
+                // The open document comes to the front when the file is still the one it was made from.
+                app.services.read = Some(Box::new(read));
+                io::open_file(&mut app, &plan, true).unwrap();
+                assert_eq!(app.opening.converting.len(), usize::from(!readable));
+            });
+        }
+    }
+
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
     #[test]
     fn a_background_dwg_conversion_trims_the_dialog_buffer() {

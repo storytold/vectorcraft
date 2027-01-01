@@ -21,7 +21,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
 use super::super::{EngineError, NodeId, Result, Session, bad, str_param, switch_or};
-use super::encode::{HELD_BYTES, add_note, check_jxl_size, clamped_ppi, draws_without_images, full_art_bounds, single_artboard};
+use super::encode::{HELD_BYTES, add_note, check_raster_file, draws_without_images, full_art_bounds, single_artboard};
 use super::export::{CropKind, OutputCrops, crop_by, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
@@ -1964,15 +1964,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     }
     for row in rows.iter().filter(|row| row.format.raster) {
         for item in items.iter().filter(|item| !item.is_empty_in(row)) {
-            row.options_for(item.region, item.artboard)?;
             // The writer checks each file's size too, but only once earlier files are written.
-            let scale = match row.size {
-                ScreenSize::Ppi(ppi) => clamped_ppi(ppi) / 72.0,
-                size => size.scale_for(C, item.region)?,
-            };
-            if let Ok((width, height)) = vectorcraft_render::raster_size(item.region, scale) {
-                check_jxl_size(row.format, width, height)?;
-            }
+            let (art, region) = item.for_row(row);
+            let options = row.options_for(region, item.artboard)?;
+            check_raster_file(art, row.format, region, &options).map_err(|e| crate::cmd::assets::of_cmd(C, e))?;
         }
     }
     // Before the folder is made or any row is written, with the artboards each file holds.

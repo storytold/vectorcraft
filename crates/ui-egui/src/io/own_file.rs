@@ -335,7 +335,8 @@ pub(super) fn before_write_at_once(app: &mut VectorcraftApp, uid: u64, path: &st
 
 /// Whether the engine command `id` can write the document's own file.
 fn may_write_own_file(id: &str) -> bool {
-    SaveMode::of(id).is_some() || id.starts_with("document.export") || matches!(id, "file.print" | "command.batch" | "action.batch" | "script.run")
+    let exports = id.starts_with("document.export") || matches!(id, "css.export" | "cut.export" | "assets.export3D");
+    exports || SaveMode::of(id).is_some() || matches!(id, "file.print" | "command.batch" | "action.batch" | "script.run")
 }
 
 /// Waits for the writes of the active document's own file in the background, before the engine command

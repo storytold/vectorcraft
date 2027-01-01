@@ -181,7 +181,7 @@ fn a_save_refreshes_placed_documents_whose_opener_may_read_the_file() {
         assert_ne!(updated, before, "the opener may read every file");
 
         std::fs::remove_file(&badge).unwrap();
-        assert!(crate::cmd::links::refresh_placed(&mut s, source, &badge).is_empty());
+        assert!(crate::cmd::links::refresh_placed(&mut s, source, std::slice::from_ref(&badge)).is_empty());
         assert_eq!(placed_key(&s, parent, id), updated, "a missing file keeps what it showed");
     }
 }

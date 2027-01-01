@@ -441,6 +441,76 @@ fn a_file_asked_for_again_while_it_is_read_opens_once() {
     assert_eq!(app.session.documents().len(), 1);
 }
 
+/// An app that reads files from the disk.
+fn reading_app() -> VectorcraftApp {
+    let read = |p: &str| std::fs::read(p).map_err(|e| e.to_string());
+    VectorcraftApp::new(Session::new(), Services { read: Some(Box::new(read)), ..Services::default() })
+}
+
+/// A file asked for with parameters for its importer while it is being read without them opens as another document, as
+/// it does once the first one is open. Parameters without a value ask for the same document.
+#[test]
+fn a_file_asked_for_with_importer_params_while_it_is_read_opens_beside_it() {
+    use vectorcraft_plugins::wat::{self as tpl, Given};
+    let art = |x: i64| {
+        let anchors = json!([{"p": [x, 20]}, {"p": [110, 20]}, {"p": [110, 70]}]);
+        json!({"objects": [{"type": "path", "path": {"subpaths": [{"closed": true, "anchors": anchors}]}}]}).to_string()
+    };
+    let (_dir, file) = importer_file("params-meanwhile");
+    let mut app = reading_app();
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = tpl::importer("test.opening.meanwhile", r#"["tob"]"#, params);
+    install_importer(&mut app, &tpl::when_given_else(&manifest, Given::Params, r#""density":7"#, &art(60), &art(10)));
+
+    assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+    assert_eq!(app.run("file.open", json!({"path": file, "params": {}})).unwrap(), Value::Null);
+    assert_eq!(app.opening.pending.len(), 1, "the file is read once for the same document");
+    app.run("file.open", json!({"path": file, "params": {"density": 7}})).unwrap();
+    open_ready(&mut app);
+    let width = |st: &vectorcraft_engine::DocState| st.doc.layers.iter().find_map(|layer| layer.geometric_bounds()).map(|b| b.width());
+    let mut opened: Vec<_> = app.session.documents().iter().filter_map(width).collect();
+    opened.sort_by(f64::total_cmp);
+    assert_eq!(opened, [50.0, 100.0]);
+    app.run("plugin.remove", json!({"id": "test.opening.meanwhile"})).unwrap();
+}
+
+/// A file that another program replaces while it is being read opens once, as it is when it is asked for again, also by
+/// another path to it. When the new file can't be read, or the file is gone, the document from before opens.
+#[test]
+fn a_file_replaced_while_it_is_read_opens_as_it_is_now() {
+    const BEFORE: &str = "The poster from before";
+    const NEW: &str = "The new poster";
+    let rows = [("replaced", "", NEW), ("replaced", "sub/../", NEW), ("replaced and in use", "", BEFORE), ("removed", "", BEFORE)];
+    for (change, way, title) in rows {
+        let dir = crate::tests_folder::Folder::new("ui-opening-replaced-meanwhile");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let file = dir.file("Poster.vectorcraft", &bytes(BEFORE));
+        let again = dir.join(format!("{way}Poster.vectorcraft")).to_string_lossy().into_owned();
+        let mut app = reading_app();
+        assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap()["background"], true);
+        match change {
+            "removed" => std::fs::remove_file(&file).unwrap(),
+            _ => std::fs::write(&file, bytes(NEW)).unwrap(),
+        }
+        if change == "replaced and in use" {
+            app.services.read = Some(Box::new(|_: &str| Err("the file is in use".into())));
+        }
+        let asked = crate::io::open_file(&mut app, &again, true);
+        match change {
+            "replaced" => assert_eq!(asked.unwrap()["background"], true),
+            "removed" => assert_eq!(asked.unwrap(), Value::Null),
+            _ => assert!(asked.as_ref().is_err_and(|e| e.contains("the file is in use")), "{asked:?}"),
+        }
+        assert_eq!(app.opening.pending.len(), 1, "{change}: the file is read once");
+        if change == "replaced" {
+            assert_eq!(crate::io::open_file(&mut app, &file, true).unwrap(), Value::Null, "the new file is being read");
+        }
+        open_ready(&mut app);
+        let opened: Vec<_> = app.session.documents().iter().map(|st| (st.doc.title.clone(), st.path.clone())).collect();
+        assert_eq!(opened, [(title.to_string(), Some(again))], "{change}");
+    }
+}
+
 /// A document saved to a file while that file is read to open: the read one does not open as a second document of the
 /// file, and the saved one comes to the front.
 #[test]

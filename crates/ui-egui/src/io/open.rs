@@ -1278,9 +1278,20 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref(), p)? {
         return Ok(r);
     }
-    if being_read(app, path, canonical.as_deref()) {
-        return Ok(Value::Null);
+    let mut outdated = crate::opening::Outdated::default();
+    // A request with import options can open another document than the one being read.
+    if !fileio::gives_import_options(p) && being_read(app, path, canonical.as_deref()) {
+        // A file that was replaced since it was read is read again.
+        let Some(taken) = crate::opening::take_outdated(app, path, canonical.as_deref()) else { return Ok(Value::Null) };
+        outdated = taken;
     }
+    let r = read_to_open(app, path, background, p);
+    outdated.end(app, r.is_ok());
+    r
+}
+
+/// Reads and opens the file at `path`, which no tab shows, for [`open_file_with`].
+fn read_to_open(app: &mut VectorcraftApp, path: &str, background: bool, p: &Value) -> Result<Value, String> {
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
     if dialogs::shortcut_import::is_kys(path) {
         dialogs::shortcut_import::command(app, &json!({ "path": path }))?;

@@ -1641,7 +1641,10 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
         engine("document.exportPdf", path.clone()),
         engine("file.exportAs", path.clone()),
         engine("document.exportForWeb", path.clone()),
-        engine("file.saveForWeb", path),
+        engine("file.saveForWeb", path.clone()),
+        engine("cut.export", path),
+        engine("css.export", json!({"path": own, "scope": "all"})),
+        engine("css.exportFile", json!({"path": own, "scope": "all"})),
     ];
     for background in [false, true] {
         app.session.prefs.background_save = background;
@@ -1833,7 +1836,7 @@ fn writes_through_a_hard_link_keep_another_programs_file_in_its_place() {
 
 /// Exports whose files are encoded before the host's writer runs leave the file that another program puts in the
 /// place of a hard link to the document's file while that writer runs. The link can also have a name that the
-/// export gives an artboard's file or a page's image. A person's export replaces the file.
+/// export gives an artboard's file or an image of a page or a style sheet. A person's export replaces the file.
 #[test]
 fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     const OTHER: &str = "another program's version";
@@ -1863,6 +1866,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("artboard.new", json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("shape.star", json!({"cx": 60, "cy": 25, "radius1": 15, "radius2": 8})).unwrap();
     app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
     later_frames(&mut app);
     let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "useArtboards": true, "range": "all"});
@@ -1884,6 +1888,7 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         ("file.export.pdf", json!({"path": at("link.pdf")}), at("link.pdf")),
         ("file.saveForWeb", json!({"path": at("link.gif")}), at("link.gif")),
         ("file.saveForWeb", json!({"path": at("page.html"), "output": "html"}), at("images/page.gif")),
+        ("css.exportFile", json!({"path": at("page.css"), "scope": "all", "rasterize": true}), at("star.png")),
     ]
     .map(|(id, mut params, link)| {
         params["acknowledgeLoss"] = json!(true);
@@ -2028,6 +2033,35 @@ fn an_engine_save_follows_the_background_write_of_its_file() {
         // A job counts as running until its result is applied, which only the wait does here.
         assert_eq!(app.background.writes_for(uid), !over_own, "{id} {params}");
         crate::background::wait_all(&mut app);
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// The CSS, cutter program and 3D exports wait for a save that still writes the document's file, and their own write follows
+/// it.
+#[test]
+fn css_cut_and_3d_exports_follow_the_background_write_of_the_documents_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, _tx, base) = confined_with("own-write-css-cut-3d", Some(shared));
+    let own = base.join("out/doc.svg");
+    changed_document(&mut app, &own);
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("assets.add3D", json!({"format": "obj"})).unwrap();
+    app.session.prefs.background_save = true;
+    let uid = app.session.active().unwrap().uid;
+    let over_own = json!({"path": own});
+    for (id, params) in [("css.export", over_own.clone()), ("cut.export", over_own), ("assets.export3D", json!({"folder": base.join("out")}))] {
+        app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap();
+        let saving = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.save", json!({}))).unwrap();
+        assert_eq!(saving["background"], true, "{id}: {saving}");
+        assert!(app.background.writes_own_file(uid), "{id}: the save still writes the file");
+        let replaces = params.get("path").is_some();
+        app.run(id, params).unwrap();
+        assert!(!app.background.writes_own_file(uid), "{id}: the export waited for the save");
+        let written = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(written.contains("<svg"), !replaces, "{id}: {written}");
+        crate::background::wait_all(&mut app);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), written, "{id}: the save does not come after the export");
     }
     std::fs::remove_dir_all(base).unwrap();
 }

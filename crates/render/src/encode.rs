@@ -112,9 +112,10 @@ impl RasterExportOptions {
     }
 
     /// Pixel size of `region` exported as `format`, or an error when it is larger than this
-    /// computer can export: more than [`crate::raster_size`] allows, or, for a grayscale TIFF, which
-    /// is drawn in tiles past that size, more than the file or the memory beside `held` bytes of
-    /// other files of the same export holds.
+    /// computer can export: more than [`crate::raster_size`] allows, or for a PSD, which needs more
+    /// memory for each pixel, more than that memory holds. A grayscale TIFF is drawn in tiles past
+    /// the size that [`crate::raster_size`] allows. For it, the error is for an image larger than
+    /// the file or the memory beside `held` bytes of other files of the same export holds.
     pub fn pixel_size(&self, region: Rect, format: RasterFormat, held: u64) -> Result<(u32, u32), String> {
         let scale = self.scale();
         let (w, h) = crate::region_pixels(region, scale);
@@ -122,6 +123,9 @@ impl RasterExportOptions {
             crate::options::check_tiled_size(w, h, held)?;
             tiff::check_gray_size(w, h, &self.tiff)?;
             return Ok((w, h));
+        }
+        if scale.is_finite() && format == RasterFormat::Psd {
+            crate::options::check_raster_size(w, h, crate::options::PSD_PEAK_BYTES)?;
         }
         crate::raster_size(region, scale)
     }

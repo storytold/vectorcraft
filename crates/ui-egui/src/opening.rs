@@ -16,11 +16,13 @@
 //! tests it opens at once ([`available`]).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft::platform::open::same_file;
 use serde_json::{Value, json};
 use vectorcraft_doc::source::READ_STEP;
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
@@ -56,6 +58,8 @@ pub struct Pending {
     then: Option<Then>,
     /// The pages of a PDF the thread has read so far, which the progress window counts.
     pages: Arc<PageCount>,
+    /// [`Reading::version`].
+    version: Option<SourceStamp>,
 }
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
@@ -136,6 +140,10 @@ struct Reading {
     done: Receiver<Result<ReadFile, String>>,
     token: CancelToken,
     pages: Arc<PageCount>,
+    /// The file's stamp from just before its bytes were read, for a read that a later request for the file can
+    /// replace ([`take_outdated`]). `None` for a read with import options or a completion ([`start_then`]), for a
+    /// template, and when the stamp isn't known.
+    version: Option<SourceStamp>,
 }
 
 /// What [`start_then`] runs once the file opens.
@@ -227,13 +235,17 @@ pub struct Opening {
 }
 
 /// Notes the stamp of the file at `path`, whose bytes are read next to open it: a file replaced
-/// from here on counts as changed ([`fileio::ReadFrom`]). A file already being opened, such as one
-/// that waits for its import options, keeps its first stamp, which is no later than any read of it.
+/// from here on counts as changed ([`fileio::ReadFrom`]). A file that waits for its import options, or
+/// for the conversion before them, keeps its first stamp, which is no later than any read of it.
 /// The stamps of files that no longer open are dropped.
 pub(crate) fn note_read(app: &mut VectorcraftApp, path: &str) {
     let mut stamps = std::mem::take(&mut app.opening.read_stamps);
     stamps.retain(|noted, _| crate::io::being_read(app, noted, None));
-    stamps.entry(path.to_string()).or_insert_with(|| SourceFile::stamp_of(path));
+    let held = app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref() == Some(path))
+        || crate::dialogs::import_opens::waits_for(app, |waiting| waiting == path);
+    if !held || !stamps.contains_key(path) {
+        stamps.insert(path.to_string(), SourceFile::stamp_of(path));
+    }
     app.opening.read_stamps = stamps;
 }
 
@@ -358,11 +370,12 @@ pub(crate) fn start_with_then(app: &mut VectorcraftApp, path: &str, input: FileI
     let scope = ScopeHandle::capture();
     // Another program may replace the file from its read on, also before the job starts.
     let from = read_from(app, Some(path.to_string()));
+    let version = from.stamp.filter(|_| then.is_none() && !fileio::gives_import_options(&params));
     let reading = read_on_job(app, scope.clone(), move || {
         // A profile question Edit › Color Settings asks waits for the UI thread.
         fileio::read_input_for_open(&name, input, from, &open_params, update_links, low_res_proxy_eps, true)
     });
-    track(app, path, reading, scope, false, hidden, then)
+    track(app, path, Reading { version, ..reading }, scope, false, hidden, then)
 }
 
 /// Decode `input`, the file at `path` picked for File › New from Template…, read its linked files and
@@ -400,7 +413,7 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
             let _ = tx.send(r);
         }),
     );
-    Reading { done, token, pages }
+    Reading { done, token, pages, version: None }
 }
 
 /// [`start_with`], then `then` once the file opens, after any profile question and remaining read.
@@ -431,11 +444,59 @@ pub(crate) fn continue_read(
     read: impl FnOnce(&mut ReadFile) -> vectorcraft_engine::Result<()> + Send + 'static,
 ) -> Value {
     let template = file.is_template();
+    let version = file.file_stamp().filter(|_| then.is_none());
     let reading = read_on_job(app, scope.clone(), move || {
         read(&mut file)?;
         Ok(file)
     });
-    track(app, path, reading, scope, template, hidden, then)
+    track(app, path, Reading { version, ..reading }, scope, template, hidden, then)
+}
+
+/// The reads of a file that another program has replaced since they read it ([`take_outdated`]).
+#[derive(Default)]
+pub(crate) struct Outdated {
+    pending: Vec<Pending>,
+    converting: Vec<Converting>,
+    /// The entries of the conversions in [`Opening::read_stamps`].
+    stamps: BTreeMap<String, Option<SourceStamp>>,
+}
+
+impl Outdated {
+    /// Stops these reads when the file is being read again or has opened (`replaced`). Otherwise they go on.
+    pub(crate) fn end(self, app: &mut VectorcraftApp, replaced: bool) {
+        if replaced {
+            self.pending.iter().map(|p| &p.token).chain(self.converting.iter().map(|c| &c.token)).for_each(CancelToken::cancel);
+        } else {
+            app.opening.pending.splice(0..0, self.pending);
+            app.opening.converting.splice(0..0, self.converting);
+            app.opening.read_stamps.extend(self.stamps);
+        }
+    }
+}
+
+/// Takes the reads and conversions that open the file at `path` (`canonical`: its resolved form) off their lists, when
+/// the file has been replaced since each of them read it. `None` when one of them has the file as it is now or a
+/// version that isn't known ([`Reading::version`]), and when the file waits for the answer to a question.
+pub(crate) fn take_outdated(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<Outdated> {
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
+    if crate::dialogs::profile_mismatch::waits_for(app, same) || crate::dialogs::import_opens::waits_for(app, same) {
+        return None;
+    }
+    let now = SourceFile::stamp_of(path)?;
+    let Opening { pending, converting, read_stamps, .. } = &mut app.opening;
+    let reads = |p: &Pending| !p.template && same(&p.path);
+    let converts = |c: &Converting| c.opens() && c.path.as_deref().is_some_and(same);
+    let noted = |c: &Converting| read_stamps.get(c.path.as_deref()?).copied().flatten();
+    let current = |version: Option<SourceStamp>| version.is_none_or(|version| version == now);
+    if pending.iter().any(|p| reads(p) && current(p.version)) || converting.iter().any(|c| converts(c) && current(noted(c))) {
+        return None;
+    }
+    let pending: Vec<_> = pending.extract_if(.., |p| reads(p)).collect();
+    let converting: Vec<_> = converting.extract_if(.., |c| converts(c)).collect();
+    let stamps = converting.iter().filter_map(|c| Some((c.path.clone()?, noted(c)))).collect();
+    let outdated = Outdated { pending, converting, stamps };
+    clear_status(app, outdated.pending.iter().map(|p| &p.label).chain(outdated.converting.iter().map(|c| &c.label)));
+    Some(outdated)
 }
 
 /// Convert `file`, the drawing `name` (at `path`, if read from a file, with what it was when
@@ -522,11 +583,12 @@ fn convert_drawing_with(
 /// Lists the file being read for `path`, with the token Cancel raises and the pages its thread
 /// counts, and tells the status bar → `{background: true, status}`.
 fn track(app: &mut VectorcraftApp, path: &str, reading: Reading, scope: ScopeHandle, template: bool, hidden: bool, then: Option<Then>) -> Value {
-    let Reading { done, token, pages } = reading;
+    let Reading { done, token, pages, version } = reading;
     // Named `{name}`, as in `convert_drawing`.
     let label = format!("Opening {name}", name = fileio::file_name(path));
     let started = crate::export_progress::now(app);
-    app.opening.pending.push(Pending { path: path.to_string(), label: label.clone(), template, done, scope, token, hidden, started, then, pages });
+    let path = path.to_string();
+    app.opening.pending.push(Pending { path, label: label.clone(), template, done, scope, token, hidden, started, then, pages, version });
     let status = format!("{label}…");
     app.status(status.clone());
     json!({ "background": true, "status": status })

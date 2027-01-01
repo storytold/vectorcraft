@@ -8180,6 +8180,53 @@ fn saving_a_document_refreshes_the_open_documents_that_place_it() {
     assert_eq!(s.active_index(), Some(child), "the saved document stays active");
 }
 
+/// A save that also writes a file for each artboard refreshes the open documents that place one of those files, with
+/// their placements of the document itself in the same step. A placement of an artboard file that a save leaves as it
+/// is stays as it is.
+#[test]
+fn saving_a_file_for_each_artboard_refreshes_the_open_documents_that_place_one() {
+    let dir = Folder::new("placed-refresh-artboards");
+    let src = dir.file("logo.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    s.execute("document.open", &json!({"path": src})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    let child = s.active_index().unwrap();
+    let files = s.execute("document.save", &json!({"separateArtboards": true})).unwrap()["files"].clone();
+    assert_eq!(files.as_array().map(Vec::len), Some(3), "the document and its two artboards: {files}");
+    let board = files[1].as_str().expect("the first artboard's file").to_string();
+    let parents = [vec![&board], vec![&board, &src]].map(|placed| {
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        for file in placed {
+            place(&mut s, file);
+        }
+        s.active_index().unwrap()
+    });
+    let shown = |s: &Session, parent: usize| {
+        let mut shown = vec![];
+        s.documents()[parent].doc.visit_placed(|_, p| shown.push((p.link.path.clone(), p.link.hash.clone())));
+        // The artboard's file is the first by name.
+        shown.sort();
+        shown
+    };
+    let now = |file: &String| (file.clone(), Some(vectorcraft_doc::links::hash_bytes(&std::fs::read(file).unwrap())));
+    for (color, both) in [("#1414e6", true), ("#14e614", false)] {
+        s.execute("document.activate", &json!({"index": child})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("paint.setFill", &json!({"color": color})).unwrap();
+        let steps = parents.map(|parent| s.documents()[parent].history.undo.len());
+        let before = now(&board);
+        s.execute("document.save", &json!({"separateArtboards": both})).unwrap();
+        assert_eq!(now(&board) != before, both, "{color}: the save writes the artboard's file");
+        assert_eq!(shown(&s, parents[0]), [now(&board)], "{color}");
+        assert_eq!(shown(&s, parents[1]), [now(&board), now(&src)], "{color}");
+        let made = [0, 1].map(|i| s.documents()[parents[i]].history.undo.len() - steps[i]);
+        assert_eq!(made, [usize::from(both), 1], "{color}: one step for a document that shows a new version");
+        let label = s.documents()[parents[1]].history.undo.last().map(|step| step.label.clone());
+        assert_eq!(label.as_deref(), Some("Update Links"), "{color}");
+    }
+}
+
 /// Placed documents inside a symbol and a pattern of another open document are read again when
 /// their file is saved, as one in the layers is.
 #[test]
