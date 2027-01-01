@@ -337,30 +337,37 @@ fn bent(n: Node, distort_appearance: bool) -> Node {
 }
 
 /// An envelope bends the art of a placed file, and the effects in it apply before the bend or after it, as
-/// with art of the document itself. So it does where a symbol or another file shows the file, and when it
-/// is in a file.
+/// with art of the document itself. So it does where another file shows the file, and when it is in a file. A
+/// symbol of the file is bent as a symbol of the art is: both from the square that stands for a symbol.
 #[test]
 fn an_envelope_bends_a_placed_file_as_it_bends_the_art_in_it() {
     const KEY: &str = "effects-bent";
     // The page gives the art the box that a file is placed by.
     let page = Node::path(NodeId(898), shapes::rectangle(PAGE), Appearance::default_art());
     let art = Node::group(NodeId(899), vec![Arc::new(page), Arc::new(moved_square(900))]);
-    let boxes = |d: &Document| {
-        let out = bake_document(d).unwrap();
+    // Plain baking leaves the effects in a symbol of the document to an export that places symbols.
+    let placing_symbols = Some((true, u64::MAX, ALL));
+    let boxes = |d: &Document, placing| {
+        let out = bake(d, placing).unwrap();
         let shown = out.layers[0].children().unwrap()[0].clone();
         written_boxes(&out, &shown)
     };
     let [after, before] = [false, true].map(|distort| {
-        let want = boxes(&doc_with(bent(art.clone(), distort)));
+        let want = boxes(&doc_with(bent(art.clone(), distort)), None);
+        let mut with_symbol = doc_with(bent(instance(702, "Placed", Affine::IDENTITY), distort));
+        add_symbol(&mut with_symbol, "Placed", art.clone());
+        let of_symbol = boxes(&with_symbol, placing_symbols);
         // Each file is read for `KEY` in turn.
-        let check = |what: &str, read: (Document, Node), hold: &dyn Fn(&mut Document, Node) -> Node| {
+        let check = |what: &str, want: &[Rect], read: (Document, Node), hold: &dyn Fn(&mut Document, Node) -> Node| {
             let (d, _) = showing(KEY, Affine::IDENTITY, read, hold);
-            assert_boxes(&boxes(&d), &want, &format!("{what}, Distort Appearance: {distort}"));
+            for placing in [None, placing_symbols] {
+                assert_boxes(&boxes(&d, placing), want, &format!("{what}, Distort Appearance: {distort}, placing {placing:?}"));
+            }
         };
-        check("a file", file_of(art.clone()), &|_, n| bent(n, distort));
-        check("a symbol", file_of(art.clone()), &|d, n| bent(in_a_symbol(d, n), distort));
-        check("a file in a file", file_in_file(KEY, Affine::IDENTITY, &art, |n| n), &|_, n| bent(n, distort));
-        check("an envelope in a file", file_in_file(KEY, Affine::IDENTITY, &art, |n| bent(n, distort)), &as_it_is);
+        check("a file", &want, file_of(art.clone()), &|_, n| bent(n, distort));
+        check("a symbol", &of_symbol, file_of(art.clone()), &|d, n| bent(in_a_symbol(d, n), distort));
+        check("a file in a file", &want, file_in_file(KEY, Affine::IDENTITY, &art, |n| n), &|_, n| bent(n, distort));
+        check("an envelope in a file", &want, file_in_file(KEY, Affine::IDENTITY, &art, |n| bent(n, distort)), &as_it_is);
         want
     });
     assert!(near_rect(after[0], before[0]) && !near_rect(after[1], before[1]), "the effect apart from the bend: {after:?}, {before:?}");

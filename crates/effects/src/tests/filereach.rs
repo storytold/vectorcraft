@@ -92,6 +92,20 @@ fn measured(d: &Document, n: &Node, left: usize) -> Option<Rect> {
     shown.layers[0].visual_bounds_with(&shown.symbol_boxes())
 }
 
+/// [`letters_box`] of `n` in `d`, with room to make the most art that one object may take.
+fn letters_of(d: &Document, n: &Node) -> Option<Rect> {
+    letters_box(&d.symbol_boxes(), n, &mut { MAX_LOOKED_AT })
+}
+
+/// `n` drawn smaller toward the right, and where that puts `at`.
+fn in_perspective(n: &Node, at: Point) -> (Node, Point) {
+    let mut n = n.clone();
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+    let nearer = 1.0 + 0.001 * at.x;
+    (n, Point::new(at.x / nearer, at.y / nearer))
+}
+
 /// Are `a` and `b` the same box?
 fn same(a: Option<Rect>, b: Option<Rect>) -> bool {
     a.is_some() && b.is_some() && past_box(a, b) == 0.0 && past_box(b, a) == 0.0
@@ -238,11 +252,10 @@ fn objects_whose_art_is_not_made_count_for_what_they_paint_past_its_box() {
     file.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
     let repeat = Node::new(NodeId(702), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(node(&p))], 0.0, 0.0)));
     d.layers = vec![Arc::new(file.clone()), Arc::new(repeat.clone())];
-    let boxes = d.symbol_boxes();
-    let shown = with_outlying_files_as_art(&d, 0, &|n| letters_box(&boxes, n).into_iter().collect());
+    let shown = with_outlying_files_as_art(&d, 0, &|n| letters_of(&d, n).into_iter().collect());
     let [of_file, of_repeat] = &shown.layers[..] else { panic!("expected two objects") };
     let painted: Vec<_> = of_file.children().unwrap().iter().map(|c| c.geometric_bounds()).collect();
-    assert_eq!(painted, [file_art_box(&boxes, &file), letters_box(&boxes, &file)]);
+    assert_eq!(painted, [file_art_box(&d.symbol_boxes(), &file), letters_of(&d, &file)]);
     assert!(past_box(painted[1], painted[0]) > 0.0, "the letters reach past the box of the art: {painted:?}");
     assert_eq!(of_file.appearance.effects, file.appearance.effects);
     let [_, kept] = &of_repeat.children().unwrap()[..] else { panic!("expected the filled box and the Repeat") };
@@ -328,39 +341,212 @@ fn letters_in_a_placed_file_leave_the_room_that_they_leave_outside_one() {
     assert_eq!(held, None);
 }
 
-/// The letters in a placed file count where the file is placed, also in the groups of the file and in a file that
-/// it shows. Those that do not show, and those in a clip group or in perspective, do not count.
+/// The letters in a placed file count where the file is placed, also in the groups, the symbols and the files that
+/// it shows. Those that do not show, and those in a clip group, do not count.
 #[test]
 fn letters_in_a_placed_file_count_where_it_places_them() {
     let letters = super::typereach::wedge(Point::new(40.0, 100.0), true);
     let plain = Document::new(200.0, 200.0);
     let xf = Affine::translate((30.0, 0.0)) * Affine::scale(2.0);
-    let want = letters_box(&plain.symbol_boxes(), &letters).map(|b| xf.transform_rect_bbox(b));
+    let placed_letters = |n: &Node| letters_of(&plain, n).map(|b| xf.transform_rect_bbox(b));
+    let want = placed_letters(&letters);
     assert!(want.is_some());
     let group =
         |letters: &Arc<Node>, clip: bool| Node::new(NodeId(730), NodeKind::Group { children: vec![Arc::new(square(40.0)), letters.clone()], clip });
     let mut hidden = group(&letters, false);
     hidden.visible = false;
     let clear = Node { opacity: 0.0, ..group(&letters, false) };
-    let mut tilted = (*letters).clone();
-    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
-    tilted.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+    let (tilted, _) = in_perspective(&letters, Point::ZERO);
+    let want_tilted = placed_letters(&tilted);
+    assert!(want_tilted.is_some() && want_tilted != want);
+    let mut file = Document::new(100.0, 100.0);
+    file.symbols.push(Symbol { name: "Letters".into(), dynamic: false, art: letters.clone() });
+    let instance = Node::new(NodeId(731), NodeKind::SymbolInstance { symbol: "Letters".into(), xf: Affine::IDENTITY });
     let cases = [
         ("a group", group(&letters, false), want),
+        ("a symbol", group(&Arc::new(instance.clone()), false), want),
         ("hidden art", hidden, None),
         ("art at 0% opacity", clear, None),
         ("a clip group", group(&letters, true), None),
-        ("type in perspective", group(&Arc::new(tilted), false), None),
+        ("type in perspective", group(&Arc::new(tilted), false), want_tilted),
     ];
     for (what, art, want) in cases {
         let p = placed("reach-letters-in-art", PAGE, xf);
-        let d = mounted(&p, (Document::new(100.0, 100.0), art, PAGE));
-        assert_eq!(letters_box(&d.symbol_boxes(), &node(&p)), want, "{what}");
+        let d = mounted(&p, (file.clone(), art, PAGE));
+        assert_eq!(letters_of(&d, &node(&p)), want, "{what}");
     }
     let (outer, inner) = (placed("reach-letters-outer", PAGE, xf), placed("reach-letters-inner", PAGE, Affine::IDENTITY));
     let d = mounted_in_file(&outer, &inner, (*letters).clone());
-    assert_eq!(letters_box(&d.symbol_boxes(), &node(&outer)), want, "a file in a file");
-    assert_eq!(letters_box(&plain.symbol_boxes(), &node(&outer)), None, "a document that has not read the file");
+    assert_eq!(letters_of(&d, &node(&outer)), want, "a file in a file");
+    assert_eq!(letters_of(&plain, &node(&outer)), None, "a document that has not read the file");
+
+    // The art of a symbol in the file is made once, with what is left for the caller's objects. With nothing left the
+    // letters count in the room for them.
+    let (hanging, _, glyphs) = super::typereach::hanging();
+    file.symbols[0].art = Arc::new(hanging);
+    let want = Some(xf.transform_rect_bbox(glyphs));
+    let p = placed("reach-letters-in-symbol", PAGE, xf);
+    let d = mounted(&p, (file, instance, PAGE));
+    let boxes = d.symbol_boxes();
+    let mut left = MAX_LOOKED_AT;
+    let letters = letters_box(&boxes, &node(&p), &mut left);
+    assert!(same(letters, want), "{letters:?}, not {want:?}");
+    let once = left;
+    assert!(once < MAX_LOOKED_AT, "the art comes off what is left");
+    assert_eq!((letters_box(&boxes, &node(&p), &mut left), left), (letters, once), "the next place of the file");
+    let room = letters_box(&d.symbol_boxes(), &node(&p), &mut 0);
+    assert!(past_box(want, room) == 0.0 && past_box(room, want) > 0.0, "{room:?} is no room for {want:?}");
+}
+
+/// The letters in a symbol or a live object count where it draws them, also in a symbol that it shows. They count in
+/// the room round the object where there is no room to make its art, in perspective and for type that clips other
+/// art. An object that no letters pass counts for none.
+#[test]
+fn letters_in_symbols_and_live_objects_count_where_they_are_drawn() {
+    let (text, area, glyphs) = super::typereach::hanging();
+    let mut d = Document::new(200.0, 200.0);
+    let instance = |symbol: &str, xf| Node::new(NodeId(750), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let symbol = |name: &str, art: Node| Symbol { name: name.into(), dynamic: false, art: Arc::new(art) };
+    let (inner, outer) = (Affine::translate((5.0, 0.0)), Affine::translate((30.0, 10.0)) * Affine::scale(2.0));
+    d.symbols = vec![symbol("Letters", text.clone()), symbol("Outer", instance("Letters", inner)), symbol("Square", square(40.0))];
+    assert!(same(text.visual_bounds(), Some(area)) && same(letters_of(&d, &text), Some(glyphs)));
+
+    let repeat = RepeatSpec::grid(vec![Arc::new(text.clone())], 10.0, 10.0);
+    // Three copies each way, 10 pt apart as the area of the type measures them. All the art of a live object counts.
+    let first = area.union(glyphs);
+    let last = first + 2.0 * craft_geom::Vec2::new(area.width() + 10.0, area.height() + 10.0);
+    for (what, n, want) in [
+        ("an instance", instance("Letters", outer), outer.transform_rect_bbox(glyphs)),
+        ("an instance of a symbol that shows one", instance("Outer", outer), (outer * inner).transform_rect_bbox(glyphs)),
+        ("a Repeat", Node::new(NodeId(751), NodeKind::Repeat(repeat)), first.union(last)),
+    ] {
+        let exact = letters_of(&d, &n);
+        assert!(same(exact, Some(want)), "{what}: {exact:?}, not {want:?}");
+        let room = letters_box(&d.symbol_boxes(), &n, &mut 0);
+        assert!(past_box(Some(want), room) == 0.0 && past_box(room, Some(want)) > 0.0, "{what}: {room:?} is no room for {want:?}");
+    }
+
+    // The lower left corner of the glyph is left of the area. The spike of a mitered stroke on the glyph ends 28 pt
+    // past the tip at (110, 90).
+    let (corner, spike) = (Point::new(glyphs.x0, 100.0), Point::new(130.0, 90.0));
+    let clip = Node::new(NodeId(752), NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(square(70.0))], clip: true });
+    let (tilted, tilted_spike) = in_perspective(&super::typereach::wedge(Point::new(40.0, 100.0), true), spike);
+    let (instance_in_perspective, tilted_corner) = in_perspective(&instance("Letters", Affine::IDENTITY), corner);
+    for (what, n, drawn) in [
+        ("type in perspective", tilted, tilted_spike),
+        ("an instance in perspective", instance_in_perspective, tilted_corner),
+        ("type that clips", clip, corner),
+    ] {
+        let own = n.visual_bounds_with(&d.symbol_boxes());
+        let letters = letters_of(&d, &n);
+        assert!(own.is_some_and(|b| !b.contains(drawn)), "{what}: {own:?} holds {drawn:?}");
+        assert!(letters.is_some_and(|b| b.contains(drawn)) && past_box(own, letters) == 0.0, "{what}: {letters:?}, {drawn:?}");
+    }
+    for (what, n) in [("a path", square(40.0)), ("a symbol without type", instance("Square", outer))] {
+        assert_eq!(letters_of(&d, &n), None, "{what}");
+    }
+}
+
+/// The art made to find the letters in symbols comes off what is left, so symbols that each show the one before
+/// them twice are not followed to the end. Their letters count in the room round them then.
+#[test]
+fn letters_in_symbols_that_double_at_each_level_take_no_more_than_is_left() {
+    let (text, _, glyphs) = super::typereach::hanging();
+    let mut d = Document::new(200.0, 200.0);
+    let instance = |symbol: &str| Node::new(NodeId(760), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    d.symbols.push(Symbol { name: "Level 0".into(), dynamic: false, art: Arc::new(text) });
+    for level in 1..=25 {
+        let twice = vec![Arc::new(instance(&format!("Level {}", level - 1))); 2];
+        d.symbols.push(Symbol { name: format!("Level {level}"), dynamic: false, art: Arc::new(Node::group(NodeId(761), twice)) });
+    }
+    for (level, exact) in [(3, true), (25, false)] {
+        let mut left = 1_000;
+        let letters = letters_box(&d.symbol_boxes(), &instance(&format!("Level {level}")), &mut left);
+        assert_eq!(same(letters, Some(glyphs)), exact, "level {level}: {letters:?}");
+        assert!(past_box(Some(glyphs), letters) == 0.0, "level {level}: {letters:?} does not hold {glyphs:?}");
+        assert_eq!(left > 10, exact, "level {level}: {left} left");
+    }
+}
+
+/// A line at the left side of [`PAGE`], drawn with `brush`.
+fn line_at_the_side(brush: Option<&str>) -> Node {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+    Node::path(NodeId(770), shapes::line(Point::new(1.0, 40.0), Point::new(1.0, 60.0)), look)
+}
+
+/// Brush art shows where a stroke with a brush does: in an inline graphic and on the frame of type too, and not where
+/// it is hidden or outside a clipping path. A symbol shows its art also when the root of that art is hidden. Until a
+/// document mounts a file that it has read, the file can hold some.
+#[test]
+fn brush_art_shows_where_a_stroke_with_a_brush_does() {
+    use vectorcraft_doc::TextKind;
+
+    let brushed = || Arc::new(line_at_the_side(Some("3 pt. Round")));
+    let hidden = Arc::new(Node { visible: false, ..line_at_the_side(Some("3 pt. Round")) });
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "Brushed".into(), dynamic: false, art: brushed() });
+    d.symbols.push(Symbol { name: "Hidden".into(), dynamic: false, art: hidden.clone() });
+    let instance = Node::new(NodeId(774), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
+    let clip = |members: [Arc<Node>; 2]| Node::new(NodeId(772), NodeKind::Group { children: members.to_vec(), clip: true });
+    let compound = NodeKind::Compound { children: vec![brushed()], rule: craft_geom::FillRule::NonZero };
+    let (mut framed, ..) = super::typereach::hanging();
+    assert!(!draws_brush_art(&d.symbol_boxes(), &framed), "type");
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("expected type") };
+    assert!(matches!(t.kind, TextKind::Area { .. }));
+    t.type_path_paint = Some(Box::new((*brushed().appearance).clone()));
+    for (what, n, want) in [
+        ("an inline graphic", (*super::typereach::inline_graphic(&d, "Brushed")).clone(), true),
+        ("the frame of type", framed, true),
+        ("a clipping path", clip([brushed(), Arc::new(square(40.0))]), true),
+        ("a line in a clip group", clip([Arc::new(square(40.0)), brushed()]), false),
+        ("a path of a compound path", Node::new(NodeId(773), compound), false),
+        ("a hidden line", Node::group(NodeId(775), vec![hidden]), false),
+        ("the hidden art of a symbol", instance, true),
+    ] {
+        assert_eq!(draws_brush_art(&d.symbol_boxes(), &n), want, "{what}");
+    }
+
+    let p = placed("reach-brushed-unmounted", PAGE, Affine::IDENTITY);
+    let d = mounted(&p, (Document::new(100.0, 100.0), line_at_the_side(None), PAGE));
+    assert!(!draws_brush_art(&d.symbol_boxes(), &node(&p)), "a file without a brush");
+    let mut unmounted = Document::new(200.0, 200.0);
+    unmounted.images = d.images.clone();
+    assert!(p.art_read(Some(&unmounted)).0.is_some(), "the file is read");
+    assert!(draws_brush_art(&unmounted.symbol_boxes(), &node(&p)), "a file that is not mounted");
+}
+
+/// The files that an object shows leave room for their brush art: those in a symbol and in an inline graphic, and the
+/// brushes in the symbols and the files of a file too. Files without a brush leave none, also where their letters
+/// paint past their boxes.
+#[test]
+fn only_files_with_a_brush_leave_room_for_brush_art() {
+    let line = line_at_the_side;
+    let brushed = || line(Some("3 pt. Round"));
+    let (p, inner) = (placed("reach-brushed", PAGE, Affine::IDENTITY), placed("reach-brushed-inner", PAGE, Affine::IDENTITY));
+    let mut file = Document::new(100.0, 100.0);
+    file.symbols.push(Symbol { name: "Brushed".into(), dynamic: false, art: Arc::new(brushed()) });
+    let instance = |symbol: &str| Node::new(NodeId(771), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let (letters, ..) = super::typereach::hanging();
+    let of = |art: Node| mounted(&p, (file.clone(), art, PAGE));
+    for (what, mut d, has_brush) in [
+        ("a brushed line", of(brushed()), true),
+        ("a symbol with a brushed line", of(instance("Brushed")), true),
+        ("a file with a brushed line", mounted_in_file(&p, &inner, brushed()), true),
+        ("a plain line", of(line(None)), false),
+        ("letters past the box", of(letters.clone()), false),
+        ("a file with letters past its box", mounted_in_file(&p, &inner, letters), false),
+    ] {
+        d.symbols.push(Symbol { name: "Placed".into(), dynamic: false, art: Arc::new(node(&p)) });
+        let graphic = (*super::typereach::inline_graphic(&d, "Placed")).clone();
+        let boxes = d.symbol_boxes();
+        for (holder, n) in [("the file", node(&p)), ("a symbol", instance("Placed")), ("an inline graphic", graphic)] {
+            let (reach, all) = (file_brush_reach(&boxes, &n), type_reach_within(&boxes, &n));
+            assert_eq!(reach, if has_brush { all } else { 0.0 }, "{what}, in {holder}");
+            assert!(!has_brush || reach > 0.0, "{what}, in {holder}");
+            assert_eq!(draws_brush_art(&boxes, &n), has_brush, "{what}, in {holder}");
+        }
+    }
 }
 
 /// The files in the tiles of all the patterns are measured with one allowance. A file whose art takes more than an
@@ -387,4 +573,56 @@ fn a_large_file_in_one_pattern_leaves_room_to_measure_those_in_others() {
     let art = Some(Rect::new(120.0, 40.0, 140.0, 60.0));
     assert!(past_box(room_of_small, art) > 0.0, "{room_of_small:?} is no larger than the art");
     assert_eq!(d.patterns[1].file_art, art);
+}
+
+/// The letters in the files of a tile count where they pass the boxes of the files, so that the copy after a cell is
+/// drawn for the letters that it paints into the cell. Those of a file in an inline graphic count with the room for
+/// them. Letters in the box of their file add nothing.
+#[test]
+fn letters_in_the_files_of_a_tile_count_past_the_boxes_of_the_files() {
+    use vectorcraft_doc::PatternDef;
+
+    let (text, area, glyphs) = super::typereach::hanging();
+    // The box of a file starts 5 pt inside the tile.
+    let place = Affine::translate((5.0, area.y0));
+    let (hanging, inside) = (placed("reach-tile-hanging", area, place), placed("reach-tile-inside", area.union(glyphs), place));
+    let file = || Document::new(200.0, 200.0);
+    let mut d = mounted_all(vec![(&hanging, (file(), text.clone(), area)), (&inside, (file(), text, area.union(glyphs)))]);
+    let letters = glyphs - area.origin().to_vec2() + craft_geom::Vec2::new(5.0, area.y0);
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let round_them = Node::path(NodeId(784), shapes::rectangle(letters.inflate(1.0, 1.0)), look);
+    let both = Node::group(NodeId(785), vec![Arc::new(round_them), Arc::new(node(&hanging))]);
+    for (name, art) in [("Hanging", node(&hanging)), ("Both", both)] {
+        d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+    }
+    let instance = |symbol: &str| Node::new(NodeId(780), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let clip = Node::path(NodeId(781), shapes::rectangle(hanging.bounds()), Appearance::default());
+    let clipped = Node::new(NodeId(782), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(node(&hanging))], clip: true });
+    let hidden = Node { visible: false, ..node(&hanging) };
+    // The graphic starts 5 pt inside the tile too, and the letters hang 20 pt past it.
+    let mut in_type = (*super::typereach::inline_graphic(&d, "Hanging")).clone();
+    let own = in_type.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    let NodeKind::Text(t) = &mut in_type.kind else { panic!("expected type") };
+    t.xf = Affine::translate((5.0 - own.x0, 0.0)) * t.xf;
+    let (reach, _) = room(&d, &in_type);
+    assert!(reach >= 20.0, "{reach}");
+    let in_type_room = in_type.visual_bounds_with(&d.symbol_boxes()).map(|b| b.inflate(reach, reach));
+    for (what, n, want) in [
+        ("a file", node(&hanging), Some(letters)),
+        ("a file in a group", Node::group(NodeId(783), vec![Arc::new(node(&hanging))]), Some(letters)),
+        ("a file in a symbol", instance("Hanging"), Some(letters)),
+        ("a file in a symbol whose other art is round the letters", instance("Both"), Some(letters)),
+        ("a file in an inline graphic", in_type, in_type_room),
+        ("a file whose box holds its letters", node(&inside), None),
+        ("a file in a clip group", clipped, None),
+        ("a hidden file", hidden, None),
+    ] {
+        d.patterns = vec![PatternDef::new("Letters", vec![Arc::new(n)])];
+        d.patterns[0].tile = PAGE;
+        crate::file_reach::measure_tiles(&mut d);
+        let found = d.patterns[0].file_art;
+        assert!(found == want || same(found, want), "{what}: {found:?}, not {want:?}");
+        let after = craft_geom::Vec2::new(PAGE.width(), 0.0);
+        assert_eq!(d.patterns[0].offsets_covering(PAGE).contains(&after), want.is_some(), "{what}");
+    }
 }

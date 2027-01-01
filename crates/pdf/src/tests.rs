@@ -92,6 +92,11 @@ fn rect_node(r: Rect, fill: Color) -> Node {
 /// An object of `d` that places by `xf` a file with the art `art`, whose box is `frame`. Reads are kept by
 /// `key`, so each test has its own.
 pub(crate) fn placed_file(d: &mut Document, key: &str, art: Node, frame: Rect, xf: Affine) -> Node {
+    placed_file_of(d, key, (doc(frame.width(), frame.height()), art), frame, xf)
+}
+
+/// [`placed_file`] with the definitions of `file`, such as its brushes.
+pub(crate) fn placed_file_of(d: &mut Document, key: &str, (file, art): (Document, Node), frame: Rect, xf: Affine) -> Node {
     let p = vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new(format!("{key}.vectorcraft")),
         key: key.into(),
@@ -103,7 +108,7 @@ pub(crate) fn placed_file(d: &mut Document, key: &str, art: Node, frame: Rect, x
         placement: Default::default(),
     };
     let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
-    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (doc(frame.width(), frame.height()), art, frame));
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
     d.images.insert(key.into(), blob);
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
 }

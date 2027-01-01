@@ -278,10 +278,10 @@ pub struct PatternDef {
     /// (the tile, or the period of a brick or hex tiling), dashed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_swatch_bounds: bool,
-    /// Where the files placed in the tile paint, in the art's coordinates, when their art passes the boxes that
-    /// they are placed by. An export measures it in the document that it writes. It is not saved. A box that is
-    /// not finite adds no instances. Neither does one with which a fill has more than 250,000 positions to look
-    /// at, a few of them on each side of the filled area, where no instance draws.
+    /// Where the files placed in the tile paint, in the art's coordinates, when their art or the letters in it
+    /// pass the boxes that they are placed by. An export measures it in the document that it writes. It is not
+    /// saved. A box that is not finite adds no instances. Neither does one with which a fill has more than 250,000
+    /// positions to look at, a few of them on each side of the filled area, where no instance draws.
     #[serde(skip)]
     pub file_art: Option<Rect>,
 }
