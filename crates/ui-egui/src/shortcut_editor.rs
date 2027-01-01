@@ -2178,9 +2178,11 @@ fn restore_defaults(overrides: &mut Overrides, emptied: &[String], p: craft::key
 /// entry of the app command takes precedence. A framework edit copy had a row of its own, and the
 /// shortcuts of both rows ran the command. So its shortcuts, holds among them, join those of the
 /// app command: its entry, or else the defaults no other command has. A copy that adds none to
-/// them leaves the app command as it is. Clicks and bindings the keymap drops
-/// ([`usable_bindings`]) are skipped, as are holds on Type tool copies. Every spelling of a copy
-/// is removed. Returns whether any copy has an entry the keymap reads.
+/// them leaves the app command as it is. In a full entry the app command's own shortcuts stay, then
+/// come those of its copies and last the texts the keymap drops. A shortcut that has no room stays
+/// free for another command. Clicks and bindings the keymap drops ([`usable_bindings`]) are
+/// skipped, as are holds on Type tool copies. Every spelling of a copy is removed. Returns whether
+/// any copy has an entry the keymap reads.
 pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Platform) -> bool {
     let copies: Vec<_> = read_entries(overrides)
         .filter_map(|(command, texts)| Some((copied_command(&command)?, crate::shortcuts::engine_id(&command.id).is_some(), texts.to_vec())))
@@ -2248,19 +2250,38 @@ pub(crate) fn move_type_copies(overrides: &mut Overrides, p: craft::keymap::Plat
             taken.extend(defaults.get(id).into_iter().flat_map(|own| own.iter().map(|b| b.trigger.effective(p))));
         }
     }
-    taken.extend(moved.values().flatten().filter(|b| b.scope.is_none()).map(|b| b.trigger.effective(p)));
+    // The entries of app commands, each as its shortcuts and the texts the keymap drops.
+    let entries: HashMap<String, (Vec<String>, Vec<String>)> = read_entries(overrides)
+        .filter(|(command, _)| replaced.contains(&command.key()))
+        .map(|(command, texts)| {
+            let usable = |text: &String| usable_bindings(std::slice::from_ref(text), p).next().is_some();
+            (command.key(), texts.iter().cloned().partition(usable))
+        })
+        .collect();
+    let own_defaults = |id: &str| if edits.contains(id) && !replaced.contains(id) { defaults.get(id).copied().unwrap_or_default() } else { &[] };
+    // An entry holds a limited number of shortcuts, the app command's own first. Those of its copies are reserved only as
+    // far as they have room beside all of these.
+    let room = |id: &str| {
+        let own = entries.get(id).map_or_else(|| own_defaults(id).len(), |(usable, _)| usable.len());
+        craft::keymap::MAX_BINDINGS.saturating_sub(own)
+    };
+    let reserved = moved.iter().flat_map(|(id, bindings)| bindings.iter().take(room(id)));
+    taken.extend(reserved.filter(|b| b.scope.is_none()).map(|b| b.trigger.effective(p)));
     for (id, bindings) in moved {
-        // The app command's own shortcuts come first. More than an entry can hold are left out at its end.
-        let mut texts: Vec<String> = Vec::new();
-        if replaced.contains(id) {
-            let entry = read_entries(overrides).find(|(command, _)| command.key() == id);
-            texts.extend(entry.into_iter().flat_map(|(_, own)| own.iter().cloned()));
-        } else if copies.iter().any(|(copied, framework_edit, _)| *framework_edit && *copied == id) {
-            let own = defaults.get(id).copied().unwrap_or_default();
-            texts.extend(own.iter().filter(|b| !taken.contains(&b.trigger.effective(p))).map(Binding::to_string));
-        }
+        let (mut texts, dropped) = entries.get(id).cloned().unwrap_or_default();
         let own: HashSet<Binding> = texts.iter().filter_map(|text| Binding::parse(text).ok()).collect();
-        texts.extend(bindings.iter().filter(|b| !own.contains(*b)).map(Binding::to_string));
+        texts.extend(own_defaults(id).iter().filter(|b| taken.insert(b.trigger.effective(p))).map(Binding::to_string));
+        for (i, b) in bindings.iter().enumerate() {
+            if texts.len() >= craft::keymap::MAX_BINDINGS {
+                break;
+            }
+            // A shortcut that is not reserved joins the others when no command has it.
+            let free = i < room(id) || b.scope.is_some() || taken.insert(b.trigger.effective(p));
+            if free && !own.contains(b) {
+                texts.push(b.to_string());
+            }
+        }
+        texts.extend(dropped);
         texts.truncate(craft::keymap::MAX_BINDINGS);
         let _ = overrides.insert(id, texts);
     }
@@ -3052,6 +3073,37 @@ mod tests {
         assert!(set.insert("edit.delete", vec![spelled(f10)]) && set.insert("edit.clear", vec!["no shortcut".to_string()]));
         assert!(move_type_copies(&mut set, crate::keymap::platform()));
         assert_eq!(set.get("edit.clear"), Some(with_defaults("edit.clear", &[spelled(f10)]).as_slice()), "an entry without a shortcut");
+    }
+
+    /// A full entry of the app command makes room for a shortcut of the framework's copy only with a text that is no
+    /// shortcut. A shortcut without room stays with the command that has it as a default.
+    #[test]
+    fn a_framework_copys_shortcuts_join_an_entry_as_far_as_it_has_room() {
+        let custom: Vec<String> = (1..=craft::keymap::MAX_BINDINGS).map(|i| spelled(&format!("Cmd+Alt+Shift+F{i}"))).collect();
+        let (one, last) = (&custom[..1], &custom[custom.len() - 1..]);
+        let moved = |entries: &[(&str, &[String])]| {
+            let mut set = Overrides::new();
+            for (key, texts) in entries {
+                assert!(set.insert(*key, texts.to_vec()), "{key}");
+            }
+            assert!(move_type_copies(&mut set, crate::keymap::platform()));
+            set
+        };
+
+        let words: Vec<String> = (1..custom.len()).map(|i| format!("no shortcut {i}")).collect();
+        let set = moved(&[("edit.delete", last), ("edit.clear", &[&words[..1], one, &words[1..]].concat())]);
+        assert_eq!(set.get("edit.clear"), Some([one, last, &words[..words.len() - 1]].concat().as_slice()));
+
+        let all = with_defaults("select.all", &[]);
+        let more = [spelled("Cmd+Alt+Shift+F17")];
+        let set = moved(&[("edit.delete", &all[..1]), ("edit.clear", &custom), ("edit.select_all", &more)]);
+        assert_eq!(set.get("edit.clear"), Some(custom.as_slice()));
+        assert_eq!(set.get("select.all"), Some(with_defaults("select.all", &more).as_slice()));
+
+        // Clear takes the default of Select All, which leaves room for one more shortcut there.
+        let set = moved(&[("edit.delete", &all[..1]), ("edit.select_all", &custom)]);
+        assert_eq!(set.get("edit.clear"), Some(with_defaults("edit.clear", &all[..1]).as_slice()));
+        assert_eq!(set.get("select.all"), Some([&all[1..], &custom[..=custom.len() - all.len()]].concat().as_slice()));
     }
 
     /// A shortcut saved for the framework's Delete in one context goes to Clear for that context only, beside one for the
