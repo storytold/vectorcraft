@@ -2224,30 +2224,52 @@ fn type_and_outlines() -> [Value; 2] {
     [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})]
 }
 
+/// A link annotation over `rect` to the page `name`.
+fn link(rect: &str, name: &str) -> String {
+    format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ")
+}
+
+/// The name of each layer, with the URLs of the objects in it.
+fn urls_by_layer(doc: &Document) -> Vec<(String, Vec<String>)> {
+    doc.layers
+        .iter()
+        .map(|layer| {
+            let mut urls = vec![];
+            layer.walk(&mut |n| urls.extend(n.url().map(String::from)));
+            (layer.name.clone().unwrap_or_default(), urls)
+        })
+        .collect()
+}
+
 /// The web links of the PDF part of a `.ai` come in with its art: on the object that one covers, and on a
 /// layer above those of the editing data where one covers no object.
 #[test]
 fn the_layers_keep_the_web_links_of_the_pdf_part() {
-    let link = |rect: &str, name: &str| format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ");
     let file = dots_and_label(&format!("/Annots [{}{}]", link("100 10 190 60", "box"), link("20 70 80 90", "area")));
     for params in type_and_outlines() {
         let mut s = Session::new();
         let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
         let doc = &s.doc().unwrap().doc;
-        let links: Vec<(String, Vec<String>)> = doc
-            .layers
-            .iter()
-            .map(|layer| {
-                let mut urls = vec![];
-                layer.walk(&mut |n| urls.extend(n.url().map(String::from)));
-                (layer.name.clone().unwrap_or_default(), urls)
-            })
-            .collect();
+        let links = urls_by_layer(doc);
         let [(dots, no_links), (label, on_label), (_, above)] = links.as_slice() else { panic!("{params}: {links:?}, {r}") };
         assert_eq!((dots.as_str(), label.as_str(), no_links.len()), ("Dots", "Label", 0), "{params}");
         assert_eq!(on_label, &["https://example.com/box"], "{params}");
         assert_eq!(above, &["https://example.com/area"], "{params}");
     }
+}
+
+/// A `.ai` that opens from its editing data has the URLs of that data alone. The web links of its PDF part, one on the
+/// same square and one over an empty area, stay out.
+#[test]
+fn a_file_that_opens_from_its_editing_data_has_the_urls_of_that_data() {
+    let square = format!("0 g\n{}f\n/AdobeURL (https://example.com/data) XT\n", ai::rect(20.0, 20.0, 60.0, 60.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editing Art", &square));
+    let entries = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link("100 20 140 60", "area"));
+    let file = ai::ai_with(&compressed(data.as_bytes()), "0 g 20 20 40 40 re f", &entries);
+    let loaded = load_with("linked.ai", &file, &LoadOptions::default()).unwrap();
+    assert!(loaded.editing_data, "{:?}", loaded.warnings);
+    assert!(!loaded.warnings.iter().any(|w| w.contains("PDF part")), "{:?}", loaded.warnings);
+    assert_eq!(urls_by_layer(&loaded.doc), [("Editing Art".to_string(), vec!["https://example.com/data".to_string()])]);
 }
 
 /// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type

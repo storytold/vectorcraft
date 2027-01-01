@@ -102,11 +102,12 @@ pub(crate) fn written_here(pdf: &Pdf) -> bool {
     }
 }
 
-/// Whether `pdf` says that it is a PDF/A file: its XMP packet names a part of the standard in a description
-/// of the file itself.
+/// Whether `pdf` says that it is a PDF/A file: its XMP packet names a part of the standard, a whole number from
+/// 1 on, in a description of the file itself.
 pub(crate) fn is_pdf_a(pdf: &Pdf) -> bool {
+    let is_part = |part: &String| part.parse::<u32>().is_ok_and(|part| part > 0);
     let root = packet(pdf).as_deref().and_then(parse);
-    root.as_ref().and_then(top_rdf).is_some_and(|rdf| !property(&descriptions(rdf), "pdfaid:part").is_empty())
+    root.as_ref().and_then(top_rdf).is_some_and(|rdf| property(&descriptions(rdf), "pdfaid:part").iter().any(is_part))
 }
 
 /// The `pdf:Producer` of the file itself in the packet `root`, in its [`top_rdf`]: the first that is not

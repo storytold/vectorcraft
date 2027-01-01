@@ -626,28 +626,21 @@ enum NestedImageRead {
     Mask(usize),
 }
 
-/// Art that images are drawn in, each with resources of its own: a tiling cell, a soft mask, or the glyphs of a
-/// Type 3 font.
+/// Art that images are drawn in, with resources of its own: a tiling cell or a soft mask.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum NestedArt {
     Cell(u128),
     Mask(ObjectIdentifier),
-    Glyphs(u128),
 }
 
-/// The images of a reading of [`NestedArt`], by what they name as their color space. One image can recur in
-/// more than one form in the art.
+/// The images that one reading of a cell, a soft mask or a glyph came to, by what they name as their color
+/// space. One image can recur in more than one form in the art.
+#[derive(Default)]
 struct ScopedImageSpaces {
-    art: NestedArt,
+    /// The reading left out some of the art, or an image in it.
+    cut: bool,
     mixed: HashSet<u128>,
     other: HashSet<u128>,
-}
-
-impl ScopedImageSpaces {
-    /// No images yet of `art`.
-    fn of(art: NestedArt) -> Self {
-        Self { art, mixed: HashSet::new(), other: HashSet::new() }
-    }
 }
 
 #[derive(Clone)]
@@ -689,9 +682,13 @@ struct ImageState<'p> {
 
 #[derive(Clone, Copy)]
 enum MaskSelection {
-    Tracked { index: usize, depth: u32 },
+    Tracked {
+        index: usize,
+        depth: u32,
+    },
     External,
-    Untracked,
+    /// A mask past the number that the walk follows.
+    Untracked(ObjectIdentifier),
 }
 
 #[derive(Default)]
@@ -782,8 +779,8 @@ pub(crate) struct Scan<'p> {
     type3_image_glyphs: HashMap<u128, (u128, u128)>,
     /// A displayed Type 3 procedure supplied a mixed-ink diagnostic without a usable glyph key.
     pub(crate) unbound_type3_mixed_images: bool,
-    /// The images with a named color space that the walk came to, with the art that it came to them in.
-    nested_images: HashSet<(NestedArt, u128)>,
+    /// The cells and soft masks that the walk came to, each with whether all readings of it were whole.
+    whole_nested_art: HashMap<NestedArt, bool>,
     /// The walk left out some art of cells, soft masks or glyphs, or an image in it.
     nested_images_cut: bool,
     /// An Indexed color space is incomplete, possibly preventing any image callback.
@@ -825,15 +822,21 @@ impl Scan<'_> {
         }
     }
 
-    /// Whether the walk, at one of its limits, left out the image `key` of a cell, a soft mask or a glyph
-    /// (`scope`), so that its color space there is not known.
-    pub(crate) fn missed_nested_image(&self, scope: Option<ImageScope>, key: u128) -> bool {
+    /// Whether the walk, at one of its limits, can have left out an image that a cell, a soft mask or a glyph
+    /// (`scope`) draws, so that its color space there is not known. That is any image of a cell or a mask that
+    /// the walk did not read whole, and of any glyph once it left out some art.
+    pub(crate) fn missed_nested_image(&self, scope: Option<ImageScope>) -> bool {
         let art = scope.and_then(|scope| match scope {
             ImageScope::Pattern(pattern) => Some(NestedArt::Cell(pattern)),
             ImageScope::Mask(mask) => Some(NestedArt::Mask(mask)),
-            ImageScope::Type3(glyph) => self.type3_cache_map.get(&glyph).map(|(font, _)| NestedArt::Glyphs(*font)),
+            ImageScope::Type3(_) => None,
         });
-        self.nested_images_cut && art.is_none_or(|art| !self.nested_images.contains(&(art, key)))
+        self.nested_images_cut && art.is_none_or(|art| self.whole_nested_art.get(&art) != Some(&true))
+    }
+
+    /// Notes a reading of `art`, which was `whole` or left out some of it.
+    fn note_nested_reading(&mut self, art: NestedArt, whole: bool) {
+        self.whole_nested_art.entry(art).and_modify(|all| *all &= whole).or_insert(whole);
     }
 }
 
@@ -2520,9 +2523,9 @@ impl<'p> Walker<'_, 'p> {
         // the earlier visit reached at the depth limit.
         let previous = self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: HashSet::new() });
         let resources = Resources::from_scope(Some(pattern.dict().get::<Dict<'_>>(b"Resources").unwrap_or_default()), parent.clone());
-        let mut spaces = ScopedImageSpaces::of(NestedArt::Cell(key));
-        spaces.mixed = previous.map_or_else(HashSet::new, |read| read.images);
+        let mut spaces = ScopedImageSpaces { mixed: previous.map_or_else(HashSet::new, |read| read.images), ..Default::default() };
         self.scan_nested_stream(pattern, &resources, depth, &mut spaces, ImageState::default());
+        self.out.note_nested_reading(NestedArt::Cell(key), !spaces.cut);
         self.out.pattern_mixed_images.insert(key, PatternImages { depth, images: spaces.mixed });
     }
 
@@ -2537,6 +2540,7 @@ impl<'p> Walker<'_, 'p> {
     ) -> Option<usize> {
         let decoded = self.nested_stream_images(stream, res, depth, images, state);
         if decoded.is_none() {
+            images.cut = true;
             self.cut_nested();
         }
         decoded
@@ -2701,6 +2705,7 @@ impl<'p> Walker<'_, 'p> {
         self.paint_stencil_pattern(st.dict(), state, res);
         let Some(name) = crate::import_image::resource_name(st) else { return };
         if self.nested_image_notes >= MAX_NESTED_IMAGE_NOTES {
+            images.cut = true;
             self.out.nested_images_cut = true;
             return;
         }
@@ -2708,7 +2713,6 @@ impl<'p> Walker<'_, 'p> {
         let key = image_key(st);
         let added = if crate::import_image::mixed_ink_space(space.as_ref()).is_some() { images.mixed.insert(key) } else { images.other.insert(key) };
         self.nested_image_notes += usize::from(added);
-        self.out.nested_images.insert((images.art, key));
     }
 
     /// Follows the tiling cell that an image mask paints with, which is the one of fills. Another image (`dict`)
@@ -2727,6 +2731,11 @@ impl<'p> Walker<'_, 'p> {
                 read.insert(depth);
             }
             std::collections::hash_map::Entry::Vacant(_) => {
+                if let NestedImageRead::Mask(index) = scope
+                    && let Some(reading) = self.masks.get(index)
+                {
+                    self.out.note_nested_reading(NestedArt::Mask(reading.id), false);
+                }
                 self.cut_nested();
                 return false;
             }
@@ -2828,7 +2837,7 @@ impl<'p> Walker<'_, 'p> {
             if !self.begin_nested_image_read(NestedImageRead::Type3Procedure(key, procedure), resource_key(&resources), depth) {
                 continue;
             }
-            let mut spaces = ScopedImageSpaces::of(NestedArt::Glyphs(key));
+            let mut spaces = ScopedImageSpaces::default();
             let decoded = self.scan_nested_stream(&stream, &resources, depth + 1, &mut spaces, ImageState::default());
             if !spaces.mixed.is_empty() {
                 self.note_type3_procedure(key, (code, procedure), spaces, &selected.font, &stream, decoded);
@@ -2923,7 +2932,7 @@ impl<'p> Walker<'_, 'p> {
             return Some(MaskSelection::Tracked { index, depth });
         }
         if self.masks.len() >= MAX_INKS {
-            return Some(MaskSelection::Untracked);
+            return Some(MaskSelection::Untracked(id));
         }
         let index = self.masks.len();
         self.masks.push(MaskReading { id, luminosity, stream, resources });
@@ -2958,7 +2967,10 @@ impl<'p> Walker<'_, 'p> {
                 self.out.external_data = true;
                 return;
             }
-            Some(MaskSelection::Untracked) => return self.cut_nested(),
+            Some(MaskSelection::Untracked(id)) => {
+                self.out.note_nested_reading(NestedArt::Mask(id), false);
+                return self.cut_nested();
+            }
             None => return,
         };
         // As with the resources, the interpreter starts the mask from where it
@@ -2968,8 +2980,9 @@ impl<'p> Walker<'_, 'p> {
             if !self.note_xobject_visibility(reading.stream.dict(), (true, true)) {
                 return;
             }
-            let mut spaces = ScopedImageSpaces::of(NestedArt::Mask(reading.id));
+            let mut spaces = ScopedImageSpaces::default();
             self.scan_nested_stream(&reading.stream, &reading.resources, depth, &mut spaces, ImageState::default());
+            self.out.note_nested_reading(NestedArt::Mask(reading.id), !spaces.cut);
             // Still discover nested masks and fonts in alpha artwork. Only a luminosity
             // mask uses the colors of its own images.
             if reading.luminosity {
@@ -4072,6 +4085,42 @@ mod tests {
             assert!(walk.out.cut.is_none());
             assert_eq!(walk.out.pattern_mixed_images.contains_key(&outer_key), painted);
             assert_eq!(walk.out.external_data, painted);
+        }
+    }
+
+    /// A soft mask that the walk read whole counts as unread once an object uses it with other resources past the
+    /// number of masks, or of readings, that the walk follows.
+    #[test]
+    fn a_soft_mask_past_the_limits_counts_as_unread() {
+        let content = "0 0 5 5 re f";
+        let group =
+            format!("<< /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency >> /Length {} >>\nstream\n{content}\nendstream", content.len());
+        let page = PdfPage {
+            resources:
+                "/ExtGState << /Soft << /SMask << /S /Luminosity /G 5 0 R >> >> >> /XObject << /Scope << /ColorSpace << /Ink /DeviceRGB >> >> >>"
+                    .into(),
+            ..PdfPage::new(100.0, 100.0, "")
+        };
+        let pdf = Pdf::new(std::sync::Arc::new(pdf_with(&[page], &[&group], None))).unwrap();
+        let page = &pdf.pages()[0];
+        let parent = page.resources();
+        let scope = parent.x_objects.get::<Dict<'_>>(b"Scope").unwrap();
+        let resources = Resources::from_parent(scope.clone(), parent.clone());
+        let painted = b"/Soft gs 0 0 5 5 re f";
+        for most_masks in [true, false] {
+            let mut ocgs = Ocgs::read(&pdf);
+            let mut fonts = FontNames::new();
+            let mut walk = walk_page(page, &mut ocgs, false, false, &mut fonts, 1024, Chunks::default());
+            walk.walk_form(painted, parent, &scope, 1);
+            let reading = walk.masks[0].clone();
+            assert_eq!(walk.out.whole_nested_art.get(&NestedArt::Mask(reading.id)), Some(&true));
+            if most_masks {
+                walk.masks.resize(MAX_INKS, reading.clone());
+            } else {
+                walk.nested_image_reads.extend((0..).take(MAX_INKS).map(|glyph| ((NestedImageRead::Type3Procedure(glyph, 0), 0), 0)));
+            }
+            walk.walk_form(painted, &resources, &scope, 1);
+            assert!(walk.out.missed_nested_image(Some(ImageScope::Mask(reading.id))), "most masks: {most_masks}");
         }
     }
 

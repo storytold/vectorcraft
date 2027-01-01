@@ -2720,15 +2720,20 @@ fn type3_probe_budget_does_not_hide_masked_image_plate_loss() {
     }
 }
 
-/// Past the limit of the scan, the interpreter tells the color space that an inline image names.
+/// Past the limit of the scan, the interpreter tells the color space that an inline image names, unless it can't
+/// decode the image.
 #[test]
 fn an_inline_image_past_the_scan_limit_reports_only_mixed_inks() {
     use crate::import_scan::{MIXED_NESTED_IMAGE, TEST_MAX_NESTED_CONTENT, UNRESOLVED_IMAGE_SPACE};
 
     let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
     let mixed = format!("[/DeviceN [/Black /Spot] /DeviceCMYK {} 0 R]", first_extra(1));
-    for (space, samples, expected) in [(mixed.as_str(), "4080", Some(MIXED_NESTED_IMAGE)), ("/DeviceRGB", "FF0000", None)] {
-        let drawing = format!("q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /Ink /BPC 8 /F /AHx ID {samples}> EI Q");
+    for (space, filter, samples, expected) in [
+        (mixed.as_str(), "/AHx", "4080", Some(MIXED_NESTED_IMAGE)),
+        ("/DeviceRGB", "/AHx", "FF0000", None),
+        ("/DeviceRGB", "[/AHx /DCT]", "FFD8", Some(UNRESOLVED_IMAGE_SPACE)),
+    ] {
+        let drawing = format!("q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /Ink /BPC 8 /F {filter} ID {samples}> EI Q");
         let cell = tiling_cell(&format!("/ColorSpace << /Ink {space} >>"), &drawing);
         let page = PdfPage {
             resources: format!("/Pattern << /P {} 0 R >>", first_extra(1) + 1),
@@ -2739,36 +2744,79 @@ fn an_inline_image_past_the_scan_limit_reports_only_mixed_inks() {
         let report = crate::import::read(&bytes, &ImportOptions::default());
         TEST_MAX_NESTED_CONTENT.set(old);
         let warnings = report.unwrap().warnings;
-        let found = warnings.iter().map(String::as_str).find(|w| [MIXED_NESTED_IMAGE, UNRESOLVED_IMAGE_SPACE].contains(w));
-        assert_eq!(found, expected, "{space}: {warnings:?}");
+        let found: Vec<_> = warnings.iter().map(String::as_str).filter(|w| [MIXED_NESTED_IMAGE, UNRESOLVED_IMAGE_SPACE].contains(w)).collect();
+        assert_eq!(found, expected.as_slice(), "{space}, {filter}: {warnings:?}");
     }
 }
 
-/// An image names a color space that differs between two cells. Where the scan reads only the first one, the color
-/// space is unresolved in the second one.
+/// An image names a color space. The second time it is drawn, in another cell, in a form in the cell or in another
+/// glyph, the resources there can give the name to another space. Where the scan leaves that out, the color space
+/// is unresolved.
 #[test]
-fn a_color_space_known_in_one_cell_is_unresolved_in_a_cell_that_was_not_read() {
+fn a_color_space_known_in_one_scope_is_unresolved_in_art_that_was_not_read() {
     use crate::import_scan::{MIXED_NESTED_IMAGE, TEST_MAX_NESTED_CONTENT, UNRESOLVED_IMAGE_SPACE};
 
     let base = first_extra(1);
     let tint = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
     let image =
         "<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /Ink /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 7 >>\nstream\n4080C0>\nendstream";
-    let drawing = "q 10 0 0 10 0 0 cm /Im Do Q";
-    let [plain, mixed] = ["/DeviceRGB".to_string(), format!("[/DeviceN [/Black /Spot] /DeviceCMYK {base} 0 R]")]
-        .map(|space| tiling_cell(&format!("/ColorSpace << /Ink {space} >> /XObject << /Im {} 0 R >>", base + 1), drawing));
-    let page = PdfPage {
-        resources: format!("/Pattern << /Plain {} 0 R /Mixed {} 0 R >>", base + 2, base + 3),
-        ..PdfPage::new(50.0, 50.0, "/Pattern cs /Plain scn 0 0 20 20 re f /Mixed scn 20 0 20 20 re f")
+    let drawing = "q 5 0 0 10 0 0 cm /Im Do Q";
+    let with_form = format!("{drawing} q 1 0 0 1 5 0 cm /Fm Do Q");
+    let glyph = "1000 0 d0 1000 0 0 1000 0 0 cm /Im Do";
+    let mixed = format!("[/DeviceN [/Black /Spot] /DeviceCMYK {base} 0 R]");
+    let rgb = "/DeviceRGB";
+    let resources = |space: &str| format!("/ColorSpace << /Ink {space} >> /XObject << /Im {} 0 R >>", base + 1);
+    let stream = |entries: &str, space: &str, content: &str| {
+        format!("<< {entries} /Resources << {} >> /Length {} >>\nstream\n{content}\nendstream", resources(space), content.len())
     };
-    let bytes = pdf_with(&[page], &[&tint, image, &plain, &mixed], None);
-    for (cells_read, expected) in [(1, UNRESOLVED_IMAGE_SPACE), (2, MIXED_NESTED_IMAGE)] {
-        let old = TEST_MAX_NESTED_CONTENT.replace(cells_read * drawing.len());
-        let report = crate::import::read(&bytes, &ImportOptions::default());
-        TEST_MAX_NESTED_CONTENT.set(old);
-        let warnings = report.unwrap().warnings;
-        let found: Vec<&str> = warnings.iter().map(String::as_str).filter(|w| [MIXED_NESTED_IMAGE, UNRESOLVED_IMAGE_SPACE].contains(w)).collect();
-        assert_eq!(found, [expected], "{cells_read} cells read: {warnings:?}");
+    let page = |resources: String, content| PdfPage { resources, ..PdfPage::new(50.0, 50.0, content) };
+    for (space, all_read, expected) in
+        [(mixed.as_str(), false, Some(UNRESOLVED_IMAGE_SPACE)), (mixed.as_str(), true, Some(MIXED_NESTED_IMAGE)), (rgb, true, None)]
+    {
+        // Each with the length of what is read before the second drawing.
+        let cases = [
+            (
+                "two cells",
+                page(format!("/Pattern << /P {} 0 R /Q {} 0 R >>", base + 2, base + 3), "/Pattern cs /P scn 0 0 20 20 re f /Q scn 20 0 20 20 re f"),
+                vec![tiling_cell(&resources(rgb), drawing), tiling_cell(&resources(space), drawing)],
+                drawing.len(),
+            ),
+            (
+                "a form in a cell",
+                page(format!("/Pattern << /P {} 0 R >>", base + 2), "/Pattern cs /P scn 0 0 20 20 re f"),
+                vec![
+                    tiling_cell(&format!("/ColorSpace << /Ink {rgb} >> /XObject << /Im {} 0 R /Fm {} 0 R >>", base + 1, base + 3), &with_form),
+                    stream("/Subtype /Form /BBox [0 0 5 10]", space, drawing),
+                ],
+                with_form.len(),
+            ),
+            (
+                "two glyphs",
+                page(format!("/Font << /F {} 0 R >>", base + 2), "BT /F 20 Tf 5 5 Td (AB) Tj ET"),
+                vec![
+                    format!(
+                        "<< /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                         /CharProcs << /A {} 0 R /B {} 0 R >> /Encoding << /Differences [65 /A /B] >> \
+                         /FirstChar 65 /LastChar 66 /Widths [1000 1000] >>",
+                        base + 3,
+                        base + 4,
+                    ),
+                    stream("", rgb, glyph),
+                    stream("", space, glyph),
+                ],
+                glyph.len(),
+            ),
+        ];
+        for (case, page, art, first) in cases {
+            let extra: Vec<&str> = [tint.as_str(), image].into_iter().chain(art.iter().map(String::as_str)).collect();
+            let bytes = pdf_with(&[page], &extra, None);
+            let old = TEST_MAX_NESTED_CONTENT.replace(if all_read { 1024 } else { first });
+            let report = crate::import::read(&bytes, &ImportOptions::default());
+            TEST_MAX_NESTED_CONTENT.set(old);
+            let warnings = report.unwrap().warnings;
+            let found: Vec<_> = warnings.iter().map(String::as_str).filter(|w| [MIXED_NESTED_IMAGE, UNRESOLVED_IMAGE_SPACE].contains(w)).collect();
+            assert_eq!(found, expected.as_slice(), "{case}, {space}, all read {all_read}: {warnings:?}");
+        }
     }
 }
 

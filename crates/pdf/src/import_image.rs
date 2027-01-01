@@ -512,18 +512,18 @@ pub(crate) fn mixed_ink_space<'a>(space: Option<&Object<'a>>) -> Option<(Array<'
 
 /// Whether the inline image `r` mixes a spot ink with other colorants in the color space that it names. The
 /// interpreter looks up the name for an inline image only. `None`: the image has too many pixels to read them
-/// for its space.
+/// for its space, or they can't be decoded.
 pub(crate) fn inline_mixed_inks(r: &RasterImage<'_>) -> Option<bool> {
     const MAX_PIXELS: u64 = 1 << 22;
     if u64::from(r.width()) * u64::from(r.height()) > MAX_PIXELS {
         return None;
     }
-    let mut mixed = false;
+    let mut mixed = None;
     r.with_inks(None, |image| {
-        mixed = matches!(&image.space, InkSpace::Inks(inks) if inks.len() > 1
-            && inks.iter().any(|ink| ink.name() != "None" && !PROCESS_PLATES.contains(&ink.name())));
+        mixed = Some(matches!(&image.space, InkSpace::Inks(inks) if inks.len() > 1
+            && inks.iter().any(|ink| ink.name() != "None" && !PROCESS_PLATES.contains(&ink.name()))));
     });
-    Some(mixed)
+    mixed
 }
 
 /// Bound dimensions, channels, and the aggregate work buffers before examining the tint stream.

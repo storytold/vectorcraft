@@ -286,14 +286,19 @@ fn only_web_links_that_show_come_in() {
     assert_eq!(kinds(&d), [(false, address("yes"))]);
 }
 
-/// A link on lines of type covers each of its quadrilaterals. One with quadrilaterals that are cut short, or that
-/// reach out of its rectangle, covers the rectangle.
+/// A link on lines of type covers each of its quadrilaterals that has an area, also one that reaches a little out of
+/// its rectangle. One with quadrilaterals that are cut short, too many, or farther out covers the rectangle.
 #[test]
 fn a_link_covers_its_quadrilaterals() {
     let (lines, whole) = ([Rect::new(10.0, 68.0, 90.0, 78.0), Rect::new(10.0, 80.0, 50.0, 90.0)], [Rect::new(10.0, 68.0, 90.0, 90.0)]);
+    let rounded = [Rect::new(9.5, 68.0, 90.0, 78.0)];
+    let too_many = "10 32 90 32 10 22 90 22 ".repeat(65);
     for (quads, expected) in [
         ("10 32 90 32 10 22 90 22 10 20 50 20 10 10 50 10", &lines[..]),
         ("10 22 90 22 90 32 10 32 10 10 50 10 50 20 10 20", &lines[..]),
+        ("10 32 90 32 10 22 90 22 10 20 50 20 10 20 50 20", &lines[..1]),
+        ("9.5 32 90 32 9.5 22 90 22", &rounded[..]),
+        (too_many.as_str(), &whole[..]),
         ("10 32 90 32 10 22 90", &whole[..]),
         ("10 32 90 32 10 22 90 22 10 20 50 20 10 0 50 0", &whole[..]),
         ("", &whole[..]),
@@ -367,9 +372,13 @@ fn links_keep_their_areas_when_an_object_would_cover_too_much() {
     }
 }
 
+/// `bytes` as a PDF string in hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    format!("<{}>", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
+}
+
 #[test]
 fn addresses_are_read_in_the_encodings_that_files_use() {
-    let hex = |bytes: &[u8]| format!("<{}>", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>());
     let utf16: Vec<u8> = "\u{feff}https://example.com/é".encode_utf16().flat_map(u16::to_be_bytes).collect();
     for (string, expected) in [
         ("( https://example.com/a%20b )".to_string(), "https://example.com/a%20b"),
@@ -383,12 +392,25 @@ fn addresses_are_read_in_the_encodings_that_files_use() {
     }
 }
 
+/// A web address that is too long, or not valid in the encoding that its byte order mark names, is left out as a
+/// whole.
 #[test]
-fn an_address_longer_than_a_pdf_string_is_left_out_with_a_warning() {
-    let page = squares(&[link(OVER_BLUE, &"x".repeat(40_000), ""), link(OVER_RED, "red", "")].concat());
-    let report = import_with_report(&pdf_with(&[page], &[], None), &ImportOptions::default()).unwrap();
-    assert_eq!(kinds(&report.document), [(false, address("red"))]);
-    assert_eq!(report.warnings, [LINKS_LEFT_OUT]);
+fn an_address_that_cannot_be_kept_is_left_out_with_a_warning() {
+    let utf16: Vec<u8> = "\u{feff}https://example.com/".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (case, string) in [
+        ("too many letters", format!("({})", address(&"x".repeat(40_000)))),
+        ("cut before the last letter", format!("({})", address(&format!("a{}b", " ".repeat(70_000))))),
+        ("odd UTF-16 length", hex(&[utf16.as_slice(), &[0]].concat())),
+        ("unpaired UTF-16 surrogate", hex(&[utf16.as_slice(), &[0xD8, 0x00]].concat())),
+        ("invalid marked UTF-8", hex(b"\xEF\xBB\xBFhttps://example.com/\xFF")),
+    ] {
+        let [x0, y0, x1, y1] = OVER_BLUE;
+        let bad = format!("<< /Subtype /Link /Rect [{x0} {y0} {x1} {y1}] /A << /S /URI /URI {string} >> >>");
+        let page = squares(&[bad, link(OVER_RED, "red", "")].concat());
+        let report = import_with_report(&pdf_with(&[page], &[], None), &ImportOptions::default()).unwrap();
+        assert_eq!(kinds(&report.document), [(false, address("red"))], "{case}");
+        assert_eq!(report.warnings, [LINKS_LEFT_OUT], "{case}");
+    }
 }
 
 /// The rectangles of links count as objects of the import, also those that the caller adds to the document.

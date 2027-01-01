@@ -5648,6 +5648,21 @@ mod tests {
                 assert_eq!((b.objects_left, b.split_objects_left), (objects - 1, split_objects));
             });
         });
+
+        for (objects, room_for, taken) in [(16, 1, 0), (16, 3, 3), (2, 2, 2)] {
+            with_builder(objects, usize::MAX, |b| {
+                let split_objects = 4;
+                b.split_objects_left = split_objects;
+                b.most_objects = objects + split_objects;
+                b.room = Some(Room::new(1, OBJECT_MEMORY));
+                b.id();
+                with_free(Some(SPARE_MEMORY + room_for * OBJECT_MEMORY), None, || {
+                    assert_eq!(b.take_objects(3), taken);
+                    assert_eq!((b.objects_left, b.split_objects_left), (objects - taken, split_objects));
+                    assert!(!b.out_of_memory());
+                });
+            });
+        }
     }
 
     /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.

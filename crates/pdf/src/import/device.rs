@@ -483,15 +483,15 @@ impl Builder<'_> {
     /// a glyph, loses the inks that it mixes there.
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         let known = self.scan.nested_image_warning(self.image_scope, key);
-        if let Some(warning) = known.or_else(|| self.missed_raster_warning(raster, key)) {
+        if let Some(warning) = known.or_else(|| self.missed_raster_warning(raster)) {
             self.warn(warning);
         }
     }
 
     /// The warning of [`Self::warn_nested_raster`] for an image that the page's walk left out at one of its
     /// limits. The interpreter knows the space of an inline image. That of another image stays unresolved.
-    fn missed_raster_warning(&self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) -> Option<&'static str> {
-        if !self.scan.missed_nested_image(self.image_scope, key) {
+    fn missed_raster_warning(&self, raster: &craft::pdf::interpret::RasterImage<'_>) -> Option<&'static str> {
+        if !self.scan.missed_nested_image(self.image_scope) {
             return None;
         }
         if raster.stream().dict().obj_id().is_some() {

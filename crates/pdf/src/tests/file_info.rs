@@ -305,6 +305,8 @@ fn a_pdf_a_file_is_told_by_its_xmp_packet() {
         ("another namespace", element.replace("www.aiim.org", "example.com"), false),
         ("another resource beside the file's own without a part", of_a_part, false),
         ("the namespace alone", description(namespace, ""), false),
+        ("unknown part", description(namespace, "<pdfaid:part>unknown</pdfaid:part>"), false),
+        ("part zero", description(namespace, "<pdfaid:part>0</pdfaid:part>"), false),
     ] {
         assert_eq!(is_pdf_a(Some(&packet(&body))), told, "{case}");
     }

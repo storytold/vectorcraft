@@ -4592,8 +4592,9 @@ entry. A mask that has more samples than its image across or down, or fewer but 
 opacity mask at its own resolution, and so does one of which the pixels are hard where the image is smooth or smooth
 where the image's are hard. An image in a pattern's cell counts at the size the pattern draws it, and a pattern drawn
 at two sizes gets a swatch for each when one of its images is pixelated at only one of them. The importer reads the cell
-of a colored pattern at most 32 times. A use at yet another size then takes the swatch of the nearest size, with a
-warning. The images of a PDF/A file that VectorCraft wrote stay smooth.
+of a colored pattern at most 32 times, or 33 times when its art has a blend mode. A use of the pattern at yet another
+size then takes the swatch of the nearest size, with a warning. The images of a PDF/A file that VectorCraft wrote stay
+smooth.
 `colorMode: "rgb" | "cmyk"` opens any file in that mode instead, its colours converted as `file.documentColorMode` does
 (`grays` too):
 
@@ -17636,12 +17637,13 @@ PDF import reads each link annotation that shows and opens an `http:`, `https:` 
 object becomes the URL of that object. Any other link, such as one on a part of a line of type, becomes a rectangle
 without a fill or stroke that has the address as its URL and the name `<Hyperlink>`. The rectangle is on top of the
 page's layer, or on a top layer named Hyperlinks in a file with layers. Where two links overlap, the upper one becomes a
-rectangle too when its object lies below the lower link. It also becomes one when the object of either link is so much
-larger than the link that it would take more than a quarter of the other link's area. A file that opens from its editing
-data has only the URLs of that data. The import leaves out links to pages and files, relative addresses, scripts and the
-other kinds of annotations. It also leaves out, with a warning, an address longer than 32,767 bytes, the links past the
-first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a file, and the rectangles past the number of
-objects that an import can make.
+rectangle too when its object lies below the lower link. It also becomes one when the object of either link would
+cover more than a quarter of the other link's area in addition to what its own link covers of that area. A file that
+opens from its editing data has only the URLs of that data. The import leaves out links to pages and files, relative
+addresses, scripts and the other kinds of annotations. It also leaves out, with a warning, an address longer than
+32,767 bytes or one that is not valid in the encoding that its byte order mark names. The same warning covers the links
+past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a file, and the rectangles past the
+number of objects that an import can make.
 Expand, Outline Stroke, Create Outlines and Break Link to Symbol give an object's URL and SVG id to the art that
 replaces it, once.
 The image map of a JPEG export (`imageMap`) leaves out, with a warning, an object whose URL is a `javascript:`,

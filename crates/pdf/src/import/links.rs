@@ -15,11 +15,12 @@ use super::state::Builder;
 use super::{Affine, Rect};
 use crate::export::{MAX_PDF_STRING_BYTES, opens};
 use crate::import_mask::contains;
-use crate::import_scan::{Ocgs, text_string};
+use crate::import_scan::Ocgs;
 use crate::{ArtPages, CropTo, ImportOptions};
 
-/// The warning for the links past the limits below.
-pub(crate) const LINKS_LEFT_OUT: &str = "the file has more web links, or longer addresses, than an import takes: the rest were left out";
+/// The warning for web links past the import limits or with unreadable addresses.
+pub(crate) const LINKS_LEFT_OUT: &str =
+    "some web links were left out: the file has more than an import takes, or their addresses are too long or can't be read";
 
 /// The layer for the rectangles of links in a file with layers.
 pub(crate) const LINKS_LAYER: &str = "Hyperlinks";
@@ -37,8 +38,7 @@ const MAX_AREAS: usize = 50_000;
 /// after its first.
 const MAX_ADDRESS_BYTES: usize = 16 << 20;
 
-/// Most bytes of one address that are decoded: an address in UTF-16 that has more is longer than
-/// [`MAX_PDF_STRING_BYTES`].
+/// Limits the bytes decoded for one address. The limit has room for a UTF-16 address and its byte order mark.
 const MAX_DECODED_BYTES: usize = 2 * MAX_PDF_STRING_BYTES + 4;
 
 /// Most quadrilaterals of a link. One with more covers its rectangle.
@@ -197,12 +197,12 @@ impl Links {
             if !self.spend(uri.len()) {
                 return;
             }
-            let address = address_text(uri.get(..MAX_DECODED_BYTES).unwrap_or(&uri));
+            let (address, valid) = address_text(uri.get(..MAX_DECODED_BYTES).unwrap_or(&uri));
             let address = address.trim();
             if !opens(address) {
                 continue;
             }
-            if address.len() > MAX_PDF_STRING_BYTES {
+            if uri.len() > MAX_DECODED_BYTES || !valid || address.len() > MAX_PDF_STRING_BYTES {
                 self.left_out = true;
                 continue;
             }
@@ -367,14 +367,25 @@ fn uri<'a>(link: &Dict<'a>) -> Option<object::String<'a>> {
     action.get(b"URI")
 }
 
-/// The text of an address: 7-bit ASCII by the standard, or UTF-8 or UTF-16 as some writers have it. In
-/// another encoding, the bytes past ASCII are percent-encoded (RFC 3986 §2.1).
-fn address_text(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return text_string(bytes);
+/// Decodes an address and tells whether it is valid in the encoding marked by its byte order mark.
+/// Without a mark, accepts UTF-8 or percent-encodes the bytes past ASCII (RFC 3986 §2.1).
+fn address_text(bytes: &[u8]) -> (String, bool) {
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (pairs, tail) = rest.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|c| u16::from_be_bytes(*c)).collect();
+        return match String::from_utf16(&units) {
+            Ok(text) => (text, tail.is_empty()),
+            Err(_) => (String::from_utf16_lossy(&units), false),
+        };
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return match std::str::from_utf8(rest) {
+            Ok(text) => (text.to_string(), true),
+            Err(_) => (String::from_utf8_lossy(rest).into_owned(), false),
+        };
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
+        return (text.to_string(), true);
     }
     let mut text = String::with_capacity(bytes.len());
     for &b in bytes {
@@ -384,11 +395,12 @@ fn address_text(bytes: &[u8]) -> String {
             text.push_str(&format!("%{b:02X}"));
         }
     }
-    text
+    (text, true)
 }
 
-/// The areas that the link annotation `link` covers, in the page's user space: the boxes of its
-/// quadrilaterals when they are all in its rectangle, else the rectangle.
+/// Returns the areas that the link covers in the page's user space. Quadrilaterals without area are ignored.
+/// Uses the remaining boxes if they extend at most 1 pt past the rectangle to allow for rounding.
+/// Uses the rectangle if no boxes qualify, a box exceeds the tolerance, or the list is incomplete or too long.
 fn areas(link: &Dict<'_>) -> Vec<Rect> {
     let Some(r) = link.get::<object::Rect>(b"Rect") else { return vec![] };
     let rect = Rect::new(r.x0, r.y0, r.x1, r.y1);

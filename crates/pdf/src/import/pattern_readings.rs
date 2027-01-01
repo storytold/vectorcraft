@@ -11,8 +11,9 @@ use super::{Arc, BlendMode, HashSet, Node, NodeKind, Paint};
 /// same wherever it has the same size, so all of its readings count.
 const PATTERN_REUSE: u32 = 16;
 
-/// A colored tiling pattern is read at most this many times. A use at yet another size takes the swatch read at
-/// the nearest one.
+/// A colored tiling pattern is read at most this many times, and once more when its art blends and none of its
+/// swatches is for the object ([`CellArt::takes`]). After that, a use at another size takes the swatch read at the
+/// nearest one.
 const MAX_READINGS: u32 = 2 * PATTERN_REUSE;
 
 /// What the cell of a tiling pattern draws, as far as it tells two readings of the cell apart.
@@ -66,7 +67,9 @@ impl CellArt {
 
 /// A swatch made for a tiling pattern.
 pub(super) struct PatternReading {
+    /// What the cell drew, for comparison with other readings of it.
     pub(super) art: CellArt,
+    /// The name of the swatch in the document.
     pub(super) name: String,
     /// The size that the art was read at.
     pub(super) size: ArtSize,
@@ -90,11 +93,11 @@ impl PatternReadings {
     pub(super) fn known(&self, size: &ArtSize, lifts: bool, colored: bool) -> Option<(&PatternReading, bool)> {
         let mut seen = self.swatches.iter().filter(|r| r.size.fits(size));
         let (made, times) = match (seen.next(), seen.next(), seen.next()) {
-            (None, ..) if colored => return self.nearest(size, lifts).map(|r| (r, true)),
             (Some(one), None, None) if one.art.takes(lifts) => (one, one.times),
             (Some(a), Some(b), None) if a.art.lifted != b.art.lifted && a.art.blend == b.art.blend && a.art.paints == b.art.paints => {
                 (if a.art.lifted == lifts { a } else { b }, a.times.saturating_add(b.times))
             }
+            _ if colored => return self.nearest(size, lifts).map(|r| (r, true)),
             _ => return None,
         };
         let times = if colored { self.times } else { times };
@@ -167,6 +170,32 @@ mod tests {
             [7.0, 7.2, 7.8, 0.3, 1000.0].map(known),
             [("7", false), ("7", true), ("8", true), ("1", true), (largest.as_str(), true)].map(Some)
         );
+    }
+
+    /// The cell blends, and its first 40 uses are by objects that can take its blend mode. The next 40 are by
+    /// objects that cannot, which need a swatch of their own.
+    #[test]
+    fn a_colored_cell_that_blends_is_read_once_more_for_objects_of_the_other_kind() {
+        let mut readings = PatternReadings::default();
+        let last = MAX_READINGS.to_string();
+        for lifts in [true, false] {
+            for i in 1..=40 {
+                let size = at(f64::from(i));
+                let known = readings.known(&size, lifts, true).map(|(r, nearest)| (r.name.as_str(), nearest));
+                let expected = match (lifts, i) {
+                    (true, _) if i > MAX_READINGS => Some((last.as_str(), true)),
+                    (false, 2..) => Some(("1", true)),
+                    _ => None,
+                };
+                assert_eq!(known, expected, "size {i}, lifts {lifts}");
+                if known.is_none() {
+                    let art = CellArt { blend: BlendMode::Multiply, lifted: lifts, ..cell(i) };
+                    assert!(readings.again(&art, &size).is_none());
+                    readings.add(art, i.to_string(), size);
+                }
+            }
+        }
+        assert_eq!(readings.times, MAX_READINGS + 1);
     }
 
     /// Only reading an uncolored cell tells the color that it draws in.
