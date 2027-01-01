@@ -2825,8 +2825,8 @@ struct ParentState {
     /// the step that entered symbol editing: leaving it with no change takes the step back.
     editing: Option<(NodeId, Option<u64>)>,
     /// The parent, and how often leaving symbol editing had taken the entering step back
-    /// (`DocState::symbol_entries_taken_back`): an undo group's step can also make a group in another
-    /// layer.
+    /// (`DocState::symbol_entries_taken_back`). A later entry that joined the step of an earlier edit has
+    /// no serial of its own, and the layer it makes can have the parent's id.
     entries: (NodeId, usize),
 }
 
