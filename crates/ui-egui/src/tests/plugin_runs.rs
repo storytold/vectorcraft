@@ -351,11 +351,17 @@ fn a_filter_that_waits_ends_with_cancel_or_a_change() {
     }
 }
 
-/// Installs filter `id`, which is given the type in `scope` and returns `output`.
-fn install_type_filter(app: &mut VectorcraftApp, id: &str, scope: &str, output: &str) {
-    let may = ["doc.read", "doc.write"];
-    let manifest =
+/// Installs filter `id`, which is given the type in `scope`, may call `commands` and returns `output`.
+fn install_type_filter(app: &mut VectorcraftApp, id: &str, scope: &str, commands: &[&str], output: &str) {
+    let mut may = vec!["doc.read", "doc.write"];
+    if !commands.is_empty() {
+        may.push("commands");
+    }
+    let mut manifest =
         json!({"id": id, "name": format!("Test {id}"), "kind": "filter", "api": 7, "permissions": may, "inputs": ["type"], "inputScope": scope});
+    if !commands.is_empty() {
+        manifest["commandAllowlist"] = json!(commands);
+    }
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest.to_string(), output)).unwrap());
     app.run("plugin.install", json!({"dataBase64": data, "grant": may})).unwrap();
 }
@@ -409,7 +415,7 @@ fn a_filter_does_not_start_once_its_caret_moved_to_another_layer() {
     for (family, web) in [("Filter Caret Sans", false), ("Filter Web Caret Sans", true)] {
         let (mut app, fake) = if web { web_app() } else { (app(), Fake::default()) };
         let jobs = hold_jobs(&mut app);
-        install_type_filter(&mut app, id, "activeLayer", r#"{"objects":[]}"#);
+        install_type_filter(&mut app, id, "activeLayer", &[], r#"{"objects":[]}"#);
         let [_, last] = caret_at_the_end_of_a_frame(&mut app, family, true);
 
         add_wide_font(family);
@@ -484,28 +490,9 @@ fn a_waiting_filter_reports_a_preparation_error_after_layout() {
     assert!(registry::remove(id));
 }
 
-/// The worker is given type laid out in the fonts the next frame draws with, and the frame of type that the
-/// filter was started on, also when the Type tool's caret moves to the next frame with its character.
-#[test]
-fn on_the_web_a_filter_started_before_font_layout_applies_after_it() {
+/// The type that the first worker was given: the ID and the text of each object.
+fn given_type(fake: &Fake) -> Vec<(serde_json::Value, String)> {
     use vectorcraft_plugins::worker::ToWorker;
-    if !crate::testing::in_own_process("tests::plugin_runs::on_the_web_a_filter_started_before_font_layout_applies_after_it") {
-        return;
-    }
-    const FAMILY: &str = "Filter Web Sans";
-    let id = "test.ui.web.fontlayout";
-    let (mut app, fake) = web_app();
-    let [first, last] = caret_at_the_end_of_a_frame(&mut app, FAMILY, false);
-    let triangle = serde_json::from_str::<serde_json::Value>(TRIANGLE).unwrap()["objects"][0].clone();
-    install_type_filter(&mut app, id, "selection", &json!({"objects": [{"id": first.0}, triangle]}).to_string());
-    let (stood_in, undo) = (shown_text(&app, first), app.session.doc().unwrap().history.undo.len());
-    add_wide_font(FAMILY);
-
-    plugin_runs::start(&mut app, json!({"id": id})).unwrap();
-    assert_eq!(app.session.tool_options()["editing"], last.0);
-    app.session.poll_fonts();
-    fake.ready(0);
-    plugin_runs::poll(&mut app);
     let input = fake.worker(0).sent.borrow().iter().find_map(|message| match ToWorker::decode(message) {
         Some(ToWorker::Run { input, .. }) => serde_json::from_slice::<serde_json::Value>(&input).ok(),
         _ => None,
@@ -514,16 +501,45 @@ fn on_the_web_a_filter_started_before_font_layout_applies_after_it() {
     let text_of = |object: &serde_json::Value| -> String {
         object["text"]["runs"].as_array().unwrap().iter().map(|run| run["text"].as_str().unwrap()).collect()
     };
-    let given: Vec<_> = input["objects"].as_array().unwrap().iter().map(|object| (object["id"].clone(), text_of(object))).collect();
-    let laid_out = shown_text(&app, first);
-    assert!(laid_out.len() < stood_in.len(), "the frame shows {laid_out:?}, and showed {stood_in:?} before");
-    assert_eq!(given, [(json!(first.0), laid_out)]);
+    input["objects"].as_array().unwrap().iter().map(|object| (object["id"].clone(), text_of(object))).collect()
+}
 
-    fake.serve(0);
-    plugin_runs::poll(&mut app);
-    assert!(app.plugin_runs.running.is_empty());
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{}", app.ui.status);
-    assert!(registry::remove(id));
+/// The worker is given type laid out in the fonts the next frame draws with, and the frame of type that the
+/// filter was started on, also when the Type tool's caret moves to the next frame with its character. The
+/// worker of a filter that calls commands is given the same when the filter runs on the selection.
+#[test]
+fn on_the_web_a_filter_started_before_font_layout_applies_after_it() {
+    if !crate::testing::in_own_process("tests::plugin_runs::on_the_web_a_filter_started_before_font_layout_applies_after_it") {
+        return;
+    }
+    let id = "test.ui.web.fontlayout";
+    let triangle = serde_json::from_str::<serde_json::Value>(TRIANGLE).unwrap()["objects"][0].clone();
+    for (family, commands, params) in [
+        ("Filter Web Sans", &[][..], json!({"id": id})),
+        ("Filter Web Calls Sans", &["select.all"][..], json!({"id": id, "params": {}, "useSelection": true})),
+    ] {
+        let (mut app, fake) = web_app();
+        let [first, last] = caret_at_the_end_of_a_frame(&mut app, family, false);
+        install_type_filter(&mut app, id, "selection", commands, &json!({"objects": [{"id": first.0}, triangle]}).to_string());
+        let (stood_in, undo) = (shown_text(&app, first), app.session.doc().unwrap().history.undo.len());
+        add_wide_font(family);
+
+        plugin_runs::start(&mut app, params).unwrap();
+        assert_eq!(app.session.plugin_calls_open(), !commands.is_empty(), "{family}");
+        assert_eq!(app.session.tool_options()["editing"], last.0, "{family}");
+        app.session.poll_fonts();
+        fake.ready(0);
+        plugin_runs::poll(&mut app);
+        let laid_out = shown_text(&app, first);
+        assert!(laid_out.len() < stood_in.len(), "{family}: the frame shows {laid_out:?}, and showed {stood_in:?} before");
+        assert_eq!(given_type(&fake), [(json!(first.0), laid_out)], "{family}");
+
+        fake.serve(0);
+        plugin_runs::poll(&mut app);
+        assert!(app.plugin_runs.running.is_empty(), "{family}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{family}: {}", app.ui.status);
+        assert!(registry::remove(id));
+    }
 }
 
 /// A filter started over typing whose text is in the document applies while the typing is still open,
