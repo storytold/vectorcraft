@@ -1736,6 +1736,9 @@ impl Session {
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
+        // A lent selection tool can hide the Type tool's selection.
+        let _ = self.give_back_tool(self.last_view);
+        self.measure_type_for_script();
         // The text the person has selected, which the script reads and the tool gets back.
         let user_text = self.user_text();
         self.restart_tool();
