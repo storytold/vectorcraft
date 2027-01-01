@@ -2329,7 +2329,7 @@ fn with_drawing_effects(node: &Node, clear_shapes: bool) -> Cow<'_, Node> {
         let painted = shows && (instance || paints(item));
         draws_effects(node, item) && (painted || item.effects().iter().any(paints_without_art))
     };
-    let Appearance { items, effects, .. } = &node.appearance;
+    let Appearance { items, effects, .. } = &*node.appearance;
     let mut drawn = Cow::Borrowed(node);
     for (at, item) in items.iter().enumerate() {
         if shows_any(item.effects()) && !draws(item) {

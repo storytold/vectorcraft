@@ -1001,27 +1001,34 @@ impl BrushArtColors {
 }
 
 /// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
-/// of them. The first use of a kept one at each other tint is picked too, without counting: the warnings about
-/// links at such tints need it (`Reader::file_swatches`). All tints that show none of it ([`Named::is_blank`])
-/// are one.
+/// of them. The first use of a kept one at each other tint is picked too, which the warnings about links at such
+/// tints need (`Reader::file_swatches`): up to the same number in all, and apart from that the first one at a tint
+/// that shows none of it ([`Named::is_blank`]). Past that number the warning on alike tints can be missing.
 #[derive(Debug)]
 pub(super) struct FirstColors {
     limit: usize,
-    /// The names and kinds kept, each with the bits of the tints that a use of it was kept for.
+    /// The names and kinds kept, each with the bits of the tints that a use of it was kept for. All tints that show
+    /// none of it are one.
     kept: HashMap<(String, bool), HashSet<u32>>,
+    /// How many uses were kept for another tint than the first one of their name and kind, without those that show none
+    /// of the color.
+    more_tints: usize,
 }
 
 impl FirstColors {
     pub(super) fn new(limit: usize) -> Self {
-        Self { limit, kept: HashMap::new() }
+        Self { limit, kept: HashMap::new(), more_tints: 0 }
     }
 
     /// Whether `n`, the next color in order, is kept.
     pub(super) fn keep(&mut self, n: &Named) -> bool {
-        let tint = if n.is_blank() { 0.0_f32 } else { n.tint }.to_bits();
+        let blank = n.is_blank();
+        let tint = if blank { 0.0_f32 } else { n.tint }.to_bits();
         let key = (n.name.clone(), n.spot);
         if let Some(tints) = self.kept.get_mut(&key) {
-            return tints.insert(tint);
+            let new = (blank || self.more_tints < self.limit) && tints.insert(tint);
+            self.more_tints += usize::from(new && !blank);
+            return new;
         }
         let room = self.kept.len() < self.limit;
         if room {

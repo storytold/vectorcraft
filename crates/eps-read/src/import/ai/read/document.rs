@@ -4386,6 +4386,25 @@ mod tests {
         assert_eq!([wraps(guide), wraps(square(2))], [false, true]);
     }
 
+    /// The colors of brush art keep the first use of a name at each tint, as many more than the names as the limit allows,
+    /// and one at no tint apart from those.
+    #[test]
+    fn the_colors_of_brush_art_keep_the_tints_of_a_name_up_to_a_limit() {
+        use super::*;
+
+        let uses = [("A", 1.0), ("A", 0.5), ("A", 0.5), ("B", 1.0), ("A", 0.25), ("A", 0.125), ("B", 0.5), ("A", 0.0), ("A", 0.0), ("C", 1.0)];
+        let named = |(name, tint): (&str, f32)| super::super::Named {
+            name: name.to_string(),
+            color: vectorcraft_color::Color::rgb(1.0, 0.0, 0.0),
+            rgb: None,
+            tint,
+            spot: true,
+        };
+        let mut first = FirstColors::new(2);
+        let kept: Vec<_> = uses.into_iter().filter(|n| first.keep(&named(*n))).collect();
+        assert_eq!(kept, [("A", 1.0), ("A", 0.5), ("B", 1.0), ("A", 0.25), ("A", 0.0)]);
+    }
+
     #[test]
     fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
         use super::*;
