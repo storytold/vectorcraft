@@ -2234,10 +2234,11 @@ fn unpaint(node: &mut Node) {
 /// The bounds of the live objects that the page draws.
 #[derive(Default)]
 struct LiveArt {
-    /// Those of each object without objects in it, and where the geometry effects of an object draw it.
+    /// Those of each object without objects in it, and where the geometry effects of an object draw it or each of its
+    /// copies ([`copy_bounds`]).
     objects: Vec<Rect>,
     /// Those of each object that the page can draw as several, each smaller than it: a symbol instance,
-    /// type, a blend, an object with effects. What the effects draw has bounds of its own.
+    /// type, a blend, an object with effects. What the effects draw has bounds of its own, and so has each of the copies.
     in_pieces: Vec<Rect>,
 }
 
@@ -2259,9 +2260,44 @@ impl LiveArt {
     }
 }
 
-/// Does `node` have effects, on itself or on one of its fills and strokes?
+/// Does `node` have effects that show, on itself or on one of its fills and strokes that shows?
 fn has_effects(node: &Node) -> bool {
-    !node.appearance.effects.is_empty() || node.appearance.items.iter().any(|item| !item.effects().is_empty())
+    shows_any(&node.appearance.effects) || has_item_effects(node)
+}
+
+/// Does a fill or stroke of `node` that shows have effects of its own that show?
+fn has_item_effects(node: &Node) -> bool {
+    node.appearance.items.iter().any(|item| item.visible() && shows_any(item.effects()))
+}
+
+/// Does one of `effects` show?
+fn shows_any(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.visible)
+}
+
+/// The most copies of an object that [`copy_bounds`] gives bounds of their own.
+const MAX_COPIES_BOUNDED: usize = 256;
+
+/// The bounds of `node` at each place where its Transform effects draw it, without room for the images of its other
+/// effects (`symbols` as in [`collect_live`]). `None` when an effect of it that shows draws more than such an image, when one
+/// is on a fill or stroke, when there are more than [`MAX_COPIES_BOUNDED`] places, or when they can't be told apart
+/// ([`vectorcraft_effects::transform_places`]).
+fn copy_bounds(node: &Node, symbols: &SymbolBoxes<'_>) -> Option<Vec<Rect>> {
+    let only_moves = |e: &vectorcraft_doc::Effect| !e.visible || e.id == "distort.transform" || vectorcraft_effects::is_raster(&e.id);
+    if has_item_effects(node) || !node.appearance.effects.iter().all(only_moves) {
+        return None;
+    }
+    let own = node.visual_bounds_with(symbols)?;
+    let places = vectorcraft_effects::transform_places(node, MAX_COPIES_BOUNDED)?;
+    Some(places.into_iter().map(|(at, _)| at.transform_rect_bbox(own)).collect())
+}
+
+/// `copies`, the bounds of an object's copies ([`copy_bounds`]), each with the room that `all`, the bounds of what all
+/// its effects draw, has past them on each side. Images such as a shadow lie there, and strokes that keep their weight.
+fn with_room(copies: &[Rect], all: Rect) -> impl Iterator<Item = Rect> + '_ {
+    let drawn = copies.iter().copied().reduce(|a, b| a.union(b)).unwrap_or(all);
+    let room = all.union(drawn) - drawn;
+    copies.iter().map(move |copy| *copy + room)
 }
 
 /// Can the page draw `node` as several objects that aren't objects in it?
@@ -2284,8 +2320,14 @@ fn collect_live(node: &Node, symbols: &SymbolBoxes<'_>, unread: &BTreeSet<NodeId
         live.in_pieces.extend(own());
     }
     if has_effects(node) {
-        live.in_pieces.extend(vectorcraft_render::effect_bounds(symbols, node));
-        live.objects.extend(vectorcraft_effects::preview::visual_bounds(symbols, node).filter(|drawn| Some(*drawn) != own()));
+        let (own, all) = (own(), vectorcraft_render::effect_bounds(symbols, node));
+        if let Some((copies, all)) = copy_bounds(node, symbols).zip(all) {
+            live.in_pieces.extend(with_room(&copies, all));
+            live.objects.extend(copies.into_iter().filter(|copy| Some(*copy) != own));
+        } else {
+            live.in_pieces.extend(all);
+            live.objects.extend(vectorcraft_effects::preview::visual_bounds(symbols, node).filter(|drawn| Some(*drawn) != own));
+        }
     }
     if let Some(children) = node.children() {
         let non_printing = non_printing_in(node, non_printing);
@@ -9469,51 +9511,121 @@ mod candidate_tests {
         }
     }
 
+    /// Puts an effect on a live object.
+    type PutEffect = fn(&mut Document, Node, vectorcraft_doc::Effect) -> Node;
+
+    const ON_THE_OBJECT: (&str, PutEffect) = ("the object", |_, mut object, effect| {
+        object.appearance.effects.push(effect);
+        object
+    });
+
+    const ON_ITS_FILL: (&str, PutEffect) = ("its fill", |_, mut object, effect| {
+        object.appearance.items[0].effects_mut().push(effect);
+        object
+    });
+
+    const ON_A_GROUP: (&str, PutEffect) = ("a group around it", |doc, object, effect| {
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+        around.appearance.effects.push(effect);
+        around
+    });
+
+    /// On a second fill of the object, which is hidden.
+    const ON_A_HIDDEN_FILL: (&str, PutEffect) = ("a hidden fill", |_, mut object, effect| {
+        let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        fill.visible = false;
+        fill.effects.push(effect);
+        object.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+        object
+    });
+
     /// What effects draw of a live object is live art, be they on it, on its fill or on a group around it. A group doesn't
     /// take the page art in the other box of its placed file when a live object is moved or copied there, and page art can't
-    /// take the place of a group when a live object is moved into the group's own bounds.
+    /// take the place of a group when a live object is moved or copied into the group's own bounds.
     #[test]
     fn a_group_leaves_what_the_effects_of_a_live_object_draw() {
-        type Put = fn(&mut Document, Node, vectorcraft_doc::Effect) -> Node;
-        let puts: [(&str, Put); 3] = [
-            ("the object", |_, mut object, effect| {
-                object.appearance.effects.push(effect);
-                object
-            }),
-            ("its fill", |_, mut object, effect| {
-                object.appearance.items[0].effects_mut().push(effect);
-                object
-            }),
-            ("a group around it", |doc, object, effect| {
-                let mut around = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
-                around.appearance.effects.push(effect);
-                around
-            }),
-        ];
         let far = Rect::new(80.0, 10.0, 90.0, 20.0);
         // Between the group's square and its file, and that place moved out of the group.
         let (between, outside) = (Rect::new(22.0, 12.0, 28.0, 18.0), Rect::new(72.0, 12.0, 78.0, 18.0));
-        for (on, put) in puts {
-            for (from, copies, drawn) in [(far, 0, ELSEWHERE), (far, 1, ELSEWHERE), (outside, 0, between)] {
-                let what = format!("effects on {on}, {copies} copies drawn at {drawn:?}");
-                let mut doc = Document::new(100.0, 100.0);
-                let (group, file) = group_with_file(&mut doc);
-                let object = filled_rect(&mut doc, from, vectorcraft_color::Color::BLACK);
-                let params = serde_json::json!({"moveH": drawn.x0 - from.x0, "copies": copies});
-                let live = put(&mut doc, object, vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
-                doc.insert(Some(doc.layers[0].id), 1, live).unwrap();
-                let squares = [SQUARE, drawn, from];
-                let page = page_of_squares(&squares[..2 + copies]);
-                let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
-                let unread = [(group, vec!["placed files".into()])];
-                let result = replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new());
-                if drawn == between {
-                    assert_eq!(result, Err("an unread object's bounds also contain live art".to_string()), "{what}");
-                } else {
-                    assert!(result.is_ok(), "{what}: {result:?}");
-                    assert_eq!(path_boxes(&doc, group), [SQUARE], "{what}");
-                }
+        let moves = [(far, 0, ELSEWHERE), (far, 1, ELSEWHERE), (outside, 0, between)];
+        let each = [ON_THE_OBJECT, ON_ITS_FILL, ON_A_GROUP].into_iter().flat_map(|put| moves.map(|moved| (put, moved)));
+        // The copies of a fill have one box for all, which reaches out of the group.
+        let copied_into_the_group = [ON_THE_OBJECT, ON_A_GROUP].map(|put| (put, (outside, 1, between)));
+        for ((on, put), (from, copies, drawn)) in each.chain(copied_into_the_group) {
+            let what = format!("effects on {on}, {copies} copies drawn at {drawn:?}");
+            let mut doc = Document::new(100.0, 100.0);
+            let (group, file) = group_with_file(&mut doc);
+            let object = filled_rect(&mut doc, from, vectorcraft_color::Color::BLACK);
+            let params = serde_json::json!({"moveH": drawn.x0 - from.x0, "copies": copies});
+            let live = put(&mut doc, object, vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            doc.insert(Some(doc.layers[0].id), 1, live).unwrap();
+            let squares = [SQUARE, drawn, from];
+            let page = page_of_squares(&squares[..2 + copies]);
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(group, vec!["placed files".into()])];
+            let result = replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new());
+            if drawn == between {
+                assert_eq!(result, Err("an unread object's bounds also contain live art".to_string()), "{what}");
+            } else {
+                assert!(result.is_ok(), "{what}: {result:?}");
+                assert_eq!(path_boxes(&doc, group), [SQUARE], "{what}");
             }
+        }
+    }
+
+    /// Each copy that a Transform effect draws has bounds of its own, with room for the object's shadow.
+    #[test]
+    fn each_copy_of_a_live_object_has_bounds_with_room_for_its_shadow() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut object = filled_rect(&mut doc, SQUARE, vectorcraft_color::Color::BLACK);
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        object.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 5.0, "y": 0.0, "blur": 0.0})));
+        let with_shadow = vectorcraft_render::effect_bounds(&doc.symbol_boxes(), &object).unwrap();
+        assert_eq!(with_shadow.x1, SQUARE.x1 + 5.0);
+        object.appearance.effects.insert(0, effect("distort.transform", serde_json::json!({"moveH": 30.0, "copies": 2})));
+        let mut live = LiveArt::default();
+        collect_live(&object, &doc.symbol_boxes(), &BTreeSet::new(), false, &mut live);
+        let copies = |b: Rect| [30.0, 60.0].map(|x| b + craft_geom::Vec2::new(x, 0.0));
+        let [second, third] = copies(SQUARE);
+        assert_eq!(live.objects, [second, third, SQUARE]);
+        let [second, third] = copies(with_shadow);
+        assert_eq!(live.in_pieces, [SQUARE, with_shadow, second, third]);
+    }
+
+    /// The boxes of the paths in the group of [`group_with_file`] when it comes in as the art of a page with a square on each
+    /// of `squares`. A live object on `from` is over it, with a Transform effect from `put` that copies it 30 points to the
+    /// right when the effect `shows`.
+    fn boxes_beside_a_copied_object(from: Rect, put: PutEffect, shows: bool, squares: &[Rect]) -> Vec<Rect> {
+        let mut doc = Document::new(100.0, 100.0);
+        let (group, file) = group_with_file(&mut doc);
+        let object = filled_rect(&mut doc, from, vectorcraft_color::Color::BLACK);
+        let params = serde_json::json!({"moveH": 30.0, "copies": 1});
+        let live = put(&mut doc, object, vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: shows });
+        doc.insert(Some(doc.layers[0].id), 1, live).unwrap();
+        let page = page_of_squares(squares);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(group, vec!["placed files".into()])];
+        replace_unread(&mut doc, &frame, &unread, &[(file, ELSEWHERE)], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        path_boxes(&doc, group)
+    }
+
+    /// A group takes the page art in the other box of its placed file when that box is between a live object and its copy.
+    #[test]
+    fn a_group_takes_the_art_between_the_copies_of_a_live_object() {
+        let from = Rect::new(45.0, 10.0, 55.0, 20.0);
+        let squares = [SQUARE, from, ELSEWHERE, Rect::new(75.0, 10.0, 85.0, 20.0)];
+        for (on, put) in [ON_THE_OBJECT, ON_A_GROUP] {
+            assert_eq!(boxes_beside_a_copied_object(from, put, true, &squares), [SQUARE, ELSEWHERE], "effects on {on}");
+        }
+    }
+
+    /// A live object whose only effect is hidden, or is on a hidden fill, is no object in pieces: a group takes the page art
+    /// in the other box of its placed file when that art lies on the object.
+    #[test]
+    fn a_hidden_effect_of_a_live_object_draws_nothing() {
+        let from = Rect::new(50.0, 5.0, 95.0, 45.0);
+        for ((on, put), shows) in [(ON_THE_OBJECT, false), (ON_ITS_FILL, false), (ON_A_HIDDEN_FILL, true)] {
+            assert_eq!(boxes_beside_a_copied_object(from, put, shows, &[SQUARE, from, ELSEWHERE]), [SQUARE, ELSEWHERE], "effects on {on}");
         }
     }
 

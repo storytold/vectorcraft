@@ -1135,10 +1135,12 @@ impl Texts {
         // Any paragraph style can be under a character style. Where some give a weight, a style that sets one itself
         // would hide it, so only the styles of type over a stroke turned off do.
         let over_off = if turned_off && given { self.char_sheets_over(ParaWeight::TurnedOff) } else { HashSet::new() };
-        let over_given = if given && !own_data { self.char_sheets_over(ParaWeight::Given) } else { HashSet::new() };
         let inherits = [false, true].map(|turned_off| self.styles_inherit_weights(own_data, turned_off));
         let scale_of = |name: &str| style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
         let normal_scale = scale_of(NORMAL_CHAR_STYLE);
+        // A paragraph can also give a weight that no paragraph style has.
+        let scales_differ = self.char_style_names.iter().flatten().any(|name| !same_scale(scale_of(name), normal_scale));
+        let over_given = if scales_differ && !own_data { self.char_sheets_over(ParaWeight::Given) } else { HashSet::new() };
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -5017,13 +5019,16 @@ mod tests {
             let given = [character_defs.last().map(|def| weight(&def.attrs)), paragraph_defs.last().map(|def| weight(&def.char_attrs))];
             assert_eq!(given, weights.map(Some), "{own_data}, {normal_paragraph}, {character} and {paragraph} under {scale}");
         }
-        // Type in the character style is in a paragraph that gives no weight, or in one that does.
-        for (paragraph, given) in [(0, Some(12.0)), (1, None)] {
-            let mut texts = texts_of(&[("Normal", ""), ("Heavy", "/5 << /32 << /63 5 >> >> /6 0")]);
+        // Type in the character style is in a paragraph that gives no weight, in one whose style does, and in one that gives a
+        // weight itself where no paragraph style does.
+        let heavy = "/5 << /32 << /63 5 >> >> /6 0";
+        let (sheets, itself) = ([("Normal", ""), ("Heavy", heavy)], format!("<< {heavy} >>"));
+        for (sheets, paragraph, given) in [(&sheets[..], "0", Some(12.0)), (&sheets[..], "1", None), (&sheets[..1], itself.as_str(), None)] {
+            let mut texts = texts_of(sheets);
             let runs = format!("/5 << /0 [ << /0 << /0 {paragraph} >> /1 1 >> ] >> /6 << /0 [ << /0 << /0 1 >> /1 1 >> ] >>");
             texts.stories = vec![read(format!("/0 << /0 (a) {runs} >>").as_bytes()).unwrap()];
             let defs = texts.character_style_defs(2.0, &scales(NORMAL_CHAR_STYLE, 1.0, 2.0), 1.0, false, &mut vec![]);
-            assert_eq!(defs.last().map(|def| weight(&def.attrs)), Some(given), "paragraph style {paragraph}");
+            assert_eq!(defs.last().map(|def| weight(&def.attrs)), Some(given), "paragraph {paragraph} of {}", sheets.len());
         }
     }
 
