@@ -297,6 +297,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                 "Panels and Tools",
                 &[
                     "panelDividers",
+                    "underlinePanelLabels",
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
@@ -387,6 +388,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("uiBrightness", "theme dark light"),
     ("uiColorScheme", "theme"),
     ("panelDividers", "separator line section"),
+    ("underlinePanelLabels", "link Control bar Stroke Opacity Style"),
     ("renderThreads", "CPU cores"),
     (super::controls::AUTO_THREADS_KEY, "CPU cores"),
     ("interfaceLanguage", "locale"),

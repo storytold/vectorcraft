@@ -1311,7 +1311,7 @@ fn pixel_aligned_ids(app: &VectorcraftApp) -> Vec<u64> {
     app.session.active().map(|st| st.selection.objects.iter().filter(|id| st.doc.node(**id).is_some()).map(|id| id.0).collect()).unwrap_or_default()
 }
 
-/// The Control bar's underlined "Transform" link: a click toggles the Transform panel in a
+/// The Control bar's "Transform" link: a click toggles the Transform panel in a
 /// popover under it, as the Stroke link does with the Stroke panel.
 pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
     let out = crate::panels::option_link(tl!("Transform")).tooltip(tl!("Transform options")).show(ui);
