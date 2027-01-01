@@ -9,7 +9,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::{close, fx};
+use super::{close, fx, svg_path as path};
 use crate::offset::kept::OFFSETS_MADE;
 use crate::{GeomContext, apply_geometry_with, offset_filled};
 
@@ -19,10 +19,6 @@ const NESTED: &str = "M10 10h80v80h-80zM30 30h40v40h-40z";
 const RING: &str = "M10 10h80v80h-80zM30 30v40h40v-40z";
 /// A five-pointed star whose lines cross.
 const STAR: &str = "M50 10L73.51 82.36L11.96 37.64L88.04 37.64L26.49 82.36Z";
-
-fn path(d: &str) -> PathData {
-    PathData::from_bezpath(&BezPath::from_svg(d).unwrap())
-}
 
 /// The Offset Path effect on `d` filled by `rule`.
 fn effect(d: &str, rule: FillRule, offset: f64) -> BezPath {

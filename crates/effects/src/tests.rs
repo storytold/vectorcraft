@@ -88,6 +88,11 @@ fn square() -> PathData {
     shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))
 }
 
+/// The path that the SVG path data `d` draws.
+pub(crate) fn svg_path(d: &str) -> PathData {
+    PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap())
+}
+
 /// The copies are squares with an anchor in the middle of the top side, or open curves for the effects that do
 /// nothing to a closed path with straight sides.
 #[test]
