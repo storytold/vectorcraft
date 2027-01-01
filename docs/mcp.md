@@ -21498,9 +21498,13 @@ stroke as a stroke, and opening a file reads the outlines it defines
 it writes ordinary character strokes with their lobes and warns. Outlining type preserves the trimmed appearance.
 Inside- and outside-aligned character strokes are written as outlines. With trimming off, a plain, solid, centered
 stroke paints up to half its width along the curve's normals. `blackOnScreen`
-(Appearance of Black › On Screen, `rich` by default) sets how the canvas shows pure CMYK black, black ink alone
+(Appearance of Black › On Screen, `rich` by default) sets how the canvas and the previews of art (the thumbnails in
+panels and dialogs, placed files, and the preview saved in a file) show pure CMYK black, black ink alone
 at 100%: `accurate` shows it through the CMYK profile, a dark grey, and `rich` shows it as RGB black. Rich blacks,
-black tints and images show the same either way, and exports are unchanged. `blackOutput` (Appearance of Black ›
+black tints and images show the same either way. Exported art does not follow this choice, but the preview that
+`document.export` embeds in a native file does. The thumbnail kept with a library item always has the dark grey.
+A placed file that can't be read is exported as its stored preview, with the black of that preview and a warning.
+`blackOutput` (Appearance of Black ›
 Printing / Exporting, `rich` by default) does the same for RGB raster exports (`document.export`,
 `document.serialize`, `document.exportSelection`, `document.exportForScreens`, `document.exportForOffice`,
 `document.exportForWeb`), for the artboard renders of `screenshot`, `render_preview` and `document.compare`, which

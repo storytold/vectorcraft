@@ -237,26 +237,32 @@ impl<K: Eq + Hash, V: Clone + Send + Sync + 'static, const MOST: usize> ShownPic
 
 thread_local! {
     /// The one renderer of the small renders below.
-    pub static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
-/// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
-/// thumbnails).
+/// `region` of `doc` rendered on white, its longest side `px` pixels, with pure CMYK black as the canvas shows it
+/// (artboard thumbnails).
 pub fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32) -> egui::ColorImage {
-    region_image_overprints(doc, region, px, false)
+    fitted_region(doc, region, px, &vectorcraft_render::RenderOptions::for_region_preview(true))
 }
 
-/// A region thumbnail with character overprints darkened when drawing a separated plate or a
-/// simulated composite.
+/// The picture of `region` of `doc` as a sheet prints it, its longest side `px` pixels, with character overprints
+/// darkened when drawing a separated plate or a simulated composite. Pure CMYK black has the color of its ink, also
+/// when the canvas shows it as RGB black.
 pub fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
-    let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
     let opts = vectorcraft_render::RenderOptions {
         background: Some([255, 255, 255, 255]),
         skip_templates: true,
         overprint_preview: overprints,
         ..Default::default()
     };
-    render_region(&doc.without_template_sublayers(), region, scale, &opts)
+    fitted_region(doc, region, px, &opts)
+}
+
+/// `region` of `doc` with `opts`, its longest side `px` pixels, without the shapes of template sublayers.
+fn fitted_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, opts: &vectorcraft_render::RenderOptions) -> egui::ColorImage {
+    let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
+    render_region(&doc.without_template_sublayers(), region, scale, opts)
 }
 
 /// `region` of `doc` at `scale` as an image, with `opts`.
