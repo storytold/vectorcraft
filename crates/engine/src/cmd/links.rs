@@ -3270,7 +3270,8 @@ impl Nested<'_> {
                     let around = self.update(&mut new, nested);
                     self.held = false;
                     let asked = std::mem::take(&mut self.let_go);
-                    release |= asked;
+                    // A group of the user's between them stays, and passes it on.
+                    release |= asked && loose;
                     let_go |= asked && outer;
                     match (around, clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
