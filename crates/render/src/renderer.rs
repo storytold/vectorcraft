@@ -1207,7 +1207,20 @@ impl Renderer {
     /// [`Self::render_node`] with the pixels in words of four bytes, as [`Self::render_words`]
     /// returns them.
     pub fn render_node_words(&mut self, doc: &Document, n: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<Rendered<Vec<u32>>> {
-        self.node(doc, n, (w, h), view, &RenderOptions::default(), false)
+        self.render_node_words_with(doc, n, w, h, view, &RenderOptions::default())
+    }
+
+    /// [`Self::render_node_words`] with `opts`, such as [`RenderOptions::for_preview`].
+    pub fn render_node_words_with(
+        &mut self,
+        doc: &Document,
+        n: &Arc<Node>,
+        w: u16,
+        h: u16,
+        view: Affine,
+        opts: &RenderOptions,
+    ) -> Option<Rendered<Vec<u32>>> {
+        self.node(doc, n, (w, h), view, opts, false)
     }
 
     /// A placed bitmap uses display ink while effects retain the source document's color mode.

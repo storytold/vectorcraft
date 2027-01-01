@@ -536,7 +536,7 @@ font-technology	Variable	Değişken
 	Close All	Tümünü Kapat
 	Close Library	Kitaplığı Kapat
 	Close Path	Yolu Kapat
-	Close paths when ends are within:	Uçlar şu aralıkta olduğunda yolları kapatın:
+	Close paths when ends are within	Uçlar şu aralıkta olduğunda yolları kapatın
 	Cmd	Komut
 	CMYK	CMYK
 	CMYK Color	CMYK Rengi
@@ -1081,7 +1081,9 @@ page-box	Trim	Kesim
 	Edit Pattern	Deseni Düzenle
 	Edit PDF Preset	PDF Hazır Ayarını Düzenle
 	Edit Print Preset	Yazdırma Ön Ayarını Düzenle
-	Edit selected paths within:	Seçilen yolları şunun içinde düzenleyin:
+	Edit selected paths	Seçilen yolları düzenleyin
+	Edit selected paths within	Seçilen yolları şunun içinde düzenleyin
+	Within:	Şunun içinde:
 	Edit Selection	Seçimi Düzenle
 	Edit Selection…	Seçimi Düzenle…
 	Edit Symbol	Sembolü Düzenle
@@ -2014,10 +2016,10 @@ page-box	Trim	Kesim
 	Join Tool	Birleştirme Aracı
 	Justification…	İki Yana Yaslama…
 	Justify all lines	Tüm satırları iki yana yasla
-	Align Top	Üste hizala
-	Align Center	Dikey ortala
-	Align Bottom	Alta hizala
-	Justify Vertically	Dikey olarak iki yana yasla
+	Align Text to Top	Üste hizala
+	Center Text Vertically	Dikey ortala
+	Align Text to Bottom	Alta hizala
+	Justify Text Vertically	Dikey olarak iki yana yasla
 	Justify with last line aligned center	Son satıra hizalanmış merkeze yasla
 	Justify with last line aligned left	Son satırı sola hizalanmış şekilde iki yana yasla
 	Justify with last line aligned right	Son satırı sağa hizalayarak yasla

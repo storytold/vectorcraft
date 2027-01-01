@@ -4605,6 +4605,102 @@ fn on_screen_a_file_is_read_again_when_its_preview_shows_other_color_settings() 
     }
 }
 
+/// A PNG or JPEG preview records which black it shows without changing its pixels.
+#[test]
+fn the_file_of_a_preview_records_its_black() {
+    use crate::encode::{png, web};
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, decode, encode};
+
+    let image = Image::from_raw(16, 16, ChannelLayout::Rgb, SampleType::U8, [200, 30, 90].repeat(16 * 16)).unwrap();
+    for format in [Format::Png, Format::Jpeg] {
+        let file = encode(&image, format, &EncodeOptions::default()).unwrap();
+        assert_eq!(placed_document::preview_black(&file), None, "{format:?}");
+        for (rich, mark) in [(false, "VectorCraft accurate black"), (true, "VectorCraft rich black")] {
+            let recorded = placed_document::with_black(file.clone(), rich);
+            assert_eq!(placed_document::preview_black(&recorded), Some(rich), "{format:?}");
+            assert!(decode(&recorded).unwrap().to_rgba8() == decode(&file).unwrap().to_rgba8(), "{format:?}");
+
+            let start = recorded.windows(mark.len()).position(|part| part == mark.as_bytes()).unwrap();
+            let end = start + mark.len() + if format == Format::Png { 4 } else { 0 };
+            for len in 0..recorded.len() {
+                assert_eq!(placed_document::preview_black(&recorded[..len]), (len >= end).then_some(rich), "{format:?}, {len} bytes");
+            }
+
+            let twice = placed_document::with_black(recorded.clone(), !rich);
+            assert_eq!(placed_document::preview_black(&twice), Some(!rich), "{format:?}, marked twice");
+
+            let elsewhere = if format == Format::Png { png::with_srgb(recorded) } else { web::jpeg_comment(recorded, "Another comment") };
+            assert_eq!(placed_document::preview_black(&elsewhere), None, "{format:?}, mark in a later position");
+
+            let longer = format!("{mark} with extra text");
+            let longer = if format == Format::Png {
+                png::with_text(file.clone(), &[("Comment", longer.into())])
+            } else {
+                web::jpeg_comment(file.clone(), &longer)
+            };
+            assert_eq!(placed_document::preview_black(&longer), None, "{format:?}, mark in a longer comment");
+            if format == Format::Png {
+                let title = png::with_text(file.clone(), &[("Title", mark.into())]);
+                assert_eq!(placed_document::preview_black(&title), None, "mark under another keyword");
+            }
+        }
+    }
+    let without_app0 = placed_document::with_black(vec![0xff, 0xd8, 0xff, 0xd9], true);
+    assert_eq!(placed_document::preview_black(&without_app0), Some(true), "JPEG comment directly after SOI");
+}
+
+/// A saved preview stands for its file with the pure CMYK black it records, or the color of the ink
+/// when it has no record. A frame showing the other black reads the file again even with a fine preview.
+#[test]
+fn on_screen_a_file_is_read_again_when_its_preview_shows_the_other_black() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+    for (key, recorded) in [("later-accurate-black", Some(false)), ("later-rich-black", Some(true)), ("later-unrecorded-black", None)] {
+        let mut blob = fine_preview(red);
+        if let Some(rich) = recorded {
+            blob.bytes = Arc::new(placed_document::with_black(blob.bytes.to_vec(), rich));
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        let made_rich = recorded == Some(true);
+        let mut d = doc_with(key, b"later black");
+        d.images.insert(key.into(), blob);
+        let shown = |rich_black| {
+            let opts = RenderOptions { background: Some([255; 4]), progressive_placed: true, rich_black, ..Default::default() };
+            let frame = || Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+            frame();
+            settle();
+            frame().pixel(50, 30)
+        };
+        let before = later_reads(key).len();
+        assert_eq!(shown(made_rich), red, "{key}: the preview");
+        assert_eq!(later_reads(key).len(), before, "{key}: not read for it");
+        assert_eq!(shown(!made_rich), blue, "{key}: the file");
+        assert!(later_reads(key).len() > before, "{key}: read for the other black");
+    }
+}
+
+/// The canvas keeps the preview of an unreadable file when it records the other black.
+#[test]
+fn on_screen_an_unreadable_file_keeps_its_preview_of_the_other_black() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let key = "later-missing-other-black";
+    let red = [255, 0, 0, 255];
+    let mut d = doc_with(key, b"bad");
+    let mut blob = fine_preview(red);
+    blob.bytes = Arc::new(placed_document::with_black(blob.bytes.to_vec(), false));
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.into(), blob);
+    let opts = RenderOptions { background: Some([255; 4]), progressive_placed: true, rich_black: true, ..Default::default() };
+    let frame = || Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    frame();
+    settle();
+    assert_eq!(frame().pixel(50, 30), red, "the saved preview shows after the failed read");
+    settle();
+    assert_eq!(placed_document::scheduled(key), 1, "the mismatched preview prompted one attempt");
+}
+
 /// A bitmap made for a caller is not shown to another one, which may read other linked files.
 #[test]
 fn on_screen_callers_that_may_read_other_files_have_bitmaps_of_their_own() {
@@ -5410,13 +5506,13 @@ fn placed_bitmaps_keep_the_source_effect_color_mode() {
             params: serde_json::json!({"maxRadius": 4, "channel4": angle}),
             visible: true,
         });
-        placed_document::render_inside(&mut Renderer::new(), &d, &Arc::new(art), 64, 64, Affine::IDENTITY).unwrap().pixels
+        placed_document::render_inside(&mut Renderer::new(), &d, &Arc::new(art), 64, 64, Affine::IDENTITY, false).unwrap().pixels
     };
     assert_ne!(picture(ColorMode::Cmyk, 45), picture(ColorMode::Cmyk, 30), "a CMYK effect keeps its fourth channel");
     assert_eq!(picture(ColorMode::Rgb, 45), picture(ColorMode::Rgb, 30), "an RGB effect has no fourth channel");
     let d = Document::new_with_mode(64.0, 64.0, ColorMode::Cmyk);
     let empty = Arc::new(Node::group(NodeId(999), Vec::new()));
-    let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY).unwrap();
+    let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY, false).unwrap();
     assert_eq!(blank.pixel(32, 32), [0; 4], "missing art stays transparent in display ink");
 }
 

@@ -2688,6 +2688,10 @@ fn a_frame_drawn_again_at_a_new_placed_value_draws_where_the_bitmaps_since_the_l
 /// a dark grey. A rich black shows the same either way.
 #[test]
 fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::testing::in_own_process("canvas::tests::appearance_of_black_on_screen_shows_pure_black_as_rgb_black") {
+        return;
+    }
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
     app.canvas.worker_started = true; // render on this thread
