@@ -2,6 +2,7 @@
 //! the version that the app read or wrote is replaced, and one that another program wrote is kept.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_testkit::TempDir;
@@ -150,10 +151,19 @@ fn an_export_of_several_files_keeps_another_programs_version_of_an_open_document
         assert_eq!(std::fs::read(&own).unwrap(), THEIRS, "{id}");
 
         std::fs::write(&own, &saved).unwrap();
-        exec(&mut s, id, params);
+        exec(&mut s, id, params.clone());
         assert_eq!(files_under(&out).len(), written, "{id}");
         assert_ne!(std::fs::read(&own).unwrap(), saved, "{id}");
         assert!(!is_changed(&s, 1), "{id}");
+
+        // The app asks about files that are there, and the file of the document is missing.
+        save_as(&mut s, 1, &own);
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        s.replace_check = Some(Arc::new(|path| Path::new(path).exists()));
+        exec(&mut s, id, params);
+        assert_eq!(files_under(&out).len(), written, "{id}");
+        assert!(!is_changed(&s, 1), "{id}: the document knows the new file");
     }
 }
 

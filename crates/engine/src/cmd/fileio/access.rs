@@ -908,6 +908,9 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8], replaceable: Option<R
         if let Some(there) = there {
             std::fs::write(path, there).map_err(|e| write_error(path, e))?;
         }
+        if matches!(left, Left::Written) {
+            crate::file_access::note_written(std::path::Path::new(path));
+        }
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
@@ -985,7 +988,21 @@ pub(crate) fn write_export_file(
     #[cfg(not(target_arch = "wasm32"))]
     {
         may_write(path)?;
-        match write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)) {
+        // The document's own file can be missing. The document then knows the file that is put there.
+        let own = super::own_file::may_replace(path).unwrap_or(false);
+        let mut metadata = None;
+        let written = write_new_file_with(path, |f| {
+            std::io::Write::write_all(f, bytes)?;
+            metadata = f.metadata().ok();
+            Ok(())
+        });
+        if own
+            && written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+            && let Some(metadata) = metadata
+        {
+            super::own_file::replaced(path, &metadata_of_written(metadata, path), <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+        }
+        match written {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if check(path) {

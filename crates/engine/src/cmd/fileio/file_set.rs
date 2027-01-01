@@ -2,9 +2,13 @@
 //! command stops at one of them, its new files and folders are removed again, or its error names the files that
 //! it replaced.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::rc::Rc;
 
 use vectorcraft_doc::cancel::{self, CancelToken};
 
@@ -80,18 +84,18 @@ impl FileSet {
         Ok(())
     }
 
-    /// Runs `write`, which writes `bytes` to `path` and says whether it did. Notes what it left there, also when it
-    /// failed.
+    /// Runs `write`, which writes `bytes` to `path` with the writers of this module and says whether it did. Notes what
+    /// it left there, also when it failed.
     pub(crate) fn write(&self, path: &str, bytes: &[u8], write: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let before = version(path);
-        let written = write();
-        if matches!(written, Ok(false)) {
-            return written;
-        }
-        match (before, version(path)) {
-            (None, Some(_)) => self.note_new(path, bytes),
-            (Some(before), after) if after != Some(before) => self.0.borrow_mut().replaced.push(path.to_string()),
-            _ => {}
+        let (written, put) = noting_writes(write);
+        if before.is_none() {
+            if put {
+                self.note_new(path, bytes);
+            }
+        } else if put || written.is_err() && version(path) != before {
+            // A file that the failed write had begun to overwrite does not hold what it held either.
+            self.0.borrow_mut().replaced.push(path.to_string());
         }
         written
     }
@@ -160,6 +164,21 @@ impl FileSet {
     }
 }
 
+/// Runs `write` and tells whether a writer of this module put a file in place, also when it failed after that.
+#[cfg(not(target_arch = "wasm32"))]
+fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool) {
+    let put = Rc::new(Cell::new(false));
+    let noted = put.clone();
+    let written = crate::file_access::with_write_record(Rc::new(move |_: &Path| noted.set(true)), write);
+    (written, put.get())
+}
+
+/// The web writes no files.
+#[cfg(target_arch = "wasm32")]
+fn noting_writes<T>(write: impl FnOnce() -> T) -> (T, bool) {
+    (write(), false)
+}
+
 /// What tells two versions of the file at `path` apart. `None` when no file is there.
 fn version(path: &str) -> Option<(SourceStamp, Option<[u64; 4]>)> {
     let stamp = crate::file_access::unconfined(|| source_stamp(path))?;
@@ -178,15 +197,15 @@ fn check_target(path: &str) -> Result<()> {
 /// The error of a write to `path`, where no file is, when the folder takes no new file. The folder stays as it is.
 #[cfg(not(target_arch = "wasm32"))]
 fn takes_new_file(path: &str) -> Result<()> {
-    // An empty file, put there as the writers put the real one. A name noted as free stays noted.
-    let made = super::NewNames::apart(|| super::write_new_file_with(path, |_| Ok(())));
-    if made.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
-        return Ok(());
-    }
     let probe = FileSet::default();
-    probe.note_new(path, &[]);
+    // An empty file, put there as the writers put the real one. A name noted as free stays noted.
+    let made = probe.write(path, &[], || match super::NewNames::apart(|| super::write_new_file_with(path, |_| Ok(()))) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(super::access::write_error(path, e)),
+    });
     probe.undo();
-    made.map_err(|e| super::access::write_error(path, e))
+    made.map(drop)
 }
 
 /// The web has no folders.
@@ -213,8 +232,9 @@ impl<'a, T: Copy> ReadyFiles<'a, T> {
     }
 
     /// Makes `folders`, then writes each file with `write`, which says whether it wrote the file. Gives the path of the
-    /// file that `write` did not write. The files before that one are removed again, and so are those
-    /// before a file that failed ([`FileSet::give_up`]). Once a file is replaced, a cancel does not stop the others.
+    /// file that `write` did not write, which ends the files. The files before it are removed again when none of them
+    /// replaced one. Those before a file that failed end as [`FileSet::give_up`] says. Once a file is replaced, a
+    /// cancel does not stop the others.
     pub(crate) fn write(&self, folders: &[&str], mut write: impl FnMut(&str, &[u8], T) -> Result<bool>) -> Result<Option<&'a str>> {
         if folders.is_empty()
             && let &[(path, bytes, with)] = self.0.as_slice()
@@ -236,7 +256,9 @@ impl<'a, T: Copy> ReadyFiles<'a, T> {
             let mut write = || set.write(path, bytes, || write(path, bytes, with));
             let written = if replaced { cancel::scope(&uncanceled, None, write) } else { write() }?;
             if !written {
-                set.undo();
+                if !replaced {
+                    set.undo();
+                }
                 return Ok(Some(path));
             }
         }
@@ -248,10 +270,11 @@ impl<'a, T: Copy> ReadyFiles<'a, T> {
 mod tests {
     use vectorcraft_testkit::TempDir;
 
+    use super::super::access::write_file;
     use super::*;
 
     fn put(path: &str) -> Result<bool> {
-        std::fs::write(path, "after").map(|()| true).map_err(|e| EngineError::Other(e.to_string()))
+        write_file(path, b"after").map(|()| true)
     }
 
     /// The names in `dir`, sorted.
@@ -269,7 +292,8 @@ mod tests {
         names.map(|name| dir.join(name).to_string_lossy().into_owned())
     }
 
-    /// Another program changes one of the new files and puts a file of its own into the new folder.
+    /// Another program changes one of the new files, puts a file of its own into the new folder, and writes the same file
+    /// as the command when the command can't.
     #[test]
     fn giving_up_removes_only_what_the_command_wrote() {
         let dir = TempDir::new("file-set-undo");
@@ -282,9 +306,14 @@ mod tests {
         for name in ["changed", "theirs"] {
             std::fs::write(folder.join(name), "another program's").unwrap();
         }
-        let error = set.give_up(EngineError::Cancelled);
+        let [same] = paths(&folder, ["same"], &[]);
+        let failed = set.write(&same, b"after", || {
+            std::fs::write(&same, "after").unwrap();
+            Err(EngineError::Cancelled)
+        });
+        let error = set.give_up(failed.unwrap_err());
         assert!(matches!(error, EngineError::Cancelled), "{error}");
-        assert_eq!(names(&folder), ["changed", "theirs"]);
+        assert_eq!(names(&folder), ["changed", "same", "theirs"]);
     }
 
     /// The new file is written first, and a cancel then leaves every file as it was. One that comes when a file is
@@ -316,16 +345,18 @@ mod tests {
         assert_eq!((there.len(), held), (3, ["after"; 2].map(String::from)));
     }
 
-    /// The file that another program put at a path meanwhile, which the command does not replace.
+    /// The command leaves a file to another program. The new files before it go, and they stay when a page that can show
+    /// them was replaced.
     #[test]
     fn a_file_that_is_left_out_ends_the_files_and_is_named() {
-        let dir = TempDir::new("file-set-taken");
-        let folder = dir.join("new").to_string_lossy().into_owned();
-        let [first, taken, last] = paths(Path::new(&folder), ["first", "taken", "last"], &[]);
-        let files = ReadyFiles::new([&first, &taken, &last].map(|path| (path.as_str(), b"after".as_slice(), ())));
-        let result = files.write(&[&folder], |path, _, ()| if path == taken { Ok(false) } else { put(path) });
-        assert_eq!(result.unwrap(), Some(taken.as_str()));
-        assert_eq!(names(&dir), [""; 0]);
+        for (there, left) in [(vec![], vec![]), (vec!["page", "taken"], vec!["image", "page", "taken"])] {
+            let dir = TempDir::new("file-set-taken");
+            let [page, image, taken] = paths(&dir, ["page", "image", "taken"], &there);
+            let files = ReadyFiles::new([&page, &image, &taken].map(|path| (path.as_str(), b"after".as_slice(), ())));
+            let result = files.write(&[], |path, _, ()| if path == taken { Ok(false) } else { put(path) });
+            assert_eq!(result.unwrap(), Some(taken.as_str()), "{there:?}");
+            assert_eq!(names(&dir), left, "{there:?}");
+        }
     }
 
     /// The link was there before the command. The file that it leads to is the one that the command wrote.
