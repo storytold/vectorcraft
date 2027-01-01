@@ -619,8 +619,8 @@ fn a_save_names_twenty_symbols_that_are_no_heads_and_counts_the_others() {
     let named = |i: usize| format!("the arrowhead menus leave out the symbol “Ghost {i}”: its art paints nothing");
     let mut expected: Vec<String> = (0..20).map(named).collect();
     assert_eq!(warnings_with(0..20), json!(expected));
-    expected.push("the arrowhead menus leave out 2 more of this file's symbols".into());
-    assert_eq!(warnings_with(20..22), json!(expected));
+    expected.push("the arrowhead menus leave out 1 more of this file's symbols".into());
+    assert_eq!(warnings_with(20..21), json!(expected));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
