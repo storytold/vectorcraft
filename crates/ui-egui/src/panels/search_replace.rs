@@ -38,6 +38,7 @@ use egui::{Pos2, Stroke, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::find_replace_art::stroke_width_shown;
 use vectorcraft_engine::cmd::search_replace::{
     ConditionField, ConditionOp, ConditionValue, LogicOp, MAX_CONDITIONS, ObjectKind, PathFilter, PathSubFilter, ReplaceAction, SearchCondition,
@@ -45,7 +46,7 @@ use vectorcraft_engine::cmd::search_replace::{
 };
 
 use crate::VectorcraftApp;
-use crate::canvas::stroke_lengths;
+use crate::canvas::rulers::{general_lengths, stroke_lengths, type_lengths};
 use crate::color_fields::{self, AreaOf, ColorField, ColorPick};
 use crate::i18n::{fmt as i18n_fmt, tn};
 use crate::paint_preview;
@@ -504,7 +505,9 @@ pub struct SearchReplaceUi {
     /// Selection captured when entering Selection scope (or when the user changes selection),
     /// kept separate from matches selected by Find Next / Select All.
     selection_roots: Option<Vec<u64>>,
-    last_panel_selection: Option<Vec<u64>>,
+    /// The selection `selection_roots` still holds for: the one they were taken from, or the one that Find Next or
+    /// Select All made since.
+    seen_selection: Option<SeenSelection>,
     /// Whether the panel menu item `Add <Highlight> option` is checked.
     pub show_highlight: bool,
     /// Whether canvas highlight outlines are currently shown.
@@ -541,7 +544,7 @@ impl Default for SearchReplaceUi {
             find_cursor: 0,
             last_found_id: None,
             selection_roots: None,
-            last_panel_selection: None,
+            seen_selection: None,
             show_highlight: false,
             highlight_active: false,
             highlighted_doc: None,
@@ -814,21 +817,38 @@ fn document_and_system_fonts(app: &VectorcraftApp, current: &str) -> Vec<Entry<S
     entries
 }
 
+/// A document's selection: its count of selection changes and the selected ids. The count tells a selection apart from an
+/// earlier one of the same objects, with other selections between them.
+type SeenSelection = (u64, Vec<u64>);
+
+/// Undo, Redo and a canceled undo group count as a selection change even when they bring back the same selection. They
+/// count as a restore too, so the restores are taken off.
+fn current_selection(st: &DocState) -> SeenSelection {
+    (st.selections.wrapping_sub(st.history_restores), st.selection.objects.iter().map(|id| id.0).collect())
+}
+
+/// Keeps the Selection scope after the panel itself changed the selection.
+fn keep_selection_roots(app: &mut VectorcraftApp) {
+    if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
+        app.ui.search_replace_panel.seen_selection = app.session.active().map(current_selection);
+    }
+}
+
 fn sync_selection_roots(app: &mut VectorcraftApp) {
     let Some(st) = app.session.active() else {
         app.ui.search_replace_panel.selection_roots = None;
-        app.ui.search_replace_panel.last_panel_selection = None;
+        app.ui.search_replace_panel.seen_selection = None;
         return;
     };
     let document = Some((st.uid, st.reverts));
-    let current_sel: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
+    let current = current_selection(st);
     let panel = &mut app.ui.search_replace_panel;
     if panel.last_doc != document {
         panel.last_doc = document;
         panel.find_cursor = 0;
         panel.last_found_id = None;
         panel.selection_roots = None;
-        panel.last_panel_selection = None;
+        panel.seen_selection = None;
         panel.cache = None;
         // The id of a captured Shape can name a different object now.
         panel.replace_shape_id = None;
@@ -837,12 +857,12 @@ fn sync_selection_roots(app: &mut VectorcraftApp) {
     }
     if panel.scope != ScopeChoice::Selection {
         panel.selection_roots = None;
-        panel.last_panel_selection = None;
+        panel.seen_selection = None;
         return;
     }
-    if panel.selection_roots.is_none() || panel.last_panel_selection.as_deref() != Some(current_sel.as_slice()) {
-        panel.selection_roots = Some(current_sel.clone());
-        panel.last_panel_selection = Some(current_sel);
+    if panel.selection_roots.is_none() || panel.seen_selection.as_ref() != Some(&current) {
+        panel.selection_roots = Some(current.1.clone());
+        panel.seen_selection = Some(current);
         panel.find_cursor = 0;
         panel.last_found_id = None;
         panel.cache = None;
@@ -1060,12 +1080,29 @@ fn run_color_actions(app: &mut VectorcraftApp, ui: &Ui, actions: ColorWellAction
     }
 }
 
+/// The units that each kind of length is shown and typed in.
+#[derive(Clone, Copy)]
+struct PanelLengths {
+    /// For stroke weights.
+    stroke: LengthUnits,
+    /// For font sizes.
+    font: LengthUnits,
+    /// For path lengths.
+    path: LengthUnits,
+}
+
+impl PanelLengths {
+    fn of(app: &VectorcraftApp) -> Self {
+        Self { stroke: stroke_lengths(app), font: type_lengths(app), path: general_lengths(app) }
+    }
+}
+
 struct RowRenderCtx<'a> {
     can_remove: bool,
     /// Whether the value and the Remove button take a line of their own under the field and the operator.
     two_lines: bool,
     color_max: f64,
-    lengths: LengthUnits,
+    lengths: PanelLengths,
     fonts: &'a [Entry<String>],
     wells: WellState,
 }
@@ -1159,7 +1196,7 @@ fn show_condition_value(
             }
         }
         ConditionField::StrokeWeight => {
-            let out = NumberField::length(tl!("Stroke Weight"), Bind::bound(&mut row.number), lengths)
+            let out = NumberField::length(tl!("Stroke Weight"), Bind::bound(&mut row.number), lengths.stroke)
                 .size(ControlSize::Sm)
                 .range(0.0..=1000.0)
                 .id_salt(("sr-sw", row.id))
@@ -1183,7 +1220,7 @@ fn show_condition_value(
             Select::new(tl!("Font"), Bind::bound(&mut row.font), fonts).look(SelectLook::Caption).id_salt(("sr-font", row.id)).show(ui);
         }
         ConditionField::FontSize => {
-            let out = NumberField::length(tl!("Font Size"), Bind::bound(&mut row.number), lengths)
+            let out = NumberField::length(tl!("Font Size"), Bind::bound(&mut row.number), lengths.font)
                 .size(ControlSize::Sm)
                 .range(0.1..=1296.0)
                 .id_salt(("sr-fs", row.id))
@@ -1260,7 +1297,7 @@ fn show_tolerance(ui: &mut Ui, row: &mut ConditionRow, color_max: f64, clicks: &
 
 /// The controls of the chosen Path filter, under a condition whose type is Path.
 fn show_path_filter(ui: &mut Ui, row: &mut ConditionRow, ctx: &RowRenderCtx<'_>, clicks: &mut BodyClicks) {
-    let lengths = ctx.lengths;
+    let lengths = ctx.lengths.path;
     if row.field == ConditionField::Type && row.object_type == ObjectKind::Path {
         match row.path_filter {
             PathFilter::All => {}
@@ -1498,7 +1535,7 @@ fn show_footer(ui: &mut Ui, state: FooterState<'_>) -> FooterClicks {
 }
 
 struct ReplaceSectionCtx<'a> {
-    lengths: LengthUnits,
+    lengths: PanelLengths,
     fonts: &'a [Entry<String>],
     wells: WellState,
     has_single_selection: bool,
@@ -1555,7 +1592,7 @@ fn show_replace_value(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: &ReplaceSec
             show_color_well(ui, field, &panel.replace_pick, wells, color_actions);
         }
         ReplaceField::StrokeWeight => {
-            let out = NumberField::length(tl!("New Stroke Weight"), Bind::bound(&mut panel.replace_number), lengths)
+            let out = NumberField::length(tl!("New Stroke Weight"), Bind::bound(&mut panel.replace_number), lengths.stroke)
                 .size(ControlSize::Sm)
                 .range(0.0..=1000.0)
                 .id_salt("sr-rep-sw")
@@ -1579,7 +1616,7 @@ fn show_replace_value(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: &ReplaceSec
             Select::new(tl!("New Font"), Bind::bound(&mut panel.replace_font), fonts).look(SelectLook::Caption).id_salt("sr-rep-font").show(ui);
         }
         ReplaceField::FontSize => {
-            let out = NumberField::length(tl!("New Font Size"), Bind::bound(&mut panel.replace_number), lengths)
+            let out = NumberField::length(tl!("New Font Size"), Bind::bound(&mut panel.replace_number), lengths.font)
                 .size(ControlSize::Sm)
                 .range(0.1..=1296.0)
                 .id_salt("sr-rep-fs")
@@ -1626,13 +1663,10 @@ fn run_find_next(app: &mut VectorcraftApp, active_artboard: usize) {
             let idx = app.ui.search_replace_panel.find_cursor;
             match app.run("edit.searchSelect", json!({ "query": query, "index": idx })) {
                 Ok(v) => {
+                    keep_selection_roots(app);
                     let matched = v["matched"].as_u64().unwrap_or(0) as usize;
                     if matched > 0 {
-                        let selected_id = v["selectedId"].as_u64();
-                        app.ui.search_replace_panel.last_found_id = selected_id;
-                        if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
-                            app.ui.search_replace_panel.last_panel_selection = selected_id.map(|id| vec![id]);
-                        }
+                        app.ui.search_replace_panel.last_found_id = v["selectedId"].as_u64();
                         app.ui.search_replace_panel.find_cursor = (idx + 1) % matched;
                         let b: Vec<f64> = v["bounds"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
                         if let [x0, y0, x1, y1] = b.as_slice() {
@@ -1658,11 +1692,8 @@ fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
     match app.ui.search_replace_panel.build_query(active_artboard, color_max(app)) {
         Ok(query) => match app.run("edit.searchSelect", json!({ "query": query })) {
             Ok(v) => {
+                keep_selection_roots(app);
                 let selected = v["selectedIds"].as_array().map_or(0, Vec::len) as u64;
-                if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
-                    let ids: Vec<u64> = v["selectedIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-                    app.ui.search_replace_panel.last_panel_selection = Some(ids);
-                }
                 let msg = tn(selected, "Selected {n} object.", "Selected {n} objects.");
                 app.ui.search_replace_panel.status = Some((Tone::Neutral, msg));
             }
@@ -1711,7 +1742,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let has_selection = sel_len > 0;
     let has_single_selection = sel_len == 1;
     let color_max = color_max(app);
-    let lengths = stroke_lengths(app);
+    let lengths = PanelLengths::of(app);
     let wells = WellState::of(app);
 
     // Only enumerate system/document fonts when a Font selector is actually visible.
@@ -2463,8 +2494,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn find_next_with_stroke_weight_and_selection_scope_preserves_roots() {
+    /// Two selected rectangles with a 2 pt stroke, and a panel that searches the selection for that weight to make it 5 pt.
+    fn panel_over_two_selected_strokes() -> (crate::tests::panel_harness::Panel, [NodeId; 2]) {
         use crate::tests::panel_harness::Panel;
 
         let mut s = Session::new();
@@ -2489,6 +2520,12 @@ mod tests {
             p.replace_number = Some(5.0);
         }
         panel.frame();
+        (panel, [r1, r2])
+    }
+
+    #[test]
+    fn find_next_with_stroke_weight_and_selection_scope_preserves_roots() {
+        let (mut panel, [r1, r2]) = panel_over_two_selected_strokes();
 
         // Find Next twice with frames in between visits both selected objects without shrinking scope.
         run_find_next(&mut panel.app(), 0);
@@ -2501,5 +2538,91 @@ mod tests {
         // Replace All still updates both originally selected objects.
         run_replace_all(&mut panel.app(), 0);
         assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 matched · 2 updated".into())));
+    }
+
+    /// Selections made while the panel is hidden end its scope, also when the last one is what Find Next had selected.
+    #[test]
+    fn a_selection_made_outside_the_panel_becomes_the_scope() {
+        let (panel, [r1, r2]) = panel_over_two_selected_strokes();
+        run_find_next(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r1]);
+        for id in [r2, r1] {
+            panel.app().session.select(|_, sel| sel.set([id])).unwrap();
+        }
+        run_replace_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "1 matched · 1 updated".into())));
+    }
+
+    /// Undo brings back the selection that Find Next made, which is no selection of other objects.
+    #[test]
+    fn undo_of_a_replacement_keeps_the_selection_scope() {
+        let (mut panel, [r1, _]) = panel_over_two_selected_strokes();
+        run_find_next(&mut panel.app(), 0);
+        run_replace_all(&mut panel.app(), 0);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r1]);
+        run_replace_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 matched · 2 updated".into())));
+    }
+
+    #[test]
+    fn select_all_keeps_the_selection_scope() {
+        let (mut panel, [r1, r2]) = panel_over_two_selected_strokes();
+        panel.app().session.execute("stroke.set", &json!({"ids": [r2.0], "weight": 3.0})).unwrap();
+        run_select_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects, vec![r1]);
+        panel.frame();
+
+        // The other rectangle is still in the scope.
+        panel.app().ui.search_replace_panel.conditions[0].number = Some(3.0);
+        run_replace_all(&mut panel.app(), 0);
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "1 matched · 1 updated".into())));
+    }
+
+    /// Stroke weights take the Stroke unit, font sizes the Type unit and path lengths the document's units.
+    #[test]
+    fn each_length_field_reads_a_number_in_its_own_unit() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("document.setUnits", &json!({"units": "in"})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.units_stroke = "millimeters".into();
+        app.session.prefs.units_type = "points".into();
+        let mut panel = Panel::showing(app, show);
+        let assert_points = |shown: Option<f64>, want: f64, field: &str| {
+            assert!(shown.is_some_and(|v| (v - want).abs() < 1e-6), "{field}: {shown:?} is not {want} pt");
+        };
+
+        panel.app().ui.search_replace_panel.set_row_field(0, ConditionField::StrokeWeight);
+        panel.type_into("Stroke Weight", "25.4");
+        assert_points(panel.app().ui.search_replace_panel.conditions[0].number, 72.0, "Stroke Weight");
+        panel.app().ui.search_replace_panel.set_replace_field(ReplaceField::StrokeWeight);
+        panel.type_into("New Stroke Weight", "25.4");
+        assert_points(panel.app().ui.search_replace_panel.replace_number, 72.0, "New Stroke Weight");
+
+        panel.app().ui.search_replace_panel.set_row_field(0, ConditionField::FontSize);
+        panel.type_into("Font Size", "14");
+        assert_points(panel.app().ui.search_replace_panel.conditions[0].number, 14.0, "Font Size");
+        panel.app().ui.search_replace_panel.set_replace_field(ReplaceField::FontSize);
+        panel.type_into("New Font Size", "14");
+        assert_points(panel.app().ui.search_replace_panel.replace_number, 14.0, "New Font Size");
+
+        {
+            let state = &mut panel.app().ui.search_replace_panel;
+            state.set_row_field(0, ConditionField::Type);
+            state.conditions[0].object_type = ObjectKind::Path;
+            state.conditions[0].path_filter = PathFilter::Length;
+        }
+        panel.type_into("Min:", "1");
+        panel.type_into("Max:", "2");
+        let (min, max) = {
+            let row = &panel.app().ui.search_replace_panel.conditions[0];
+            (row.path_len_min, row.path_len_max)
+        };
+        assert_points(min, 72.0, "Min:");
+        assert_points(max, 144.0, "Max:");
     }
 }
