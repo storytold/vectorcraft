@@ -2261,8 +2261,10 @@ pub(super) const PROCESS_ON_TRANSPARENCY: &str =
 /// or recolors a process swatch can leave one.
 #[derive(Debug, Default)]
 pub(super) struct RefusedColorizing {
-    /// Whether its layers, opacity masks, symbols, graph designs or pattern tiles have one.
-    art: bool,
+    /// Whether each image of its layers, symbols, graph designs and pattern tiles, those in opacity masks
+    /// included, is one. The key is the kind of place, the name of the symbol, design or pattern, and the id
+    /// of the image, as art in two places can share an id.
+    art: std::collections::HashMap<(&'static str, String, NodeId), bool>,
     /// Those in the art of its brushes, each by the name of the brush, the number of the tile and the
     /// number of the object in a walk of the tile.
     brushes: std::collections::HashSet<(String, usize, usize)>,
@@ -2272,17 +2274,21 @@ impl RefusedColorizing {
     /// Where `d` has such images now, to compare with after an edit ([`Self::check`]).
     pub(super) fn of(d: &Document) -> Self {
         let refused = |n: &Node| gray_colorized_with_process(d, n).is_some_and(|g| g.alpha);
-        let mut roots = d
+        let roots = d
             .layers
             .iter()
-            .chain(d.symbols.iter().map(|s| &s.art))
-            .chain(d.graph_designs.iter().map(|g| &g.art))
-            .chain(d.patterns.iter().flat_map(|p| &p.art));
-        let art = roots.any(|root| {
-            let mut found = false;
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| found = found || refused(n));
-            found
-        });
+            .map(|n| ("layer", "", n))
+            .chain(d.symbols.iter().map(|s| ("symbol", s.name.as_str(), &s.art)))
+            .chain(d.graph_designs.iter().map(|g| ("design", g.name.as_str(), &g.art)))
+            .chain(d.patterns.iter().flat_map(|p| p.art.iter().map(move |n| ("pattern", p.name.as_str(), n))));
+        let mut art = std::collections::HashMap::new();
+        for (place, name, root) in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    *art.entry((place, name.to_owned(), n.id)).or_insert(false) |= refused(n);
+                }
+            });
+        }
         let stored = StoredArt::read_holding(d, "colorize", |n| n.extras().colorize.is_some());
         let mut brushes = std::collections::HashSet::new();
         for (name, tile, root) in stored.roots() {
@@ -2297,12 +2303,15 @@ impl RefusedColorizing {
         Self { art, brushes }
     }
 
-    /// An error when `d`, the document that `self` was read from after an edit, has such an image in a brush
-    /// that it did not have there, or has one in its other art, which had none. So an edit doesn't fail over
-    /// an image it didn't change.
+    /// An error when `d`, the document that `self` was read from after an edit, has such an image that was not
+    /// one before. So an edit doesn't fail over an image it didn't change. Outside brushes, an image that the
+    /// edit made, as Expand Appearance makes copies under new ids, is an error only when that art had no such
+    /// image.
     pub(super) fn check(&self, d: &Document) -> std::result::Result<(), String> {
         let now = Self::of(d);
-        if (now.art && !self.art) || !now.brushes.is_subset(&self.brushes) { Err(PROCESS_ON_TRANSPARENCY.into()) } else { Ok(()) }
+        let had = self.art.values().any(|refused| *refused);
+        let introduced = now.art.iter().any(|(image, refused)| *refused && !self.art.get(image).copied().unwrap_or(had));
+        if introduced || !now.brushes.is_subset(&self.brushes) { Err(PROCESS_ON_TRANSPARENCY.into()) } else { Ok(()) }
     }
 }
 

@@ -3371,7 +3371,9 @@ opened file has several swatches of one name, art is linked to the first: it sta
 deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one, unless a row of
 `recolor.apply` changes the art's own color or links the art to another swatch. `swatch.edit`, `swatch.setSpot`, `swatch.delete`,
 `swatch.merge` and `swatch.resetDefaults` refuse changes that introduce a process color on a grayscale image with
-transparency, including images in symbols, graph designs, pattern tiles and brush art.
+transparency, including images in opacity masks, symbols, graph designs, pattern tiles and brush art. Each image is
+checked by itself: one that already has a process color, as an image of an opened file can, doesn't refuse an edit and
+doesn't let another image take one.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
@@ -14711,8 +14713,11 @@ Paste also brings in designs used by the art of a copied design. Redraws reach g
 pattern tiles and the art of brushes as well as those in the layers. `graph.design {rename, to}` and `{delete}`
 reach graphs in those same places.
 The `unused` list leaves out any design named by such a graph. Area type wraps around the redrawn graphs.
-When that is too much work, the type keeps its existing shapes and the reply reports this in `warning` for
-`graph.design` and in `warnings` for paste.
+When that is too much work in an opacity mask, a symbol, a pattern tile or the art of a brush, the type there keeps its
+existing shapes and the reply reports this in `warning` for `graph.design` and in `warnings` for paste. When the first
+wrap of the type in the layers is too much work, the command fails with "Text Wrap: layer refresh exceeds the wrap work
+limit" and changes nothing. When only a later wrap is too much work, which the new frame size of Auto Size type in a
+group can need, the change is kept with a warning ("Text Wrap around groups").
 `swatch.library.copyToUser {library}` copies a loaded library into the user library folder of the desktop
 app (a library file as it is; a document's swatches or a library loaded from `data` or `dataBase64`
 as `.vcswatches`; a library with pattern swatches is refused) under a name no file there has, and lists it as User

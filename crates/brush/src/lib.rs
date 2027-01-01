@@ -916,11 +916,11 @@ impl Brush {
     /// Returns `None` when the tile itself is left out: it is at no opacity, none of it is bent along the
     /// stroke, or it is an instance that draws a brushed stroke. A group stays when all its members are such
     /// instances. No tile is drawn when the art of an Art brush or the side tile of a Pattern brush has no
-    /// extent along the stroke.
+    /// extent along the stroke. A corner, start or end tile whose art or frame has no such extent is left out.
     pub fn shown_art(&self, doc: &Document, (number, art): (usize, &Node), known: &mut Known) -> Option<Node> {
         let placeable = match &self.kind {
             BrushKind::Art(a) => warp::art_brush_placeable(a),
-            BrushKind::Pattern(p) => warp::pattern_side_placeable(p),
+            BrushKind::Pattern(p) => warp::pattern_side_placeable(p) && (number == 0 || warp::pattern_tile_placeable(p, number)),
             _ => true,
         };
         if !placeable || art.opacity <= 0.0 {

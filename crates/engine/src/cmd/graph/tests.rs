@@ -102,6 +102,30 @@ fn a_graph_in_brush_art_is_drawn_again_when_wrapping_its_type_is_too_much_work()
     }
 }
 
+/// When wrapping the area type of a layer around a graph drawn again is too much work, `graph.design` is an error that
+/// changes nothing.
+#[test]
+fn a_design_is_not_deleted_when_wrapping_the_type_in_a_layer_is_too_much_work() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    let area = json!({"x": 100, "y": 100, "text": "word ".repeat(40), "size": 12, "area": {"width": 300, "height": 200}});
+    s.execute("text.create", &area).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Coin"})).unwrap();
+    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let delete = json!({"delete": "Coin"});
+    let e = {
+        let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
+        s.execute("graph.design", &delete).unwrap_err().to_string()
+    };
+    assert!(e.contains("Text Wrap: layer refresh exceeds the wrap work limit"), "{e}");
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    s.execute("graph.design", &delete).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.len(), before.graph_designs.len() - 1, "CONTROL: it is deleted within the limit");
+}
+
 #[test]
 fn an_added_brush_redraws_its_graph_when_the_wrap_budget_is_spent() {
     use crate::cmd::clipboard::resources::Imported;

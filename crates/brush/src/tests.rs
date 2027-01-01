@@ -4998,6 +4998,43 @@ fn the_shown_art_of_a_brush_has_what_its_strokes_draw() {
     assert!(art_brush(clear.clone(), ArtScale::Stretch).shown_art(&doc, (0, &clear), &mut Known::new()).is_none(), "art at no opacity");
 }
 
+/// [`Brush::shown_art`] leaves out a corner, start or end tile of a Pattern brush whose art or frame has no width,
+/// also when its opacity mask holds type, and keeps the other tiles.
+#[test]
+fn the_shown_art_of_a_pattern_brush_leaves_out_a_tile_without_a_width() {
+    let doc = Document::new(20.0, 20.0);
+    let masked = |mut n: Node| {
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(type_art(Paint::solid(Color::BLACK), Paint::None), true)));
+        n
+    };
+    let wide = masked(rect_art(4.0, 4.0));
+    let upright = masked(Node::path(NodeId(0), shapes::line((0.0, -2.0).into(), (0.0, 2.0).into()), Appearance::default()));
+    let thin = Some(Rect::new(1.0, -2.0, 1.0, 2.0));
+    for (what, art, frame, drawn) in [("wide", &wide, None, true), ("upright", &upright, None, false), ("thin frame", &wide, thin, false)] {
+        for number in 1..=4 {
+            let tile = |i: usize| Some(if i == number { art.clone() } else { wide.clone() });
+            let frame_of = |i: usize| frame.filter(|_| i == number);
+            let tiles = PatternBrush {
+                side: wide.clone(),
+                outer_corner: tile(1),
+                outer_corner_frame: frame_of(1),
+                inner_corner: tile(2),
+                inner_corner_frame: frame_of(2),
+                start: tile(3),
+                start_frame: frame_of(3),
+                end: tile(4),
+                end_frame: frame_of(4),
+                ..Default::default()
+            };
+            let brush = Brush { name: "Tiles".into(), kind: BrushKind::Pattern(tiles) };
+            let art = brush.numbered_art().into_iter();
+            let shown: Vec<usize> = art.filter(|tile| brush.shown_art(&doc, *tile, &mut Known::new()).is_some()).map(|(i, _)| i).collect();
+            let want: Vec<usize> = (0..5).filter(|i| drawn || *i != number).collect();
+            assert_eq!(shown, want, "{what}, tile {number}");
+        }
+    }
+}
+
 /// [`TileColors`] gives brush art the colors its pieces have: those of the stroke's own colorization, and
 /// with brightness jitter the darkest that a copy can have.
 #[test]

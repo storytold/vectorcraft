@@ -603,6 +603,48 @@ fn an_image_in_a_process_color_in_brush_art_leaves_the_images_in_layers_protecte
     assert!(!s.doc().unwrap().doc.swatch("Ink").unwrap().spot);
 }
 
+/// A layer can hold an image with alpha in a process color already, as one of a file can. A swatch edit that would leave
+/// another image in a process color is refused wherever that image is. An edit that introduces no such image succeeds.
+#[test]
+fn an_image_in_a_process_color_in_a_layer_leaves_the_other_images_protected() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{GraphDesign, OpacityMask, Symbol};
+
+    for place in ["layer", "mask", "symbol", "symbol with the same id", "design", "pattern"] {
+        let mut s = session();
+        let held = image(&mut s, "held", gray(true));
+        let ink = image(&mut s, "ink", gray(true));
+        s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+        let mut art = s.doc().unwrap().doc.node(ink).unwrap().clone();
+        assert!(matches!(art.extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(w), .. }) if w == "Ink"), "{place}");
+        if place == "pattern" {
+            s.execute("object.pattern.make", &json!({"name": "Tile", "ids": [ink.0], "edit": false})).unwrap();
+        }
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(held).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0))));
+        match place {
+            "mask" => d.node_mut(held).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true))),
+            "symbol" => d.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false }),
+            "symbol with the same id" => {
+                art.id = held;
+                d.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+            }
+            "design" => d.graph_designs.push(GraphDesign { name: "Stamp".into(), art: Arc::new(art) }),
+            _ => {}
+        }
+        if place != "layer" {
+            s.execute("edit.clear", &json!({"ids": [ink.0]})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("swatch.edit", &json!({"name": "Ink", "spot": false})).unwrap_err().to_string();
+        assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{place}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{place}: the document stays as it was");
+        // A new color for the spot swatch keeps it a spot color.
+        s.execute("swatch.edit", &json!({"name": "Ink", "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_ne!(s.doc().unwrap().doc.swatch("Ink"), before.swatch("Ink"), "{place}");
+    }
+}
+
 /// An image in the pattern Cancel snapshot does not affect colorization checks on live art.
 #[test]
 fn a_process_color_in_the_pattern_cancel_snapshot_leaves_layer_images_protected() {
