@@ -5,6 +5,7 @@ fn run(s: &mut Session, id: &str, p: &Value) -> Value {
 /// A document with something for each of [`exports`] to write: a picture asset, a 3D asset of two files and a linked
 /// picture. It is saved in `dir`, which also gets the empty folder `out`.
 fn session(dir: &Path) -> Session {
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = Session::new();
     run(&mut s, "file.new", &json!({"width": 200, "height": 100}));
     let star = run(&mut s, "shape.star", &json!({"cx": 50, "cy": 50, "radius1": 30, "radius2": 15}))["id"].clone();
