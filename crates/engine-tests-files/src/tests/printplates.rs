@@ -2062,26 +2062,44 @@ fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
     }
 }
 
-/// A stroke in the opacity mask of an object in a placed document gives an ink-loss warning only on the pages where
-/// that object shows, not wherever the document does.
+/// The stroke in an opacity mask of a placed document prints no ink, so an export gives no ink-loss warning for it,
+/// whether the mask is on or off and wherever the object with the mask shows. The same stroke beside the object
+/// gives the warning on its artboard.
 #[test]
-fn an_export_says_nothing_about_the_inks_in_a_mask_of_an_object_outside_its_artboard() {
-    let dir = Folder::new("masks-beside-the-artboard");
-    for (dx, warns) in [(50.0, false), (-50.0, true)] {
+fn an_export_says_nothing_about_the_inks_in_an_opacity_mask() {
+    let dir = Folder::new("gradient-strokes-in-opacity-masks");
+    for (at, disabled, dx, warns) in [
+        ("mask", false, 50.0, false),
+        ("mask", false, -50.0, false),
+        ("mask", true, -50.0, false),
+        ("art", false, 50.0, false),
+        ("art", false, -50.0, true),
+    ] {
+        let what = format!("{at}, disabled: {disabled}, {dx}");
         let (mut s, mut source) = (two_inks("rgb"), two_inks("rgb"));
-        square(&mut source, 20.0, 60.0, json!({"color": "#808080"}));
-        let masked = square(&mut source, 70.0, 60.0, json!({"color": "#404040"}));
-        run(&mut source, "object.move", json!({"ids": [masked], "dx": dx, "dy": 0}));
+        // Its stroke becomes an outline in every export.
+        let plain = square(&mut source, 20.0, 60.0, json!({"color": "#808080"}));
+        run(&mut source, "paint.setStroke", json!({"ids": [plain], "color": "#000000"}));
+        let green = square(&mut source, 70.0, 60.0, json!({"color": "#00ff00"}));
+        run(&mut source, "object.move", json!({"ids": [green], "dx": dx, "dy": 0}));
         let id = gradient_stroke(&mut source, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
         run(&mut source, "object.scale", json!({"sx": 40, "sy": 40}));
         run(&mut source, "object.move", json!({"ids": [id], "dx": dx, "dy": 0}));
-        let d = std::sync::Arc::make_mut(&mut source.doc_mut().unwrap().doc);
-        let art = d.remove(NodeId(id)).unwrap();
-        d.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
-        place_stretched(&mut s, &mut source, &dir.file(&format!("{dx}.vectorcraft")), 200.0);
+        if at == "mask" {
+            let d = std::sync::Arc::make_mut(&mut source.doc_mut().unwrap().doc);
+            let art = d.remove(NodeId(id)).unwrap();
+            let mut mask = vectorcraft_doc::OpacityMask::new((*art).clone(), true);
+            mask.disabled = disabled;
+            d.node_mut(NodeId(green)).unwrap().extras_mut().mask = Some(Box::new(mask));
+        }
+        place_stretched(&mut s, &mut source, &dir.file(&format!("{at}-{disabled}-{dx}.vectorcraft")), 200.0);
+        if at == "mask" {
+            let shows = canvas(&s).pixels.as_chunks::<4>().0.iter().any(|p| p[1] > p[0].saturating_add(8));
+            assert_eq!(shows, dx < 0.0, "{what}: the masked square is on the artboard");
+        }
         let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
         let warnings = run(&mut s, "document.exportPdf", p)["warnings"].to_string();
-        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{dx}: {warnings}");
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{what}: {warnings}");
     }
 }
 
