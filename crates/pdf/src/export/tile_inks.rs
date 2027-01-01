@@ -293,7 +293,7 @@ impl Exporter<'_> {
                     }
                     let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
                     let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
-                    let gradient = !solid && !self.overprints(i.overprint(), i.paint());
+                    let gradient = !solid && !self.item_overprints(n, i);
                     let inks = if prints { found.spots.item(self, i) } else { 0 };
                     drawn.push(Piece { area, gradient, inks });
                 }

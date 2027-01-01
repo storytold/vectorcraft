@@ -29,5 +29,24 @@ pub fn str_param<'a>(p: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(serde_json::Value::as_str)
 }
 
+/// `bytes` as lower-case hexadecimal digits, two for each byte.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut digits = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(digits, "{b:02x}");
+    }
+    digits
+}
+
 /// Most artboards a new document can have.
 pub const MAX_ARTBOARDS: u32 = 1000;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hexadecimal_digits_keep_their_leading_zeros() {
+        assert_eq!(super::to_hex(&[0, 7, 0x0a, 0x10, 0xff]), "00070a10ff");
+        assert_eq!(super::to_hex(&[]), "");
+    }
+}

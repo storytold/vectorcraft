@@ -6,8 +6,8 @@ use std::io::Cursor;
 
 use vectorcraft_doc::{ImageBlob, ImageObject};
 
-use super::build::{Frame, page_for};
-use super::{Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, Rect, ai};
+use super::build::Frame;
+use super::{Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, ai};
 
 /// How far apart (points) the corners of a linked image and of the page's picture of it may be.
 const CORNER_REACH: f64 = 0.1;
@@ -194,7 +194,6 @@ pub(super) fn take_page_pictures(
                 (corners(im, Affine::IDENTITY), elsewhere)
             })
             .collect();
-        let areas: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
         let mut pictures = vec![];
         shown_images(&frame.page.layers, false, &mut pictures);
         if layers.len().saturating_mul(pictures.len()) > MAX_PICTURE_PAIRS {
@@ -206,7 +205,7 @@ pub(super) fn take_page_pictures(
         let pictures: Vec<(&Node, &ImageObject, bool, Corners, bool)> = pictures
             .into_iter()
             .filter_map(|(n, im, group_masked)| {
-                let (_, to_doc) = frame.pages.get(page_for(n.visual_bounds()?, &areas))?;
+                let (_, to_doc) = frame.pages.get(frame.page_of(n, n.visual_bounds()?))?;
                 let c = corners(im, *to_doc);
                 let alone = places.iter().filter(|p| at(p, &c)).count() == 1;
                 Some((n, im, group_masked, c, alone))
