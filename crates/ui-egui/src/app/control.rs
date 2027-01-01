@@ -15,6 +15,10 @@ use super::{VectorcraftApp, file_access};
 use crate::control;
 use crate::services::WriteFn;
 
+/// How long no control request has run when a begin for another owner ends the open undo group of a control client. The
+/// requests of a batch that still runs follow each other faster.
+const OWNER_GONE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Writes a capture's PNG where the app's file authority allows: through the host's writer, inside
 /// the automation roots. An error shows the `path` sent as its file name only when it lies outside
 /// the read root, as every reply does (`hiding`). A link to the file of a document open in `session` is
@@ -365,6 +369,7 @@ impl VectorcraftApp {
             };
             let document = self.document_identity();
             let now = self.instant();
+            self.undo_group_heard = Some(now);
             self.settle_control(req, reply, document, settle, now);
         }
         // A request above may have closed a dialog whose held OK a confirm waits on.
@@ -389,9 +394,10 @@ impl VectorcraftApp {
     }
 
     /// Ends the undo group that a control client began with an owner ([`Session::undo_group_owner`]) once no control
-    /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. `ran` says
-    /// whether a request ran in this pass. Called before the requests of a pass too, so that one that comes after that
-    /// time does not run in the group.
+    /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. A script, a
+    /// plug-in's filter and a value that the user drags in the group count as a request that runs. `ran` says whether a
+    /// request ran in this pass. Called before the requests of a pass too, so that one that comes after that time does not
+    /// run in the group.
     fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
         if self.session.undo_group_owner().is_none() {
             self.undo_group_heard = None;
@@ -403,7 +409,8 @@ impl VectorcraftApp {
             || !self.pointer_waits.is_empty()
             || self.channel.as_ref().is_some_and(|channel| channel.captures.any_pending())
             || self.session.script_running()
-            || crate::plugin_runs::holds_documents(self);
+            || self.session.undo_group_holds_scope()
+            || crate::plugin_runs::any_running(self);
         let now = self.instant();
         let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
         let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
@@ -416,7 +423,8 @@ impl VectorcraftApp {
     }
 
     /// Runs the command `id` with `params` for a control request. When an `edit.undoGroup.begin` names an owner, the group
-    /// that another owner left open ends first. The owner's own group stays open.
+    /// that another owner left open ends first, once no request has run for [`OWNER_GONE`]. Until then the other owner may
+    /// still make edits in its group, which stays open, and so does the owner's own group.
     pub(crate) fn run_for_client(&mut self, id: &str, params: Value) -> Result<Value, String> {
         if id != "edit.undoGroup.begin" {
             return self.run(id, params);
@@ -426,12 +434,20 @@ impl VectorcraftApp {
         if begun["began"] != false || open.is_none() || open == params["owner"].as_str() {
             return Ok(begun);
         }
+        let now = self.instant();
+        if self.undo_group_heard.is_none_or(|heard| now.saturating_duration_since(heard) < OWNER_GONE) {
+            return Ok(begun);
+        }
         self.end_owned_undo_group();
         self.run(id, params)
     }
 
-    /// Ends the undo group that a control client began with an owner, if one is open; its edits stay one undo step.
+    /// Ends the undo group that a control client began with an owner, if one is open; its edits stay one undo step. While
+    /// the user drags a value in the group, it stays open, so that a cancel of the drag still takes its edits back.
     fn end_owned_undo_group(&mut self) {
+        if self.session.undo_group_holds_scope() {
+            return;
+        }
         if let Some(owner) = self.session.undo_group_owner().map(str::to_owned) {
             self.run("edit.undoGroup.end", json!({"owner": owner})).ok();
         }

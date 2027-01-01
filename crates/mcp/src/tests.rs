@@ -2071,12 +2071,20 @@ fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
         accept_sign_in(&mut reader, &stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()["params"]["command"].clone()
+        let request: Value = serde_json::from_str(&line).unwrap();
+        // A call that stopped waiting would close the connection in this time, and the read would end without an error.
+        stream.set_read_timeout(Some(crate::agents::CANCEL_POLL * 5)).unwrap();
+        let waited_for = reader.read_line(&mut line).is_err();
+        if waited_for {
+            writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": {"ended": true}})).unwrap();
+        }
+        (request["params"]["command"].clone(), waited_for)
     });
-    // This one also has longer to sign in than other calls. Canceled, it doesn't wait for the reply.
+    // This one also has longer to sign in than other calls, and it waits for the reply although it is canceled.
     remote.set_sign_in_timeout(std::time::Duration::ZERO);
-    let _ = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
-    assert_eq!(app.join().unwrap(), "edit.undoGroup.end");
+    let ended = cancel::scope(&token, None, || remote.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})));
+    assert_eq!(app.join().unwrap(), (json!("edit.undoGroup.end"), true));
+    assert_eq!(ended, Ok(json!({"ended": true})));
 }
 
 #[test]

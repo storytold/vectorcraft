@@ -1792,6 +1792,36 @@ fn a_begin_with_an_owner_joins_the_step_that_is_made_in_the_document() {
     assert_eq!(s.doc().unwrap().doc.node_count(), before);
 }
 
+/// A panel's live preview in the active document, such as that of a number field, is a step that is being made too: a begin
+/// with an owner begins no group, and the preview stays an undo step of its own. Typing is no such step, and neither is
+/// the interaction that a batch runs its steps in.
+#[test]
+fn a_begin_with_an_owner_begins_no_group_during_a_live_preview() {
+    let begin = json!({"owner": "batch"});
+    for (label, began) in [("Opacity", false), ("Typing", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        s.begin_interaction(label).unwrap();
+        s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+        assert_eq!(s.execute("edit.undoGroup.begin", &begin).unwrap(), json!({ "began": began }), "{label}");
+        assert_eq!(s.undo_group_owner(), began.then_some("batch"), "{label}");
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+    s.execute("edit.undoGroup.begin", &begin).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the preview is one undo step");
+    let batch = json!({"commands": [{"command": "edit.undoGroup.begin", "params": begin}, rect_step(30)]});
+    assert_eq!(s.execute("command.batch", &batch).unwrap()["results"][0], json!({"began": true}));
+    assert_eq!(s.undo_group_owner(), Some("batch"));
+}
+
 /// The end of a group with an owner closes it in the documents that were created and reopened since the begin too: the next
 /// edit there is an undo step of its own.
 #[test]
