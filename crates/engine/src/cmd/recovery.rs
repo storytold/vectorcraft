@@ -844,8 +844,15 @@ struct CopySlot {
     saved_job: AtomicU64,
     /// The files of that save, which the copy's details name ([`Meta::saved_files`]).
     saved_files: Mutex<Vec<FileVersion>>,
-    /// The documents that its jobs write, by the jobs' numbers.
-    snapshots: Mutex<Vec<(u64, Weak<Document>)>>,
+    /// Its jobs in the order they were made. The entry of a job that is done, or was dropped unwritten, is dead.
+    pending: Mutex<Vec<Weak<Pending>>>,
+}
+
+/// What a job writes. Only the job and its clones hold it.
+struct Pending {
+    /// The job's number among the slot's jobs.
+    order: u64,
+    doc: Arc<Document>,
 }
 
 impl CopySlot {
@@ -857,9 +864,8 @@ impl CopySlot {
     /// The number of the last job not done yet whose document has the content that `st` was saved with; 0 when
     /// there is none.
     fn job_with_saved_work(&self, st: &DocState) -> u64 {
-        let snapshots = self.snapshots.lock().unwrap_or_else(PoisonError::into_inner);
-        let saved = |(order, doc): &(u64, Weak<Document>)| doc.upgrade().is_some_and(|doc| st.is_saved(&doc)).then_some(*order);
-        snapshots.iter().rev().find_map(saved).unwrap_or(0)
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.iter().rev().filter_map(Weak::upgrade).find(|job| st.is_saved(&job.doc)).map_or(0, |job| job.order)
     }
 }
 
@@ -1601,16 +1607,17 @@ pub struct RecoveryJob {
     hold: Option<WeakHold>,
     /// The copy it writes, shared with the document's other jobs that are not done.
     slot: Arc<CopySlot>,
-    /// Its number among the slot's jobs.
-    order: u64,
+    /// Its number and its document in the slot.
+    pending: Arc<Pending>,
 }
 
 impl RecoveryJob {
     /// Has a job made later stored the copy already, or does the document need it no more? A copy kept for a save
     /// still gets the work of that save.
     fn superseded(&self) -> bool {
-        let given_up = self.slot.retired.load(Ordering::SeqCst) && self.slot.saved_job.load(Ordering::SeqCst) != self.order;
-        given_up || self.slot.stored.load(Ordering::SeqCst) > self.order
+        let order = self.pending.order;
+        let given_up = self.slot.retired.load(Ordering::SeqCst) && self.slot.saved_job.load(Ordering::SeqCst) != order;
+        given_up || self.slot.stored.load(Ordering::SeqCst) > order
     }
 
     /// Encode the snapshot and store it with its details and the images the area doesn't have
@@ -1655,7 +1662,7 @@ impl RecoveryJob {
             return Ok(json!({ "file": self.file, "title": self.title, "superseded": true }));
         }
         let stored = uncancelable(|| self.store_copy(store, area, meta, &images, bytes))?;
-        self.slot.stored.store(self.order, Ordering::SeqCst);
+        self.slot.stored.store(self.pending.order, Ordering::SeqCst);
         Ok(stored)
     }
 
@@ -1702,7 +1709,7 @@ impl RecoveryJob {
     /// made later stays as that job left it.
     pub fn finish(self, s: &mut Session) {
         if self.slot.retired.load(Ordering::SeqCst) {
-            let stored = self.slot.stored.load(Ordering::SeqCst) == self.order;
+            let stored = self.slot.stored.load(Ordering::SeqCst) == self.pending.order;
             // The job is done with the copy.
             drop(self.slot);
             if stored {
@@ -1922,18 +1929,8 @@ fn jobs_skipping(
             }
         };
         let slot = slots.iter().find(|slot| slot.uid == st.uid && slot.file == file).cloned().unwrap_or_else(|| {
-            let (made, stored, retired, saved_job, saved_files, snapshots) = Default::default();
-            Arc::new(CopySlot {
-                uid: st.uid,
-                file: file.clone(),
-                location: location.clone(),
-                made,
-                stored,
-                retired,
-                saved_job,
-                saved_files,
-                snapshots,
-            })
+            let (made, stored, retired, saved_job, saved_files, pending) = Default::default();
+            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired, saved_job, saved_files, pending })
         });
         let order = slot.made.fetch_add(1, Ordering::SeqCst) + 1;
         // Written as a save writes it, links relative to the document's own file.
@@ -1956,15 +1953,16 @@ fn jobs_skipping(
         // Read before the copy is laid out: the fonts may be read meanwhile.
         let before_installed_fonts = st.awaits_fonts();
         let save = fileio::job_for(s, st, plan)?;
+        let pending = Arc::new(Pending { order, doc: save.snapshot().clone() });
         {
-            let mut snapshots = slot.snapshots.lock().unwrap_or_else(PoisonError::into_inner);
-            snapshots.retain(|(_, doc)| doc.strong_count() > 0);
-            snapshots.push((order, Arc::downgrade(save.snapshot())));
+            let mut jobs = slot.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            jobs.retain(|job| job.strong_count() > 0);
+            jobs.push(Arc::downgrade(&pending));
         }
         // The images are filled in as the copy is written.
         let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
-        out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order });
+        out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, pending });
     }
     s.recovery.slots.extend(out.iter().map(|job| Arc::downgrade(&job.slot)));
     Ok((out, skipped))

@@ -639,16 +639,20 @@ mod tests {
 
     /// A job from before the save that writes only after it puts the work that the save wrote into the kept copy,
     /// also when the folder has been flushed by then. The next launch offers that work when the older file is back,
-    /// and nothing while the saved file is on disk.
+    /// and nothing while the saved file is on disk. A newer job for the same work that was dropped unwritten, as the
+    /// app drops those of a document whose job still runs, does not take its place.
     #[test]
     fn a_kept_copy_gets_the_saved_work_from_a_job_that_writes_late() {
-        for (older_is_back, flushed) in [(false, false), (true, false), (false, true)] {
-            let case = format!("the older file is back: {older_is_back}, flushed before the job writes: {flushed}");
+        for (older_is_back, flushed, dropped) in [(false, false, false), (true, false, false), (false, true, false), (true, false, true)] {
+            let case = format!("the older file is back: {older_is_back}, flushed before the job writes: {flushed}, a newer job dropped: {dropped}");
             let (recovery, files) = (TempDir::new("kept-late-work"), TempDir::new("kept-late-work-files"));
             let (mut s, path) = app_with_change(&recovery, &files, "doc.vectorcraft");
             let older = std::fs::read(&path).unwrap();
             draw(&mut s);
             let late = job(&mut s);
+            if dropped {
+                drop(job(&mut s));
+            }
             let folder = HeldFolder::new(&files).unwrap();
             run(&mut s, "document.save", json!({}));
             let saved = recovery::object_count(&s.doc().unwrap().doc);

@@ -1534,7 +1534,7 @@ pub(crate) fn identified_stamp(path: &str) -> Option<crate::SourceStamp> {
     #[cfg(windows)]
     let stamp = {
         // A file system that keeps no index gives 0 or all ones.
-        let id = super::load::file_identity(path.as_ref()).map(|(id, _)| id).filter(|(_, index)| !matches!(index, 0 | u64::MAX));
+        let id = super::load::file_identity(path.as_ref()).map(|(id, _)| id).filter(|(_, index)| !matches!(*index, 0 | u64::MAX));
         crate::SourceStamp { id: id.map(|(volume, index)| [volume, index, 0, 0]), ..stamp }
     };
     Some(stamp)
