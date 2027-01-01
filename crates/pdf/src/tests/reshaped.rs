@@ -166,19 +166,24 @@ fn a_syllable_drawn_out_of_reading_order_is_read_in_it() {
     assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
 }
 
-/// A Ka in a form of its font, drawn after its vowel sign in the usual form, is read before the sign. Only the Ka
-/// takes the feature, which has another form for the sign too, and the type draws the file's glyphs.
+/// A Ka in a form of its font, drawn after its vowel sign in the usual form, is read before the sign and opens with
+/// the feature that gives the form. A letter and its vowel sign take a feature together: where it has another form
+/// for the sign too, no type draws the file's glyphs, and the line keeps its outlines.
 #[test]
 fn a_letter_in_another_form_is_read_before_its_sign() {
     use vectorcraft_text::test_fonts::{Substitution, source_sans_gid, with_features};
-    const FAMILY: &str = "Matra Formtest Sans";
-    let names = (FAMILY, "Regular", "Version 1.000", "MatraFormtestSans-Regular");
-    // The glyph of `a` draws Ka, and that of `i` draws the sign.
-    let forms = Substitution::Single(&[('a', 'b'), ('i', 'j')]);
-    let program = with_features(&matra_font().expect("the test font builds"), names, &[(b"ss01", &[0])], &[forms]).expect("the test font builds");
     let [sign, form] = ['i', 'b'].map(|c| u32::from(source_sans_gid(c).expect("a glyph of the base font")));
-    let font = TestFont { program, family: FAMILY, chars: vec![KA, SIGN_I], forms: vec![(KA, form)] };
-    let report = open(&page_of(&font, "Identity-H", |id| format!("[{}<{form:04X}>] TJ", id(SIGN_I)), "", &[], None));
+    // The glyph of `a` draws Ka, and that of `i` draws the sign.
+    let opened = |family: &'static str, postscript: &str, pairs: &[(char, char)]| {
+        let names = (family, "Regular", "Version 1.000", postscript);
+        let base = matra_font().expect("the test font builds");
+        let program = with_features(&base, names, &[(b"ss01", &[0])], &[Substitution::Single(pairs)]).expect("the test font builds");
+        let font = TestFont { program, family, chars: vec![KA, SIGN_I], forms: vec![(KA, form)] };
+        open(&page_of(&font, "Identity-H", |id| format!("[{}<{form:04X}>] TJ", id(SIGN_I)), "", &[], None))
+    };
+    let both = opened("Matra Signtest Sans", "MatraSigntestSans-Regular", &[('a', 'b'), ('i', 'j')]);
+    assert_eq!((texts(&both.document), outlines(&both.document)), (vec![], 1));
+    let report = opened("Matra Formtest Sans", "MatraFormtestSans-Regular", &[('a', 'b')]);
     assert_eq!(outlines(&report.document), 0);
     assert!(!report.warnings.iter().any(|w| is_outlines_note(w) || w == crate::import_forms::LOST_FORMS_NOTE), "{:?}", report.warnings);
     let (mut runs, mut glyphs) = (vec![], vec![]);
@@ -188,7 +193,7 @@ fn a_letter_in_another_form_is_read_before_its_sign() {
             glyphs.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| g.gid));
         }
     });
-    assert_eq!(runs, [(KA.to_string(), "ss01".to_string()), (SIGN_I.to_string(), String::new())]);
+    assert_eq!(runs, [(format!("{KA}{SIGN_I}"), "ss01".to_string())]);
     assert_eq!(glyphs, [sign, form]);
 }
 

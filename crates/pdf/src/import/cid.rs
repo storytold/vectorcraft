@@ -1,5 +1,5 @@
 use super::{
-    Affine, Arc, BezPath, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, Image, Page, PathDrawMode, PathEl, Rect, Shape, SoftMask,
+    Affine, Arc, BezPath, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, HashSet, Image, Page, PathDrawMode, PathEl, Rect, Shape, SoftMask,
 };
 
 /// How many paths the interpreter draws on `page` (each fill and each stroke), leaving out those
@@ -156,9 +156,22 @@ pub(super) fn nearer_face<T>(best: Option<(f64, T)>, next: (f64, T)) -> Option<(
 /// face nearest to any of them.
 pub(super) const MAX_UNSURE_GLYPHS: usize = 8;
 
-/// What the glyphs of a font that tell no style have told so far: how many they are, and the face nearest to
-/// one of them with [how far](glyph_deviation) it is from it.
-pub(super) type Undecided = (usize, Option<(f64, Arc<vectorcraft_text::FontFace>)>);
+/// What the glyphs of an embedded font have told so far of the installed face it is, until one of them tells it.
+#[derive(Default)]
+pub(super) struct Undecided {
+    /// How many glyphs that [tell no style](FaceMatch::Unsure) were compared.
+    pub(super) unsure: usize,
+    /// The face nearest to one of those glyphs, with [how far](glyph_deviation) it is from it.
+    pub(super) nearest: Option<(f64, Arc<vectorcraft_text::FontFace>)>,
+    /// The installed versions of one style that draw the glyphs so far, without those that none of them draws.
+    /// The type takes the first one. Empty until a glyph is drawn by one.
+    pub(super) versions: Vec<Arc<vectorcraft_text::FontFace>>,
+    /// The glyphs that were compared with the versions.
+    pub(super) compared: HashSet<u32>,
+    /// Whether a character [told](matching_face) that the font is in the style of those versions. Ligatures and
+    /// the forms of vertical type leave open whether it is in another style of the family.
+    pub(super) style_told: bool,
+}
 
 /// What a glyph tells of the face its font is ([`matching_face`]).
 pub(super) enum FaceMatch {
@@ -176,7 +189,9 @@ pub(super) enum FaceMatch {
 /// The other installed versions of the family and style of `face` (a font library keeps old ones).
 pub(super) fn other_versions(face: &Arc<vectorcraft_text::FontFace>) -> impl Iterator<Item = Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
-    db.versions(face).into_iter().skip(1).take(16).filter(move |version| !db.is_document_face(version.id()))
+    // Listing the versions loads every file of the family.
+    let versions = if db.may_have_versions(face) { db.versions(face) } else { vec![] };
+    versions.into_iter().skip(1).take(16).filter(move |version| !db.is_document_face(version.id()))
 }
 
 /// The face of `face`'s family that draws the PDF glyph for `c`: `face` itself (or another version

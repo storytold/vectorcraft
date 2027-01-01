@@ -805,7 +805,7 @@ fn read_opened(
     loop {
         reading = match reading {
             Reading::Done(report) => return Ok(*report),
-            Reading::Again { fonts, line_pairs_left } => read_pages(bytes, opts, reader, original, &mut groups, Some((*fonts, line_pairs_left)))?,
+            Reading::Again(retry) => read_pages(bytes, opts, reader, original, &mut groups, Some(*retry))?,
         };
     }
 }
@@ -855,12 +855,19 @@ impl LayerGroups {
 /// What a reading of a PDF's pages gives ([`read_pages`]).
 enum Reading {
     Done(Box<ImportReport>),
-    /// Type that came in as outlines draws as the file does in these fonts, which only every page
-    /// together gives: the pages are to be read again with them.
-    Again {
-        fonts: Box<KeptFonts>,
-        line_pairs_left: usize,
-    },
+    /// The pages are to be read again with what only all of them together give.
+    Again(Box<Retry>),
+}
+
+/// What the first reading of a PDF's pages gives to the second one.
+struct Retry {
+    /// The fonts of the file in which type that came in as outlines draws as the file does.
+    fonts: Option<KeptFonts>,
+    /// The installed face of each embedded font ([`Builder::faces_to_read_with`]). The second reading takes it
+    /// for all the type in the font.
+    faces: HashMap<u128, Arc<vectorcraft_text::FontFace>>,
+    /// What is left of [`MAX_LINE_PAIRS`](crate::import_reach::MAX_LINE_PAIRS).
+    line_pairs_left: usize,
 }
 
 /// Gives `doc` the color mode, the profile, the swatches and the patterns of the art that `b` read
@@ -887,16 +894,15 @@ fn take_colors(original: &craft::pdf::syntax::Pdf, opts: &ImportOptions, doc: &m
     }
 }
 
-/// One reading of the pages of [`read_opened`]. A retry uses the layer groups the first reading left
-/// in `kept_groups`, the kept fonts and the remaining stroke-overlap budget, and always gives
-/// [`Reading::Done`] on success.
+/// One reading of the pages of [`read_opened`]. A `retry` uses the layer groups that the first reading left
+/// in `kept_groups`, and always gives [`Reading::Done`] on success.
 fn read_pages(
     bytes: &[u8],
     opts: &ImportOptions,
     reader: &craft::pdf::OpenOptions,
     original: &craft::pdf::syntax::Pdf,
     kept_groups: &mut Option<LayerGroups>,
-    retry: Option<(KeptFonts, usize)>,
+    retry: Option<Retry>,
 ) -> Result<Reading, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     note_import(bytes);
@@ -923,9 +929,12 @@ fn read_pages(
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route)
         .with_embedded_fonts(opts.embedded_fonts)
         .in_chunks(chunks);
-    let (fonts, line_pairs_left) = retry.unzip();
-    b.carried.fonts = fonts;
-    b.line_pairs_left = line_pairs_left.unwrap_or(b.line_pairs_left);
+    if let Some(retry) = retry {
+        b.again = true;
+        b.carried.fonts = retry.fonts;
+        b.matched.extend(retry.faces.into_iter().map(|(font, face)| (font, Some(face))));
+        b.line_pairs_left = retry.line_pairs_left;
+    }
     b.strokes_in_range = opts.strokes_in_range;
     b.unsure = groups.unsure;
     b.warnings.clone_from(&groups.notes);
@@ -1152,15 +1161,19 @@ fn read_pages(
     let slots = with_empty_groups(slots, &order, &sublayers, &ocgs, &mut nesting);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
+    let faces = b.faces_to_read_with();
     let kept = b.keep_fonts();
     #[cfg(test)]
     if let Some(token) = tests::CANCEL_FONT_READ.take() {
         token.cancel();
     }
     cancel::check().map_err(|_| PdfError::Cancelled)?;
-    let kept = match kept {
-        Ok(kept) => kept,
-        Err(fonts) => return Ok(Reading::Again { fonts, line_pairs_left: b.line_pairs_left }),
+    let kept = match (kept, faces) {
+        (Ok(kept), None) => kept,
+        (kept, faces) => {
+            let fonts = kept.err().map(|fonts| *fonts);
+            return Ok(Reading::Again(Box::new(Retry { fonts, faces: faces.unwrap_or_default(), line_pairs_left: b.line_pairs_left })));
+        }
     };
     #[cfg(test)]
     tests::ASSEMBLES_PAGES.set(true);

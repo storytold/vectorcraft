@@ -286,11 +286,14 @@ impl FormSearch {
     }
 
     /// Makes `form` the one that `face` gives for the same glyph of the file. It stays as it is when that face
-    /// has none.
-    pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) {
-        if let Some(found) = self.find(form.drawn_by, face, &form.text, || form.outline.clone()) {
+    /// has none. Gives whether `form` had a cell in a column that `face` does not give it.
+    pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) -> bool {
+        let found = self.find(form.drawn_by, face, &form.text, || form.outline.clone());
+        let moved = form.column.is_some() && found.as_ref().and_then(|found| found.column) != form.column;
+        if let Some(found) = found {
             *form = found;
         }
+        moved
     }
 
     /// Could a form have been missed because of a limit on the searches or on one of them?
@@ -940,7 +943,7 @@ mod tests {
         let told = |form: &DrawnForm| (form.font(), form.face().id(), form.sets.first().cloned());
         assert_eq!(told(&form), (1, older.id(), Some(vec!["dlig".to_string()])));
         for face in [newer.clone(), db.face(SANS, "Regular").expect("a bundled face")] {
-            search.take_face(&mut form, &face);
+            assert!(!search.take_face(&mut form, &face), "a ligature has no cell in a column");
             assert_eq!(told(&form), (1, newer.id(), Some(vec!["ss01".to_string()])), "after {}", face.family);
         }
     }

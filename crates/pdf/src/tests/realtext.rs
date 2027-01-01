@@ -808,6 +808,51 @@ fn a_ligature_takes_the_feature_of_the_version_that_a_later_glyph_tells() {
     assert_version_comes_back(FAMILY, ["Version 2.000", "Version 1.000"], "qxa", "ss01");
 }
 
+/// Where two versions of a font give a ligature that the version of the family and style lacks, a later glyph tells
+/// which of them the type is in, also after a letter that all three draw alike. Without such a glyph it is the
+/// first of the two.
+#[test]
+fn a_later_glyph_tells_which_of_two_versions_has_drawn_a_ligature() {
+    use vectorcraft_text::test_fonts::{SOURCE_SANS, Substitution, named_copy, with_features};
+    const FAMILY: &str = "Ligature Choicetest Sans";
+    let names = |version: &'static str| (FAMILY, "Regular", version, "LigatureChoicetestSans-Regular");
+    let lookups = [Substitution::Ligature("qx", 'Q'), Substitution::Single(&[('a', 'o')])];
+    let db = FontDb::global();
+    db.add_font(named_copy(false, names("Version 1.000")).unwrap());
+    db.add_font(with_features(SOURCE_SANS, names("Version 2.000"), &[(b"ss02", &[0])], &lookups).unwrap());
+    // Only this version draws an `a` as an `o`.
+    db.add_font(with_features(SOURCE_SANS, names("Version 3.000"), &[(b"calt", &[1]), (b"ss01", &[0])], &lookups).unwrap());
+    for (version, text, feature) in [("Version 3.000", "qxea", "ss01"), ("Version 3.000", "qxa", "ss01"), ("Version 2.000", "qxe", "ss02")] {
+        assert_version_comes_back(FAMILY, [version, "Version 1.000"], text, feature);
+    }
+}
+
+/// The marks of a column are placed by the cells of the version of their font that a later mark tells, where the
+/// version of the family and style has the form of the first mark in a shorter cell.
+#[test]
+fn a_column_takes_the_cells_of_the_version_that_a_later_mark_tells() {
+    use vectorcraft_text::test_fonts::{Substitution, tall_punctuation_font, vertical_punctuation_font, with_features};
+    const FAMILY: &str = "Cell Versiontest Sans";
+    let db = FontDb::global();
+    // The form of the question mark is another one in each version.
+    for (version, base, form) in [("Version 1.000", vertical_punctuation_font(false), 'J'), ("Version 2.000", tall_punctuation_font(), 'L')] {
+        let names = (FAMILY, "Regular", version, "CellVersiontestSans-Regular");
+        let forms = Substitution::Single(&[('!', 'I'), ('?', form)]);
+        db.add_font(with_features(&base.unwrap(), names, &[(b"vert", &[0])], &[forms]).unwrap());
+    }
+    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
+    for (version, readings) in [("Version 1.000", 1), ("Version 2.000", 2)] {
+        let st = CharStyle { font_family: FAMILY.into(), font_version: Some(version.into()), ..style(24.0) };
+        let d = doc(vec![TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "！？", st) }]);
+        let bytes = pdf(&d, false).bytes;
+        let before = imports_of(&bytes);
+        let back = import_as(&bytes, TextAs::Text);
+        assert_eq!(imports_of(&bytes) - before, readings, "{version}: how often the pages are read");
+        assert_eq!(texts(&back), ["！？"], "{version}");
+        assert_same_glyphs(&d, &back, version);
+    }
+}
+
 /// A vertical form chosen in level type opens in the version of its font that a later glyph tells, as the glyph that
 /// has its outline there, where the version of the family and style gives another glyph with that outline.
 #[test]

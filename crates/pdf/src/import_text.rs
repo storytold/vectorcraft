@@ -4814,7 +4814,8 @@ mod tests {
             (&[Actual("A")], "A", &[], true),
             (&[Actual("A1")], "A1", &[], true),
             (&[Mapped("1"), Actual("1")], "11", &["11"], false),
-            (&[Mapped("1"), Actual("A")], "1A", &["1"], true),
+            // The feature is set on the whole word, because it leaves the `A` as it is.
+            (&[Mapped("1"), Actual("A")], "1A", &["1A"], true),
             // The replacement text of the last glyph is on another line.
             (&[Mapped("1"), Pen], "1", &["1"], true),
         ];
