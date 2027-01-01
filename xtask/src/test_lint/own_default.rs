@@ -13,8 +13,9 @@
 //!
 //! The rule can tell the defaults of numbers, of `bool`, `String`, `Option` and the collections, and of an enum in the
 //! file of the struct. It follows a constant or a function of that file that gives a default, and reports nothing for
-//! a value that it cannot tell. In a test, it follows locals, constants, and functions and closures of the file whose
-//! body is one expression. It does not follow a `mut` local, or the values of a list that a loop goes through.
+//! a value that it cannot tell, for a field with a `cfg` or a `cfg_attr`, or for a struct that shares its name with
+//! another one. In a test, it follows locals, constants, and functions and closures of the file whose body is one
+//! expression. It does not follow a `mut` local, or the values of a list that a loop goes through.
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -82,14 +83,16 @@ struct Field {
     has_comment: bool,
 }
 
-/// The fields of the workspace whose two defaults differ, by the name of their struct.
+/// The fields of the workspace whose two defaults differ, by the name of their struct. Two structs of one name are not
+/// told apart, and both are left out.
 #[derive(Default)]
 pub struct Defaults(HashMap<String, Vec<Field>>);
 
 impl Defaults {
     pub fn of(files: &[(String, String)]) -> Defaults {
+        let can_differ = |path: &str, src: &str| !is_test_file(path) && declares(src.as_bytes());
         let found = parallel::map(files, |(path, src)| {
-            if is_test_file(path) || !declares(src.as_bytes()) {
+            if !can_differ(path, src) {
                 return vec![];
             }
             let m = mask(src);
@@ -97,10 +100,19 @@ impl Defaults {
         });
         let mut structs = HashMap::<String, Vec<Field>>::new();
         for (name, fields) in found.into_iter().flatten() {
-            // Two structs of one name are not told apart.
             structs.entry(name).and_modify(Vec::clear).or_insert(fields);
         }
         structs.retain(|_, fields| !fields.is_empty());
+        let heads: Vec<String> = structs.keys().map(|name| format!("struct {name}")).collect();
+        let others = parallel::map(files, |(path, src)| {
+            if can_differ(path, src) || !heads.iter().any(|head| src.contains(head)) {
+                return vec![];
+            }
+            declared(&mask(src))
+        });
+        for (name, _) in others.into_iter().flatten() {
+            structs.remove(&name);
+        }
         Defaults(structs)
     }
 }
@@ -147,7 +159,9 @@ impl Code<'_> {
         for field in fields(m, open)? {
             let before = (std::mem::replace(&mut from, field.ty.end), field.ty.at);
             let keys = self.serde(before);
-            let Some((_, path)) = keys.iter().find(|(key, _)| key == "default") else { continue };
+            // A field or a default behind a `cfg` is not in every build.
+            let own = keys.iter().find(|(key, _)| key == "default").filter(|_| !field.gated);
+            let Some((_, path)) = own else { continue };
             let ty = norm(&m[field.ty.at..field.ty.end]);
             let read = path.first().map_or_else(|| self.of_type(&ty), |path| self.given_by(path, &ty, 0));
             let given = if derived {
@@ -478,14 +492,12 @@ fn of_tests(file: &File, defaults: &Defaults) -> Vec<Hit> {
     let m = &file.m;
     let test = Test { file, all: callables(m) };
     let code = mask_parts(&String::from_utf8_lossy(file.src), true, false);
-    // A struct of the test file comes before one of that name elsewhere.
-    let own = if is_test_file(file.path) { declared(m) } else { vec![] };
     let mut found = BTreeSet::new();
     for call in macro_calls(m, 0, m.len()).into_iter().filter(|call| is_assert_macro(&call.name) && in_regions(&file.regions, call.at)) {
         let equal = comparisons(m, &call).into_iter().filter(|(op, ..)| *op == "==");
         for (wanted, read) in equal.flat_map(|(_, left, right)| [(left, right), (right, left)]) {
             let Some((value, of)) = test.expected(wanted) else { continue };
-            let Some(fields) = defaults.0.get(&of).filter(|_| !own.iter().any(|(name, _)| *name == of)) else { continue };
+            let Some(fields) = defaults.0.get(&of) else { continue };
             let Some(json) = test.json(read) else { continue };
             let around = test.all.iter().map(|c| c.span).filter(|&(from, to)| from <= call.at && call.at <= to).min();
             let named: BTreeSet<String> = around.into_iter().chain([json, value]).flat_map(|(from, to)| names(&code[from..to])).collect();
@@ -631,7 +643,9 @@ mod tests {
             (own, "Vec<u8>", "Vec::new()", "", 0),
             (own, "Mode", "Mode::Fast", mode, 1),
             (own, "Mode", "Mode::Slow", mode, 0),
-            ("#[cfg_attr(feature = \"saved\", serde(default))]", "u32", "NEWEST", "", 1),
+            // A default and a field that are not in every build.
+            ("#[cfg_attr(feature = \"saved\", serde(default))]", "u32", "NEWEST", "", 0),
+            ("#[cfg(feature = \"saved\")]\n    #[serde(default)]", "u32", "NEWEST", "", 0),
             // A function, a constant, and a function of the type.
             ("#[serde(default = \"oldest\")]", "u32", "NEWEST", "\nfn oldest() -> u32 {\n    1\n}\n", 1),
             ("#[serde(default = \"newest\")]", "u32", "3", "\nfn newest() -> u32 {\n    NEWEST\n}\n", 0),
@@ -661,8 +675,14 @@ mod tests {
         let src = test("    assert_eq!(read(json!({})), Prefs::default());");
         assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &src)]).len(), 1);
         // Another file has a struct of that name, and so has the test file.
-        assert_eq!(hits_in(&[(PREFS, STRUCT), ("crates/y/src/prefs.rs", STRUCT), (TESTS, &src)]), []);
-        assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &format!("{src}\nstruct Prefs {{\n    lock_guides: bool,\n}}\n"))]), []);
+        let other = "\npub struct Prefs {\n    pub lock_guides: bool,\n}\n";
+        for (path, more) in [("crates/y/src/prefs.rs", STRUCT), ("crates/y/src/prefs.rs", other), ("crates/x/src/prefs/tests/saved.rs", other)] {
+            assert_eq!(hits_in(&[(PREFS, STRUCT), (path, more), (TESTS, &src)]), [], "{path} {more}");
+        }
+        assert_eq!(hits_in(&[(PREFS, STRUCT), (TESTS, &format!("{src}{other}"))]), []);
+        // A struct with a longer name, and one in a text.
+        let text = "pub struct PrefsPage {\n    pub open: bool,\n}\n\nconst HELP: &str = \"struct Prefs {}\";\n";
+        assert_eq!(hits_in(&[(PREFS, STRUCT), ("crates/y/src/page.rs", text), (TESTS, &src)]).len(), 1);
     }
 
     #[test]

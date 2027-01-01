@@ -8,7 +8,8 @@
 //! that have an `into_*` twin, when no later code uses the image, or when that code reads only its size or its color
 //! type, which can be read before the call. It finds an image that comes from a decoder of the `image` crate, from a
 //! function of the workspace or from a parameter, and follows it through names, tuples, branches, `?` and the methods
-//! of an `Option` or a `Result`.
+//! of an `Option` or a `Result`. When the path of a call can lead to several functions of the workspace, each of them
+//! has to give an image.
 //!
 //! It does not report an image behind a reference or an `Arc`, one that is made of pixels in a known layout
 //! (`DynamicImage::ImageRgba8(pixels).to_rgb8()`), or one that a loop or a closure can need again. It does not find
@@ -16,7 +17,7 @@
 //! borrows the image, so such a copy takes an allow comment.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::successors;
 
 use super::clip_by_place::{match_value, value_end};
@@ -133,26 +134,36 @@ fn functions(m: &[u8], all: &[Callable], aliases: &[(String, String)]) -> Vec<(S
     all.iter().filter(|own| own.scope.is_none() && !is_method(own)).map(|own| (own.name.clone(), given(own))).collect()
 }
 
-/// The functions of the workspace that give an image, by name: the file of each and what it gives.
+/// The functions of the workspace that have the name of one that gives an image: the file of each and what it gives.
 #[derive(Default)]
-pub struct Images(HashMap<String, Vec<(String, Kind)>>);
+pub struct Images(HashMap<String, Vec<(String, Option<Kind>)>>);
 
 impl Images {
     /// Collects the functions of `files`, which are paths with their text.
     pub(super) fn of(files: &[(String, String)]) -> Self {
-        let found = parallel::map(files, |(path, src)| {
-            if is_test_file(path) || !src.contains("DynamicImage") {
-                return vec![];
-            }
-            let m = mask(src);
-            functions(&m, &callables(&m), &aliases(&m))
-        });
-        let mut images = Self::default();
-        for ((path, _), functions) in files.iter().zip(found) {
-            for (name, kind) in functions {
-                if let Some(kind) = kind {
-                    images.0.entry(name).or_default().push((path.clone(), kind));
+        let functions_where = |holds: &(dyn Fn(&str) -> bool + Sync)| {
+            parallel::map(files, |(path, src)| {
+                if is_test_file(path) || !holds(src) {
+                    return vec![];
                 }
+                let m = mask(src);
+                functions(&m, &callables(&m), &aliases(&m))
+            })
+        };
+        let given = functions_where(&|src| src.contains("DynamicImage"));
+        let names: HashSet<String> = given.into_iter().flatten().filter(|(_, kind)| kind.is_some()).map(|(name, _)| name).collect();
+        // Another function of the name can be in a file without the type.
+        let declares_one = |src: &str| {
+            let b = src.as_bytes();
+            words(b, b"fn", 0, b.len()).into_iter().any(|at| {
+                let (from, to) = name_at(b, at + "fn".len());
+                src.get(from..to).is_some_and(|name| names.contains(name))
+            })
+        };
+        let mut images = Self::default();
+        for ((path, _), functions) in files.iter().zip(functions_where(&declares_one)) {
+            for (name, kind) in functions.into_iter().filter(|(name, _)| names.contains(name)) {
+                images.0.entry(name).or_default().push((path.clone(), kind));
             }
         }
         images
@@ -164,10 +175,12 @@ pub(super) fn converts(src: &[u8]) -> bool {
     contains(src, b".to_rgb") || contains(src, b".to_luma")
 }
 
-/// The name of the module that a file is: `decode` for `src/decode.rs` and `src/decode/mod.rs`.
-fn module_of(path: &str) -> &str {
+/// Whether the file can have the function whose path has these modules: `src/png.rs` and `src/png/mod.rs` for
+/// `super::png`. A path that names no module of the crate can lead to each of its files, as after `use super::*;`.
+fn is_in(path: &str, modules: &str) -> bool {
     let path = path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs")).unwrap_or(path);
-    path.rsplit_once('/').map_or(path, |(_, name)| name)
+    let is_module = |name: &&str| !matches!(*name, "" | "crate" | "self" | "super") && !name.starts_with("vectorcraft_");
+    modules.rsplit("::").filter(is_module).zip(path.rsplit('/')).all(|(name, part)| name == part)
 }
 
 /// The kind that all of them have.
@@ -187,7 +200,8 @@ struct Paths<'a> {
 }
 
 impl Paths<'_> {
-    /// What the function gives whose path ends with the name at the span.
+    /// What the function gives whose path ends with the name at the span. All functions that the path can lead to
+    /// have to give the same.
     fn given_by(&self, name: Span) -> Option<Kind> {
         let path = full_path(self.m, &self.imports, name);
         let (modules, name) = path.rsplit_once("::").unwrap_or(("", path.as_str()));
@@ -201,13 +215,9 @@ impl Paths<'_> {
             return agreed(&own);
         }
         let of_workspace = first.strip_prefix("vectorcraft_").map(|name| format!("crates/{}", name.replace('_', "-")));
-        // Another first name is that of a module of this crate, or of a crate outside the workspace.
-        let needs_module = of_workspace.is_none() && !matches!(first, "" | "crate" | "self" | "Self" | "super");
         let owner = of_workspace.unwrap_or_else(|| crate_of(self.path));
-        let all: Vec<&(String, Kind)> = self.images.0.get(name)?.iter().filter(|(path, _)| crate_of(path) == owner).collect();
-        let near: Vec<&(String, Kind)> = all.iter().copied().filter(|(path, _)| module_of(path) == module).collect();
-        let found = if near.is_empty() && !needs_module { all } else { near };
-        agreed(&found.into_iter().map(|(_, kind)| Some(kind)).collect::<Vec<_>>())
+        let found = self.images.0.get(name)?.iter().filter(|(path, _)| crate_of(path) == owner && is_in(path, modules));
+        agreed(&found.map(|(_, kind)| kind.as_ref()).collect::<Vec<_>>())
     }
 }
 
@@ -484,14 +494,17 @@ mod tests {
 
     const FILE: &str = "crates/x/src/place.rs";
 
-    /// Files with functions that give an image.
-    const WORKSPACE: [(&str, &str); 3] = [
+    /// Files with functions that give an image, and with others of the same names.
+    const WORKSPACE: [(&str, &str); 6] = [
         (
             "crates/doc/src/decode.rs",
             "pub type DecodedImage = (image::DynamicImage, Option<Vec<u8>>);\n\npub fn decode_within(bytes: &[u8], limits: &Limits) -> Result<Option<DecodedImage>, DecodeError> {\n    read(bytes, limits)\n}\n",
         ),
         ("crates/x/src/scale.rs", "pub(crate) fn fitted(img: DynamicImage, w: u32, h: u32) -> DynamicImage {\n    scaled(img, w, h)\n}\n"),
         ("crates/x/src/png/mod.rs", "pub fn read<R>(from: R) -> io::Result<DynamicImage>\nwhere\n    R: Read,\n{\n    open(from)\n}\n"),
+        ("crates/x/src/fonts.rs", "pub fn read(from: File) -> io::Result<Font> {\n    Font::open(from)\n}\n"),
+        ("crates/x/src/page.rs", "pub fn shown(page: &Page) -> DynamicImage {\n    page.image.clone()\n}\n"),
+        ("crates/x/src/cache.rs", "pub fn shown(page: &Page) -> &DynamicImage {\n    &page.image\n}\n"),
     ];
 
     fn hits_in(path: &str, src: &str) -> Vec<Hit> {
@@ -640,6 +653,12 @@ mod tests {
             ("crates/y/src/place.rs", "use super::scale;", "scale::fitted(page.image, 8, 8)", 0),
             (FILE, "use vectorcraft_y::scale::fitted;", "fitted(page.image, 8, 8)", 0),
             (FILE, "use craft_ui::fitted;", "fitted(page.image, 8, 8)", 0),
+            (FILE, "use craft_ui::scale;", "scale::fitted(page.image, 8, 8)", 0),
+            // Two functions of a name: one gives the image, and the other one a reference to it or another type.
+            (FILE, "use super::page;", "page::shown(&page)", 1),
+            (FILE, "use super::cache;", "cache::shown(&page)", 0),
+            (FILE, "use super::*;", "shown(&page)", 0),
+            (FILE, "use super::*;", "read(file).unwrap()", 0),
             // The type of the file, and its function.
             (FILE, "type Shown = Option<DynamicImage>;\nfn shown(page: Page) -> Shown {\n    page.image\n}", "shown(page).unwrap()", 1),
             (FILE, "fn fitted(img: Image, w: u32, h: u32) -> Color {\n    img.average()\n}", "fitted(page.image, 8, 8)", 0),
@@ -650,6 +669,11 @@ mod tests {
             let src = call(imports, value);
             assert_eq!(hits_in(path, &src).len(), found, "{path} {src}");
         }
+        // A function of the type.
+        let own =
+            "use super::scale::fitted;\n\nimpl Page {\n    fn place(self) -> Pixels {\n        Self::fitted(self.image, 8, 8).to_rgba8()\n    }\n}\n";
+        assert_eq!(hits_in(FILE, own), []);
+        assert_eq!(hits_in(FILE, &own.replace("Self::", "")).len(), 1);
     }
 
     #[test]

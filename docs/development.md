@@ -930,9 +930,9 @@ In a struct with `#[serde(default)]`, a field that the JSON lacks gets its value
 
 `own-default` reads tests. It reports an assertion that a value read from a JSON object equals `S::default()` or `S { a: 1, ..Default::default() }`, when `S` has such a field and neither the JSON nor the test names it. Name the field in the expected value, with what JSON without the field gives, such as `Prefs { defaults_version: 0, ..Default::default() }`. The rule also reads the code that ships. There it reports a field whose two defaults differ when the field has no comment. Say in a comment what JSON without the field gives.
 
-The rule can tell the defaults of numbers, `bool`, `String`, `Option`, the collections, and enums in the file of the struct. It follows constants and functions of that file, and it skips a field when it cannot tell one of the two values. It also skips structs that share their name with a struct in another file. In a test, it follows locals, constants, and functions and closures of the file whose body is one expression. It does not follow a `mut` local or the values of a list that a loop goes through, and it does not read JSON from another file. When the value is right as it is, for example because the reader sets the field itself, write `// test-lint: allow own-default <reason>` on the line above.
+The rule can tell the defaults of numbers, `bool`, `String`, `Option`, the collections, and enums in the file of the struct. It follows constants and functions of that file. It skips a field when it cannot tell one of the two values, or when the field has a `cfg` or a `cfg_attr`. It also skips structs that share their name with another struct. In a test, it follows locals, constants, and functions and closures of the file whose body is one expression. It does not follow a `mut` local or the values of a list that a loop goes through, and it does not read JSON from another file. When the value is right as it is, for example because the reader sets the field itself, write `// test-lint: allow own-default <reason>` on the line above.
 
-A hit on an unchanged line also fails the lint when the base did not have it, for example after a change to the `Default` of the struct.
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change to the `Default` of the struct. `cargo xtask test-lint --all` also lists the hits in other files.
 
 ### Messages with two values side by side
 
@@ -952,9 +952,9 @@ The rule does not report a copy of part of the bytes. It does not find a copy na
 
 `copied-image` also reads the code that ships. It reports a call such as `image.to_rgba8()` when no later code uses the image. `to_rgba8` copies all pixels, also of an image that has RGBA pixels already, so a large image is in memory twice. `into_rgba8` takes the pixels of such an image, and makes new ones only for another layout. The rule reads `to_rgb8`, `to_luma8` and the other methods of a `DynamicImage` that have an `into_` twin in the same way. It also reports the call when later code reads only the size or the color type of the image. Read these before the call.
 
-The rule finds an image that comes from a decoder of the `image` crate, from a function of the workspace or from a parameter. It follows the image through names, tuples, branches, `?` and the methods of an `Option` or a `Result`. It does not report an image behind a reference or an `Arc`, or one that a loop or a closure can need again. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not see a value that still borrows the image. In that case, write `// test-lint: allow copied-image <reason>` on the line above the call.
+The rule finds an image that comes from a decoder of the `image` crate, from a function of the workspace or from a parameter. It follows the image through names, tuples, branches, `?` and the methods of an `Option` or a `Result`. When the path of a call can lead to several functions of the workspace, each of them has to give an image. The rule does not report an image behind a reference or an `Arc`, or one that a loop or a closure can need again. It does not find an image in a field or a collection, or one that a method of the workspace gives. It does not see a value that still borrows the image. In that case, write `// test-lint: allow copied-image <reason>` on the line above the call.
 
-A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the last use of the image away.
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change that takes the last use of the image away. `cargo xtask test-lint --all` also lists the hits in other files.
 
 ### Renderers that keep closed documents
 
@@ -1035,9 +1035,9 @@ When nothing the user can see is lost, or another command warned already, write 
 
 `craft_vectorcraft_format` reads the native file for several apps. It accepts each version up to its own `VERSION`, which can be later than the last version that VectorCraft opens, the `VERSION` of `crates/format`. Code that asks only the shared crate takes such a file for one that VectorCraft can open.
 
-`shared-version` reads the code that ships. It reports a function that uses the `check` or the `VERSION` of the shared crate, or the `version` of a file from its reader. It does not report a function that also calls `check_version` of `crates/format` or compares a value with a `VERSION` of another crate. The rule does not follow a file that one function reads and another one checks. When nothing opens the file, write `// test-lint: allow shared-version <reason>` on the line above.
+`shared-version` reads the code that ships. It reports a function that uses the `check` or the `VERSION` of the shared crate. It also reports a function that reads a file with the `Contents` or the `File` of that crate and does not return the file. It does not report a function that calls `check_version` of `crates/format` or compares a value with a `VERSION` of another crate. The rule does not follow a file that one function reads and gives to another one that compares the version. When nothing opens the file, write `// test-lint: allow shared-version <reason>` on the line above.
 
-A hit on an unchanged line also fails the lint when the base did not have it, for example after a change that takes the comparison away.
+A hit on an unchanged line of a file in the change also fails the lint when the base did not have it, for example after a change that takes the comparison away.
 
 ### Art that replaces an object in an envelope
 
