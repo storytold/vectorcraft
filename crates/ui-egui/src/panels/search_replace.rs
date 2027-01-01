@@ -1814,8 +1814,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         ui.add_space(4.0);
                     });
                     Stack::new().id_salt("sr-header-scope").show(ui, |ui, _| {
-                        Row::new().align(RowAlign::Center).wrap(false).id_salt("sr-scope-row").show(ui, |ui, _| {
-                            Text::new(tl!("Search in:")).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                        Field::new(tl!("Search in:")).id_salt("sr-scope-field").show(ui, |ui, _| {
                             Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
                                 .id_salt("sr-scope")
                                 .show(ui);
