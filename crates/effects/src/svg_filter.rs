@@ -703,10 +703,12 @@ fn hex(c: svgtypes::Color) -> String {
 
 /// The `flood-color` and `flood-opacity` of element `n` as SVG 1.1 writes them ([`svg11`]): a color
 /// as `#rrggbb` with its alpha multiplied into the opacity, and the opacity as a number. A
-/// `flood-color` that isn't a color is written as it is.
+/// `flood-color` that isn't a color is written as it is. As usvg reads it, `inherit` is the value of the
+/// element around `n`, and the default where that has none.
 fn flood_attributes(n: roxmltree::Node) -> String {
     let mut out = String::new();
-    let flood = n.attribute("flood-color");
+    let value = |name: &str| n.attribute(name).and_then(|v| if v == "inherit" { n.parent_element()?.attribute(name) } else { Some(v) });
+    let flood = value("flood-color");
     let parsed = flood.and_then(color);
     match (flood, parsed) {
         (_, Some(c)) => out.push_str(&format!(" flood-color=\"{}\"", hex(c))),
@@ -714,7 +716,7 @@ fn flood_attributes(n: roxmltree::Node) -> String {
         (None, None) => {}
     }
     let alpha = parsed.map_or(1.0, |c| f64::from(c.alpha) / 255.0);
-    let given = n.attribute("flood-opacity");
+    let given = value("flood-opacity");
     if given.is_some() || alpha < 1.0 {
         let o = given.and_then(opacity).unwrap_or(1.0);
         out.push_str(&format!(" flood-opacity=\"{}\"", decimal(alpha * o)));

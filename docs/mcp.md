@@ -17863,7 +17863,7 @@ input at least as large as the filter region covers every pixel it touches. A fi
 has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
 object's bounding box, a unit. With `axes`, and in a view that is turned or mirrored, the filter runs on pixels lined up
 with its own axes, so offsets, blurs, the region and the subregions run along them, and the result is drawn onto the
-object's pixels; those pixels are about as fine
+object's pixels. The pixels that the filter runs on are about as fine
 along each axis as the object's and coarser when there would be more than 4 times as many, or when a radius, kernel
 unit or standard deviation would span more than 32 or 512 of them. In a turned or mirrored view, a filter without `axes`
 runs on pixels along the view's rows and columns instead, with the same directions in the document, when its region holds
@@ -30536,8 +30536,8 @@ the default instance). It is outlined as well when another font draws a characte
 is embedded with its layout features, for this type or for other type of the document, and needs a feature or axis setting that
 the type is written without, such as capital forms for All Caps that the own font doesn't have. A left-to-right line of one
 style run stays live, as left-to-right type does. In a font embedded without its layout features, a viewer draws that line
-without the font's own kerning, so characters inside it can move by the kerning. A font embedded whole with its layout features
-keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+without the font's own kerning, so characters inside it can move by the kerning. In all other cases a font embedded whole with its
+layout features keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
 with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
 again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
 when set, and character styles captured from type carry it. Each command is one undo step.

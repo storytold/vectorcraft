@@ -856,21 +856,27 @@ fn a_drop_shadow_of_the_object_is_drawn_under_it() {
         let f = filter(json!({ "xml": format!(r#"<filter id="f" {attributes}>{primitives}</filter>"#) }));
         assert_eq!(f.under.map(|u| u.primitives), left, "{attributes} {primitives}");
     }
-    // On coarser pixels it is the shadow that `feDropShadow` draws, moved, colored and cut at the region.
+    // On coarser pixels it is the shadow that `feDropShadow` draws, moved, colored and cut at the region, also
+    // when it takes its color and opacity from the filter element.
     let w = 64;
-    let xml = r#"<filter id="S" x="-0.5" y="-0.5" width="2" height="2"><feDropShadow dx="3" dy="-2" stdDeviation="1 2" flood-color="rgba(255,0,0,0.5)" flood-opacity="50%"/></filter>"#;
-    let mut f = filter(json!({ "xml": xml }));
-    let (mut apart, mut whole) = (middle_square(w), middle_square(w));
-    f.apply(&mut apart, w, w, &space(w, w, 0.25, 1.0));
-    f.under = None;
-    f.apply(&mut whole, w, w, &space(w, w, 0.25, 1.0));
-    // Past the coarse pixels around the object, whose edge is sharp in one of them alone.
-    let beside: Vec<(usize, usize)> =
-        (0..w).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|(x, y)| !(20..44).contains(x) || !(20..44).contains(y)).collect();
-    let off = beside.iter().map(|&(x, y)| at(&apart, w, x, y).into_iter().zip(at(&whole, w, x, y)).map(|(a, b)| a.abs_diff(b)).max()).max().flatten();
-    assert!(off.is_some_and(|d| d <= 2), "the shadow in parts is the whole one: {off:?}");
-    let [red, _, _, alpha] = at(&apart, w, 45, 24);
-    assert!((30..55).contains(&alpha) && red == alpha, "a red shadow of a quarter of full strength: {red} of {alpha}");
+    let quarter = r#"flood-color="rgba(255,0,0,0.5)" flood-opacity="50%""#;
+    for (around, own) in [("", quarter), (quarter, r#"flood-color="inherit" flood-opacity="inherit""#)] {
+        let shadow = format!(r#"<feDropShadow dx="3" dy="-2" stdDeviation="1 2" {own}/>"#);
+        let xml = format!(r#"<filter id="S" x="-0.5" y="-0.5" width="2" height="2" {around}>{shadow}</filter>"#);
+        let mut f = filter(json!({ "xml": xml }));
+        let (mut apart, mut whole) = (middle_square(w), middle_square(w));
+        f.apply(&mut apart, w, w, &space(w, w, 0.25, 1.0));
+        f.under = None;
+        f.apply(&mut whole, w, w, &space(w, w, 0.25, 1.0));
+        // Past the coarse pixels around the object, whose edge is sharp in one of them alone.
+        let beside: Vec<(usize, usize)> =
+            (0..w).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|(x, y)| !(20..44).contains(x) || !(20..44).contains(y)).collect();
+        let off =
+            beside.iter().map(|&(x, y)| at(&apart, w, x, y).into_iter().zip(at(&whole, w, x, y)).map(|(a, b)| a.abs_diff(b)).max()).max().flatten();
+        assert!(off.is_some_and(|d| d <= 2), "{own}: the shadow in parts is the whole one: {off:?}");
+        let [red, _, _, alpha] = at(&apart, w, 45, 24);
+        assert!((30..55).contains(&alpha) && red == alpha, "{own}: a red shadow of a quarter of full strength: {red} of {alpha}");
+    }
 }
 
 /// A filter that works pixel by pixel, or that moves the object itself or blurs it evenly, draws the
@@ -2297,6 +2303,18 @@ fn values_svg_1_1_lacks_are_written_as_resvg_draws_them() {
         Some(
             r##"<filter id="c" color="#00ff00"><feFlood flood-color="#000000" flood-opacity="0"/><feDiffuseLighting lighting-color="#0000ff"><feDistantLight/></feDiffuseLighting></filter>"##
         )
+    );
+    // The color and opacity that a flood inherits are those of the filter element, and the defaults where it has none.
+    assert_eq!(
+        written(
+            r#"<filter id="c" flood-color="rgba(255,0,0,0.5)" flood-opacity="50%"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>"#
+        )
+        .as_deref(),
+        Some(r##"<filter id="c" flood-color="#ff0000" flood-opacity="0.25098"><feFlood flood-color="#ff0000" flood-opacity="0.25098"/></filter>"##)
+    );
+    assert_eq!(
+        written(r#"<filter id="c"><feFlood flood-color="inherit" flood-opacity="inherit"/></filter>"#).as_deref(),
+        Some(r#"<filter id="c"><feFlood/></filter>"#)
     );
     // Image scaling as an SVG 1.1 keyword.
     let data = format!("data:image/png;base64,{}", base64(&png_claiming(2, 2)));
