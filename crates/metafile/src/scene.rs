@@ -5,7 +5,7 @@
 //! art is written whole and gradients and patterns as one colour. Contour gradients are written
 //! as one colour in both formats.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,8 +16,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, 
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef,
-    StrokeLayer, SymbolBoxes,
+    AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeId, NodeKind,
+    PatternDef, StrokeLayer, SymbolBoxes,
 };
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, stroke};
@@ -139,6 +139,14 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// Is this a fill, a stroke or an unpainted path with a line or curve in it?
+    fn is_drawn_path(&self) -> bool {
+        match self {
+            Op::Fill { path, .. } | Op::Stroke { path, .. } | Op::Unpainted { path } => path.segments().next().is_some(),
+            Op::Image { .. } | Op::Clip { .. } | Op::Unclip => false,
+        }
+    }
+
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
@@ -308,6 +316,10 @@ pub(crate) struct Scene<'a> {
     raster: bool,
     /// Objects left to look at for `cropped` and the raster effects warning.
     look_left: usize,
+    /// The groups to tell of ([`Self::with_groups`]).
+    groups: HashSet<NodeId>,
+    /// Whether a fill, a stroke or an unpainted path was written for one of `groups`.
+    group_written: bool,
 }
 
 impl<'a> Scene<'a> {
@@ -343,7 +355,16 @@ impl<'a> Scene<'a> {
             cropped: 0,
             raster: false,
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            groups: HashSet::new(),
+            group_written: false,
         }
+    }
+
+    /// The scene that tells whether it writes paths of `groups`, by their ids in the document
+    /// ([`Self::run_by_layer`]).
+    pub fn with_groups(mut self, groups: HashSet<NodeId>) -> Self {
+        self.groups = groups;
+        self
     }
 
     /// The scene with plain strokes left to the writer's pen, for a writer that outlines them
@@ -406,16 +427,17 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The operations of each top-level layer of the document, in its paint order, and the
-    /// warnings. Unlike [`Scene::run`], nothing is clipped to the region.
-    pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>) {
+    /// The operations of each top-level layer of the document, in its paint order, the warnings, and
+    /// whether paths of a group given to [`Self::with_groups`] were written. Unlike [`Scene::run`],
+    /// nothing is clipped to the region.
+    pub fn run_by_layer(mut self) -> (Vec<Vec<Op>>, Vec<String>, bool) {
         let doc = self.doc;
         let mut layers = Vec::with_capacity(doc.layers.len());
         for l in &doc.layers {
             self.layer(l);
             layers.push(std::mem::take(&mut self.ops));
         }
-        (layers, self.warnings)
+        (layers, self.warnings, self.group_written)
     }
 
     fn warned(&self, w: &str) -> bool {
@@ -541,6 +563,10 @@ impl<'a> Scene<'a> {
         }
         self.opacity = opacity;
         self.raster = raster;
+        // The art of a symbol, a brush or a pattern (`nest`) is not the document's own group.
+        if !self.group_written && self.nest == 0 && self.groups.contains(&n.id) {
+            self.group_written = self.ops.get(first..).is_some_and(|ops| ops.iter().any(Op::is_drawn_path));
+        }
         let written = self.painted > painted;
         // Off the region, a look loses nothing unless some of its art was written.
         if !off || written {

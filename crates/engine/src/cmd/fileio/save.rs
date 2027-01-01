@@ -1340,10 +1340,10 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
         (std::borrow::Cow::Owned(blank_pages(&edited)), Vec::new())
     };
     let _reads = pages.use_prepared_placed_reads();
-    let not_included = std::cell::Cell::new(Vec::new());
+    let native_warnings = std::cell::Cell::new(Vec::new());
     let native = || {
         super::native::ai_native(cmd, &edited, &native_options, base).map(|(bytes, warnings)| {
-            not_included.set(warnings);
+            native_warnings.set(warnings);
             bytes
         })
     };
@@ -1376,8 +1376,7 @@ fn encode_ai_pages(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkB
     } else {
         super::pdf::page_preview_warnings(cmd, &pages, &params, &placed_warnings)?
     });
-    // The native document checks linked files separately and can report additional warnings.
-    for warning in not_included.into_inner() {
+    for warning in native_warnings.into_inner() {
         crate::cmd::place::document::add_copy_warning(&mut enc.warnings, warning);
     }
     // A note on the options: `pdfCompatible: false` writes blank pages.

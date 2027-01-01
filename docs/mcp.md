@@ -4518,7 +4518,9 @@ tint. An Indexed image that an image codec decodes (JPEG, JPEG 2000, JBIG2, CCIT
 palette or samples can't be read is left to the RGB reader with a warning. An incomplete Indexed color-space
 definition also gives a warning when the image cannot be drawn. Resource-named palettes are resolved in
 scope. If the same image's name resolves differently between resource scopes on one page, its draws open in RGB
-with a warning. Different pages retain their own resolved palettes.
+with a warning. Different pages retain their own resolved palettes. An image, form, mask or tiling pattern whose stream
+names another file as the place of its data (`/F`) is left out with a warning when the imported artwork uses it,
+including artwork from hidden layers brought in by the import.
 Indexed images on a page with image transfer functions, and those interpreted in pattern cells, soft masks, or Type 3 glyph artwork,
 open in RGB so each draw keeps its transfer function. Images whose soft mask declares `/Matte` also use
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
@@ -5817,7 +5819,11 @@ files asks when one of them appears while it writes. A save that stopped at such
 once more about a finished one that has changed meanwhile. A file that appears after the last check, right before it would
 be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. On a
 volume without hard links the save first creates an empty file at the name; what another program puts there in the moment
-between the check of that empty file and the rename over it is replaced. The engine's `document.exportForScreens`, `assets.export`,
+between the check of that empty file and the rename over it is replaced. Reading a file left things out when one of its
+import warnings says that art, text, a layer, an image, the slices or a part of the picture is missing from the document
+or was changed, which PDF, DXF, DWG, HP-GL, EMF, WMF, PICT, TIFF, PNG, JPEG, GIF and PSD files can give as SVG, EPS and `.ai`
+files do. The PDF warnings that text was converted to outlines and that mixed inks were imported as RGB, and the PSD
+warnings that type layers came in as pixels and that CMYK layers came in as RGB, do not count. The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard
@@ -22888,7 +22894,11 @@ whose shown art lies on it; a hidden object on it is still placed and stays hidd
 they can't be read, as with a PNG cut short by a download or a sync still running, it fails with "the image's pixels
 can't be read" and places nothing; `clipboard.importImage` fails the same way. A JPEG cut short is placed when its
 pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the image store the renderers share, so the first render
-that draws the image does not decode the file again.
+that draws the image does not decode the file again. `document.open` can open a PNG, JPEG or GIF file that ends early,
+or a PSD file that ends in its merged image, when it can read the header and the samples it needs. A warning says that
+part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
+opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
+it than the decode allowance (see `note` of `links.list`).
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. The inks are kept when the ICC profile and twice the ink samples fit in the decode
@@ -25836,6 +25846,12 @@ only a saved step reads a `null` as `file` left out. Without a folder or browser
 
 ## Native save options
 
+A native file is not written when every artboard reaches beyond the canvas, since it could not be opened again: the save
+is an error, and a file already at the path stays as it is. When only some artboards, or objects, guides, the ruler
+origin or the center of the drawing area lie beyond the canvas, the file is written with a warning that opening it
+removes or resets them, including when an AI, PDF, SVG, SVGZ or EPS file carries the native document as editing data.
+An exporter plug-in is given the JSON of such a document in both cases.
+
 `document.save` / `file.saveAs` / `file.saveCopy` to a native (`.vectorcraft`, `.vctemplate`) or `.ai` file take, flat
 or in `options` (`file.formatOptions {format}` lists them with their values):
 
@@ -27736,7 +27752,7 @@ art inside a clipping path is left out, without a warning, when the path enclose
 are off the page. Art that crosses the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
 images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
-A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
+Groups are not kept: their objects are written one by one, with a warning. A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
 parts of it that turn the same way overlap. A
 path of more than 7,281 points is written as a group of curves (one part longer than that is cut into open pieces, so
 a fill of it, and its stroke where the pieces meet, draw differently). Dash offsets and dashes aligned to corners and

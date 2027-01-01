@@ -23,6 +23,7 @@ use vectorcraft_import::load::{raster_image_from, raster_image_shared};
 use vectorcraft_import::psdsource::PsdSource;
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
+pub(crate) const PSD_LAYERS_UNREAD: &str = "the layers can't be read";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, GlyphNeeds};
@@ -4693,6 +4694,9 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                 notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
             }
             notes.extend(warnings);
+            if psdread::merged_cut_short(file)? {
+                notes.push(psdread::MERGED_CUT_SHORT.into());
+            }
             return Ok((doc, notes));
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
@@ -4701,7 +4705,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
         Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
         Err(e) => {
             reading.layers_unread.set(true);
-            notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+            notes.push(format!("{PSD_LAYERS_UNREAD} ({e}): the file opened as its merged image"));
         }
     }
     let mut img = psd_composite(file)?;
@@ -4710,13 +4714,14 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
 }
 
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
-        || note == PSD_KEEP_SPOTS
+    matches!(note, PSD_KEEP_SPOTS | PSD_MERGED_AFTER_SPOT_DAMAGE)
+        || note.starts_with(PSD_LAYERS_UNREAD)
         || note.starts_with(PSD_SPOTS_LEFT_OUT)
         || note.starts_with(PSD_CLIP_LEFT_OUT)
         || note == psdread::PSD_UNKNOWN_CHANNELS
         || note == psdread::MULTICHANNEL_NOTE
-        || vectorcraft_pdf::is_layer_order_note(note)
+        || vectorcraft_import::load::is_loss(note)
+        || vectorcraft_pdf::is_loss(note)
         || vectorcraft_eps::is_loss(note)
         || vectorcraft_doc::lost::is_note(note)
 }
@@ -4724,17 +4729,28 @@ fn is_loss(note: &str) -> bool {
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
 /// source they could not fully read, and so must those of a `.ai` file. Every warning of a `.cdr`
-/// drawing or a `.cmx` file names content the import left out or changed. SVG import tells which of
-/// its warnings do.
+/// drawing or a `.cmx` file names content the import left out or changed. SVG, CAD and metafile
+/// import tell which of their warnings do. Art of a PDF or `.ai` file nested too deep was merged or
+/// left out.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
-    let program_cut = || note.starts_with("this file's PostScript couldn't be read") || note.starts_with("the file was read up to an error");
+    let program_cut = || {
+        matches!(note, EDITING_DAMAGED | EDITING_STALE)
+            || note.starts_with("this file's PostScript couldn't be read")
+            || note.starts_with("the file was read up to an error")
+    };
+    let too_deep = || note == vectorcraft_doc::depth::merged_note() || note == vectorcraft_doc::depth::symbols_note();
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
-            "eps" | "ai" | "ait" => matches!(note, EDITING_DAMAGED | EDITING_STALE) || program_cut(),
+            "psd" | "psb" => super::psdlayers::is_loss(note),
+            "pdf" => too_deep(),
+            "ai" | "ait" => too_deep() || program_cut(),
+            "eps" => program_cut(),
             "svg" | "svgz" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }
+            "dxf" | "dwg" | "hpgl" => vectorcraft_cad::is_loss(note),
+            "emf" | "wmf" | "pict" => vectorcraft_metafile::is_loss(note),
             _ => false,
         }
 }
@@ -5051,6 +5067,18 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod document_font_tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    /// Art nested too deep that a PDF or `.ai` import merged or left out counts as a loss. A note on art
+    /// that came in whole doesn't.
+    #[test]
+    fn art_merged_or_left_out_for_its_depth_is_a_loss_of_a_pdf() {
+        use vectorcraft_doc::depth::{merged_note, symbols_note};
+        for format in ["pdf", "ai", "ait"] {
+            assert!(is_loss_of(format, &merged_note()), "{format}");
+            assert!(is_loss_of(format, &symbols_note()), "{format}");
+            assert!(!is_loss_of(format, vectorcraft_pdf::OUTLINED_TEXT_NOTE), "{format}");
+        }
+    }
 
     #[test]
     fn shapes_in_the_text_of_layers_and_patterns_go_back_on_the_baseline() {

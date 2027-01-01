@@ -1076,8 +1076,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let native = |notes: &mut Vec<Note>| {
         let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
-        let saved = vectorcraft_format::save_with(&doc, &options);
-        Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
+        let saved = super::native::save_attachment(&doc, &options);
+        Ok(super::encode::editing_attachment(saved, |warning| super::encode::add_note(notes, Note::loss(warning))))
     };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
