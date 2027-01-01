@@ -1930,9 +1930,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         let live = || {
             use vectorcraft_render::effects::BrushArtBaker;
 
-            let kept = symbols.kept("brushes and the effects in them", "", <(vectorcraft_brush::BrushLookup, BrushArtBaker)>::default);
-            let (brushes, effects) = &*kept;
-            let past = effects.reach(symbols, brushes, n);
+            let (brushes, effects) = (vectorcraft_brush::BrushLookup::of(symbols), symbols.kept("effects in brushes", "", BrushArtBaker::default));
+            let past = effects.reach(symbols, &brushes, n);
             past > 0.0 && n.visual_bounds_with(symbols).is_some_and(|b| over(b.inflate(reach + past, reach + past)))
         };
         let prepared = || match crop {

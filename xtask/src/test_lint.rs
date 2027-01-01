@@ -307,6 +307,9 @@
 //! `joined-values` reads code that ships for a message that stays in English: its text has two values side
 //! by side, and no row of a catalog can match it ([`joined_values`]).
 //!
+//! `brush-reach` also reads code that ships: a box that grows by the room of brush art without the live
+//! effects in that art, so what only those effects bring into a region is left out ([`brush_reach`]).
+//!
 //! Ten read code that ships for a wrong answer:
 //! - `default-extras`: the rarely set parts of an object compared with their default, which a path that was
 //!   scaled or turned never equals ([`default_extras`]).
@@ -502,6 +505,7 @@ mod asserted;
 mod bare_decoder;
 mod bare_refusal;
 mod bent_closing_edge;
+mod brush_reach;
 mod build_folder;
 mod builtin_workspace;
 mod cache_key;
@@ -784,6 +788,7 @@ pub enum Rule {
     RefusedBoolean,
     BentClosingEdge,
     UncutOutline,
+    BrushReach,
     LetterPaper,
     BareDecoder,
     JoinedValues,
@@ -940,6 +945,7 @@ impl Rule {
         Rule::RefusedBoolean,
         Rule::BentClosingEdge,
         Rule::UncutOutline,
+        Rule::BrushReach,
         Rule::LetterPaper,
         Rule::BareDecoder,
         Rule::JoinedValues,
@@ -1096,6 +1102,7 @@ impl Rule {
             Rule::RefusedBoolean => "refused-boolean",
             Rule::BentClosingEdge => "bent-closing-edge",
             Rule::UncutOutline => "uncut-outline",
+            Rule::BrushReach => "brush-reach",
             Rule::LetterPaper => "letter-paper",
             Rule::BareDecoder => "bare-decoder",
             Rule::JoinedValues => "joined-values",
@@ -1379,6 +1386,9 @@ impl Rule {
             }
             Rule::UncutOutline => {
                 "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
+            }
+            Rule::BrushReach => {
+                "add `BrushArtBaker::reach` of the same object, which gives how far the live effects in brush art paint past the box: an Offset Path in the art of a brush can paint much farther than the brush definition says. If the code draws no brush art, or its caller adds the effects, say so in an allow comment"
             }
             Rule::LetterPaper => {
                 "take the settings from the session, with `default_print_settings`, or with `first_print_settings` for a document that was never set up for printing: both are on the paper of the system's region. If only options other than the paper are read, say so in an allow comment"
@@ -1680,7 +1690,7 @@ fn route_gate_changed(
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
-/// `joined-values`, `default-extras`, `letter-paper` and `bare-decoder` read the code that ships as well.
+/// `joined-values`, `default-extras`, `letter-paper`, `brush-reach` and `bare-decoder` read the code that ships as well.
 /// A `short-limit` hit also counts if the local or the constant that it reads got a shorter time, or if
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
@@ -1694,6 +1704,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::BentClosingEdge
             | Rule::UncutOutline
+            | Rule::BrushReach
             | Rule::LetterPaper
             | Rule::BareDecoder
             | Rule::JoinedValues
@@ -4528,6 +4539,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(bent_closing_edge::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
+    hits.extend(brush_reach::hits(&file, inherited_cfgs));
     hits.extend(letter_paper::hits(&file, inherited_cfgs));
     hits.extend(bare_decoder::hits(&file, inherited_cfgs));
     hits.extend(joined_values::hits(&file, inherited_cfgs));
