@@ -852,6 +852,19 @@ pub(crate) fn same_contents(_: &str, _: vectorcraft_doc::source::Source<'_>) -> 
 /// room. Anything but a regular file (a folder, a pipe, a device) is refused, also through a link.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
+    read_opened_head(path, max, |_| ()).map(|(bytes, ())| bytes)
+}
+
+/// [`read_file_head`] with the stamp that the open file had before any of it was read ([`source_stamp`]).
+/// By the end of the read, another file can be at the path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_file_head_stamped(path: &str, max: usize) -> Result<(Vec<u8>, Option<crate::SourceStamp>)> {
+    read_opened_head(path, max, open_file_stamp)
+}
+
+/// [`read_file_head`] with what `opened` gives for the open file before any of it is read.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_opened_head<T>(path: &str, max: usize, opened: impl FnOnce(&std::fs::File) -> T) -> Result<(Vec<u8>, T)> {
     use std::io::Read;
     may_read(path)?;
     let metadata = std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
@@ -862,8 +875,10 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
     let len = usize::try_from(metadata.len()).map_or(max, |len| len.min(max));
     let mut out = vec![];
     out.try_reserve_exact(len).map_err(|_| EngineError::Other(format!("{path}: {}", SourceError::Memory)))?;
-    std::fs::File::open(path).and_then(|f| f.take(max as u64).read_to_end(&mut out)).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    Ok(out)
+    let file = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let stamp = opened(&file);
+    file.take(max as u64).read_to_end(&mut out).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    Ok((out, stamp))
 }
 
 /// Writes the file at `path`, which a command's params name, unless a read-only file is there
@@ -1515,10 +1530,25 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
 /// converted from ([`crate::SourceFile::stamp_of`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
-    let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
-    let stamp = crate::SourceStamp::of(&m);
-    let file = cfg!(windows).then(|| vectorcraft_doc::source::file_id(std::path::Path::new(path))).flatten();
-    // As [`file_stamp`] gives it, which links keep.
+    source_stamp_from(&file_metadata(path)?, || vectorcraft_doc::source::file_id(std::path::Path::new(path)))
+}
+
+/// [`source_stamp`] of an open file.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_file_stamp(file: &std::fs::File) -> Option<crate::SourceStamp> {
+    source_stamp_from(&file.metadata().ok()?, || vectorcraft_doc::source::open_file_id(file))
+}
+
+/// The stamp of the regular file with `metadata`. `id` gives the number of the file, which a stamp has on
+/// Windows.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_stamp_from(metadata: &std::fs::Metadata, id: impl FnOnce() -> Option<vectorcraft_doc::source::FileId>) -> Option<crate::SourceStamp> {
+    if !metadata.is_file() {
+        return None;
+    }
+    let stamp = crate::SourceStamp::of(metadata);
+    let file = cfg!(windows).then(id).flatten();
+    // Links keep the modification time in milliseconds since the Unix epoch.
     let ms = stamp.modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
     Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), file, ..stamp })
 }
@@ -1727,6 +1757,11 @@ pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
+    Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn read_file_head_stamped(path: &str, _: usize) -> Result<(Vec<u8>, Option<crate::SourceStamp>)> {
     Err(no_fs(path))
 }
 

@@ -416,6 +416,9 @@ std::thread_local! {
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
     pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Runs once when this thread has checked the size of the next linked file and has not opened it yet
+    /// ([`read_linked_file`]).
+    static BEFORE_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// Runs once when this thread has the bytes of the next linked file and the read has not ended yet
     /// ([`read_linked_file`]).
     static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -480,19 +483,13 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Arc<Vec<u8>>> {
     if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
         return None;
     }
-    // Taken before the file is read, so that a change during the read makes it out of date. Its age is too:
-    // a write during a long read can give the file the same time.
-    let stamp = p.link.hash.as_ref().and_then(|_| fileio::file_stamp(&path));
-    let settled = stamp.is_some_and(|(_, written)| super::super::links::settled(written).is_some());
-    if let (Some(expected), Some(stamp)) = (&p.link.hash, stamp)
+    if let Some(expected) = &p.link.hash
         && vectorcraft_doc::placed_document::skips_known_files()
-        && is_other_file(&path, stamp, expected)
+        && fileio::file_stamp(&path).is_some_and(|stamp| is_other_file(&path, stamp, expected))
     {
         return None;
     }
     let file = linked_file(&path)?;
-    // The stamp is not that of a file read before for this output, whose fingerprint is known.
-    let stamp = stamp.filter(|_| file.hash.get().is_none());
     let fingerprint = || file.fingerprint();
     let size = file.bytes.len() as u64;
     super::super::links::watch_output_hash(&path, size, || fingerprint().clone());
@@ -501,9 +498,7 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Arc<Vec<u8>>> {
         expected == fingerprint()
     });
     if !same {
-        if let Some(stamp) = stamp {
-            note_other_file(&path, (stamp, settled), fingerprint());
-        }
+        note_other_file(&path, (size, file.modified), fingerprint());
     } else {
         forget_other_file(&path, fingerprint);
         // An object that shows another page of the file has a key of its own and asks for the file again.
@@ -529,12 +524,11 @@ fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
     files.get(path).is_some_and(|(at, hash)| *at == stamp && hash != expected)
 }
 
-/// Note that the file read at `path`, which had the stamp `stamp` before the read, has the fingerprint
-/// `hash`. `settled`: whether the stamp tells a later change, since the file was then written long enough
-/// ago ([`super::super::links::settled`]). The file is not noted without that.
-fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) {
+/// Notes that the file read at `path` has the fingerprint `hash`. The stamp is its size and the time that
+/// tells a later change ([`FileRead::modified`]). Without that time, the file is not noted.
+fn note_other_file(path: &str, stamp: FileStamp, hash: &str) {
     let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
-    if !settled {
+    if stamp.1.is_none() {
         files.remove(path);
         return;
     }
@@ -612,8 +606,7 @@ fn read_linked_file(path: &str) -> Option<FileRead> {
     }
     #[cfg(test)]
     LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
-    let stamp = fileio::source_stamp(path);
-    let len = stamp.map_or(0, |stamp| stamp.size);
+    let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
     let failed = || {
         super::super::links::watch_output_read_failure(path, max as u64);
@@ -623,8 +616,12 @@ fn read_linked_file(path: &str) -> Option<FileRead> {
         failed();
         return None;
     }
+    #[cfg(test)]
+    if let Some(run) = BEFORE_LINKED_READ.take() {
+        run();
+    }
     // One byte over the limit tells a file that is too big, without reading it all.
-    let bytes = fileio::read_file_head(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
+    let (bytes, stamp) = fileio::read_file_head_stamped(path, max.saturating_add(1)).inspect_err(|_| failed()).ok()?;
     #[cfg(test)]
     if let Some(run) = DURING_LINKED_READ.take() {
         run();
@@ -632,8 +629,8 @@ fn read_linked_file(path: &str) -> Option<FileRead> {
     if bytes.len() > max {
         return None;
     }
-    // When the file has another stamp now, it was changed or replaced during the read, and its time may not be
-    // that of these bytes.
+    // The stamp is that of the file that was opened. When the file at the path has another one after the read,
+    // the opened file was changed or replaced, and its time may not be that of these bytes.
     let unchanged =
         |stamp: &crate::SourceStamp| stamp.size == bytes.len() as u64 && fileio::source_stamp(path).is_some_and(|now| now.unchanged_since(stamp));
     let modified = stamp.filter(unchanged).and_then(|stamp| stamp.link_time);
@@ -2953,6 +2950,63 @@ mod tests {
                 assert_eq!((&kept.bytes, kept.modified), (&wanted, time), "{what}, replaced by a file of the time {other:?}");
             }
         }
+    }
+
+    /// An output keeps the bytes without a time when another file of the same size is at the path only while
+    /// the file is opened and read. A 3D effect's settings then read the file that is back at the path.
+    #[test]
+    fn a_file_that_is_there_only_during_a_read_leaves_no_time() {
+        use vectorcraft_doc::placed_document::file_read_for_output;
+
+        let _clock = crate::cmd::links::test_clock::at(1_000_000_100_000);
+        let dir = Folder::new("there-only-during-read");
+        std::fs::create_dir(dir.file("shown")).unwrap();
+        std::fs::create_dir(dir.file("other")).unwrap();
+        let path = dir.file("shown/card.pdf");
+        write_at(&path, b"shown", 1_000_000_000);
+        write_at(&dir.file("other/card.pdf"), b"other", 1_000_000_010);
+        let placed = PlacedDocument {
+            link: LinkInfo::new(path.as_str()),
+            key: "there-only-during-read".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+
+        // The folders are renamed, which leaves the change time of the files as it is on Unix.
+        let rename = |moves: [(&str, &str); 2]| -> Box<dyn FnOnce()> {
+            let moves = moves.map(|(from, to)| (dir.file(from), dir.file(to)));
+            Box::new(move || {
+                for (from, to) in moves {
+                    std::fs::rename(from, to).unwrap();
+                }
+            })
+        };
+        let swap_for_read = || {
+            super::BEFORE_LINKED_READ.set(Some(rename([("shown", "away"), ("other", "shown")])));
+            super::DURING_LINKED_READ.set(Some(rename([("shown", "other"), ("away", "shown")])));
+        };
+
+        let output = OutputReads::begin();
+        swap_for_read();
+        assert_eq!(super::read_file_again(&placed).unwrap().as_slice(), b"other");
+        let at = crate::cmd::fileio::document_path(&path, None).unwrap();
+        let kept = file_read_for_output(&at).expect("the output keeps the file");
+        assert_eq!(kept.bytes.as_slice(), b"other");
+        assert_eq!(kept.modified, None);
+        assert!(super::BEFORE_LINKED_READ.take().is_none());
+        assert!(super::DURING_LINKED_READ.take().is_none());
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), b"shown");
+        drop(output);
+
+        let _known = KnownFiles::skip();
+        let shown = PlacedDocument { link: LinkInfo { hash: Some(super::hash_bytes(b"shown")), ..placed.link }, ..placed };
+        swap_for_read();
+        assert_eq!(super::read_file_again(&shown), None);
+        assert_eq!(super::read_file_again(&shown).unwrap().as_slice(), b"shown");
     }
 
     /// Where only some folders may be read, a symbolic link that leads nowhere is refused. An output that read

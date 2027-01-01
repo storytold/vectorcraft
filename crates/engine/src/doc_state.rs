@@ -98,7 +98,7 @@ impl SourceStamp {
             use std::os::unix::fs::MetadataExt as _;
             Some([metadata.dev(), metadata.ino(), metadata.ctime().cast_unsigned(), metadata.ctime_nsec().cast_unsigned()])
         };
-        // Elsewhere the metadata does not tell one file from another. On Windows, `source_stamp` sets `file`.
+        // Elsewhere the metadata does not tell one file from another. On Windows, `fileio` sets `file`.
         #[cfg(not(unix))]
         let id = None;
         Self { id, ..Self::new(metadata.len(), metadata.modified().ok()) }

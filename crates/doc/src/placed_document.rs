@@ -1228,7 +1228,7 @@ pub(crate) struct OutputTries {
     read: ReadForOutput,
 }
 
-/// A linked file as it was read.
+/// The file that a placed document links to, as it was read.
 #[derive(Clone)]
 pub struct LinkedFile {
     pub bytes: Arc<Vec<u8>>,
@@ -1308,9 +1308,9 @@ thread_local! {
 }
 
 /// While alive, what this thread measures, draws and writes is one output: a placed file that could not
-/// be read again for it is not tried again ([`full_bytes`]), and a linked file that was read for it stays
-/// as it was read ([`file_read_for_output`]). One made while another is alive belongs to the output of
-/// that one.
+/// be read again for it is not tried again ([`full_bytes`]), and the file of a placed document that was
+/// read for it stays as it was read ([`file_read_for_output`]). One made while another is alive belongs
+/// to the output of that one.
 #[must_use]
 pub struct OutputReads {
     outermost: bool,
@@ -1455,10 +1455,10 @@ pub fn file_read_for_output(path: &str) -> Option<LinkedFile> {
     (reader.is_here() || may_read(path)).then_some(file)
 }
 
-/// Keeps the linked file at `path` as `file` gives it for the output being made on this thread: a page that
-/// was measured with the file is drawn with the same bytes, also when the file is changed or removed in
-/// between. `file` runs only for an output that does not keep the file yet. Past [`KEPT_BYTES`], the file is
-/// read again for each use.
+/// Keeps the file at `path`, which a placed document links to, as `file` gives it for the output being
+/// made on this thread: a page that was measured with the file is drawn with the same bytes, also when
+/// the file is changed or removed in between. `file` runs only for an output that does not keep the file
+/// yet. Past [`KEPT_BYTES`], the file is read again for each use.
 pub fn keep_file_for_output(path: &str, file: impl FnOnce() -> LinkedFile) {
     if !OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| output.read.has_place_for(path))) {
         return;
