@@ -2196,10 +2196,11 @@ run waits to start. It starts once the document is laid out in the available
 fonts and no open dialog, running script, tool press, or other run holding the
 documents delays it. If another document comes to the front first, or the
 document, its selection, or the plug-in changes, the run leaves the list without
-starting, and the status bar says to run it again. A hidden waiting run is shown
-again when it starts to hold the documents. While the app first reads the
-installed fonts and an open document has type, `ui.inspect` waits for the fonts
-like other requests.
+starting, and the status bar says to run it again. Laying type out in other fonts
+is no such change, unless it moves the Type tool's caret out of the filter's
+`inputScope`. A hidden waiting run is shown again when it starts to hold the
+documents. While the app first reads the installed fonts and an open document has
+type, `ui.inspect` waits for the fonts like other requests.
 Reading the list does not poll workers or apply their output.
 Several runs of the same module have separate entries;
 the module ID is not a job handle. After Cancel, runs on desktop threads without
