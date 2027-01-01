@@ -406,11 +406,12 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   row whose English text is in no string of the code that ships, here or in the crates of craft-libs that the app uses,
   and names the closest texts that have no row. A row of plural forms needs a string for each form. The step accepts a row
   whose text differs from a string only in a `:` or an `…` at the end when the same catalog has a row for that string. It
-  also accepts a label that the app makes from the name of a parameter, such as "Stroke Width" from `strokeWidth`. It does
-  not compare the `@id`, `@msg` and `@msgplural` rows. Two lists name the rows that have no such string. `BUILT` in
-  `xtask/src/test_lint/catalog_texts.rs` has the texts that the code puts together while it runs, such as "Amber Glow".
-  `xtask/catalog-rows-without-text.txt` has older rows that still need a correction, and a change can only remove lines
-  from it. Remove a line when you correct or remove its row, or when a string has the text again.
+  also accepts a label that the app makes from the name of a parameter of a command or an effect, such as "Stroke Width"
+  from `strokeWidth`. It reads the names from the params texts of the commands and from the JSON objects in
+  `crates/effects/src`. It does not compare the `@id`, `@msg` and `@msgplural` rows. Two lists name the rows that have no
+  such string. `BUILT` in `xtask/src/test_lint/catalog_texts.rs` has the texts that the code puts together while it runs,
+  such as "Amber Glow". `xtask/catalog-rows-without-text.txt` has older rows that still need a correction, and a change
+  can only remove lines from it. Remove a line when you correct or remove its row, or when the code has the text again.
 - `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
   sources and the catalogs, without building the interface. It also reads the words and menu paths written in
   `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have

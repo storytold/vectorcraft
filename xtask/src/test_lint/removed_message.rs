@@ -26,7 +26,7 @@
 //! It misses a test that has only a part of the message, and a text with an escape or a `{…}`. `--all` has no
 //! base and leaves this rule out.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::{
@@ -101,11 +101,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
 
 /// Those of the files `found`, each with what was found in it, that code which ships can load: no `cfg` on a
 /// `mod` declaration above them keeps them to test builds.
-pub(super) fn that_ship<T>(
-    found: Vec<(String, T)>,
-    read: &dyn Fn(&str) -> Option<String>,
-    overrides: &Overrides,
-) -> impl Iterator<Item = (String, T)> {
+fn that_ship<T>(found: Vec<(String, T)>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> impl Iterator<Item = (String, T)> {
     let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
     let of_tests = kept_to_tests(&paths, read, overrides);
     found.into_iter().filter(move |(path, _)| !of_tests.contains(path))
@@ -115,6 +111,17 @@ pub(super) fn that_ship<T>(
 fn kept_to_tests(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
     let is_kept = |preds: &[String]| preds.iter().any(|pred| loops::test_only(pred));
     module_cfgs(paths, read, overrides).into_iter().filter(|(_, preds)| is_kept(preds)).map(|(path, _)| path).collect()
+}
+
+/// Those of `paths` that a `cfg` on a `mod` declaration above them keeps to test builds. `sources` has the path and
+/// the text of each file.
+pub(super) fn kept_to_tests_in(paths: &[String], sources: &[(String, String)]) -> HashSet<String> {
+    let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
+    let read = |path: &str| by_path.get(path).map(|src| (*src).to_owned());
+    // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
+    let with_path = sources.iter().filter(|(_, src)| src.contains("path = \""));
+    let overrides = path_overrides(with_path.map(|(path, src)| (path.as_str(), src.as_str())));
+    kept_to_tests(paths, &read, &overrides)
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.

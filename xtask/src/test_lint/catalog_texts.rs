@@ -9,7 +9,8 @@
 //! - A string has its English text. A row of plural forms (`@plural`) needs a string for each form.
 //! - A string has the text with another ending (none, `:` or `…`), and the same catalog has a row for that
 //!   string. The app adds or removes such an ending before it looks some labels up.
-//! - The app makes the text from the name of a parameter ([`labels_of`]): `strokeWidth` gives `Stroke Width`.
+//! - The app makes the text from the name of a parameter of a command or an effect ([`parameter_labels`]).
+//!   For example, `strokeWidth` gives `Stroke Width`.
 //! - [`BUILT`] names the text, which the code puts together while it runs.
 //! - [`KNOWN`] lists the row. A change can take lines out of that file and cannot add one.
 //!
@@ -24,9 +25,12 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::catalog_rows::{CATALOGS, Rows, code, rows_of};
-use super::removed_message::that_ship;
-use super::{File, find_base, is_scanned, is_test_file, loops, parallel, path_overrides, read_all, read_small, skip_ws, texts_at, unescape};
+use super::removed_message::kept_to_tests_in;
+use super::{
+    File, command_params, command_specs, find_base, is_scanned, is_test_file, loops, parallel, read_all, read_small, skip_ws, texts_at, unescape,
+};
 use crate::pdf_deps::REPO;
+use crate::ui_commands::MIRROR;
 
 /// The rows that may lack a text, one on each line: the context, a tab and the English text as a catalog
 /// writes them. A space at the end of a line is written as `\s`.
@@ -36,13 +40,11 @@ const KNOWN: &str = "xtask/catalog-rows-without-text.txt";
 /// the names that have one of their own, with the `:` that the app takes off before it looks a label up.
 const HUMANIZE: &str = "crates/ui-dialogs/src/form.rs";
 
-/// The dialog that has a field for each parameter of a command. The engine gives some of these parameters, so
-/// each string of the file can be the name of one.
-const COMMAND_DIALOG: &str = "crates/ui-egui/src/dialogs/command.rs";
+/// The folder with the commands of the engine.
+const COMMANDS: &str = "crates/engine/src/";
 
-/// The folders whose JSON objects have the parameters that dialogs make fields from: the effects, and the menu
-/// items that open [`COMMAND_DIALOG`].
-const PARAMETERS: &[&str] = &["crates/effects/src/", "crates/ui-egui/src/addons/", "crates/ui-egui/src/menus/"];
+/// The folder with the effects. The keys of its JSON objects are the names of their parameters.
+const EFFECTS: &str = "crates/effects/src/";
 
 /// Files, and the texts that the code puts together from the words in their strings. A comma separates two
 /// texts.
@@ -180,10 +182,10 @@ fn report(found: &Found) -> String {
     parts.join("\n")
 }
 
-/// An error when a file or a folder that [`labels_of`] reads the names of parameters from is not in `sources`.
+/// An error when `sources` has no file at [`HUMANIZE`], [`COMMANDS`] or [`EFFECTS`], where [`parameter_labels`] reads.
 fn parameters_have_files(sources: &[(String, String)]) -> Result<(), String> {
-    let places = [HUMANIZE, COMMAND_DIALOG].into_iter().chain(PARAMETERS.iter().copied());
-    let missing: Vec<&str> = places.filter(|place| !sources.iter().any(|(path, _)| path.starts_with(place))).collect();
+    let places = [HUMANIZE, COMMANDS, EFFECTS];
+    let missing: Vec<&str> = places.into_iter().filter(|place| !sources.iter().any(|(path, _)| path.starts_with(place))).collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -271,7 +273,7 @@ fn check(input: &Input) -> Result<Found, String> {
 
     let files = strings(input.sources);
     let texts: HashSet<&str> = files.iter().flat_map(|(_, strings)| strings).map(|string| string.text.as_str()).collect();
-    let made: HashSet<String> = files.iter().flat_map(|(path, strings)| labels_of(path, strings)).collect();
+    let made = parameter_labels(input.sources, &files);
     let built: HashSet<&str> = input.built.iter().flat_map(|(_, list)| list.split(", ")).collect();
     let has_text = |(context, text): &Row| match context.as_str() {
         "@plural" => text.split('|').all(|form| texts.contains(form)),
@@ -297,7 +299,7 @@ fn check(input: &Input) -> Result<Found, String> {
     let every: HashSet<String> = rows.keys().copied().map(written).collect();
     let mut lines = vec![];
     for &line in known.iter().filter(|line| !lost.contains_key(**line)) {
-        lines.push((line.to_owned(), if every.contains(line) { "a string of the code has the text" } else { "no catalog has the row" }));
+        lines.push((line.to_owned(), if every.contains(line) { "the code has the text" } else { "no catalog has the row" }));
     }
     let is_known = |line: &str| known.contains(line) && at_base.as_ref().is_none_or(|base| base.contains(line));
     let lost: Vec<(&Row, Vec<&str>)> = lost.into_iter().filter(|(line, _)| !is_known(line)).map(|(_, row)| row).collect();
@@ -340,13 +342,10 @@ fn unused_texts((paths, list): &Built, files: &[(String, Vec<Literal>)], rows: &
 fn strings(sources: &[(String, String)]) -> Vec<(String, Vec<Literal>)> {
     let code: Vec<&(String, String)> = sources.iter().filter(|(path, _)| !is_test_file(path)).collect();
     let found = parallel::map(&code, |(path, src)| (path.clone(), strings_of(path, src)));
-    let found = found.into_iter().filter(|(_, strings)| !strings.is_empty()).collect();
-    let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
-    let read = |path: &str| by_path.get(path).map(|src| (*src).to_owned());
-    // rustfmt writes the attribute of a module in another file as `#[path = "…"]`.
-    let with_path = sources.iter().filter(|(_, src)| src.contains("path = \""));
-    let overrides = path_overrides(with_path.map(|(path, src)| (path.as_str(), src.as_str())));
-    that_ship(found, &read, &overrides).collect()
+    let found: Vec<_> = found.into_iter().filter(|(_, strings)| !strings.is_empty()).collect();
+    let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
+    let of_tests = kept_to_tests_in(&paths, sources);
+    found.into_iter().filter(|(path, _)| !of_tests.contains(path)).collect()
 }
 
 /// The strings in the code of `src` that ships when its module does.
@@ -364,16 +363,26 @@ fn strings_of(path: &str, src: &str) -> Vec<Literal> {
     quotes.as_chunks::<2>().0.iter().map(string).collect()
 }
 
-/// The labels that the app makes from the strings of the file `path`. The ones in [`HUMANIZE`] are such labels
-/// with a colon. The ones in [`COMMAND_DIALOG`] are names of parameters, and so are the keys of the JSON objects
-/// in [`PARAMETERS`].
-fn labels_of(path: &str, strings: &[Literal]) -> Vec<String> {
-    if path == HUMANIZE {
-        return strings.iter().filter_map(|string| string.text.strip_suffix(':')).map(str::to_owned).collect();
+/// The labels of parameters, without the colon. The strings of [`HUMANIZE`] are the labels of some names, and
+/// [`label_of`] makes the labels of the others. The names are in the params texts of the commands, which are in
+/// [`COMMANDS`] for the engine and in [`MIRROR`] for the app, and they are the keys of the JSON objects in
+/// [`EFFECTS`]. `files` has the strings of the files of `sources` that ship.
+fn parameter_labels(sources: &[(String, String)], files: &[(String, Vec<Literal>)]) -> HashSet<String> {
+    let (_, specs) = command_specs::specs(sources);
+    let keys = specs.iter().filter_map(|spec| command_params::listed_keys(&spec.text)).flatten();
+    let mut labels: HashSet<String> = keys.map(|name| label_of(&name)).collect();
+    for (path, strings) in files {
+        match path.as_str() {
+            HUMANIZE => labels.extend(strings.iter().filter_map(|string| string.text.strip_suffix(':')).map(str::to_owned)),
+            MIRROR => {
+                let keys = strings.iter().filter_map(|string| command_params::listed_keys(&string.text)).flatten();
+                labels.extend(keys.map(|name| label_of(&name)));
+            }
+            path if path.starts_with(EFFECTS) => labels.extend(strings.iter().filter(|string| string.is_key).map(|string| label_of(&string.text))),
+            _ => {}
+        }
     }
-    let has_parameters = PARAMETERS.iter().any(|folder| path.starts_with(folder));
-    let names = strings.iter().filter(|string| path == COMMAND_DIALOG || (has_parameters && string.is_key));
-    names.map(|string| label_of(&string.text)).collect()
+    labels
 }
 
 /// The label that `humanize` in [`HUMANIZE`] makes from `name` when the name has no label of its own, without
@@ -523,22 +532,59 @@ mod tests {
         assert_eq!(found.lost, [lost]);
     }
 
-    /// The names are the keys of JSON objects in the folders with parameters, and each string of the dialog. Such a
-    /// label has no colon, and a string with the other ending counts in the file of `humanize` alone.
+    /// The values of parameters and the names in other texts and files give no label. Such a label has no colon, and its
+    /// row has no context.
     #[test]
     fn a_label_that_the_app_makes_from_the_name_of_a_parameter_counts() {
+        let commands = r#"
+pub fn specs() -> Vec<CommandSpec> {
+    vec![cmd!("text.area", "Area Options…", [], None, "{ids?, firstBaseline?: capHeight|ascent, rowGap: pt} sets the frame", ok, run)]
+}
+const UNIT: &str = "{lineGap} mm";
+"#;
+        let mirror = r#"
+pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
+    ("view.rotate", "Rotate View", "", "{viewAngle: degrees} turns the view"),
+];
+"#;
         let sources = [
             ("crates/effects/src/registry.rs", "fn defaults() { json!({ \"strokeWidth\": 2, \"join\" : \"roundJoin\" }); }\n"),
-            ("crates/ui-egui/src/menus/tools.rs", "fn menu() { item(\"Clean Up…\", json!({ \"emptyTextPaths\": true })); }\n"),
-            (COMMAND_DIALOG, "const LENGTHS: &[&str] = &[\"firstBaseline\"];\n"),
+            ("crates/engine/src/cmd/text.rs", commands),
+            (MIRROR, mirror),
             (HUMANIZE, "fn humanize() { show(\"Dash 1:\"); }\n"),
-            (APP, "fn values() { show(json!({ \"lineHeight\": 1 }), \"Gap 1:\"); }\n"),
+            (APP, "fn values() { show(json!({ \"lineHeight\": 1 }), \"Gap 1:\", \"{tabWidth}\"); }\n"),
         ];
-        let labels = ["Dash 1", "Empty Text Paths", "First Baseline", "Gap 1", "Join", "Line Height", "Round Join", "Stroke Width", "Stroke Width:"];
+        let labels = [
+            "Cap Height",
+            "Dash 1",
+            "First Baseline",
+            "Gap 1",
+            "Join",
+            "Line Gap",
+            "Line Height",
+            "Round Join",
+            "Row Gap",
+            "Stroke Width",
+            "Stroke Width:",
+            "Tab Width",
+            "View Angle",
+        ];
         let rows = format!("{}menu\tStroke Width\tKonturbreite\n", rows(&labels));
         let found = found_in(&sources, &[("de", &rows)], &[], "", None);
         let lost: Vec<(&str, &str)> = found.lost.iter().map(|lost| (lost.context.as_str(), lost.text.as_str())).collect();
-        assert_eq!(lost, [("", "Gap 1"), ("", "Line Height"), ("", "Round Join"), ("", "Stroke Width:"), ("menu", "Stroke Width")]);
+        assert_eq!(
+            lost,
+            [
+                ("", "Cap Height"),
+                ("", "Gap 1"),
+                ("", "Line Gap"),
+                ("", "Line Height"),
+                ("", "Round Join"),
+                ("", "Stroke Width:"),
+                ("", "Tab Width"),
+                ("menu", "Stroke Width")
+            ]
+        );
     }
 
     #[test]
@@ -551,14 +597,14 @@ mod tests {
 
     #[test]
     fn a_moved_file_with_names_of_parameters_is_an_error() {
-        let mut sources = owned(&[(HUMANIZE, ""), (COMMAND_DIALOG, ""), ("crates/effects/src/lib.rs", ""), ("crates/ui-egui/src/menus/file.rs", "")]);
+        let mut sources = owned(&[(HUMANIZE, ""), ("crates/effects/src/lib.rs", "")]);
         let error = parameters_have_files(&sources).unwrap_err();
-        assert!(error.contains("crates/ui-egui/src/addons/") && !error.contains(HUMANIZE), "{error}");
-        sources.push(("crates/ui-egui/src/addons/cleanup.rs".into(), String::new()));
+        assert!(error.contains(COMMANDS) && !error.contains(HUMANIZE) && !error.contains(EFFECTS), "{error}");
+        sources.push(("crates/engine/src/cmd/text.rs".into(), String::new()));
         assert_eq!(parameters_have_files(&sources), Ok(()));
         sources.remove(0);
         let error = parameters_have_files(&sources).unwrap_err();
-        assert!(error.contains(HUMANIZE) && !error.contains(COMMAND_DIALOG), "{error}");
+        assert!(error.contains(HUMANIZE) && !error.contains(COMMANDS) && !error.contains(EFFECTS), "{error}");
     }
 
     #[test]

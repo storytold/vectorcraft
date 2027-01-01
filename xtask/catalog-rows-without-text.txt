@@ -5,8 +5,8 @@
 #
 # Most of these labels were removed or reworded. Give the rows of a reworded label its present text, or remove
 # the rows of a label that is gone, in every catalog, and then take the line out of this file. A change cannot
-# add a line. The app also makes labels from the names of parameters, and shows `clearOverrides` as
-# `Clear Overrides`: look for such a name in the code before you remove a row.
+# add a line. The step does not see a text that the code puts together while it runs, so look for the words of
+# a label in the code before you remove its rows.
 	 on the canvas to create one
 	 to change one side  | \s
 	(Custom)
@@ -73,7 +73,6 @@
 	City
 	Clear Find Color
 	Clear Hold
-	Clear Overrides
 	Clear Replace Color
 	Click a swatch to use its color, or click here to choose a color
 	Click to edit the mask; Alt-click to view only the mask; Shift-click to disable or enable it
@@ -174,7 +173,6 @@
 	Enable in-menu font previews
 	Enclosing Lasso
 	Endpoint
-	Erase
 	Every (minutes)
 	Every option matches {base}.
 	Every-line Composer
@@ -195,12 +193,10 @@
 	Field properties
 	Files of this standard tag their colors with ICC profiles, except CMYK colors in the output intent's profile, which are written as DeviceCMYK.
 	Fill (X), double-click for the Color Picker
-	Fill Type
 	Fill or Stroke
 	Find & Replace Art
 	Find Whole Word
 	Fit dashes to corners and ends
-	Focus
 	Folder Name:
 	From the next start, VectorCraft draws the window's title bar even where the desktop would draw it, unless System Title Bar is on.
 	From the next start, the desktop version draws with this kind of graphics processor; Automatic prefers the one that drives the display. The web version does not use it.
@@ -229,7 +225,6 @@
 	Harmony Rules:
 	Head:
 	Help › Safe Mode…
-	Hidden Layers
 	Hidden text
 	Hide All
 	Hide Corner Widget for angles greater than
@@ -256,7 +251,6 @@
 	In the menu bar: {path}
 	In the {group} group: press and hold to open it
 	In:
-	Include Tints
 	Include detail
 	Interface Theme
 	Interface language
@@ -293,7 +287,6 @@
 	List view
 	Load Texture…
 	Lock (⌘2)
-	Locked Layers
 	Lossless (lossy WebP isn't available yet)
 	Lossy:
 	Magnification
@@ -307,7 +300,6 @@
 	Metadata:
 	Minimum angle
 	Miter Join
-	Mojikumi
 	Monospaced
 	N pt per
 	N slices …, evenly spaced
@@ -521,9 +513,6 @@
 	Stray Point
 	Stretch
 	Stroke (X), double-click for the Color Picker
-	Stroke Cap
-	Stroke Join
-	Stroke Type
 	Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?
 	Subscript (on the roadmap)
 	Subset fonts below:

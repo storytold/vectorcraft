@@ -5,10 +5,11 @@
 //! iterator have one more place for each of them. The state of an app takes up to 96 KB and the thread of a test has a
 //! stack of 2 MB, so a long table ends the run with a stack overflow.
 //!
-//! The rule reads the test code in the crates of the interface and of the apps. A row holds an app when a function or a
-//! closure with a name gives it one, also inside a tuple, an array, a struct or a variant, and when it takes one from a
-//! local. The declarations of the functions and of the types decide this, in every file of these crates. When several
-//! files declare a name, the ones in the nearest folder count, and each of them has to give an app.
+//! The rule reads the test code in the crates of the interface and of the apps, including modules that only test builds
+//! load. A row holds an app when a function or a closure with a name gives it one, also inside a tuple, an array, a
+//! struct or a variant, and when it takes one from a local. The declarations of the functions and of the types decide
+//! this, in every file of these crates. When several files declare a name, the ones in the nearest folder count, and
+//! each of them has to give an app.
 //!
 //! All rows of a table have one type. When one of them holds an app, every other row has room for one too: a `None`
 //! beside a `Some(app())`, and a row that the rule cannot read. An app that a row makes behind a `&`, as in `&app()`,
@@ -27,6 +28,7 @@ use std::path::Path;
 use super::flow::{Callable, Source, Span, binding, callables, closure_body, is_method, source, type_name, unborrowed};
 use super::moved_code::{Hunks, Moves};
 use super::reach::param_spans;
+use super::removed_message::kept_to_tests_in;
 use super::shared_process::type_head;
 use super::thread_spawn::parameter_list;
 use super::types::{declared, fields};
@@ -56,7 +58,14 @@ pub(super) fn all(sources: &[(String, String)]) -> Vec<Hit> {
     let files = parallel::map(&own, |(path, src)| Code::of(path, src));
     let index = Index::of(&files);
     let order: Vec<usize> = (0..files.len()).collect();
-    parallel::map(&order, |&file| index.hits(file)).concat()
+    let tables = parallel::map(&order, |&file| (file, index.tables(file)));
+    let tables: Vec<_> = tables.into_iter().filter(|(_, tables)| !tables.is_empty()).collect();
+    if tables.is_empty() {
+        return vec![];
+    }
+    let paths: Vec<String> = tables.iter().map(|(file, _)| files[*file].path.to_owned()).collect();
+    let of_tests = kept_to_tests_in(&paths, sources);
+    parallel::map(&tables, |(file, tables)| index.hits(*file, tables, of_tests.contains(files[*file].path))).concat()
 }
 
 /// The tables that the change since `base` brings in. `files` are the scanned files of the work tree.
@@ -178,17 +187,14 @@ impl<'a> Index<'a> {
         Index { files, named }
     }
 
-    /// The tables in the test code of the file, less the ones that a comment allows.
-    fn hits(&self, file: usize) -> Vec<Hit> {
-        let tables = self.tables(file);
-        if tables.is_empty() {
-            return vec![];
-        }
+    /// The hits for `tables`, the tables of the file, less the ones that a comment allows. All code of the file is test code
+    /// when it is `test_only`, and otherwise only its tests are.
+    fn hits(&self, file: usize, tables: &[(usize, usize)], test_only: bool) -> Vec<Hit> {
         let Code { path, src, .. } = &self.files[file];
         let file = File::new(path, src);
         let allowed = allows(src, &file.m);
         let note = |rows: usize| format!("{rows} rows take the stack space of a whole `{APP}` each");
-        let tables = tables.into_iter().filter(|&(at, _)| in_regions(&file.regions, at));
+        let tables = tables.iter().copied().filter(|&(at, _)| test_only || in_regions(&file.regions, at));
         let hits = tables.map(|(at, rows)| file.hit(at, Rule::AppTable, file.test_at(at), note(rows)));
         hits.filter(|hit| !is_allowed(&allowed, hit.rule, hit.first, hit.line)).collect()
     }
@@ -455,7 +461,7 @@ impl Panel {
         let (fill, stroke) = ("crates/ui-egui/src/panels/fill.rs", "crates/ui-egui/src/panels/stroke.rs");
         let app = "impl VectorcraftApp {\n    pub fn new() -> Self {\n        make()\n    }\n}\npub fn made() -> VectorcraftApp {\n    VectorcraftApp::new()\n}\n";
         let number = "pub fn made() -> u8 {\n    1\n}\n";
-        let list = "fn t() {\n    check([made(), super::made(), VectorcraftApp::new()]);\n}\n";
+        let list = "fn t() {\n    check([made(), super::made(), made()]);\n}\n";
         for (case, files, count) in [
             ("no file declares it", vec![], 0),
             ("another folder", vec![(lib, app)], 1),
@@ -466,6 +472,9 @@ impl Panel {
         ] {
             assert_eq!(found(&[&[(TESTS, list)][..], &files].concat()).len(), count, "{case}");
         }
+        let list = "fn t() {\n    check([VectorcraftApp::new(), VectorcraftApp::new(), VectorcraftApp::new()]);\n}\n";
+        assert_eq!(found(&[(TESTS, list), (lib, app)]).len(), 1);
+        assert!(found(&[(TESTS, list), (lib, number)]).is_empty());
     }
 
     #[test]
@@ -484,6 +493,15 @@ impl Panel {
         }
         let allowed = list.replace("    for case", "    // test-lint: allow app-table the thread has a stack of 16 MB\n    for case");
         assert_eq!(places(&found(&[(TESTS, &allowed)])), []);
+    }
+
+    #[test]
+    fn a_table_in_a_module_that_only_test_builds_load_is_reported() {
+        let lib = "crates/ui-egui/src/lib.rs";
+        let fixture = "crates/ui-egui/src/fixture.rs";
+        let src = "fn app() -> VectorcraftApp { make() }\nfn fixture() {\n    check([app(), app(), app()]);\n}\n";
+        assert_eq!(places(&found(&[(lib, "#[cfg(test)]\nmod fixture;\n"), (fixture, src)])), [(fixture, 3)]);
+        assert!(found(&[(lib, "mod fixture;\n"), (fixture, src)]).is_empty());
     }
 
     #[test]
