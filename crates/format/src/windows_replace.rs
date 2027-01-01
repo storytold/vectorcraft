@@ -285,6 +285,17 @@ mod tests {
         shown.lines().take_while(|line| !line.trim().is_empty()).map(str::trim).collect::<Vec<_>>().join("\n")
     }
 
+    /// Whether the access control list of `file` is protected, so that it takes nothing from the folder
+    /// it is in. This is what [`make_private`] changes. `icacls` prints the same list for a file that
+    /// inherits and one that is protected when both have the same entries, so PowerShell is asked.
+    fn protected(file: &Path) -> bool {
+        let quoted = file.to_string_lossy().replace('\'', "''");
+        let command = format!("(Get-Acl -LiteralPath '{quoted}').AreAccessRulesProtected");
+        let done = Command::new("powershell").args(["-NoProfile", "-Command", command.as_str()]).output().unwrap();
+        assert!(done.status.success(), "Get-Acl: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).trim().eq_ignore_ascii_case("true")
+    }
+
     /// Makes `file` one that only the user of this process may open.
     fn make_private(file: &Path) {
         icacls(file, &["/inheritance:r", "/grant:r", &format!("{}:(F)", me())]);
@@ -307,11 +318,11 @@ mod tests {
         let path = dir.join("doc.vectorcraft");
         std::fs::write(&path, b"old").unwrap();
         std::fs::write(zone_mark(&path), ZONE).unwrap();
-        let inherited = access(&path);
+        let inherits = !protected(&path);
         make_private(&path);
         winsafe::SetFileAttributes(path.to_str().unwrap(), co::FILE_ATTRIBUTE::HIDDEN).unwrap();
         let (own, before) = (access(&path), std::fs::metadata(&path).unwrap());
-        assert_ne!(own, inherited, "the file has a list of its own");
+        assert!(inherits && protected(&path), "the file has a list of its own");
         for checked in [false, true] {
             let content = if checked { "checked" } else { "plain" };
             if checked {
