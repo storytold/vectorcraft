@@ -330,7 +330,7 @@ impl<'a> BackdropSampler<'a> {
         };
         let failed = vectorcraft_render::decode_failures();
         let sampled = vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(self.source), || {
-            vectorcraft_render::Renderer::new().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
+            vectorcraft_render::Renderer::for_pictures().render(sampled_doc, u32::from(w), u32::from(h), view, &opts)
         });
         super::rasterfx::refuse_without_inks(failed)?;
         let pixels = sampled.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();

@@ -4379,7 +4379,7 @@ fn painted_pixels(
     let region = raster_region(rect, scale);
     let tmp = isolated_doc(doc, art.to_vec());
     let opts = vectorcraft_render::RenderOptions { background: None, coverage_bands, ..undecoded_options(o) };
-    let img = vectorcraft_render::Renderer::new().render_region_with(&tmp, region, scale, &opts);
+    let img = vectorcraft_render::Renderer::for_pictures().render_region_with(&tmp, region, scale, &opts);
     vectorcraft_doc::cancel::check()?;
     let width = img.width as usize;
     let mask: Vec<bool> = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3] > 0).collect();
@@ -4432,7 +4432,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let region = raster_region(rect, scale);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     let tmp = isolated_doc(doc, art.to_vec());
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let no_alpha = o.no_transparency.is_some() && shown.is_some() && !o.preserve_alpha;
     let ink_amounts = o.makes_ink_images(doc);
     let overprints = o.composited_overprints(doc);
@@ -4505,7 +4505,8 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             let Some(color) = spot_color(&inked, ink).or_else(job) else { continue };
             let (d, art) = spots.plate(&inked, &whole, ink);
             let before = fallbacks();
-            let mut plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale, &opts).pixels;
+            let mut plate =
+                vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(&d, vec![art]), region, scale, &opts).pixels;
             vectorcraft_doc::cancel::check()?;
             mend(r, &mut plate, 255, bands, fallbacks() != before)?;
             let mut data = spots::coverage(&plate);
@@ -4525,7 +4526,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         // and a CMYK colour comes back with other inks (K moves into C, M and Y).
         let before = fallbacks();
         let mut inks = match &process {
-            Some(process) => vectorcraft_render::Renderer::new().render_region_inks(process, region, scale, &opts),
+            Some(process) => vectorcraft_render::Renderer::for_pictures().render_region_inks(process, region, scale, &opts),
             None => r.render_region_inks(&tmp, region, scale, &opts),
         };
         vectorcraft_doc::cancel::check()?;
@@ -4585,7 +4586,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             #[cfg(test)]
             note_draw("inks");
             let mut inks = match &process {
-                Some(process) => vectorcraft_render::Renderer::new().render_region_inks(process, region, scale, &art_opts),
+                Some(process) => vectorcraft_render::Renderer::for_pictures().render_region_inks(process, region, scale, &art_opts),
                 None => r.render_region_inks(&tmp, region, scale, &art_opts),
             };
             vectorcraft_doc::cancel::check()?;
@@ -4695,7 +4696,7 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
             made_art: Some(raster_art()),
             ..Default::default()
         };
-        let drawn = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
+        let drawn = vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
         vectorcraft_doc::cancel::check().map(|()| (spots::coverage(&drawn.pixels), drawn.width.max(1) as usize))
     };
     let shown = match clip {
@@ -4750,7 +4751,7 @@ const EDGE_TILE: usize = 64;
 /// Whether drawing `part` at the flattening raster's scale counts an image decode failure.
 fn draws_undecoded(doc: &Document, art: &[Node], part: Rect, scale: f64, o: &FlattenOptions) -> Result<bool> {
     let tmp = isolated_doc(doc, art.to_vec());
-    let mut renderer = vectorcraft_render::Renderer::new();
+    let mut renderer = vectorcraft_render::Renderer::for_pictures();
     let failed = vectorcraft_render::decode_failures();
     renderer.render_region_with(&tmp, part, scale, &undecoded_options(o));
     vectorcraft_doc::cancel::check()?;

@@ -778,7 +778,7 @@ fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale):
         rich_black,
         ..Default::default()
     };
-    vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts)
+    vectorcraft_render::Renderer::for_pictures().render_region_with(doc, region, scale, &opts)
 }
 
 /// One entry of a palette format's colour table.

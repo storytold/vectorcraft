@@ -1595,7 +1595,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let render_opts = RenderOptions {
         background: Some([255; 4]),
         skip_templates: true,
