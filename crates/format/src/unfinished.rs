@@ -3,6 +3,7 @@
 //! kept for recovery. An `unfinished` file that says `{process}-{n}w{host}` marks the `.tmp` file of that
 //! save, which is still being written: cleanup removes no other. An empty `keep` file marks a `.tmp`
 //! file whose whole content an error named.
+//! A name that is too long for these files is cut ([`temp_stem`]).
 //! The host hash identifies which computer can clean up a `.tmp` file.
 //! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
@@ -395,7 +396,9 @@ mod tests {
     }
 
     /// The copies of a document opened by a name in another case are found where the file system takes
-    /// both names for one file, and are another document's elsewhere.
+    /// both names for one file, and are another document's elsewhere. That also goes for a name that is too
+    /// long for its copies, whose stem is the start of it. Another name that starts the same has other
+    /// copies, and the ones with the stem that earlier versions gave every long name belong to none.
     #[test]
     fn copies_are_found_by_the_case_rules_of_the_file_system() {
         let dir = vectorcraft_testkit::TempDir::new("copies-in-another-case");
@@ -408,6 +411,20 @@ mod tests {
         let ignores_case = dir.join("CASED-\u{c4}PFEL.PROBE").exists();
         assert_eq!(found("CASED-\u{c4}PFEL.VECTORCRAFT"), if ignores_case { vec![copy] } else { vec![] });
         assert_eq!(found("cased-other.vectorcraft"), Vec::<PathBuf>::new());
+
+        std::fs::write(dir.join(format!(".vectorcraft.{}-1w{}.old", std::process::id(), host_hash())), b"old").unwrap();
+        let start = format!("cased-\u{e4}pfel{}", "-long".repeat(40));
+        let name = format!("{start}.vectorcraft");
+        let copy = crate::atomic::temp_path(&dir.join(&name)).unwrap().with_extension("old");
+        std::fs::write(&copy, b"old").unwrap();
+        assert_eq!(found(&name), std::slice::from_ref(&copy));
+        let in_another_case = if ignores_case { vec![copy] } else { vec![] };
+        for cased in [name.to_uppercase(), format!("{start}.VECTORCRAFT")] {
+            assert_eq!(found(&cased), in_another_case, "{cased}");
+        }
+        for other in [format!("{start}.other").as_str(), "vectorcraft", "VectorCraft"] {
+            assert_eq!(found(other), Vec::<PathBuf>::new(), "{other}");
+        }
     }
 
     /// Content that an error named under its `.tmp` name is found while its process runs, by the mark

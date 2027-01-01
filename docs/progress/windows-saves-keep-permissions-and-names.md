@@ -12,8 +12,10 @@
   `READ_ONLY_LOCATION`.
 - An open that fails because the file is missing or cannot be read names up to four copies that a save
   cut short left of a file with that name and that the app may read. The name can differ in case where
-  the file system ignores case. An open that was canceled, and an error with a code of its own, names
-  none.
+  the file system ignores case. The copies of a file whose name is longer than 180 bytes start with the
+  first part of that name and have letters that tell it from other names. The ones that earlier versions
+  left for such a file do not say which file they are of, so they are not named. An open that was
+  canceled, and an error with a code of its own, names none.
 - The first save of a document in a session removes the unfinished `.tmp` files of ended processes of
   the same computer beside it, once they are an hour older than the document. Only a `.tmp` file with an
   `.unfinished` file beside it that names the same save counts as unfinished: a save makes that file while

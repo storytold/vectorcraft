@@ -1641,22 +1641,41 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 /// A `w` and the host hash follow the counter so cleanup can identify this computer's saves.
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if target.file_name().is_none() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())));
-    }
+    let stem = temp_stem(target).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
-    Ok(target.with_file_name(format!(".{name}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
+    Ok(target.with_file_name(format!(".{stem}.{}-{n}w{}.tmp", std::process::id(), host_hash())))
 }
 
-/// What [`temp_path`] writes for the name of a file whose own name is too long.
-const SHORT_STEM: &str = "vectorcraft";
+/// The most bytes of a file's name that [`temp_stem`] takes. What follows them fits in the 255 bytes that
+/// file systems give a name.
+const MAX_STEM_NAME: usize = 180;
 
-/// The part of [`temp_path`]'s name that says which file it is for. `None` for a file whose name leaves
-/// no room for the process ID, counter, and host hash, and for the name that stands for all of those.
+/// The part of [`temp_path`]'s name that says which file it is for: the file's name, or the start of one
+/// that is too long with [`name_letters`]. `None` for a path without a file name.
+///
+/// Earlier versions wrote `vectorcraft` for every file with a long name. Nothing says which file those are
+/// for, so no file has that stem: one that is named `vectorcraft`, in any case, has letters too.
 pub(crate) fn temp_stem(target: &Path) -> Option<String> {
-    let name = target.file_name()?.to_string_lossy();
-    (name.len() <= 180 && name != SHORT_STEM).then(|| name.into_owned())
+    let exact = target.file_name()?;
+    let name = exact.to_string_lossy();
+    if name.len() <= MAX_STEM_NAME && !name.eq_ignore_ascii_case("vectorcraft") {
+        return Some(name.into_owned());
+    }
+    Some(format!("{}~{}", &name[..name.floor_char_boundary(MAX_STEM_NAME)], name_letters(exact)))
+}
+
+/// Sixteen letters that tell apart the files whose names start the same. Each has four bits of a hash of the
+/// name in lower case, and is a capital by one bit of a hash of the name as it is. So the letters of two names
+/// that differ only in case differ only in case too, and the file system decides whether those are one file.
+fn name_letters(name: &std::ffi::OsStr) -> String {
+    // FNV-1a.
+    let hash = |bytes: &[u8]| bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    let (letters, capitals) = (hash(name.to_string_lossy().to_lowercase().as_bytes()), hash(name.as_encoded_bytes()));
+    let letter = |at: u32| {
+        let letter = char::from(b'a' + ((letters >> (4 * at)) & 15) as u8);
+        if (capitals >> at) & 1 == 1 { letter.to_ascii_uppercase() } else { letter }
+    };
+    (0..16).map(letter).collect()
 }
 
 /// The file that a save of `path` writes, including the name a dangling link gives it.
@@ -1773,6 +1792,12 @@ mod tests {
             write_new_checked(&path, |f| f.write_all(b"checked"), |_| Ok(())).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"checked");
         }
+        // The stem is this name's own, and every version finds the copies of a save by it. With the largest
+        // numbers and the longest extension after it, the name still fits.
+        let stem = temp_stem(&path).unwrap();
+        assert_eq!(stem, format!("{}~LKkPaDiEaAjFJDGF", "a".repeat(180)));
+        let longest = format!(".{stem}.{}-{}w{}.{UNFINISHED_MARK}", u32::MAX, u64::MAX, host_hash());
+        assert_eq!(longest.len(), 250);
     }
 
     #[test]
