@@ -1787,7 +1787,7 @@ fn crop_pixels(blob: &vectorcraft_doc::ImageBlob, im: &ImageObject, r: Rect) -> 
     }
     let inv = im.xf.inverse();
     let (p0, p1) = (inv * Point::new(r.x0, r.y0), inv * Point::new(r.x1, r.y1));
-    // Only a rect on the pixel grid is cut from the pixels; one between pixels keeps its exact bounds by being drawn.
+    // Only a rect on the pixel grid is cut from the pixels; one between pixels is drawn from its own corner.
     // Checked before decoding, so an off-grid crop of a large image doesn't decode it for nothing.
     let on_grid = |v: f64| (v - v.round()).abs() < 1e-3;
     if ![p0.x, p0.y, p1.x, p1.y].into_iter().all(on_grid) {

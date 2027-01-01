@@ -282,7 +282,8 @@ fn replacing_a_rasterized_or_cropped_image_keeps_its_size() {
 
 /// A crop box that holds no whole number of pixels at the resolution asked for is filled by whole ones,
 /// and the image declares the resolution those have across and down. Art with the size of the box at
-/// its own resolution takes the image's place without a change of its shape.
+/// its own resolution takes the image's place without a change of its shape. A crop drawn without a
+/// resolution has whole pixels of the image's density and the size that they take.
 #[test]
 fn a_crop_fitted_to_its_box_declares_the_resolution_of_its_pixels() {
     let source = png(100, 100, [200, 40, 90, 255], Some(72.0));
@@ -313,6 +314,34 @@ fn a_crop_fitted_to_its_box_declares_the_resolution_of_its_pixels() {
         assert!(close(bounds.width(), 73.0) && close(bounds.height(), 73.0), "{bounds:?}");
         // One pixel across 73 pt is below the minimum resolution the file can declare.
         assert_eq!(declared(&s, &made), None, "{at}");
+    }
+    // Without a resolution, a drawn crop is not fitted to the box: it has the density of the image over the box
+    // around it, along its denser side, and its size is rounded to whole pixels, at least one.
+    let stretched = ("object.scale", json!({"sx": 200, "sy": 100, "origin": [0, 0]}));
+    let turned = ("object.rotate", json!({"angle": 45}));
+    for (change, rect, (w, h), ppi) in [
+        (None, [20.0, 20.0, 4.4, 8.6], (4, 9), 72.0),
+        (None, [20.5, 20.5, 0.3, 4.0], (1, 4), 72.0),
+        // Cut to the image, which ends at 100 pt.
+        (None, [98.0, 20.0, 4.4, 8.6], (2, 9), 72.0),
+        (Some(stretched), [20.5, 20.5, 4.4, 8.6], (4, 9), 72.0),
+        (Some(turned), [40.0, 40.0, 4.4, 8.6], (3, 6), 72.0 / std::f64::consts::SQRT_2),
+    ] {
+        let what = format!("{change:?}, {rect:?}");
+        let mut s = session();
+        place(&mut s, "a.png", &source, json!({"rect": [0, 0, 100, 100]}));
+        if let Some((command, params)) = change {
+            s.execute(command, &params).unwrap();
+        }
+        let made = s.execute("object.cropImage", &json!({"rect": rect})).unwrap();
+        assert_eq!((&made["width"], &made["height"]), (&json!(w), &json!(h)), "{what}");
+        let (across, down) = declared(&s, &made).unwrap();
+        // The file stores whole pixels per meter.
+        assert!((across - ppi).abs() < 0.02 && (down - ppi).abs() < 0.02, "{what}: {across} × {down}, not {ppi}");
+        let bounds = node(&s, &made["id"]).geometric_bounds().unwrap();
+        let pt = 72.0 / ppi;
+        let sides = [(bounds.x0, rect[0]), (bounds.y0, rect[1]), (bounds.width(), f64::from(w) * pt), (bounds.height(), f64::from(h) * pt)];
+        assert!(sides.iter().all(|&(got, want)| close(got, want)), "{what}: {bounds:?}");
     }
 }
 

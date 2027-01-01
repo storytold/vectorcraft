@@ -5918,8 +5918,12 @@ resolution and an ICC profile whose color space matches the output samples. A pi
 skew resampled to a `ppi` keeps a compatible profile and gray at 8 bits a sample. Crops that require drawing (CMYK
 images, a `rect` between pixels, or a turn or skew that prevents a straight cut), with or without `ppi`, produce
 8-bit RGBA without the source profile. A crop that is drawn or resampled declares the resolution it is made at, so
-`file.place` with `replace: true` sizes the new art by that resolution. It is the resolution that the crop's whole pixels
-have across and down the crop box: a `ppi` of 30 over 4 × 8 pt makes 2 × 3 pixels, which are 36 × 27 pixels per inch.
+`file.place` with `replace: true` sizes the new art by that resolution. One below 1 pixel per inch counts as no
+resolution, as in any image. With `ppi`, the resolution is that of the crop's whole pixels across and down the crop box
+(`rect`, or the artboard without one, cut to the box around the image): a `ppi` of 30 over 4 × 8 pt makes 2 × 3 pixels,
+which are 36 × 27 pixels per inch. Without `ppi`, a drawn crop has square pixels at the density that the image's pixels
+have over the box around it, along its denser side. It starts at the top left corner of the crop box, and its width and
+height are rounded to whole pixels, at least one each: 4.4 pt at 72 pixels per inch make 4 pixels, which are 4 pt.
 Trimming a CMYK image leaves it unchanged.
 
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
