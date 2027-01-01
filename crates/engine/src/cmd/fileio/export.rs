@@ -176,6 +176,8 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
         enc.add_setting_notes(unused);
         return Ok(json!({ "path": path, "bytes": bytes, "format": f.id, "warnings": enc.notes() }));
     }
+    // The files per artboard and the linked images get their names from the encoder.
+    super::will_write_beside(path);
     let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
     name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;

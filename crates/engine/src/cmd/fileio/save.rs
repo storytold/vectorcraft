@@ -2175,6 +2175,8 @@ fn save_files(
         super::own_file::will_write(path);
     }
     let job = save_job(s, plan)?;
+    // The files per artboard and the linked images get their names from the encoder.
+    super::will_write_beside(job.plan.path.as_deref().filter(|_| !job.streams()));
     let given = job.plan.path_given;
     let job = if given { job } else { job.naming_refusals() };
     let uid = s.doc()?.uid;

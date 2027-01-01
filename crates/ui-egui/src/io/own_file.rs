@@ -1,7 +1,7 @@
 //! Writes over the document's own file that nobody can be asked about: a save or an export that
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
-use super::fileio::{OwnFile, OwnFileCell, SaveMode};
+use super::fileio::{OwnFile, OwnFileCell, SaveMode, one_file};
 use super::{VectorcraftApp, fileio};
 
 /// A document's own file, for a write that may replace it.
@@ -12,8 +12,8 @@ pub(super) struct OwnTarget {
     /// Automation asked for the write and nobody answered a question about the file, so a changed one is
     /// not replaced.
     unasked: bool,
-    /// A path that led to the file, and the version it had there ([`Self::reaching`]).
-    reached: Option<Reached>,
+    /// The paths that led to the file, each with the version it had there ([`Self::reaching`]).
+    reached: Vec<Reached>,
     /// The version there at the OK of the question about replacing the file ([`note_approved`]). That one
     /// may be replaced, a later one not.
     approved: Option<OwnFile>,
@@ -23,6 +23,14 @@ pub(super) struct OwnTarget {
 pub(super) type Reached = (String, OwnFile);
 
 impl OwnTarget {
+    /// A target that compares `file`, as for a write that automation asked for.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn unasked_for_test(file: OwnFile) -> Self {
+        let target = Self { unasked: true, ..Self::default() };
+        target.file.set(file);
+        target
+    }
+
     /// The file of document `uid`, for a write that starts now. `answered`: the changed file was asked
     /// about before.
     pub(super) fn capture(app: &VectorcraftApp, uid: u64, answered: bool) -> Self {
@@ -30,7 +38,7 @@ impl OwnTarget {
         let replaces = |file: &OwnFile| app.saves.replace_files_ok.iter().any(|path| file.is_at(path));
         let version = |file: OwnFile| app.saves.approved_own.iter().find(|approved| approved.path() == file.path()).cloned();
         let approved = file.get().filter(replaces).and_then(version);
-        Self { file, unasked: !answered && app.automation_asked(), reached: None, approved }
+        Self { file, unasked: !answered && app.automation_asked(), reached: Vec::new(), approved }
     }
 
     /// [`Self::capture`] for a write to `path`. An error when `path` is that file and must not be
@@ -56,21 +64,55 @@ impl OwnTarget {
         if self.unasked
             && let Some(file) = self.known_at(path)
         {
-            target.reached = Some((path.to_string(), file));
+            target.reached.retain(|(reached, _)| reached != path);
+            target.reached.push((path.to_string(), file));
         }
         target
+    }
+
+    /// [`Self::reaching`] for each link to the document's file in the folders of `paths`: for an export whose
+    /// files there get their names only once they are encoded.
+    pub(super) fn reaching_beside<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut target = self.clone();
+        if let Some(file) = self.file.get().filter(|_| self.unasked) {
+            let links = file.links_beside(paths);
+            if !links.is_empty() {
+                let file = self.known(file);
+                target.reached.retain(|(reached, _)| !links.contains(reached));
+                target.reached.extend(links.into_iter().map(|link| (link, file.clone())));
+            }
+        }
+        target
+    }
+
+    /// [`Self::reaching`] for the file at `path` alone, one of several that are written: without the other paths
+    /// that led to the file.
+    pub(super) fn for_file(&self, path: &str) -> Self {
+        let reached = self.compared_at(path).map(|file| (path.to_string(), file)).into_iter().collect();
+        Self { file: self.file.clone(), unasked: self.unasked, reached, approved: self.approved.clone() }
     }
 
     fn file_at(&self, path: &str) -> Option<OwnFile> {
         self.file.get().filter(|file| file.is_at(path))
     }
 
-    /// The version that the document's file is compared with when `path` leads to it: the approved one once
-    /// the file is another than the app knows.
+    /// The version that the document's file is compared with when `path` leads to it ([`Self::known`]).
     fn known_at(&self, path: &str) -> Option<OwnFile> {
-        let file = self.file_at(path)?;
+        self.file_at(path).map(|file| self.known(file))
+    }
+
+    /// The version that the document's file `file` is compared with: the approved one once the file is another
+    /// than the app knows.
+    fn known(&self, file: OwnFile) -> OwnFile {
         let approved = self.approved.as_ref().filter(|approved| approved.path() == file.path() && file.changed());
-        Some(approved.cloned().unwrap_or(file))
+        approved.cloned().unwrap_or(file)
+    }
+
+    /// The place in `reached` of the path that names the entry at `path`, also with another spelling: the folder
+    /// can spell the name another way than the export does.
+    fn reached_at(&self, path: &str) -> Option<usize> {
+        let named = self.reached.iter().position(|(reached, _)| reached == path);
+        named.or_else(|| self.reached.iter().position(|(reached, _)| one_file(reached, path)))
     }
 
     /// Whether `path` names the document's own file.
@@ -86,7 +128,7 @@ impl OwnTarget {
     /// The version that a write to `path` is compared with: `path` leads to the document's file, or did
     /// earlier ([`Self::reaching`]), and nobody was asked about it.
     fn compared_at(&self, path: &str) -> Option<OwnFile> {
-        let reached = || self.reached.as_ref().filter(|(reached, _)| reached == path).map(|(_, file)| file.clone());
+        let reached = || self.reached_at(path).map(|at| self.reached[at].1.clone());
         if self.unasked { self.known_at(path).or_else(reached) } else { None }
     }
 
@@ -120,14 +162,16 @@ impl OwnTarget {
     /// put at `path` meanwhile is not agreed to.
     pub(super) fn approve(&mut self, path: &str) {
         let own = self.file_at(path);
-        let reached = self.reached.as_ref().is_some_and(|(reached, _)| reached == path);
-        if own.is_none() && !reached {
+        let reached = self.reached_at(path);
+        if own.is_none() && reached.is_none() {
             return;
         }
         let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
         // When no file is there any more, one that comes later is still compared with the version from before.
-        if let Some(now) = now.clone().filter(|_| reached) {
-            self.reached = Some((path.to_string(), now));
+        if let Some(at) = reached
+            && let Some(now) = &now
+        {
+            self.reached[at] = (path.to_string(), now.clone());
         }
         if own.is_some() {
             self.approved = now;
@@ -176,7 +220,21 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
     {
         keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
     }
-    OwnTarget::unchecked(app, uid, path, false).reached
+    OwnTarget::unchecked(app, uid, path, false).reached.pop()
+}
+
+/// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
+/// ([`OwnTarget::reaching_beside`]) and to those paths themselves. For automation it waits for the document's
+/// writes in the background.
+#[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
+pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTarget {
+    let Some(uid) = app.session.active().map(|st| st.uid) else { return OwnTarget::default() };
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.automation_asked() && app.background.writes_for(uid) {
+        keeping_front(app, |app| super::background::wait_for_files_of(app, uid));
+    }
+    let target = OwnTarget::capture(app, uid, false).reaching_beside(paths.iter().map(String::as_str));
+    paths.iter().fold(target, |target, path| target.reaching(path))
 }
 
 /// [`OwnTarget::of`] for an export of document `uid` to `path` that is written at once. `reached` comes
@@ -185,8 +243,8 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     before_write_at_once(app, uid, path, false);
     let mut target = OwnTarget::unchecked(app, uid, path, false);
-    if target.reached.is_none() {
-        target.reached = reached.cloned();
+    if target.reached.is_empty() {
+        target.reached.extend(reached.cloned());
     }
     target.check(path).map_err(|e| e.to_string())?;
     Ok(target)
@@ -312,6 +370,30 @@ mod tests {
                 Ok(()) => assert!(!automated, "automation's export replaces the file"),
                 Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, {e}"),
             }
+        }
+    }
+
+    /// An export gives its files their names once they are encoded. Another program's file that by then has the place
+    /// of a hard link beside the export's path stays for automation, and a person's export goes on. Another file in
+    /// the folder is not compared.
+    #[test]
+    fn a_link_found_before_the_encoding_is_compared_once_the_files_have_names() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-beside");
+        let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let (own, link, other) = (at("own.svg"), at("sheet-2.png"), at("sheet-1.png"));
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own})).unwrap();
+        for automated in [true, false] {
+            let _ = std::fs::remove_file(&link);
+            std::fs::hard_link(&own, &link).unwrap();
+            let target = crate::file_asks::as_automated(&mut app, automated, |app| before_files(app, &[at("sheet.png")]));
+            for path in [&link, &other] {
+                let _ = std::fs::remove_file(path);
+                std::fs::write(path, "another program's version").unwrap();
+            }
+            let refused = |path: &str| matches!(target.for_file(path).check(path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
+            assert_eq!((refused(&link), refused(&other)), (automated, false), "automated: {automated}");
         }
     }
 

@@ -153,7 +153,7 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fileio/export_names.rs", &[("dangling_target", 3)], "compares destinations; each write checks its path"),
     (
         "crates/engine/src/cmd/fileio/load.rs",
-        &[("file_identity", 2), ("real_file", 3)],
+        &[("identity", 3), ("links_in", 1), ("real_file", 3)],
         "compares a destination with the files the document was read from",
     ),
     (

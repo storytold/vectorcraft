@@ -2,15 +2,17 @@
 //! nobody can answer a question about refuses to replace a file that another program changed since.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde_json::Value;
 
 use super::access::{file_sha256, source_stamp};
+use super::load::{entry_identity, links_in};
 use super::reader::Source;
-use super::same_file;
 use super::save::Hashed;
+use super::{folder_of, same_file};
 use crate::{DocState, EngineError, Result, Session, SourceStamp};
 
 /// The largest file whose contents are read again as it opens, in bytes.
@@ -158,6 +160,14 @@ impl OwnFile {
         self.path == target || same_file(&self.path, target)
     }
 
+    /// The hard links and symbolic links to this file in the folders of `paths`, spelled as an export spells
+    /// the files that it writes beside those paths. A folder where automation may not write is not searched.
+    pub fn links_beside<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let mut folders: BTreeSet<&str> = paths.into_iter().map(folder_of).collect();
+        folders.retain(|folder| crate::file_access::check_write_unguarded(if folder.is_empty() { "." } else { folder }).is_ok());
+        folders.into_iter().flat_map(|folder| links_in(folder, &self.path)).collect()
+    }
+
     /// Refuses a write over the file when another program changed it since this version
     /// ([`Self::changed`]).
     pub fn check(&self) -> Result<()> {
@@ -207,6 +217,12 @@ impl OwnFile {
             now.id.zip(stamp.id).is_some_and(|([device, inode, ..], [was_device, was_inode, ..])| (device, inode) != (was_device, was_inode));
         now != stamp || other_file
     }
+}
+
+/// Whether the paths have the same text or their entries have the same identity.
+/// A symbolic link at either path is compared as an entry itself.
+pub fn one_file(a: &str, b: &str) -> bool {
+    a == b || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
 }
 
 /// The version of a document's own file: the one the document was read from, or the one written since.
@@ -294,9 +310,9 @@ struct Writing {
     /// The content was copied into the file itself, which another program can write at the same time.
     #[cfg(not(target_arch = "wasm32"))]
     copied: bool,
-    /// The paths that led to it and that were not written yet.
+    /// The paths that led to it and that were not written yet, each with the version known then.
     #[cfg(not(target_arch = "wasm32"))]
-    reached: Vec<String>,
+    reached: Vec<(String, OwnFile)>,
 }
 
 impl Writing {
@@ -314,16 +330,24 @@ impl Writing {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Writing {
-    /// Whether `path` leads to the file, or did earlier in the command.
-    fn reaches(&mut self, path: &str) -> bool {
-        if self.reached.iter().any(|reached| reached == path) {
-            return true;
-        }
-        let reaches = self.file.is_at(path);
-        if reaches {
-            self.reached.push(path.to_string());
-        }
-        reaches
+    /// The version that a write to `path` may replace: the one known now when `path` leads to the file, else
+    /// the one that was known when it did earlier in the command. `None` when it never led there.
+    fn replaceable(&mut self, path: &str) -> Option<OwnFile> {
+        let file = if self.file.is_at(path) {
+            self.file.clone()
+        } else {
+            let named = self.reached.iter().find(|(reached, _)| reached == path);
+            // The folder can spell the name another way than the export does.
+            named.or_else(|| self.reached.iter().find(|(reached, _)| one_file(reached, path)))?.1.clone()
+        };
+        self.reached.retain(|(reached, _)| reached != path);
+        self.reached.push((path.to_string(), file.clone()));
+        Some(file)
+    }
+
+    /// Stops comparing the file at `path`, unless it leads to the document's file again.
+    fn forget(&mut self, path: &str) {
+        self.reached.retain(|(reached, _)| !one_file(reached, path));
     }
 }
 
@@ -348,9 +372,11 @@ impl Drop for EndWriting {
 #[cfg_attr(target_arch = "wasm32", expect(unused_variables, unused_mut, reason = "the web replaces no files"))]
 pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOnce() -> T) -> (T, Option<OwnFile>) {
     let Some(file) = file else { return (write(), None) };
+    #[cfg(not(target_arch = "wasm32"))]
+    let reached = (path.to_string(), file.clone());
     let mut writing = Writing::over(file);
     #[cfg(not(target_arch = "wasm32"))]
-    writing.reached.push(path.to_string());
+    writing.reached.push(reached);
     let _end = EndWriting(WRITING.replace(Some(writing)));
     let out = write();
     (out, WRITING.take().filter(|writing| writing.written).map(|writing| writing.file))
@@ -412,12 +438,42 @@ pub(crate) fn over_own_file_at(s: &mut Session, params: &Value, write: impl FnOn
 /// of [`over_own_file_at`], [`may_replace`] compares the file at `path` also once another one is there.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn will_write(path: &str) {
-    WRITING.with_borrow_mut(|writing| writing.as_mut().is_some_and(|writing| writing.reaches(path)));
+    WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.replaceable(path)));
 }
 
 /// The web replaces no files.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn will_write(_: &str) {}
+
+/// [`will_write`] for the files that the command writes into the folders of `paths` under names that are known
+/// only once the document is encoded: each link there to the file of [`over_own_file_at`] is noted.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn will_write_beside<'a>(paths: impl IntoIterator<Item = &'a str>) {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut() {
+            let links = writing.file.links_beside(paths);
+            writing.reached.retain(|(reached, _)| !links.contains(reached));
+            writing.reached.extend(links.into_iter().map(|link| (link, writing.file.clone())));
+        }
+    });
+}
+
+/// The web replaces no files.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn will_write_beside<'a>(_: impl IntoIterator<Item = &'a str>) {}
+
+/// Refuses to write the files at `paths`, before the first of them is written, when one of them leads to the
+/// file of [`over_own_file_at`] and another program changed it ([`may_replace`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_own_file_among<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    paths.into_iter().try_for_each(|path| may_replace(path).map(drop))
+}
+
+/// The web replaces no files.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn check_own_file_among<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    Ok(())
+}
 
 /// [`over_own_file_at`] without the command's path.
 fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
@@ -438,17 +494,20 @@ fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Val
 /// another program changed the file at `path`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn may_replace(path: &str) -> Result<bool> {
-    let file = WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.reaches(path).then(|| writing.file.clone())));
+    let file = WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.replaceable(path)));
     let Some(file) = file else { return Ok(false) };
     file.check_at(path)?;
     Ok(true)
 }
 
-/// An error when the file at `now` is another version than the one of [`over_own_file_at`]. `now` is the
-/// path that [`may_replace`] allowed, or where that file is since its folder moved.
+/// An error when the file at `now` is another version than the one that [`may_replace`] allowed to replace at
+/// `path`. `now` is that path, or where the file is since its folder moved.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn unchanged_at(now: &str) -> Result<()> {
-    let file = WRITING.with_borrow(|writing| writing.as_ref().map(|writing| writing.file.clone()));
+pub(super) fn unchanged_at(path: &str, now: &str) -> Result<()> {
+    let file = WRITING.with_borrow(|writing| {
+        let writing = writing.as_ref()?;
+        Some(writing.reached.iter().find(|(reached, _)| reached == path).map_or(&writing.file, |(_, file)| file).clone())
+    });
     file.map_or(Ok(()), |file| file.check_at(now))
 }
 
@@ -459,7 +518,7 @@ pub(super) fn replaced(path: &str, metadata: &std::fs::Metadata, digest: [u8; 32
     WRITING.with_borrow_mut(|writing| {
         let Some(writing) = writing.as_mut() else { return };
         // The file written in the place of a hard link is another one than the document's own.
-        writing.reached.retain(|reached| reached != path);
+        writing.forget(path);
         let copied = std::mem::take(&mut writing.copied);
         if writing.file.is_at(path) {
             writing.file.stamp = Some(SourceStamp::of(metadata));
@@ -484,6 +543,42 @@ mod tests {
         s.execute("file.new", &json!({"width": 50, "height": 50}))?;
         s.execute("document.save", &json!({"path": path}))?;
         Ok((s, path))
+    }
+
+    #[test]
+    fn one_file_matches_paths_without_following_symbolic_links() {
+        let folder = vectorcraft_testkit::TempDir::new("one-file");
+        let a = folder.join("a");
+        let b = folder.join("b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let a = a.to_str().unwrap();
+        assert!(one_file(a, a));
+        assert!(!one_file(a, b.to_str().unwrap()));
+
+        #[cfg(any(unix, windows))]
+        {
+            let hard_link = folder.join("hard-link");
+            std::fs::hard_link(a, &hard_link).unwrap();
+            assert!(one_file(a, hard_link.to_str().unwrap()));
+
+            let link = folder.join("link");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(a, &link).unwrap();
+            #[cfg(windows)]
+            if let Err(error) = std::os::windows::fs::symlink_file(a, &link) {
+                const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+                assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{error}");
+                return;
+            }
+            let link = link.to_str().unwrap();
+            assert!(one_file(link, link));
+            assert!(!one_file(link, a));
+            assert!(!one_file(a, link));
+            if std::fs::File::open(folder.join("A")).is_ok() {
+                assert!(one_file(link, folder.join("LINK").to_str().unwrap()));
+            }
+        }
     }
 
     #[test]
@@ -673,6 +768,102 @@ mod tests {
         }
     }
 
+    /// The names that an export gives its files after the encoding can be hard links to the document's file:
+    /// another program's file in the place of one stays, and none of the export's files is written. An export
+    /// in another format over the link is refused, and the document's file stays.
+    #[test]
+    fn a_file_put_in_the_place_of_an_artboards_hard_link_is_kept() {
+        const OTHER: &str = "another program's version";
+        let folder = vectorcraft_testkit::TempDir::new("own-file-artboard-link");
+        let (mut s, own) = saved(&folder).unwrap();
+        s.execute("artboard.new", &json!({"x": 100, "y": 0, "width": 50, "height": 50})).unwrap();
+        let export = json!({"path": folder.join("sheet.png").to_string_lossy(), "format": "png", "useArtboards": true, "range": "all"});
+        let files = s.execute("document.export", &export).unwrap()["files"].clone();
+        let [first, link] = [0, 1].map(|i| files[i].as_str().expect("a file per artboard").to_string());
+        for path in [&first, &link] {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::hard_link(&own, &link).unwrap();
+        let late = link.clone();
+        let encoding = std::rc::Rc::new(move |_, _, _: &str| {
+            std::fs::remove_file(&late).and_then(|()| std::fs::write(&late, OTHER)).unwrap();
+        });
+        let r = crate::cancel::scope(&crate::cancel::CancelToken::new(), Some(encoding), || s.execute("document.export", &export));
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER, "{r:?}");
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert!(!std::fs::exists(&first).unwrap(), "the first file is not written");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&own, &link).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let refused = s.execute("document.export", &export).unwrap_err().to_string();
+        assert!(refused.contains("would replace the drawing with another format"), "{refused}");
+        assert_eq!([&own, &link].map(|path| std::fs::read(path).unwrap()), [before.clone(), before], "the document's file stays");
+        s.execute("document.save", &json!({})).unwrap();
+    }
+
+    /// Save for Web leaves a version of the document's file that another program wrote, also one that it puts in
+    /// the place of a hard link with the name of a page's image while the image is encoded.
+    #[test]
+    fn a_web_export_keeps_another_programs_version() {
+        const OTHER: &str = "another program's version";
+        let folder = vectorcraft_testkit::TempDir::new("own-file-web");
+        let (mut s, own) = saved(&folder).unwrap();
+        std::fs::create_dir(folder.join("images")).unwrap();
+        let (page, link) = (folder.join("page.html"), folder.join("images/page.gif"));
+        std::fs::hard_link(&own, &link).unwrap();
+        let late = link.clone();
+        // Called for each file once all of them are encoded.
+        s.replace_check = Some(Arc::new(move |path| {
+            if std::path::Path::new(path) == late {
+                std::fs::remove_file(&late).and_then(|()| std::fs::write(&late, OTHER)).unwrap();
+            }
+            false
+        }));
+        let r = s.execute("document.exportForWeb", &json!({"path": page.to_string_lossy(), "output": "html"}));
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER, "{r:?}");
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert!(!std::fs::exists(&page).unwrap(), "the page is not written");
+        s.replace_check = None;
+        std::fs::write(&own, OTHER).unwrap();
+        for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+            let r = s.execute(id, &json!({"path": own, "format": "gif"}));
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{id}: {r:?}");
+            assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{id}: {r:?}");
+        }
+        // The refusal comes before the question whether to replace the file.
+        s.replace_check = Some(Arc::new(|_| true));
+        let r = s.execute("document.exportForWeb", &json!({"path": own, "format": "gif"}));
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+    }
+
+    /// Hard links and symbolic links to the file are found in the folders of the paths, other files are not.
+    #[cfg(unix)]
+    #[test]
+    fn links_beside_a_path_are_found_where_writing_is_allowed() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-links-beside");
+        let own = folder.join("own.svg");
+        for name in ["out", "in"] {
+            std::fs::create_dir(folder.join(name)).unwrap();
+        }
+        std::fs::write(&own, "own").unwrap();
+        std::fs::write(folder.join("out/other.svg"), "other").unwrap();
+        for link in ["out/symbolic.svg", "in/symbolic.svg"] {
+            std::os::unix::fs::symlink(&own, folder.join(link)).unwrap();
+        }
+        let file = OwnFile::now(own.to_str().unwrap()).unwrap();
+        let at = |name: &str| folder.join(name).to_string_lossy().to_string();
+        let paths = [at("out/sheet.png"), at("in/sheet.png")];
+        let links = || {
+            let mut links = file.links_beside(paths.iter().map(String::as_str));
+            links.sort();
+            links
+        };
+        assert_eq!(links(), [at("in/symbolic.svg"), at("out/symbolic.svg")]);
+        std::fs::hard_link(&own, folder.join("out/hard.svg")).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&folder.join("in")], &[&folder.join("out")]).unwrap();
+        assert_eq!(crate::file_access::confine(roots.as_ref(), links), [at("out/hard.svg"), at("out/symbolic.svg")]);
+    }
+
     /// A hard link that is gone by the time it is written, and one that the command writes twice, are no
     /// other program's version.
     #[test]
@@ -690,6 +881,31 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&link).unwrap(), b"second");
         s.execute("document.save", &json!({})).unwrap();
+    }
+
+    /// A command writes the document's file before a hard link to it, which still leads to the version from before:
+    /// that is no other program's version. A file that another program puts in the link's place is one.
+    #[test]
+    fn a_hard_link_written_after_the_file_is_compared_with_the_version_before() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-hard-link-later");
+        let (mut s, own) = saved(&folder).unwrap();
+        let link = folder.join("link.svg").to_string_lossy().to_string();
+        for (theirs, kept) in [(false, "the link"), (true, "another program's version")] {
+            let _ = std::fs::remove_file(&link);
+            std::fs::hard_link(&own, &link).unwrap();
+            let r = over_own_file(&mut s, |_| {
+                will_write_beside([link.as_str()]);
+                write_file(&own, b"the document's file")?;
+                if theirs {
+                    std::fs::remove_file(&link).and_then(|()| std::fs::write(&link, kept)).unwrap();
+                }
+                write_file(&link, b"the link")?;
+                Ok(Value::Null)
+            });
+            assert_eq!(matches!(r, Err(EngineError::ChangedOnDisk)), theirs, "{r:?}");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), kept);
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), "the document's file");
+        }
     }
 
     /// Another program changed the document's file, which an export writes after another file: neither is written.

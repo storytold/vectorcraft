@@ -1639,7 +1639,9 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
         engine("document.save", json!({})),
         engine("document.export", path.clone()),
         engine("document.exportPdf", path.clone()),
-        engine("file.exportAs", path),
+        engine("file.exportAs", path.clone()),
+        engine("document.exportForWeb", path.clone()),
+        engine("file.saveForWeb", path),
     ];
     for background in [false, true] {
         app.session.prefs.background_save = background;
@@ -1651,11 +1653,14 @@ fn requests_keep_another_programs_version_of_the_documents_file() {
         }
         crate::background::wait_all(&mut app);
         std::fs::write(&own, "another program's version").unwrap();
+        // The refusal comes before the question whether to replace a file.
+        let exists = app.services.exists.replace(std::sync::Arc::new(|path: &str| Path::new(path).exists()));
         for (method, params) in &writes {
             let r = request(&mut app, &tx, method, params.clone());
             assert!(r["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {r}");
             assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version", "{method} {params}");
         }
+        app.services.exists = exists;
         std::fs::remove_file(&own).unwrap();
     }
     let _ = std::fs::remove_dir_all(base);
@@ -1822,6 +1827,101 @@ fn writes_through_a_hard_link_keep_another_programs_file_in_its_place() {
         assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {reply}");
         assert_eq!(std::fs::read_to_string(&link).unwrap(), OTHER, "{method} {params}");
         assert_eq!(std::fs::read(&own).unwrap(), saved, "{method} {params}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Exports whose files are encoded before the host's writer runs leave the file that another program puts in the
+/// place of a hard link to the document's file while that writer runs. The link can also have a name that the
+/// export gives an artboard's file or a page's image. A person's export replaces the file.
+#[test]
+fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
+    const OTHER: &str = "another program's version";
+
+    fn put_other(path: &str) -> Result<(), String> {
+        let path = Path::new(path);
+        if path.exists() { std::fs::remove_file(path).and_then(|()| std::fs::write(path, OTHER)).map_err(|e| e.to_string()) } else { Ok(()) }
+    }
+
+    fn write_late(path: &str, bytes: &[u8]) -> Result<(), String> {
+        put_other(path)?;
+        fileio::write_atomic(Path::new(path), bytes).map_err(|e| e.to_string())
+    }
+
+    /// A link to the drawing takes an export in another format only when reading the drawing left something out
+    /// and the export accepts that loss.
+    fn left_out(app: &mut VectorcraftApp, own: &Path, what: &[&str]) {
+        let st = app.session.doc_mut().unwrap();
+        st.imported_from = Some(own.to_string_lossy().into_owned());
+        st.import_losses = what.iter().map(ToString::to_string).collect();
+    }
+
+    let (mut app, tx, base) = confined("replaced-encoded-link");
+    app.session.prefs.background_export = false;
+    app.session.prefs.background_save = false;
+    let own = base.join("out/doc.svg");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+    later_frames(&mut app);
+    let boards = json!({"path": base.join("out/sheet.png"), "format": "png", "useArtboards": true, "range": "all"});
+    let files = app.run("file.exportAs", boards.clone()).unwrap()["files"].clone();
+    let board = PathBuf::from(files[1].as_str().expect("a file per artboard"));
+    std::fs::create_dir_all(base.join("out/images")).unwrap();
+    let saved = std::fs::read(&own).unwrap();
+    app.services.write = Some(Box::new(write_late));
+    app.services.write_shared = Some(std::sync::Arc::new(write_late));
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        put_other(path)?;
+        fileio::write_file_with(path, fill).map_err(|e| e.to_string())
+    }));
+    let at = |name: &str| base.join("out").join(name);
+    let exports = [
+        ("file.exportAs", json!({"path": at("link.png"), "format": "png"}), at("link.png")),
+        ("file.exportAs", boards, board),
+        ("document.exportSelection", json!({"path": at("part.png"), "format": "png"}), at("part.png")),
+        ("file.export.pdf", json!({"path": at("link.pdf")}), at("link.pdf")),
+        ("file.saveForWeb", json!({"path": at("link.gif")}), at("link.gif")),
+        ("file.saveForWeb", json!({"path": at("page.html"), "output": "html"}), at("images/page.gif")),
+    ]
+    .map(|(id, mut params, link)| {
+        params["acknowledgeLoss"] = json!(true);
+        (id, params, link)
+    });
+    let mut replaced = Vec::new();
+    left_out(&mut app, &own, &["hidden layers"]);
+    for (id, params, link) in &exports {
+        let _ = std::fs::remove_file(link);
+        std::fs::hard_link(&own, link).unwrap();
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": id, "params": params}));
+        close_messages(&mut app);
+        let refused = reply["error"].as_str().is_some_and(|e| {
+            if *id == "file.saveForWeb" {
+                e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)
+            } else {
+                e.contains(vectorcraft_engine::CHANGED_ON_DISK)
+            }
+        });
+        if !refused || std::fs::read(link).unwrap() != OTHER.as_bytes() {
+            replaced.push(format!("{id} {params}: {reply}"));
+        }
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "{id} {params}");
+    }
+    assert_eq!(replaced, Vec::<String>::new(), "these exports replaced the file");
+    left_out(&mut app, &own, &[]);
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "an encoded save: {reply}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "an encoded save");
+    close_messages(&mut app);
+    std::fs::write(&own, &saved).unwrap();
+    left_out(&mut app, &own, &["hidden layers"]);
+    for (id, params, link) in &exports {
+        std::fs::remove_file(link).unwrap();
+        std::fs::hard_link(&own, link).unwrap();
+        app.run(id, params.clone()).unwrap();
+        let written = std::fs::read(link).unwrap();
+        assert!(written != OTHER.as_bytes() && written != saved, "{id} {params}: a person's export");
     }
     std::fs::remove_dir_all(base).unwrap();
 }

@@ -3963,7 +3963,11 @@ fn write_claimed(
     let asks_losing = source_files.is_some();
     let write_file = move |write: Writer| {
         // The writes before this one have ended.
-        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| own_file.reaching(path));
+        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| {
+            let target = own_file.reaching(path);
+            // The files per artboard and the linked images get their names from the encoder.
+            if job.streams() { target } else { target.reaching_beside([path]) }
+        });
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));

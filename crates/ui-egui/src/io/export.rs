@@ -10,7 +10,9 @@ use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::own_file::{OwnTarget, before_export, before_write_at_once, export_may_replace, for_export, wait_for_own_write, wait_for_save_to};
+use super::own_file::{
+    OwnTarget, before_export, before_files, before_write_at_once, export_may_replace, for_export, wait_for_own_write, wait_for_save_to,
+};
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
     digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
@@ -255,7 +257,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         made_at,
         document_fonts,
     } = export;
-    let (own_file, over_own) = own_file_of(app, uid, &path, names_artboard_files(&doc, expanded.as_ref().unwrap_or(&params)))?;
+    let (mut own_file, over_own) = own_file_of(app, uid, &path, names_artboard_files(&doc, expanded.as_ref().unwrap_or(&params)))?;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -336,6 +338,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let stream = app.services.stream_shared.clone().filter(|_| fileio::writes_native(f) && !is_web(app));
     // A native export writes one file: nothing to encode before its step is known to fit.
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) && stream.is_none() {
+        own_file = own_file.reaching_beside([path.as_str()]);
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)
     } else {
         None
@@ -344,8 +347,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let export_as_scope = app.export_as_scope;
     let work = move |write: Writer| {
         let _document_fonts = document_fonts;
-        // The writes before this one have ended.
+        // The writes before this one have ended. A native file is the only one of its export.
         let own_file = own_file.reaching(&path);
+        let own_file = if stream.is_some() { own_file } else { own_file.reaching_beside([path.as_str()]) };
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
             // The encoder's notes with the ones from before it ran.
@@ -435,7 +439,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
             // The names are known only now. One that leads to the document's file is compared as that file until
             // it is written.
-            let own_files: Vec<OwnTarget> = named.iter().map(|(p, _)| own_file.reaching(p)).collect();
+            let own_files: Vec<OwnTarget> = named.iter().map(|(p, _)| own_file.for_file(p)).collect();
             // Before the first file is written, so that a refusal leaves no part of the export. The answer about
             // a file that is asked about decides on it.
             for ((p, _), own_file) in named.iter().zip(&own_files).filter(|((p, _), _)| !replaced.contains(&p)) {
@@ -2156,6 +2160,8 @@ pub(crate) struct OutputBatch {
     reply: Value,
     written: usize,
     engine_fallback: bool,
+    /// The document's own file before the files were encoded ([`Self::before_encoding`]).
+    own_file: OwnTarget,
     /// The document's own file as each of `files` is compared with it, in their order. Empty for a batch that
     /// compares nothing.
     own_files: Vec<OwnTarget>,
@@ -2167,6 +2173,13 @@ impl OutputBatch {
     /// Engine-backed commands keep working before a host supplies file-service callbacks.
     pub(crate) fn engine_files() -> Self {
         Self { engine_fallback: true, ..Self::default() }
+    }
+
+    /// [`Self::engine_files`] for an export of the active document that is encoded next and writes into the
+    /// folders of `paths`: automation's does not replace a version of the document's file that another program
+    /// wrote. [`Self::check_own_file`] takes the files once their names are known.
+    pub(crate) fn before_encoding(app: &mut VectorcraftApp, paths: &[String]) -> Self {
+        Self { own_file: before_files(app, paths), ..Self::engine_files() }
     }
 
     /// A batch whose files replace the ones at their paths through `stream`.
@@ -2195,6 +2208,17 @@ impl OutputBatch {
 
     pub(crate) fn reply(&mut self, reply: Value) {
         self.reply = reply;
+    }
+
+    /// Refuses the export when one of its files at `paths` is a version of the document's file that another
+    /// program wrote. The files are pushed in the order of `paths`, and each is compared again as it is written.
+    pub(crate) fn check_own_file<'a>(&mut self, paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        for path in paths {
+            let own_file = self.own_file.for_file(path);
+            own_file.check(path).map_err(|e| e.to_string())?;
+            self.own_files.push(own_file);
+        }
+        Ok(())
     }
 
     /// Notes that a person just agreed to replace the files at `agreed` ([`OwnTarget::approve`]).
@@ -2339,14 +2363,58 @@ fn committed_note(written: usize) -> &'static str {
     if written == 0 { "" } else { tl!("Some files have already been exported. Cancel skips only the remaining files.") }
 }
 
-/// Keep a failed output identifiable when a host reports only the operating system's reason.
+/// Adds the output path when missing and preserves changed-file refusals as reported.
 fn export_write_error(path: &str, error: String) -> String {
-    if error.contains(path) { error } else { format!("{path}: {error}") }
+    if error.starts_with(vectorcraft_engine::CHANGED_ON_DISK) || error.contains(path) { error } else { format!("{path}: {error}") }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod staging_tests {
     use super::StagedFiles;
+
+    #[test]
+    fn streaming_keeps_a_file_changed_while_staged_bytes_are_copied() {
+        use super::*;
+        use std::io::{self, Write};
+        use std::path::Path;
+
+        const OTHER: &[u8] = b"another program's version";
+
+        struct ChangeDuringCopy<'a> {
+            staged: &'a mut dyn Write,
+            path: &'a Path,
+        }
+
+        impl Write for ChangeDuringCopy<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.staged.write(bytes)?;
+                std::fs::write(self.path, OTHER)?;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.staged.flush()
+            }
+        }
+
+        let dir = vectorcraft_testkit::TempDir::new("staged-changed-own-file");
+        let path = dir.join("own.svg");
+        std::fs::write(&path, b"original").unwrap();
+        let path = path.to_str().unwrap();
+        let own_file = OwnTarget::unasked_for_test(fileio::OwnFile::now(path).unwrap());
+        let mut files = StagedFiles::default();
+        files.push(path, b"exported bytes").unwrap();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        let rules = ReplaceAsk::new(&mut app, path).rules();
+        let stream: SharedStreamFn = Arc::new(|path, fill| {
+            let path = Path::new(path);
+            let changing = &mut |staged: &mut dyn Write| fill(&mut ChangeDuringCopy { staged, path });
+            fileio::write_file_with(path.to_str().unwrap(), changing).map_err(|e| e.to_string())
+        });
+
+        assert_eq!(files.stream_over(0, &stream, &rules, None, &own_file), Err(EngineError::ChangedOnDisk.to_string()));
+        assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    }
 
     /// A picked file's replacement approval also applies when staged bytes are committed.
     #[test]

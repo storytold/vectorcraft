@@ -910,7 +910,7 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
     let written = write_checked(
         path,
         (own, &copied),
-        |now| own_unchanged(now, own),
+        |now| own_unchanged(path, now, own),
         |f| {
             std::io::Write::write_all(f, bytes)?;
             if own {
@@ -1097,11 +1097,11 @@ fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
     }
 }
 
-/// An own file (`own`), which is at `now`, is compared again with the version the document has
-/// ([`super::own_file::unchanged_at`]).
+/// An own file (`own`) at `path`, which is at `now`, is compared again with the version that the write may
+/// replace ([`super::own_file::unchanged_at`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn own_unchanged(now: &str, own: bool) -> Result<()> {
-    if own { super::own_file::unchanged_at(now) } else { Ok(()) }
+fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
+    if own { super::own_file::unchanged_at(path, now) } else { Ok(()) }
 }
 
 /// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
@@ -1168,7 +1168,7 @@ pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write)
     let written = write_checked(
         path,
         (own, &copied),
-        |now| own_unchanged(now, own),
+        |now| own_unchanged(path, now, own),
         |f| {
             if own {
                 fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
@@ -1243,7 +1243,7 @@ pub(super) fn write_save_file_noted(
     let written = write_checked(
         path,
         (own, &copied),
-        |now| writable(now).and_then(|()| own_unchanged(now, own)),
+        |now| writable(now).and_then(|()| own_unchanged(path, now, own)),
         |f| {
             fill(f)?;
             staged = f.metadata().ok();

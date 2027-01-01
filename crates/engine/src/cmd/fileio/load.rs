@@ -5150,21 +5150,38 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// The [`file_id`] of the file at `path` and how many names it has.
 pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+    identity(path, true)
+}
+
+/// The identity of the entry at `path`, without following a symbolic link there.
+pub(super) fn entry_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    identity(path, false).map(|(id, _)| id)
+}
+
+fn identity(path: &std::path::Path, follow_links: bool) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
+        let meta = if follow_links { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
+        Some(((meta.dev(), meta.ino()), meta.nlink()))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = std::fs::OpenOptions::new();
+        options.access_mode(0);
+        if !follow_links {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        let file = options.open(path).ok()?;
         let info = winapi_util::file::information(&file).ok()?;
         Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (path, follow_links);
         None
     }
 }
@@ -5172,6 +5189,20 @@ pub(super) fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)>
 /// Are the existing files `a` and `b` one file under two names (hard links)?
 fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// The names in the folder `folder` (with its last separator; empty for the working folder) that lead to the
+/// file `file`, each after `folder`: hard links and symbolic links. Empty when no file is there or the folder
+/// can't be listed. Automation may write to a folder that it may not read, so the names are only for the comparison
+/// of the files that a command writes there: they do not go into a reply.
+pub(super) fn links_in(folder: &str, file: &str) -> Vec<String> {
+    let Some((id, names)) = file_identity(file.as_ref()) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return Vec::new() };
+    let leads_to_it = |entry: &std::fs::DirEntry| {
+        // Only a file with several names has one here that is no symbolic link.
+        entry.file_type().is_ok_and(|kind| kind.is_symlink() || names > 1 && kind.is_file()) && file_id(&entry.path()) == Some(id)
+    };
+    entries.flatten().filter(leads_to_it).filter_map(|entry| Some(format!("{folder}{}", entry.file_name().to_str()?))).collect()
 }
 
 #[cfg(test)]
