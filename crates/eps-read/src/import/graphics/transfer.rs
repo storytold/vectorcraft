@@ -138,24 +138,24 @@ impl Interp<'_> {
         }
         // Each patch has sixteen control points.
         self.spend(meshes.iter().map(|mesh| 16 * u64::from(mesh.rows) * u64::from(mesh.cols)).sum())?;
-        let hulls: Vec<BezPath> = meshes
-            .iter()
-            .map(|mesh| convex_hull(control_points(mesh)))
-            // Points on one line have no area between them, and the hull leaves out those that aren't finite.
-            .filter(|corners| corners.len() > 2)
-            .map(|corners| polygon(&corners))
-            .collect();
-        let Some(bounds) = hulls.iter().map(|hull| hull.bounding_box()).reduce(|a, b| a.union(b)) else { return Ok(()) };
+        let patches: Vec<Vec<Point>> = meshes.iter().map(control_points).collect();
+        let finite = patches.iter().flatten().filter(|p| p.is_finite());
+        let Some(bounds) = finite.map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return Ok(()) };
         let area = mask.map_or(bounds, |mask| bounds.intersect(mask));
-        // Too far away to measure: where the lengths of the edges overflow, cutting them may not end.
+        // Too far away to measure: where lengths overflow, a hull loses corners and cutting its edges may not end.
         if !sane(bounds) {
             return self.note_art(area);
         }
         self.note_painted(false, area, |it, shown| {
-            for hull in hulls {
-                let painted = Painted::new(hull, FillRule::NonZero, shown);
-                it.spend(painted.work())?;
-                if painted.part_of(shown) != Part::Nothing && it.covers_area(&painted.path, painted.rule)? {
+            for points in patches {
+                let corners = convex_hull(points);
+                // Points on one line have no area between them.
+                if corners.len() < 3 {
+                    continue;
+                }
+                let hull = Painted::new(polygon(&corners), FillRule::NonZero, shown);
+                it.spend(hull.work())?;
+                if hull.part_of(shown) != Part::Nothing && it.covers_area(&hull.path, hull.rule)? {
                     return Ok(true);
                 }
             }

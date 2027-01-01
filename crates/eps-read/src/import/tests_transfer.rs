@@ -187,7 +187,7 @@ fn an_image_keeps_its_colors_under_the_functions_of_the_page() {
         &format!("{} shfill", shading("0 0 9 0")),
         &format!("{} shfill", triangle(["0 0", "10 0", "0 10"])),
         &format!("gsave 53 53 1 1 rectclip {patch} shfill grestore"),
-        &format!("{} shfill", triangle(["0 0", "1e172 0", "0 1e172"])),
+        &format!("{} shfill", triangle(["0 0", "1e172 1e172", "2e172 3e172"])),
         "gsave 80 10 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore",
         "erasepage",
         "gsave newpath clip erasepage grestore",
@@ -312,6 +312,8 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
         ("0 0 moveto 1 1 19 {dup lineto} for fill".into(), INVERTED),
         ("0 0 moveto 1 1 20 {dup lineto} for fill".into(), SAMPLES),
         (format!("gsave {} {line} fill grestore", pattern(&mesh)), INVERTED),
+        // The corners of the second one are rounded off the line.
+        (format!("{} shfill", triangle(["0 100", "8 92", "4 96"])), INVERTED),
         (format!("{} shfill", triangle(["0 0", "10 10", "5 5"])), INVERTED),
         (format!("gsave 45 rotate {endless} shfill grestore"), INVERTED),
         (format!("gsave {line} clip newpath 0 0 5 5 rectfill grestore"), INVERTED),
