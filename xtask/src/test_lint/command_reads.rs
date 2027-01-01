@@ -501,7 +501,9 @@ impl Engine {
         // `use super::helpers::*;` can give the name that an import of `helpers` gives another function.
         let name = path.rsplit("::").next().unwrap_or_default();
         let gives_another = |new: &Renamed| !new.passes_on(name) && self.can_lead(path, (new.code, new.at), (code, at));
-        if !self.is_module_of(path, code, self.functions[function].code) && self.renames_of(path).iter().any(gives_another) {
+        let its_code = self.functions[function].code;
+        let is_there = || self.is_module_of(path, code, its_code) || self.is_imported_from(path, (code, at), its_code);
+        if self.renames_of(path).iter().any(gives_another) && !is_there() {
             return None;
         }
         self.is_of_engine(path, self.start_of(function), (code, at)).then_some(function)
@@ -571,6 +573,20 @@ impl Engine {
         let named = of_module.map(|of_module| format!("{of_module}/{}", modules.replace("::", "/")));
         let is_named = |code: usize| named.as_deref() == Some(folder(code));
         if (0..self.codes.len()).any(is_named) { is_named(its_code) } else { self.is_near(path, Some(code), its_code) }
+    }
+
+    /// Whether an import that `path` at `at` in `code` gets its first name from leads to the file of `its_code`: to `size.rs`
+    /// for `fit` after `use super::size::*;`, and for `dims::fit` after `use super::size as dims;`.
+    fn is_imported_from(&self, path: &str, (code, at): (usize, usize), its_code: usize) -> bool {
+        let Some((m, imports)) = self.imports_of(code) else { return false };
+        let place = self.place(code, at);
+        let root = path.split("::").next().unwrap_or_default();
+        let full = |(given, name, _): (String, String, usize)| match given.strip_suffix('*') {
+            Some(module) => Some(format!("{module}{path}")),
+            None => (name == root).then(|| format!("{given}{}", &path[root.len()..])),
+        };
+        let reaching = imports.own.iter().filter(|import| import.reaches(place));
+        reaching.flat_map(|import| leaves(m, import.path, "")).filter_map(full).any(|full| self.is_module_of(&full, code, its_code))
     }
 
     /// The functions with the last name of `path`.
@@ -1526,6 +1542,11 @@ mod tests {
             ("mod near {\n    pub use crate::cmd::size::set as put;\n}\nfn run(p: &Value) { near::put(p); }", vec![other]),
         ] {
             assert_eq!(keys_of_run(code, &more), [""; 0], "the `put` of `b.rs` is another function: {code}");
+        }
+        // The module that the import names has the function, whatever another module calls `fit`.
+        let elsewhere = ("crates/engine/src/cmd/b.rs", "pub(super) use super::color::set as fit;");
+        for code in ["use super::size::*;\nfn run(p: &Value) { fit(p); }", "use super::size as dims;\nfn run(p: &Value) { dims::fit(p); }"] {
+            assert_eq!(keys_of_run(code, &[elsewhere]), ["height"], "{code}");
         }
     }
 

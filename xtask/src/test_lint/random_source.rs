@@ -496,8 +496,12 @@ impl<'a> Timed<'a> {
     fn error_is_timed(&self, span: Span) -> bool {
         count_followed();
         let m = self.m;
-        let (from, to) = unborrowed(m, (closure_body(m, span).unwrap_or(span.0), span.1));
-        let span = block_tail(m, from, to);
+        // What the code gives, or a closure when it is called.
+        let value = |span: Span| {
+            let (from, to) = unborrowed(m, (closure_body(m, span).unwrap_or(span.0), span.1));
+            block_tail(m, from, to)
+        };
+        let span = value(span);
         let Some(at) = last_method(m, span) else {
             return self.local(&m[span.0..span.1], span.0).map_or_else(|| self.reads(span), |local| local.error);
         };
@@ -507,8 +511,10 @@ impl<'a> Timed<'a> {
         // `map_err(mix)` gives the error to a function.
         let to_function = closure_body(m, argument).is_none();
         match &m[from..to] {
-            b"ok_or" | b"ok_or_else" => self.reads(argument),
-            b"map_err" => self.reads(argument) || to_function && keeps(),
+            // An `Option` has no error.
+            b"ok" => false,
+            b"ok_or" | b"ok_or_else" => self.reads(value(argument)),
+            b"map_err" => self.reads(value(argument)) || to_function && keeps(),
             b"or" => self.error_reads(argument),
             b"or_else" => self.error_reads(argument) || to_function && keeps(),
             b"and" | b"and_then" => keeps() || self.error_reads(argument),
@@ -1249,6 +1255,8 @@ mod tests {
             ("row.time.ok_or_else(|| now_unix())", true),
             ("now_unix().checked_add(1).ok_or(7)", false),
             ("SystemTime::now().elapsed().map_err(|_| 7)", false),
+            ("SystemTime::now().elapsed().map_err(|e| { log(e); 7 })", false),
+            ("SystemTime::now().elapsed().map(|_| Err(7)).ok().transpose()", false),
             ("SystemTime::now().elapsed().or(Err(7))", false),
             ("SystemTime::now().elapsed().or_else(|_| Err(7))", false),
         ] {
