@@ -15,7 +15,7 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::art_size;
 use vectorcraft_doc::symbol_overrides::instance_art;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeKind, PlacedDocument, SymbolBoxes, live};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer, SymbolBoxes, live};
 
 /// Most objects inside one another, as instances in the art of symbols and files, that
 /// [`with_outlying_files_as_art`] makes the art of.
@@ -147,10 +147,17 @@ pub fn file_brush_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 }
 
 /// Can `n`, an object that shows in it or the art of a symbol or placed file that they show draw with a brush? Of a
-/// layer or group with a clipping path only that path counts, as it hides what its members paint outside it. True also
-/// for a placed file that is read but not mounted in the document, as its art is not looked at.
+/// layer or group with a clipping path only that path counts, as it hides what its members paint outside it. The
+/// hidden objects and strokes in the keys of a blend count too, as its steps can draw them. True also for a placed file
+/// that is read but not mounted in the document, as its art is not looked at.
 pub fn draws_brush_art(symbols: &SymbolBoxes, n: &Node) -> bool {
-    let brushed = |a: &Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some()));
+    can_draw_brush_art(symbols, n, false)
+}
+
+/// [`draws_brush_art`] of `n`, or of an object `in_blend`: a key or an object in one, which can be hidden.
+fn can_draw_brush_art(symbols: &SymbolBoxes, n: &Node, in_blend: bool) -> bool {
+    let drawn = |s: &StrokeLayer| (s.visible || in_blend) && s.brush.is_some();
+    let brushed = |a: &Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if drawn(s)));
     if brushed(&n.appearance) {
         return true;
     }
@@ -158,7 +165,8 @@ pub fn draws_brush_art(symbols: &SymbolBoxes, n: &Node) -> bool {
         let measure = || symbols.measure_art(name, |art| if draws_brush_art(symbols, art) { 1.0 } else { 0.0 });
         symbols.measured_width("brushed strokes", name, measure).is_some_and(|brushed| brushed > 0.0)
     };
-    let shown = |c: &Arc<Node>| c.visible && !c.is_template() && draws_brush_art(symbols, c);
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    let shown = |c: &Arc<Node>| (c.visible || in_blend) && !c.is_template() && can_draw_brush_art(symbols, c, in_blend);
     match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
         NodeKind::Text(t) => {

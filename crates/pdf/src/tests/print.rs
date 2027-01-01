@@ -738,7 +738,8 @@ fn skip_blank_keeps_an_artboard_that_brush_art_among_many_objects_of_a_file_reac
     let frame = Rect::new(102.0, 10.0, 150.0, 70.0);
     let black = || rgb(0.0, 0.0, 0.0);
     let dot = Node::path(NodeId(2), shapes::rectangle(Rect::new(120.0, 40.0, 121.0, 41.0)), Appearance::basic(black(), Paint::None, 0.0));
-    let dots = Arc::new(Node::group(NodeId(3), vec![Arc::new(dot); 400]));
+    let dot = Arc::new(dot);
+    let dots = Arc::new(Node::group(NodeId(3), vec![dot; 400]));
     let many = Arc::new(Node::group(NodeId(4), vec![dots; 250]));
     assert!(many.count() > vectorcraft_effects::MAX_LOOKED_AT);
     for (what, x, width, brush, prints) in [

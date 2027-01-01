@@ -456,7 +456,8 @@ fn letters_in_symbols_that_double_at_each_level_take_no_more_than_is_left() {
     let instance = |symbol: &str| Node::new(NodeId(760), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
     d.symbols.push(Symbol { name: "Level 0".into(), dynamic: false, art: Arc::new(text) });
     for level in 1..=25 {
-        let twice = vec![Arc::new(instance(&format!("Level {}", level - 1))); 2];
+        let below = Arc::new(instance(&format!("Level {}", level - 1)));
+        let twice = vec![below.clone(), below];
         d.symbols.push(Symbol { name: format!("Level {level}"), dynamic: false, art: Arc::new(Node::group(NodeId(761), twice)) });
     }
     for (level, exact) in [(3, true), (25, false)] {
@@ -476,8 +477,9 @@ fn line_at_the_side(brush: Option<&str>) -> Node {
 }
 
 /// Brush art shows where a stroke with a brush does: in an inline graphic and on the frame of type too, and not where
-/// it is hidden or outside a clipping path. A symbol shows its art also when the root of that art is hidden. Until a
-/// document mounts a file that it has read, the file can hold some.
+/// it is hidden or outside a clipping path. A symbol shows its art also when the root of that art is hidden, and the
+/// steps of a blend draw what is hidden in its keys. Until a document mounts a file that it has read, the file can hold
+/// some.
 #[test]
 fn brush_art_shows_where_a_stroke_with_a_brush_does() {
     use vectorcraft_doc::TextKind;
@@ -490,6 +492,11 @@ fn brush_art_shows_where_a_stroke_with_a_brush_does() {
     let instance = Node::new(NodeId(774), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
     let clip = |members: [Arc<Node>; 2]| Node::new(NodeId(772), NodeKind::Group { children: members.to_vec(), clip: true });
     let compound = NodeKind::Compound { children: vec![brushed()], rule: craft_geom::FillRule::NonZero };
+    let blend =
+        |key: Node| Node::new(NodeId(776), NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec: Default::default() });
+    let group_of = |member: &Arc<Node>| Node::group(NodeId(775), vec![member.clone()]);
+    let mut unstroked = line_at_the_side(Some("3 pt. Round"));
+    unstroked.appearance.stroke_mut().unwrap().visible = false;
     let (mut framed, ..) = super::typereach::hanging();
     assert!(!draws_brush_art(&d.symbol_boxes(), &framed), "type");
     let NodeKind::Text(t) = &mut framed.kind else { panic!("expected type") };
@@ -501,8 +508,13 @@ fn brush_art_shows_where_a_stroke_with_a_brush_does() {
         ("a clipping path", clip([brushed(), Arc::new(square(40.0))]), true),
         ("a line in a clip group", clip([Arc::new(square(40.0)), brushed()]), false),
         ("a path of a compound path", Node::new(NodeId(773), compound), false),
-        ("a hidden line", Node::group(NodeId(775), vec![hidden]), false),
+        ("a hidden line", group_of(&hidden), false),
         ("the hidden art of a symbol", instance, true),
+        ("the hidden keys of a blend", blend((*hidden).clone()), true),
+        ("a hidden line in the keys of a blend", blend(group_of(&hidden)), true),
+        ("the hidden strokes of the keys of a blend", blend(unstroked.clone()), true),
+        ("a hidden stroke", unstroked, false),
+        ("the hidden plain keys of a blend", blend(Node { visible: false, ..line_at_the_side(None) }), false),
     ] {
         assert_eq!(draws_brush_art(&d.symbol_boxes(), &n), want, "{what}");
     }

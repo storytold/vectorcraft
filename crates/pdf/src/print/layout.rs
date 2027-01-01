@@ -1278,7 +1278,8 @@ mod tests {
         let line = file.layers[0].children().unwrap()[0].children().unwrap()[0].clone();
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         let star = craft_geom::shapes::star(craft_geom::Point::new(25.0, 25.0), 20.0, 10.0, 1000, 0.0);
-        let stars = Arc::new(Node::group(NodeId(900), vec![Arc::new(Node::path(NodeId(901), star, black)); 60]));
+        let star = Arc::new(Node::path(NodeId(901), star, black));
+        let stars = Arc::new(Node::group(NodeId(900), vec![star; 60]));
         assert!(vectorcraft_doc::pattern::art_size(&stars) > vectorcraft_effects::MAX_LOOKED_AT);
         let extrude = Effect { id: vectorcraft_effects::EXTRUDE.into(), params: serde_json::json!({}), visible: true };
         // The line in the file is right of the first box that the file is placed by, and in the second one.
@@ -1311,6 +1312,36 @@ mod tests {
             let (page, cut) = all_art_bounds(&doc).unwrap();
             assert_eq!((page.x1 >= 600.0, cut), (!solid, anywhere), "{what}, {page:?}");
             assert!(page.x1 < 2000.0, "{what}, {page:?}");
+        }
+    }
+
+    /// The steps of a blend draw the brushes of its hidden keys. Where the live effects in that brush art can't be
+    /// measured, as those of 3D objects or of more steps than are measured, Skip Blank Artboards prints every artboard.
+    #[test]
+    fn live_effects_in_the_brush_art_of_hidden_blend_keys_count() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let extrude = Effect { id: vectorcraft_effects::EXTRUDE.into(), params: serde_json::json!({}), visible: true };
+        let many = vectorcraft_effects::MAX_LOOKED_AT / 1000 + 1;
+        for (what, members, steps, solid) in [("3D lines", 1, 2, true), ("more lines than are measured", many, 1000, false)] {
+            for brushed in [true, false] {
+                let mut doc = moved_stamps();
+                let group = doc.layers[0].children().unwrap()[0].id;
+                let mut line = (*doc.layers[0].children().unwrap()[0].children().unwrap()[0]).clone();
+                line.appearance.effects.extend(solid.then(|| extrude.clone()));
+                if !brushed {
+                    line.appearance.stroke_mut().unwrap().brush = None;
+                }
+                let line = Arc::new(line);
+                let mut key = Node::group(NodeId(910), vec![line; members]);
+                key.visible = false;
+                let key = Arc::new(key);
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() });
+                doc.node_mut(group).unwrap().kind = NodeKind::Blend { children: vec![key.clone(), key], spec };
+
+                let mut blanks = Blanks::new(&doc);
+                assert_eq!(blanks.is_blank(Rect::new(3000.0, 100.0, 3100.0, 200.0)), !brushed, "{what}, brushed: {brushed}");
+            }
         }
     }
 
