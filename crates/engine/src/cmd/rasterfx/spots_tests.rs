@@ -638,10 +638,11 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
         let image = ImageObject { key, width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
     };
-    let images = group(&mut d, Process::Inks(pixels), plates, true, &place).unwrap();
+    let images = group(&mut d, Process::Inks(pixels), plates, 300.0, true, &place).unwrap();
     let mut printed = BTreeSet::new();
     images.walk(&mut |n| {
         let NodeKind::Image(im) = &n.kind else { return };
+        assert_eq!(vectorcraft_doc::ppi::resolution(&d.images[&im.key].bytes), Some((300.0, 300.0)), "each image declares what it is drawn at");
         for (name, _) in d.images[&im.key].spot_plates() {
             assert!(printed.insert(name), "one image holds each plate");
         }

@@ -76,13 +76,18 @@ fn written(d: &Document) -> ImageBlob {
 }
 
 /// Gray and RGB TIFFs in a profile of their own, with and without alpha, 8 and 16 bits deep, keep
-/// their samples and the profile.
+/// their samples and the profile, one with a perceptual table alone included.
 #[test]
 fn a_tiff_with_a_profile_is_written_with_it() {
     use ChannelLayout as L;
-    let (wide, linear) = (wide_gamut(), linear_gray());
-    let cases: [(L, &[u8], &[u8]); 4] =
-        [(L::Rgb, &[200, 60, 40], &wide), (L::Rgba, &[200, 60, 40, 128], &wide), (L::Gray, &[90], &linear), (L::GrayA, &[90, 128], &linear)];
+    let (wide, linear, perceptual) = (wide_gamut(), linear_gray(), vectorcraft_testkit::icc::linear_rgb(b"A2B0"));
+    let cases: [(L, &[u8], &[u8]); 5] = [
+        (L::Rgb, &[200, 60, 40], &wide),
+        (L::Rgba, &[200, 60, 40, 128], &wide),
+        (L::Gray, &[90], &linear),
+        (L::GrayA, &[90, 128], &linear),
+        (L::Rgb, &[200, 60, 40], &perceptual),
+    ];
     for (layout, pixel, icc) in cases {
         for deep in [false, true] {
             let img = solid(layout, pixel, deep);

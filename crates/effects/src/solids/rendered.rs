@@ -864,8 +864,9 @@ pub fn image_node(id: NodeId, image: &Rendered) -> Option<Arc<Node>> {
     Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(image_object(image)?)))))
 }
 
-/// `image` as an image object holding its pixels as a PNG: RGBA, or for a [`Rendered::gray`] image
-/// gray, with alpha unless every pixel is opaque. `None` when it can't be encoded.
+/// `image` as an image object holding its pixels as a PNG that declares their resolution: RGBA, or for
+/// a [`Rendered::gray`] image gray, with alpha unless every pixel is opaque. `None` when it can't be
+/// encoded.
 fn image_object(image: &Rendered) -> Option<ImageObject> {
     let mut png = vec![];
     let mut out = Cursor::new(&mut png);
@@ -881,13 +882,14 @@ fn image_object(image: &Rendered) -> Option<ImageObject> {
     } else {
         image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?.write_to(&mut out, image::ImageFormat::Png).ok()?;
     }
-    let blob = ImageBlob::png(png);
-    let cell = image.rect.width() / f64::from(image.cols);
+    // The width and height of a pixel, in points.
+    let (width, height) = (image.rect.width() / f64::from(image.cols), image.rect.height() / f64::from(image.rows));
+    let blob = ImageBlob::png_at(png, (72.0 / width, 72.0 / height));
     Some(ImageObject {
         key: blob.content_key(),
         width: image.cols,
         height: image.rows,
-        xf: Affine::new([cell, 0.0, 0.0, image.rect.height() / f64::from(image.rows), image.rect.x0, image.rect.y0]),
+        xf: Affine::new([width, 0.0, 0.0, height, image.rect.x0, image.rect.y0]),
         link: None,
         placement: Default::default(),
         pixels: Some(Arc::new(blob)),

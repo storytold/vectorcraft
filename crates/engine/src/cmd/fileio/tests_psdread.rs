@@ -632,6 +632,10 @@ fn the_rgb_profile_of_a_spot_psd_converts_only_the_process_base() {
     let (tagged, note) = read(200, 40, &icc_resource(&swapped_rgb_profile()));
     assert!(note.is_none());
     assert!(tagged.iter().zip(reference).all(|(v, w)| v.abs_diff(w) <= 2), "{tagged:?} versus {reference:?}");
+    // A profile with a perceptual table alone gives what the same table gives for every intent.
+    let (every, _) = read(200, 40, &icc_resource(&one_way_rgb_profile()));
+    assert_ne!(every, plain);
+    assert_eq!(read(200, 40, &icc_resource(&perceptual_only(one_way_rgb_profile()))), (every, None));
     let (damaged, note) = read(200, 40, &icc_resource(b"damaged"));
     assert_eq!(damaged, plain);
     assert!(note.is_some_and(|n| n.contains("RGB profile")));

@@ -125,6 +125,13 @@ impl ImageBlob {
         Self::new("image/png", png)
     }
 
+    /// A PNG blob of `png` bytes that declares `ppi` (horizontal, vertical) pixels per inch, for an
+    /// image drawn with as many: Replace sizes new art by the resolution of the image it replaces.
+    /// `png` as it is when images can't declare that resolution ([`crate::ppi::in_range`]).
+    pub fn png_at(png: Vec<u8>, ppi: (f64, f64)) -> Self {
+        Self::png(if crate::ppi::in_range(&ppi) { crate::ppi::with_png_resolution(&png, ppi) } else { png })
+    }
+
     /// A PNG blob of `png` bytes that declares the resolution this image's file declares
     /// ([`crate::ppi::resolution`]), for a copy with as many pixels: Replace sizes new art by the
     /// resolution of the image it replaces. `png` as it is when this image's file declares none.
@@ -229,6 +236,7 @@ impl ImageBlob {
                 None => return Ok(None),
             },
             Err(TooLarge::MESSAGE) => return Err(TooLarge),
+            Err(_) if self.alpha_inks_past_limit() => return Err(TooLarge),
             // CMYK samples that can't be read.
             Err(_) => return Ok(Some(None)),
         };
@@ -511,10 +519,11 @@ impl ImageBlob {
         Some((w, h, img.into_raw()))
     }
 
-    /// The width and height in pixels the image's file says it has; `None` for data that isn't an
-    /// image the decoder reads. Reads only its header.
+    /// The width and height in pixels the image's file says it has, those of a TIFF the image decoder
+    /// doesn't read, such as a CMYK one of 32-bit samples, from [`Self::header_size`]; `None` for data
+    /// that isn't an image the decoders read. Reads only its header.
     pub fn pixel_size(&self) -> Option<(u32, u32)> {
-        crate::cmyk::image_reader(&self.bytes)?.into_dimensions().ok()
+        crate::cmyk::image_reader(&self.bytes)?.into_dimensions().ok().or_else(|| self.header_size())
     }
 
     /// Whether the image's file is a PNG that stores palette indices (an indexed-color image).

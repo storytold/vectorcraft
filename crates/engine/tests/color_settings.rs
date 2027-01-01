@@ -3721,30 +3721,36 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Color Settings' RGB policy decides what an embedded image with another profile than the
 /// document's becomes: Preserve Embedded Profiles keeps the file, Off keeps the numbers without the
-/// profile, and Convert to Working Space keeps the look with the document's numbers.
+/// profile, and Convert to Working Space keeps the look with the document's numbers. A profile with a
+/// perceptual table alone converts with it.
 #[test]
 fn placing_an_rgb_image_embedded_follows_the_rgb_policy() {
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
-    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
-    let png = green_png(&icc);
-    let (numbers, own) = (GREEN.map(i32::from), green_through(&icc, &cms::working()));
-    assert!((numbers[0] - own[0]).abs() > 10, "the profiles differ: {own:?}");
-    for (policy, stored, shown) in [("preserveEmbedded", numbers, own), ("off", numbers, numbers), ("convert", own, own)] {
-        let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
-        let r = exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&png), "rect": [0, 0, 16, 16]}));
-        assert_eq!(r["warnings"], json!([]), "{policy}");
-        let (blob, pixels, kept) = only_image(&s);
-        assert_eq!(blob.bytes.as_slice() == png.as_slice(), policy == "preserveEmbedded", "{policy}: the file's bytes");
-        assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{policy}: the profile");
-        for px in end_pixels(&pixels) {
-            for (a, b) in px.iter().zip(stored) {
-                assert!((a - b).abs() <= 1, "{policy}: {px:?}, not {stored:?}");
+    let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    // Linear light in sRGB's primaries: 100 and 160 of 255 are 168 and 208 in sRGB.
+    let perceptual = vectorcraft_testkit::icc::linear_rgb(b"A2B0");
+    let numbers = GREEN.map(i32::from);
+    for (profile, icc, own) in [("curves", &wide[..], green_through(&wide, &cms::working())), ("perceptual", &perceptual, [168, 208, 168])] {
+        let png = green_png(icc);
+        assert!((numbers[0] - own[0]).abs() > 10, "the profiles differ: {own:?}");
+        for (policy, stored, shown) in [("preserveEmbedded", numbers, own), ("off", numbers, numbers), ("convert", own, own)] {
+            let case = format!("{profile}, {policy}");
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+            let r = exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&png), "rect": [0, 0, 16, 16]}));
+            assert_eq!(r["warnings"], json!([]), "{case}");
+            let (blob, pixels, kept) = only_image(&s);
+            assert_eq!(blob.bytes.as_slice() == png.as_slice(), policy == "preserveEmbedded", "{case}: the file's bytes");
+            assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{case}: the profile");
+            for px in end_pixels(&pixels) {
+                for (a, b) in px.iter().zip(stored) {
+                    assert!((a - b).abs() <= 1, "{case}: {px:?}, not {stored:?}");
+                }
             }
+            let got = middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
+            assert!(near_rgb(got, shown), "{case}: shown as {got:?}, not {shown:?}");
         }
-        let got = middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
-        assert!(near_rgb(got, shown), "{policy}: shown as {got:?}, not {shown:?}");
     }
 }
 
@@ -7933,6 +7939,43 @@ fn linked_pages_open_with_previews_in_the_color_settings_in_force() {
         let mut s = Session::new();
         open_read(&mut s, read).unwrap();
         assert!(placed_previews(&s) == want, "{model}: previews in the changed settings");
+    }
+}
+
+/// Each save stores a linked CMYK image without a profile with a preview in the colors its inks have
+/// in the document's present CMYK profile, so the document shows them while the file is missing.
+#[test]
+fn a_save_stores_the_preview_of_a_linked_image_in_the_assigned_profile() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-assigned-profile");
+    let path = dir.join("magenta.tif");
+    let shown = |profile: &str| {
+        let color = cms::for_document(None, Some(profile)).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+        color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
+    };
+    let profiles = [("coated", cms::FOGRA51_CMYK), ("device", cms::DEVICE_CMYK)];
+    assert!(!near_rgb(shown(profiles[0].1), shown(profiles[1].1)), "the profiles show the ink in different colors");
+    for mode in ["rgb", "cmyk"] {
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], None)).unwrap();
+        let mut s = session();
+        exec(&mut s, "file.documentColorMode", json!({"mode": mode}));
+        exec(&mut s, "file.place", json!({"path": path, "link": true}));
+        let saved = profiles.map(|(name, profile)| {
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": profile}));
+            let document = dir.join(format!("{mode}-{name}.vectorcraft"));
+            exec(&mut s, "file.saveAs", json!({"path": document}));
+            (profile, document)
+        });
+        std::fs::remove_file(&path).unwrap();
+        for (profile, document) in saved {
+            let mut missing = session();
+            exec(&mut missing, "document.open", json!({"path": document}));
+            let (blob, preview, _) = only_image(&missing);
+            assert!(blob.is_proxy(), "{mode}, {profile}: the file is missing");
+            let got = preview.to_rgb8().get_pixel(128, 128).0.map(i32::from);
+            assert!(near_rgb(got, shown(profile)), "{mode}, {profile}: {got:?}, not {:?}", shown(profile));
+        }
     }
 }
 

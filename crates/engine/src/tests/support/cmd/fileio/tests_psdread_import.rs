@@ -105,6 +105,14 @@ pub(crate) fn one_way_rgb_profile() -> Vec<u8> {
     table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
+/// `icc` with the tag of its colorimetric table renamed, which leaves it the perceptual one.
+pub(crate) fn perceptual_only(mut icc: Vec<u8>) -> Vec<u8> {
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let tag = (0..tags).map(|i| 132 + i * 12).find(|at| icc[*at..].starts_with(b"A2B1")).unwrap();
+    icc[tag..tag + 4].copy_from_slice(b"none");
+    icc
+}
+
 /// A gray profile whose light for a gray number is `curve`: the gamma in 256ths when it holds one
 /// value, else samples (0 to 65535) at even steps from black to white.
 pub(super) fn gray_profile(curve: &[u16]) -> Vec<u8> {

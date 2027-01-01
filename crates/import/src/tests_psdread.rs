@@ -267,27 +267,29 @@ fn the_kept_png_holds_the_clipping_path_within_bounds() {
 }
 
 /// The merged image of an RGB file, PSD and PSB, 8 and 16 bits, with and without transparency, and
-/// of an Indexed one keeps the file's color numbers and carries the profile the file embeds.
+/// of an Indexed one keeps the file's color numbers and carries the profile the file embeds, one
+/// with a perceptual table alone included.
 #[test]
 fn rgb_merged_images_carry_the_embedded_profile() {
-    let icc = swapped_rgb_profile();
-    let r = icc_resource(&icc);
     let flat: [&[u8]; 3] = [&[200], &[40], &[90]];
     let wide: [&[u8]; 3] = [&[200, 200], &[40, 40], &[90, 90]];
     let clear: [&[u8]; 4] = [&[200], &[40], &[90], &[255]];
     let mut palette = vec![0; 768];
     (palette[1], palette[257], palette[513]) = (200, 40, 90);
-    let files = [
-        ("PSD", psd(1, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
-        ("PSB", psd(2, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
-        ("16 bits", psd(1, 3, (1, 1), 16, 3, &[], &r, &[], &raw(&wide))),
-        ("transparency", psd(1, 4, (1, 1), 8, 3, &[], &r, &layer_count(-1, false), &raw(&clear))),
-        ("Indexed", psd(1, 1, (1, 1), 8, 2, &palette, &r, &[], &raw(&[&[1]]))),
-    ];
-    for (what, f) in files {
-        let (stored, px) = tagged_png(&raster_image(&f).unwrap().blob);
-        assert!(stored.as_ref() == Some(&icc), "{what}: carries the profile");
-        assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "{what}: keeps the numbers");
+    for (profile, icc) in [("curves", swapped_rgb_profile()), ("a perceptual table", perceptual_only(one_way_rgb_profile()))] {
+        let r = icc_resource(&icc);
+        let files = [
+            ("PSD", psd(1, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+            ("PSB", psd(2, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+            ("16 bits", psd(1, 3, (1, 1), 16, 3, &[], &r, &[], &raw(&wide))),
+            ("transparency", psd(1, 4, (1, 1), 8, 3, &[], &r, &layer_count(-1, false), &raw(&clear))),
+            ("Indexed", psd(1, 1, (1, 1), 8, 2, &palette, &r, &[], &raw(&[&[1]]))),
+        ];
+        for (what, f) in files {
+            let (stored, px) = tagged_png(&raster_image(&f).unwrap().blob);
+            assert!(stored.as_ref() == Some(&icc), "{what}, {profile}: carries the profile");
+            assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "{what}, {profile}: keeps the numbers");
+        }
     }
 }
 
@@ -373,7 +375,8 @@ fn thirty_two_bit_colors_keep_the_primaries_of_the_profile() {
     let len = icc.len() as u32;
     icc[..4].copy_from_slice(&len.to_be_bytes());
     let original = IccProfile::from_bytes(None, &icc).unwrap();
-    assert!(original.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_none(), "the perceptual table cannot serve the relative intent");
+    let [red, green, blue] = original.to_srgb(&[0.5; 3], Intent::RelativeColorimetric).unwrap();
+    assert!(red.max(green).max(blue) < 0.1, "the perceptual table shows a gray as black: {red}, {green}, {blue}");
     let (rebuilt, px) = read(&rgb(&icc_resource(&icc)));
     assert_eq!(px, plain, "the encoded samples");
     let got = shown(&rebuilt.expect("a profile rebuilt from the colorants"), px);

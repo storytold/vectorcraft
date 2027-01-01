@@ -475,6 +475,26 @@ fn a_resampled_or_drawn_crop_keeps_the_hidden_pixels_hidden() {
     }
 }
 
+/// The image that Crop Image resamples or draws declares the resolution it is made at, and so do the
+/// masked pixels cut with it.
+#[test]
+fn a_resampled_or_drawn_crop_declares_its_resolution() {
+    for (params, ppi) in [
+        (json!({"rect": [0, 0, 6, 6], "ppi": 36}), 36.0),
+        (json!({"rect": [0.5, 0.5, 4, 4], "ppi": 36}), 36.0),
+        // At the density of the image's own pixels.
+        (json!({"rect": [0.5, 0.5, 5, 5]}), 72.0),
+    ] {
+        let (mut s, id) = masked_then_recolored(on_color([0, 255, 0]).into_rgba8(), &hide_green(), &[json!({"#c80000": "#00ff00"})]);
+        s.execute("object.cropImage", &params).unwrap();
+        let d = doc(&s);
+        let (own, shown) = (image_of(d, id).key, mask_of(d, id).unwrap().key);
+        assert_ne!(own, shown, "{params}: the mask hides a part of the crop");
+        let declared = [own, shown].map(|key| vectorcraft_doc::ppi::resolution(&d.images[&key].bytes));
+        assert_eq!(declared, [Some((ppi, ppi)); 2], "{params}");
+    }
+}
+
 /// Crop Image's trim cuts the image's own clear pixels away, and the masked pixels to the same box.
 #[test]
 fn trimming_keeps_the_hidden_pixels_hidden() {
@@ -850,15 +870,21 @@ fn new_pixels_with_a_profile_take_the_key_color_in_its_numbers() {
 
 /// New pixels whose profile has no conversion from sRGB take the key color as the numbers that show
 /// nearest to it, so the mask still hides the background it was given. White stays white in a
-/// profile that shows the lightness of its red alone, where many numbers show as white.
+/// profile that shows the lightness of its red alone, where many numbers show as white. A profile
+/// with a perceptual table alone converts with it. In sRGB pixels that replace those, the key color
+/// is the one the mask was given.
 #[test]
 fn a_profile_nothing_converts_into_takes_the_numbers_nearest_to_the_key_color() {
-    use crate::cmd::fileio::tests_psdread::{one_way_color_profile, one_way_rgb_profile};
-    use vectorcraft_color::cms::Intent;
-    for (icc, own, moves) in [(one_way_color_profile(), [20u8, 200, 60], true), (one_way_rgb_profile(), [255; 3], false)] {
+    use crate::cmd::fileio::tests_psdread::{one_way_color_profile, one_way_rgb_profile, perceptual_only};
+    use vectorcraft_color::cms::Intent::{Perceptual, RelativeColorimetric};
+    for (icc, intent, own, moves) in [
+        (one_way_color_profile(), RelativeColorimetric, [20u8, 200, 60], true),
+        (perceptual_only(one_way_color_profile()), Perceptual, [20, 200, 60], true),
+        (one_way_rgb_profile(), RelativeColorimetric, [255; 3], false),
+    ] {
         let profile = vectorcraft_doc::source_icc::source_profile(Some(&icc), true).unwrap();
-        assert!(profile.from_srgb([0.5; 3], Intent::RelativeColorimetric).is_none(), "the fixture has no inverse");
-        let shown = profile.to_srgb(&own.map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+        assert!(profile.from_srgb([0.5; 3], intent).is_none(), "the fixture has no inverse");
+        let shown = profile.to_srgb(&own.map(|v| f32::from(v) / 255.0), intent).unwrap();
         let shown = shown.map(|v| (v * 255.0).round() as u8);
         assert_eq!(shown[0].abs_diff(own[0]) > 40, moves, "the numbers differ by far more than the mask's tolerance: {shown:?}");
         let (mut s, id) = open(&png(on_color(shown)));
@@ -867,20 +893,22 @@ fn a_profile_nothing_converts_into_takes_the_numbers_nearest_to_the_key_color() 
         let mut img = craft_image_codecs::decode(&png(on_color(own))).unwrap();
         img.icc = Some(icc);
         let tagged = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-        let blob = ImageBlob::png(tagged);
-        s.edit("Swap", |d, _| {
-            let key = blob.content_key();
-            d.images.insert(key.clone(), blob);
-            if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
-                im.key = key;
-            }
-            Ok(())
-        })
-        .unwrap();
-        let colors = mask_of(doc(&s), id).unwrap().colors;
-        assert_eq!(colors.len(), 1);
-        assert!(colors[0].iter().zip(own).all(|(c, v)| c.abs_diff(v) <= 3), "{colors:?}, not {own:?}");
-        assert_eq!((drawn(doc(&s), id, 1, 1)[3], drawn(doc(&s), id, 4, 4)[3]), (0, 255), "{own:?}");
+        for (what, pixels, want, most) in [("tagged", tagged, own, 3), ("sRGB", png(on_color(shown)), shown, 2)] {
+            let blob = ImageBlob::png(pixels);
+            s.edit("Swap", |d, _| {
+                let key = blob.content_key();
+                d.images.insert(key.clone(), blob);
+                if let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind {
+                    im.key = key;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let colors = mask_of(doc(&s), id).unwrap().colors;
+            assert_eq!(colors.len(), 1, "{what}");
+            assert!(colors[0].iter().zip(want).all(|(c, v)| c.abs_diff(v) <= most), "{what}: {colors:?}, not {want:?}");
+            assert_eq!((drawn(doc(&s), id, 1, 1)[3], drawn(doc(&s), id, 4, 4)[3]), (0, 255), "{what}: {own:?}");
+        }
     }
 }
 
