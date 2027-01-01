@@ -206,7 +206,7 @@ fn cid_tables_ignore_fonts_that_are_not_cid_keyed_cff() {
         cff.extend_from_slice(&junk);
         let _ = crate::import::CidText::of(&cff);
     }
-    let sans = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let sans = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
     assert!(crate::import::CidText::of(&sans).is_none(), "a TrueType font has no CID charset");
 }
 
@@ -363,6 +363,45 @@ fn text_in_a_missing_font_stays_live_type() {
     }
 }
 
+/// Type in a font the file only names, whose family is installed without that style, shows in
+/// another style of the family, and a warning names the style. The style installed gives none.
+#[test]
+fn text_in_a_style_its_family_lacks_is_named_in_a_warning() {
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Pdfgap Sans", "Regular", "1.0", "PdfgapSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let named = format!("{}: Pdfgap Sans Bold", vectorcraft_text::MISSING_STYLES_NOTE);
+    for (name, want) in [("PdfgapSans-Bold", vec![named]), ("PdfgapSans-Regular", vec![])] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj", font.as_bytes(), "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let t = texts(&r.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<String>(), "Hamburg", "{name}");
+        assert_eq!(t[0].first_style().font_family, "Pdfgap Sans", "{name}");
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        assert_eq!(notes, want.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+/// Type in an installed font without a glyph for one of its characters is named in one warning,
+/// however many objects are set in it. The same type in a font that has them all gives none (#13858).
+#[test]
+fn text_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    for (family, name, characters) in [("Pdffew Sans", "PdffewSans-Regular", "Hambur"), ("Pdffull Sans", "PdffullSans-Regular", "Hamburg")] {
+        let font = vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        // 20 pt lines 100 pt apart: up to 40 pt (two ems) apart they become one type object.
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj 0 -100 Td (Hamburg) Tj", font.as_bytes(), "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let t = texts(&r.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["Hamburg", "Hamburg"], "{name}");
+        assert_eq!(t[0].first_style().font_family, family);
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        let want = (family == "Pdffew Sans").then(|| format!("{}: Pdffew Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE));
+        assert_eq!(notes, want.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
@@ -450,12 +489,11 @@ fn ink_width_of(_font: &Font, size: f32, text: &str) -> f32 {
 #[test]
 fn hebrew_comes_back_in_logical_order() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: hebrew_comes_back_in_logical_order; no font covers Hebrew");
         return;
     };
-    for text in ["שלום עולם", "שלום 123", "Hello שלום"] {
+    for text in ["שלום עולם", "שלום 123", "Hello שלום", "(שלום)", "שלום (123)", "א)"] {
         let style = vectorcraft_doc::CharStyle { font_family: face.family.clone(), size: 24.0, ..Default::default() };
         let mut d = Document::new(300.0, 200.0);
         let l = d.layers[0].id;
@@ -509,7 +547,8 @@ fn arabic_ligatures_keep_their_letters_in_order() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('\u{0644}') && f.covers('\u{0627}') && ligates(f))
     else {
-        return; // No such font on this host.
+        eprintln!("SKIPPED: arabic_ligatures_keep_their_letters_in_order; no font draws lam-alef as one glyph");
+        return;
     };
     for text in ["لا", "بلال", "السلام عليكم", "لا إله إلا الله"] {
         assert_eq!(imported_texts(&face, text), [text], "in {}", face.family);

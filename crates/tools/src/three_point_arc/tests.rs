@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
 use craft_geom::Rect;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
 
 fn ev(kind: PointerKind, (x, y): (f64, f64), mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -54,6 +54,81 @@ fn too_large(o: &[Overlay]) -> bool {
     o.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == TOO_LARGE))
 }
 
+#[test]
+fn only_the_arc_ends_name_their_snap_targets() {
+    let (d, id) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut t = ThreePointArcTool::default();
+    let mods = Mods::default();
+    for at in [(100.0, 100.0), (200.0, 100.0)] {
+        hover(&mut t, &cx, at, mods);
+        assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), Some(id), "{at:?}");
+        assert!(click(&mut t, &cx, at).is_empty());
+    }
+    let third = (200.0, 200.0);
+    hover(&mut t, &cx, third, mods);
+    assert_eq!(t.snap.hover_object(&cx, third.into()).map(|h| h.id), Some(id));
+    assert!(t.hover_object(&cx, third.into(), mods).is_none());
+}
+
+/// With `join` on, the open path whose end takes the arc's point is outlined also where the pointer
+/// snaps to nothing, and nothing is where the second point would land on the first.
+#[test]
+fn a_joined_path_is_outlined_without_a_snapped_object() {
+    let (mut d, id) = doc_with_rect();
+    let line = craft_geom::shapes::line(Point::new(100.0, 100.0), Point::new(200.0, 100.0));
+    *d.node_mut(id).unwrap().path_data_mut().unwrap() = line;
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snapping_tolerance: 1.0, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let by_end = (203.0, 103.0);
+    let named = |t: &mut ThreePointArcTool, at: (f64, f64)| {
+        hover(t, &cx, at, mods);
+        t.hover_object(&cx, at.into(), mods).map(|h| h.id)
+    };
+    let mut t = ThreePointArcTool::default();
+    assert_eq!(named(&mut t, by_end), None, "join off");
+    t.join = true;
+    assert_eq!(named(&mut t, by_end), Some(id));
+    t.pointer(&cx, &ev(PointerKind::Down, by_end, mods));
+    assert!(t.hover_object(&cx, by_end.into(), mods).is_none(), "during the press");
+    t.pointer(&cx, &ev(PointerKind::Up, by_end, mods));
+    assert_eq!(t.start, Some(Point::new(200.0, 100.0)));
+    assert_eq!(named(&mut t, (200.0, 100.0)), None, "the first point again");
+    assert_eq!(named(&mut t, (97.0, 103.0)), Some(id), "the other end");
+}
+
+/// An end that the arc cannot join, on a clipping path, hides no object: the second point beside it stays
+/// where it snaps, on another path.
+#[test]
+fn an_end_the_arc_cannot_join_hides_no_snapped_object() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let node = |d: &mut vectorcraft_doc::Document, a: (f64, f64), b: (f64, f64)| {
+        let path = craft_geom::shapes::line(a.into(), b.into());
+        vectorcraft_doc::Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art())
+    };
+    let first = node(&mut d, (100.0, 300.0), (100.0, 100.0));
+    let mask = node(&mut d, (102.0, 100.0), (300.0, 100.0));
+    let across = node(&mut d, (104.0, 60.0), (104.0, 200.0));
+    let across_id = across.id;
+    let group = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask.into()], clip: true });
+    let layer = d.layers[0].id;
+    for n in [first, group, across] {
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snapping_tolerance: 1.0, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let mut t = ThreePointArcTool { join: true, ..ThreePointArcTool::default() };
+    click(&mut t, &cx, (100.0, 100.0));
+    let at = (104.5, 97.0);
+    hover(&mut t, &cx, at, mods);
+    let found = open_end(&cx, t.snap.landed(&cx, at.into()).unwrap()).unwrap();
+    assert!(!t.can_join_end(&cx, found), "{found:?}");
+    assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), Some(across_id));
+}
+
 /// A drag places the two ends; a click on a third point then draws the arc through it. Until
 /// then, nothing is drawn.
 #[test]
@@ -86,12 +161,32 @@ fn three_clicks_draw_the_arc_and_the_tool_shows_it_on_the_way() {
     let b = preview(&o).expect("the arc");
     assert!((b.x0 - 300.0).abs() < 0.1 && (b.x1 - 380.0).abs() < 0.1 && (b.y0 - 260.0).abs() < 0.1 && (b.y1 - 300.0).abs() < 1e-9, "{b:?}");
     let radius = format!("R: {}", cx.len(40.0));
-    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == radius)), "{o:?}");
+    // Below and right of the pointer, clear of the mark beside its crosshair.
+    let clear = |p: &Point| p.x > 340.0 && p.y > 260.0;
+    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { p, text } if *text == radius && clear(p))), "{o:?}");
     // The center cross at (340, 300).
     assert!(o.iter().any(|o| matches!(o, Overlay::Line { a, b, dashed: false, .. } if a.midpoint(*b).distance(Point::new(340.0, 300.0)) < 1e-9)));
     let quiet = ToolContext { measurement_labels: false, ..cx };
     assert!(!t.overlays(&quiet).iter().any(|o| matches!(o, Overlay::Measure { .. })));
     assert_eq!(click(&mut t, &cx, (340.0, 260.0)), through((300.0, 300.0), (380.0, 300.0), (340.0, 260.0)));
+}
+
+/// A third point that snaps to a gridline crossing up and left of the pointer shapes the arc, while
+/// the radius stays right of and below the pointer, where the crosshair is.
+#[test]
+fn the_radius_stays_by_the_pointer_when_the_third_point_snaps_away() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, measurement_labels: true, snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+    let mut t = ThreePointArcTool::default();
+    assert!(click(&mut t, &cx, (100.0, 300.0)).is_empty());
+    assert!(click(&mut t, &cx, (300.0, 300.0)).is_empty());
+    hover(&mut t, &cx, (226.0, 226.0), Mods::default());
+    let o = t.overlays(&cx);
+    let label = o.iter().find_map(|o| if let Overlay::Measure { p, text } = o { Some((*p, text.clone())) } else { None });
+    // The half circle through (200, 200).
+    assert_eq!(label, Some((past_mark(&cx, Point::new(226.0, 226.0)), format!("R: {}", cx.len(100.0)))));
 }
 
 /// A third point on the line through the ends, an arc reaching past the canvas, or a third point
@@ -485,6 +580,116 @@ fn in_direction_mode_the_third_point_snaps_to_carry_the_path_on() {
     let alt = Mods { alt: true, ..Mods::default() };
     let acts = click_with(&mut t, &cx, (40.0, 98.0), alt);
     assert_eq!((params_of(&acts)["toward"].clone(), params_of(&acts)["at"].clone()), (json!([40.0, 100.0]), json!("end")));
+}
+
+/// With `join` on, the pointer over an open path end shows whether the arc continues that path, closes it or
+/// joins another one to it. A clipping path is not joined on to the path the arc starts on. With `join` off
+/// the tool keeps its own cursor.
+#[test]
+fn the_pointer_shows_what_an_end_on_a_path_does() {
+    for (join, clipping, want) in [
+        (true, false, [Cursor::PenContinue, Cursor::PenClose, Cursor::PenJoin]),
+        (true, true, [Cursor::PenContinue, Cursor::PenClose, Cursor::ThreePointArc]),
+        (false, false, [Cursor::ThreePointArc; 3]),
+    ] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        for (from, to, clips) in [((100.0, 100.0), (200.0, 100.0), false), ((300.0, 100.0), (300.0, 200.0), clipping)] {
+            let id = d.alloc_id();
+            let line = craft_geom::shapes::line(from.into(), to.into());
+            let mut line = vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art());
+            line.set_clipping_path(clips);
+            let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![line.into()]);
+            group.set_clips(clips);
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        }
+        let (s, p) = (Selection::default(), paint());
+        let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        let mut t = ThreePointArcTool::default();
+        t.set_option("join", &json!(join));
+        let mut shown = vec![];
+        for (i, at) in [(200.0, 100.0), (100.0, 100.0), (300.0, 100.0)].into_iter().enumerate() {
+            hover(&mut t, &cx, at, Mods::default());
+            shown.push(t.cursor(&cx, at.into(), Mods::default()));
+            if i == 0 {
+                click(&mut t, &cx, at);
+            }
+        }
+        assert_eq!(shown, want, "join: {join}, clipping: {clipping}");
+    }
+}
+
+/// `join` turned on after the first end was placed beside a path's end leaves the arc's start off that path:
+/// over the path's other end the pointer shows that the arc joins it, not that it closes it.
+#[test]
+fn a_start_beside_an_end_does_not_close_the_path() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let line = craft_geom::shapes::line((100.0, 100.0).into(), (200.0, 100.0).into());
+    let line = vectorcraft_doc::Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::default_art());
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for (start, want) in [((198.5, 100.5), Cursor::PenJoin), ((200.0, 100.0), Cursor::PenClose), ((199.9999996, 100.0), Cursor::PenClose)] {
+        let mut t = ThreePointArcTool::default();
+        click(&mut t, &cx, start);
+        t.set_option("join", &json!(true));
+        hover(&mut t, &cx, (100.0, 100.0), Mods::default());
+        assert_eq!(t.cursor(&cx, (100.0, 100.0).into(), Mods::default()), want, "from {start:?}");
+    }
+}
+
+/// The end of a path in a blend key that is drawn turned is not taken, also where it is drawn in place.
+#[test]
+fn an_end_in_a_turned_key_is_passed_over() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let look = vectorcraft_doc::Appearance::default_art;
+    let square = craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0));
+    let square = vectorcraft_doc::Node::path(d.alloc_id(), square, look());
+    let line = craft_geom::shapes::line((100.0, 100.0).into(), (130.0, 100.0).into());
+    let line = vectorcraft_doc::Node::path(d.alloc_id(), line, look());
+    let key = vectorcraft_doc::Node::group(d.alloc_id(), vec![square.into(), line.into()]);
+    add_turned_blend_key(&mut d, key);
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = ThreePointArcTool::default();
+    t.set_option("join", &json!(true));
+    hover(&mut t, &cx, (100.0, 100.0), Mods::default());
+    assert_eq!(t.cursor(&cx, (100.0, 100.0).into(), Mods::default()), Cursor::ThreePointArc);
+}
+
+/// An arc's second end can join within a clipping compound path but cannot take a member out of it.
+#[test]
+fn the_second_end_and_cursor_respect_clipping_compound_paths() {
+    use vectorcraft_doc::Node;
+
+    for same_compound in [false, true] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let start = Node::path(d.alloc_id(), craft_geom::shapes::line((100.0, 100.0).into(), (200.0, 100.0).into()), Default::default());
+        let end = Node::path(d.alloc_id(), craft_geom::shapes::line((300.0, 100.0).into(), (300.0, 200.0).into()), Default::default());
+        let layer = d.layers[0].id;
+        let mut children = vec![end.into()];
+        if same_compound {
+            children.push(start.into());
+        } else {
+            d.insert(Some(layer), 0, start).unwrap();
+        }
+        let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: Default::default() });
+        mask.set_clipping_path(true);
+        let mut group = Node::group(d.alloc_id(), vec![mask.into()]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+
+        let (s, p) = (Selection::default(), paint());
+        let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let mut t = ThreePointArcTool::default();
+        t.set_option("join", &json!(true));
+        click(&mut t, &cx, (200.0, 100.0));
+        let near = (301.5, 101.0);
+        hover(&mut t, &cx, near, Mods::default());
+        let cursor = t.cursor(&cx, near.into(), Mods::default());
+        click(&mut t, &cx, near);
+        let (want, at) = if same_compound { (Cursor::PenJoin, (300.0, 100.0)) } else { (Cursor::ThreePointArc, near) };
+        assert_eq!((cursor, t.end), (want, Some(at.into())), "same compound: {same_compound}");
+    }
 }
 
 /// The catalog lists the tool in the Line Segment tool's group, after the Arc tool, with no

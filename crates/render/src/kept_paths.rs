@@ -12,6 +12,7 @@ use std::sync::Arc;
 use craft_geom::bez::has_length;
 use craft_geom::path::segment_bounds;
 use craft_geom::{Anchor, BezPath, PathData, PathEl, PathSeg, Point, Rect, SubPath};
+use vectorcraft_doc::stroke_geometry::{ends_closed, is_closed};
 use vectorcraft_doc::{LineJoin, Node, NodeKind, StrokeLayer};
 
 /// Paths and compound paths with at least this many anchors are kept ([`KeptPath`]).
@@ -33,6 +34,10 @@ pub(crate) type RunBoxes = (Vec<Option<Rect>>, Vec<Option<Rect>>);
 /// runs ([`KeptPath::layout`]).
 #[cfg(test)]
 pub(crate) type Layout = ((usize, usize, usize, bool), Vec<usize>);
+
+/// A stroke whose miter tips are kept, and whether the path it is drawn along ends closed, which
+/// decides how an aligned stroke is drawn along every subpath ([`StrokeLayer::miter_tip`]).
+type Tipped<'a> = (&'a StrokeLayer, bool);
 
 /// A subpath of a kept path.
 struct Sub {
@@ -140,7 +145,7 @@ fn whole_runs(segs: usize) -> Vec<usize> {
 
 /// The paths `ps` written over the `len` elements at `at` in `els`, and their subpaths measured
 /// whole with the tips of `st`. `at` moves past them.
-fn made_again(ps: &[&PathData], len: usize, els: &mut Vec<PathEl>, at: &mut usize, st: Option<&StrokeLayer>) -> Vec<Vec<Sub>> {
+fn made_again(ps: &[&PathData], len: usize, els: &mut Vec<PathEl>, at: &mut usize, st: Option<Tipped>) -> Vec<Vec<Sub>> {
     let mut bp = BezPath::new();
     ps.iter().flat_map(|p| &p.subpaths).for_each(|sp| sp.to_bezpath_into(&mut bp));
     let to = (*at + len).min(els.len());
@@ -155,7 +160,7 @@ fn made_again(ps: &[&PathData], len: usize, els: &mut Vec<PathEl>, at: &mut usiz
 
 impl Sub {
     /// Subpath `sp`, its MoveTo at `start` in `els`, measured whole, with the tips of `st`.
-    fn measured(sp: &SubPath, start: usize, els: &[PathEl], st: Option<&StrokeLayer>) -> Self {
+    fn measured(sp: &SubPath, start: usize, els: &[PathEl], st: Option<Tipped>) -> Self {
         let segs = sp.segment_count();
         let ends = whole_runs(segs);
         let mut sub = Sub { start, segs, anchors: sp.anchors.len(), closed: sp.closed, ends, boxes: vec![], controls: vec![], tips: vec![] };
@@ -220,11 +225,12 @@ impl Sub {
         }
     }
 
-    /// The segment with length that follows segment `i` (round to the start when closed), or
-    /// `None` when there is none other than `i`.
+    /// The segment with length that follows segment `i`, or `None` when there is none. A closed
+    /// subpath goes on round its start up to `i` itself, which follows itself when no other segment
+    /// has length.
     fn next_drawn(&self, els: &[PathEl], i: usize) -> Option<PathSeg> {
         let after = i + 1..self.segs;
-        let round = if self.closed { 0..i } else { 0..0 };
+        let round = if self.closed { 0..i + 1 } else { 0..0 };
         after.chain(round).filter_map(|j| self.seg(els, j)).find(has_length)
     }
 
@@ -247,12 +253,13 @@ impl Sub {
 
     /// The box of the miter tips of `st` at the joints whose first segment is in run `r`
     /// ([`StrokeLayer::miter_tip`]).
-    fn run_tips(&self, els: &[PathEl], r: usize, st: &StrokeLayer) -> Option<Rect> {
+    fn run_tips(&self, els: &[PathEl], r: usize, (st, ends_closed): Tipped) -> Option<Rect> {
+        let closed = if st.brush.is_some() { self.closed } else { ends_closed };
         let mut out: Option<Rect> = None;
         for i in self.range(r) {
             let Some(a) = self.seg(els, i).filter(has_length) else { continue };
             let Some(b) = self.next_drawn(els, i) else { continue };
-            if let Some(tip) = st.miter_tip(self.closed, &a, &b) {
+            if let Some(tip) = st.miter_tip(closed, &a, &b) {
                 out = Some(out.map_or(Rect::from_points(tip, tip), |o| o.union_pt(tip)));
             }
         }
@@ -261,7 +268,7 @@ impl Sub {
 
     /// Bring the subpath, its MoveTo now at `at` in `els`, up to date from `was` to `now`, with the
     /// tips of `st`.
-    fn update(&mut self, was: &SubPath, now: &SubPath, at: usize, els: &mut Vec<PathEl>, st: Option<&StrokeLayer>) {
+    fn update(&mut self, was: &SubPath, now: &SubPath, at: usize, els: &mut Vec<PathEl>, st: Option<Tipped>) {
         self.start = at;
         if was.anchors.len() == now.anchors.len() && was.closed == now.closed {
             self.moved(was, now, els, st);
@@ -277,7 +284,7 @@ impl Sub {
 
     /// Write the elements of `now` over the `span` elements at `at` in `els` that the subpath holds,
     /// and measure it whole with the tips of `st`.
-    fn remade(&mut self, now: &SubPath, at: usize, span: usize, els: &mut Vec<PathEl>, st: Option<&StrokeLayer>) {
+    fn remade(&mut self, now: &SubPath, at: usize, span: usize, els: &mut Vec<PathEl>, st: Option<Tipped>) {
         let to = at.saturating_add(span).min(els.len());
         let len = if now.anchors.is_empty() { 0 } else { 1 + now.segment_count() + usize::from(now.closed) };
         els.splice(at.min(to)..to, (0..len).map(|o| element_at(now, o)));
@@ -288,7 +295,7 @@ impl Sub {
     /// the segments that start or end at an anchor that moved are made again, with the boxes of
     /// their runs and the tips of those runs and of the runs of the segments with length before
     /// them.
-    fn moved(&mut self, was: &SubPath, now: &SubPath, els: &mut [PathEl], st: Option<&StrokeLayer>) {
+    fn moved(&mut self, was: &SubPath, now: &SubPath, els: &mut [PathEl], st: Option<Tipped>) {
         let (mut first, mut segs) = (false, vec![]);
         for (k, a, b) in was.anchors.pairs_not_shared(&now.anchors) {
             if same(a, b) {
@@ -352,7 +359,7 @@ impl Sub {
     /// segments with length before them. `span` is the count of elements the subpath holds in
     /// `els`, kept up to date as they are written. `None` when the segments and runs kept do not
     /// fit `was`: the caller then makes the subpath again from those `span` elements.
-    fn spliced(&mut self, was: &SubPath, now: &SubPath, els: &mut Vec<PathEl>, st: Option<&StrokeLayer>, span: &mut usize) -> Option<()> {
+    fn spliced(&mut self, was: &SubPath, now: &SubPath, els: &mut Vec<PathEl>, st: Option<Tipped>, span: &mut usize) -> Option<()> {
         let (n0, n1) = (was.anchors.len(), now.anchors.len());
         let least = n0.min(n1);
         // On a subpath open before and after, the handle before the first anchor and the one after
@@ -411,9 +418,7 @@ impl Sub {
         }
         let Some(st) = st else { return Some(()) };
         let mut runs: Vec<usize> = stale.iter().enumerate().filter(|(_, s)| **s).map(|(r, _)| r).collect();
-        // Closed or opened: the tips of every joint change when the stroke reaches farther from one
-        // than from the other.
-        let mut whole = c0 != c1 && st.side_reach(c0).to_bits() != st.side_reach(c1).to_bits();
+        let mut whole = c0 != c1 && st.0.brush.is_some() && st.0.side_reach(c0).to_bits() != st.0.side_reach(c1).to_bits();
         for i in [lo].into_iter().chain(tail.map(|(.., last)| last)) {
             match self.prev_drawn(els, i) {
                 Ok(Some(j)) => runs.push(self.run_of(j)),
@@ -463,7 +468,7 @@ impl Sub {
     }
 
     /// Measure again the tips of `st` in `runs`, or in every run when `whole`.
-    fn measure_tips(&mut self, els: &[PathEl], mut runs: Vec<usize>, whole: bool, st: &StrokeLayer) {
+    fn measure_tips(&mut self, els: &[PathEl], mut runs: Vec<usize>, whole: bool, st: Tipped) {
         if whole {
             runs = (0..self.runs()).collect();
         }
@@ -478,10 +483,9 @@ impl Sub {
     }
 }
 
-/// What [`KeptPath::tips`] measures `st`'s tips by: its reach from an open and a closed path and
-/// its miter limit.
-fn tips_key(st: &StrokeLayer) -> [u64; 3] {
-    [st.side_reach(false).to_bits(), st.side_reach(true).to_bits(), st.miter_limit.to_bits()]
+/// The stroke reaches, miter limit, and brush presence that determine the cached miter tips.
+fn tips_key(st: &StrokeLayer) -> (u64, u64, u64, bool) {
+    (st.side_reach(false).to_bits(), st.side_reach(true).to_bits(), st.miter_limit.to_bits(), st.brush.is_some())
 }
 
 /// Whether the subpaths of `was` and `now` differ: in number, in anchors or in being closed.
@@ -568,8 +572,9 @@ impl KeptPath {
         if was.len() == now.len() && was.iter().zip(&now).all(|(w, p)| !differs(w, p)) {
             return true;
         }
-        let st = self.tips_of.clone();
-        let st = st.as_ref();
+        let tips_of = self.tips_of.clone();
+        let (ended, ends) = (is_closed(&self.path), ends_closed(now.iter().copied()));
+        let st = tips_of.as_ref().map(|st| (st, ends));
         let path = Arc::make_mut(&mut self.path);
         let mut els = std::mem::take(path).into_elements();
         let mut old_parts: Vec<Option<Vec<Sub>>> = std::mem::take(&mut self.parts).into_iter().map(Some).collect();
@@ -603,6 +608,12 @@ impl KeptPath {
             // Members were removed from the end.
             let gone: usize = old_parts[head..].iter_mut().flat_map(|s| s.take().into_iter().flatten()).map(|s| s.len()).sum();
             parts.extend(made_again(&[], gone, &mut els, &mut at, st));
+        }
+        // Where the last subpath was closed or opened, an aligned stroke is drawn another way along
+        // every subpath, so the tips of all joints are measured again. A brush goes by each subpath.
+        let redrawn = |st: &StrokeLayer| st.brush.is_none() && st.side_reach(ended).to_bits() != st.side_reach(ends).to_bits();
+        if let Some(st) = st.filter(|(st, _)| redrawn(st)) {
+            parts.iter_mut().flatten().for_each(|sub| sub.measure_tips(&els, vec![], true, st));
         }
         let made = at == els.len();
         *path = BezPath::from_vec(els);
@@ -643,9 +654,9 @@ impl KeptPath {
             return None;
         }
         if self.tips_of.as_ref().is_none_or(|t| t.join != LineJoin::Miter || tips_key(t) != tips_key(st)) {
-            let els = self.path.elements();
+            let (els, tipped) = (self.path.elements(), (st, is_closed(&self.path)));
             for sub in self.parts.iter_mut().flatten() {
-                sub.tips = (0..sub.runs()).map(|r| sub.run_tips(els, r, st)).collect();
+                sub.tips = (0..sub.runs()).map(|r| sub.run_tips(els, r, tipped)).collect();
             }
             self.tips_of = Some(st.clone());
         }
@@ -664,11 +675,11 @@ impl KeptPath {
     /// over the same runs, and the stroke the tips were measured for.
     #[cfg(test)]
     pub(crate) fn runs(&self) -> (Vec<RunBoxes>, Vec<RunBoxes>, Option<StrokeLayer>) {
-        let els = self.path.elements();
+        let (els, ends) = (self.path.elements(), is_closed(&self.path));
         let kept = self.parts.iter().flatten().map(|s| (s.boxes.clone(), s.tips.clone())).collect();
         let again = self.parts.iter().flatten().map(|s| {
             let boxes = (0..s.runs()).map(|r| s.run_box(els, r)).collect();
-            let tips = self.tips_of.as_ref().map_or(vec![], |st| (0..s.runs()).map(|r| s.run_tips(els, r, st)).collect());
+            let tips = self.tips_of.as_ref().map_or(vec![], |st| (0..s.runs()).map(|r| s.run_tips(els, r, (st, ends))).collect());
             (boxes, tips)
         });
         (kept, again.collect(), self.tips_of.clone())

@@ -20,7 +20,7 @@ use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, OrientedBox};
 use vectorcraft_tools::corners::CornerWidgetGeometry;
-use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
+use vectorcraft_tools::{blendwidget, mockupwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -66,7 +66,8 @@ fn shape_tool_idle(app: &VectorcraftApp, tool: &str) -> bool {
 /// Show Bounding Box While Moving and Drawing on, a move draws it where the drag has moved the selection and a
 /// shape tool draws it around the shape being drawn. With Real-time Drawing off the document stays at the
 /// drag's snapshot, so a resize or a shape being drawn measures the box from the pending preview; a shape being
-/// drawn shows no box until a preview has made it. `tool` is the tool whose marks the canvas shows
+/// drawn shows no box until a preview has made it. With the Control bar's Transform Each switch on, the
+/// Selection tool's box is the key object's, except while a move carries the selection. `tool` is the tool whose marks the canvas shows
 /// ([`super::shown_tool`]): while Cmd is held, the selection tool a press borrows, so the box shows only when that
 /// is the Selection tool, whose handles take the press.
 // PLAN: the sheet's `(app, st)` cannot work: `selection_box` and `deferred_transform_box` need `&mut app`, so the
@@ -85,6 +86,8 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
         return None;
     }
     let deferred = if resizing || drawing_boxed { app.session.deferred_transform_box() } else { None };
+    // The box the Selection tool's handles are on ([`vectorcraft_tools::select::transform_selection_box`]).
+    let key_box = if tool == "selection" && app.session.prefs.transform_key_object_each { app.key_object_box() } else { None };
     let st = app.session.active()?;
     let selected_whole = !st.selection.is_empty() && st.selection.anchors.is_empty();
     let first = st.selection.objects.first().map(|id| st.doc.layer_color(*id));
@@ -94,6 +97,8 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
         return None;
     } else if let Some(b) = move_box {
         (b, first)
+    } else if let Some((key, obox)) = key_box {
+        (obox, Some(st.doc.layer_color(key)))
     } else {
         (app.selection_box()?, first)
     };
@@ -120,11 +125,11 @@ fn corner_target(doc: &Document, id: NodeId, mut geometry: impl Iterator<Item = 
 }
 
 /// The tool's Live Corners widgets `tool` shows at `zoom`: Selection and the shape tools on a live rectangle or polygon
-/// while Show Shape Widgets is on, Direct Selection on any path, within the Hide Corner Widget angle. `tool` is the
-/// tool whose widgets the canvas shows ([`super::shown_tool`]).
+/// while Show Shape Widgets is on, Direct Selection and Shared Points on any path, within the Hide Corner Widget angle.
+/// `tool` is the tool whose widgets the canvas shows ([`super::shown_tool`]).
 fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcraft_tools::corners::CornerWidgets> {
-    let direct = tool == "directSelection";
-    if !(matches!(tool, "selection" | "directSelection") || shape_tool_idle(app, tool)) {
+    let direct = matches!(tool, "directSelection" | vectorcraft_tools::shared::ID);
+    if !(tool == "selection" || direct || shape_tool_idle(app, tool)) {
         return None;
     }
     let st = app.session.active()?;
@@ -351,6 +356,14 @@ impl ShapeWidgets {
             for w in blendwidget::BlendWidget::of(&st.doc, &st.selection, zoom, up) {
                 let filling = if w.control == blendwidget::BlendControl::Easing { Filling::Layer } else { Filling::Hollow };
                 marks.push(Mark::new(Form::Disc, filling, w.at, blendwidget::RADIUS_PX, layer(w.id)).joined(w.on));
+            }
+        }
+        if tool == "selection"
+            && let Some(w) = mockupwidget::MockupWidget::of(&st.doc, &st.selection)
+        {
+            for (handle, at) in w.handles.iter().rev() {
+                let form = if *handle == mockupwidget::MockupHandle::Artwork { Form::Diamond } else { Form::Square };
+                marks.push(Mark::new(form, Filling::Hollow, *at, mockupwidget::RADIUS_PX, layer(w.id)));
             }
         }
         if matches!(tool, "selection" | "objectsOnPath") {

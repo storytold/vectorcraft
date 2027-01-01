@@ -4,7 +4,9 @@
 //! a click on a circle or arc gives its radius. With Alt (Option on macOS) held, a Linear click or
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::guides::SnappedObject;
+use crate::select::{hover_inputs, past_mark};
+use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use craft_geom::{BezPath, CubicBez, PathSeg, Point, Rect, Vec2, path::measured_arclen};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -96,6 +98,10 @@ pub struct DimensionTool {
     snap: crate::guides::DrawSnap,
     /// Where the next Linear pick lands, as last worked out for the pointer (for the overlays).
     snapped: Option<(Point, Option<PointRef>)>,
+    /// The object that the last Linear pick worked out landed on.
+    landed_on: SnappedObject,
+    /// Whether Use Preview Bounds was on for [`Self::landed_on`].
+    landed_with_preview: bool,
     /// Whether the last Linear pick worked out landed on the end of a line of a dimension already
     /// drawn, or on a corner of an object's preview bounds (shown as an anchor).
     on_end: bool,
@@ -310,11 +316,15 @@ fn anchor_under_where(cx: &ToolContext, p: Point, keep: impl Fn(NodeId) -> bool)
     best.map(|(_, at, r)| (at, r))
 }
 
+/// What [`PreviewBoxes`] were measured for: the document's revision, stroke trimming, and the fonts,
+/// plug-ins and placed files as they were ([`hover_inputs`]).
+type PreviewKey = ((u64, u64), u64, (u64, u64));
+
 /// The geometric bounds of the objects [`preview_snap`] looked at, and the preview bounds of
-/// those it measured, kept while the document and stroke trimming are unchanged.
+/// those it measured, kept while their [`PreviewKey`] is unchanged.
 #[derive(Default)]
 struct PreviewBoxes {
-    key: Option<((u64, u64), u64)>,
+    key: Option<PreviewKey>,
     geometric: HashMap<NodeId, Option<Rect>>,
     preview: HashMap<NodeId, Option<Rect>>,
     /// The editable path or type object holding each corner of a measured object's preview
@@ -570,7 +580,7 @@ fn preview_snap(cx: &ToolContext, p: Point, cache: &mut PreviewBoxes) -> Preview
     if !cx.preview_bounds {
         return PreviewSnap::default();
     }
-    let key = Some((cx.revision, vectorcraft_effects::stroke::trim_key()));
+    let key = Some((cx.revision, vectorcraft_effects::stroke::trim_key(), hover_inputs()));
     if cache.key != key {
         *cache = PreviewBoxes { key, ..Default::default() };
     }
@@ -956,6 +966,12 @@ fn own_link(cx: &ToolContext, p: Point, corner: Option<NodeId>) -> Option<FreePo
     }
 }
 
+/// Whether the object `id` is a dimension or part of one.
+fn in_dimension(doc: &vectorcraft_doc::Document, id: NodeId) -> bool {
+    let holders = doc.ancestry(id).unwrap_or_default();
+    holders.into_iter().any(|holder| doc.node(holder).is_some_and(|n| n.extras().dimension.is_some()))
+}
+
 impl DimensionTool {
     /// Where a Linear pick at `p` lands: with Use Preview Bounds on, on the nearest corner of an
     /// object's preview bounds within reach, where they differ from its anchors, unless another
@@ -972,7 +988,16 @@ impl DimensionTool {
     /// first point not on an anchor has no construction guides through it.
     /// A point the guides leave where the pointer is (right on a guide line) stays there, and with
     /// Snap to Pixel or Snap to Grid on a point stays where they place it.
+    /// [`Self::landed_on`] gets the object of the anchor, the bounds, the guide or the line that the
+    /// point lands on, and none for the art of a dimension ([`in_dimension`]).
     fn snap_linear(&mut self, cx: &ToolContext, p: Point) -> (Point, Option<PointRef>) {
+        let (at, reference, object) = self.linear_landing(cx, p);
+        self.landed_on = SnappedObject::new(cx, p, object);
+        self.landed_with_preview = cx.preview_bounds;
+        (at, reference)
+    }
+    /// [`Self::snap_linear`], with the object that the point lands on.
+    fn linear_landing(&mut self, cx: &ToolContext, p: Point) -> (Point, Option<PointRef>, Option<NodeId>) {
         self.follow_first(cx);
         let leave = self.points.last().map(|(first, anchor)| match anchor {
             Some(_) => crate::guides::Leave::segment(cx, *first, false),
@@ -989,35 +1014,40 @@ impl DimensionTool {
                 self.on_end = true;
                 self.corner = Some(corner.holder);
                 self.snap.label(corner.at, "anchor");
-                return (corner.at, None);
+                return (corner.at, None, Some(corner.holder));
             }
         }
         if let Some((point, reference)) = anchor {
             self.snap.label(point, "anchor");
-            return (point, Some(reference));
+            let object = reference.node;
+            return (point, Some(reference), Some(object));
         }
         let drawn = on_dimensions(cx, p);
         if let Some((q, true)) = drawn {
             self.on_end = true;
             self.snap.label(q, "anchor");
-            return (q, None);
+            return (q, None, None);
         }
+        let object = self.snap.hover_object(cx, p).map(|target| target.id).filter(|&id| !in_dimension(cx.doc, id));
         if guided.distance(p) > 1e-9 || !self.snap.guides().is_empty() || cx.snap_to_pixel || cx.snap_to_grid {
-            return (guided, None);
+            return (guided, None, object);
         }
         // Not on an anchor or a guide: snap to the closest point of the line (#2432), of the art
         // or of a dimension already drawn, or with Use Preview Bounds on of an edge of the preview
         // bounds, held against the path that holds the edge. The art and the lines win a tie.
-        let art = pick(cx, p).and_then(|e| nearest_on(cx, &e, p));
-        let line = drawn.map(|(q, _)| q);
-        let near = art.into_iter().chain(line).map(|q| (q, None)).chain(bounds.edge.map(|(q, holder)| (q, Some(holder))));
-        match near.min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p))) {
-            Some((q, holder)) => {
+        // Each with the path that holds an edge of the bounds, and the object the point lands on.
+        let art = pick(cx, p).and_then(|e| Some((nearest_on(cx, &e, p)?, None, Some(e.node))));
+        let line = drawn.map(|(q, _)| (q, None, None));
+        let edge = bounds.edge.map(|(q, holder)| (q, Some(holder), Some(holder)));
+        let near = art.into_iter().chain(line).chain(edge);
+        match near.min_by(|(a, ..), (b, ..)| a.distance(p).total_cmp(&b.distance(p))) {
+            Some((q, holder, object)) => {
                 self.corner = holder;
                 self.snap.label(q, "path");
-                (q, None)
+                (q, None, object)
             }
-            None => (p, None),
+            // With Anchor/Path Labels off, a point right on a locked path has no guide.
+            None => (p, None, object),
         }
     }
     /// Moves the first Linear point to where its link puts it in the document as it is now: on
@@ -1092,6 +1122,7 @@ impl DimensionTool {
             source,
             orientation: Orientation::Aligned,
             moved: None,
+            inks: Default::default(),
         }
     }
     /// The dimension a target gives when dragged from.
@@ -1372,6 +1403,27 @@ impl Tool for DimensionTool {
     fn busy(&self) -> bool {
         self.pending.is_some() || !self.points.is_empty() || !self.lines.is_empty()
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() && self.press.is_none() {
+            self.hover = None;
+            self.snapped = None;
+            self.snap.clear();
+        }
+    }
+    /// The object that a Linear click at `p` lands on. None on the art of another dimension, while a
+    /// dimension is placed, where Shift takes the second point away from the object, and after Use Preview
+    /// Bounds changed, until the pointer moves. Shift keeps the distance to the first point, so it can put
+    /// the second one a little beside the path. The object is named while [`pick`], which gives the path
+    /// that the click links the point to, still finds it.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let picks = self.kind == Kind::Linear && self.pending.is_none() && self.landed_with_preview == cx.preview_bounds;
+        let (at, _) = self.snapped.as_ref().filter(|_| picks)?;
+        let object = self.landed_on.at(cx, p)?;
+        let first = self.points.last().filter(|_| mods.shift);
+        let moved = first.map(|(first, _)| constrained(cx, *first, *at)).filter(|to| to.distance(*at) > 1e-9);
+        let stays = moved.is_none_or(|to| pick(cx, to).is_some_and(|edge| edge.node == object));
+        stays.then(|| HoverTarget::object(object))
+    }
     fn cursor(&self, _: &ToolContext, _: Point, _: Mods) -> Cursor {
         Cursor::Crosshair
     }
@@ -1548,7 +1600,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let Ok(text) = self.style.label(measured_arclen(&PathSeg::Cubic(c), 1e-6), false)
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text });
                         }
                     }
                 }
@@ -1584,7 +1636,7 @@ impl Tool for DimensionTool {
                         if cx.measurement_labels
                             && let (Ok(w), Ok(h)) = (self.style.label(b.width(), false), self.style.label(b.height(), false))
                         {
-                            out.push(Overlay::Measure { p: self.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("W: {w}\nH: {h}") });
+                            out.push(Overlay::Measure { p: past_mark(cx, self.at), text: format!("W: {w}\nH: {h}") });
                         }
                     }
                 }
@@ -1672,6 +1724,123 @@ mod tests {
         let quarter_circumference = std::f64::consts::PI * 2.5;
         // Allow for the circle's cubic approximation and the rounding in the label.
         assert!((inches - quarter_circumference).abs() < 0.01, "expected about {quarter_circumference:.3} in, got {inches} in");
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty(), "idle segment highlight and measurements disappear when leaving the canvas");
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 615.0, 105.0));
+        assert!(tool.overlays(&context).iter().any(|overlay| matches!(overlay, Overlay::Measure { .. })));
+    }
+
+    /// The hover object is the one a Linear click lands on: the path of an anchor, of a line or of preview
+    /// bounds.
+    #[test]
+    fn a_linear_pick_names_the_object_it_lands_on() {
+        let _held = hold_outside_inputs();
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let named = |t: &mut DimensionTool, c: &ToolContext, at: (f64, f64), mods: Mods| {
+            t.pointer(c, &PointerEvent::new(PointerKind::Move, at.0, at.1));
+            t.hover_object(c, at.into(), mods).map(|h| h.id)
+        };
+        let none = Mods::default();
+        let bounds = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+        for (c, at, want) in
+            [(&c, (101.0, 101.0), Some(id)), (&c, (206.0, 170.5), Some(id)), (&c, (207.0, 300.0), None), (&bounds, (99.5, 99.5), Some(id))]
+        {
+            let mut t = DimensionTool::default();
+            assert_eq!(named(&mut t, c, at, none), want, "{at:?}");
+            assert_eq!(t.hover_object(c, Point::new(150.0, 400.0), none), None, "the pointer is elsewhere: {at:?}");
+            t.set_option("mode", &json!("angular"));
+            assert_eq!(named(&mut t, c, at, none), None, "no Linear pick: {at:?}");
+        }
+        // A point right on a locked path lands on it, also without the label.
+        let (mut locked, _) = doc_with_rect();
+        locked.node_mut(id).unwrap().locked = true;
+        for anchor_path_labels in [true, false] {
+            let c = ToolContext { anchor_path_labels, ..cx(&locked, &s, &p) };
+            let mut t = DimensionTool::default();
+            assert_eq!(named(&mut t, &c, (170.5, 100.0), none), Some(id), "labels: {anchor_path_labels}");
+        }
+        // Shift keeps the second point on an angle from the first, which can take it off the object.
+        let shift = Mods { shift: true, ..Mods::default() };
+        for (first, second, with_shift) in [((206.0, 50.0), (101.0, 101.0), None), ((101.0, 101.0), (199.0, 101.0), Some(id))] {
+            let mut t = DimensionTool::default();
+            let click = |t: &mut DimensionTool, at: (f64, f64)| {
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.0, at.1));
+                t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.0, at.1));
+            };
+            click(&mut t, first);
+            assert_eq!(t.points.len(), 1, "{first:?}");
+            assert_eq!([named(&mut t, &c, second, none), named(&mut t, &c, second, shift)], [Some(id), with_shift], "{second:?}");
+            click(&mut t, second);
+            assert!(t.pending.is_some(), "{second:?}");
+            assert_eq!(t.hover_object(&c, second.into(), none), None, "both points are picked");
+        }
+        // The corner of the preview bounds is no landing place once Use Preview Bounds is off.
+        let mut t = DimensionTool::default();
+        assert_eq!(named(&mut t, &bounds, (99.5, 99.5), none), Some(id));
+        assert_eq!(t.hover_object(&c, Point::new(99.5, 99.5), none), None, "Use Preview Bounds changed");
+    }
+
+    /// Shift that moves the second point along the path it is on keeps the path named: the click links the
+    /// point to it.
+    #[test]
+    fn a_linear_pick_that_shift_moves_along_its_path_names_the_path() {
+        let _held = hold_outside_inputs();
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { snap_perpendicular: false, ..cx(&d, &s, &p) };
+        let shift = Mods { shift: true, ..Mods::default() };
+        let mut t = DimensionTool::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            t.pointer(&c, &PointerEvent::new(kind, 94.0, 130.0));
+        }
+        let first = t.points.last().expect("the first point").0;
+        assert!(first.distance(Point::new(100.0, 130.0)) < 1e-6, "{first:?}");
+        let at = Point::new(206.0, 137.5);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(shift));
+        let landed = t.snapped.as_ref().expect("the second point").0;
+        assert!(landed.distance(Point::new(200.0, 137.5)) < 1e-6, "{landed:?}");
+        assert!(constrained(&c, first, landed).distance(landed) > 1.0, "Shift moves the point");
+        assert_eq!(t.hover_object(&c, at, shift).map(|h| h.id), Some(id));
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(shift));
+        }
+        let source = t.pending.as_ref().and_then(|pending| pending.source.as_ref());
+        assert!(matches!(source, Some(DimensionSource::Points { free_b: Some(link), .. }) if link.node() == id), "{source:?}");
+    }
+
+    /// A point on the line of another dimension lands there and names no object. The same line outside a
+    /// dimension is named.
+    #[test]
+    fn a_linear_pick_on_another_dimension_names_no_object() {
+        let _held = hold_outside_inputs();
+        let (s, p) = (Selection::default(), paint());
+        for in_dimension in [true, false] {
+            let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+            let (l, line, group) = (d.layers[0].id, d.alloc_id(), d.alloc_id());
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
+            let mut n = Node::group(group, vec![Node::path(line, path, Default::default()).into()]);
+            if in_dimension {
+                let (a, b) = (Point::new(300.0, 320.0), Point::new(400.0, 320.0));
+                let recipe = DimensionTool::default().recipe(DimensionMode::Linear, a, b, Point::new(350.0, 300.0), None);
+                n.extras_mut().dimension = Some(Box::new(recipe));
+            }
+            d.insert(Some(l), 0, n).expect("the group of the line");
+            let want = (!in_dimension).then_some(line);
+            for anchor_path_labels in [true, false] {
+                let c = ToolContext { smart_guides: true, snap_to_point: true, anchor_path_labels, ..cx(&d, &s, &p) };
+                // Beside the line, right on it, and beside its middle.
+                for at in [(330.5, 302.0), (330.5, 300.0), (351.0, 302.0)] {
+                    let mut t = DimensionTool::default();
+                    t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.0, at.1));
+                    let landed = t.snapped.as_ref().map(|(landed, _)| landed.y);
+                    assert!(landed.is_some_and(|y| (y - 300.0).abs() < 1e-6), "{at:?}: {landed:?}");
+                    let named = t.hover_object(&c, at.into(), Mods::default()).map(|h| h.id);
+                    assert_eq!(named, want, "{at:?}, labels: {anchor_path_labels}");
+                }
+            }
+        }
     }
 
     /// A dropped click picks nothing and keeps the point an earlier click picked. A dropped drag
@@ -1686,6 +1855,8 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, 400.0, 400.0));
         t.pointer(&c, &ev(PointerKind::Up, 400.0, 400.0));
         assert_eq!(t.points.len(), 1);
+        t.hover_ended(&c);
+        assert_eq!(t.points.len(), 1, "leaving the canvas keeps the first pick");
         // The engine sends the release after the drop.
         t.pointer(&c, &ev(PointerKind::Down, 450.0, 420.0));
         assert!(t.drop_press(&c).is_empty());
@@ -2293,6 +2464,7 @@ mod tests {
     /// members.
     #[test]
     fn a_compound_paths_corner_holders_are_found_once_per_revision() {
+        let _held = hold_outside_inputs();
         let (d, [whole, hole, part]) = stroked_compound(0);
         let (s, p) = (Selection::default(), paint());
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
@@ -2305,6 +2477,10 @@ mod tests {
         cache.holders.insert(whole, [Some(hole); 4]);
         let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
         assert_eq!(corner.holder, hole, "the cached holder is used");
+        // A change of the fonts, plug-ins or placed files has the objects measured again.
+        HELD_OUTSIDE_INPUTS.set(HELD_OUTSIDE_INPUTS.get().map(|(live, files)| (live.wrapping_add(1), files)));
+        let corner = preview_snap(&c, Point::new(200.5, 200.5), &mut cache).corner.expect("the corner of the stroke");
+        assert_eq!(corner.holder, part, "measured again");
     }
 
     #[test]
@@ -2352,6 +2528,13 @@ mod tests {
         }
     }
 
+    /// The Smart Guides of the point that the next click picks, all of them drawn.
+    fn drawn_guides(t: &DimensionTool, cx: &ToolContext) -> Vec<Overlay> {
+        let (guides, drawn) = (t.snap.guides().to_vec(), t.overlays(cx));
+        assert!(guides.iter().all(|guide| drawn.contains(guide)), "{guides:?} are not all in {drawn:?}");
+        guides
+    }
+
     /// With Use Preview Bounds on, hovering by a corner of a stroked path's preview bounds, or
     /// right on it, shows the anchor ring there.
     #[test]
@@ -2362,17 +2545,14 @@ mod tests {
         for (x, y) in [(101.0, 101.0), (99.5, 99.5)] {
             let mut t = DimensionTool::default();
             t.pointer(&c, &PointerEvent::new(PointerKind::Move, x, y));
-            let ring = t
-                .overlays(&c)
-                .into_iter()
-                .any(|o| matches!(o, Overlay::Anchor { p, filled: false, size, .. } if p.distance(Point::new(99.5, 99.5)) < 1e-9 && size == 10.0));
-            assert!(ring, "({x}, {y})");
-            let label = t
-                .snap
-                .guides()
+            let drawn = t.overlays(&c);
+            let ring = drawn
                 .iter()
-                .any(|o| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && p.distance(Point::new(99.5, 99.5)) < 1e-9));
-            assert!(label, "({x}, {y}): {:?}", t.snap.guides());
+                .any(|o| matches!(o, Overlay::Anchor { p, filled: false, size, .. } if p.distance(Point::new(99.5, 99.5)) < 1e-9 && *size == 10.0));
+            assert!(ring, "({x}, {y})");
+            let label =
+                drawn.iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if text == "anchor" && p.distance(Point::new(99.5, 99.5)) < 1e-9));
+            assert!(label, "({x}, {y}): {drawn:?}");
         }
     }
 
@@ -3050,7 +3230,7 @@ mod tests {
         let mut t = DimensionTool::default();
         // In line with the rectangle's center, 6 units right of its right edge.
         assert_eq!(t.snap_linear(&c, Point::new(206.0, 150.0)), (Point::new(206.0, 150.0), None));
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         // Off the guides, beside the edge: the closest point of the edge.
         let (on_edge, reference) = t.snap_linear(&c, Point::new(206.0, 170.5));
         assert!(on_edge.distance(Point::new(200.0, 170.5)) < 1e-4 && reference.is_none(), "{on_edge:?}");
@@ -3066,7 +3246,7 @@ mod tests {
         assert_eq!(t.snap_linear(&c, Point::new(207.0, 300.0)), (Point::new(207.0, 300.0), None), "away from the art");
         assert!(t.snap.guides().is_empty());
         assert_eq!(t.snap_linear(&c, Point::new(206.0, 150.0)), (Point::new(206.0, 150.0), None));
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         click(&mut t, 206.0, 150.0);
         let dim = t.pending.as_ref().expect("both points were picked");
         assert_eq!((dim.a, dim.b), (Point::new(206.0, 50.0), Point::new(206.0, 150.0)));
@@ -3112,13 +3292,14 @@ mod tests {
             assert_eq!(t.points, vec![(first, None)]);
             t
         };
-        let labeled = |t: &DimensionTool, label: &str| t.snap.guides().iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label));
+        let labeled =
+            |t: &DimensionTool, c: &ToolContext, label: &str| t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == label));
         // The foot of the perpendicular from (300, 250) to the line is (360, 130), along no
         // construction guide angle from the first point.
         let mut t = picked(&c);
         let (q, reference) = t.snap_linear(&c, Point::new(361.0, 132.0));
         assert!(q.distance(Point::new(360.0, 130.0)) < 1e-4 && reference.is_none(), "{q:?}");
-        assert!(labeled(&t, "perpendicular"), "{:?}", t.snap.guides());
+        assert!(labeled(&t, &c, "perpendicular"), "{:?}", t.overlays(&c));
         // Where a line from the first point grazes the circle about (450, 400), radius 30.
         let (center, radius) = (Point::new(450.0, 400.0), 30.0);
         let away = first - center;
@@ -3127,13 +3308,27 @@ mod tests {
         let (q, _) = t.snap_linear(&c, touch + Vec2::new(0.5, 0.5));
         assert!((q.distance(center) - radius).abs() < 0.05, "{q:?} is on the circle");
         assert!(((q - first).normalize().dot((q - center).normalize())).abs() < 0.01, "{q:?} grazes the circle");
-        assert!(labeled(&t, "tangent"), "{:?}", t.snap.guides());
+        assert!(labeled(&t, &c, "tangent"), "{:?}", t.overlays(&c));
         // With both options off, the pointer near the foot lands on the closest point of the line
         // instead.
         let off = ToolContext { snap_perpendicular: false, snap_tangent: false, ..cx(&d, &s, &p) };
         let mut t = picked(&off);
         let (q, _) = t.snap_linear(&off, Point::new(361.0, 132.0));
-        assert!(q.distance(Point::new(360.0, 130.0)) > 0.5 && !labeled(&t, "perpendicular"), "{q:?}");
+        assert!(q.distance(Point::new(360.0, 130.0)) > 0.5 && !labeled(&t, &off, "perpendicular"), "{q:?}");
+    }
+
+    /// A pick on an anchor is labeled with Snap to Pixel on too, as other points on whole pixels are.
+    #[test]
+    fn a_pick_on_an_anchor_is_labeled_with_snap_to_pixel() {
+        let (d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+        let mut t = DimensionTool::default();
+        let corner = Point::new(200.0, 200.0);
+        let (q, reference) = t.snap_linear(&c, Point::new(201.2, 200.9));
+        assert!(q == corner && reference.is_some(), "{q:?}");
+        let guides = drawn_smart_guides(&t, &c);
+        assert!(matches!(&guides[..], [Overlay::Label { p, text, .. }] if *p == corner && text == "anchor"), "{guides:?}");
     }
 
     /// After a first point picked on an anchor, the second point still lands on the construction
@@ -3151,7 +3346,7 @@ mod tests {
         // 1.5 units right and below the 45° guide up and to the right of the anchor.
         let (q, reference) = t.snap_linear(&c, Point::new(331.0, 72.0));
         assert!(q.distance(Point::new(329.5, 70.5)) < 1e-4 && reference.is_none(), "{q:?}");
-        assert!(!t.snap.guides().is_empty());
+        assert!(!drawn_guides(&t, &c).is_empty());
         // The same offset from a first point off the anchors stays at the pointer.
         let mut t = DimensionTool::default();
         for kind in [PointerKind::Move, PointerKind::Down, PointerKind::Up] {

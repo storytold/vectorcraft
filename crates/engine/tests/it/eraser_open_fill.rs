@@ -28,6 +28,68 @@ fn paths(s: &Session) -> Vec<PathData> {
     paths
 }
 
+#[test]
+fn thin_tip_cuts_through_filled_art_and_open_lines() {
+    for varied in [false, true] {
+        let mut s = session();
+        let area = s
+            .execute(
+                "path.create",
+                &json!({"closed": true, "anchors": [
+                    {"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}
+                ]}),
+            )
+            .unwrap()["id"]
+            .clone();
+        s.execute("paint.setFill", &json!({"ids": [area], "color": "#000000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [area], "none": true})).unwrap();
+        let line = s
+            .execute(
+                "path.create",
+                &json!({"closed": false, "anchors": [
+                    {"x": 220, "y": 100}, {"x": 220, "y": 200}
+                ]}),
+            )
+            .unwrap()["id"]
+            .clone();
+        s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [line], "color": "#000000"})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let mut tip = json!({"points": [[50, 150], [250, 150]], "size": 0.25, "roundness": 1});
+        if varied {
+            // Force the varying-nib sweep and go below the ordinary tool size floor.
+            tip["sizeMode"] = json!("pressure");
+            tip["sizeVariation"] = json!(1);
+            tip["angleMode"] = json!("pressure");
+            tip["angleVariation"] = json!(1);
+            tip["points"] = json!([[50, 150, 0], [250, 150, 0]]);
+        }
+        s.execute("path.eraseRegion", &tip).unwrap();
+        let remaining = paths(&s);
+        let filled =
+            |y| remaining.iter().any(|p| p.is_closed() && craft_geom::hit::fill_contains(&p.to_bezpath(), FillRule::NonZero, Point::new(150.0, y)));
+        assert!(filled(149.99) && filled(150.01), "retained fill with varied={varied}");
+        assert!(!filled(150.0), "thin band remains filled with varied={varied}");
+        let ends = remaining.iter().filter(|p| !p.is_closed()).filter_map(PathData::bounds).collect::<Vec<_>>();
+        assert_eq!(ends.len(), 2, "number of retained line segments with varied={varied}");
+        assert!(ends.iter().all(|bounds| bounds.y1 < 150.0 || bounds.y0 > 150.0), "remaining line crosses the erased band: {ends:?}");
+    }
+}
+
+#[test]
+fn thin_blob_stroke_merges_with_a_touching_blob() {
+    let mut s = session();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let first = s.execute("path.blob", &json!({"points": [[100, 150], [150, 150]], "size": 10})).unwrap()["id"].clone();
+    let second = s.execute("path.blob", &json!({"points": [[120, 150], [250, 150]], "size": 0.25, "roundness": 1})).unwrap()["id"].clone();
+    assert_eq!(second, first, "thin stroke merges into the existing blob");
+    let remaining = paths(&s);
+    assert_eq!(remaining.len(), 1);
+    let painted = |y| craft_geom::hit::fill_contains(&remaining[0].to_bezpath(), FillRule::NonZero, Point::new(200.0, y));
+    assert!(painted(150.0), "the merge retains the thin stroke beyond the old blob");
+    assert!(!painted(150.01), "the merge retains the stroke's narrow width");
+}
+
 // The varied setting necessarily selects erase_varied, while a circular nib keeps the
 // same deterministic swept area as the fixed tip. No random input or device is involved.
 fn erase(s: &mut Session, mut params: Value, varied: bool) -> Value {
@@ -563,7 +625,7 @@ fn assert_clip_identity(s: &Session, c: &ClipMaskFixture) {
         NodeKind::Group { children, clip: true } => children,
         other => panic!("expected the original clip group, got {other:?}"),
     };
-    assert_eq!(children.iter().map(|n| n.id).collect::<Vec<_>>(), [c.mask, c.art], "the one mask stays first; no painted siblings or promoted art");
+    assert_eq!(children.iter().map(|n| n.id).collect::<Vec<_>>(), [c.art, c.mask], "the one mask stays on top; no painted siblings or promoted art");
     let mask = d.node(c.mask).unwrap();
     let rule = match (&mask.kind, c.compound) {
         (NodeKind::Path { rule, clipping: true, .. }, false) | (NodeKind::Compound { rule, .. }, true) => *rule,
@@ -2075,7 +2137,7 @@ fn eraser_pinning_only_text_clip_case(stroked: bool, no_stroke: Option<&vectorcr
     let doc = &s.doc().unwrap().doc;
     let node = doc.node(owner).unwrap();
     assert!(node.clips(), "INPUT: the source is a clipping Group");
-    assert_eq!(node.children().unwrap()[0].id, text);
+    assert_eq!(node.clipping_path().map(|c| c.id), Some(text), "INPUT: the type is the clipping path");
     let t = doc.node(text).unwrap();
     let NodeKind::Text(type_) = &t.kind else { panic!("INPUT: the clipping object is type") };
     assert_eq!(type_.plain_text(), "Clip");

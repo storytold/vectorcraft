@@ -6,10 +6,14 @@ use std::sync::Arc;
 use craft_geom::PathData;
 use kurbo::{Affine, Point};
 use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
-use vectorcraft_doc::{AreaFit, CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
+use vectorcraft_doc::{
+    AreaFit, CharStyle, Dash, KinsokuSet, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, RubySpan, TabAlign, TabStop, TextKind, TextObject,
+    TextWrap, WrapShape,
+};
 
 use crate::kept::test_shelf::{FRAMES, PER_HASH, TestShelf, bytes_of, stamp};
-use crate::{FontDb, ListMarker, TextLayout, layout};
+use crate::kept::text_bytes;
+use crate::{FontDb, ListMarker, RubyReading, TextLayout, layout};
 
 const BUDGET: usize = 1 << 30;
 
@@ -34,6 +38,38 @@ fn a_kept_layout_is_taken_once() {
 }
 
 #[test]
+fn the_ink_boxes_of_runs_and_the_repeat_marks_count_toward_the_budget() {
+    let t = object("Type");
+    let layout = laid_out(&t);
+    let bare = bytes_of(&t, &layout);
+    let mut marked = layout.clone();
+    marked.repeat_marks = vec![(0, 'a'); 100];
+    assert_eq!(bytes_of(&t, &marked) - bare, 100 * size_of::<(usize, char)>());
+    let mut boxed = layout.clone();
+    boxed.run_ink_bounds.extend([None; 100]);
+    assert_eq!(bytes_of(&t, &boxed) - bare, 100 * size_of::<Option<kurbo::Rect>>());
+}
+
+/// Type that keeps the lines its file laid it out in has its layout kept, in use or not, and is
+/// another object than the same type without them.
+#[test]
+fn the_layout_of_type_with_its_files_lines_is_kept() {
+    let at = stamp(1, true, 1);
+    let mut plain = object("Small wooden boats");
+    plain.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 80.0, 90.0), 0.1)) };
+    let mut t = plain.clone();
+    t.keep_source_lines(vec![6, 18], vec![]);
+    let mut edited = t.clone();
+    edited.runs[0].text.push('!');
+    for t in [&t, &edited] {
+        let mut shelf = TestShelf::default();
+        shelf.keep(t, at, at, laid_out(t), BUDGET);
+        assert!(shelf.take(&plain, at).is_none());
+        assert!(shelf.take(t, at).is_some());
+    }
+}
+
+#[test]
 fn equal_objects_take_a_layout_each() {
     let at = stamp(1, true, 1);
     let t = object("Type");
@@ -51,7 +87,7 @@ fn a_changed_object_does_not_find_the_layout() {
     fn frame(w: f64) -> TextKind {
         TextKind::Area { frame: PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, w, 50.0), 0.1)) }
     }
-    let changes: [fn(&mut TextObject); 11] = [
+    let changes: [fn(&mut TextObject); _] = [
         |t| t.runs[0].text = "Typo".into(),
         |t| t.runs[0].style.size += 1.0,
         |t| t.runs[0].style.font_family = "Inter".into(),
@@ -61,6 +97,7 @@ fn a_changed_object_does_not_find_the_layout() {
         |t| t.vertical = true,
         |t| t.para.first_line_indent = 3.0,
         |t| t.first_para_continues = true,
+        |t| t.polytonic_ends.last = true,
         |t| t.area.columns = 2,
         |t| t.kind = frame(100.0),
     ];
@@ -258,6 +295,8 @@ fn the_budget_counts_frames_paths_and_markers() {
     let with_frames = bytes_of(&t, &l);
     l.markers = vec![ListMarker { glyphs: 0..0, tab: 0, text: "x".repeat(1000) }];
     let with_markers = bytes_of(&t, &l);
+    let mut read = l.clone();
+    read.ruby_readings = vec![RubyReading { base: 0..1, run: 0, byte: 0, text: "x".repeat(1000) }];
     let mut area = t.clone();
     let wide = kurbo::BezPath::from_vec(
         std::iter::once(kurbo::PathEl::MoveTo(kurbo::Point::ZERO))
@@ -266,7 +305,7 @@ fn the_budget_counts_frames_paths_and_markers() {
     );
     area.kind = TextKind::Area { frame: PathData::from_bezpath(&wide) };
     let mut wrapped = t.clone();
-    wrapped.wrap = vec![WrapShape { path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
+    wrapped.wrap = vec![WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&wide), wrap: TextWrap::default() }];
     let mut paragraphs = t.clone();
     paragraphs.paras = vec![paragraphs.para.clone(); 100];
     let mut styled = t.clone();
@@ -281,6 +320,8 @@ fn the_budget_counts_frames_paths_and_markers() {
     tabbed.para.tabs = vec![TabStop { position: 10.0, align: TabAlign::default(), leader: "x".repeat(1000), align_on: '.' }];
     let mut with_ruby = t.clone();
     with_ruby.ruby = vec![RubySpan::new(0, 1, "x".repeat(1000))];
+    let mut from_a_file = area.clone();
+    from_a_file.keep_source_lines((0..1000).collect(), (0..500).collect());
     let mut with_carets = laid_out(&t);
     let no_carets = bytes_of(&t, &with_carets);
     with_carets.glyphs[0].carets = vec![(0, 0.0); 1000];
@@ -297,15 +338,44 @@ fn the_budget_counts_frames_paths_and_markers() {
         ("a stroke's dashes", bytes_of(&dashed, &l) >= with_markers + 1000 * size_of::<f64>()),
         ("a tab's leader", bytes_of(&tabbed, &l) >= with_markers + 1000),
         ("ruby text", bytes_of(&with_ruby, &l) >= with_markers + 1000),
+        ("a layout's readings", bytes_of(&t, &read) >= with_markers + 1000),
+        ("a file's lines", bytes_of(&from_a_file, &l) >= bytes_of(&area, &l) + 1500 * size_of::<usize>()),
         ("carets", bytes_of(&t, &with_carets) >= no_carets + 1000 * size_of::<(usize, f64)>()),
     ];
     let missed: Vec<&str> = counted.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();
     assert!(missed.is_empty(), "not counted: {missed:?}");
 }
 
+#[test]
+fn custom_paragraph_sets_count_toward_the_budget() {
+    let mut t = object("Type");
+    let plain = text_bytes(&t);
+
+    let mut kinsoku = KinsokuSet { name: "Custom Kinsoku".into(), ..KinsokuSet::default() };
+    t.para.kinsoku_set = Some(Arc::new(kinsoku.clone()));
+    let empty = text_bytes(&t);
+    assert!(empty > plain);
+    kinsoku.cannot_start.push('。');
+    kinsoku.cannot_end.push('「');
+    kinsoku.hanging.push('、');
+    kinsoku.inseparable.push("……".into());
+    t.para.kinsoku_set = Some(Arc::new(kinsoku));
+    assert!(text_bytes(&t) > empty);
+
+    t.para.kinsoku_set = None;
+    let mut mojikumi = MojikumiSet::new("Custom Mojikumi".into(), Mojikumi::default());
+    t.para.mojikumi_set = Some(Arc::new(mojikumi.clone()));
+    let empty = text_bytes(&t);
+    assert!(empty > plain);
+    let spacing = MojikumiSpacing::new(0, 250, 500, 1).unwrap();
+    mojikumi.set_spacing(MojikumiClass::OpeningBracket, MojikumiClass::Hiragana, spacing);
+    t.para.mojikumi_set = Some(Arc::new(mojikumi));
+    assert!(text_bytes(&t) > empty);
+}
+
 fn wrap_shape(x: f64) -> WrapShape {
     let path = PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(x, 10.0, x + 20.0, 30.0), 0.1));
-    WrapShape { path, wrap: TextWrap::default() }
+    WrapShape { path, member_ends: Vec::new(), wrap: TextWrap::default() }
 }
 
 /// Area type around a wrap shape, shared at `stamp(1, true, 1)`.

@@ -1,0 +1,1 @@
+SVG export no longer reports lost blend modes for an inline graphic that its type's frame has no room for. Such a graphic is not drawn on the canvas or written to the file. An inline graphic that is drawn is still reported when its symbol's art holds a knockout group or an object with an opacity mask whose blend modes the file cuts off from the art below.

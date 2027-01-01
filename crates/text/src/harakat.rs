@@ -67,10 +67,15 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         // Export diagnostics do not change shaping or cluster boundaries.
         fill_source_inks: _,
         stroke_source_inks: _,
+        fill_plate_source: _,
+        stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is drawn in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading,
@@ -104,6 +109,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         warichu_gap,
         warichu_scale,
         warichu_align,
+        warichu_chars_before,
+        warichu_chars_after,
         digits,
         diacritic_horizontal: _,
         diacritic_vertical: _,
@@ -112,8 +119,12 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         language,
         glyph_alternate,
         glyph_form: _,
+        // Where the language and Character Alignment came from, not how the characters look.
+        new_type: _,
         fill,
+        fill_opacity: _,
         stroke,
+        stroke_opacity: _,
         stroke_width,
         stroke_miter_limit,
         stroke_dash,
@@ -161,6 +172,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         && warichu_gap == &b.warichu_gap
         && warichu_scale == &b.warichu_scale
         && warichu_align == &b.warichu_align
+        && warichu_chars_before == &b.warichu_chars_before
+        && warichu_chars_after == &b.warichu_chars_after
         && digits == &b.digits
         && font_height_reference == &b.font_height_reference
         && no_break == &b.no_break

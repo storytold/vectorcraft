@@ -1,35 +1,35 @@
 //! The layouts of a document that is opening, kept for its first frame: opening lays out every type
 //! object for its bounds and baselines, and the first frame needs the same glyphs. A kept layout is
-//! found by comparing the whole text object, and only while the fonts and the hyphenation exceptions
-//! are the ones it was made with. Each is taken once, the frame that takes one drops the rest, a run of
-//! [`KEPT_LAYOUTS_FRAMES`] frames that take none drops them all, and together they hold at most
-//! [`KEPT_LAYOUTS_BUDGET`] bytes.
+//! found by comparing the whole text object, and only while the fonts, the hyphenation exceptions and
+//! the Language packs are the ones it was made with. Each is taken once, the frame that takes one
+//! drops the rest, a run of [`KEPT_LAYOUTS_FRAMES`] frames that take none drops them all, and
+//! together they hold at most [`KEPT_LAYOUTS_BUDGET`] bytes.
 //!
 //! Beside them, the one layout an edit made last is shared while a tool edits type
 //! ([`LayoutSharing`]): the edit, the tool's caret and the frame that shows the edit read the same
 //! one. It is found by the same comparison and is not taken: it stays until another edit's layout
 //! replaces it or no tool edits type.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Anchor, PathData};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, MojikumiClass, MojikumiSet, MojikumiSpacing, ParaStyle, TextKind, TextObject, TextRun};
 
 use crate::{FontDb, PositionedGlyph, TextLayout};
 
 /// The most bytes of layouts kept at once; the oldest are dropped first.
-const KEPT_LAYOUTS_BUDGET: usize = 128 << 20;
+pub(crate) const KEPT_LAYOUTS_BUDGET: usize = 128 << 20;
 
 /// How many frames may end with kept layouts on the shelf: the frames of other documents, or of a view
 /// that shows no type, take none.
 const KEPT_LAYOUTS_FRAMES: u32 = 8;
 
 /// The most layouts kept under one hash ([`text_hash`]): taking one compares it with those.
-const KEPT_LAYOUTS_PER_HASH: usize = 32;
+pub(crate) const KEPT_LAYOUTS_PER_HASH: usize = 32;
 
 /// What a layout reads besides its text object, in the global font database. Take it before laying
 /// out: a layout that loads a font ends with another stamp, and is not kept.
@@ -37,13 +37,14 @@ const KEPT_LAYOUTS_PER_HASH: usize = 32;
 pub struct LayoutStamp {
     fonts: u64,
     system_fallback: bool,
+    /// The hyphenation exceptions and the Language packs ([`crate::hyphen::generation`]).
     hyphenation: u64,
 }
 
 impl LayoutStamp {
     pub fn now() -> Self {
         let db = FontDb::global();
-        Self { fonts: db.generation(), system_fallback: db.system_fallback_on(), hyphenation: crate::hyphen::exceptions_generation() }
+        Self { fonts: db.generation(), system_fallback: db.system_fallback_on(), hyphenation: crate::hyphen::generation() }
     }
 }
 
@@ -188,7 +189,8 @@ impl Shelf {
     }
 }
 
-fn text_hash(t: &TextObject) -> u64 {
+/// Hash the run text, font names, sizes, and object transform for layout lookup.
+pub(crate) fn text_hash(t: &TextObject) -> u64 {
     let mut h = DefaultHasher::new();
     t.runs.iter().for_each(|r| {
         r.text.hash(&mut h);
@@ -201,17 +203,19 @@ fn text_hash(t: &TextObject) -> u64 {
 }
 
 /// Does [`text_bytes`] and [`layout_bytes`] count everything `t` and `layout` hold? They do not count
-/// owned file-font resources, the type path's own paint, a gradient's stops, or a glyph's bitmap or
-/// color art.
+/// owned file-font resources, the composite fonts of a placed document, the type path's own paint, a
+/// gradient's stops, or a glyph's bitmap or color art.
 fn counts_its_memory(t: &TextObject, layout: &TextLayout) -> bool {
     let gradient = |p: &Paint| matches!(p, Paint::Gradient(_));
     t.file_fonts.is_none()
+        && t.placed_composite_fonts.is_none()
         && t.type_path_paint.is_none()
         && !t.runs.iter().any(|r| gradient(&r.style.fill) || gradient(&r.style.stroke))
         && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.image.is_some() || g.colour.is_some())
 }
 
-fn paint_bytes(p: &Paint) -> usize {
+/// Count the bytes of a solid paint's swatch name or a pattern paint's pattern name.
+pub(crate) fn paint_bytes(p: &Paint) -> usize {
     match p {
         Paint::Solid { swatch: Some(name), .. } | Paint::Pattern { pattern: name, .. } => name.len(),
         _ => 0,
@@ -226,6 +230,7 @@ fn style_bytes(s: &CharStyle) -> usize {
     s.font_family.len()
         + s.font_style.len()
         + s.font_version.as_ref().map_or(0, String::len)
+        + s.font_postscript.as_ref().map_or(0, String::len)
         + s.style_name.as_ref().map_or(0, String::len)
         + s.language.as_ref().map_or(0, String::len)
         + size_of_val(s.features.as_slice())
@@ -242,10 +247,36 @@ fn run_bytes(r: &TextRun) -> usize {
 }
 
 fn para_bytes(p: &ParaStyle) -> usize {
-    size_of_val(p.tabs.as_slice()) + p.tabs.iter().map(|t| t.leader.len()).sum::<usize>() + p.style_name.as_ref().map_or(0, String::len)
+    let kinsoku = p.kinsoku_set.as_deref().map_or(0, |s| {
+        size_of_val(s)
+            + s.name.capacity()
+            + (s.cannot_start.capacity() + s.cannot_end.capacity() + s.hanging.capacity()) * size_of::<char>()
+            + s.inseparable.capacity() * size_of::<String>()
+            + s.inseparable.iter().map(String::capacity).sum::<usize>()
+    });
+    size_of_val(p.tabs.as_slice())
+        + p.tabs.iter().map(|t| t.leader.len()).sum::<usize>()
+        + p.style_name.as_ref().map_or(0, String::len)
+        + kinsoku
+        + p.mojikumi_set.as_deref().map_or(0, mojikumi_bytes)
 }
 
-fn text_bytes(t: &TextObject) -> usize {
+fn mojikumi_bytes(set: &MojikumiSet) -> usize {
+    let mut bytes = size_of_val(set) + set.name.capacity();
+    let entry = 2 * size_of::<usize>();
+    let mut previous = None;
+    for (before, _) in set.pairs() {
+        if previous != Some(before) {
+            bytes += entry + size_of::<BTreeMap<MojikumiClass, MojikumiSpacing>>();
+            previous = Some(before);
+        }
+        bytes += entry + size_of::<MojikumiSpacing>();
+    }
+    bytes
+}
+
+/// Estimate the bytes of the text object and its common owned data.
+pub(crate) fn text_bytes(t: &TextObject) -> usize {
     let kind = match &t.kind {
         TextKind::Point => 0,
         TextKind::Area { frame } => path_bytes(frame),
@@ -258,21 +289,30 @@ fn text_bytes(t: &TextObject) -> usize {
         + para_bytes(&t.para)
         + t.paras.iter().map(|p| size_of_val(p) + para_bytes(p)).sum::<usize>()
         + size_of_val(t.cached_baselines.as_slice())
-        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path)).sum::<usize>()
+        + t.source_lines.as_deref().map_or(0, |l| size_of_val(l) + size_of_val(l.ends.as_slice()) + size_of_val(l.hyphens.as_slice()))
+        + t.source_spacing.as_deref().map_or(0, |s| {
+            let optical = s.optical.as_ref().map_or(0, |o| size_of_val(o.spaces.as_slice()) + size_of_val(o.unknown.as_slice()));
+            size_of_val(s) + optical
+        })
+        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path) + size_of_val(w.member_ends.as_slice())).sum::<usize>()
 }
 
 fn glyph_bytes(glyphs: &[PositionedGlyph]) -> usize {
     size_of_val(glyphs) + glyphs.iter().map(|g| size_of_val(g.outline.elements()) + size_of_val(g.carets.as_slice())).sum::<usize>()
 }
 
-fn layout_bytes(l: &TextLayout) -> usize {
+/// Estimate the bytes of the layout and its common owned data.
+pub(crate) fn layout_bytes(l: &TextLayout) -> usize {
     size_of::<TextLayout>()
         + glyph_bytes(&l.glyphs)
         + glyph_bytes(&l.ruby)
         + size_of_val(l.lines.as_slice())
         + size_of_val(l.frames.as_slice())
         + size_of_val(l.inlines.as_slice())
+        + size_of_val(l.run_ink_bounds.as_slice())
+        + size_of_val(l.repeat_marks.as_slice())
         + l.markers.iter().map(|m| size_of_val(m) + m.text.len()).sum::<usize>()
+        + l.ruby_readings.iter().map(|r| size_of_val(r) + r.text.len()).sum::<usize>()
 }
 
 fn shelf() -> MutexGuard<'static, Shelf> {

@@ -24,6 +24,15 @@ use vectorcraft_color::{Color, Paint};
 use crate::appearance::{Appearance, AppearanceItem, FillLayer};
 use crate::node::{ImageObject, Node, NodeId, NodeKind};
 
+/// Whether each node in a chain from the outermost ancestor down can be shown while hidden.
+pub fn hidden_member_states<'a>(chain: impl IntoIterator<Item = &'a Node>) -> impl Iterator<Item = bool> {
+    chain.into_iter().scan(false, |in_blend, n| {
+        let inherited = *in_blend;
+        *in_blend = shows_hidden_members(n, inherited);
+        Some(inherited)
+    })
+}
+
 fn yes() -> bool {
     true
 }
@@ -45,33 +54,74 @@ pub use crate::blend::{
 
 mod blend_spec;
 mod envelope;
-pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
+pub(crate) use envelope::{
+    envelope_bounds_with, envelope_content_geometry, envelope_drawn_bounds, envelope_part_box, geometric_with_drawn_envelopes,
+    holds_enveloped_instances,
+};
+mod copies;
+pub use copies::copy_room_limited;
+pub(crate) use copies::take_copy;
+pub use copies::{
+    CopiesMade, CopyRoom, EffectCopies, copies_left_out, drawn_anchors, dropping_unused_copies, effect_copies_fit, gradient_lines, own_anchors,
+    paint_lines, path_gradient_boxes, replaces_instance, type_size, unpainted_lines, with_copy_room, with_copy_room_of, without_copies,
+    without_copy_room,
+};
 mod expand;
 mod mesh;
+mod outline;
 mod warp;
 
-pub use blend_spec::{BlendDefaults, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, BlendSpineMode};
+pub use blend_spec::{
+    BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
+    BlendSplit, SpineNumbering,
+};
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
 pub(crate) use envelope::type_ink_inputs;
 pub use envelope::{
-    EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
-    envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
-    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
+    CornerAxes, EnvelopeKind, EnvelopeMap, EnvelopeOptions, EnvelopeSource, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds,
+    envelope_content_bounds, envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper,
+    envelope_margin_lengths, envelope_of, envelope_overlay, envelope_source, envelope_stroke_margin, keep_envelope_source, set_type_ink,
+    smooth_handles, stroke_margin, valid_envelope_grid_size, warp_grid,
+};
+pub use expand::affine_in_front;
+pub use expand::blend_as_group;
+pub use expand::max_generated;
+#[cfg(feature = "generated-limit")]
+pub use expand::with_max_generated;
+pub use expand::{
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, TileArt, affine_near, charge_generated, charging_unreserved,
+    counting_left_out, counts_work, draws_as_one_element, dress_pieces, expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live,
+    expand_live_hooks, expand_live_with, expanded_clip_group, expanded_group, expanded_group_bounded, expanded_group_charged, expanded_group_hooks,
+    expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, fits_copied_path, forget_generation_refusals,
+    generation_left, generation_refusals, group_knockout, has_work_room, is_drawn_live, is_live, is_warp_cell, mesh_piece_nodes, mesh_quad_nodes,
+    mesh_warp_cost, mesh_warp_image, move_warp_piece, note_generation_refusal, reserve_copy_work, reserve_placement_work, restore_generation,
+    subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_generation_budget, with_inner_placement_work,
+    with_placement_size, with_placement_work, with_placement_work_limiting_copies, within_placement_room, without_second_charge, work_left,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
-    expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
-    expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
+    MAX_CORNER_REACH, PlacementCharges, RepeaterCharges, RepeatersInMask, cut_outline, grown_cell_overlap, shows_hidden_members,
+    with_distorted_repeater_work,
 };
-pub(crate) use expand::{max_outset, warp_image_pieces};
+pub(crate) use expand::{
+    TileWork, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset,
+    max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+};
+pub(crate) use expand::{blend_step_room, budget_refused, cuts_off_members, max_outset_reshaped, painted_past_clip};
+pub use expand::{charge_generated_only, fits_generation, fits_placement_work, placement_unspent, set_placement_left};
 #[cfg(test)]
 use mesh::grid_eval;
-pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};
+pub use mesh::{
+    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, nodes_bounds_alike,
+    nodes_bounds_with, top_object_orientation, top_object_subpath,
+};
+pub use outline::{
+    MIN_OUTLINE_ANCHORS, envelope_outline, outline_anchor, outline_anchor_pairs, outline_handles, remove_outline_anchors, reshape_outline,
+    set_outline_handle,
+};
 pub use warp::{
-    WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
-    warp_point, warp_version,
+    MAX_PIECES as MAX_WARP_PIECES, WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within,
+    map_smooth_within, nonlinear_anchors, pieces, uses_net, warp_point, warp_version,
 };
 
 #[cfg(test)]
@@ -406,6 +456,7 @@ mod tests {
         path.close_path();
         let c = Coons::from_top_object(&PathData::from_bezpath(&path), Some([0, 1, 2, 4])).unwrap();
         let [u, v] = c.places();
+        assert!(u.len() > 1 && v.len() > 1, "{u:?} {v:?}");
         assert!(u.first() == Some(&0.0) && u.last() == Some(&1.0) && u.windows(2).all(|w| w[0] < w[1]), "{u:?}");
         assert!(v.first() == Some(&0.0) && v.last() == Some(&1.0) && v.windows(2).all(|w| w[0] < w[1]), "{v:?}");
         for w in u.windows(2) {
@@ -450,7 +501,7 @@ mod tests {
     #[test]
     fn a_top_object_side_of_straight_segments_spreads_by_length() {
         // The top side runs (0,0) → (30,0) → (100,0): each straight piece takes its length's share.
-        let kind = EnvelopeKind::TopObject { path: top_split_at_30(), corners: None };
+        let kind = EnvelopeKind::TopObject { path: top_split_at_30(), corners: None, axes: None };
         let map = envelope_mapper(&kind, Rect::new(0.0, 0.0, 100.0, 50.0));
         for (q, want) in [((50.0, 0.0), (50.0, 0.0)), ((15.0, 0.0), (15.0, 0.0)), ((80.0, 0.0), (80.0, 0.0)), ((50.0, 25.0), (50.0, 25.0))] {
             let p = map(Point::new(q.0, q.1));
@@ -603,6 +654,7 @@ mod tests {
         path.transform(Affine::FLIP_X);
         let c = Coons::from_top_object(&path, Some([1, 2, 3, 4])).unwrap();
         let want = [(-30.0, 0.0), (-100.0, 0.0), (-100.0, 50.0), (0.0, 50.0)].map(Point::from);
+        // test-lint: allow all-unguarded corners gives [Point; 4]
         assert!(c.corners().iter().zip(want).all(|(p, q)| p.distance(q) < 1e-9), "{:?}", c.corners());
         let p = c.eval(0.5, 0.5);
         assert!(p.distance(Point::new(-50.0, 17.5)) < 1e-9, "{p:?}");
@@ -815,7 +867,7 @@ mod tests {
         top[0].h_out = Point::new(60.0, 0.0);
         top[1].h_in = Point::new(80.0, 0.0);
         top.extend([Anchor::corner(Point::new(90.0, 40.0)), Anchor::corner(Point::new(0.0, 40.0))]);
-        let kind = EnvelopeKind::TopObject { path: PathData::single(SubPath::new(top, true)), corners: None };
+        let kind = EnvelopeKind::TopObject { path: PathData::single(SubPath::new(top, true)), corners: None, axes: None };
         let map = envelope_mapper(&kind, Rect::new(0.0, 0.0, 10.0, 10.0));
         let p = map(Point::new(5.0, 0.0));
         assert!(p.distance(Point::new(63.75, 0.0)) < 1e-6, "{p:?}");
@@ -994,6 +1046,304 @@ mod tests {
         let saved = serde_json::to_value(on).unwrap();
         assert_eq!(saved["boundsMargin"], serde_json::json!([0.125, 0.25, 0.0625, 0.5]));
         assert_eq!(serde_json::from_value::<EnvelopeOptions>(saved).unwrap(), on);
+    }
+
+    /// Envelope `id` with a flat warp and the frame `frame` around `content`.
+    fn flat_envelope(id: u64, content: Node, frame: Affine, options: EnvelopeOptions) -> Node {
+        let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
+        let content = vec![Arc::new(content)];
+        Node::new(NodeId(id), NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame: Box::new(frame) })
+    }
+
+    /// The largest distance between a side of `a` and that side of `b`.
+    fn side_distance(a: Rect, b: Rect) -> f64 {
+        [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().fold(0.0, |most, side| most.max(side.abs()))
+    }
+
+    /// The box that envelope `n` maps from, without the margins.
+    fn source_bounds(n: &Node) -> Rect {
+        envelope_source(n).unwrap().bounds
+    }
+
+    /// An envelope whose contents were replaced maps from the box it mapped from before, with margins, in
+    /// a turned frame and without Distort Appearance too. A native file holds the shift only when there is one.
+    #[test]
+    fn an_envelope_with_replaced_contents_maps_from_the_box_it_had() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let before = Rect::new(10.0, 20.0, 110.0, 70.0);
+        let margins = EnvelopeOptions { bounds_margin: [0.125, 0.25, 0.0625, 0.5], ..EnvelopeOptions::NEW };
+        let turned = craft_geom::rotate_deg(90.0) * Affine::scale_non_uniform(2.0, 0.5);
+        for (what, frame, options) in [
+            ("plain", Affine::IDENTITY, EnvelopeOptions::NEW),
+            ("margins", Affine::IDENTITY, margins),
+            ("no Distort Appearance", Affine::IDENTITY, EnvelopeOptions { distort_appearance: false, ..margins }),
+            ("a turned frame", turned, margins),
+        ] {
+            let placed = |r: Rect| {
+                let mut n = path(r);
+                n.transform(frame, true);
+                n
+            };
+            for (size, after) in [
+                ("smaller", Rect::new(40.0, 30.0, 60.0, 45.0)),
+                ("larger", Rect::new(-50.0, 0.0, 300.0, 90.0)),
+                ("beside it", Rect::new(200.0, 200.0, 210.0, 230.0)),
+                ("without a height", Rect::new(20.0, 30.0, 60.0, 30.0)),
+                ("a point", Rect::new(50.0, 65.0, 50.0, 65.0)),
+            ] {
+                let mut n = flat_envelope(3, placed(before), frame, options);
+                let source = envelope_source(&n).unwrap();
+                n.children_mut().unwrap()[0] = Arc::new(placed(after));
+                assert!(side_distance(source_bounds(&n), source.bounds) > 5.0, "{what}, {size}: the content has another box");
+                keep_envelope_source(&mut n, Some(source));
+                let kept = n.clone();
+                keep_envelope_source(&mut n, envelope_source(&kept));
+                assert!(n == kept, "{what}, {size}: an envelope that maps from the box stays as it is");
+                // The margins go around the same box, also once Distort Appearance is switched.
+                let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+                for distort_appearance in [true, false] {
+                    let mapped = |r: Rect, options: EnvelopeOptions| {
+                        let options = EnvelopeOptions { distort_appearance, ..options };
+                        EnvelopeMap::new(&[Arc::new(placed(r))], &warp, frame, options).unwrap().src()
+                    };
+                    let NodeKind::Envelope { options: shifted, .. } = &n.kind else { panic!("an envelope") };
+                    let (kept, had) = (mapped(after, *shifted), mapped(before, options));
+                    assert!(side_distance(kept, had) < 1e-6, "{what}, {size}, {distort_appearance}: {had:?} became {kept:?}");
+                }
+
+                let NodeKind::Envelope { options: shifted, .. } = &n.kind else { panic!("an envelope") };
+                let saved = serde_json::to_value(shifted).unwrap();
+                assert_eq!(saved["boundsShift"], serde_json::json!(shifted.bounds_shift), "{what}, {size}");
+                assert_eq!(serde_json::from_value::<EnvelopeOptions>(saved).unwrap(), *shifted, "{what}, {size}");
+
+                // The earlier content maps from its own box again, without a shift.
+                n.children_mut().unwrap()[0] = Arc::new(placed(before));
+                keep_envelope_source(&mut n, Some(source));
+                let NodeKind::Envelope { options: back, .. } = &n.kind else { panic!("an envelope") };
+                assert_eq!(*back, options, "{what}, {size}");
+            }
+        }
+        assert!(serde_json::to_value(margins).unwrap().get("boundsShift").is_none());
+    }
+
+    /// The outline of a straight line is mapped with its thickness, which the line's own box does not have, and
+    /// keeps the length of that box. Margins give the line's box a height of its own.
+    #[test]
+    fn the_outline_of_a_straight_line_has_a_height_in_an_envelope() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let (line, outline) = (Rect::new(0.0, 50.0, 100.0, 50.0), Rect::new(-5.0, 45.0, 105.0, 55.0));
+        let margins = EnvelopeOptions { bounds_margin: [0.0625, 0.0625, 0.0, 0.0], ..EnvelopeOptions::NEW };
+        for (options, want) in [(EnvelopeOptions::NEW, Rect::new(0.0, 45.0, 100.0, 55.0)), (margins, line)] {
+            let mut n = flat_envelope(3, path(line), Affine::IDENTITY, options);
+            let source = envelope_source(&n).unwrap();
+            n.children_mut().unwrap()[0] = Arc::new(path(outline));
+            keep_envelope_source(&mut n, Some(source));
+            let got = source_bounds(&n);
+            assert!(side_distance(got, want) < 1e-6, "{options:?}: {got:?}");
+        }
+    }
+
+    /// Shifts that give a box inside out or one that isn't finite count as none.
+    #[test]
+    fn an_envelope_ignores_a_shift_that_leaves_no_box() {
+        let path = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 110.0, 70.0)), crate::Appearance::default_art());
+        let source = |bounds_shift| {
+            let options = EnvelopeOptions { bounds_shift, ..EnvelopeOptions::NEW };
+            source_bounds(&flat_envelope(3, path.clone(), Affine::IDENTITY, options))
+        };
+        assert_eq!(source([25.0, 0.0, 0.0, -0.25]), Rect::new(10.0, -5.0, 85.0, 70.0));
+        for bad in [[-0.6, -0.6, 0.0, 0.0], [0.0, 0.0, -2.0, 0.0], [f64::NAN, 0.0, 0.0, 0.0], [0.0, f64::INFINITY, 0.0, 0.0]] {
+            assert_eq!(source(bad), Rect::new(10.0, 20.0, 110.0, 70.0), "{bad:?}");
+        }
+    }
+
+    /// After its content is resized, the box an envelope kept is as far past the content as before on the sides
+    /// past it, and has the same share of the content on the sides inside it.
+    #[test]
+    fn a_kept_box_follows_later_edits_of_the_content() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let mut n = flat_envelope(3, path(Rect::new(0.0, 0.0, 60.0, 10.0)), Affine::IDENTITY, EnvelopeOptions::NEW);
+        keep_envelope_source(&mut n, Some(EnvelopeSource { bounds: Rect::new(15.0, -5.0, 45.0, 15.0), edit_margin: false }));
+        for (content, want) in [
+            (Rect::new(0.0, 0.0, 60.0, 10.0), Rect::new(15.0, -5.0, 45.0, 15.0)),
+            (Rect::new(0.0, 0.0, 20.0, 40.0), Rect::new(5.0, -5.0, 15.0, 45.0)),
+        ] {
+            n.children_mut().unwrap()[0] = Arc::new(path(content));
+            let got = source_bounds(&n);
+            assert!(side_distance(got, want) < 1e-9, "{content:?}: {got:?}");
+        }
+    }
+
+    /// The box an envelope kept follows a transform of the envelope: moved, scaled along the page's axes, which
+    /// keeps no frame, and turned, scaled and turned back, which does.
+    #[test]
+    fn a_kept_box_is_transformed_with_its_envelope() {
+        let path = Node::path(NodeId(2), craft_geom::shapes::rectangle(Rect::new(40.0, 30.0, 60.0, 45.0)), crate::Appearance::default_art());
+        let mut n = flat_envelope(3, path, Affine::IDENTITY, EnvelopeOptions::NEW);
+        // The box is past the content on three sides and inside it on the right.
+        let source = EnvelopeSource { bounds: Rect::new(10.0, 20.0, 55.0, 80.0), edit_margin: false };
+        keep_envelope_source(&mut n, Some(source));
+        n.transform(Affine::translate((5.0, -5.0)) * Affine::scale_non_uniform(2.0, 3.0), true);
+        let scaled = source_bounds(&n);
+        assert!(side_distance(scaled, Rect::new(25.0, 55.0, 115.0, 235.0)) < 1e-6, "{scaled:?}");
+        n.transform(craft_geom::rotate_deg(90.0), true);
+        let in_frame = source_bounds(&n);
+        assert!(side_distance(in_frame, scaled) < 1e-6, "{in_frame:?}");
+        n.transform(Affine::scale(0.5) * craft_geom::rotate_deg(-90.0), true);
+        let back = source_bounds(&n);
+        assert!(side_distance(back, Rect::new(12.5, 27.5, 57.5, 117.5)) < 1e-6, "{back:?}");
+
+        // Content without a width or height, beside its box.
+        for (what, content) in [
+            ("a point", Rect::new(50.0, 65.0, 50.0, 65.0)),
+            ("a line across", Rect::new(50.0, 10.0, 150.0, 10.0)),
+            ("a line down", Rect::new(50.0, 10.0, 50.0, 90.0)),
+        ] {
+            let content = Node::path(NodeId(2), craft_geom::shapes::rectangle(content), crate::Appearance::default_art());
+            let mut n = flat_envelope(3, content, Affine::IDENTITY, EnvelopeOptions::NEW);
+            keep_envelope_source(&mut n, Some(EnvelopeSource { bounds: Rect::new(200.0, 60.0, 210.0, 70.0), edit_margin: false }));
+            n.transform(Affine::scale_non_uniform(2.0, 3.0), true);
+            let scaled = source_bounds(&n);
+            assert!(side_distance(scaled, Rect::new(400.0, 180.0, 420.0, 210.0)) < 1e-6, "{what}: {scaled:?}");
+        }
+    }
+
+    /// Replacing an object keeps the box of every envelope around it: the outer one is measured by the
+    /// inner one, which has its box again by then.
+    #[test]
+    fn replacing_an_object_keeps_the_boxes_of_the_envelopes_around_it() {
+        let path = |r: Rect| Node::path(NodeId(12), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let mut doc = crate::Document::new(200.0, 200.0);
+        let inner = flat_envelope(11, path(Rect::new(10.0, 20.0, 110.0, 70.0)), Affine::IDENTITY, EnvelopeOptions::NEW);
+        let outer = flat_envelope(10, inner, Affine::IDENTITY, EnvelopeOptions::NEW);
+        doc.insert(Some(doc.layers[0].id), 0, outer).unwrap();
+        let sources = |doc: &crate::Document| [10, 11].map(|id| source_bounds(doc.node(NodeId(id)).unwrap()));
+        let before = sources(&doc);
+        doc.keep_envelope_sources(&[NodeId(12)], |doc| *doc.node_mut(NodeId(12)).unwrap() = path(Rect::new(40.0, 30.0, 60.0, 45.0)));
+        for (kept, had) in sources(&doc).into_iter().zip(before) {
+            assert!(side_distance(kept, had) < 1e-6, "{had:?} became {kept:?}");
+        }
+        let NodeKind::Envelope { options, .. } = &doc.node(NodeId(10)).unwrap().kind else { panic!("an envelope") };
+        assert_eq!(*options, EnvelopeOptions::NEW, "the inner envelope covers what it did");
+    }
+
+    /// An envelope whose object is replaced by art without a box keeps no shift, so new art in it is mapped
+    /// from its own box.
+    #[test]
+    fn an_envelope_left_without_a_box_keeps_no_shift() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let mut n = flat_envelope(3, path(Rect::new(40.0, 30.0, 60.0, 45.0)), Affine::IDENTITY, EnvelopeOptions::NEW);
+        let source = EnvelopeSource { bounds: Rect::new(10.0, 20.0, 110.0, 70.0), edit_margin: false };
+        keep_envelope_source(&mut n, Some(source));
+        let shift = |n: &Node| {
+            let NodeKind::Envelope { options, .. } = &n.kind else { panic!("an envelope") };
+            options.bounds_shift
+        };
+        assert_eq!(shift(&n), [10.0, 25.0, 30.0, 50.0]);
+        let source = envelope_source(&n);
+        n.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(2), vec![]));
+        keep_envelope_source(&mut n, source);
+        assert_eq!(shift(&n), [0.0; 4]);
+    }
+
+    /// Replacing objects in the art of opacity masks, symbols, graph designs and patterns keeps the boxes of
+    /// the envelopes around them there. An envelope around the object that has the mask stays as it is, and the
+    /// art of a symbol variant with the ids of its base symbol's art is not measured for them.
+    #[test]
+    fn replacing_objects_in_stored_art_keeps_the_boxes_of_the_envelopes_around_them() {
+        let path = |id, r: Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let (had, art) = (Rect::new(10.0, 20.0, 110.0, 70.0), Rect::new(40.0, 30.0, 60.0, 45.0));
+        // Each object is in two envelopes, whose ids follow its own.
+        let nested_of = |id: u64, r: Rect| {
+            let inner = flat_envelope(id + 1, path(id, r), Affine::IDENTITY, EnvelopeOptions::NEW);
+            Arc::new(flat_envelope(id + 2, inner, Affine::IDENTITY, EnvelopeOptions::NEW))
+        };
+        let nested = |id: u64| nested_of(id, had);
+        let mut doc = crate::Document::new(200.0, 200.0);
+        let mask = Box::new(crate::OpacityMask::new(Node::clone(&nested(20)), true));
+        let masked = path(11, Rect::new(0.0, 0.0, 30.0, 30.0)).with_mask(Some(mask));
+        let owner = flat_envelope(10, masked, Affine::IDENTITY, EnvelopeOptions::NEW);
+        doc.insert(Some(doc.layers[0].id), 0, owner).unwrap();
+        doc.symbols.push(crate::Symbol { name: "Variant".into(), art: nested_of(30, Rect::new(0.0, 0.0, 300.0, 300.0)), dynamic: false });
+        doc.symbols.push(crate::Symbol { name: "S".into(), art: nested(30), dynamic: false });
+        doc.set_symbol_variant("Variant", Some(&crate::SymbolVariant { of: "S".into(), swaps: vec![] }));
+        doc.graph_designs.push(crate::GraphDesign { name: "G".into(), art: nested(40) });
+        doc.patterns.push(crate::PatternDef::new("P", vec![nested(50)]));
+        let options = |doc: &crate::Document, id| match &doc.stored_node(NodeId(id)).unwrap().0.kind {
+            NodeKind::Envelope { options, .. } => *options,
+            kind => panic!("{kind:?}"),
+        };
+        let measured = doc.stored_envelopes_around([NodeId(20)].into());
+        let mut measured: Vec<u64> = measured.into_iter().map(|(_, n)| n.id.0).collect();
+        measured.sort_unstable();
+        assert_eq!(measured, [21, 22], "the envelopes in the mask, and not the one around the masked object");
+        let ids = [20, 30, 40, 50].map(NodeId);
+        let replace = |doc: &mut crate::Document| ids.iter().for_each(|id| *doc.stored_node_mut(*id).unwrap() = path(id.0, art));
+        for batch in [true, false] {
+            let mut doc = doc.clone();
+            if batch {
+                doc.keep_envelope_sources(&ids, replace);
+            } else {
+                ids.iter().for_each(|id| doc.keep_envelope_sources(&[*id], |doc| *doc.stored_node_mut(*id).unwrap() = path(id.0, art)));
+            }
+            for id in ids {
+                for envelope in [id.0 + 1, id.0 + 2] {
+                    let got = source_bounds(doc.stored_node(NodeId(envelope)).unwrap().0);
+                    assert!(side_distance(got, had) < 1e-6, "envelope {envelope}, all at once {batch}: {got:?}");
+                }
+                assert_ne!(options(&doc, id.0 + 1).bounds_shift, [0.0; 4], "the art of object {} is smaller", id.0);
+            }
+            assert_eq!(options(&doc, 10), EnvelopeOptions::NEW, "the envelope around the masked object");
+        }
+    }
+
+    /// An envelope in a replaced object goes where the edit puts it, with what it holds.
+    #[test]
+    fn replacing_an_object_leaves_the_envelopes_in_it_to_the_edit() {
+        let path = Node::path(NodeId(12), craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 110.0, 70.0)), crate::Appearance::default_art());
+        let envelope = flat_envelope(11, path, Affine::IDENTITY, EnvelopeOptions::NEW);
+        let mut doc = crate::Document::new(200.0, 200.0);
+        doc.insert(Some(doc.layers[0].id), 0, Node::group(NodeId(10), vec![Arc::new(envelope)])).unwrap();
+        let to = Affine::translate((60.0, 5.0));
+        doc.keep_envelope_sources(&[NodeId(10), NodeId(12)], |doc| doc.node_mut(NodeId(10)).unwrap().transform(to, true));
+        let source = source_bounds(doc.node(NodeId(11)).unwrap());
+        assert!(side_distance(source, Rect::new(70.0, 25.0, 170.0, 75.0)) < 1e-6, "{source:?}");
+    }
+
+    /// Replacing siblings in one envelope, and an object in an envelope that is itself in a replaced group,
+    /// one after the other keeps the box of each envelope.
+    #[test]
+    fn replacing_objects_one_by_one_keeps_the_boxes_of_their_envelopes() {
+        let path = |id, r: Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let inner = flat_envelope(11, path(12, Rect::new(10.0, 20.0, 110.0, 70.0)), Affine::IDENTITY, EnvelopeOptions::NEW);
+        let members = [
+            path(13, Rect::new(0.0, 0.0, 20.0, 20.0)),
+            path(14, Rect::new(180.0, 150.0, 200.0, 190.0)),
+            Node::group(NodeId(15), vec![Arc::new(inner)]),
+        ];
+        let outer = flat_envelope(10, Node::group(NodeId(16), members.map(Arc::new).to_vec()), Affine::IDENTITY, EnvelopeOptions::NEW);
+        let mut doc = crate::Document::new(200.0, 200.0);
+        doc.insert(Some(doc.layers[0].id), 0, outer).unwrap();
+        let sources = |doc: &crate::Document| [10, 11].map(|id| source_bounds(doc.node(NodeId(id)).unwrap()));
+        let before = sources(&doc);
+        let done = doc.keep_envelope_sources_each(&[12, 13, 14, 15].map(NodeId), |doc, id| {
+            // The group stays as it is.
+            if id != NodeId(15) {
+                let b = doc.node(id).ok_or(id)?.geometric_bounds().ok_or(id)?;
+                *doc.node_mut(id).ok_or(id)? = path(id.0, b.inflate(5.0, 5.0));
+            }
+            Ok::<(), NodeId>(())
+        });
+        assert_eq!(done, Ok(()));
+        for (kept, had) in sources(&doc).into_iter().zip(before) {
+            assert!(side_distance(kept, had) < 1e-6, "{had:?} became {kept:?}");
+        }
+        let shifts = [10, 11].map(|id| match &doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Envelope { options, .. } => options.bounds_shift[0],
+            kind => panic!("{kind:?}"),
+        });
+        assert!(shifts[0] < 0.0 && shifts[1] < 0.0, "the art is larger than what it replaced: {shifts:?}");
+        assert_eq!(doc.keep_envelope_sources_each(&[NodeId(13)], |_, id| Err(id)), Err(NodeId(13)));
     }
 
     /// How far the border of `m` strays from the ellipse in `r`, in points (measured across the
@@ -1223,6 +1573,75 @@ mod tests {
         assert_eq!((m.rows, m.cols), (1, 1));
     }
 
+    /// The lines through several points go together, next to each other or not, and the curves they
+    /// crossed come back as they were before the lines. A corner has no line, an edge point one.
+    #[test]
+    fn mesh_lines_through_several_points_are_removed_together() {
+        use std::collections::BTreeSet;
+        let e = shapes::ellipse(Rect::new(100.0, 100.0, 500.0, 400.0));
+        let made = GradientMesh::for_path(&e, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+        let mut lined = made.clone();
+        for p in [Point::new(200.0, 330.0), Point::new(260.0, 250.0), Point::new(380.0, 180.0)] {
+            lined.add_lines_at(p, 0.0).unwrap();
+        }
+        assert_eq!((lined.rows, lined.cols), (4, 4));
+        let mut m = lined.clone();
+        let all = [m.idx(0, 0), m.idx(1, 1), m.idx(2, 2), m.idx(3, 3)];
+        assert!(m.remove_lines_through(&BTreeSet::from(all)));
+        assert_eq!((m.rows, m.cols, m.points.len()), (1, 1, 4));
+        for (k, (now, was)) in m.points.iter().zip(&made.points).enumerate() {
+            let moved = now.handles.iter().zip(&was.handles).map(|(a, b)| (*a - *b).hypot()).fold(0.0, f64::max);
+            assert!(now.p.distance(was.p) < 1e-6 && moved < 1e-2, "point {k}: {now:?}, made as {was:?}");
+        }
+        // Columns 1 and 3 by points of the top and bottom edges: every row stays.
+        let mut m = lined.clone();
+        assert!(m.remove_lines_through(&BTreeSet::from([m.idx(0, 1), m.idx(4, 3)])));
+        assert_eq!((m.rows, m.cols), (4, 2));
+        assert_eq!(m.points[m.idx(2, 1)].p, lined.points[lined.idx(2, 2)].p);
+        for points in [vec![], vec![lined.idx(0, 0), lined.idx(4, 4)], vec![lined.idx(1, 1), lined.points.len()]] {
+            let mut m = lined.clone();
+            assert!(!m.remove_lines_through(&points.iter().copied().collect()), "{points:?}");
+            assert_eq!(m, lined);
+        }
+    }
+
+    #[test]
+    fn removing_adjacent_mesh_lines_preserves_unevenly_split_edges() {
+        use std::collections::BTreeSet;
+
+        let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for horizontal in [true, false] {
+            let mut mesh = GradientMesh::for_path(&rect, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+            let (end, ahead, back, handle) = if horizontal {
+                (mesh.idx(0, 1), H_RIGHT, H_LEFT, Vec2::new(0.0, 100.0))
+            } else {
+                (mesh.idx(1, 0), H_DOWN, H_UP, Vec2::new(100.0, 0.0))
+            };
+            mesh.points[0].handles[ahead] = handle;
+            mesh.points[end].handles[back] = handle;
+            let removed = if horizontal {
+                mesh.insert_col(0, 0.7);
+                mesh.insert_col(1, 0.97);
+                [mesh.idx(0, 1), mesh.idx(0, 2)]
+            } else {
+                mesh.insert_row(0, 0.7);
+                mesh.insert_row(1, 0.97);
+                [mesh.idx(1, 0), mesh.idx(2, 0)]
+            };
+            let mut edited = mesh.clone();
+            edited.points[removed[0]].handles[back] += Vec2::new(11.0, -9.0);
+            let removed = BTreeSet::from(removed);
+            assert!(mesh.remove_lines_through(&removed));
+            assert_eq!((mesh.rows, mesh.cols), (1, 1));
+            assert!((mesh.points[0].handles[ahead] - handle).hypot() < 1e-6);
+            assert!((mesh.points[end].handles[back] - handle).hypot() < 1e-6);
+            assert!(edited.remove_lines_through(&removed));
+            let chord = (edited.points[end].p - edited.points[0].p) / 3.0;
+            assert_eq!(edited.points[0].handles[ahead], chord);
+            assert_eq!(edited.points[end].handles[back], -chord);
+        }
+    }
+
     /// A point outside the mesh within the tolerance locates the nearest point of its edge.
     #[test]
     fn mesh_locate_within_reaches_the_edge() {
@@ -1282,6 +1701,31 @@ mod tests {
         // A corner in another space mixes them all in RGB.
         m.points[1].color = Color::rgb(1.0, 0.0, 0.0);
         assert!(matches!(m.color_at(0, 0, 0.5, 0.5).0, Color::Rgb { .. }));
+    }
+
+    /// Under a working RGB space other than sRGB, a mesh that mixes in display RGB shows the mix of
+    /// the colors its corners show, and corners of one color keep that color, one the display can't
+    /// show too.
+    #[test]
+    fn an_rgb_mesh_shows_the_mix_of_its_corners_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.5, 0.3, 0.4), Color::lab(70.0, -20.0, 30.0));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut m = GradientMesh::for_path(&square, 1, 1, a, MeshAppearance::Flat, 0.0).unwrap();
+            m.points[0].color = b;
+            let (shown, other) = (a.to_rgb(), b.to_rgb());
+            let want = [0, 1, 2].map(|i| shown[i] * 0.75 + other[i] * 0.25);
+            let got = m.color_at(0, 0, 0.5, 0.5).0.to_rgb();
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            let green = Color::rgb(0.0, 1.0, 0.0);
+            let mut flat = GradientMesh::for_path(&square, 1, 1, green, MeshAppearance::Flat, 0.0).unwrap();
+            assert_eq!(flat.color_at(0, 0, 0.3, 0.6).0, green);
+            // At a corner the others don't count.
+            flat.points[3].color = a;
+            assert_eq!(flat.color_at(0, 0, 0.0, 0.0).0, green);
+        });
     }
 
     /// #3232: the Appearance highlight lightens each point towards white in its own model, so a
@@ -1374,6 +1818,23 @@ mod tests {
         assert!(m.pieces(8).is_empty(), "invalid meshes produce no pieces");
     }
 
+    /// A limit that the pieces fit gives them all, and one below their number, or below the number
+    /// of patches, gives none.
+    #[test]
+    fn mesh_pieces_within_a_limit_are_all_of_them_or_none() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::rgb(1.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::rgb(0.0, 0.0, 1.0);
+        let all = m.pieces(8);
+        assert!(all.len() > 2, "one patch keeps its quads");
+        assert_eq!(m.pieces_within(8, all.len()), Some(all.clone()));
+        for most in [all.len() - 1, 2, 1, 0] {
+            assert_eq!(m.pieces_within(8, most), None, "{most}");
+        }
+        m.points.pop();
+        assert_eq!(m.pieces_within(8, 0), Some(vec![]), "a damaged mesh has no pieces");
+    }
+
     #[test]
     fn opaque_mesh_pieces_overlap_across_patches_without_changing_paint() {
         let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
@@ -1455,7 +1916,24 @@ mod tests {
         let plain = mesh_quad_nodes(&m, 8);
         assert!(!plain.is_empty());
         assert!(plain.iter().all(|n| n.extras().mesh_ink_sources.is_none()));
-        let tracked = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        let inks_only = crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8));
+        assert!(!inks_only.is_empty());
+        assert!(inks_only.iter().all(|n| n.appearance.fill().unwrap().mesh_source.is_none()));
+        let tracked = crate::with_mesh_sources(|| crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)));
+        // Each piece names the mesh, and the mesh the colors of its pieces, until a piece is recolored.
+        let source = |n: &Node, recolor: Option<Paint>| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.mesh_source.as_ref()?.of(recolor.as_ref().unwrap_or(&f.paint)).cloned(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let cut = source(&tracked[0], None).unwrap();
+        assert_eq!(cut.mesh, m);
+        for n in &tracked {
+            assert!(source(n, None).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+            assert!(source(n, Some(Paint::solid(Color::BLACK))).is_none());
+        }
+        assert!(source(&plain[0], None).is_none());
         let uses_ink = |n: &Node| n.extras().mesh_ink_sources.as_ref().is_some_and(|s| s.iter().any(|(_, name)| name.as_deref() == Some("Ink")));
         assert!(tracked.iter().any(uses_ink));
         let process: Vec<_> = tracked.iter().filter(|n| n.geometric_bounds().unwrap().x1 <= 200.0).collect();
@@ -1476,6 +1954,83 @@ mod tests {
         assert!(zero.iter().all(|n| n.extras().mesh_ink_sources.is_none()), "zero tint loses no ink");
         m.points.pop();
         assert!(crate::symbol_overrides::with_source_inks(|| mesh_quad_nodes(&m, 8)).is_empty(), "malformed meshes have no sources");
+    }
+
+    /// Pieces recolored with their mesh name it in its new colors. One that had another color before does not.
+    #[test]
+    fn recolored_mesh_pieces_name_their_mesh_in_its_new_colors() {
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 2, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        m.points[0].color = Color::BLACK;
+        let mut pieces = crate::with_mesh_sources(|| mesh_quad_nodes(&m, 8));
+        assert!(pieces.len() > 2);
+        pieces[0].appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let mut art = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+        crate::recolor_with_mesh_sources(&mut art, |n| {
+            crate::inks::visit_node_colors(n, &mut |c, _, _, _| {
+                let Color::Rgb { r, .. } = *c else { panic!("{c:?} is no RGB color") };
+                *c = Color::gray(1.0 - r);
+            });
+        });
+        let source = |n: &Node| {
+            let fill = n.appearance.fill().unwrap();
+            fill.mesh_source.as_ref().and_then(|s| s.of(&fill.paint)).cloned()
+        };
+        let (first, others) = art.children().unwrap().split_first().unwrap();
+        assert!(source(first).is_none());
+        let cut = source(&others[0]).unwrap();
+        let colors: Vec<Color> = cut.mesh.points.iter().map(|p| p.color).collect();
+        assert_eq!((colors[0], &colors[1..]), (Color::gray(1.0), &[Color::gray(0.0); 5][..]));
+        for n in others {
+            assert!(source(n).is_some_and(|other| Arc::ptr_eq(&other, &cut)), "one mesh for all pieces");
+            let color = n.appearance.fill().unwrap().paint.color().unwrap();
+            assert!(cut.colors().iter().any(|(own, _)| *own == color), "{color:?}");
+        }
+    }
+
+    /// The pieces of a patch keep its corners and how much of each they show, during a separation and
+    /// for swatches with a plate only. Two inks of one color are told apart, and nothing is saved.
+    #[test]
+    fn mesh_pieces_keep_the_inks_they_mix_during_a_separation() {
+        let ink = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut m = GradientMesh::for_path(&square, 1, 1, ink, MeshAppearance::Flat, 0.0).unwrap();
+        for (c, name) in ["Gold", "Rust"].into_iter().enumerate() {
+            for r in 0..=1 {
+                let i = m.idx(r, c);
+                m.points[i].set_paint(&Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 });
+            }
+        }
+        let fill = |n: &Node| match n.appearance.items.as_slice() {
+            [AppearanceItem::Fill(f)] => f.clone(),
+            items => panic!("one fill: {items:?}"),
+        };
+        let plain = mesh_quad_nodes(&m, 8);
+        assert_eq!(plain.len(), 1, "one color, one piece");
+        assert!(fill(&plain[0]).mesh_inks.is_none());
+        let converted = crate::with_mesh_inks(|_| false, || mesh_quad_nodes(&m, 8));
+        assert!(converted.len() == 1 && fill(&converted[0]).mesh_inks.is_none(), "no swatch has a plate");
+
+        let kept = crate::with_mesh_inks(|name| name == "Gold", || mesh_quad_nodes(&m, 8));
+        assert_eq!(kept.len(), 64, "the tint of Gold changes over the patch");
+        let gold: Vec<f32> = kept
+            .iter()
+            .map(|n| {
+                let f = fill(n);
+                let inks = f.mesh_inks.as_ref().unwrap();
+                let (corners, weights) = inks.of(&f.paint).unwrap();
+                assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{weights:?}");
+                assert!(inks.of(&Paint::solid(Color::BLACK)).is_none(), "a recolored piece has other inks");
+                corners.iter().zip(weights).filter(|((_, name, _), _)| name.as_deref() == Some("Gold")).map(|(_, w)| w).sum()
+            })
+            .collect();
+        for (i, share) in gold.iter().enumerate() {
+            let want = 1.0 - ((i % 8) as f32 + 0.5) / 8.0;
+            assert!((share - want).abs() < 1e-6, "piece {i}: {share}, not {want}");
+        }
+        let saved = serde_json::to_string(&kept[0]).unwrap();
+        assert!(!saved.contains("Gold"), "{saved}");
+        assert_eq!(mesh_quad_nodes(&m, 8), plain, "nothing is kept after the separation");
     }
 
     /// Alt-clicking a point of a mesh from a file with fewer points than its rows and columns need
@@ -1519,6 +2074,11 @@ mod tests {
                 let outline = c.knockout_outline().unwrap_or_else(|| panic!("masked {masked}: an outline"));
                 let NodeKind::Path { path, .. } = &outline.kind else { panic!("a path") };
                 assert_eq!(path.anchor_count(), 3);
+                assert!(c.knocked_out_outline().is_some_and(|o| Arc::ptr_eq(o, outline)), "masked {masked}");
+                // A piece whose opacity and mask define its knockout shape knocks out by its own alpha.
+                let mut shaped = (**c).clone();
+                shaped.knockout_shape = true;
+                assert!(shaped.knockout_outline().is_some() && shaped.knocked_out_outline().is_none(), "masked {masked}");
             }
         }
         // A clip group or masked image that is not a piece knocks out by what it paints.
@@ -1527,6 +2087,235 @@ mod tests {
         let piece = Arc::make_mut(&mut children[0]);
         piece.extras_mut().warp_piece = false;
         assert!(piece.knockout_outline().is_none());
+    }
+
+    /// The group of a mesh-warped image's pieces leaves out the image's visible Pathfinder effect,
+    /// which does nothing on an image, and keeps the hidden one.
+    #[test]
+    fn mesh_warp_image_leaves_out_the_images_pathfinder_effect() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        for masked in [false, true] {
+            assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
+    }
+
+    /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that
+    /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
+    #[test]
+    fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the overlap
+        // makes a piece about as large as one of 39 cells. With 100, some pieces also have the center
+        // of a cell of 97 or 103 cells, and with 128 that of a cell of 131.
+        let counts = [4_usize, 10, 11, 16, 40, 100];
+        // On the page the image is as large as its pixels, thin and sheared, and so large that the
+        // overlap of a piece is half a point. The last two are cut into equilateral pieces, not bent.
+        for (xf, bent, counts) in [
+            (Affine::IDENTITY, 400.0, &counts[..]),
+            (Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0]), 400.0, &counts[..]),
+            (Affine::scale(20.0), 400.0, &counts[..]),
+            (Affine::new([20.0, 0.0, -10.0, 10.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[128][..]),
+            (Affine::new([60.0, 0.0, -30.0, 30.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[100][..]),
+        ] {
+            let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / bent);
+            let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            // The pieces as they were cut, and scaled out of proportion and in proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5), Affine::scale(0.1)] {
+                for &cells in counts {
+                    let mut g = mesh_warp_image(&n, &im, &bend, cells, false, false);
+                    g.transform(since, true);
+                    let pieces = g.children().unwrap();
+                    assert_eq!(pieces.len(), 2 * cells * cells);
+                    for (at, piece) in pieces.iter().enumerate() {
+                        let mut piece = (**piece).clone();
+                        move_warp_piece(&mut piece, &next);
+                        let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                        // Two pieces a cell, by rows.
+                        let side = 400.0 / cells as f64;
+                        let (x, y) = (side * (at / 2 % cells) as f64, side * (at / (2 * cells)) as f64);
+                        let corner = if at % 2 == 0 { (side, 0.0) } else { (0.0, side) };
+                        for (dx, dy) in [(0.0, 0.0), (side, side), corner] {
+                            let p = Point::new(x + dx, y + dy);
+                            let want = next(since * bend(xf * p));
+                            let got = moved.xf * p;
+                            assert!(got.distance(want) < 1e-6, "{cells} cells, {xf:?} {since:?} piece {at}: {got:?} {want:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pieces of a distorted image reach past their triangles by a distance of their own. A bending
+    /// map takes the corners they are clipped by, so that they keep it.
+    #[test]
+    fn moved_pieces_of_a_distorted_image_keep_their_overlap() {
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 100,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.set_image_corners([(0.0, 0.0), (400.0, 30.0), (380.0, 300.0), (20.0, 200.0)].map(Point::from)).unwrap();
+        // With 4 cells the overlap is less than 2% of a side.
+        for cells in [4_usize, 8, 32] {
+            let g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let want = warp_piece_corners(piece).unwrap().map(next);
+                let mut piece = (**piece).clone();
+                move_warp_piece(&mut piece, &next);
+                let got = warp_piece_corners(&piece).unwrap();
+                let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
+                assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    /// The triangle a piece was cut with stays its clip while the piece is scaled out of proportion or
+    /// moved through a point map, for a warped image and for a distorted one. It follows an image that is
+    /// moved inside the piece.
+    #[test]
+    fn pieces_hold_the_triangle_they_were_cut_with() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 100,
+            height: 50,
+            xf: Affine::scale(4.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 300.0);
+        let off = |piece: &Node| {
+            let clipped = warp_piece_corners(piece).unwrap();
+            let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+            let cut = cut_outline(piece, own).unwrap();
+            [0, 1, 2].map(|i| cut[i].distance(clipped[i])).into_iter().fold(0.0, f64::max)
+        };
+        for overlap in [None, Some(0.5)] {
+            let mut g = warp_image_pieces(&n, &im, &|p| p, (4, None), (false, false), overlap, None);
+            g.transform(Affine::scale_non_uniform(5.0, 0.5), true);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 32);
+            for (at, piece) in pieces.iter().enumerate() {
+                assert!(off(piece) < 1e-2, "{overlap:?}, piece {at}, scaled: {}", off(piece));
+                let mut moved = (**piece).clone();
+                move_warp_piece(&mut moved, &bend);
+                assert!(off(&moved) < 1e-2, "{overlap:?}, piece {at}, bent: {}", off(&moved));
+                let image = Arc::make_mut(&mut moved.children_mut().unwrap()[1]);
+                let NodeKind::Image(own) = &mut image.kind else { panic!("an image") };
+                own.xf = Affine::translate((30.0, 0.0)) * own.xf;
+                assert!((off(&moved) - 30.0).abs() < 1e-2, "{overlap:?}, piece {at}, image moved: {}", off(&moved));
+            }
+        }
+    }
+
+    /// A piece matches a cell, including when the whole group scales. Moving the image can leave a cell
+    /// under the clip, while shrinking the image about the clip's incenter makes the outline too large
+    /// to match.
+    #[test]
+    fn a_warp_cell_is_told_from_a_piece_whose_image_moved() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 400,
+            height: 400,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let cells = 4;
+        for since in [Affine::IDENTITY, Affine::scale(0.1), Affine::scale(20.0)] {
+            let mut g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), None, None);
+            g.transform(since, true);
+            let pieces = g.children().unwrap();
+            assert_eq!(pieces.len(), 2 * cells * cells);
+            for (at, piece) in pieces.iter().enumerate() {
+                let clipped = warp_piece_corners(piece).unwrap();
+                let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                assert!(is_warp_cell(own, clipped), "{since:?}, piece {at}: {clipped:?}");
+                // Two cells to the right, the image is still under the two right columns.
+                let mut moved = own.clone();
+                moved.xf = own.xf * Affine::translate((200.0, 0.0));
+                let covered = at / 2 % cells >= 2;
+                assert_eq!(is_warp_cell(&moved, clipped), covered, "{since:?}, piece {at}: {clipped:?}");
+                let mut shrunk = own.clone();
+                shrunk.xf = shrink_about_incenter(clipped) * own.xf;
+                assert!(!is_warp_cell(&shrunk, clipped), "{since:?}, piece {at}: {clipped:?}");
+            }
+        }
+    }
+
+    /// Scales by 0.6 about the incenter of triangle `t`.
+    fn shrink_about_incenter(t: [Point; 3]) -> Affine {
+        let sides = [0, 1, 2].map(|i| t[(i + 1) % 3].distance(t[(i + 2) % 3]));
+        let perimeter: f64 = sides.iter().sum();
+        let center = t.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+        Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center)
+    }
+
+    /// Every piece of a distorted image's mesh gives the overlap the mesh was cut with, times the
+    /// scale of the group, for small cells and for thin ones whose growth is limited. A piece whose
+    /// image was shrunk about the incenter gives a larger overlap, and one whose image was moved by half a
+    /// cell gives none.
+    #[test]
+    fn pieces_grown_about_their_incenters_share_one_overlap() {
+        let cells = 8;
+        for height in [1.0, 0.01] {
+            let im = crate::ImageObject {
+                key: "pic".into(),
+                width: 100,
+                height: 100,
+                xf: Affine::scale_non_uniform(1.0, height),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            for scale in [0.1, 1.0, 2.0, 20.0] {
+                let mut g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), Some(0.5), None);
+                g.transform(Affine::scale(scale), true);
+                let pieces = g.children().unwrap();
+                assert_eq!(pieces.len(), 2 * cells * cells);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let case = format!("height {height}, scale {scale}, piece {at}");
+                    let clipped = warp_piece_corners(piece).unwrap();
+                    let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                    let overlap = grown_cell_overlap(own, clipped).unwrap();
+                    assert!((overlap / scale - 0.5).abs() < 1e-6, "{case}: {overlap}");
+                    let mut shrunk = own.clone();
+                    shrunk.xf = shrink_about_incenter(clipped) * own.xf;
+                    let overlap = grown_cell_overlap(&shrunk, clipped).unwrap();
+                    assert!(overlap / scale > 0.75, "{case}, shrunk: {overlap}");
+                    let mut moved = own.clone();
+                    moved.xf = own.xf * Affine::translate((6.25, 0.0));
+                    assert_eq!(grown_cell_overlap(&moved, clipped), None, "{case}, moved");
+                }
+            }
+        }
     }
 
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.
@@ -1553,6 +2342,26 @@ mod tests {
                 }
             });
             assert_eq!(pieces, [true; 8], "masked {masked}");
+        }
+    }
+
+    /// A blend above the art it clips still clips it once expanded, and one that isn't a clipping
+    /// path takes no mark.
+    #[test]
+    fn an_expanded_blend_stays_the_clipping_path() {
+        let path = |id: u64, x: f64| {
+            let r = craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        for marked in [true, false] {
+            let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![path(3, 0.0), path(4, 50.0)], spec: Default::default() });
+            blend.set_clipping_path(marked);
+            let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![path(1, 0.0), Arc::new(blend)], clip: true });
+            let out = expand_deep(&clip, None);
+            let members = out.children().unwrap();
+            assert!(matches!(members[1].kind, NodeKind::Group { .. }), "{marked}: the blend is expanded");
+            assert_eq!(members[1].is_clipping_path(), marked);
+            assert_eq!(out.clipping_path().map(|n| n.id), Some(NodeId(if marked { 2 } else { 1 })));
         }
     }
 

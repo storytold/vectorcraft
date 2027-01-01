@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft::pdf::write::backend as krilla;
 use craft_geom::Affine;
-use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
@@ -101,6 +103,28 @@ fn a_spot_color_writes_the_image_in_its_ink() {
     assert!(String::from_utf8_lossy(&out).contains("/Separation/Ink"), "the ink's Separation space");
 }
 
+/// The spaces of an image have the shortened name of an ink whose own is past 127 bytes.
+#[test]
+fn an_image_in_a_spot_ink_with_a_long_name_has_its_shortened_name() {
+    let name = "v".repeat(128);
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some(name.clone()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(spot));
+    let Some(ink) = d.swatches.iter_mut().find(|s| s.name == "Ink") else { panic!("the Ink swatch") };
+    ink.name.clone_from(&name);
+    let shortened = |out: &ExportReport| out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+    let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    let found = images(&out.bytes);
+    assert!(found.contains(&("DeviceN".into(), vec![name[..127].into()], true)), "{found:?}");
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(text.contains(&format!("/Separation/{}/", &name[..127])) && !text.contains(&name), "{text}");
+    assert_eq!(shortened(&out), 1, "{:?}", out.warnings);
+    // A PDF/A file writes the image in process colors, so it has no name to shorten.
+    let settings = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    let out = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("without the spot ink")), "{:?}", out.warnings);
+    assert_eq!(shortened(&out), 0, "{:?}", out.warnings);
+}
+
 #[test]
 fn a_spot_colorized_image_keeps_the_ink_values_of_its_swatch() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 0.75, 0.75, 0.1), swatch: Some("Ink".into()), tint: 1.0 };
@@ -155,6 +179,33 @@ fn an_overprinting_colorized_image_sets_overprint() {
     assert!(images(&pdf(&d)).is_empty(), "{:?}", images(&pdf(&d)));
 }
 
+/// The canvas draws a colorized image that overprints in its blend mode only, white included. Difference
+/// is Normal on spot inks, so an image in it still overprints them.
+#[test]
+fn a_colorized_image_with_a_blend_mode_overprints_only_where_spot_inks_take_the_mode_as_normal() {
+    let written = |color: Color, (blend, opacity): (BlendMode, f32), overprint: bool| {
+        let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(color)));
+        d.setup.discard_white_overprint = false;
+        let id = d.layers[0].children().unwrap()[0].id;
+        let n = d.node_mut(id).unwrap();
+        (n.blend, n.opacity) = (blend, opacity);
+        n.extras_mut().colorize_overprint = overprint;
+        pdf(&d)
+    };
+    let [black, white] = [1.0, 0.0].map(|k| Color::cmyk(0.0, 0.0, 0.0, k));
+    for look in [(BlendMode::Multiply, 1.0), (BlendMode::Screen, 1.0), (BlendMode::Multiply, 0.5)] {
+        for color in [black, white] {
+            let overprinting = written(color, look, true);
+            assert_eq!(images(&overprinting).len(), 2, "{color:?} in {look:?}: the image and its soft mask");
+            assert!(overprinting == written(color, look, false), "{color:?} in {look:?} is written as one that knocks out");
+        }
+    }
+    for blend in [BlendMode::Normal, BlendMode::Difference] {
+        let pdf = written(black, (blend, 1.0), true);
+        assert!(String::from_utf8_lossy(&pdf).contains("/OP true/op true"), "{blend:?}");
+    }
+}
+
 /// Registration prints on every plate: the process inks and the document's spot inks.
 #[test]
 fn registration_writes_the_image_in_every_ink() {
@@ -170,6 +221,190 @@ fn registration_writes_the_image_in_every_ink() {
     let found = images(&pdf(&d));
     let all = ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Grouped Ink"].map(String::from).to_vec();
     assert!(found.contains(&("DeviceN".into(), all, true)), "{found:?}");
+}
+
+/// An image in Registration names only the spot swatches with a color of their own, so only their
+/// names are shortened.
+#[test]
+fn registration_shortens_only_the_ink_names_it_writes() {
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let name = "v".repeat(128);
+    for (paint, shortened) in [(Paint::None, 0), (Paint::solid(Color::cmyk(1.0, 0.0, 1.0, 0.0)), 1)] {
+        let mut d = doc(ColorMode::Cmyk, Some(reg.clone()));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        let out = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let mut inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+        inks.extend((shortened == 1).then(|| name[..127].to_string()));
+        let found = images(&out.bytes);
+        assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+        let warned = out.warnings.iter().filter(|w| w.contains("PDF's 127 bytes")).count();
+        assert_eq!(warned, shortened, "{:?}", out.warnings);
+    }
+}
+
+/// An image colorized with a spot swatch named for a process plate is in that process ink, and
+/// Registration writes such a swatch on that plate alone, beside the other spot inks. A composite
+/// print job keeps the swatch's own color.
+#[test]
+fn a_spot_swatch_named_for_a_process_plate_writes_the_image_in_that_ink() {
+    let orange = Color::cmyk(0.0, 0.5, 1.0, 0.0);
+    let named = |colorize: Paint| {
+        let mut d = doc(ColorMode::Cmyk, Some(colorize));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(orange), global: true, spot: true });
+        d
+    };
+    let d = named(Paint::Solid { color: orange.tinted(0.5), swatch: Some("Cyan".into()), tint: 0.5 });
+    let cyan = ("DeviceN".to_string(), vec!["Cyan".to_string()], true);
+    let found = images(&pdf(&d));
+    assert!(found.contains(&cyan), "{found:?}");
+    let job = print(&d, &PrintOptions { colors: DocumentColors::Profile, uncompressed: true, ..Default::default() }).unwrap();
+    let found = images(&job.bytes);
+    assert!(found.iter().any(|(_, _, masked)| *masked), "composite print: {found:?}");
+    assert!(!found.iter().any(|(space, _, _)| space == "DeviceN"), "composite print: {found:?}");
+
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let found = images(&pdf(&named(all)));
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(String::from).to_vec();
+    assert!(found.contains(&("DeviceN".into(), inks, true)), "{found:?}");
+}
+
+/// An image colorized with a spot swatch named for a process plate is in that process ink on the
+/// page and in the swatch's own color in an opacity mask, one image for each, whichever is drawn
+/// first.
+#[test]
+fn an_image_in_an_ink_named_for_a_process_plate_is_written_apart_for_opacity_masks() {
+    let orange = Color::cmyk(0.0, 0.2, 1.0, 0.0);
+    for masked_at in [0, 1] {
+        let mut d = doc(ColorMode::Cmyk, Some(Paint::Solid { color: orange, swatch: Some("Cyan".into()), tint: 1.0 }));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(orange), global: true, spot: true });
+        let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+        let magenta = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+        let masked = Node::path(d.alloc_id(), square, magenta).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
+        d.insert(d.default_layer(), masked_at, masked).unwrap();
+        let out = pdf(&d);
+        let mut found = image_samples(&out);
+        found.sort();
+        let (page, mask) = (vec![255, 255], [0, 51, 255, 0].repeat(2));
+        assert_eq!(found, [("DeviceCMYK".to_string(), mask), ("DeviceN".to_string(), page)], "masked object at {masked_at}");
+        assert!(images(&out).contains(&("DeviceN".into(), vec!["Cyan".into()], true)), "masked object at {masked_at}: {:?}", images(&out));
+    }
+}
+
+/// An opaque image in a spot swatch named for a process plate has, in an opacity mask, the tints of
+/// the swatch's own color, each converted after it is tinted.
+#[test]
+fn an_opaque_image_in_an_ink_named_for_a_process_plate_is_tinted_before_conversion_in_a_mask() {
+    let red = Color::lab(50.0, 80.0, 70.0);
+    let mut d = doc(ColorMode::Rgb, Some(Paint::Solid { color: red, swatch: Some("Cyan".into()), tint: 1.0 }));
+    d.swatches.retain(|w| w.name != "Cyan");
+    d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(red), global: true, spot: true });
+    d.images.insert("pic".into(), ImageBlob::png(gray_png(2, 1, vec![127, 127])));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let masked = Node::path(d.alloc_id(), square, black).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    let mut found = image_samples(&pdf(&d));
+    found.retain(|(space, _)| space != "DeviceN");
+    let samples: Vec<Vec<u8>> = found.into_iter().map(|(_, samples)| samples).collect();
+    let want = red.tinted(128.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    assert_eq!(samples, [want.repeat(2)]);
+}
+
+/// A spot swatch named for a process plate whose paint is not a solid color is no ink: an image
+/// colorized with a link to it is in the color the link stores.
+#[test]
+fn an_image_in_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_color() {
+    let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+    for paint in [gradient, Paint::None] {
+        let link = Paint::Solid { color: Color::cmyk(0.0, 0.2, 1.0, 0.0), swatch: Some("Cyan".into()), tint: 1.0 };
+        let mut d = doc(ColorMode::Cmyk, Some(link));
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: paint.clone(), global: true, spot: true });
+        assert_eq!(image_samples(&pdf(&d)), [("DeviceCMYK".to_string(), [0, 51, 255, 0].repeat(2))], "{paint:?}");
+    }
+}
+
+/// An image colorized with Registration is in every ink while a DeviceN space of the file holds
+/// them: 8 in PDF 1.4 and 32 in PDF 1.7. With more it is in the process inks, with a warning.
+#[test]
+fn a_registration_image_respects_the_pdf14_devicen_colorant_limit() {
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let (pdf14, pdf17) = (Compatibility::Pdf14, Compatibility::Pdf17);
+    for (spots, compatibility, keeps) in [(4, pdf14, true), (5, pdf14, false), (5, pdf17, true), (29, pdf17, false)] {
+        let mut d = doc(ColorMode::Cmyk, Some(all.clone()));
+        // The document has the spot swatch "Ink" already.
+        for i in 1..spots {
+            d.swatches.push(Swatch { name: format!("Ink {i}"), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+        }
+        let settings = PdfSettings { compatibility, ..PdfOptions::uncompressed().settings };
+        let out = export_with_report(&d, &PdfOptions { settings, created: Some(1_700_000_000), ..Default::default() }).unwrap();
+        let case = format!("{spots} spot inks in {compatibility:?}");
+        let samples = image_samples(&out.bytes);
+        let (space, inks) = if keeps { ("DeviceN", 4 + spots) } else { ("DeviceCMYK", 4) };
+        assert_eq!(samples, [(space.to_string(), vec![255; 2 * inks])], "{case}");
+        let warned = out.warnings.iter().any(|w| w.contains("too many for a DeviceN color space"));
+        assert_eq!(warned, !keeps, "{case}: {:?}", out.warnings);
+    }
+}
+
+/// A PDF/A file has no DeviceN space, since the writer refuses its calculator function there: an
+/// image in a spot color, in Registration or in an overprinting color is written in process colors,
+/// looks as on the canvas and comes with a warning when it loses an ink or its overprint.
+#[test]
+fn colorized_images_export_to_pdf_a_in_process_colors() {
+    use vectorcraft_testkit::raster::render_artboard;
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let ink = Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 };
+    let half = Paint::Solid { color: Color::cmyk(0.0, 0.5, 0.5, 0.0), swatch: Some("Ink".into()), tint: 0.5 };
+    let all = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let green = Color::rgb(0.0, 0.7, 0.2);
+    let rgb_ink = Paint::Solid { color: green, swatch: Some("Green Ink".into()), tint: 1.0 };
+    let set = PdfSettings { standard: Standard::PdfA2b, compatibility: Standard::PdfA2b.version(), ..PdfOptions::uncompressed().settings };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for (what, paint, overprint, lost) in [
+            ("a spot color", &ink, false, Some("spot ink")),
+            ("a tint", &half, false, Some("spot ink")),
+            ("a spot color defined in RGB", &rgb_ink, false, Some("spot ink")),
+            ("an overprinting spot color defined in RGB", &rgb_ink, true, Some("knock out")),
+            ("Registration", &all, false, Some("spot ink")),
+            ("an overprinting process color", &Paint::solid(red), true, Some("knock out")),
+            ("a process color", &Paint::solid(red), false, None),
+        ] {
+            for opaque in [false, true] {
+                let mut d = doc(mode, Some(paint.clone()));
+                d.swatches.push(Swatch { name: "Green Ink".into(), paint: Paint::solid(green), global: true, spot: true });
+                // The color and nothing, or for an opaque image a tint of the color and paper.
+                d.images.insert("pic".into(), ImageBlob::png(gray_png(2, 1, vec![if opaque { 128 } else { 0 }, 255])));
+                let id = d.layers[0].children().unwrap()[0].id;
+                {
+                    let mut extras = d.node_mut(id).unwrap().extras_mut();
+                    extras.colorize_overprint = overprint;
+                    extras.colorize_opaque = opaque;
+                }
+                let case = format!("{what} in {mode:?}, opaque {opaque}");
+                let out = export_with_report(&d, &PdfOptions { settings: set.clone(), created: Some(1_700_000_000), ..Default::default() })
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                let text = String::from_utf8_lossy(&out.bytes);
+                assert!(text.contains("pdfaid") && !text.contains("/DeviceN") && !text.contains("/FunctionType 4"), "{case}");
+                assert!(!text.contains("/OP true"), "{case}: no overprint in the graphics state");
+                match lost {
+                    Some(lost) => assert!(out.warnings.iter().any(|w| w.contains(lost) && w.contains("PDF/A")), "{case}: {:?}", out.warnings),
+                    None => assert!(!out.warnings.iter().any(|w| w.contains("PDF/A")), "{case}: {:?}", out.warnings),
+                }
+                let (canvas, back) = (render_artboard(&d), render_artboard(&import(&out.bytes).unwrap()));
+                for x in [8, 32] {
+                    let (a, b) = (canvas.over_white(x, 10), back.over_white(x, 10));
+                    assert!((0..3).all(|i| a[i].abs_diff(b[i]) <= 6), "{case} at {x}: {b:?}, not {a:?}");
+                }
+            }
+        }
+    }
 }
 
 /// The Compression settings resample a colorized image as they do a grayscale one.
@@ -667,6 +902,67 @@ fn a_black_and_white_colorized_image_asks_viewers_not_to_smooth_it() {
     }
 }
 
+/// A preserved overprinting stencil becomes opaque during Flatten Transparency. It writes the
+/// same binary ink coverage as the original mask and asks PDF viewers not to smooth it, including
+/// PDF print jobs. An ordinary opaque Separation image retains its interpolation policy.
+#[test]
+fn a_flattened_overprinting_stencil_writes_hard_binary_ink_samples() {
+    let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(ink));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+    let written =
+        |d: &Document| [pdf(d), crate::print::print(d, &PrintOptions { created: Some(1_700_000_000), ..Default::default() }).unwrap().bytes];
+    let originals = written(&d);
+    {
+        let mut e = d.node_mut(id).unwrap().extras_mut();
+        (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
+    }
+    for (original, flattened) in originals.into_iter().zip(written(&d)) {
+        assert_eq!(interpolated(&original), [false, false], "the source mask has hard coverage");
+        assert_eq!(image_samples(&flattened), [("DeviceN".into(), vec![255, 0])], "the opaque image keeps the source ink coverage");
+        assert_eq!(interpolated(&flattened), [false], "the opaque image's binary samples stay hard");
+    }
+
+    // One resource may be used by a preserved stencil and an ordinary opaque image. Either
+    // order must retain both interpolation choices in the image cache.
+    for marker_first in [false, true] {
+        let mut pair = d.clone();
+        pair.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = marker_first;
+        let mut second = pair.node(id).unwrap().clone();
+        second.id = pair.alloc_id();
+        second.extras_mut().colorize_clear_on_screen = !marker_first;
+        let NodeKind::Image(im) = &mut second.kind else { panic!("the image") };
+        im.xf = Affine::translate((1.0, 0.0)) * im.xf;
+        pair.insert(Some(pair.layers[0].id), 1, second).unwrap();
+        let mut flags = interpolated(&pdf(&pair));
+        flags.sort_unstable();
+        assert_eq!(flags, [false, true], "marker first {marker_first}: the two image policies are distinct");
+    }
+}
+
+/// The marker does not make grayscale or an alpha-bearing replacement image a binary stencil.
+#[test]
+fn a_flattened_stencil_with_nonbinary_or_translucent_samples_writes_interpolation() {
+    let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let mut alpha = vec![];
+    image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, 96])
+        .unwrap()
+        .write_to(&mut std::io::Cursor::new(&mut alpha), image::ImageFormat::Png)
+        .unwrap();
+    for bytes in [gray_png(2, 1, vec![0, 128]), alpha] {
+        let mut d = doc(ColorMode::Cmyk, Some(ink.clone()));
+        d.images.insert("pic".into(), ImageBlob::png(bytes));
+        let id = d.layers[0].children().unwrap()[0].id;
+        {
+            let mut e = d.node_mut(id).unwrap().extras_mut();
+            (e.colorize_opaque, e.colorize_overprint, e.colorize_clear_on_screen) = (true, true, true);
+        }
+        let flags = interpolated(&pdf(&d));
+        assert!(!flags.is_empty() && flags.iter().all(|smooth| *smooth), "fractional coverage is still smoothed: {flags:?}");
+    }
+}
+
 /// A pixelated colorized image (an envelope's with Anti-Alias off) is written without
 /// /Interpolate, as an uncolorized one is. (Its pixels are gray: a black-and-white one never is.)
 #[test]
@@ -692,6 +988,25 @@ fn ink_options_naming_no_ink_give_one_short_warning() {
     assert!(list.iter().any(|i| i.name == "Cyan"));
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("`Missing 0`") && warnings[0].contains("and 9990 more") && warnings[0].len() < 500, "{}", warnings[0]);
+}
+
+/// The warning about ink options naming no ink cuts the list of those names and the list of inks each on its own.
+#[test]
+fn each_list_of_the_unknown_ink_warning_is_cut_on_its_own() {
+    // The document has the four process inks, `Ink` and the spots added here.
+    let paint = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for (unknown, spots) in [(1, 0), (12, 0), (1, 8), (12, 8)] {
+        let mut d = doc(ColorMode::Cmyk, None);
+        d.swatches.extend((0..spots).map(|i| Swatch { name: format!("Spot {i}"), paint: paint.clone(), global: true, spot: true }));
+        let inks: Vec<_> = (0..unknown).map(|i| serde_json::json!({"name": format!("Missing {i}")})).collect();
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations", "inks": inks}})).unwrap();
+        let (_, warnings) = print_inks(&d, &settings);
+        let [warning] = warnings.as_slice() else { panic!("one warning: {warnings:?}") };
+        let (names, inks) = warning.split_once(" to print (inks: ").unwrap_or_else(|| panic!("{warning}"));
+        assert!(names.starts_with("there is no ink named `Missing 0`") && inks.starts_with("`Cyan`, "), "{warning}");
+        assert_eq!(names.ends_with(" and 2 more"), unknown == 12, "{warning}");
+        assert_eq!(inks.ends_with(" and others)"), spots == 8, "{warning}");
+    }
 }
 
 /// An 8 × 1 image mask whose 0 bits (columns 2 to 5) are painted.
@@ -959,6 +1274,61 @@ fn an_opaque_colorized_image_writes_paper_for_its_white_pixels() {
         assert_eq!(images(&out), [(want.0.to_string(), vec![], false)], "{mode:?}");
         assert_eq!(image_samples(&out), [(want.0.to_string(), want.1)], "{mode:?}");
     }
+}
+
+/// Rich black in an sRGB print job leaves the pixels of a colorized image alone, as it does other
+/// images: its full black would be darker than the tints beside it.
+#[test]
+fn rich_black_leaves_a_colorized_image_in_an_srgb_print_alone() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |rich_black| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, rich_black, created: Some(0), ..Default::default() };
+            image_samples(&print(&d, &opts).unwrap().bytes)
+        };
+        let plain = samples(false);
+        assert!(plain.len() == 1 && plain[0].0 == "DeviceRGB" && plain[0].1[0] > 10, "the profile's black: {plain:?}");
+        assert_eq!(samples(true), plain, "opaque: {opaque}");
+    }
+}
+
+/// The pixels of a colorized image in an sRGB print are the converted color itself: a working RGB
+/// space other than sRGB doesn't change them.
+#[test]
+fn a_colorized_image_in_an_srgb_print_is_converted_once() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::cmyk(0.0, 0.6, 0.8, 0.1))));
+    let Some(id) = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id) else { panic!("the image") };
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let narrow = Arc::new(Cms::new(&ColorSettings { rgb: cms::SRGB.into(), ..Default::default() }).unwrap());
+    for opaque in [false, true] {
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let samples = |space: &Arc<Cms>| {
+            let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+            image_samples(&cms::with_active(space.clone(), || print(&d, &opts)).unwrap().bytes)
+        };
+        let want = samples(&narrow);
+        assert!(want.len() == 1 && want[0].0 == "DeviceRGB", "{want:?}");
+        assert_eq!(samples(&wide), want, "opaque: {opaque}");
+    }
+}
+
+/// A colorized image on the page prints as black ink, and the same one in an opacity mask stays the
+/// black that hides.
+#[test]
+fn a_colorized_image_in_an_opacity_mask_keeps_its_own_color_in_print() {
+    let mut d = doc(ColorMode::Cmyk, Some(Paint::solid(Color::gray(1.0))));
+    let art = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let magenta = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+    let masked = Node::path(d.alloc_id(), square, magenta).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false))));
+    d.insert(d.default_layer(), 1, masked).unwrap();
+    let opts = PrintOptions { colors: DocumentColors::Srgb, created: Some(0), ..Default::default() };
+    let samples: Vec<Vec<u8>> = image_samples(&print(&d, &opts).unwrap().bytes).into_iter().map(|(_, s)| s).collect();
+    let black = |s: &Vec<u8>| s.iter().all(|&v| v == 0);
+    assert!(samples.len() == 2 && samples.iter().any(black) && !samples.iter().all(black), "{samples:?}");
 }
 
 /// An opaque colorized image whose own pixels have alpha (a color mask's, say) keeps that alpha as
@@ -2182,7 +2552,7 @@ endstream"
         let pdf = Pdf::new(Arc::new(bytes)).unwrap();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         let mut fonts = crate::import_scan::FontNames::new();
-        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024, Chunks::default()).unwrap();
         assert_eq!(scan.image_spaces.len(), count, "optional content {listed}");
     }
 }
@@ -2382,7 +2752,7 @@ endstream",
         for (budget, bound) in [(1, 0), (1024, 1)] {
             let mut fonts = crate::import_scan::FontNames::new();
             let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-            let mut scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+            let mut scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget, Chunks::default()).unwrap();
             scan.bind_type3_image_glyphs(pdf.xref(), &InterpreterCache::new(), &InterpreterSettings::default());
             assert_eq!(scan.bound_type3_glyph_count(), bound, "width table {widths:?}, stream limit {budget}");
         }
@@ -2409,7 +2779,7 @@ fn pattern_ink_diagnostics_cache_cells_and_bound_failed_reads() {
     for (budget, found) in [(1, false), (1024, true)] {
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         let mut fonts = crate::import_scan::FontNames::new();
-        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget, Chunks::default()).unwrap();
         assert_eq!(scan.pattern_mixed_images.len(), 1, "repeated and recursive selections share one diagnostic entry");
         assert_eq!(scan.pattern_mixed_images.values().any(|read| !read.images.is_empty()), found);
         assert_eq!(scan.paints.len(), 2, "cell operations never change page alignment");
@@ -2437,7 +2807,7 @@ fn pattern_ink_diagnostics_bound_the_number_of_cached_cells() {
     let pdf = Pdf::new(Arc::new(pdf_with(&[page], &objects, None))).unwrap();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     let mut fonts = crate::import_scan::FontNames::new();
-    let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+    let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024, Chunks::default()).unwrap();
     assert!(!scan.pattern_mixed_images.is_empty());
     assert!(scan.pattern_mixed_images.len() < count);
     assert_eq!(scan.paints.len(), count);
@@ -2815,4 +3185,237 @@ fn a_cancelled_import_stops_checking_the_pixels_of_a_devicen_image_of_three_inks
     assert!(vectorcraft_doc::cancel::scope(&token, None, || inks.shows(&samples)));
     token.cancel();
     assert!(!vectorcraft_doc::cancel::scope(&token, None, || inks.shows(&samples)), "a cancelled check stops");
+}
+
+/// The pixels of a DeviceN image, as PDF export hands them to the PDF writer.
+#[derive(Clone, Hash)]
+struct Plates {
+    /// A byte per colorant of `space`, interleaved.
+    samples: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+    size: (u32, u32),
+    space: krilla::color::device_n::DeviceNSpace,
+}
+
+impl krilla::image::CustomImage for Plates {
+    fn color_channel(&self) -> &[u8] {
+        &self.samples
+    }
+
+    fn alpha_channel(&self) -> Option<&[u8]> {
+        self.alpha.as_deref()
+    }
+
+    fn bits_per_component(&self) -> krilla::image::BitsPerComponent {
+        krilla::image::BitsPerComponent::Eight
+    }
+
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn icc_profile(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn color_space(&self) -> krilla::image::ImageColorspace {
+        krilla::image::ImageColorspace::DeviceN
+    }
+
+    fn device_n_space(&self) -> Option<krilla::color::device_n::DeviceNSpace> {
+        Some(self.space.clone())
+    }
+}
+
+/// What opens from a page drawing `samples` (a byte per colorant, interleaved) as an image of
+/// `size` pixels in `colorants`, written by the PDF writer.
+fn written_plates(colorants: &[krilla::color::device_n::Colorant], samples: Vec<u8>, alpha: Option<Vec<u8>>, size: (u32, u32)) -> ImportReport {
+    let space = krilla::color::device_n::DeviceNSpace::new(colorants.iter().cloned()).unwrap();
+    let image = krilla::image::Image::from_custom(Plates { samples, alpha, size, space }, false).unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+    let mut s = page.surface();
+    s.draw_image(image, krilla::geom::Size::from_wh(80.0, 40.0).unwrap());
+    s.finish();
+    page.finish();
+    import_with_report(&pdf.finish().unwrap(), &ImportOptions::default()).unwrap()
+}
+
+/// A spot colorant `name` that stands for `cmyk`.
+fn spot_colorant(name: &str, [c, m, y, k]: [f32; 4]) -> krilla::color::device_n::Colorant {
+    krilla::color::device_n::Colorant::Spot { name: name.into(), alternate: krilla::color::cmyk::Color::new_f32(c, m, y, k) }
+}
+
+/// The separated image of `r`'s one image, and its opacity mask's gray levels.
+fn one_separated(r: &ImportReport) -> (Arc<vectorcraft_doc::separated::Separated>, Option<Vec<u8>>) {
+    let d = &r.document;
+    let mut found = vec![];
+    d.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            let separated = d.images[&im.key].separated().unwrap_or_else(|| panic!("no plates: {:?}", r.warnings));
+            let mask = n.extras().mask.as_ref().map(|mask| {
+                let NodeKind::Image(alpha) = &mask.art.kind else { panic!("the mask is an image") };
+                image::load_from_memory(&d.images[&alpha.key].bytes).unwrap().into_luma8().into_raw()
+            });
+            found.push((separated, mask));
+        }
+    });
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+/// The image PDF export writes for art flattened with its spot inks: compressed, its space
+/// listing each spot ink's Separation space, its inks sharing process channels. Each ink opens as
+/// the plate it was, and each spot ink as a swatch of its color.
+#[test]
+fn a_written_devicen_image_opens_with_the_plates_it_was_written_with() {
+    use krilla::color::device_n::{Colorant, Process};
+    let (orange, blue) = ([0.0, 0.6, 1.0, 0.0], [1.0, 0.45, 0.0, 0.2]);
+    let colorants = [
+        Colorant::Process(Process::Magenta),
+        Colorant::Process(Process::Black),
+        spot_colorant("Spot Orange", orange),
+        spot_colorant("Foil Blue", blue),
+    ];
+    // 16 × 16 pixels, each a tint of all four inks of its own.
+    let plates: [Vec<u8>; 4] = [
+        (0..=255).collect(),
+        (0..=255).map(|i: u8| 255 - i).collect(),
+        (0..=255).map(|i: u8| (i % 16) * 17).collect(),
+        (0..=255).map(|i: u8| (i / 16) * 17).collect(),
+    ];
+    let samples = (0..256).flat_map(|i| plates.iter().map(move |p| p[i])).collect();
+    let r = written_plates(&colorants, samples, None, (16, 16));
+    let (image, mask) = one_separated(&r);
+    assert_eq!((image.width, image.height, mask), (16, 16, None));
+    let inks: Vec<_> = image.plates.iter().map(|p| (p.name.as_str(), p.cmyk)).collect();
+    assert_eq!(inks, [("Magenta", [0.0, 1.0, 0.0, 0.0]), ("Black", [0.0, 0.0, 0.0, 1.0]), ("Spot Orange", orange), ("Foil Blue", blue)]);
+    for (plate, data) in image.plates.iter().zip(&plates) {
+        assert_eq!(plate.data, *data, "{}", plate.name);
+    }
+    for (name, [c, m, y, k]) in [("Spot Orange", orange), ("Foil Blue", blue)] {
+        let swatch = r.document.swatch(name).expect("a swatch of the ink");
+        assert!(swatch.spot && swatch.paint == Paint::solid(Color::cmyk(c, m, y, k)), "{swatch:?}");
+    }
+    assert!(r.warnings.iter().all(|w| !w.contains("DeviceN")), "{:?}", r.warnings);
+}
+
+/// Two spot inks without a process ink, seen through a soft mask: the plates stay and the mask
+/// becomes the image's opacity mask.
+#[test]
+fn a_written_image_of_two_spot_inks_keeps_its_plates_and_its_soft_mask() {
+    let colorants = [spot_colorant("Gold", [0.0, 0.2, 0.8, 0.1]), spot_colorant("Leaf", [0.5, 0.0, 1.0, 0.0])];
+    let r = written_plates(&colorants, vec![255, 0, 128, 64], Some(vec![255, 96]), (2, 1));
+    let (image, mask) = one_separated(&r);
+    assert_eq!(image.plates.iter().map(|p| (p.name.as_str(), p.data.clone())).collect::<Vec<_>>(), [("Gold", vec![255, 128]), ("Leaf", vec![0, 64])]);
+    assert_eq!(mask, Some(vec![255, 96]));
+}
+
+/// A 2 × 1 image of black and SpotRed in a DeviceN space with the attributes `attributes` and the
+/// tint transform `program`.
+fn defined_report(attributes: &str, program: &str, bpc: u8, more: &str, hex: &str) -> ImportReport {
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R {attributes}]", first_extra(1) + 1);
+    separation_report(&space, 2, bpc, more, hex, &[&type4(program, 2)], "q 80 0 0 10 10 20 cm /Im1 Do Q")
+}
+
+/// The DeviceN attributes that define SpotRed as `cmyk` at 100 %.
+fn defines_red(cmyk: &str) -> String {
+    format!("<< /Colorants << /SpotRed [/Separation /SpotRed /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [{cmyk}] /N 1 >>] >> >>")
+}
+
+/// A space that defines its spot ink keeps the image's plates whatever its Decode array, sample
+/// depth and mask, and when the tint transform adds the inks up where they share a channel.
+#[test]
+fn an_image_whose_space_defines_its_spot_ink_keeps_plates_however_its_samples_are_written() {
+    let copies = "{ dup 3 -1 roll 0 4 1 roll }";
+    // Half of SpotRed's tint more black, and its tint in magenta.
+    let adds = "{ dup 0.5 mul 3 -1 roll add exch 0 exch 0 4 -1 roll }";
+    let red = "0 1 1 0";
+    for (case, cmyk, program, bpc, more, hex, plates, mask) in [
+        ("a Decode array beside an Interpolate entry", red, copies, 8, "/Decode [1 0 1 0] /Interpolate true", "FF7F00FF", [[0, 255], [128, 0]], None),
+        ("16 bits", red, copies, 16, "", "8000FFFF00004000", [[128, 0], [255, 64]], None),
+        ("a color key", red, copies, 8, "/Mask [0 0 255 255]", "00FFFF80", [[0, 255], [255, 128]], Some(vec![0, 255])),
+        ("inks added up", "0 1 0 0.5", adds, 8, "", "80804020", [[128, 64], [128, 32]], None),
+    ] {
+        let r = defined_report(&defines_red(cmyk), program, bpc, more, hex);
+        let (image, found) = one_separated(&r);
+        assert_eq!(image.plates.iter().map(|p| p.data.clone()).collect::<Vec<_>>(), plates, "{case}");
+        assert_eq!(found, mask, "{case}");
+        assert!(r.document.swatch("SpotRed").is_some_and(|s| s.spot), "{case}");
+    }
+}
+
+/// The transform is checked at the tints the file has, not at the 8-bit amounts its plates keep.
+#[test]
+fn a_tint_below_one_plate_step_can_show_a_strong_alternate() {
+    let program = "{ 0 gt { 1 } { 0 } ifelse dup 3 -1 roll 0 4 1 roll }";
+    let r = defined_report(&defines_red("0 1 1 0"), program, 16, "", "0000000000000001");
+    let blobs = image_blobs(&r.document);
+    assert_eq!(blobs.len(), 1);
+    let (blob, colorized) = &blobs[0];
+    assert!(!blob.is_separated() && !blob.is_cmyk() && !colorized);
+    assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{:?}", r.warnings);
+    let rgb = image::load_from_memory(&blob.bytes).unwrap().into_rgb8().into_raw();
+    assert!(rgb[..3].iter().all(|&v| v > 200), "white first, {rgb:?}");
+    assert!(rgb[3] > 150 && rgb[4] < 100 && rgb[5] < 100, "red second, {rgb:?}");
+}
+
+/// A separated image can't carry the profile of an ICC-based alternate, so an image over one keeps
+/// its alternate appearance even when its space defines its spot ink.
+#[test]
+fn an_image_over_a_cmyk_profile_uses_its_alternate() {
+    let base = first_extra(1);
+    let space = format!("[/DeviceN [/Black /SpotRed] [/ICCBased {} 0 R] {} 0 R {}]", base + 2, base + 1, defines_red("0 1 1 0"));
+    let profile = "<< /N 4 /Alternate /DeviceCMYK /Length 0 >>\nstream\n\nendstream";
+    let copies = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let r = separation_report(&space, 2, 8, "", "FF0000FF", &[&copies, profile], "q 80 0 0 10 10 20 cm /Im1 Do Q");
+    let blobs = image_blobs(&r.document);
+    assert_eq!(blobs.len(), 1);
+    assert!(!blobs[0].0.is_separated());
+    assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{:?}", r.warnings);
+}
+
+/// A transfer function changes how the image's alternate appearance looks, which its plates
+/// wouldn't show.
+#[test]
+fn an_image_drawn_under_a_transfer_function_uses_its_alternate() {
+    let base = first_extra(1);
+    let space = format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R {}]", base + 1, defines_red("0 1 1 0"));
+    let image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+    );
+    let resources =
+        format!("/XObject << /Im1 {base} 0 R >> /ExtGState << /Invert << /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> >>");
+    for (content, kept) in [("q 80 0 0 10 10 20 cm /Im1 Do Q", true), ("q /Invert gs 80 0 0 10 10 20 cm /Im1 Do Q", false)] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let pdf = pdf_with(&[page], &[&image, &type4("{ dup 3 -1 roll 0 4 1 roll }", 2)], None);
+        let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{content}");
+        assert_eq!(blobs[0].0.is_separated(), kept, "{content}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), !kept, "{content}: {:?}", r.warnings);
+    }
+}
+
+/// Such a space isn't trusted past what it shows: a tint transform that isn't proportional between
+/// 0 and 100 %, a definition of the ink in another color, one that is missing, and samples that end
+/// early each leave the image its alternate appearance, with a warning and no swatch.
+#[test]
+fn an_image_whose_space_misdescribes_its_spot_ink_uses_its_alternate() {
+    let copies = "{ dup 3 -1 roll 0 4 1 roll }";
+    let (red, blue) = (defines_red("0 1 1 0"), defines_red("1 0 0 0"));
+    for (case, attributes, program, hex) in [
+        ("a transform that isn't proportional", red.as_str(), "{ dup dup mul 3 -1 roll 0 4 1 roll }", "0080FF00"),
+        ("a color for no ink", red.as_str(), "{ dup 3 -1 roll 0.5 4 1 roll }", "FF0000FF"),
+        ("another color", blue.as_str(), copies, "FF0000FF"),
+        ("no definition", "<< /Colorants << >> >>", copies, "FF0000FF"),
+        ("samples cut short", red.as_str(), copies, "FF0000"),
+    ] {
+        let r = defined_report(attributes, program, 8, "", hex);
+        let blobs = image_blobs(&r.document);
+        assert_eq!(blobs.len(), 1, "{case}");
+        assert!(!blobs[0].0.is_separated() && !blobs[0].0.is_cmyk(), "{case}");
+        assert!(r.document.swatches_iter().all(|s| !s.spot), "{case}");
+        assert!(r.warnings.iter().any(|w| w.contains("mixed DeviceN")), "{case}: {:?}", r.warnings);
+    }
 }

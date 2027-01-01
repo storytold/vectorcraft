@@ -1,0 +1,1 @@
+Save for Web leaves out object slices on temporary opacity-mask and symbol editing layers. The exported slices match the artwork that Save for Web draws, including while one of those layers is open for editing.

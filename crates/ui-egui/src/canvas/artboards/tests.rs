@@ -179,6 +179,7 @@ fn the_fade_covers_the_pasteboard_and_not_the_boards() {
 #[test]
 fn a_rename_commit_renames_with_the_trimmed_name_and_empty_or_same_sends_nothing() {
     let mut app = app_with(1);
+    assert_eq!(frames_of(&app, false).len(), 1);
     assert!(frames_of(&app, false).iter().all(|f| f.renames));
     commit_artboard_name(&mut app, 0, "  Cover  ");
     assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Cover");
@@ -227,19 +228,32 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    assert!(!shows_transparency_grid(app.session.active().unwrap()));
+    let visible = |app: &VectorcraftApp| shows_transparency_grid(app.session.active().unwrap(), app.session.prefs.transparency_grid_by_default);
+    assert!(!visible(&app));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
     assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": true}));
-    assert!(shows_transparency_grid(app.session.active().unwrap()));
+    assert!(visible(&app));
     let frames = frames_of(&app, false);
     assert_eq!(frames.len(), 1, "the artboard's frame");
     assert!(frames.iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
     app.run("document.activate", json!({"index": 0})).unwrap();
-    assert!(!shows_transparency_grid(app.session.active().unwrap()));
+    assert!(!visible(&app));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
+    app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    assert!(visible(&app));
+    let normal_frames = frames_of(&app, false);
+    assert_eq!(normal_frames.len(), 1, "the normal-view artboard frame");
+    assert!(matches!(normal_frames[0].fill, Some(PageFill::Checker(_))));
+    let outline_frames = frames_of(&app, true);
+    assert_eq!(outline_frames.len(), 1, "the outline-view artboard frame");
+    assert!(!matches!(outline_frames[0].fill, Some(PageFill::Checker(_))));
+    assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
+    assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": false}));
+    assert!(!visible(&app));
     app.run("document.activate", json!({"index": 1})).unwrap();
-    assert!(shows_transparency_grid(app.session.active().unwrap()));
+    app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
+    assert!(visible(&app));
 }
 
 #[test]
@@ -288,4 +302,42 @@ fn the_global_transparency_grid_appearance_reaches_each_visible_document() {
     assert_eq!(checker(&app), first);
     app.run("document.activate", json!({"index": 1})).unwrap();
     assert_eq!(checker(&app), second);
+}
+
+#[test]
+fn drawing_area_bounds_and_void_quads() {
+    let app = app_with(1);
+    let st = app.session.active().unwrap();
+    let da = st.doc.drawing_area();
+    assert_eq!(da.width(), 16_383.0);
+    assert_eq!(da.height(), 16_383.0);
+
+    // 1. At normal zoom centered on artboard, the view (800x600 pt) is inside the drawing area:
+    let normal_view = app.view().unwrap().canvas(app.ui_scaling(), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let void_at_normal = Pasteboard::quads(&normal_view, &[PageFrame::new(da)], &[]);
+    assert!(void_at_normal.is_empty(), "inside drawing area: no void should be visible");
+
+    // 2. Zoomed out so the visible area extends far past 16,383 pt:
+    let mut zoomed_out_cv = normal_view;
+    zoomed_out_cv.zoom = 0.01;
+    let void_zoomed_out = Pasteboard::quads(&zoomed_out_cv, &[PageFrame::new(da)], &[]);
+    assert!(!void_zoomed_out.is_empty(), "zoomed out: void quads must cover the pasteboard outside drawing area");
+
+    let covers = |p: Point| {
+        let s = zoomed_out_cv.to_screen(p);
+        void_zoomed_out.iter().any(|q| {
+            let (lo, hi) = (
+                q.iter().fold(egui::Pos2::new(f32::MAX, f32::MAX), |a, pt| a.min(*pt)),
+                q.iter().fold(egui::Pos2::new(f32::MIN, f32::MIN), |a, pt| a.max(*pt)),
+            );
+            s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y
+        })
+    };
+
+    // Point on the artboard (100, 100) must NOT be in the void:
+    assert!(!covers(Point::new(100.0, 100.0)), "artboard must not be covered by void");
+    // Point inside the drawing area (4000, 4000) must NOT be in the void:
+    assert!(!covers(Point::new(4000.0, 4000.0)), "drawing area canvas must not be covered by void");
+    // Point outside the 16,383 pt drawing area (e.g. 15,000, 15,000) MUST be in the void:
+    assert!(covers(Point::new(15_000.0, 15_000.0)), "point outside 16,383 pt must be covered by void");
 }

@@ -57,6 +57,30 @@ fn proportional_corner_resize_snaps_the_projected_handle_to_pixels() {
     }
 }
 
+/// A proportional resize whose corner is on a target stays there, whichever Smart Guides show, though an
+/// edge runs 3 pt beside the bleed.
+#[test]
+fn a_corner_on_a_target_keeps_the_bleed_from_snapping_with_the_guides_off() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, _) = doc_with_rect();
+    d.setup.bleed = [10.0; 4];
+    let l = d.layers[0].id;
+    // The first is centered on the corner, and the left edge of the second is at x = 413.
+    for r in [Rect::new(380.0, 380.0, 420.0, 420.0), Rect::new(413.0, 0.0, 430.0, 20.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let bounds = OrientedBox::aligned(Rect::new(300.0, 300.0, 400.0, 400.0));
+    for (alignment_guides, anchor_path_labels) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = ToolContext { alignment_guides, anchor_path_labels, ..cx(&d, &s, &p) };
+        let t = Targets::collect(&d, &[], None).styled(&c);
+        let (a, _) = snap_resize(&c, (&t, 4.0), &bounds, Handle::BottomRight, Affine::IDENTITY, true, false);
+        let corner = a * Point::new(400.0, 400.0);
+        assert!(corner.distance(Point::new(400.0, 400.0)) < 1e-9, "lines {alignment_guides}, labels {anchor_path_labels}: {corner:?}");
+    }
+}
+
 #[test]
 fn proportional_corner_resize_aligns_the_artboard_and_bleed_with_smart_guides() {
     let (mut d, object) = doc_with_rect();
@@ -119,6 +143,22 @@ fn bounds_follow_the_artboard_while_the_document_shows_the_preview() {
 }
 
 #[test]
+fn drag_large_distance_within_drawing_area_is_not_throttled() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let mut t = ArtboardTool::default();
+    // Drag artboard 2 across 1500 points in one go:
+    let r1 = drag_board2(&cx(&d, &s, &p), &mut t, 500.0, 0.0);
+    assert_eq!(r1["dx"], 500.0);
+    // Simulating preview update mid-drag:
+    d.artboards[1].rect = Rect::new(1100.0, 0.0, 1300.0, 200.0);
+    let c = cx(&d, &s, &p);
+    // Continue dragging further to 1500 pt:
+    let r2 = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 2200.0, 100.0)));
+    assert_eq!(r2["dx"], 1500.0);
+}
+
+#[test]
 fn moving_snaps_to_other_artboards_with_smart_guides() {
     let d = two_boards();
     let (s, p) = (Selection::default(), paint());
@@ -127,10 +167,133 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     // Left edge 3 pt right of artboard 1's right edge (500) → lands on it.
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -100.0);
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { color, .. } if *color == crate::guides::MAGENTA)));
+    let drag = ev(PointerKind::Drag, 603.0, 100.0);
+    c.smart_guides = false;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -97.0);
+    let shift_drag = ev(PointerKind::Drag, 603.0, 100.0).with_mods(Mods { shift: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &shift_drag))["dx"], -97.0);
+    assert!(t.guides.is_empty());
+    c.smart_guides = true;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -100.0);
     t.pointer(&c, &ev(PointerKind::Up, 603.0, 100.0));
     assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { .. })), "guides go away on release");
     c.smart_guides = false;
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -97.0);
+}
+
+/// An artboard moved, copied or resized lines up with a user slice with Snap to Slices on.
+#[test]
+fn moving_snaps_to_slices_with_snap_to_slices_on() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(520.0, 300.0, 560.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    for (on, dx) in [(false, -37.0), (true, -40.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        // The left edge, dragged to 563, is 3 pt right of the slice's right edge.
+        let mut t = ArtboardTool::default();
+        assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], dx);
+        let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+        assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], dx, "copied");
+        // The left handle, dragged as far.
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 600.0 + dx, "resized");
+    }
+}
+
+/// The Snapping Scope preferences do not limit a moved, copied or resized artboard: it lines up with
+/// a slice that touches no artboard and lies outside the isolated layer.
+#[test]
+fn the_snapping_scope_leaves_a_dragged_artboard_its_slices() {
+    use crate::guides::SnapScope;
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(520.0, 300.0, 560.0, 340.0), options: Default::default() });
+    let layer = d.layers[0].id;
+    let (s, p) = (Selection::default(), paint());
+    for scope in [SnapScope { artboard: Some(1), isolated: None }, SnapScope { artboard: None, isolated: Some(layer) }] {
+        let c = ToolContext { snap_to_slices: true, snap_scope: scope, ..cx(&d, &s, &p) };
+        // The left edge, dragged to 563, is 3 pt right of the slice's right edge.
+        let mut t = ArtboardTool::default();
+        assert_eq!(drag_board2(&c, &mut t, -37.0, 0.0)["dx"], -40.0, "moved: {scope:?}");
+        let copy = ev(PointerKind::Drag, 663.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+        assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], -40.0, "copied: {scope:?}");
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 563.0, 100.0)))["x"], 560.0, "resized: {scope:?}");
+    }
+}
+
+/// With Snap to Grid on, an artboard resized in proportion goes to the grid and not to a slice, also
+/// with snap targets taking priority over the grid.
+#[test]
+fn a_proportional_resize_on_the_grid_leaves_the_slices_alone() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(760.0, 300.0, 822.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    // The width after the bottom right corner is dragged to x 820, 2 pt left of the slice's right edge.
+    let width = |snap_to_grid: bool, snap_to_slices: bool| {
+        let c = ToolContext { snap_to_grid, snap_to_slices, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 800.0, 200.0));
+        preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 820.0, 220.0).with_mods(shift)))["width"].as_f64().unwrap()
+    };
+    assert!((width(false, true) - 222.0).abs() < 1e-9, "without the grid, the slice is in reach");
+    let grid = width(true, false);
+    assert!((grid - 222.0).abs() > 1.0, "{grid}");
+    assert_eq!(width(true, true), grid, "the grid");
+}
+
+/// A slice clipped at the dragged artboard's own edge does not hold the artboard there: the
+/// artboard lines up with the whole slice, while a copy of it lines up with the slice as drawn.
+#[test]
+fn a_slice_past_the_artboard_does_not_hold_it_in_place() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    // Drawn at x 710–800, with its center at 755; the whole slice's center is at 820.
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(710.0, 20.0, 930.0, 60.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_slices: true, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    assert_eq!(drag_board2(&c, &mut t, 3.0, 0.0)["dx"], 3.0);
+    assert_eq!(drag_board2(&c, &mut t, 127.0, 0.0)["dx"], 130.0, "the whole slice's right edge");
+    let copy = ev(PointerKind::Drag, 752.0, 100.0).with_mods(Mods { alt: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &copy))["dx"], 55.0, "the drawn slice's center");
+}
+
+/// An artboard moved, copied or resized lines up with a guide object only while the guides show,
+/// also when they are hidden and shown again during the drag.
+#[test]
+fn dragging_leaves_hidden_guide_objects_alone() {
+    let mut d = two_boards();
+    add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(530.0, 320.0, 560.0, 370.0)));
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let hidden = guides_hidden(&shown);
+    let (none, shift, alt) = (Mods::default(), Mods { shift: true, ..Default::default() }, Mods { alt: true, ..Default::default() });
+    // Each takes artboard 2's left edge to 2 pt right of the guide object's.
+    let (middle, left, corner) = (Point::new(700.0, 100.0), Point::new(600.0, 100.0), Point::new(600.0, 200.0));
+    let to_left = Vec2::new(-68.0, 0.0);
+    for (name, grab, by, m, key, snapped, raw) in [
+        ("move", middle, to_left, none, "dx", -70.0, -68.0),
+        ("move along Shift's line", middle, to_left, shift, "dx", -70.0, -68.0),
+        ("copy", middle, to_left, alt, "dx", -70.0, -68.0),
+        ("side", left, to_left, none, "x", 530.0, 532.0),
+        ("proportional corner", corner, Vec2::new(-68.0, 68.0), shift, "x", 530.0, 532.0),
+    ] {
+        for press in [&shown, &hidden] {
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(press, &ev(PointerKind::Down, grab.x, grab.y));
+            for (c, expected) in [(press, if press.guides_visible { snapped } else { raw }), (&hidden, raw), (&shown, snapped)] {
+                let at = grab + by;
+                let v = preview_params(&t.pointer(c, &ev(PointerKind::Drag, at.x, at.y).with_mods(m)));
+                assert!((v[key].as_f64().unwrap() - expected).abs() < 1e-9, "{name}: {v}, not {expected}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -214,6 +377,127 @@ fn moving_snaps_to_grid_and_pixels() {
     c.snap_to_pixel = true;
     let v = drag_board2(&c, &mut t, 10.4, 3.6);
     assert_eq!((v["dx"].as_f64(), v["dy"].as_f64()), (Some(10.0), Some(4.0)));
+}
+
+/// With Snap to Pixel on, an artboard moved, copied or resized to whole pixels shows the Smart Guide
+/// of the other artboard's edge it lines up with, but not of an edge between pixels.
+#[test]
+fn an_artboard_on_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
+    let (s, p) = (Selection::default(), paint());
+    for edge in [500.0, 500.4] {
+        let mut d = two_boards();
+        d.artboards[0].rect.x1 = edge;
+        for smart_guides in [true, false] {
+            let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+            let check = |t: &ArtboardTool, what: &str| {
+                let at = |x: f64| (x - 500.0).abs() < 0.5;
+                let upright = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a.x) && at(b.x)));
+                assert_eq!(upright, smart_guides && edge == 500.0, "{what} edge={edge} smart_guides={smart_guides}: {:?}", t.guides);
+            };
+            let moved = |v: Value| assert!((v["dx"].as_f64().unwrap() + 100.0).abs() < 1e-9, "{v}");
+            let mut t = ArtboardTool::default();
+            moved(drag_board2(&c, &mut t, -99.8, 0.0));
+            check(&t, "moved");
+            for (what, mods) in [("Shift", Mods { shift: true, ..Default::default() }), ("Alt", Mods { alt: true, ..Default::default() })] {
+                moved(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 600.2, 100.0).with_mods(mods))));
+                check(&t, what);
+            }
+            // The left handle, dragged as far.
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 500.2, 100.0)));
+            assert!((v["x"].as_f64().unwrap() - 500.0).abs() < 1e-9, "{v}");
+            check(&t, "resized");
+        }
+    }
+}
+
+/// An artboard resized to less than 1 pt is 1 pt wide from its left edge, so its right edge does not
+/// lie where the resize put it: a guide shows for the left edge dragged to another artboard's edge,
+/// but not for the right one, with Snap to Pixel on or off.
+#[test]
+fn an_artboard_at_its_smallest_size_shows_the_guides_of_edges_that_stay_put() {
+    let (s, p) = (Selection::default(), paint());
+    for snap_to_pixel in [true, false] {
+        for (rect, from, x, shown) in
+            [(Rect::new(600.4, 0.0, 800.4, 100.0), 800.4, 600.4, false), (Rect::new(400.0, 0.0, 601.4, 100.0), 400.0, 601.0, true)]
+        {
+            let mut d = two_boards();
+            d.artboards[0].rect = Rect::new(0.0, 300.0, 601.0, 500.0);
+            d.artboards[1].rect = rect;
+            let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, from, 50.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 601.2, 50.0)));
+            let there = |o: &Overlay| match o {
+                Overlay::Line { a, b, .. } => a.x == b.x && (a.x - 601.0).abs() < 1e-6,
+                Overlay::Label { p, .. } => (p.x - 601.0).abs() < 1e-6,
+                _ => false,
+            };
+            assert_eq!(t.guides.iter().any(there), shown, "snap_to_pixel={snap_to_pixel} {rect:?}: {:?}", t.guides);
+            let is = |key: &str, want: f64| (v[key].as_f64().unwrap() - want).abs() < 1e-9;
+            assert!(is("x", x) && is("width", 1.0), "snap_to_pixel={snap_to_pixel}: {v}");
+        }
+        // The bottom right corner: 1 pt high, its right edge still on the other artboard's edge.
+        let mut d = two_boards();
+        d.artboards[0].rect = Rect::new(0.0, 300.0, 700.0, 500.0);
+        d.artboards[1].rect = Rect::new(600.0, 0.4, 800.0, 100.4);
+        let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 800.0, 100.4));
+        let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 700.2, 1.0)));
+        assert!((v["height"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{v}");
+        let upright = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.x - 700.0).abs() < 1e-6 && (b.x - 700.0).abs() < 1e-6));
+        let label = t.guides.iter().any(|o| matches!(o, Overlay::Label { p, .. } if p.distance(Point::new(700.0, 1.4)) < 1e-6));
+        assert!(upright && label, "snap_to_pixel={snap_to_pixel}: {:?}", t.guides);
+    }
+}
+
+/// Artboards moved together leave each other's old places out of the Smart Guides targets, with Snap
+/// to Pixel on or off: the first one dragged to where the second one was neither snaps there nor shows
+/// its guides. A copy leaves both originals, so it does.
+#[test]
+fn artboards_moved_together_do_not_line_up_with_their_old_places() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.artboards[1].rect = Rect::new(300.0, 300.0, 400.0, 400.0);
+    let (s, p) = (Selection::default(), paint());
+    for (snap_to_pixel, by) in [(true, 300.2), (false, 302.0)] {
+        let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+        for copy in [false, true] {
+            let mods = Mods { alt: copy, ..Default::default() };
+            let mut t = ArtboardTool { active: 0, others: vec![1], ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 50.0, 50.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 50.0 + by, 50.0 + by).with_mods(mods)));
+            assert_eq!(v["indices"], json!([0, 1]), "{v}");
+            let to = if copy || snap_to_pixel { 300.0 } else { by };
+            let landed = |axis: &str| (v[axis].as_f64().unwrap() - to).abs() < 1e-9;
+            assert!(landed("dx") && landed("dy"), "snap_to_pixel={snap_to_pixel} copy={copy}: {v}");
+            assert_eq!(!t.guides.is_empty(), copy, "snap_to_pixel={snap_to_pixel} copy={copy}: {:?}", t.guides);
+        }
+    }
+}
+
+/// With snap targets taking priority over the grid, a drawn artboard still goes to the grid, inside
+/// an artboard (with Shift) and outside every one.
+#[test]
+fn a_drawn_artboard_goes_to_the_grid_when_snap_targets_take_priority() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+    let shift = Mods { shift: true, ..Default::default() };
+    // Grid step 72 / 8 = 9. The first press is beside the rectangle's corner and its release beside
+    // artboard 1's; the second press is beside artboard 2's corner.
+    for (mods, from, to, want) in [
+        (shift, (201.0, 199.0), (499.0, 499.0), Rect::new(198.0, 198.0, 495.0, 495.0)),
+        (Mods::default(), (802.0, 202.0), (998.0, 398.0), Rect::new(801.0, 198.0, 999.0, 396.0)),
+    ] {
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from.0, from.1).with_mods(mods));
+        t.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(mods));
+        let Some(Drag::Create { start, cur, .. }) = t.drag else { panic!("a new artboard is being drawn") };
+        assert_eq!(Rect::from_points(start, cur), want);
+    }
 }
 
 #[test]
@@ -637,8 +921,8 @@ fn resize_snap_targets_follow_geometry_instead_of_managed_marks_ownership() {
     }
 }
 
-/// Over an artboard's right or bottom edge the cursor shows Move and a click selects that
-/// artboard, as on its left or top edge.
+/// Over the right or bottom edge of an artboard that is not active the cursor shows Move and a
+/// click selects that artboard, as on its left or top edge.
 #[test]
 fn a_click_on_an_artboards_right_or_bottom_edge_selects_it() {
     let d = two_boards();
@@ -650,6 +934,277 @@ fn a_click_on_an_artboards_right_or_bottom_edge_selects_it() {
         t.pointer(&c, &ev(PointerKind::Down, at.x, at.y));
         t.pointer(&c, &ev(PointerKind::Up, at.x, at.y));
         assert_eq!(t.options()["selected"], json!([1]), "{at:?}");
+    }
+}
+
+/// The artboard a resize preview `a` asks for.
+fn preview_rect(a: &[Action]) -> Rect {
+    let v = preview_params(a);
+    let [x, y, w, h] = ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap());
+    Rect::new(x, y, x + w, y + h)
+}
+
+/// Is `a` a preview that moves artboard `index`?
+fn moves_board(a: &[Action], index: usize) -> bool {
+    matches!(a.last(), Some(Action::Preview(id, v)) if id == "artboard.move" && v["index"] == json!(index))
+}
+
+/// Away from its middle a side drags as its handle does (#11623), from both sides of the edge and
+/// at any zoom: the side follows the pointer and the other three stay. The cursor announces it
+/// before the press and stays while the pointer is off the edge.
+#[test]
+fn an_edge_resizes_the_active_artboard_away_from_its_handle() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let board = d.artboards[1].rect;
+    for zoom in [1.0, 4.0] {
+        let c = ToolContext { zoom, smart_guides: false, ..cx(&d, &s, &p) };
+        for off in [c.tol(-3.0), 0.0, c.tol(3.0)] {
+            let cases = [
+                (Point::new(640.0, board.y0 - off), Vec2::new(7.0, -30.0), Cursor::ResizeV),
+                (Point::new(board.x1 + off, 40.0), Vec2::new(30.0, 7.0), Cursor::ResizeH),
+                (Point::new(640.0, board.y1 + off), Vec2::new(7.0, 30.0), Cursor::ResizeV),
+                (Point::new(board.x0 - off, 40.0), Vec2::new(-30.0, 7.0), Cursor::ResizeH),
+            ];
+            for (at, by, cursor) in cases {
+                let mut t = ArtboardTool { active: 1, ..Default::default() };
+                assert_eq!(t.cursor(&c, at, Mods::default()), cursor, "{at:?} at zoom {zoom}");
+                assert!(t.pointer(&c, &ev(PointerKind::Down, at.x, at.y)).is_empty());
+                let to = at + by;
+                let a = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+                assert_eq!(a[0], Action::Begin("Resize Artboard".into()));
+                let (got, mut want) = (preview_rect(&a), board);
+                match (cursor, by.x + by.y > 0.0) {
+                    (Cursor::ResizeV, false) => want.y0 += by.y,
+                    (Cursor::ResizeV, true) => want.y1 += by.y,
+                    (_, false) => want.x0 += by.x,
+                    (_, true) => want.x1 += by.x,
+                }
+                let apart = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(apart.iter().all(|d| d.abs() < 1e-9), "{at:?} at zoom {zoom}: {got:?}, not {want:?}");
+                assert_eq!(t.cursor(&c, to, Mods::default()), cursor, "during the drag");
+                assert_eq!(t.pointer(&c, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Commit]);
+            }
+        }
+    }
+}
+
+/// A drag from the edge takes the modifiers held during it and snaps, as one from the side's
+/// handle does.
+#[test]
+fn an_edge_drag_takes_modifiers_and_snaps_as_its_handle_does() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let drag = |y: f64, x: f64, m: Mods| {
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 600.0, y));
+        preview_rect(&t.pointer(&c, &ev(PointerKind::Drag, x, y).with_mods(m)))
+    };
+    let (shift, alt) = (Mods { shift: true, ..Default::default() }, Mods { alt: true, ..Default::default() });
+    for m in [Mods::default(), shift, alt] {
+        assert_eq!(drag(40.0, 540.0, m), drag(100.0, 540.0, m), "{m:?}");
+    }
+    assert!(drag(40.0, 540.0, shift).height() > d.artboards[1].rect.height(), "Shift keeps the proportions");
+    assert!(drag(40.0, 540.0, alt).x1 > d.artboards[1].rect.x1, "Alt resizes from the center");
+    assert_eq!(drag(40.0, 503.0, Mods::default()).x0, d.artboards[0].rect.x1, "snaps to artboard 1");
+}
+
+/// In a view turned 90° the cursor over an edge turns with it.
+#[test]
+fn an_edges_cursor_turns_with_the_view() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { screen: turned_view(90.0), ..cx(&d, &s, &p) };
+    let t = ArtboardTool { active: 1, ..Default::default() };
+    assert_eq!(t.cursor(&c, Point::new(640.0, 0.0), Mods::default()), Cursor::ResizeH);
+    assert_eq!(t.cursor(&c, Point::new(800.0, 40.0), Mods::default()), Cursor::ResizeV);
+}
+
+/// The edge leaves a press to another artboard under the pointer, one that touches the active
+/// artboard or overlaps it, and the cursor says so.
+#[test]
+fn an_edge_leaves_a_press_on_another_artboard_to_that_artboard() {
+    let mut d = two_boards();
+    for x0 in [500.0, 503.0, 480.0] {
+        d.artboards[1].rect = Rect::new(x0, 0.0, 700.0, 200.0);
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool::default();
+        let on_neighbor = Point::new(504.0, 70.0);
+        assert_eq!(t.cursor(&c, on_neighbor, Mods::default()), Cursor::Move, "neighbor from {x0}");
+        t.pointer(&c, &ev(PointerKind::Down, on_neighbor.x, on_neighbor.y));
+        assert!(moves_board(&t.pointer(&c, &ev(PointerKind::Drag, 530.0, 70.0)), 1), "neighbor from {x0}");
+        // Below the neighbor the same edge resizes.
+        let t = ArtboardTool::default();
+        assert_eq!(t.cursor(&c, Point::new(504.0, 350.0), Mods::default()), Cursor::ResizeH);
+    }
+}
+
+/// An artboard on top of a larger one resizes from just outside its edge too, on every side, also
+/// when art fills the larger one. A click there selects the larger one, and a canceled press keeps
+/// the active artboard. An artboard above the active one takes the press.
+#[test]
+fn an_edge_over_a_larger_artboard_beneath_resizes() {
+    for filled in [false, true] {
+        check_edge_over_a_larger_artboard(filled);
+    }
+}
+
+fn check_edge_over_a_larger_artboard(filled: bool) {
+    let mut d = two_boards();
+    let inner = Rect::new(200.0, 200.0, 400.0, 400.0);
+    d.artboards[1].rect = inner;
+    if filled {
+        let (id, layer) = (d.alloc_id(), d.layers[0].id);
+        let page = craft_geom::shapes::rectangle(d.artboards[0].rect);
+        let mut art = vectorcraft_doc::Node::path(id, page, vectorcraft_doc::Appearance::default_art());
+        art.locked = true;
+        d.insert(Some(layer), 0, art).unwrap();
+        d.artboards[0].rect = d.bounds_of(&[id], true).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let at = Point::new(240.0, 240.0);
+    for (from, out) in [
+        (Point::new(at.x, inner.y0), Vec2::new(0.0, -1.0)),
+        (Point::new(inner.x1, at.y), Vec2::new(1.0, 0.0)),
+        (Point::new(at.x, inner.y1), Vec2::new(0.0, 1.0)),
+        (Point::new(inner.x0, at.y), Vec2::new(-1.0, 0.0)),
+    ] {
+        for from in [from, from + out * 2.0] {
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+            let to = from + out * 30.0;
+            let a = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(preview_params(&a)["index"], json!(1), "from {from:?}");
+            assert!(preview_rect(&a).area() > inner.area(), "from {from:?}");
+        }
+        let from = from + out * 2.0;
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+        t.pointer(&c, &ev(PointerKind::Up, from.x, from.y));
+        assert_eq!(t.options()["selected"], json!([0]), "clicked at {from:?}");
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, from.x, from.y));
+        t.key(&c, ToolKey::Escape, Mods::default());
+        assert_eq!(t.options()["selected"], json!([1]), "canceled at {from:?}");
+    }
+    let beside = Point::new(inner.x1 + 2.0, at.y);
+    // Flush with the larger artboard's top edge, it still lies on top of it.
+    let page = d.artboards[0].rect;
+    d.artboards[1].rect = Rect { x1: 250.0, ..page };
+    let t = ArtboardTool { active: 1, ..Default::default() };
+    assert_eq!(t.cursor(&cx(&d, &s, &p), Point::new(60.0, page.y0 + 2.0), Mods::default()), Cursor::ResizeV);
+    // A third artboard over the edge takes the press.
+    d.artboards[1].rect = inner;
+    let mut above = d.artboards[1].clone();
+    above.rect = Rect::new(390.0, 0.0, 600.0, 500.0);
+    d.artboards.push(above);
+    assert_eq!(t.cursor(&cx(&d, &s, &p), beside, Mods::default()), Cursor::Move);
+    d.artboards.pop();
+    d.artboards.swap(0, 1);
+    assert_eq!(ArtboardTool::default().cursor(&cx(&d, &s, &p), beside, Mods::default()), Cursor::Move);
+}
+
+/// Zoomed out, the edge's reach covers the gap to a neighbor. A press there on art that has the
+/// neighbor's bounds is on the neighbor ([`art_press`]), selects it and moves it.
+#[test]
+fn an_edge_leaves_a_press_on_art_that_fills_a_neighbor_to_that_neighbor() {
+    let (mut d, id) = doc_with_rect();
+    let fill = d.bounds_of(&[id], true).unwrap();
+    let mut neighbor = d.artboards[0].clone();
+    neighbor.rect = fill;
+    d.artboards[0].rect = Rect::new(fill.x1 + 10.0, -200.0, fill.x1 + 510.0, 600.0);
+    d.artboards.push(neighbor);
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { zoom: 0.14, smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    let gap = Point::new(fill.x1 + 5.0, 150.0);
+    assert_eq!(d.artboard_at(gap), None, "the press is between the artboards");
+    assert!(hit_edge(d.artboards[0].rect, gap, c.tol(5.0)).is_some(), "within the active edge's reach");
+    assert_eq!(t.cursor(&c, gap, Mods::default()), Cursor::Move);
+    t.pointer(&c, &ev(PointerKind::Down, gap.x, gap.y));
+    assert_eq!(t.active, 1);
+    assert!(moves_board(&t.pointer(&c, &ev(PointerKind::Drag, gap.x - 100.0, gap.y)), 1));
+}
+
+/// A locked artboard has no edge to drag, and a press with a modifier keeps its own meaning there.
+#[test]
+fn an_edge_leaves_locked_artboards_and_modified_presses_alone() {
+    let mut d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let edge = Point::new(798.0, 40.0);
+    let alt = Mods { alt: true, ..Default::default() };
+    let shift = Mods { shift: true, ..Default::default() };
+    {
+        let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        assert_eq!(t.cursor(&c, edge, alt), Cursor::Move);
+        t.pointer(&c, &ev(PointerKind::Down, edge.x, edge.y).with_mods(alt));
+        let a = t.pointer(&c, &ev(PointerKind::Drag, edge.x + 50.0, edge.y).with_mods(alt));
+        assert_eq!(preview_params(&a)["copy"], json!(true), "Alt copies the artboard");
+        let mut t = ArtboardTool { active: 1, others: vec![0], ..Default::default() };
+        assert_eq!(t.cursor(&c, edge, shift), Cursor::Crosshair);
+        t.pointer(&c, &ev(PointerKind::Down, edge.x, edge.y).with_mods(shift));
+        t.pointer(&c, &ev(PointerKind::Up, edge.x, edge.y).with_mods(shift));
+        assert_eq!(t.options()["selected"], json!([0]), "a Shift-click takes it out");
+    }
+    d.artboards[1].locked = true;
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    assert_eq!(t.cursor(&c, edge, Mods::default()), Cursor::Arrow);
+    t.pointer(&c, &ev(PointerKind::Down, edge.x, edge.y));
+    assert!(t.pointer(&c, &ev(PointerKind::Drag, edge.x + 50.0, edge.y)).is_empty());
+}
+
+/// An artboard only a few screen pixels wide still moves from its middle, off the handles.
+#[test]
+fn a_narrow_artboard_still_moves_from_its_middle() {
+    let mut d = two_boards();
+    d.artboards[1].rect = Rect::new(600.0, 0.0, 609.0, 200.0);
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    assert_eq!(t.cursor(&c, Point::new(608.0, 40.0), Mods::default()), Cursor::ResizeH);
+    assert_eq!(t.cursor(&c, Point::new(604.5, 40.0), Mods::default()), Cursor::Move);
+    t.pointer(&c, &ev(PointerKind::Down, 604.5, 40.0));
+    assert!(moves_board(&t.pointer(&c, &ev(PointerKind::Drag, 640.0, 40.0)), 1));
+}
+
+/// A press on the edge that never resizes the artboard changes nothing in the document, also when
+/// the pointer slides along the edge. As anywhere else, on the artboard it keeps the selected
+/// artboards and on the pasteboard it leaves only the active one, however the press ends.
+#[test]
+fn an_edge_press_that_never_resizes_is_a_click() {
+    let d = two_boards();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let shift = Mods { shift: true, ..Default::default() };
+    let press = |x: f64| {
+        let mut t = ArtboardTool::default();
+        t.set_option("selected", &json!([0, 1]));
+        assert!(t.pointer(&c, &ev(PointerKind::Down, x, 70.0)).is_empty());
+        t
+    };
+    for (x, left) in [(498.0, json!([0, 1])), (502.0, json!([0]))] {
+        for m in [Mods::default(), shift] {
+            let mut t = press(x);
+            assert!(t.pointer(&c, &ev(PointerKind::Up, x, 70.0).with_mods(m)).is_empty());
+            assert_eq!(t.options()["selected"], left, "clicked at {x} with {m:?}");
+        }
+        let mut t = press(x);
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, x + 1.0, 180.0)).is_empty(), "along the edge");
+        assert!(t.pointer(&c, &ev(PointerKind::Up, x + 1.0, 180.0)).is_empty());
+        assert_eq!(t.options()["selected"], left, "slid along the edge from {x}");
+        let mut t = press(x);
+        assert!(t.key(&c, ToolKey::Escape, Mods::default()).is_empty());
+        assert_eq!(t.options()["selected"], left, "Escape after a press at {x}");
+        // A resize keeps the selection and changes the active artboard alone.
+        let mut t = press(x);
+        assert_eq!(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, x + 40.0, 70.0)))["index"], json!(0));
+        t.pointer(&c, &ev(PointerKind::Up, x + 40.0, 70.0));
+        assert_eq!(t.options()["selected"], json!([0, 1]), "resized from {x}");
     }
 }
 
@@ -667,6 +1222,7 @@ fn a_proportional_resize_keeps_its_proportions_at_the_smallest_size() {
     t.pointer(&c, &ev(PointerKind::Down, 800.0, 10.0));
     let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 605.0, 10.0)));
     let got = ["x", "y", "width", "height"].map(|k| v[k].as_f64().unwrap());
+    // test-lint: allow all-unguarded got is [f64; 4]
     assert!(got.iter().zip([600.0, 9.5, 10.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}");
 }
 
@@ -760,6 +1316,30 @@ fn alt_drag_moves_a_copy_of_the_artboard() {
     let a = t.pointer(&cx, &ev(PointerKind::Drag, 170.0, 100.0).with_mods(alt));
     assert_eq!(a, vec![Action::Cancel, Action::Begin("Duplicate Artboard".into()), moved(70.0, true)]);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 170.0, 100.0).with_mods(alt)), vec![Action::Commit]);
+}
+
+/// With [`ToolContext::alt_drag_keeps_copy`] on, an artboard's drag that has shown a copy goes on
+/// copying once Alt is let go, in the same undo step; the next drag without Alt moves it.
+#[test]
+fn an_artboard_keeps_its_copy_with_the_preference_on() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let moved =
+        |dx: f64, copy: bool| Action::Preview("artboard.move".into(), json!({"index": 0, "dx": dx, "dy": 0.0, "moveArt": true, "copy": copy}));
+    let mut t = ArtboardTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 100.0));
+    assert_eq!(a, vec![Action::Begin("Move Artboard".into()), moved(50.0, false)]);
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 100.0).with_mods(alt));
+    assert_eq!(a, vec![Action::Cancel, Action::Begin("Duplicate Artboard".into()), moved(60.0, true)]);
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 170.0, 100.0)), vec![moved(70.0, true)]);
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 170.0, 100.0)), vec![Action::Commit]);
+    t.pointer(&cx, &ev(PointerKind::Down, 100.0, 100.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 100.0));
+    assert_eq!(a, vec![Action::Begin("Move Artboard".into()), moved(50.0, false)]);
 }
 
 /// The sides of the active artboard that show an add button.
@@ -1330,4 +1910,234 @@ fn visible_art_matching_respects_isolation_and_keeps_locked_inside_art() {
     d.artboards[0].rect = bounds;
     let c = ToolContext { isolation: Some(group), ..cx(&d, &s, &p) };
     assert_eq!(art_press(&c, at), None, "outside art cannot supply a match when the scope has no visible art");
+}
+
+#[test]
+fn resizing_outside_or_straddling_artboard_keeps_fixed_edge_and_never_collapses() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // 1. Legacy/imported artboard wholly outside the drawing area on the right.
+    let outside = Rect::new(da.x1 + 3000.0, 0.0, da.x1 + 3500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    let right_handle = Handle::Right.pos(outside);
+    t.pointer(&c, &ev(PointerKind::Down, right_handle.x, right_handle.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, right_handle.x + 300.0, right_handle.y));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.setProps" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.setProps preview");
+    assert!((preview["x"].as_f64().unwrap() - outside.x0).abs() < 1e-6, "fixed left edge must not move: {preview}");
+    assert!((preview["width"].as_f64().unwrap() - 800.0).abs() < 1e-6, "outside artboard must not collapse to zero: {preview}");
+
+    // 2. Normal artboard inside drawing area: dragging right handle far past da.x1 clamps x1 to da.x1 and keeps x0 fixed.
+    let inside = d.artboards[0].rect;
+    let mut t = ArtboardTool { active: 0, ..Default::default() };
+    let rh = Handle::Right.pos(inside);
+    t.pointer(&c, &ev(PointerKind::Down, rh.x, rh.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, da.x1 + 5000.0, rh.y));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.setProps" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.setProps preview");
+    assert!((preview["x"].as_f64().unwrap() - inside.x0).abs() < 1e-6, "fixed left edge stays at x0: {preview}");
+    let x1 = preview["x"].as_f64().unwrap() + preview["width"].as_f64().unwrap();
+    assert!((x1 - da.x1).abs() < 1e-4, "moving right edge clamps to da.x1: {x1} vs {}", da.x1);
+}
+
+#[test]
+fn moving_wide_artboards_clamps_fitting_axis_independently() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // Add two extra artboards spanning wider than the drawing area on X, while fitting easily on Y.
+    d.artboards.push(vectorcraft_doc::Artboard {
+        id: d.next_artboard_id(),
+        name: "FarLeft".into(),
+        rect: Rect::new(da.x0 - 1000.0, 0.0, da.x0 - 500.0, 500.0),
+        ..d.artboards[0].clone()
+    });
+    d.artboards.push(vectorcraft_doc::Artboard {
+        id: d.next_artboard_id(),
+        name: "FarRight".into(),
+        rect: Rect::new(da.x1 + 500.0, 0.0, da.x1 + 1000.0, 500.0),
+        ..d.artboards[0].clone()
+    });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, others: vec![2], ..Default::default() };
+    let start = d.artboards[1].rect.center();
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, start.x + 200.0, start.y + 50_000.0));
+    let preview = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Preview(cmd, v) if cmd == "artboard.move" => Some(v),
+            _ => None,
+        })
+        .expect("expected artboard.move preview");
+    let dy = preview["dy"].as_f64().unwrap();
+    assert!((dy - (da.y1 - 500.0)).abs() < 1e-4, "Y axis must still clamp to da.y1 even when X exceeds da: dy={dy}, want={}", da.y1 - 500.0);
+}
+
+#[test]
+fn creating_artboard_outside_drawing_area_does_not_produce_degenerate_rect() {
+    let d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool::default();
+
+    // 1. Pressing outside the drawing area and dragging further outside creates nothing and shows no marquee.
+    t.pointer(&c, &ev(PointerKind::Down, da.x1 + 400.0, 100.0));
+    t.pointer(&c, &ev(PointerKind::Drag, da.x1 + 900.0, 400.0));
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), "no zero-width degenerate marquee when dragging outside drawing area");
+    let up = t.pointer(&c, &ev(PointerKind::Up, da.x1 + 900.0, 400.0));
+    assert!(up.is_empty(), "no artboard created when starting outside drawing area: {up:?}");
+
+    // 2. Pressing inside near da.x1 and dragging diagonally outside clamps cleanly along the ray inside da.
+    let start = Point::new(da.x1 - 100.0, 100.0);
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    t.pointer(&c, &ev(PointerKind::Drag, start.x + 400.0, start.y + 400.0));
+    let marquee = t.overlays(&c).into_iter().find_map(|o| match o {
+        Overlay::Marquee(r) => Some(r),
+        _ => None,
+    });
+    let r = marquee.expect("expected valid preview marquee when starting inside drawing area");
+    assert!(r.x1 <= da.x1 + 1e-6 && r.y1 <= da.y1 + 1e-6, "marquee must stay inside drawing area: {r:?}");
+    assert!((r.width() - 100.0).abs() < 1e-4 && (r.height() - 100.0).abs() < 1e-4, "ray clamp preserves diagonal 1:1 shape: {r:?}");
+}
+
+/// In an artboard outside the drawing area a Shift-drag draws no artboard, and a Shift-click still toggles it.
+#[test]
+fn shift_drag_in_an_artboard_outside_the_drawing_area_draws_nothing() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let outside = Rect::new(da.x1 + 2000.0, 0.0, da.x1 + 2500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let at = outside.center();
+    let mut send = |kind, by: f64| {
+        let actions = t.pointer(&c, &ev(kind, at.x + by, at.y + by).with_mods(shift));
+        (actions, t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), t.selected(&c))
+    };
+    send(PointerKind::Down, 0.0);
+    let (_, drawn, _) = send(PointerKind::Drag, 100.0);
+    assert!(!drawn, "nothing is drawn");
+    let (actions, _, selected) = send(PointerKind::Up, 100.0);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(selected, [0], "a drag does not toggle the artboard");
+    send(PointerKind::Down, 0.0);
+    let (_, _, selected) = send(PointerKind::Up, 0.0);
+    assert!(selected.contains(&1), "a click selects it: {selected:?}");
+}
+
+/// Plain and Shift-drags use the pointer position to decide whether creation can start.
+#[test]
+fn create_drag_at_the_drawing_area_edge_uses_the_unsnapped_press() {
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    for (edge, press_x, draws) in [(10_001.0, 10_002.0, false), (9_999.0, 9_998.0, true)] {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        d.canvas_center = Some(Point::new(edge - vectorcraft_doc::DRAWING_AREA_HALF, 250.0));
+        d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+        let from = Point::new(press_x, 100.0);
+        let to = Point::new(9_900.0, 200.0);
+        let da = d.drawing_area();
+        assert_eq!(rect_contains_inclusive(da, from), draws);
+
+        for mods in [Mods::default(), shift] {
+            if mods.shift {
+                let straddling = Rect::new(edge - 200.0, 0.0, edge + 200.0, 500.0);
+                d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: straddling, ..d.artboards[0].clone() });
+            }
+            let c = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+            assert_eq!(rect_contains_inclusive(da, c.snap_grid_point(from)), !draws);
+
+            let mut t = ArtboardTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(mods));
+            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(mods));
+            assert_eq!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))), draws);
+            let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(mods));
+            if draws {
+                let want = Rect::new(to.x, from.y, da.x1, to.y);
+                assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
+            } else {
+                assert!(actions.is_empty(), "{actions:?}");
+            }
+        }
+    }
+}
+
+/// On an infinite canvas a Shift-drag draws an artboard anywhere.
+#[test]
+fn shift_drag_in_a_distant_artboard_creates_on_an_infinite_canvas() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let outside = Rect::new(100_000.0, 0.0, 100_500.0, 500.0);
+    assert!(d.falls_off_drawing_area(outside));
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), rect: outside, ..d.artboards[0].clone() });
+    d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { allow_snapping: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let from = outside.center();
+    let to = from + Vec2::new(100.0, 100.0);
+    let want = Rect::from_points(from, to);
+    t.pointer(&c, &ev(PointerKind::Down, from.x, from.y).with_mods(shift));
+    t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(shift));
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(r) if *r == want)));
+    let actions = t.pointer(&c, &ev(PointerKind::Up, to.x, to.y).with_mods(shift));
+    assert_eq!(actions.first(), Some(&Action::Exec("artboard.new".into(), rect_params(want))));
+}
+
+#[test]
+fn dragging_outside_artboard_does_not_jump_and_shift_drag_preserves_angle() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    // Artboard wholly outside the drawing area on X, inside on Y.
+    let outside = Rect::new(da.x1 + 2000.0, 0.0, da.x1 + 2500.0, 500.0);
+    d.artboards.push(vectorcraft_doc::Artboard { id: d.next_artboard_id(), name: "Outside".into(), rect: outside, ..d.artboards[0].clone() });
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = ArtboardTool { active: 1, ..Default::default() };
+    let start = outside.center();
+    t.pointer(&c, &ev(PointerKind::Down, start.x, start.y));
+    let actions = t.pointer(&c, &ev(PointerKind::Drag, start.x + 25.0, start.y));
+    let preview = actions.iter().find_map(|a| match a {
+        Action::Preview(cmd, v) if cmd == "artboard.move" => Some(v),
+        _ => None,
+    });
+    let dx = preview.expect("expected artboard.move preview")["dx"].as_f64().unwrap();
+    assert!((dx - 25.0).abs() < 1e-4, "outside artboard must move by drag delta instead of jumping: dx={dx}");
+
+    // Shift-constrained 45° drag from inside toward da.x1 shortens both axes equally.
+    let inside = Rect::new(da.x1 - 100.0, 0.0, da.x1 - 50.0, 50.0);
+    let d_shift = clamp_move_delta(inside, Vec2::new(200.0, 200.0), da, true);
+    assert!((d_shift.x - 50.0).abs() < 1e-6 && (d_shift.y - 50.0).abs() < 1e-6, "Shift clamp must preserve 45° direction: {d_shift:?}");
+}
+
+#[test]
+fn start_create_drag_clamps_the_snapped_press_point() {
+    let d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let da = d.drawing_area();
+    let (s, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &s, &p);
+    c.snap_to_grid = true;
+    let mut t = ArtboardTool::default();
+    let edge = Point::new(da.x1 - 0.1, 100.0);
+    assert!(c.snap_grid_point(edge).x > da.x1);
+    t.start_create_drag(&c, edge);
+    let on_edge = |start: Point| (start.x - da.x1).abs() < 1e-6 && rect_contains_inclusive(da, start);
+    assert!(matches!(t.drag, Some(Drag::Create { start, .. }) if on_edge(start)), "{:?}", t.drag);
 }

@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New SVG Filter",
             [],
             None,
-            "{xml: one SVG <filter> element (its id is its name; 1..64 primitives; at most 64 KB), replace?: the name of the filter it replaces and keeps (Edit SVG Filter)} add an SVG filter to the document, after the others, or replace one, as one undo step; every object whose svg.filter effect names it draws with the new definition; a name another filter of the document has is refused and a document holds at most 64 filters; replace with the name of a default filter the document does not hold adds the edited copy to the document under that name, and code equal to the default's adds nothing; a new filter may take a default's name, and then stands in its place → {name, filters}",
+            "{xml: one SVG <filter> element (its id is its name; 1..64 primitives; at most 64 KB without its images, whose data URLs take at most 1 MB together), replace?: the name of the filter it replaces and keeps (Edit SVG Filter)} add an SVG filter to the document, after the others, or replace one, as one undo step; every object whose svg.filter effect names it draws with the new definition; a name another filter of the document has is refused and a document holds at most 64 filters; replace with the name of a default filter the document does not hold adds the edited copy to the document under that name, and code equal to the default's adds nothing; a new filter may take a default's name, and then stands in its place → {name, filters}",
             has_doc,
             define
         ),
@@ -282,7 +282,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let out = apply_as_given(s, p, &q, replaces, Some(f));
     if let Some(st) = s.active_mut() {
         st.history.limit = limit;
-        st.history.trim();
+        st.trim_history();
     }
     out
 }
@@ -307,8 +307,10 @@ fn apply_as_given(s: &mut Session, p: &Value, q: &Value, replaces: bool, copy: O
     if let Some(f) = copy {
         // The copy joins the step that applied it, under that step's name. That step is found by
         // its document, not its place: in an undo group both edits join the group's one step.
-        let h = &s.doc()?.history;
-        let applied = h.undo.last().filter(|_| h.step().0 != newest).map(|step| (step.label.clone(), step.doc.clone()));
+        // When the filter was there already, a new step is the typing's that the command ended.
+        let st = s.doc()?;
+        let recorded = st.history.step().0 != newest && !st.last_edit_unchanged();
+        let applied = st.history.undo.last().filter(|_| recorded).map(|step| (step.label.clone(), step.doc.clone()));
         let label = applied.as_ref().map_or_else(|| "SVG Filter".to_string(), |(l, _)| l.clone());
         s.edit(&label, |d, _| {
             update_users(d, &f.name, &f.xml);

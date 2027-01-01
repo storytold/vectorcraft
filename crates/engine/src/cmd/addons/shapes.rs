@@ -9,33 +9,19 @@
 #[cfg(test)]
 mod tests;
 
-use std::ops::RangeInclusive;
-
 use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_tools::addons::box3d::CustomShape;
+use vectorcraft_doc::{LiveShape, NodeKind};
+use vectorcraft_engine_base::bad;
+use vectorcraft_tools::addons::box3d::{CustomShape, spans_full_turn};
 
-use super::super::create::insert_look;
-use super::super::{
-    CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_selection, number_or, str_param,
-    targets,
+use super::super::create::{insert_look, insert_shape};
+use super::super::{CommandSpec, Result, Session, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_selection, targets};
+
+use vectorcraft_addons::shapes::{
+    DIVERGENCE, INNER_RADIUS, ROUNDING, SPOKE_RATIO, TURNS, apply_shape_params, arc_mode, check_configure, count, not_negative, radii_param, ranged,
+    rect_radii, size_or,
 };
-
-/// The sides of a polygon and the points of a star: whole numbers in this range.
-const COUNTS: RangeInclusive<f64> = 3.0..=1000.0;
-/// `rounded` and `randomized` of a polygon or star.
-const ROUNDING: RangeInclusive<f64> = -10.0..=10.0;
-/// A star's inner radius as a fraction of its outer radius.
-const SPOKE_RATIO: RangeInclusive<f64> = 0.01..=1.0;
-/// A spiral's `turns`.
-const TURNS: RangeInclusive<f64> = 0.01..=1024.0;
-/// A spiral's `divergence`.
-const DIVERGENCE: RangeInclusive<f64> = 0.0..=1000.0;
-/// A spiral's `innerRadius`, as a fraction of its radius.
-const INNER_RADIUS: RangeInclusive<f64> = 0.0..=0.999;
-/// The `arcMode` names; `slice` and `open` are also read as `pie` and `arc`.
-const ARC_MODES: [&str; 4] = ["whole", "pie", "chord", "arc"];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -98,33 +84,11 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc (Whole keeps angles that leave a gap for a later cut. If arcMode changes the mode or is given with an angle, angles that leave no gap become 0 and 360 for whole or 0 and 270 for the other modes), cutWhole?: bool (default false; true cuts each whole shape to a pie unless its resulting angles span a full turn; requires an angle and cannot be combined with arcMode or reset), sides?: a whole number 3 to 1000 (2 only if every polygon or star receiving sides ends up a star), isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points, an ellipse's anchor count and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
     ]
-}
-
-/// The number `p` gives for `key`, or `default` when `p` leaves it out. A number
-/// outside `range` is an error that names `key` and the range.
-fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, cmd: &str) -> Result<f64> {
-    let x = number_or(p, key, default, cmd)?;
-    if !range.contains(&x) {
-        let (min, max) = (range.start(), range.end());
-        return Err(bad(cmd, format!("`{key}` must be between {min} and {max} (got {x})")));
-    }
-    Ok(x)
-}
-
-/// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out.
-/// A fraction or a number outside [`COUNTS`] is an error.
-fn count(p: &Value, key: &str, default: u32, cmd: &str) -> Result<u32> {
-    let x = number_or(p, key, f64::from(default), cmd)?;
-    if x.fract() != 0.0 || !COUNTS.contains(&x) {
-        let (min, max) = (COUNTS.start(), COUNTS.end());
-        return Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")));
-    }
-    Ok(x as u32)
 }
 
 /// The size `p` gives for `key`: a number that is not negative.
@@ -132,53 +96,11 @@ fn size(p: &Value, key: &str, cmd: &str) -> Result<f64> {
     not_negative(f64_req(p, key, cmd)?, key, cmd)
 }
 
-/// The size `p` gives for `key`, or `default` when `p` leaves it out.
-fn size_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
-    not_negative(number_or(p, key, default, cmd)?, key, cmd)
-}
-
-fn not_negative(x: f64, key: &str, cmd: &str) -> Result<f64> {
-    if x < 0.0 {
-        return Err(bad(cmd, format!("`{key}` must be a number not below 0")));
-    }
-    Ok(x)
-}
-
-/// The four corner radii `p` gives as `radii` ([tl, tr, br, bl]), or `None` when `p` leaves it out.
-/// Anything but four numbers that are not negative is an error.
-fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
-    let key = "radii";
-    match crate::cmd::given(p, key) {
-        None => Ok(None),
-        Some(v) => {
-            let four = v.as_array().filter(|a| a.len() == 4).and_then(|a| {
-                let mut out = [0.0; 4];
-                for (slot, item) in out.iter_mut().zip(a) {
-                    *slot = item.as_f64().filter(|r| *r >= 0.0)?;
-                }
-                Some(out)
-            });
-            four.map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be four numbers not below 0: [tl, tr, br, bl]")))
-        }
-    }
-}
-
-/// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out. Any other
-/// value than one of [`ARC_MODES`] (or `slice` or `open`) is an error.
-fn arc_mode(p: &Value, cmd: &str) -> Result<Option<shapes::EllipseMode>> {
-    let key = "arcMode";
-    match crate::cmd::given(p, key) {
-        None => Ok(None),
-        Some(v) => v.as_str().and_then(parse_mode).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be one of {}", ARC_MODES.join(", ")))),
-    }
-}
-
 fn parse_arc_params(p: &Value, cmd: &str) -> Result<((f64, f64), shapes::EllipseMode)> {
     let start = f64_or(p, "startAngle", 0.0);
     let end = f64_or(p, "endAngle", 360.0);
     let mode = arc_mode(p, cmd)?.unwrap_or(shapes::EllipseMode::Whole);
-    let span = (end - start).rem_euclid(360.0);
-    let pie = if mode == shapes::EllipseMode::Whole && (span < 1e-6 || (span - 360.0).abs() < 1e-6) { (0.0, 360.0) } else { (start, end) };
+    let pie = if mode == shapes::EllipseMode::Whole && spans_full_turn((start, end)) { (0.0, 360.0) } else { (start, end) };
     Ok((pie, mode))
 }
 
@@ -205,17 +127,7 @@ fn insert_custom(s: &mut Session, label: &str, live: Option<LiveShape>, cs: Cust
     };
     let kind = NodeKind::Path { path, rule: FillRule::NonZero, live: live.map(Box::new), clipping: false, guide: false };
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    let val = insert_look(s, label, kind, look, None, true)?;
-    if cs.needs_extra_storage()
-        && let Some(raw_id) = val.get("id").and_then(Value::as_u64)
-        && let Ok(st) = s.doc_mut()
-        && let Some(n) = std::sync::Arc::make_mut(&mut st.doc).node_mut(NodeId(raw_id))
-    {
-        cs.write_to_node(n);
-        // A shape drawn pixel-aligned (Align New Objects to Pixel Grid) snaps its stored outline.
-        super::super::object::snap_if_aligned(n);
-    }
-    Ok(val)
+    if cs.needs_extra_storage() { insert_shape(s, label, kind, look, None, &cs) } else { insert_look(s, label, kind, look, None, true) }
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -238,8 +150,8 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let r = rect_of(p, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
     let xf = rect_xf(r, f64_or(p, "rotation", 0.0));
-    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie, xf };
-    let cs = CustomShape::Ellipse { w: r.width(), h: r.height(), pie, arc_mode, xf };
+    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie, xf, anchors: 4 };
+    let cs = CustomShape::Ellipse { w: r.width(), h: r.height(), pie, arc_mode, xf, anchors: 4 };
     insert_custom(s, "Ellipse", Some(live), cs)
 }
 
@@ -263,6 +175,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
         kinds: vec![],
         radii_relative: false,
         spoke_ratio: None,
+        star_ratio: None,
         rounded,
         randomized,
         pie,
@@ -293,6 +206,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
         kinds: vec![],
         radii_relative: false,
         spoke_ratio: Some(ratio),
+        star_ratio: None,
         rounded,
         randomized,
         pie,
@@ -311,7 +225,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
     let divergence = ranged(p, "divergence", 1.0, &DIVERGENCE, c)?;
     let inner_radius = ranged(p, "innerRadius", 0.0, &INNER_RADIUS, c)?;
     let clockwise = bool_or(p, "clockwise", true);
-    let cs = CustomShape::Spiral { center, radius: r, turns, divergence, inner_radius, clockwise };
+    let cs = CustomShape::Spiral { center, radius: r, turns, divergence, inner_radius, clockwise, xf: Affine::IDENTITY };
     insert_custom(s, "Spiral", None, cs)
 }
 
@@ -339,15 +253,7 @@ fn box3d(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let kind = NodeKind::Path { path: cs.to_path(), rule: FillRule::NonZero, live: None, clipping: false, guide: false };
     let look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-    let val = insert_look(s, "3D Box", kind, look, Some("3D Box".into()), true)?;
-    if let Some(raw_id) = val.get("id").and_then(Value::as_u64)
-        && let Ok(st) = s.doc_mut()
-        && let Some(n) = std::sync::Arc::make_mut(&mut st.doc).node_mut(NodeId(raw_id))
-    {
-        cs.write_to_node(n);
-        super::super::object::snap_if_aligned(n);
-    }
-    Ok(val)
+    insert_shape(s, "3D Box", kind, look, Some("3D Box".into()), &cs)
 }
 
 fn configure(s: &mut Session, p: &Value) -> Result<Value> {
@@ -378,22 +284,26 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     let spiral_hint = p.get("turns").is_some() || p.get("divergence").is_some() || p.get("innerRadius").is_some();
     // The shapes the params change, worked out first so that a call that changes nothing records
     // no undo step.
-    let changes: Vec<(NodeId, CustomShape, bool)> = {
-        let doc = &s.doc()?.doc;
-        ids.into_iter()
-            .filter_map(|id| {
-                let n = doc.node(id)?;
-                let before = CustomShape::read_for_update(n, spiral_hint)?;
-                let mut cs = before.clone();
-                let stored = CustomShape::read(n).is_some();
-                let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored);
-                changed.then(|| {
-                    let relaid = relaid(n, &before, &cs);
-                    (id, cs, relaid)
-                })
-            })
-            .collect()
-    };
+    let doc = &s.doc()?.doc;
+    let two_points = p["sides"].as_f64() == Some(2.0);
+    let mut changes = Vec::new();
+    for id in ids {
+        let Some(n) = doc.node(id) else { continue };
+        let Some(before) = CustomShape::read_for_update(n, spiral_hint) else { continue };
+        let mut cs = before.clone();
+        if !apply_shape_params(&mut cs, p, reset) {
+            continue;
+        }
+        if two_points && matches!(&cs, CustomShape::Polygon { spoke_ratio: None, .. }) {
+            return Err(bad(c, "`sides` must be a whole number between 3 and 1000 for polygons (got 2)"));
+        }
+        // Radii cut stretched corners again, also at the radii the rectangle has.
+        let recut = rect_radii(p).is_some() && has_stretched_corners(n, &before);
+        if cs != before || CustomShape::read(n).is_none() || recut {
+            let relaid = relaid(n, &before, &cs);
+            changes.push((id, cs, relaid));
+        }
+    }
     if changes.is_empty() {
         return Ok(json!({ "updated": 0 }));
     }
@@ -411,6 +321,16 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(count)
     })?;
     Ok(json!({ "updated": updated }))
+}
+
+/// Whether `n`, read as the rectangle `shape`, has corners that setting its radii cuts again: those
+/// of an older file, or of a rectangle cut to an arc (which has no live shape) that a transform
+/// stretched.
+fn has_stretched_corners(n: &vectorcraft_doc::Node, shape: &CustomShape) -> bool {
+    match n.live_shape() {
+        Some(live) => n.path_data().is_some_and(|path| super::super::object::needs_recut(path, live)),
+        None => shape.has_stretched_corners(n),
+    }
 }
 
 /// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
@@ -497,178 +417,4 @@ fn polygon_corner_sources(shape: &CustomShape) -> Vec<Vec<usize>> {
     let CustomShape::Polygon { radii, kinds, radii_relative, rounded, .. } = shape else { return vec![] };
     let resolved = if rounded.abs() < 1e-9 { vectorcraft_doc::corners::resolve_stored_radii(&outline, radii, *radii_relative) } else { vec![] };
     craft_geom::corners::cut_corners(&outline, &resolved, kinds).1
-}
-
-/// Error unless every bounded value `p` gives is in its range, before any shape changes.
-fn check_configure(p: &Value, c: &str) -> Result<()> {
-    size_or(p, "radius", 0.0, c)?;
-    radii_param(p, c)?;
-    arc_mode(p, c)?;
-    count(p, "sides", 6, c)?;
-    ranged(p, "spokeRatio", 0.5, &SPOKE_RATIO, c)?;
-    ranged(p, "rounded", 0.0, &ROUNDING, c)?;
-    ranged(p, "randomized", 0.0, &ROUNDING, c)?;
-    ranged(p, "turns", 3.0, &TURNS, c)?;
-    ranged(p, "divergence", 1.0, &DIVERGENCE, c)?;
-    ranged(p, "innerRadius", 0.0, &INNER_RADIUS, c)?;
-    Ok(())
-}
-
-fn num_param(p: &Value, k: &str) -> Option<f64> {
-    p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite())
-}
-
-fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::EllipseMode) -> bool {
-    let mut changed = false;
-    if let Some(a0) = num_param(p, "startAngle") {
-        pie.0 = a0.rem_euclid(360.0);
-        changed = true;
-    }
-    if let Some(a1) = num_param(p, "endAngle") {
-        pie.1 = a1.rem_euclid(360.0);
-        changed = true;
-    }
-    if let Some(m) = str_param(p, "arcMode").and_then(parse_mode) {
-        *arc_mode = m;
-        if *arc_mode == shapes::EllipseMode::Whole {
-            *pie = (0.0, 360.0);
-        } else if (pie.1 - pie.0).abs() < 1e-6 || ((pie.1 - pie.0).abs() - 360.0).abs() < 1e-6 {
-            *pie = (0.0, 270.0);
-        }
-        changed = true;
-    }
-    changed
-}
-
-fn apply_rect_params(p: &Value, reset: bool, max_r: f64, radii: &mut [f64; 4], pie: &mut (f64, f64), arc_mode: &mut shapes::EllipseMode) -> bool {
-    let mut changed = false;
-    if reset {
-        *radii = [0.0; 4];
-        *pie = (0.0, 360.0);
-        *arc_mode = shapes::EllipseMode::Whole;
-        changed = true;
-    }
-    // A radius larger than half the rectangle's shorter side is fitted to that size.
-    if let Some(r) = num_param(p, "radius") {
-        *radii = [r.clamp(0.0, max_r); 4];
-        changed = true;
-    }
-    if let Ok(Some(four)) = radii_param(p, "addon.shapes.configure") {
-        *radii = four.map(|r| r.clamp(0.0, max_r));
-        changed = true;
-    }
-    changed | apply_arc_params(p, pie, arc_mode)
-}
-
-fn apply_poly_params(p: &Value, reset: bool, sides: &mut u32, spoke_ratio: &mut Option<f64>, rounded: &mut f64, randomized: &mut f64) -> bool {
-    let mut changed = false;
-    if reset {
-        *rounded = 0.0;
-        *randomized = 0.0;
-        if spoke_ratio.is_some() {
-            *spoke_ratio = Some(0.5);
-        }
-        changed = true;
-    }
-    // `check_configure` has refused values outside their ranges.
-    if let Some(n_sides) = num_param(p, "sides") {
-        *sides = n_sides as u32;
-        changed = true;
-    }
-    if let Some(star) = p.get("isStar").and_then(Value::as_bool) {
-        *spoke_ratio = if star { Some(spoke_ratio.unwrap_or(0.5)) } else { None };
-        changed = true;
-    }
-    if let Some(sr) = num_param(p, "spokeRatio") {
-        *spoke_ratio = Some(sr);
-        changed = true;
-    }
-    if let Some(rnd) = num_param(p, "rounded") {
-        *rounded = rnd;
-        changed = true;
-    }
-    if let Some(rand) = num_param(p, "randomized") {
-        *randomized = rand;
-        changed = true;
-    }
-    changed
-}
-
-fn apply_shape_params(cs: &mut CustomShape, p: &Value, reset: bool) -> bool {
-    match cs {
-        CustomShape::Rectangle { w, h, radii, pie, arc_mode, .. } => apply_rect_params(p, reset, w.min(*h) / 2.0, radii, pie, arc_mode),
-        CustomShape::Ellipse { pie, arc_mode, .. } => {
-            let mut changed = false;
-            if reset {
-                *pie = (0.0, 360.0);
-                *arc_mode = shapes::EllipseMode::Whole;
-                changed = true;
-            }
-            changed | apply_arc_params(p, pie, arc_mode)
-        }
-        CustomShape::Polygon { sides, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
-            if reset {
-                *pie = (0.0, 360.0);
-                *arc_mode = shapes::EllipseMode::Whole;
-            }
-            apply_poly_params(p, reset, sides, spoke_ratio, rounded, randomized) | apply_arc_params(p, pie, arc_mode)
-        }
-        CustomShape::Spiral { turns, divergence, inner_radius, .. } => {
-            let mut changed = false;
-            if reset {
-                *turns = 3.0;
-                *divergence = 1.0;
-                *inner_radius = 0.0;
-                changed = true;
-            }
-            if let Some(t) = num_param(p, "turns") {
-                *turns = t;
-                changed = true;
-            }
-            if let Some(div) = num_param(p, "divergence") {
-                *divergence = div;
-                changed = true;
-            }
-            if let Some(ir) = num_param(p, "innerRadius") {
-                *inner_radius = ir;
-                changed = true;
-            }
-            changed
-        }
-        CustomShape::Box3d { angle_x, angle_y, angle_z, parallel_x, parallel_y, parallel_z, .. } => {
-            let mut changed = false;
-            if reset {
-                *angle_x = 30.0;
-                *angle_y = 30.0;
-                *angle_z = 0.0;
-                *parallel_x = false;
-                *parallel_y = true;
-                *parallel_z = false;
-                changed = true;
-            }
-            for (k, slot) in [("angleX", angle_x), ("angleY", angle_y), ("angleZ", angle_z)] {
-                if let Some(v) = num_param(p, k) {
-                    *slot = v;
-                    changed = true;
-                }
-            }
-            for (k, slot) in [("parallelX", parallel_x), ("parallelY", parallel_y), ("parallelZ", parallel_z)] {
-                if let Some(v) = p.get(k).and_then(Value::as_bool) {
-                    *slot = v;
-                    changed = true;
-                }
-            }
-            changed
-        }
-    }
-}
-
-fn parse_mode(m: &str) -> Option<shapes::EllipseMode> {
-    match m {
-        "whole" => Some(shapes::EllipseMode::Whole),
-        "pie" | "slice" => Some(shapes::EllipseMode::Slice),
-        "chord" => Some(shapes::EllipseMode::Chord),
-        "arc" | "open" => Some(shapes::EllipseMode::Arc),
-        _ => None,
-    }
 }

@@ -1,21 +1,29 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Vec2};
+use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::connector::{Binding, Connector, Route};
+use vectorcraft_doc::connector::{Before, Binding, Connector, PLACED_ROUNDING, Route, Space, Targets, ends, same_path};
 use vectorcraft_doc::dependencies::dependency_order;
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
-use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
+use vectorcraft_doc::objects_on_path::{guide_of, place_along};
+use vectorcraft_doc::swatches::walk_with_masks_once;
+use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, Selection, SymbolBoxes, VariantLookup};
 
+use super::gradient::{item_paint_bounds, new_art_paint_on};
+use super::newart::lies_as;
+use super::repeater::{WrappedMasks, refresh_stored_inline_wrap};
+use super::textwrap::WrapRefreshBudget;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
 
 #[cfg(test)]
 thread_local! {
-    static ROUTE_DISCOVERY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTE_DISCOVERY_PASSES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -39,14 +47,6 @@ pub fn specs() -> Vec<CommandSpec> {
             get
         ),
     ]
-}
-
-fn ends(path: &PathData) -> Option<[Point; 2]> {
-    let [part] = path.subpaths.as_slice() else { return None };
-    if part.closed || part.anchors.len() < 2 {
-        return None;
-    }
-    Some([part.anchors.first()?.p, part.anchors.last()?.p])
 }
 
 fn endpoint(doc: &Document, scope: Option<NodeId>, p: &Value, key: &str) -> Result<(Option<Binding>, Point, Vec2)> {
@@ -77,15 +77,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let parent = st.target_parent_for_path()?;
     let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
-    let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
+    let mut look = super::newart::NewArt::plain_stroke(&s.paint, stroke, s.paint.stroke_width.max(1.0));
     if switch_or(p, "arrow", false, CREATE)?
-        && let Some(stroke) = appearance.stroke_mut()
+        && let Some(stroke) = look.appearance.stroke_mut()
     {
         stroke.end_arrow = Some(Arrowhead::Triangle);
     }
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
-        let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), appearance);
+        let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), Appearance::default());
+        look.place(&mut node);
         node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
@@ -210,12 +211,15 @@ impl PreparedRoute {
         connector.end = connector.end.filter(|_| end.is_some());
         let (new_a, a_dir) = start.unwrap_or((a, Vec2::ZERO));
         let (new_b, b_dir) = end.unwrap_or((b, Vec2::ZERO));
-        connector.keep_copied_route &= (start.is_some() != end.is_some()) && new_a == a && new_b == b;
+        let stays = |port: Point, end: Point| port.distance(end) < PLACED_ROUNDING;
+        connector.keep_copied_route &= (start.is_some() || end.is_some()) && stays(new_a, a) && stays(new_b, b);
+        let route = || connector.route.path(new_a, new_b, a_dir, b_dir);
+        // A copy attached at both ends whose path is the route between its ports has no other path to keep.
+        let routed = connector.keep_copied_route && !cyclic && start.is_some() && end.is_some() && same_path(path, &route());
         // Old files and a newly attached object can form a cycle. Keep the explicit endpoints
         // and stored links until an edit breaks the cycle. A repeated reroute can drift forever.
-        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some()))
-            .then(|| connector.route.path(new_a, new_b, a_dir, b_dir))
-            .filter(|next| next != path);
+        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some())).then(route).filter(|next| next != path);
+        connector.keep_copied_route &= !routed;
         (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path })
     }
 }
@@ -229,21 +233,290 @@ impl RouteChange {
     fn apply(self, doc: &mut Document, id: NodeId, selection: &mut Selection) {
         let Some(node) = doc.node_mut(id) else { return };
         node.extras_mut().connector = self.connector;
-        if let Some(new) = self.path
-            && let Some(path) = node.path_data_mut()
+        let Some(new) = self.path else { return };
+        let Some(path) = node.path_data() else { return };
+        // Generated bends have no identity across a rebuild. Only the endpoints follow it.
+        if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
+            && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
         {
-            // Generated bends have no identity across a rebuild. Only the endpoints follow it.
-            if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
-                && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
-            {
-                let mut mapping = vec![None; old_last + 1];
-                mapping[0] = Some(0);
-                mapping[old_last] = Some(new_last);
-                selection.renumber_anchors(id, &[mapping], &new);
-            }
-            *path = new;
+            let mut mapping = vec![None; old_last + 1];
+            mapping[0] = Some(0);
+            mapping[old_last] = Some(new_last);
+            selection.renumber_anchors(id, &[mapping], &new);
+        }
+        set_route(node, new);
+    }
+}
+
+/// Gives the connector `node` the path `new`. A gradient swatch that is fitted to the stroke is fitted
+/// to it again.
+fn set_route(node: &mut Node, new: PathData) {
+    let paint = node.appearance.stroke_paint();
+    let fitted = matches!(&paint, Paint::Gradient(g) if g.swatch.is_some() && g.geom.is_some())
+        && lies_as(&paint, &new_art_paint_on(&paint, item_paint_bounds(node, None, false)));
+    let Some(path) = node.path_data_mut() else { return };
+    *path = new;
+    if fitted {
+        let bounds = item_paint_bounds(node, None, false);
+        node.appearance.set_paint_at(None, false, new_art_paint_on(&paint, bounds));
+    }
+}
+
+/// Route the connectors in stored art again whose symbol instance has its port elsewhere since `before`,
+/// after an edit that changed a symbol: in the opacity masks and in the art of symbols, graph designs,
+/// pattern tiles (with the tile that pattern editing's Cancel puts back) and the stored brushes. The Shaper
+/// Groups there that have such a connector among their originals are made again, area type in that art flows
+/// around the new routes, and the variants of symbols follow. Returns whether a route
+/// changed. Fails when wrapping the type exceeds the limit of `wrap`.
+pub(crate) fn refresh_stored(before: &Document, doc: &mut Arc<Document>, wrap: &mut WrapRefreshBudget) -> Result<bool> {
+    if super::same_symbols(before, doc) {
+        return Ok(false);
+    }
+    let mut passes_left = None;
+    // A new route changes the box of the compound path it is in, and one in the art of a symbol the boxes of
+    // the instances in the art of other symbols.
+    while let Some(next) = with_stored_routes(doc, wrap)? {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + stored_connectors(doc));
+        let previous = std::mem::replace(doc, Arc::new(next));
+        refresh_stored_inline_wrap(&previous, Arc::make_mut(doc), wrap)?;
+        super::refresh_symbol_variants(&previous, doc, wrap)?;
+        *left -= 1;
+        if *left == 0 {
+            break;
         }
     }
+    Ok(passes_left.is_some())
+}
+
+/// How connectors in stored art are routed again.
+#[derive(Clone, Copy)]
+struct Pass<'s, 'd> {
+    space: Space<'s, 'd>,
+    /// The next id for a face or stroke that a Shaper Group in the art gets.
+    next_id: &'s Cell<u64>,
+}
+
+impl Pass<'_, '_> {
+    fn fresh_id(self) -> NodeId {
+        let id = self.next_id.get();
+        self.next_id.set(id.saturating_add(1));
+        NodeId(id)
+    }
+}
+
+/// The number of connectors in the art `doc` holds, each opacity mask counted once. A pass of
+/// [`refresh_stored`] settles at least one connector of a chain in which each is attached to the art that the
+/// one before it is in.
+fn stored_connectors(doc: &Document) -> usize {
+    let brushes = vectorcraft_brush::library(doc);
+    let mut masks = HashSet::new();
+    doc.art_roots().map(|n| &**n).chain(brushes.iter().flat_map(vectorcraft_brush::Brush::art)).map(|art| connectors_in(art, &mut masks)).sum()
+}
+
+/// The number of connectors in `art` and in its opacity masks that are not in `masks` yet.
+fn connectors_in(art: &Node, masks: &mut HashSet<*const Node>) -> usize {
+    let mut count = 0;
+    walk_with_masks_once(art, masks, &mut |n| count += usize::from(n.extras().connector.is_some()));
+    count
+}
+
+/// `art`, the art of symbol `name` with a variant's replacements in it, with its connectors on the ports that
+/// the replacements have ([`Targets::moved_route`]). `symbols` is for `doc`.
+pub(crate) fn on_ports(doc: &Document, name: &str, mut art: Arc<Node>, symbols: &VariantLookup) -> Arc<Node> {
+    let mut attached = false;
+    walk_with_masks_once(&art, &mut HashSet::new(), &mut |node| {
+        attached |= node.extras().connector.is_some_and(|c| c.start.is_some() || c.end.is_some());
+    });
+    if !attached {
+        return art;
+    }
+    let boxes = symbols.symbol_boxes(doc);
+    // The caller gives the art ids of its own.
+    let next_id = Cell::new(doc.peek_next_id());
+    let pass = Pass { space: Space { boxes: &boxes, actual: actual_size(doc, name) }, next_id: &next_id };
+    let mut passes_left = None;
+    while let Some(routed) = rerouted_tree(&art, pass, &mut ChangedMasks::default()) {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + connectors_in(&art, &mut HashSet::new()));
+        art = routed;
+        *left -= 1;
+        if *left == 0 {
+            break;
+        }
+    }
+    art
+}
+
+/// `doc` with the connectors in its stored art on their ports as measured now, or `None` when they are
+/// there. The symbol being edited takes its art from the editing layer, so it and its variants are left as
+/// they are.
+fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Option<Document>> {
+    let mut next = doc.clone();
+    let boxes = doc.symbol_boxes();
+    let next_id = Cell::new(doc.peek_next_id());
+    let mut masks = ChangedMasks::default();
+    let bases = doc.variant_bases();
+    let edited = doc.symbol_edit.as_ref().map(|edit| &edit.symbol);
+    let mut changed = false;
+    for symbol in &mut next.symbols {
+        // A variant has the size of its base symbol, and gets its art and these routes from it again
+        // ([`on_ports`]).
+        let base = bases.get(&symbol.name).unwrap_or(&symbol.name);
+        if edited == Some(base) {
+            continue;
+        }
+        // Symbols of other sizes route the connectors of a mask in other ways, so they share no masks.
+        let pass = Pass { space: Space { boxes: &boxes, actual: actual_size(doc, base) }, next_id: &next_id };
+        if let Some(routed) = rerouted_tree(&symbol.art, pass, &mut ChangedMasks::default()) {
+            // test-lint: allow lost-symbol-size type that shows the symbol follows its new size in the same edit
+            symbol.art = routed;
+            changed = true;
+        }
+    }
+    let pass = Pass { space: Space { boxes: &boxes, actual: Affine::IDENTITY }, next_id: &next_id };
+    for design in &mut next.graph_designs {
+        if let Some(routed) = rerouted_tree(&design.art, pass, &mut masks) {
+            design.art = routed;
+            changed = true;
+        }
+    }
+    for tile in next.patterns.iter_mut().chain(next.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut())) {
+        if let Some(routed) = rerouted(&tile.art, pass, &mut masks) {
+            tile.art = routed;
+            changed = true;
+        }
+    }
+    // [`refresh`] routes the connectors on the layers.
+    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), pass, Some(&mut masks)) {
+        next.layers = layers;
+        changed = true;
+    }
+    changed |= reroute_in_brushes(&mut next, pass, &mut masks, wrap)?;
+    next.raise_next_id(next_id.get());
+    Ok(changed.then_some(next))
+}
+
+/// The scale from the stored art of symbol `name`, which fills a square, to the symbol's natural size.
+fn actual_size(doc: &Document, name: &str) -> Affine {
+    let (w, h) = super::brushsym::natural_size(doc, name);
+    let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+    let scale = Affine::scale_non_uniform(w / side, h / side);
+    if scale.is_finite() && scale.inverse().is_finite() { scale } else { Affine::IDENTITY }
+}
+
+/// [`with_stored_routes`] for the art of the brushes that `next` stores. An entry that does not parse, or
+/// that has no connector to route, stays as it was read.
+fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks, wrap: &mut WrapRefreshBudget) -> Result<bool> {
+    if !next.unknown.get(vectorcraft_brush::DOC_KEY).is_some_and(names_connector) {
+        return Ok(false);
+    }
+    let Some(stored) = next.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(false) };
+    let mut wrapped = WrappedMasks::default();
+    let mut changed = false;
+    for raw in stored.iter_mut().filter(|raw| names_connector(raw)) {
+        let Ok(mut brush) = vectorcraft_brush::Brush::from_json(raw.clone()) else { continue };
+        let base = json!(brush);
+        let mut routed_any = false;
+        for art in brush.art_mut() {
+            let old = Arc::new(art.clone());
+            if let Some(routed) = rerouted_tree(&old, pass, masks) {
+                *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &routed, wrap)?);
+                routed_any = true;
+            }
+        }
+        if routed_any {
+            *raw = super::swatch::merge_stored(raw.take(), &base, json!(brush));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether an object in the stored art `value` is written with a connector.
+fn names_connector(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(names_connector),
+        Value::Object(fields) => fields.contains_key("connector") || fields.values().any(names_connector),
+        _ => false,
+    }
+}
+
+/// [`rerouted`] for art with the one root `art`.
+fn rerouted_tree(art: &Arc<Node>, pass: Pass, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+    rerouted(std::slice::from_ref(art), pass, masks)?.pop()
+}
+
+/// The stored art `roots`, whose connectors are attached to objects in it, with the routes that
+/// [`Targets::moved_routes`] finds there and in its opacity masks. `None` when it finds none. `masks` is for all
+/// the art of one pass at one size, whose objects go on sharing their opacity masks.
+fn rerouted(roots: &[Arc<Node>], pass: Pass, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
+    let space = pass.space;
+    let mut found = Targets::new(&nodes_of(roots), space).moved_routes(None);
+    let mut next = with_routes(roots, &found.routes, pass, Some(masks))?;
+    let mut was = roots.to_vec();
+    // An object that was placed along a new route can turn about its port, which changes the routes there. When
+    // one of those is a guide too, the objects on it are placed again.
+    for _ in 0..found.wires {
+        if !found.guides {
+            break;
+        }
+        let turned = Targets::new(&nodes_of(&next), space).moved_routes(Some(&Before::new(&nodes_of(&was), space, &found)));
+        let Some(routed) = with_routes(&next, &turned.routes, pass, None) else { break };
+        was = std::mem::replace(&mut next, routed);
+        found = turned;
+    }
+    Some(next)
+}
+
+fn nodes_of(roots: &[Arc<Node>]) -> Vec<&Node> {
+    roots.iter().map(|root| &**root).collect()
+}
+
+/// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
+/// masks routed again ([`rerouted`]), or left as they are without `masks`. The objects of an Objects on Path
+/// group whose path is one of those connectors follow it, and the result of a Shaper Group with one of them
+/// among its originals is made again. `None` when nothing changes.
+fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, pass: Pass, mut masks: Option<&mut ChangedMasks>) -> Option<Vec<Arc<Node>>> {
+    let space = pass.space;
+    let mut changed: Option<Vec<Arc<Node>>> = None;
+    for (i, node) in nodes.iter().enumerate() {
+        let mut copy: Option<Node> = None;
+        if let Some(route) = routes.get(&node.id)
+            && node.extras().connector.is_some()
+        {
+            let copy = copy.get_or_insert_with(|| (**node).clone());
+            if let Some(connector) = copy.extras_mut().connector.as_mut() {
+                connector.keep_copied_route = false;
+            }
+            set_route(copy, route.clone());
+        }
+        if let Some(mask) = node.extras().mask.as_deref()
+            && let Some(masks) = masks.as_deref_mut()
+            && let Some(art) = masks.changed(&mask.art, |art, masks| rerouted_tree(art, pass, masks))
+            && let Some(mask) = copy.get_or_insert_with(|| (**node).clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = art;
+        }
+        if let Some(children) = node.children()
+            && let Some(children) = with_routes(children, routes, pass, masks.as_deref_mut())
+            && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
+        {
+            *own = children;
+        }
+        if let Some(copy) = copy.as_mut()
+            && guide_of(copy).is_some_and(|guide| routes.contains_key(&guide))
+        {
+            place_along(node, copy, space.boxes, space.actual);
+        }
+        if let Some(copy) = copy.as_mut()
+            && !routes.is_empty()
+        {
+            super::shaper::follow_originals(node, copy, &mut || pass.fresh_id());
+        }
+        if let Some(copy) = copy {
+            changed.get_or_insert_with(|| nodes.to_vec())[i] = Arc::new(copy);
+        }
+    }
+    changed
 }
 
 struct PlacementOrder {
@@ -411,131 +684,117 @@ mod tests {
     use super::*;
     use vectorcraft_doc::connector::Port;
 
-    #[test]
-    fn envelope_ports_suspend_existing_links_and_reject_new_ones() {
-        use craft_geom::{Affine, Rect};
-        use vectorcraft_doc::NodeKind;
-        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let target = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
-        let envelope = s
-            .edit("Envelope fixture", |doc, _| {
-                let rect = doc.node(target).unwrap().clone();
-                doc.remove(target)?;
-                let id = doc.alloc_id();
-                doc.insert(
-                    Some(doc.layers[0].id),
-                    0,
-                    Node::new(
-                        id,
-                        NodeKind::Envelope {
-                            content: vec![Arc::new(rect)],
-                            kind: Box::new(EnvelopeKind::Mesh {
-                                rows: 1,
-                                cols: 1,
-                                points: grid_points(Rect::new(300.0, 300.0, 400.0, 400.0), 1, 1),
-                                handles: vec![],
-                            }),
-                            fidelity: 50.0,
-                            editing: false,
-                            options: EnvelopeOptions::NEW,
-                            frame: Box::new(Affine::IDENTITY),
-                        },
-                    ),
-                )?;
-                Ok(id)
-            })
-            .unwrap();
-        let params = json!({"start": [20, 20], "end": {"object": target.0, "port": "right"}});
-        assert!(s.execute("connector.create", &params).is_err());
-        s.select(|_, selection| selection.set([envelope])).unwrap();
-        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
-        let wire = s.execute("connector.create", &params).unwrap()["id"].clone();
-        let query = json!({"id": wire});
-        let before = s.execute("connector.get", &query).unwrap();
-        s.select(|_, selection| selection.set([envelope])).unwrap();
-        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
-        assert_eq!(s.execute("connector.get", &query).unwrap(), before);
-        assert!(s.execute("connector.create", &params).is_err());
-        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
-        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
-        assert_ne!(s.execute("connector.get", &query).unwrap()["points"], before["points"]);
-        s.select(|_, selection| selection.set([envelope])).unwrap();
-        s.execute("object.envelope.editContents", &json!({"editing": false})).unwrap();
-        s.edit("Remove hidden source", |doc, _| {
-            doc.remove(target)?;
-            Ok(())
-        })
-        .unwrap();
-        assert!(s.execute("connector.get", &query).unwrap()["end"].is_null());
-        assert!(s.execute("connector.create", &params).is_err());
-        assert!(s.execute("connector.create", &json!({"start": [20, 20], "end": {"object": 999999, "port": "right"}})).is_err());
-    }
+    include!("../tests/support/cmd/connector/tests.rs");
 
-    fn revision_editing_mask() -> (Session, NodeId) {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let obj = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 400})).unwrap()["id"].as_u64().unwrap();
-        s.execute("transparency.makeOpacityMask", &json!({"ids": [obj]})).unwrap();
-        assert!(s.doc().unwrap().doc.mask_edit.is_some());
-        (s, NodeId(obj))
-    }
-
-    #[test]
-    fn revision_mask_stores_final_dimension_route() {
-        let (mut s, obj) = revision_editing_mask();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let dimension = s
-            .execute(
-                "dimension.create",
-                &json!({"source": {"kind": "extent", "node": target}, "orientation": "horizontal", "options": {"units": "pt"}}),
-            )
+    /// Two boxes joined by a connector from the right port of the left box to the left port of
+    /// the right box → (left, right, connector).
+    fn joined_boxes(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let rect = |s: &mut Session, x: f64| {
+            NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap())
+        };
+        let (left, right) = (rect(s, 80.0), rect(s, 340.0));
+        let wire = s
+            .execute("connector.create", &json!({"start": {"object": left.0, "port": "right"}, "end": {"object": right.0, "port": "left"}}))
             .unwrap()["id"]
             .as_u64()
             .unwrap();
-        let line = horizontal_dimension_line(&s.doc().unwrap().doc, NodeId(dimension));
-        let wire =
-            s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": line, "port": "center"}})).unwrap()["id"].as_u64().unwrap();
-        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let live = doc.node(NodeId(wire)).unwrap().path_data().unwrap();
-        let mut stored = None;
-        doc.node(obj).unwrap().extras().mask.as_ref().unwrap().art.walk(&mut |n| {
-            if n.id == NodeId(wire) {
-                stored = n.path_data().cloned();
-            }
-        });
-        assert_eq!(stored.as_ref(), Some(live));
+        (left, right, NodeId(wire))
     }
 
+    fn ids_of(v: &Value) -> Vec<NodeId> {
+        v.as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
+    }
+
+    fn connector_of(s: &Session, id: NodeId) -> Option<Connector> {
+        s.doc().unwrap().doc.node(id).and_then(|n| n.extras().connector)
+    }
+
+    /// Edit › Duplicate of a group of two boxes and their connector: the copied connector is
+    /// bound to the copied boxes and follows them. Undo takes the copies away.
     #[test]
-    fn mask_release_remaps_only_internal_links() {
-        let (mut s, obj) = revision_editing_mask();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let wire =
-            s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].as_u64().unwrap();
-        s.edit("External binding fixture", |doc, _| {
-            doc.node_mut(NodeId(wire)).unwrap().extras_mut().connector.as_mut().unwrap().start = Some(Binding { object: obj, port: Port::Right });
-            Ok(())
-        })
-        .unwrap();
-        s.execute("transparency.releaseOpacityMask", &json!({"id": obj})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let mut released = None;
-        doc.walk(|node| {
-            if let Some(connector) = node.extras().connector {
-                released = Some((node.id, connector));
-            }
-        });
-        let (copy, connector) = released.expect("released connector");
-        assert_ne!(copy, NodeId(wire));
-        assert!(connector.start.is_none());
-        let binding = connector.end.expect("internal binding");
-        assert_ne!(json!(binding.object), target);
-        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        s.execute("object.move", &json!({"ids": [binding.object], "dx": 25, "dy": 0})).unwrap();
-        assert_eq!(s.execute("connector.get", &json!({"id": copy})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
+    fn duplicating_a_group_binds_the_copied_connector_to_the_copied_boxes() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        s.execute("select.set", &json!({"ids": [left.0, right.0, wire.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let group = ids_of(&s.execute("edit.duplicate", &json!({"dx": 0, "dy": 150})).unwrap()["ids"])[0];
+        let kids: Vec<NodeId> = s.doc().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|k| k.id).collect();
+        let copy = kids.iter().copied().find(|k| connector_of(&s, *k).is_some()).expect("the copied group holds a connector");
+        let c = connector_of(&s, copy).unwrap();
+        let (start, end) = (c.start.unwrap().object, c.end.unwrap().object);
+        assert!(kids.contains(&start) && kids.contains(&end) && start != end, "bound to the copied boxes: {c:?} in {kids:?}");
+        assert_eq!(connector_of(&s, wire).map(|c| (c.start.unwrap().object, c.end.unwrap().object)), Some((left, right)));
+        let ends_of = |s: &mut Session| s.execute("connector.get", &json!({"id": copy.0})).unwrap()["points"].clone();
+        let before = ends_of(&mut s);
+        s.execute("select.set", &json!({"ids": [end.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 40})).unwrap();
+        assert_ne!(ends_of(&mut s), before, "the copied connector follows the copied box");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(copy).is_none(), "undo removes the copy");
+    }
+
+    /// Duplicate Artboard copies a diagram with its connector bound to the copied boxes.
+    #[test]
+    fn duplicating_an_artboard_binds_the_copied_connector_to_the_copied_boxes() {
+        let mut s = Session::new();
+        let (_, _, wire) = joined_boxes(&mut s);
+        let ids = ids_of(&s.execute("artboard.duplicate", &json!({"index": 0})).unwrap()["ids"]);
+        let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("a copy is still a connector");
+        let c = connector_of(&s, copy).unwrap();
+        let (start, end) = (c.start.unwrap().object, c.end.unwrap().object);
+        assert!(ids.contains(&start) && ids.contains(&end) && start != end, "bound to the copied boxes: {c:?} in {ids:?}");
+        assert!(connector_of(&s, wire).is_some());
+    }
+
+    /// Two artboards copied together, by Duplicate Artboards or an Alt-drag, with a box on each: the
+    /// connector between the boxes is copied bound to their copies.
+    #[test]
+    fn copying_two_artboards_keeps_the_connector_between_them_bound() {
+        for (command, params, key) in [
+            ("artboard.duplicate", json!({"indices": [0, 1], "art": true}), "ids"),
+            ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 1000, "copy": true, "moveArt": true}), "moved"),
+        ] {
+            let mut s = Session::new();
+            let (_, right, _) = joined_boxes(&mut s);
+            s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 500, "height": 400})).unwrap();
+            s.execute("select.set", &json!({"ids": [right.0]})).unwrap();
+            s.execute("object.move", &json!({"dx": 1000, "dy": 0})).unwrap();
+            let ids = ids_of(&s.execute(command, &params).unwrap()[key]);
+            assert_eq!(ids.len(), 3, "{command}: {ids:?}");
+            let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("a copy is a connector");
+            let c = connector_of(&s, copy).unwrap();
+            let ends = [c.start, c.end].map(|b| b.map(|b| b.object));
+            assert!(ends[0] != ends[1] && ends.iter().all(|e| e.is_some_and(|e| ids.contains(&e))), "{command}: {ends:?} in {ids:?}");
+        }
+    }
+
+    /// A connector duplicated with only one of its boxes stays bound to the copied box and lets
+    /// go of the box left behind.
+    #[test]
+    fn duplicating_a_connector_with_one_box_drops_the_binding_to_the_other() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        s.execute("select.set", &json!({"ids": [left.0, wire.0]})).unwrap();
+        let ids = ids_of(&s.execute("edit.duplicate", &json!({"dx": 0, "dy": 150})).unwrap()["ids"]);
+        let copy = ids.iter().copied().find(|i| connector_of(&s, *i).is_some()).expect("the copy is still a connector");
+        let c = connector_of(&s, copy).unwrap();
+        assert!(c.start.is_some_and(|b| ids.contains(&b.object)), "the start is bound to the copied box: {c:?}");
+        assert!(c.end.is_none_or(|b| b.object != right), "the copy is not bound to the box left behind: {c:?}");
+    }
+
+    /// A box listed twice is copied twice; the connector copied with both boxes is still bound to
+    /// their first copies.
+    #[test]
+    fn copying_a_box_listed_twice_keeps_the_copied_connector_bound() {
+        let mut s = Session::new();
+        let (left, right, wire) = joined_boxes(&mut s);
+        let ids = [left.0, right.0, wire.0, left.0];
+        let copies = ids_of(&s.execute("object.transform", &json!({"ids": ids, "matrix": [1, 0, 0, 1, 0, 150], "copy": true})).unwrap()["ids"]);
+        assert_eq!(copies.len(), 4, "{copies:?}");
+        let c = connector_of(&s, copies[2]).expect("the third copy is the connector");
+        assert_eq!((c.start.map(|b| b.object), c.end.map(|b| b.object)), (Some(copies[0]), Some(copies[1])));
     }
 
     #[test]
@@ -616,469 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn revision_mask_reentry_keeps_internal_bindings() {
-        let (mut s, obj) = revision_editing_mask();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap();
-        s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
-        s.execute("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let mut wire = None;
-        doc.node(doc.mask_edit.unwrap().layer).unwrap().walk(&mut |n| {
-            if n.extras().connector.is_some() {
-                wire = Some(n.id);
-            }
-        });
-        let wire = wire.expect("reopened connector");
-        let binding = doc.node(wire).unwrap().extras().connector.unwrap().end.unwrap();
-        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        s.execute("object.move", &json!({"ids": [binding.object.0], "dx": 25, "dy": 0})).unwrap();
-        assert_eq!(s.execute("connector.get", &json!({"id": wire.0})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
-    }
-
-    #[test]
-    fn revision_symbol_creation_update_and_duplicate_keep_bindings() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let wire = s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
-        s.execute("symbol.new", &json!({"name": "Bound", "ids": [target, wire]})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let art = &doc.symbols.iter().find(|x| x.name == "Bound").unwrap().art;
-        let mut binding = None;
-        art.walk(&mut |n| {
-            if let Some(c) = n.extras().connector {
-                binding = c.end;
-            }
-        });
-        let binding = binding.expect("stored binding");
-        let mut found = false;
-        art.walk(&mut |n| found |= n.id == binding.object);
-        assert!(found);
-        s.execute("symbol.edit", &json!({"name": "Bound"})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let mut count = 0;
-        doc.node(doc.symbol_edit.as_ref().unwrap().layer).unwrap().walk(&mut |n| {
-            count += usize::from(n.extras().connector.is_some());
-        });
-        assert_eq!(count, 1);
-        s.execute("symbol.exitEditing", &json!({})).unwrap();
-        s.execute("symbol.duplicate", &json!({"name": "Bound", "newName": "Copy"})).unwrap();
-        let target = s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let wire = s.execute("connector.create", &json!({"start": [240, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
-        s.execute("symbol.update", &json!({"name": "Bound", "ids": [target, wire]})).unwrap();
-        for name in ["Bound", "Copy"] {
-            let doc = &s.doc().unwrap().doc;
-            let art = &doc.symbols.iter().find(|x| x.name == name).unwrap().art;
-            let mut binding = None;
-            art.walk(&mut |n| {
-                if let Some(c) = n.extras().connector {
-                    binding = c.end;
-                }
-            });
-            let binding = binding.expect("retained definition binding");
-            let mut found = false;
-            art.walk(&mut |n| found |= n.id == binding.object);
-            assert!(found);
-        }
-    }
-
-    #[test]
-    fn a_connector_follows_its_bound_port_and_undo_restores_both() {
-        for route in ["straight", "curved", "elbow"] {
-            let mut session = Session::new();
-            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-            let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
-            let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
-            let id = session
-                .execute(
-                    "connector.create",
-                    &json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": route}),
-                )
-                .unwrap()["id"]
-                .clone();
-            let query = json!({"id": id});
-            let before = session.execute("connector.get", &query).unwrap();
-            assert_eq!(before["points"], json!([[140.0, 130.0], [340.0, 130.0]]), "{route}");
-
-            session.execute("object.move", &json!({"ids": [left], "dx": 15, "dy": 20})).unwrap();
-            let moved = session.execute("connector.get", &query).unwrap();
-            assert_eq!(moved["points"], json!([[155.0, 150.0], [340.0, 130.0]]), "{route}");
-            assert_eq!((&moved["start"], &moved["end"]), (&before["start"], &before["end"]));
-
-            session.execute("edit.undo", &json!({})).unwrap();
-            assert_eq!(session.execute("connector.get", &query).unwrap(), before, "{route}");
-        }
-    }
-
-    fn two_boxes(session: &mut Session) -> (Value, Value) {
-        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
-        let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 240, "width": 60, "height": 60})).unwrap()["id"].clone();
-        (left, right)
-    }
-
-    #[test]
-    fn reversing_a_connector_reverses_both_live_bindings_and_undo_restores_them() {
-        let mut session = Session::new();
-        let (left, right) = two_boxes(&mut session);
-        let id = session
-            .execute(
-                "connector.create",
-                &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"arrow":true,"route":"elbow"}),
-            )
-            .unwrap()["id"]
-            .clone();
-        let query = json!({"id": id});
-        let before = session.execute("connector.get", &query).unwrap();
-        session.execute("select.set", &json!({"ids": [id]})).unwrap();
-        assert_eq!(session.execute("path.reverse", &json!({})).unwrap()["changed"], 1);
-        let reversed = session.execute("connector.get", &query).unwrap();
-        assert_eq!(reversed["start"], before["end"]);
-        assert_eq!(reversed["end"], before["start"]);
-        assert_eq!(reversed["points"], json!([before["points"][1], before["points"][0]]));
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(session.execute("connector.get", &query).unwrap(), before);
-    }
-
-    #[test]
-    fn a_detached_elbow_end_stays_selected_when_the_route_loses_a_corner() {
-        let mut session = Session::new();
-        let (left, right) = two_boxes(&mut session);
-        let id = session
-            .execute("connector.create", &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"route":"elbow"}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let node = NodeId(id);
-        session.execute("select.anchors", &json!({"id": id, "mode": "set", "anchors": [[0, 3]]})).unwrap();
-        session.execute("object.move", &json!({"dx": 30, "dy": 15})).unwrap();
-        let query = json!({"id": id});
-        let detached = session.execute("connector.get", &query).unwrap();
-        assert!(detached["end"].is_null());
-        assert_eq!(detached["points"], json!([[110.0, 160.0], [400.0, 255.0]]));
-        assert_eq!(session.doc().unwrap().selection.anchors.get(&node).map(|items| items.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 2)]));
-        session.execute("object.move", &json!({"dx": 8, "dy": 7})).unwrap();
-        assert_eq!(session.execute("connector.get", &query).unwrap()["points"], json!([[110.0, 160.0], [408.0, 262.0]]));
-    }
-
-    fn attach_members(session: &mut Session, path: &Value) -> [NodeId; 2] {
-        let members = [90, 280].map(|x| {
-            let id = session.execute("shape.rectangle", &json!({"x": x, "y": 320, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-            NodeId(id)
-        });
-        session.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": members.map(|id| id.0)})).unwrap();
-        members
-    }
-
-    fn member_center(session: &Session, id: NodeId) -> Point {
-        session.doc().unwrap().doc.bounds_of(&[id], false).unwrap().center()
-    }
-
-    #[test]
-    fn objects_on_a_connector_follow_an_ordinary_port_move() {
-        let mut session = Session::new();
-        let (_, target) = two_boxes(&mut session);
-        let path =
-            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
-        let [first, last] = attach_members(&mut session, &path);
-        assert_eq!(member_center(&session, last), Point::new(400.0, 270.0));
-
-        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
-        assert_eq!(member_center(&session, first), Point::new(100.0, 270.0));
-        assert_eq!(member_center(&session, last), Point::new(420.0, 270.0));
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(member_center(&session, last), Point::new(400.0, 270.0));
-        session.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(member_center(&session, last), Point::new(420.0, 270.0));
-    }
-
-    #[test]
-    fn a_connector_bound_to_an_object_on_another_connector_follows_in_the_same_edit() {
-        let mut session = Session::new();
-        let (_, target) = two_boxes(&mut session);
-        let guide =
-            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
-        let [first, last] = attach_members(&mut session, &guide);
-        let binding = Binding { object: last, port: Port::Right };
-        let wire = session.execute("connector.create", &json!({"start": [320, 220], "end": binding})).unwrap()["id"].clone();
-        let query = json!({"id": wire});
-        let original_wire = session.execute("connector.get", &query).unwrap();
-        let original_last = member_center(&session, last);
-        assert_eq!(original_wire["points"][1], json!([original_last.x + 10.0, original_last.y]));
-
-        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
-        let moved_last = member_center(&session, last);
-        assert_eq!(moved_last, original_last + Vec2::new(20.0, 0.0));
-        assert_eq!(member_center(&session, first), Point::new(100.0, 270.0));
-        let moved = session.execute("connector.get", &query).unwrap();
-        assert_eq!(moved["start"], original_wire["start"]);
-        assert_eq!(moved["points"][0], original_wire["points"][0]);
-        assert_eq!(moved["end"], original_wire["end"]);
-        assert_eq!(moved["points"][1], json!([moved_last.x + 10.0, moved_last.y]));
-
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(member_center(&session, last), original_last);
-        assert_eq!(session.execute("connector.get", &query).unwrap(), original_wire);
-        session.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(member_center(&session, last), moved_last);
-        assert_eq!(session.execute("connector.get", &query).unwrap(), moved);
-    }
-
-    #[test]
-    fn a_nested_member_port_updates_the_next_two_connectors_in_order() {
-        let mut session = Session::new();
-        let (_, target) = two_boxes(&mut session);
-        let guide =
-            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
-        let rect = |session: &mut Session, x: i64| {
-            session.execute("shape.rectangle", &json!({"x": x, "y": 320, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
-        };
-        let first = rect(&mut session, 90);
-        let port_shape = rect(&mut session, 280);
-        let same_group = rect(&mut session, 305);
-        session.execute("select.set", &json!({"ids": [port_shape, same_group]})).unwrap();
-        let nested = session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-        session.execute("object.objectsOnPath.attach", &json!({"path": guide, "ids": [first, nested], "pivot": 4, "rotate": 0})).unwrap();
-        let next =
-            session.execute("connector.create", &json!({"start": [320, 270], "end": {"object": port_shape, "port": "right"}})).unwrap()["id"].clone();
-        let [_, end_member] = attach_members(&mut session, &next);
-        let last =
-            session.execute("connector.create", &json!({"start": [320, 220], "end": {"object": end_member, "port": "right"}})).unwrap()["id"].clone();
-        let initial = session.execute("connector.get", &json!({"id": last})).unwrap();
-        let origin = initial["points"][1][0].as_f64().unwrap();
-
-        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
-        for (connector, member) in [(&next, NodeId(port_shape)), (&last, end_member)] {
-            let center = member_center(&session, member);
-            let wire = session.execute("connector.get", &json!({"id": connector})).unwrap();
-            assert_eq!(wire["points"][1], json!([center.x + 10.0, center.y]));
-        }
-        let moved = session.execute("connector.get", &json!({"id": last})).unwrap();
-        assert_eq!(moved["points"][1][0].as_f64().unwrap(), origin + 20.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(session.execute("connector.get", &json!({"id": last})).unwrap(), initial);
-        session.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(session.execute("connector.get", &json!({"id": last})).unwrap(), moved);
-    }
-
-    #[test]
-    fn a_connector_bound_to_its_own_path_member_does_not_drift_on_unrelated_edits() {
-        let mut session = Session::new();
-        let (unrelated, _) = two_boxes(&mut session);
-        let right = session.execute("shape.rectangle", &json!({"x": 390, "y": 260, "width": 20, "height": 20})).unwrap()["id"].clone();
-        let left = session.execute("shape.rectangle", &json!({"x": 90, "y": 250, "width": 20, "height": 20})).unwrap()["id"].clone();
-        let wire =
-            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": right, "port": "right"}})).unwrap()["id"].clone();
-        session.execute("object.objectsOnPath.attach", &json!({"path": wire, "ids": [left, right], "pivot": 4, "rotate": 0})).unwrap();
-        let query = json!({"id": wire});
-        let previous = session.execute("connector.get", &query).unwrap();
-        let member = NodeId(right.as_u64().unwrap());
-        let center = member_center(&session, member);
-        assert_eq!(previous["end"], json!({"object": right, "port": "right"}));
-        for dx in [4, 6] {
-            session.execute("object.move", &json!({"ids": [unrelated], "dx": dx, "dy": 0})).unwrap();
-            assert_eq!(session.execute("connector.get", &query).unwrap(), previous);
-            assert_eq!(member_center(&session, member), center);
-        }
-        session.execute("object.objectsOnPath.detach", &json!({"member": right})).unwrap();
-        let restored = session.execute("connector.get", &query).unwrap();
-        assert_eq!(restored["end"], previous["end"]);
-        assert_eq!(restored["points"][1], json!([center.x + 10.0, center.y]));
-    }
-
-    #[test]
-    fn dependent_art_follows_a_connector_while_its_symbol_is_being_edited() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let text = session
-            .execute("text.create", &json!({"x": 32, "y": 28, "text": "words ".repeat(250), "size": 14, "area": {"width": 450, "height": 300}}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let shape = session.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 40, "height": 40})).unwrap()["id"].clone();
-        session.execute("symbol.new", &json!({"name": "Source", "ids": [shape]})).unwrap();
-        let instance = session.execute("symbol.place", &json!({"name": "Source", "x": 290, "y": 210})).unwrap()["id"].as_u64().unwrap();
-        let binding = Binding { object: NodeId(instance), port: Port::Right };
-        let id = session.execute("connector.create", &json!({"start": [100, 210], "end": binding})).unwrap()["id"].clone();
-        let query = json!({"id": id});
-        let source = json!({"source": {"kind": "extent", "node": id}, "options": {"units": "pt"}});
-        let dimension = session.execute("dimension.create", &source).unwrap()["id"].as_u64().unwrap();
-        let [_, last] = attach_members(&mut session, &id);
-        let elbow = session.execute("connector.create", &json!({"start": [90, 60], "end": binding, "route": "elbow"})).unwrap()["id"].clone();
-        session.execute("object.textWrap.make", &json!({"ids": [elbow], "offset": 6})).unwrap();
-        let measure = |session: &Session| {
-            let doc = &session.doc().unwrap().doc;
-            doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap().b
-        };
-        let wrap = |session: &Session| {
-            let node = session.doc().unwrap().doc.node(NodeId(text)).unwrap();
-            let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected area text") };
-            text.wrap.clone()
-        };
-        let before_measure = measure(&session);
-        assert_eq!(before_measure, Point::new(310.0, 210.0));
-        assert_eq!(member_center(&session, last), before_measure);
-        session.execute("symbol.edit", &json!({"id": instance})).unwrap();
-        let before = session.execute("connector.get", &query).unwrap()["points"][1].clone();
-        let before_wrap = wrap(&session);
-        assert!(!before_wrap.is_empty());
-        let doc = &session.doc().unwrap().doc;
-        let editing = doc.symbol_edit.as_ref().unwrap().layer;
-        let art = doc.node(editing).unwrap().children().unwrap()[0].id;
-        session.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
-        let doc = &session.doc().unwrap().doc;
-        assert!(doc.symbol_edit.is_some());
-        let (port, _) = binding.resolve(doc, &doc.symbol_boxes()).unwrap();
-        let expected = json!([port.x, port.y]);
-        assert_ne!(expected, before);
-        assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], expected);
-        assert_eq!(measure(&session), port, "the dimension follows the updated connector in the same edit");
-        assert_eq!(member_center(&session, last), port);
-        let widened_wrap = wrap(&session);
-        assert!(widened_wrap != before_wrap && !widened_wrap.is_empty());
-        session.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], before);
-        assert_eq!(measure(&session), before_measure);
-        assert_eq!(member_center(&session, last), before_measure);
-        assert_eq!(wrap(&session), before_wrap);
-        session.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(measure(&session), port);
-        assert_eq!(member_center(&session, last), port);
-        assert_eq!(wrap(&session), widened_wrap);
-    }
-
-    #[test]
-    fn shaper_art_follows_a_connector_while_its_symbol_is_being_edited() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let seed = session.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 40, "height": 40})).unwrap()["id"].clone();
-        session.execute("symbol.new", &json!({"name": "Port", "ids": [seed]})).unwrap();
-        let symbol = session.execute("symbol.place", &json!({"name": "Port", "x": 290, "y": 300})).unwrap()["id"].clone();
-        let shape = session.execute("shape.rectangle", &json!({"x": 150, "y": 140, "width": 100, "height": 120})).unwrap()["id"].clone();
-        session.execute("paint.setFill", &json!({"ids": [shape], "color": "#54c97c"})).unwrap();
-        let wire = session
-            .execute("connector.create", &json!({"start": [100, 100], "end": {"object": symbol, "port": "right"}, "route": "elbow"}))
-            .unwrap()["id"]
-            .clone();
-        let shaper =
-            session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
-                .as_u64()
-                .unwrap();
-        let check_fill_edge = |session: &Session, left: f64| {
-            let doc = &session.doc().unwrap().doc;
-            let children = doc.node(NodeId(shaper)).unwrap().children().unwrap();
-            let mut fills =
-                children.iter().filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
-            let fill = fills.next().unwrap();
-            assert!(fills.next().is_none());
-            let bounds = fill.geometric_bounds().unwrap();
-            assert!((bounds.min_x() - left).abs() < 1e-6 && (bounds.max_x() - 250.0).abs() < 1e-6, "{bounds:?}");
-        };
-        session.execute("symbol.edit", &json!({"id": symbol})).unwrap();
-        check_fill_edge(&session, 205.0);
-        let doc = &session.doc().unwrap().doc;
-        let layer = doc.symbol_edit.as_ref().unwrap().layer;
-        let art = doc.node(layer).unwrap().children().unwrap()[0].id;
-        session.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
-        check_fill_edge(&session, 215.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        check_fill_edge(&session, 205.0);
-        session.execute("edit.redo", &json!({})).unwrap();
-        check_fill_edge(&session, 215.0);
-    }
-
-    #[test]
-    fn a_connector_follows_the_fill_rebuilt_after_editing_a_shaper_original() {
-        let (mut session, group, original, fill) = shaper_original_move_case();
-        let binding = json!({"object": fill, "port": "left"});
-        let wire = session.execute("connector.create", &json!({"start": [250, 150], "end": binding})).unwrap()["id"].clone();
-        let check = |session: &mut Session, expected_x: f64| {
-            let doc = &session.doc().unwrap().doc;
-            let port = Binding { object: fill, port: Port::Left }.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-            assert!((port.x - expected_x).abs() < 1e-6, "{port:?}");
-            let connector = session.execute("connector.get", &json!({"id": wire})).unwrap();
-            assert_eq!(connector["end"], binding);
-            assert_eq!(connector["points"][1], json!([port.x, port.y]));
-        };
-        enter_shaper_construction(&mut session, group, original);
-        check(&mut session, 0.0);
-        session.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
-        check(&mut session, 10.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        check(&mut session, 0.0);
-        session.execute("edit.redo", &json!({})).unwrap();
-        check(&mut session, 10.0);
-    }
-
-    #[test]
-    fn a_dimension_measures_the_fill_rebuilt_after_editing_a_shaper_original() {
-        let (mut session, group, original, fill) = shaper_original_move_case();
-        let dimension = NodeId(
-            session
-                .execute(
-                    "dimension.create",
-                    &json!({"source": {"kind": "extent", "node": fill}, "orientation": "horizontal", "options": {"units": "pt"}}),
-                )
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap(),
-        );
-        let check = |session: &Session, expected_width: f64| {
-            let doc = &session.doc().unwrap().doc;
-            let width = doc.node(fill).unwrap().geometric_bounds().unwrap().width();
-            assert!((width - expected_width).abs() < 1e-6, "fill width is {width}");
-            let measured = doc.node(dimension).unwrap().extras().dimension.as_deref().unwrap();
-            assert_eq!(measured.source.as_ref().unwrap().nodes(), vec![fill]);
-            assert!((measured.length - width).abs() < 1e-6, "dimension measures {}; fill width is {width}", measured.length);
-        };
-        enter_shaper_construction(&mut session, group, original);
-        check(&session, 150.0);
-        session.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
-        check(&session, 140.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        check(&session, 150.0);
-        session.execute("edit.redo", &json!({})).unwrap();
-        check(&session, 140.0);
-    }
-
-    #[test]
-    fn a_connector_follows_a_redrawn_dimension_line_in_the_same_edit() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let target = session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let dimension = NodeId(
-            session
-                .execute(
-                    "dimension.create",
-                    &json!({"source": {"kind": "extent", "node": target}, "orientation": "horizontal", "options": {"units": "pt"}}),
-                )
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap(),
-        );
-        let doc = &session.doc().unwrap().doc;
-        let binding = Binding { object: horizontal_dimension_line(doc, dimension), port: Port::Center };
-        let initial = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        let wire = session.execute("connector.create", &json!({"start": [300, 280], "end": binding})).unwrap()["id"].clone();
-        let check = |session: &mut Session, dx: f64| {
-            let doc = &session.doc().unwrap().doc;
-            let port = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-            assert!(port.distance(initial + Vec2::new(dx, 0.0)) < 1e-6, "{port:?}");
-            let connector = session.execute("connector.get", &json!({"id": wire})).unwrap();
-            assert_eq!(connector["end"], json!(binding));
-            assert_eq!(connector["points"][1], json!([port.x, port.y]));
-        };
-        check(&mut session, 0.0);
-        session.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
-        check(&mut session, 25.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        check(&mut session, 0.0);
-        session.execute("edit.redo", &json!({})).unwrap();
-        check(&mut session, 25.0);
-    }
-
-    #[test]
     fn redrawing_an_unrelated_dimension_does_not_rescan_connectors() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
@@ -1110,48 +906,6 @@ mod tests {
         assert_eq!(ROUTE_DISCOVERY_PASSES.get() - before_edit, 1);
         assert!((extent(&session).min_x() - first.min_x() - 25.0).abs() < 1e-6);
         assert_eq!(session.execute("connector.get", &json!({"id": connector})).unwrap(), original);
-    }
-
-    #[test]
-    fn a_connector_in_a_dimension_feedback_cycle_keeps_its_endpoints_and_binding() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let wire = NodeId(session.execute("connector.create", &json!({"start": [100, 100], "end": [260, 100]})).unwrap()["id"].as_u64().unwrap());
-        let dimension = NodeId(
-            session
-                .execute(
-                    "dimension.create",
-                    &json!({"source": {"kind": "extent", "node": wire}, "orientation": "horizontal", "options": {"units": "pt"}}),
-                )
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap(),
-        );
-        let doc = &session.doc().unwrap().doc;
-        let binding = Binding { object: horizontal_dimension_line(doc, dimension), port: Port::Center };
-        let port = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        assert!(port.distance(Point::new(260.0, 100.0)) > 1.0);
-        session
-            .edit("Bind connector", |doc, _| {
-                doc.node_mut(wire).unwrap().extras_mut().connector.as_mut().unwrap().end = Some(binding);
-                Ok(())
-            })
-            .unwrap();
-        session.execute("shape.rectangle", &json!({"x": 410, "y": 100, "width": 10, "height": 20})).unwrap();
-        let connector = session.execute("connector.get", &json!({"id": wire})).unwrap();
-        assert_eq!(connector["end"], json!(binding));
-        assert_eq!(connector["points"], json!([[100.0, 100.0], [260.0, 100.0]]));
-    }
-
-    fn horizontal_dimension_line(doc: &Document, dimension: NodeId) -> NodeId {
-        doc.node(dimension)
-            .unwrap()
-            .children()
-            .unwrap()
-            .iter()
-            .find(|node| node.path_data().is_some() && node.geometric_bounds().is_some_and(|bounds| bounds.width() > 40.0))
-            .unwrap()
-            .id
     }
 
     #[test]
@@ -1204,239 +958,6 @@ mod tests {
         check(&mut session, 157.5);
     }
 
-    fn shaper_original_move_case() -> (Session, NodeId, NodeId, NodeId) {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
-        let left = session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
-        session.execute("paint.setFill", &json!({"ids": [left], "color": "#ff0000"})).unwrap();
-        let right = session.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
-        session.execute("paint.setFill", &json!({"ids": [right], "color": "#0000ff"})).unwrap();
-        let group = NodeId(
-            session
-                .execute("shaper.scribble", &json!({"ids": [left, right], "points": [[25, 20], [75, 35], [30, 50], [125, 65], [75, 80], [125, 85]]}))
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap(),
-        );
-        let fill = only_shaper_fill(&session, group);
-        (session, group, NodeId(left.as_u64().unwrap()), fill)
-    }
-
-    fn enter_shaper_construction(session: &mut Session, group: NodeId, original: NodeId) {
-        use crate::ViewInfo;
-        use vectorcraft_tools::{PointerEvent, PointerKind};
-
-        session.execute("select.set", &json!({"ids": [group]})).unwrap();
-        let view = ViewInfo { smart_guides: false, ..Default::default() };
-        session.select_tool("shaper", view).unwrap();
-        session.pointer(&PointerEvent::new(PointerKind::DoubleClick, 25.0, 50.0), view).unwrap();
-        session.select_tool("selection", view).unwrap();
-        assert_eq!(session.doc().unwrap().selection.objects, vec![original]);
-    }
-
-    /// These fixtures have one generated fill, and its identity survives a source edit.
-    fn only_shaper_fill(session: &Session, group: NodeId) -> NodeId {
-        let doc = &session.doc().unwrap().doc;
-        let mut fills = doc
-            .node(group)
-            .unwrap()
-            .children()
-            .unwrap()
-            .iter()
-            .filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
-        let fill = fills.next().unwrap().id;
-        assert!(fills.next().is_none());
-        fill
-    }
-
-    #[test]
-    fn connector_stays_bound_to_a_flattened_live_line() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
-        let start = json!({"object": line, "port": "right"});
-        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [2, 0, 0, 0, 0, 40]})).unwrap();
-        let info = s.execute("connector.get", &connector).unwrap();
-        assert_eq!(info["start"], start);
-        assert_eq!(info["points"][0], json!([280.0, 40.0]));
-    }
-
-    #[test]
-    fn edited_flattened_line_keeps_its_port_endpoint_through_shear() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
-        let start = json!({"object": line, "port": "right"});
-        let wire = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, 0, 0, 0, 20]})).unwrap();
-        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-        s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 40})).unwrap();
-        assert_eq!(s.execute("connector.get", &wire).unwrap()["points"][0], json!([140.0, 60.0]));
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, -2, 1, 100, 0]})).unwrap();
-        assert_eq!(s.execute("connector.get", &wire).unwrap()["points"][0], json!([120.0, 60.0]));
-        s.execute("path.reverse", &json!({"ids": [line]})).unwrap();
-        let info = s.execute("connector.get", &wire).unwrap();
-        assert_eq!(info["start"], start);
-        assert_eq!(info["points"][0], json!([120.0, 60.0]));
-    }
-
-    #[test]
-    fn subdividing_a_flattened_line_keeps_its_binding() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
-        let end = json!({"object": line, "port": "right"});
-        let wire = s.execute("connector.create", &json!({"start": [350, 350], "end": end})).unwrap();
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 2, 0, 0, 0, 0]})).unwrap();
-        let before = s.execute("connector.get", &wire).unwrap();
-        for segment in [0, 1] {
-            s.execute("path.insertAnchor", &json!({"id": line, "segment": segment, "t": 0.37})).unwrap();
-            assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
-        }
-        s.execute("path.reverse", &json!({"ids": [line]})).unwrap();
-        assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
-        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-        s.execute("path.moveAnchors", &json!({"dx": 1, "dy": 0})).unwrap();
-        assert!(s.execute("connector.get", &wire).unwrap()["end"].is_null());
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.execute("connector.get", &wire).unwrap(), before);
-        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-        s.execute("path.moveAnchors", &json!({"dx": 100, "dy": 200})).unwrap();
-        assert!(s.execute("connector.get", &wire).unwrap()["end"].is_null());
-    }
-
-    #[test]
-    fn singular_shear_preserves_the_port_position() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 40})).unwrap()["id"].as_u64().map(NodeId).unwrap();
-        let start = json!({"object": line, "port": "top"});
-        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-        let before = s.execute("connector.get", &connector).unwrap();
-        let x = before["points"][0][0].as_f64().unwrap();
-        let y = before["points"][0][1].as_f64().unwrap();
-
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [1, 0, 1, 0, 0, 0]})).unwrap();
-        let after = s.execute("connector.get", &connector).unwrap();
-        assert_eq!(after["start"], start);
-        assert_eq!(after["points"][0], json!([x + y, 0.0]));
-
-        s.execute("select.set", &json!({"ids": [line]})).unwrap();
-        s.execute("object.expandShape", &json!({})).unwrap();
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 1, -1, 0, 160, 0]})).unwrap();
-        let after = s.execute("connector.get", &connector).unwrap();
-        assert_eq!(after["start"], start);
-        assert_eq!(after["points"][0], json!([160.0, x + y]));
-
-        let saved = serde_json::to_value(&s.doc().unwrap().doc).unwrap();
-        let loaded: Document = serde_json::from_value(saved).unwrap();
-        let top = Binding { object: line, port: Port::Top };
-        assert_eq!(top.resolve(&loaded, &loaded.symbol_boxes()), Some((Point::new(160.0, x + y), Vec2::new(0.0, -1.0))));
-
-        s.execute("select.anchors", &json!({"id": line, "anchors": [[0, 1]], "mode": "set"})).unwrap();
-        s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 60})).unwrap();
-        let resized = s.execute("connector.get", &connector).unwrap();
-        assert_eq!(resized["start"], start);
-        assert_eq!(resized["points"][0], json!([160.0, 120.0 + 2.0 * (x + y - 120.0)]));
-    }
-
-    #[test]
-    fn rebuilt_live_line_has_usable_ports_after_collapse() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-        let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].as_u64().map(NodeId).unwrap();
-        s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 0, 0, 0, 100, 20]})).unwrap();
-        s.execute("object.setLiveShape", &json!({"ids": [line], "lineLength": 40})).unwrap();
-
-        let start = json!({"object": line, "port": "right"});
-        let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-        let info = s.execute("connector.get", &connector).unwrap();
-        assert_eq!(info["points"][0], json!([140.0, 20.0]));
-        let doc = &s.doc().unwrap().doc;
-        let top = Binding { object: line, port: Port::Top };
-        assert_eq!(top.resolve(doc, &doc.symbol_boxes()), Some((Point::new(120.0, 20.0), Vec2::new(0.0, -1.0))));
-    }
-
-    #[test]
-    fn flattening_keeps_the_reflected_line_port() {
-        for (end, port, reflection, flatten) in
-            [((140, 20), "right", [-1, 0, 0, 1, 240, 0], [1, 0, 0, 0, 0, 20]), ((100, 60), "bottom", [1, 0, 0, -1, 0, 80], [0, 0, 0, 1, 100, 0])]
-        {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-            let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": end.0, "y2": end.1})).unwrap()["id"].clone();
-            let start = json!({"object": line, "port": port});
-            let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-            s.execute("object.transform", &json!({"ids": [line], "matrix": reflection})).unwrap();
-            let reflected = s.execute("connector.get", &connector).unwrap();
-            assert_eq!(reflected["points"][0], json!([100.0, 20.0]));
-
-            s.execute("object.transform", &json!({"ids": [line], "matrix": flatten})).unwrap();
-            let flattened = s.execute("connector.get", &connector).unwrap();
-            assert_eq!(flattened["start"], start);
-            assert_eq!(flattened["points"][0], reflected["points"][0], "{port} port");
-        }
-    }
-
-    #[test]
-    fn expanding_a_flattened_line_keeps_its_connector_bound() {
-        for (command, options) in [("object.expand", json!({"object": true, "stroke": false, "fill": false})), ("object.expandShape", json!({}))] {
-            let mut s = Session::new();
-            s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
-            let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].as_u64().map(NodeId).unwrap();
-            let start = json!({"object": line, "port": "right"});
-            let connector = s.execute("connector.create", &json!({"start": start, "end": [350, 350]})).unwrap();
-            s.execute("object.transform", &json!({"ids": [line], "matrix": [2, 0, 0, 0, 0, 40]})).unwrap();
-            let before = s.doc().unwrap().doc.node(line).unwrap().path_data().unwrap().clone();
-
-            s.execute("select.set", &json!({"ids": [line]})).unwrap();
-            s.execute(command, &options).unwrap();
-            let expanded = s.doc().unwrap().doc.node(line).unwrap();
-            assert!(expanded.live_shape().is_none());
-            assert_eq!(expanded.path_data(), Some(&before));
-            let info = s.execute("connector.get", &connector).unwrap();
-            assert_eq!(info["start"], start, "{command}");
-            assert_eq!(info["points"][0], json!([280.0, 40.0]));
-
-            s.execute("object.transform", &json!({"ids": [line], "matrix": [0, 1, -1, 0, 160, 0]})).unwrap();
-            let moved = s.execute("connector.get", &connector).unwrap();
-            assert_eq!(moved["start"], start);
-            assert_eq!(moved["points"][0], json!([120.0, 280.0]));
-        }
-    }
-
-    #[test]
-    fn command_binds_only_visible_shaper_art() {
-        let (mut s, group, original, fill) = shaper_original_move_case();
-        let to = |id| json!({"start": [350, 350], "end": {"object": id, "port": "center"}});
-        assert!(s.execute("connector.create", &to(original)).is_err());
-        assert!(s.execute("connector.create", &to(fill)).is_ok());
-        enter_shaper_construction(&mut s, group, original);
-        assert!(s.execute("connector.create", &to(fill)).is_err());
-        assert!(s.execute("connector.create", &to(original)).is_ok());
-        s.execute("object.exitIsolation", &json!({})).unwrap();
-        assert!(s.execute("connector.create", &to(original)).is_err());
-    }
-
-    #[test]
-    fn command_binds_an_individually_isolated_shaper_original() {
-        let (mut s, _, original, _) = shaper_original_move_case();
-        let other = {
-            let doc = &s.doc().unwrap().doc;
-            let originals = doc.node(doc.parent_of(original).unwrap()).unwrap();
-            originals.children().unwrap().iter().find(|node| node.id != original).unwrap().id
-        };
-        let to = |id| json!({"start": [350, 350], "end": {"object": id, "port": "center"}});
-        s.execute("object.isolate", &json!({"id": original})).unwrap();
-        assert_eq!(s.doc().unwrap().isolation, Some(original));
-        assert!(s.execute("connector.create", &to(other)).is_err());
-        let connector = s.execute("connector.create", &to(original)).unwrap();
-        assert_eq!(s.execute("connector.get", &connector).unwrap()["end"], to(original)["end"]);
-        s.execute("object.exitIsolation", &json!({})).unwrap();
-        assert!(s.execute("connector.create", &to(original)).is_err());
-    }
-
     #[test]
     fn a_connector_in_a_shaper_feedback_cycle_keeps_its_endpoints_and_binding() {
         let mut session = Session::new();
@@ -1472,204 +993,88 @@ mod tests {
         }
     }
 
+    /// The symbol being edited takes its art from the editing layer, where its connectors are routed, so
+    /// the routes in its stored art are left alone. Without the editing layer they follow.
     #[test]
-    fn an_ordinary_connector_move_updates_the_dimension_of_a_rebuilt_shaper_fill() {
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
-        let target = session.execute("shape.rectangle", &json!({"x": 270, "y": 280, "width": 40, "height": 40})).unwrap()["id"].clone();
-        let shape = session.execute("shape.rectangle", &json!({"x": 150, "y": 140, "width": 100, "height": 120})).unwrap()["id"].clone();
-        session.execute("paint.setFill", &json!({"ids": [shape], "color": "#54c97c"})).unwrap();
-        let wire = session
-            .execute("connector.create", &json!({"start": [100, 100], "end": {"object": target, "port": "right"}, "route": "elbow"}))
-            .unwrap()["id"]
-            .clone();
-        let shaper =
-            session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
-                .as_u64()
-                .unwrap();
-        let fill = only_shaper_fill(&session, NodeId(shaper));
-        let binding = json!({"object": fill, "port": "left"});
-        let outgoing = session.execute("connector.create", &json!({"start": [350, 130], "end": binding})).unwrap()["id"].clone();
-        let dimension = session
-            .execute(
-                "dimension.create",
-                &json!({"source": {"kind": "extent", "node": fill}, "orientation": "horizontal", "options": {"units": "pt"}}),
-            )
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let check_fill_and_measurement = |session: &mut Session, expected_left: f64| {
-            let doc = &session.doc().unwrap().doc;
-            let bounds = doc.node(fill).unwrap().geometric_bounds().unwrap();
-            assert!((bounds.min_x() - expected_left).abs() < 1e-6 && (bounds.max_x() - 250.0).abs() < 1e-6, "{bounds:?}");
-            let d = doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap();
-            assert_eq!(d.source.as_ref().unwrap().nodes(), vec![fill]);
-            assert!((d.length - bounds.width()).abs() < 1e-6, "dimension measures {}; fill width is {}", d.length, bounds.width());
-            let port = Binding { object: fill, port: Port::Left }.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-            let connector = session.execute("connector.get", &json!({"id": outgoing})).unwrap();
-            assert_eq!(connector["end"], binding);
-            assert_eq!(connector["points"][1], json!([port.x, port.y]));
-        };
-        check_fill_and_measurement(&mut session, 205.0);
-        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
-        check_fill_and_measurement(&mut session, 215.0);
-        session.execute("edit.undo", &json!({})).unwrap();
-        check_fill_and_measurement(&mut session, 205.0);
-        session.execute("edit.redo", &json!({})).unwrap();
-        check_fill_and_measurement(&mut session, 215.0);
-    }
-    #[test]
-    fn review_compound_port_waits_for_connector_children() {
-        let mut session = Session::new();
-        let (left, _) = two_boxes(&mut session);
-        let wire = session.execute("connector.create", &json!({"start": [200, 180], "end": {"object": left, "port": "right"}})).unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let compound = session
-            .edit("Compound fixture", |doc, _| {
-                let child = doc.remove(NodeId(wire))?;
-                let id = doc.alloc_id();
-                doc.insert(
-                    Some(doc.layers[0].id),
-                    0,
-                    Node::new(id, vectorcraft_doc::NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero }),
-                )?;
-                Ok(id)
-            })
-            .unwrap();
-        let binding = Binding { object: compound, port: Port::Left };
-        let outer = session.execute("connector.create", &json!({"start": [400, 300], "end": binding})).unwrap()["id"].clone();
-        session.execute("object.move", &json!({"ids": [left], "dx": -50, "dy": 0})).unwrap();
-        let doc = &session.doc().unwrap().doc;
-        let port = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        assert_eq!(session.execute("connector.get", &json!({"id": outer})).unwrap()["points"][1], json!([port.x, port.y]));
-    }
-
-    fn editing_symbol() -> Session {
+    fn the_symbol_being_edited_keeps_the_routes_in_its_stored_art() {
         let mut s = Session::new();
-        let (left, _) = two_boxes(&mut s);
-        s.execute("symbol.new", &json!({"name": "Test", "ids": [left]})).unwrap();
-        s.execute("symbol.edit", &json!({"name": "Test"})).unwrap();
-        s
-    }
-
-    #[test]
-    fn review_symbol_reentry_remaps_internal_connector_bindings() {
-        let mut s = editing_symbol();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let wire =
-            s.execute("connector.create", &json!({"start": [300, 280], "end": {"object": target, "port": "right"}})).unwrap()["id"].as_u64().unwrap();
-        let external = s.doc().unwrap().doc.layers[0]
-            .children()
-            .unwrap()
-            .iter()
-            .find(|node| matches!(node.kind, vectorcraft_doc::NodeKind::Path { .. }))
-            .unwrap()
-            .id;
-        s.edit("External binding fixture", |doc, _| {
-            doc.node_mut(NodeId(wire)).unwrap().extras_mut().connector.as_mut().unwrap().start =
-                Some(Binding { object: external, port: Port::Right });
-            Ok(())
-        })
-        .unwrap();
-        s.execute("symbol.exitEditing", &json!({})).unwrap();
-        // A file reopened with connectors only in stored symbol art has no live routes yet.
-        Arc::make_mut(&mut s.doc_mut().unwrap().doc).connectors = false;
-        s.execute("symbol.edit", &json!({"name": "Test"})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let layer = doc.symbol_edit.as_ref().unwrap().layer;
-        let mut found = None;
-        doc.node(layer).unwrap().walk(&mut |n| {
-            if let Some(c) = n.extras().connector {
-                assert!(c.start.is_none(), "targets outside the copied artwork are detached");
-                found = Some((n.id, c.end.unwrap()));
-            }
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 20, "width": 40, "height": 40})).unwrap();
+        let dot = s.execute("symbol.new", &json!({"name": "Dot"})).unwrap()["id"].clone();
+        let wire = s.execute("connector.create", &json!({"start": [20, 40], "end": {"object": dot, "port": "right"}})).unwrap()["id"].clone();
+        s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot, wire]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut plain = before.clone();
+        let narrow = Arc::make_mut(&mut plain).symbols.iter_mut().find(|symbol| symbol.name == "Dot").unwrap();
+        Arc::make_mut(&mut narrow.art).transform(Affine::scale_non_uniform(0.5, 1.0), false);
+        let mut edited = plain.clone();
+        let layer = edited.layers[0].id;
+        Arc::make_mut(&mut edited).symbol_edit = Some(vectorcraft_doc::SymbolEdit {
+            symbol: "Badge".into(),
+            layer,
+            instance: None,
+            xf: Affine::IDENTITY,
+            group: true,
+            changed: false,
+            back_isolation: None,
+            back_layer: None,
         });
-        let (wire, binding) = found.expect("reentry keeps the connector");
-        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        s.execute("object.move", &json!({"ids": [binding.object], "dx": 25, "dy": 0})).unwrap();
-        assert_eq!(s.execute("connector.get", &json!({"id": wire})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
+        // Whether the stored routes changed, and whether Badge still has the art it had.
+        let refreshed = |mut doc: Arc<Document>| {
+            let changed = refresh_stored(&before, &mut doc, &mut WrapRefreshBudget::new()).unwrap();
+            let badge = |d: &Document| d.symbols.iter().find(|symbol| symbol.name == "Badge").unwrap().art.clone();
+            (changed, Arc::ptr_eq(&badge(&doc), &badge(&before)))
+        };
+        assert_eq!(refreshed(edited), (false, true));
+        assert_eq!(refreshed(plain), (true, false));
     }
 
+    /// The replacement in a variant can show another variant, whose art is worked out after that of the first.
+    /// The connector in the first goes to the port of the new art.
     #[test]
-    fn review_symbol_stores_final_dimension_connector_route() {
-        let mut s = editing_symbol();
-        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
-        let dimension = s
-            .execute(
-                "dimension.create",
-                &json!({"source": {"kind": "extent", "node": target}, "orientation": "horizontal", "options": {"units": "pt"}}),
-            )
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let line = horizontal_dimension_line(&s.doc().unwrap().doc, NodeId(dimension));
-        let wire =
-            s.execute("connector.create", &json!({"start": [140, 800], "end": {"object": line, "port": "center"}, "route": "curved"})).unwrap()["id"]
-                .as_u64()
-                .unwrap();
-        // Keep an outside instance and its connector off the symbol editing layer.
-        let (outer, outside_binding) = s
-            .edit("Outside symbol connector fixture", |doc, _| {
-                let layer = doc.layers[0].id;
-                let instance = doc.alloc_id();
-                doc.insert(
-                    Some(layer),
-                    usize::MAX,
-                    Node::new(
-                        instance,
-                        vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Test".into(), xf: craft_geom::Affine::translate((300.0, 100.0)) },
-                    ),
-                )?;
-                let binding = Binding { object: instance, port: Port::Left };
-                let (end, direction) = binding.resolve(doc, &doc.symbol_boxes()).unwrap();
-                let outer = doc.alloc_id();
-                let mut node =
-                    Node::path(outer, Route::Straight.path(Point::new(450.0, 80.0), end, Vec2::ZERO, direction), Appearance::default_art());
-                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false });
-                doc.insert(Some(layer), usize::MAX, node)?;
-                Ok((outer, binding))
-            })
-            .unwrap();
-        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
-        let doc = &s.doc().unwrap().doc;
-        let live = doc.node(NodeId(wire)).unwrap().path_data().unwrap();
-        let mut stored = None;
-        doc.symbols.iter().find(|s| s.name == "Test").unwrap().art.walk(&mut |n| {
-            if n.id == NodeId(wire) {
-                stored = Some(n.path_data().unwrap().clone());
-            }
-        });
-        let expected = live.transformed(doc.symbol_edit.as_ref().unwrap().xf.inverse());
-        assert_eq!(stored.as_ref(), Some(&expected));
-        let port = outside_binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
-        assert_eq!(s.execute("connector.get", &json!({"id": outer})).unwrap()["points"][1], json!([port.x, port.y]));
-    }
-
-    #[test]
-    fn compound_connector_cycle_keeps_geometry_and_links_stable() {
-        let mut session = Session::new();
-        two_boxes(&mut session);
-        let wire = session.execute("connector.create", &json!({"start": [200, 180], "end": [300, 180]})).unwrap()["id"].as_u64().unwrap();
-        let original_points = session.execute("connector.get", &json!({"id": wire})).unwrap()["points"].clone();
-        session
-            .edit("Compound cycle fixture", |doc, _| {
-                let mut child = doc.remove(NodeId(wire))?;
-                let compound = doc.alloc_id();
-                Arc::make_mut(&mut child).extras_mut().connector.as_mut().unwrap().end = Some(Binding { object: compound, port: Port::Left });
-                doc.insert(
-                    Some(doc.layers[0].id),
-                    0,
-                    Node::new(compound, vectorcraft_doc::NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero }),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let before = session.execute("connector.get", &json!({"id": wire})).unwrap();
-        assert_eq!(before["points"], original_points, "a cycle retains its explicit endpoints");
-        for _ in 0..2 {
-            session.execute("shape.rectangle", &json!({"x": 400, "y": 300, "width": 10, "height": 10})).unwrap();
-            assert_eq!(session.execute("connector.get", &json!({"id": wire})).unwrap(), before);
+    fn a_connector_in_a_variant_follows_a_variant_worked_out_after_it() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{NodeKind, Symbol, SymbolSwap, SymbolVariant};
+        let square = |id: u64, half: f64| {
+            let path = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        let instance = |symbol: &str| Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+        // A nested symbol with a connector from its right port.
+        let wired = |nested: &str| {
+            let route = Route::Straight.path(Point::new(50.0, 0.0), Point::new(90.0, 0.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(NodeId(2), route, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            let start = Some(Binding { object: NodeId(1), port: Port::Right });
+            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+            Arc::new(Node::group(NodeId(3), vec![instance(nested), Arc::new(wire)]))
+        };
+        // A nested symbol over a square that is twice `half` wide.
+        let framed = |nested: &str, half: f64| Arc::new(Node::group(NodeId(3), vec![square(2, half), instance(nested)]));
+        let symbol = |name: &str, art: Arc<Node>, dynamic: bool| Symbol { name: name.into(), art, dynamic };
+        let mut before = Document::new(20.0, 20.0);
+        before.symbols.extend([
+            symbol("Dot", square(1, 50.0), false),
+            symbol("Spot", square(1, 10.0), false),
+            symbol("Star", square(1, 10.0), false),
+            symbol("Holder", instance("Second changed"), false),
+            symbol("First", wired("Dot"), true),
+            symbol("First changed", wired("Holder"), true),
+            symbol("Second", framed("Spot", 50.0), true),
+            symbol("Second changed", framed("Star", 50.0), true),
+        ]);
+        for (name, of, path, replacement) in [("First changed", "First", 0, "Holder"), ("Second changed", "Second", 1, "Star")] {
+            let swaps = vec![SymbolSwap { path: vec![path], symbol: replacement.into(), scale: [1.0; 2] }];
+            before.set_symbol_variant(name, Some(&SymbolVariant { of: of.into(), swaps }));
         }
+        let mut doc = Arc::new(before.clone());
+        Arc::make_mut(&mut doc).symbols.iter_mut().find(|symbol| symbol.name == "Second").unwrap().art = framed("Spot", 25.0);
+        let mut wrap = WrapRefreshBudget::new();
+        crate::cmd::refresh_symbol_variants(&before, &mut doc, &mut wrap).unwrap();
+        refresh_stored(&before, &mut doc, &mut wrap).unwrap();
+        let start = |name: &str| {
+            let art = &doc.symbols.iter().find(|symbol| symbol.name == name).unwrap().art;
+            ends(art.children().unwrap()[1].path_data().unwrap()).unwrap()[0].x.round()
+        };
+        assert_eq!([start("First"), start("First changed")], [50.0, 25.0]);
     }
 }

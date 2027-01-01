@@ -1,15 +1,22 @@
 //! Questions and messages on the dialog host: a question answered with OK or Cancel, where OK runs
 //! a command ([`ask`]); a message with a Close button ([`tell`]); the question whether a save or
-//! export may replace files ([`ask_replace_files`]); the Type tool's missing-fonts question
-//! ([`ask_missing_font_edit`]). Both texts are shown as given: callers translate their template
+//! export may replace files ([`ask_replace_files_noting`]); the Type tool's missing-fonts question
+//! ([`ask_missing_font_edit`]); File › Revert's question, answered with Revert or Cancel
+//! ([`ask_revert`]). Both texts are shown as given: callers translate their template
 //! before filling in a name, so the name is never translated.
 
-use craft::ui::dialog::{Alert, DialogHost, DialogId, DialogResult, HostedAlert, PromptChoice, StackDialog, StandardPrompt, StartupStage};
+use craft::quit::{CloseAnswer, CloseScope};
+use craft::ui::dialog::{
+    Alert, DialogHost, DialogId, DialogResult, DialogStack, FieldRefusal, HostedAlert, HostedUnsavedChangesDialog, PromptChoice, StackDialog,
+    StandardPrompt, StartupStage, UnsavedChangesDialog, dialog_id,
+};
+use craft::ui::shell::WindowDialogs;
 use egui::Context;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
+use crate::io::save::{SaveQuestion, drop_asked, run_answered};
 
 /// The key of a confirmation, and what the reply of a command that opened one says is pending.
 pub const KIND: &str = "confirm";
@@ -17,7 +24,7 @@ pub const KIND: &str = "confirm";
 /// The key of a message with a Close button only ([`tell`]).
 pub const MESSAGE: &str = "message";
 
-/// The key of the question about replacing files ([`ask_replace_files`]), and what the reply of a save or export
+/// The key of the question about replacing files ([`ask_replace_files_noting`]), and what the reply of a save or export
 /// says is pending while it asks.
 pub const REPLACE_FILES: &str = "replaceFiles";
 
@@ -25,71 +32,29 @@ pub const REPLACE_FILES: &str = "replaceFiles";
 /// aren't available ([`ask_missing_font_edit`]).
 pub const MISSING_FONT_EDIT: &str = vectorcraft_tools::text::MISSING_FONT_EDIT;
 
-/// Writes the `StackDialog` impl of a wrapper around `$inner` that forwards everything to it and
-/// answers `$key` as its id and key. `StandardPrompt` derives its id from the kind of question and
-/// the host keeps results per type, so each family of questions is a type of its own: taking one
-/// family's answer never takes another's.
-macro_rules! wrapped_dialog {
-    ($wrapper:ident, $inner:ty, $key:expr) => {
-        impl ::craft::ui::dialog::StackDialog for $wrapper {
-            type Result = <$inner as ::craft::ui::dialog::StackDialog>::Result;
+pub(crate) use vectorcraft_ui_dialogs::confirm::wrapped_dialog;
 
-            fn id(&self) -> ::craft::ui::dialog::DialogId {
-                ::craft::ui::dialog::dialog_id($key)
-            }
-
-            fn instance(&self) -> Option<::craft::ui::dialog::DialogId> {
-                <$inner as ::craft::ui::dialog::StackDialog>::instance(&self.0)
-            }
-
-            fn key(&self) -> Option<&str> {
-                Some($key)
-            }
-
-            fn show(
-                &mut self,
-                ui: &mut ::egui::Ui,
-                stack: &::craft::ui::dialog::DialogStack,
-            ) -> Option<::craft::ui::dialog::DialogResult<Self::Result>> {
-                <$inner as ::craft::ui::dialog::StackDialog>::show(&mut self.0, ui, stack)
-            }
-
-            fn confirm(&mut self, ctx: &::egui::Context) -> Option<Self::Result> {
-                <$inner as ::craft::ui::dialog::StackDialog>::confirm(&mut self.0, ctx)
-            }
-
-            fn held_state(&self) -> Option<::craft::ui::dialog::HeldOk> {
-                <$inner as ::craft::ui::dialog::StackDialog>::held_state(&self.0)
-            }
-
-            fn json_fields(&self) -> Option<::serde_json::Value> {
-                <$inner as ::craft::ui::dialog::StackDialog>::json_fields(&self.0)
-            }
-
-            fn set_json_field(&mut self, ctx: &::egui::Context, field: &str, value: ::serde_json::Value) -> Result<(), String> {
-                <$inner as ::craft::ui::dialog::StackDialog>::set_json_field(&mut self.0, ctx, field, value)
-            }
-
-            fn cancelled(&mut self, ctx: &::egui::Context) {
-                <$inner as ::craft::ui::dialog::StackDialog>::cancelled(&mut self.0, ctx)
-            }
-
-            fn preview_color(&mut self, key: &str, color: Option<::craft::theme::Srgba>) {
-                <$inner as ::craft::ui::dialog::StackDialog>::preview_color(&mut self.0, key, color)
-            }
-        }
-    };
+/// A confirmation, with what its OK or Revert runs. The two kinds are one dialog type, so a question of either kind
+/// replaces an open one of the other.
+pub(crate) struct Question {
+    prompt: QuestionPrompt,
+    /// `None` once the question is answered.
+    asked: Option<Asked>,
 }
-pub(crate) use wrapped_dialog;
 
-/// A confirmation: its tag is an [`Asked`].
-pub(crate) struct Question(StandardPrompt);
+/// What a [`Question`] shows.
+enum QuestionPrompt {
+    /// OK or Cancel; OK is the default button.
+    Ok(Box<StandardPrompt>),
+    /// Cancel or Revert ([`ask_revert`]), the framework's unsaved-changes question for reverting.
+    Revert(Box<HostedUnsavedChangesDialog>),
+}
 
 /// What OK does: writes bytes taken when the question was asked, for one.
 pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String> + Send>;
 
-/// The tag of a confirmation ([`ask`]): the command OK runs, and the access it runs under.
-struct Asked {
+/// What a confirmation ([`ask`]) runs: the command of OK or Revert, and the access it runs under.
+pub(crate) struct Asked {
     command: String,
     params: Value,
     /// Run on OK instead of `command` ([`ask_then`]).
@@ -107,7 +72,66 @@ struct DocumentOwner {
     reverts: Option<u64>,
 }
 
-wrapped_dialog!(Question, StandardPrompt, KIND);
+impl Question {
+    /// The result of an answer: what to run when it is `accepted`, `None` for Cancel.
+    fn answered(&mut self, accepted: bool) -> Option<Asked> {
+        self.asked.take().filter(|_| accepted)
+    }
+}
+
+impl StackDialog for Question {
+    type Result = Option<Asked>;
+
+    fn id(&self) -> DialogId {
+        dialog_id(KIND)
+    }
+
+    fn key(&self) -> Option<&str> {
+        Some(KIND)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, stack: &DialogStack) -> Option<DialogResult<Self::Result>> {
+        let accepted = match &mut self.prompt {
+            QuestionPrompt::Ok(prompt) => StackDialog::show(&mut **prompt, ui, stack)?.ok().is_some_and(|a| a.choice == PromptChoice::Proceed),
+            QuestionPrompt::Revert(dialog) => StackDialog::show(&mut **dialog, ui, stack)?.ok().is_some_and(|a| a.answer == CloseAnswer::DontSave),
+        };
+        Some(DialogResult::Ok(self.answered(accepted)))
+    }
+
+    fn confirm(&mut self, ctx: &Context) -> Option<Self::Result> {
+        let accepted = match &mut self.prompt {
+            QuestionPrompt::Ok(prompt) => StackDialog::confirm(&mut **prompt, ctx)?.choice == PromptChoice::Proceed,
+            QuestionPrompt::Revert(dialog) => StackDialog::confirm(&mut **dialog, ctx)?.answer == CloseAnswer::DontSave,
+        };
+        Some(self.answered(accepted))
+    }
+
+    /// `choice`, `proceed` or `cancel` for either kind: Revert is `proceed`, as OK is.
+    fn json_fields(&self) -> Option<Value> {
+        match &self.prompt {
+            QuestionPrompt::Ok(prompt) => prompt.json_fields(),
+            QuestionPrompt::Revert(dialog) => {
+                let mut fields = dialog.json_fields()?;
+                if fields["choice"] == "dontSave" {
+                    fields["choice"] = json!("proceed");
+                }
+                Some(fields)
+            }
+        }
+    }
+
+    fn set_json_field(&mut self, ctx: &Context, field: &str, value: Value) -> Result<(), String> {
+        match &mut self.prompt {
+            QuestionPrompt::Ok(prompt) => prompt.set_json_field(ctx, field, value),
+            QuestionPrompt::Revert(dialog) if field == "choice" => match value.as_str() {
+                Some("proceed") => dialog.set_json_field(ctx, field, json!("dontSave")),
+                Some("cancel") => dialog.set_json_field(ctx, field, value),
+                _ => Err(FieldRefusal::Rejects(&value).message(field)),
+            },
+            QuestionPrompt::Revert(dialog) => dialog.set_json_field(ctx, field, value),
+        }
+    }
+}
 
 /// A message with a Close button.
 pub(crate) struct Message(HostedAlert);
@@ -117,11 +141,24 @@ wrapped_dialog!(Message, HostedAlert, MESSAGE);
 pub(crate) struct MissingFontQuestion(StandardPrompt);
 wrapped_dialog!(MissingFontQuestion, StandardPrompt, MISSING_FONT_EDIT);
 
-/// The question whether a save or export may replace files; its tag is a [`ReplaceFiles`].
-pub(crate) struct ReplaceFilesPrompt(StandardPrompt);
-wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES);
+/// The question whether a save or export may replace files; its tag is a [`ReplaceFiles`]. Its second field is its
+/// number in [`crate::io::save::Saves::replace_unanswered`]: later questions have higher ones.
+pub(crate) struct ReplaceFilesPrompt(StandardPrompt, u64);
+wrapped_dialog!(ReplaceFilesPrompt, StandardPrompt, REPLACE_FILES, |question| ReplaceFilesPrompt::id_of(question.1));
 
-/// The tag of the question whether a save or export may replace files ([`ask_replace_files`]).
+impl ReplaceFilesPrompt {
+    /// The question's number.
+    pub(crate) fn number(&self) -> u64 {
+        self.1
+    }
+
+    /// The dialog id of question `number`: an answer, Cancel included, is stored under its own question.
+    pub(crate) fn id_of(number: u64) -> DialogId {
+        dialog_id((REPLACE_FILES, number))
+    }
+}
+
+/// The tag of the question whether a save or export may replace files ([`ask_replace_files_noting`]).
 pub(crate) struct ReplaceFiles {
     /// The uid of the document that asked.
     pub(crate) doc: u64,
@@ -152,9 +189,20 @@ pub(crate) fn ask_in_document(app: &mut VectorcraftApp, message: &str, detail: &
 
 /// Ask about the active document. OK runs `then` only while that document is active.
 pub(crate) fn ask_in_document_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
+    ask_in_document_to(app, message, detail, tl!("OK"), then);
+}
+
+/// [`ask_in_document_then`] with a button that says what it does, `yes`, in place of OK.
+pub(crate) fn ask_in_document_to(app: &mut VectorcraftApp, message: &str, detail: &str, yes: &str, then: Then) {
     if let Some(document) = app.session.active().map(|st| DocumentOwner { uid: st.uid, reverts: None }) {
-        ask_with(app, Some(document), message, detail, String::new(), Value::Null, Some(then));
+        ask_with(app, Some(document), message, detail, yes, Default::default(), Some(then));
     }
+}
+
+/// Whether a question waits for its answer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn asking(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.is_open::<Question>()))
 }
 
 /// Ask about items in the active document. Reverting its contents invalidates the approval.
@@ -166,20 +214,21 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
 
 /// Ask `message` (with an optional `detail` line); OK runs `then`.
 pub(crate) fn ask_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
-    ask_with(app, None, message, detail, String::new(), Value::Null, Some(then));
+    ask_with(app, None, message, detail, tl!("OK"), Default::default(), Some(then));
 }
 
 fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: &str, params: Value) {
-    ask_with(app, document, message, detail, command.to_string(), params, None);
+    ask_with(app, document, message, detail, tl!("OK"), (command.to_string(), params), None);
 }
 
+/// The button `yes` runs `then`, or the command with its params.
 fn ask_with(
     app: &mut VectorcraftApp,
     document: Option<DocumentOwner>,
     message: &str,
     detail: &str,
-    command: String,
-    params: Value,
+    yes: &str,
+    (command, params): (String, Value),
     then: Option<Then>,
 ) {
     let Some(dialogs) = app.dialogs() else {
@@ -191,8 +240,38 @@ fn ask_with(
         prompt = prompt.paragraph(detail.to_string());
     }
     let asked = Asked { command, params, then, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
-    let prompt = prompt.button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel")).tag(asked);
-    dialogs.with(|host| host.open(Question(prompt)));
+    let prompt = prompt.button(PromptChoice::Proceed, yes.to_string()).button(PromptChoice::Cancel, tl!("Cancel"));
+    open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Ok(Box::new(prompt)), asked: Some(asked) });
+}
+
+/// Opens `question` in place of the one open now, whose answer nothing waits for any more.
+fn open_question_on(app: &mut VectorcraftApp, dialogs: &WindowDialogs, question: Question) {
+    drop_asked(app, SaveQuestion::Losing);
+    dialogs.with(|host| host.open(question));
+}
+
+/// Ask File › Revert's question about the active document with the framework's unsaved-changes question: `message` and,
+/// under it, `detail`, both in the UI language. Revert runs `file.revert` with `confirmed` while that document is
+/// active; Cancel has the focus first and keeps the changes, and Enter answers nothing. A programmatic OK
+/// (`ui.dialog.confirm`) answers Revert.
+pub(crate) fn ask_revert(app: &mut VectorcraftApp, message: &str, detail: &str) {
+    let Some((uid, name)) = app.session.active().map(|st| (st.uid, st.title())) else {
+        return;
+    };
+    let Some(dialogs) = app.dialogs() else {
+        app.status(format!("{message} (no window to ask in)"));
+        return;
+    };
+    let dialog = HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(CloseScope::Revert, name).message(format!("{message}\n\n{detail}")));
+    let asked = Asked {
+        command: "file.revert".to_string(),
+        params: json!({ "confirmed": true }),
+        then: None,
+        document: Some(DocumentOwner { uid, reverts: None }),
+        scope: ScopeHandle::capture(),
+        automated: app.automation_asked(),
+    };
+    open_question_on(app, &dialogs, Question { prompt: QuestionPrompt::Revert(Box::new(dialog)), asked: Some(asked) });
 }
 
 /// Tell the user `message` (with an optional `detail` line), both in the UI language, in a dialog
@@ -236,29 +315,44 @@ fn open_or_wait<D: StackDialog>(host: &mut DialogHost, dialog: D) {
     }
 }
 
+/// [`ask_replace_files_noting`], whose OK runs `command` with `params` ([`run_again`]).
+#[cfg(test)]
+pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, command: &str, params: Value) {
+    ask_replace_files_noting(app, doc, files, allowed, note, run_again(command, params));
+}
+
+/// Runs the save or export `command` with `params`, and opens a PDF saved with View PDF after Saving.
+pub(crate) fn run_again(command: &str, params: Value) -> Then {
+    let command = command.to_string();
+    let view = params["options"]["viewAfterSaving"] == true;
+    Box::new(move |app: &mut VectorcraftApp| {
+        let r = app.run(&command, params)?;
+        if view {
+            crate::io::save::view_written(app, &r);
+        }
+        Ok(r)
+    })
+}
+
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the
 /// document `doc` (its uid) writes, which the save panel did not ask about (a file per artboard, a
-/// linked image). OK runs `command` with `params` again on that document, now replacing those
-/// files and `allowed` (those an earlier OK allowed); Cancel writes nothing.
-pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], command: &str, params: Value) {
-    let command = command.to_string();
-    ask_replace_files_then(app, doc, files, allowed, Box::new(move |app| app.run(&command, params)));
-}
-
-/// Ask before replacing `files`. OK runs `then` on document `doc` and allows replacing those files and `allowed`.
-pub(crate) fn ask_replace_files_then(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], then: Then) {
-    ask_replace_files_noting(app, doc, files, allowed, "", then);
-}
-
-/// A late collision can follow completed output files. Explain what Cancel still skips.
+/// linked image). OK runs `then` on that document, now replacing those files and `allowed` (those an
+/// earlier OK allowed); Cancel writes nothing.
+/// A late collision can follow completed output files: `note` explains what Cancel still skips.
 pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files: &[String], allowed: &[String], note: &str, then: Then) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
     let name = |f: &String| vectorcraft_engine::cmd::fileio::file_name(f);
     let first = files.first().map(name).unwrap_or_default();
-    let prompt =
-        StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
+    app.saves.replace_count += 1;
+    let number = app.saves.replace_count;
+    // The host keeps the answer of each question apart, so the next one, which opens once this one closes, leaves it.
+    let prompt = StandardPrompt::replace_file(first, None)
+        .instance((REPLACE_FILES, number))
+        .paragraph(note.to_string())
+        .lines(files.iter().skip(1).map(|f| name(f).into()))
+        .tag(ReplaceFiles {
             doc,
             files: files.to_vec(),
             allowed: allowed.to_vec(),
@@ -268,7 +362,9 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
         });
     // Asked when a Background Save or Export ends: a dialog open then stays, and this waits its turn
     // (however many messages wait: the save or export needs the answer).
-    dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt)));
+    dialogs.with(|host| open_or_wait(host, ReplaceFilesPrompt(prompt, number)));
+    app.saves.replace_unanswered.push((doc, number));
+    app.saves.replace_asked = true;
 }
 
 /// Ask whether to edit type whose story is drawn in fonts that aren't available, which the Type
@@ -319,17 +415,15 @@ fn answer_missing_font_edit(app: &mut VectorcraftApp, token: u64, ok: bool) {
     }
 }
 
-/// Each frame: runs the command of a confirmation answered OK, and forgets the messages the user
-/// closed. The command runs after the host's lock is released and the question is closed, so a
-/// dialog the command opens stays open.
+/// Each frame: runs the command of a confirmation answered OK or Revert, and forgets the messages
+/// the user closed. The command runs after the host's lock is released and the question is closed,
+/// so a dialog the command opens stays open.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
     let Some(dialogs) = app.dialogs() else {
         return;
     };
-    if let Some(DialogResult::Ok(mut answer)) = dialogs.with(|host| host.take::<Question>())
-        && answer.choice == PromptChoice::Proceed
-        && let Some(Asked { command, params, then, document, scope, automated }) = answer.take_tag::<Asked>()
-    {
+    if let Some(DialogResult::Ok(Some(asked))) = dialogs.with(|host| host.take::<Question>()) {
+        let Asked { command, params, then, document, scope, automated } = asked;
         let refusal = document.and_then(|owner| match app.session.active() {
             Some(st) if st.uid == owner.uid => {
                 owner.reverts.filter(|reverts| *reverts != st.reverts).map(|_| tl!("The document was reverted. Reopen this dialog to continue."))
@@ -338,14 +432,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         });
         if let Some(reason) = refusal {
             app.status(reason);
-        } else if let Err(e) = scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| match then {
+        } else if let Err(e) = crate::file_asks::as_answered(app, scope, automated, |app| {
+            // What follows a save that asked waits for the save that OK runs.
+            run_answered(app, SaveQuestion::Losing, false, |app| match then {
                 Some(then) => then(app),
+                // The question about modified links: their files are read off the UI thread.
+                None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
                 None => app.run(&command, params),
             })
         }) {
             app.status(e);
         }
+    }
+    if !dialogs.with(|host| host.is_open::<Question>()) {
+        drop_asked(app, SaveQuestion::Losing);
     }
     // The host opens queued messages in `enqueue` order, so the one closed is the oldest.
     while dialogs.with(|host| host.take::<Message>()).is_some() {
@@ -369,27 +469,40 @@ pub(crate) fn pump_missing_font(app: &mut VectorcraftApp, _ctx: &Context) {
     }
 }
 
-/// The confirmation open now, if one is: its message and detail as shown, and the command OK runs.
-#[cfg(test)]
+/// The OK or Cancel confirmation open now, if one is: its message and detail as shown, and the command OK runs.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_question(app: &VectorcraftApp) -> Option<(String, String, String)> {
     app.dialogs()?.with(|host| {
-        let prompt = &host.get::<Question>()?.0;
-        let asked = prompt.tag_as::<Asked>()?;
+        let question = host.get::<Question>()?;
+        let QuestionPrompt::Ok(prompt) = &question.prompt else { return None };
+        let asked = question.asked.as_ref()?;
         Some((prompt.shown_message(&app.host), prompt.shown_paragraphs(&app.host).join("\n"), asked.command.clone()))
     })
 }
 
-/// The message open now, if one is: its message and detail.
+/// Whether File › Revert's question is open.
 #[cfg(test)]
+pub(crate) fn revert_question_open(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| d.with(|host| host.get::<Question>().is_some_and(|q| matches!(q.prompt, QuestionPrompt::Revert(_)))))
+}
+
+/// The message open now, if one is: its message and detail.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_message(app: &VectorcraftApp) -> Option<(String, String)> {
     // The host opens queued messages in `enqueue` order, so the one open is the oldest told.
     app.dialogs()?.with(|host| host.is_open::<Message>()).then(|| app.told.0.first().cloned()).flatten()
 }
 
 /// The files the question about replacing files names, while it is open.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn open_replace_files(app: &VectorcraftApp) -> Option<Vec<String>> {
     app.dialogs()?.with(|host| host.get::<ReplaceFilesPrompt>().and_then(|q| q.0.tag_as::<ReplaceFiles>().map(|tag| tag.files.clone())))
+}
+
+/// The text under the question about replacing files as shown, while it is open.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn open_replace_note(app: &VectorcraftApp) -> Option<String> {
+    app.dialogs()?.with(|host| Some(host.get::<ReplaceFilesPrompt>()?.0.shown_paragraphs(&app.host).join("\n")))
 }
 
 /// Whether the open question about replacing files runs its command confined to automation roots,

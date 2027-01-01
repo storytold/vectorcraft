@@ -73,7 +73,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         && answer.choice == PromptChoice::Proceed
         && let Some(Opened { scope, automated }) = answer.take_tag::<Opened>()
     {
-        let retried = scope.run(|| crate::file_asks::as_automated(app, automated, |app| app.run("plugin.retry", json!({}))));
+        let retried = crate::file_asks::as_answered(app, scope, automated, |app| app.run("plugin.retry", json!({})));
         report_retry(app, retried);
     }
 }
@@ -85,7 +85,7 @@ fn report_retry(app: &mut VectorcraftApp, retried: Result<Value, String>) {
             let retried = r.get("retried").and_then(Value::as_array).cloned().unwrap_or_default();
             let loaded = retried.iter().filter(|row| row.get("loaded") == Some(&Value::Bool(true))).count().to_string();
             let count = retried.len().to_string();
-            app.status(crate::i18n::fmt(tl!("Plug-ins loaded on retry: {loaded} of {count}"), &[("loaded", &loaded), ("count", &count)]));
+            app.status(crate::i18n::fmt(tl_later!("Plug-ins loaded on retry: {loaded} of {count}"), &[("loaded", &loaded), ("count", &count)]));
         }
         Err(e) => app.status(e),
     }

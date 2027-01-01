@@ -13,9 +13,13 @@ mod composite;
 mod file_fonts;
 mod fragment;
 mod kinsoku_set;
+mod mojikumi_set;
 mod object;
 mod para_style;
 mod runs;
+mod source_lines;
+mod source_spacing;
+mod style_layers;
 mod tabs_lists;
 mod wrap;
 
@@ -26,30 +30,50 @@ pub use attr_ranges::{
 use char_style::yes;
 pub use char_style::{
     CharAlign, CharPosition, CharStyle, Digits, FontHeightReference, GlyphChoice, GlyphForm, MAX_AKI, MAX_DIACRITIC_POSITION, MAX_TSUME,
-    MAX_WARICHU_GAP, ScriptMetrics, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
+    MAX_WARICHU_GAP, NewTypeDefaults, ScriptMetrics, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE, WarichuAlign,
 };
 pub use composite::{
     COMPOSITE_BASELINE, COMPOSITE_FONTS_MAX, COMPOSITE_NAME_MAX, COMPOSITE_SCALE, COMPOSITE_SIZE, CUSTOM_CHARS_MAX, CUSTOM_SETS_MAX, CharClass,
     CompositeClass, CompositeClasses, CompositeFont, CompositePart, CompositeParts, CustomCharSet,
 };
 pub use file_fonts::{FILE_FONT_MIME, FileFont, FileFontFace, FileFonts, MAX_FILE_FONTS, text_hash};
-pub use fragment::TypeFragment;
+pub use fragment::{TypeFragment, round_drawn_length};
 pub(crate) use kinsoku_set::read_sets as read_kinsoku_sets;
 pub use kinsoku_set::{KINSOKU_BUILT_IN, KINSOKU_CATEGORY_MAX, KINSOKU_NAME_MAX, KINSOKU_SEQUENCE, KINSOKU_SETS_MAX, KinsokuSet};
+pub use mojikumi_set::{MojikumiClass, MojikumiSet, MojikumiSpacing};
+pub(crate) use object::is_similarity;
 pub use para_style::{
     Burasagari, Composer, FirstBaseline, HyphenationOptions, JustificationOptions, Justify, Kashida, Kinsoku, KinsokuShoriType, LeadingModel,
     Mojikumi, ParaDirection, ParaStyle, SingleWordJustify,
 };
 pub use runs::PATH_LEAD_MAX;
+pub(crate) use runs::reverse_from_end;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
+pub use source_lines::SourceLines;
+pub use source_spacing::{OpticalSpacing, SourceSpacing};
+pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,
 };
+pub(crate) use wrap::outline_units_together;
 pub use wrap::{
-    changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
-    wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, overlap_masks_in, resolve_symbol_wrap,
+    resolve_symbol_wrap_with_context, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources,
+    wrap_copy_units, wrap_ids_with_area_type_below, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
+    wrapped_area_type,
 };
+
+/// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek
+/// ([`TextObject::polytonic_ends`]): such a paragraph hyphenates its Greek words by the polytonic
+/// patterns, in every frame it runs through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolytonicEnds {
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub first: bool,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub last: bool,
+}
 
 /// A text object. `runs` split into paragraphs at `\n`.
 ///
@@ -78,15 +102,23 @@ pub struct TextObject {
     /// Threaded text: the first paragraph continues from the frame before this one in its thread,
     /// so its first line here has no first-line indent and no list marker. The engine sets it for
     /// every frame of a thread when the story flows through them and when a file opens, and clears
-    /// it on a frame that leaves its thread and on a copy. Not saved.
-    #[serde(skip)]
+    /// it on a frame that leaves its thread and on a copy. A copy in the art of a symbol, a pattern or
+    /// an opacity mask keeps it, so the file saves it when it is on.
+    #[serde(default, rename = "firstParaContinues", skip_serializing_if = "crate::skip::is_default")]
     pub first_para_continues: bool,
     /// Threaded text whose first paragraph continues ([`TextObject::first_para_continues`]): the
     /// last character of that paragraph in the frames before that a repeat mark could stand for
     /// (Kurikaeshi Moji Shori), or None. The engine sets it with `first_para_continues`; layout
-    /// reads it only while `first_para_continues` is on. Not saved.
-    #[serde(skip)]
+    /// reads it only while `first_para_continues` is on. Saved like that one.
+    #[serde(default, rename = "firstParaLead", skip_serializing_if = "Option::is_none")]
     pub first_para_lead: Option<char>,
+    /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
+    /// counting the parts of them that other frames hold. The engine sets it for every frame of a
+    /// thread when the story flows through them and when a file opens. The engine clears it on
+    /// document frames outside a thread, including copies. A copy in a symbol's art keeps it, so
+    /// the file saves it when either paragraph is marked.
+    #[serde(default, rename = "polytonicEnds", skip_serializing_if = "crate::skip::is_default")]
+    pub polytonic_ends: PolytonicEnds,
     /// Area Type Options (area type only).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub area: AreaOptions,
@@ -136,6 +168,12 @@ pub struct TextObject {
     /// <https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/turn-fractional-character-widths-off-or-on.html>
     #[serde(default = "yes", rename = "fractionalWidths", skip_serializing_if = "crate::skip::is_true")]
     pub fractional_widths: bool,
+    /// What the whole-point advances of [`Self::system_layout`] and [`Self::fractional_widths`] are
+    /// multiples of, in text space: 1 pt, or the scale that Scale Text Attributes took out of the
+    /// object along its lines, which keeps the advances it was drawn with. Saved only when not 1.
+    /// The layout reads it through [`Self::whole_widths`].
+    #[serde(default = "one_point", rename = "wholeWidth", skip_serializing_if = "is_one_point")]
+    pub whole_width: f64,
     /// Threaded text: the numbered list paragraphs the story's earlier frames count before this
     /// frame's first paragraph ([`ParaList::next_marker`]), so one count runs through the story.
     /// The engine sets it whenever it re-flows a thread. Type that is not threaded has 0, and the
@@ -146,6 +184,26 @@ pub struct TextObject {
     /// which draw it until its text is edited ([`FileFonts`]); `None` for other type.
     #[serde(default, rename = "fileFonts", skip_serializing_if = "Option::is_none")]
     pub file_fonts: Option<Box<FileFonts>>,
+    /// Composite fonts used by temporary text expanded from a linked file for flattening.
+    #[serde(skip)]
+    pub placed_composite_fonts: Option<crate::Shared<Vec<CompositeFont>>>,
+    /// The lines the file this area type came from laid it out in, which it keeps until what decides
+    /// them is edited ([`SourceLines`]); `None` for other type.
+    #[serde(default, rename = "sourceLines", skip_serializing_if = "Option::is_none")]
+    pub source_lines: Option<Box<SourceLines>>,
+    /// Area type in a frame that isn't a rectangle: a horizontal line is as wide as the frame is from
+    /// nine tenths of its cap height above its baseline down to the baseline, not across the font's
+    /// full ascent and descent. On for area type made in a new frame ([`Self::set_new_frame`]) or
+    /// read from an `.ai` file, off for documents from before it, and saved only when on. Editing
+    /// the type keeps it. A line beside a wrap object is measured across its full height either way.
+    /// Even without `capHeightLines`, lines kept from an `.ai` file (`sourceLines`) are measured by
+    /// their cap height until the type is edited.
+    #[serde(default, rename = "capHeightLines", skip_serializing_if = "crate::skip::is_default")]
+    pub cap_height_lines: bool,
+    /// The spacing the file this type came from set its characters with, which it keeps until its
+    /// text or what shapes it is edited ([`SourceSpacing`]); `None` for other type.
+    #[serde(default, rename = "sourceSpacing", skip_serializing_if = "Option::is_none")]
+    pub source_spacing: Option<Box<SourceSpacing>>,
     /// Threaded text: as [`Self::list_count`], the counts the earlier frames carry into this frame
     /// at list levels 2 on, level 2 first ([`ListCounts::from_parts`]). Empty when they are all 0,
     /// and the file saves them only when not empty. A file's longer list opens with the first 8.
@@ -160,6 +218,12 @@ pub struct TextObject {
     /// <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
     #[serde(default, rename = "typePath", skip_serializing_if = "Option::is_none")]
     pub type_path_paint: Option<Box<Appearance>>,
+    /// Type › Fit Text to Path (type on a path only): the object whose path the type path runs
+    /// along, and how far from it ([`crate::fitted_text`]). The engine puts the type path back along
+    /// it after each edit, and clears this when that object leaves the type's group. `None` for
+    /// other type, and saved only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted: Option<Box<crate::fitted_text::FittedPath>>,
     /// Cached layout bounds in text space, filled in by the layout engine (not serialized).
     #[serde(skip)]
     pub cached_bounds: Option<Rect>,
@@ -173,6 +237,12 @@ pub struct TextObject {
     /// text edits, and stale once `cached_bounds` differs ([`Self::ink`]). Not serialized.
     #[serde(skip)]
     pub cached_ink: Option<(Rect, Option<Rect>)>,
+    /// The factor the layout scaled the characters' sizes by (Dynamic Text on a path, Shrink Text
+    /// to Fit), with the `cached_bounds` it was laid out with: filled in by [`Self::cache_fit`],
+    /// `None` at the stored sizes, and stale once `cached_bounds` differs ([`Self::fit_scale`]). Not
+    /// serialized.
+    #[serde(skip)]
+    pub cached_fit: Option<(Rect, f64)>,
 }
 
 /// Conversion from stored character attributes to document-space type controls.
@@ -182,6 +252,14 @@ pub struct TextObject {
 pub struct TextStyleScale {
     pub points: f64,
     pub horizontal: f64,
+}
+
+fn one_point() -> f64 {
+    1.0
+}
+
+fn is_one_point(v: &f64) -> bool {
+    *v == 1.0
 }
 
 #[cfg(test)]

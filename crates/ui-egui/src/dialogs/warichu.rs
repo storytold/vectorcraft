@@ -1,7 +1,7 @@
 //! Character panel menu › Warichu Settings… (or `ui.warichuSettings`): the Lines, Line Gap,
-//! Scale and Alignment of the characters the Character panel acts on, which set how a block of
-//! warichu characters is stacked inside its line. The dialog opens on the values the selected
-//! characters share (a blank field where they differ). OK runs `text.setFormat`
+//! Scale, Alignment and Line Breaking Options of the characters the Character panel acts on, which
+//! set how a block of warichu characters is stacked inside its line. The dialog opens on the
+//! values the selected characters share (a blank field where they differ). OK runs `text.setFormat`
 //! (`text.setRangeStyle` while the Type tool edits text) with the values that changed, as one undo
 //! step; characters that differ keep a value left blank. It does not turn Warichu on or off.
 //! With Preview on, the text shows the changed values as they are edited; Cancel, or turning Preview
@@ -9,10 +9,12 @@
 //! Values Change (`warichuPreview`, off by default) sets it, and the dialog writes its Preview box
 //! back to that setting when it closes.
 //!
-//! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100) and
-//! `warichuAlign`, as `text.setFormat` takes them, and `preview`. Alignment is a row of icon buttons, one per
-//! alignment of the lines within the Warichu block; the alignments the Paragraph panel also has
-//! use its icons.
+//! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100),
+//! `warichuAlign`, `warichuCharsBefore` and `warichuCharsAfter` (1..10), as `text.setFormat` takes
+//! them, and `preview`. Alignment is a row of icon buttons, one per alignment of the lines within
+//! the Warichu block; the alignments the Paragraph panel also has use its icons. Line Breaking
+//! Options holds the fewest characters a line of the block keeps before a break to its next line
+//! (Characters Before Break) and after one (Characters After Break).
 //!
 //! Behavior reference (public documentation):
 //! <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>.
@@ -28,7 +30,7 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 // PLAN: assumed path of `UnitKind`
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::text::{MAX_WARICHU_GAP, WARICHU_LINES, WARICHU_SCALE};
+use vectorcraft_doc::text::{MAX_WARICHU_GAP, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE};
 use vectorcraft_doc::{Document, NodeId, NodeKind, WarichuAlign};
 
 use super::host::{PreviewsOn as _, preview_canvas};
@@ -46,7 +48,7 @@ pub const KIND: &str = "warichuSettings";
 const PREVIEW_PREF: &str = "warichuPreview";
 
 /// The fields, as `text.setFormat` names them.
-const KEYS: [&str; 4] = ["warichuLines", "warichuGap", "warichuScale", "warichuAlign"];
+const KEYS: [&str; 6] = ["warichuLines", "warichuGap", "warichuScale", "warichuAlign", "warichuCharsBefore", "warichuCharsAfter"];
 
 /// The Alignment choices, by the value `text.setFormat` takes and their label, in the order the
 /// buttons show them.
@@ -130,7 +132,15 @@ fn rows(lengths: LengthUnits) -> Vec<Param> {
         Param::number(KEYS[1], tl!("Line Gap:"), 0.0, 1.0, 2).length(lengths).bounds(Some(0.0), Some(MAX_WARICHU_GAP)),
         Param::number(KEYS[2], tl!("Scale:"), 50.0, 1.0, 1).bounds(Some(*WARICHU_SCALE.start()), Some(*WARICHU_SCALE.end())).unit(UnitKind::Percent),
         Param::custom(KEYS[3], tl!("Alignment:"), align_row).on_set(set_align),
+        Param::section(tl!("Line Breaking Options")),
+        Param::new(KEYS[4], tl!("Characters Before Break:"), break_chars()),
+        Param::new(KEYS[5], tl!("Characters After Break:"), break_chars()),
     ]
+}
+
+/// A Line Breaking Options field: a whole number of characters within [`WARICHU_BREAK_CHARS`].
+fn break_chars() -> ParamKind {
+    ParamKind::int(Some(i64::from(*WARICHU_BREAK_CHARS.start())), Some(i64::from(*WARICHU_BREAK_CHARS.end())), 1)
 }
 
 /// The open Warichu Settings dialog: what it acts on and the preview it runs, kept on the app between
@@ -209,10 +219,12 @@ type StoryFrames = Vec<(NodeId, Option<String>)>;
 /// tool selects, the characters of each frame: the range's frame-local offsets name other characters once
 /// the text or the frame it starts in changes, as typing or a resized earlier frame does. For selected
 /// objects and a story selected whole, only the frames are listed: the change sets all of their text, so
-/// edited characters do not matter, but a frame or another story threaded on since does.
+/// edited characters do not matter, but a frame or another story threaded on since does. New type has no
+/// stories yet.
 fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<StoryFrames>> {
     let frames_only = |story: Vec<NodeId>| -> StoryFrames { story.into_iter().map(|frame| (frame, None)).collect() };
     match target {
+        FormatTarget::NewType => Some(Vec::new()),
         FormatTarget::Objects(ids, _) => {
             let mut taken = HashSet::new();
             let mut stories = Vec::new();
@@ -256,7 +268,7 @@ fn remember_preview(app: &mut VectorcraftApp, on: bool) {
             crate::prefs_dialog::snapshot(app);
             app.prefs_changed = true;
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.status(e),
     }
 }
 
@@ -265,10 +277,10 @@ fn shown(app: &VectorcraftApp, id: DialogId) -> Option<(bool, DialogFields)> {
     app.dialogs()?.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), d.fields().clone())))
 }
 
-/// Open Warichu Settings on the characters the Character panel acts on. Its Preview box starts as
-/// Preferences › Type › Preview Warichu Settings as Values Change sets it.
+/// Open Warichu Settings on the characters the Character panel acts on, or for new type with no type
+/// selected. Its Preview box starts as Preferences › Type › Preview Warichu Settings as Values Change sets it.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    crate::panels::character::text_style(app).ok_or("select some type first")?;
+    crate::panels::character::char_style(app).ok_or("select some type first")?;
     // A dialog opened again replaces the one before: its preview goes back, and its Preview box is kept.
     if let Some(mut earlier) = app.warichu.take() {
         if let Some((on, _)) = shown(app, earlier.id) {
@@ -287,6 +299,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     set_shared(&mut fields, KEYS[1], shared.gap);
     set_shared(&mut fields, KEYS[2], shared.scale);
     set_shared(&mut fields, KEYS[3], shared.align.map(|a| a.id()));
+    set_shared(&mut fields, KEYS[4], shared.chars_before.map(i64::from));
+    set_shared(&mut fields, KEYS[5], shared.chars_after.map(i64::from));
     let initial = fields.clone();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let lengths = crate::canvas::rulers::type_lengths(app);
@@ -323,7 +337,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             app.warichu = Some(open);
             return Err(why);
         }
-        // Typing that Real-time Drawing off left unapplied is kept as its own step, and the text is checked
+        // Typing that isn't in the document yet is kept as its own step, and the text is checked
         // again, so the range's offsets are not applied to characters the typing moved.
         let kept = crate::panels::character::text_editing_kept(app).map(|_| ());
         if let Some(why) = kept.err().or_else(|| refusal(app, &open)) {
@@ -374,8 +388,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let p = params(&fields, &open.initial);
     let wants_preview = previewing && !p.is_empty();
     // Typing in progress is kept as its own step before the story is checked, as the preview would keep it
-    // before it runs; a failure is shown on the status line and nothing previews this frame.
+    // before it runs; a failure is shown on the status line and nothing previews this frame. Typing that took the
+    // preview off is one step, which the preview waits for.
     if wants_preview
+        && !app.session.dialog_preview_suspended()
         && app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && crate::panels::character::text_editing_kept(app).is_err()
     {
@@ -392,18 +408,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 }
 
 /// `text.setFormat` parameters: the fields that differ from the values the dialog opened with.
-/// Lines is rounded to a whole number and kept within 1..6, Line Gap is in points and kept within
-/// 0..100, and Scale is kept within 10..100. A mixed field is left alone. A number is compared
+/// Lines is rounded to a whole number and kept within 1..6, the Line Breaking Options are rounded
+/// and kept within 1..10, Line Gap is in points and kept within 0..100, and Scale is kept within
+/// 10..100. A mixed field is left alone. A number is compared
 /// with the value the dialog opened with before it is rounded or kept within its range, so OK
 /// leaves a value outside the range (Line Gap on a scaled object) as it is when it was not edited.
 fn params(fields: &DialogFields, initial: &DialogFields) -> Map<String, Value> {
     let opened_with = |key: &str, v: f64| initial.number(key) == Some(v);
     let mut p = Map::new();
-    if let Some(n) = fields.number(KEYS[0]).filter(|&n| !opened_with(KEYS[0], n)) {
-        let n = n.round().clamp(f64::from(*WARICHU_LINES.start()), f64::from(*WARICHU_LINES.end()));
-        if !opened_with(KEYS[0], n) {
-            // Within 1..6 after the clamp, so the cast keeps the value.
-            p.insert(KEYS[0].into(), json!(n as u8));
+    for (key, range) in [(KEYS[0], WARICHU_LINES), (KEYS[4], WARICHU_BREAK_CHARS), (KEYS[5], WARICHU_BREAK_CHARS)] {
+        if let Some(n) = fields.number(key).filter(|&n| !opened_with(key, n)) {
+            let n = n.round().clamp(f64::from(*range.start()), f64::from(*range.end()));
+            if !opened_with(key, n) {
+                // Within the range's u8 bounds after the clamp, so the cast keeps the value.
+                p.insert(key.into(), json!(n as u8));
+            }
         }
     }
     if let Some(v) = fields.number(KEYS[1]).filter(|&v| !opened_with(KEYS[1], v)).map(|v| v.clamp(0.0, MAX_WARICHU_GAP))
@@ -434,71 +453,7 @@ pub(super) mod driver {
 
     use crate::VectorcraftApp;
 
-    fn ctx(app: &VectorcraftApp) -> egui::Context {
-        app.ui_ctx.clone().expect("installed")
-    }
-
-    fn id(app: &VectorcraftApp) -> DialogId {
-        app.dialogs().expect("window").with(|h| h.get::<HostedParamDialog>().map(|d| d.id())).expect("a hosted dialog is open")
-    }
-
-    /// Is a hosted dialog open?
-    pub fn is_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().is_some_and(|d| d.with(|h| h.get::<HostedParamDialog>().is_some()))
-    }
-
-    /// The open dialog's values.
-    pub fn fields(app: &VectorcraftApp) -> DialogFields {
-        app.dialogs().expect("window").with(|h| h.get::<HostedParamDialog>().map(|d| d.fields().clone())).expect("a hosted dialog is open")
-    }
-
-    /// Whether the open dialog's Preview box is on.
-    pub fn previewing(app: &VectorcraftApp) -> bool {
-        app.dialogs().expect("window").with(|h| h.get::<HostedParamDialog>().map(|d| d.is_previewing())).expect("a hosted dialog is open")
-    }
-
-    /// Sets a field as automation does.
-    pub fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
-        try_set(app, key, value).expect("the field takes the value");
-    }
-
-    /// Sets a field as automation does, with the dialog's refusal.
-    pub fn try_set(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
-        let (ctx, id) = (ctx(app), id(app));
-        app.dialogs().expect("window").with(|h| h.set_json_field(&ctx, id, key, value))
-    }
-
-    /// Steps a focused number field up once and clicks the dialog's OK button.
-    pub fn step_number_and_ok(panel: &mut crate::tests::panel_harness::Panel, label: &str) {
-        panel.frame();
-        let field = panel.rect_role(label, craft::ui::contract::Role::SPIN_BUTTON).center();
-        panel.click_at(field);
-        panel.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-        panel.click("OK");
-    }
-
-    /// Runs the frame's pump.
-    pub fn pump(app: &mut VectorcraftApp) {
-        let ctx = ctx(app);
-        crate::dialogs::host::pump(app, &ctx);
-    }
-
-    /// Presses OK: the dialog files its answer, the pump answers it and the dialog finishes.
-    pub fn ok(app: &mut VectorcraftApp) {
-        let (ctx, id) = (ctx(app), id(app));
-        let host = app.dialogs().expect("window");
-        host.with(|h| h.confirm_by_id(&ctx, id));
-        pump(app);
-        host.with(|h| h.confirm_by_id(&ctx, id));
-    }
-
-    /// Presses Cancel.
-    pub fn cancel(app: &mut VectorcraftApp) {
-        let (ctx, id) = (ctx(app), id(app));
-        app.dialogs().expect("window").with(|h| h.cancel_by_id(&ctx, id));
-        pump(app);
-    }
+    include!("../tests/support/dialogs/warichu/driver.rs");
 }
 
 #[cfg(test)]
@@ -507,66 +462,7 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
-    /// A selected point type object with four characters.
-    fn app() -> (VectorcraftApp, u64) {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let id = app.run("text.create", json!({"x": 10, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        (app, id)
-    }
-
-    /// (warichu, Lines, Line Gap, Scale, Alignment) of each run.
-    fn settings(app: &VectorcraftApp, id: u64) -> Vec<(bool, u8, f64, f64, WarichuAlign)> {
-        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => t
-                .runs
-                .iter()
-                .map(|r| (r.style.warichu, r.style.warichu_lines, r.style.warichu_gap, r.style.warichu_scale, r.style.warichu_align))
-                .collect(),
-            _ => panic!("not text"),
-        }
-    }
-
-    #[test]
-    fn warichu_settings_step_the_opening_number_on_ok() {
-        let (mut app, id) = app();
-        app.run("text.setFormat", json!({"warichuLines": 3, "warichuScale": 70})).unwrap();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-        panel.app().run("ui.warichuSettings", json!({})).unwrap();
-        driver::step_number_and_ok(&mut panel, "Lines");
-        assert_eq!(settings(&panel.app(), id), [(false, 4, 0.0, 70.0, WarichuAlign::Auto)]);
-        assert!(!driver::is_open(&panel.app()));
-    }
-
-    /// Whether the Alignment button `name` shows pressed.
-    fn pressed(panel: &crate::tests::panel_harness::Panel, name: &str) -> bool {
-        panel.toggled(name) == Some(Mixed::Same(true))
-    }
-
-    /// Alignment is a row of buttons: the characters' alignment is the pressed one, and a click on
-    /// another sets it on OK in one undo step.
-    #[test]
-    fn warichu_alignment_buttons_show_and_set_the_alignment() {
-        let (mut app, id) = app();
-        app.run("text.setFormat", json!({"warichuAlign": "justifyRight"})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-        panel.app().run("ui.warichuSettings", json!({})).unwrap();
-        panel.frame();
-        assert!(pressed(&panel, "Justify with last line aligned right"));
-        assert!(!pressed(&panel, "Auto"));
-        panel.click("Align center");
-        panel.frame();
-        assert!(pressed(&panel, "Align center"));
-        assert_eq!(panel.count_keyed("warichuSettings.warichuAlign"), 1, "the row keeps the field's automation key");
-        assert_eq!(panel.automation_key("Align center").as_deref(), Some("warichuSettings.warichuAlign.center"));
-        assert!(!pressed(&panel, "Justify with last line aligned right"));
-        panel.click("OK");
-        assert_eq!(settings(&panel.app(), id), [(false, 2, 0.0, 50.0, WarichuAlign::Center)]);
-        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-        assert!(!driver::is_open(&panel.app()));
-    }
+    include!("../tests/support/dialogs/warichu/tests.rs");
 
     /// Characters with different alignments open with no button pressed; a click sets every run,
     /// and OK without a click leaves each run's own alignment.
@@ -593,53 +489,44 @@ mod tests {
         panel.app().run("ui.warichuSettings", json!({})).unwrap();
         panel.click("Align right");
         panel.click("OK");
-        assert_eq!(settings(&panel.app(), id).iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Right, WarichuAlign::Right]);
+        // The runs are equal now, so they are joined into one with all the characters.
+        assert_eq!(settings(&panel.app(), id).iter().map(|r| r.4).collect::<Vec<_>>(), [WarichuAlign::Right]);
+        match &panel.app().session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => assert_eq!(t.plain_text(), "abcd"),
+            _ => panic!("not text"),
+        }
     }
 
-    /// Automation sets Alignment by its id and is refused any other value, which leaves the field.
+    /// With no type selected the dialog sets new type: its preview goes back with Cancel, OK keeps the
+    /// changed value without an undo step, and the type on the artboard stays as it was.
     #[test]
-    fn warichu_alignment_refuses_an_unknown_id() {
-        let (mut app, _) = app();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(driver::try_set(&mut app, "warichuAlign", json!("diagonal")).unwrap_err().contains("warichuAlign"));
-        assert!(driver::try_set(&mut app, "warichuAlign", json!(3)).is_err());
-        assert_eq!(driver::fields(&app).text("warichuAlign"), Some("auto"));
-        driver::set(&mut app, "warichuAlign", json!("justifyCenter"));
-        assert_eq!(driver::fields(&app).text("warichuAlign"), Some("justifyCenter"));
-    }
-
-    /// `ui.warichuSettings` opens on the characters' values; OK sets the changed ones in one undo
-    /// step without turning Warichu on. A value past the ends is refused as it is set (the framework's
-    /// `FieldRefusal::Rejects`); OK keeps an unedited one to them (the test below). Automation sets the
-    /// gap in points, as a number row takes it.
-    #[test]
-    fn warichu_settings_dialog_sets_lines_gap_scale_and_alignment() {
+    fn warichu_settings_set_new_type_with_no_type_selected() {
         let (mut app, id) = app();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        let f = driver::fields(&app);
-        assert_eq!((f.number("warichuLines"), f.number("warichuGap"), f.number("warichuScale")), (Some(2.0), Some(0.0), Some(50.0)));
-        assert_eq!(f.text("warichuAlign"), Some("auto"));
-        driver::set(&mut app, "warichuLines", json!(3));
-        driver::set(&mut app, "warichuGap", json!(36));
-        assert!(driver::try_set(&mut app, "warichuScale", json!(400)).unwrap_err().contains("warichuScale"));
-        assert_eq!(driver::fields(&app).number("warichuScale"), Some(50.0), "a refused value leaves the field");
-        driver::set(&mut app, "warichuScale", json!(100));
-        driver::set(&mut app, "warichuAlign", json!("center"));
-        let undo = app.session.active().unwrap().history.undo.len();
-        driver::ok(&mut app);
-        assert!(!driver::is_open(&app));
-        assert_eq!(settings(&app, id), [(false, 3, 36.0, 100.0, WarichuAlign::Center)]);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-        // It opens on the values set, and OK with nothing changed adds no undo step.
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        let f = driver::fields(&app);
-        assert_eq!((f.number("warichuLines"), f.number("warichuGap"), f.number("warichuScale")), (Some(3.0), Some(36.0), Some(100.0)));
-        driver::ok(&mut app);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-        // With no type selected the dialog does not open.
+        app.session.prefs.warichu_preview = true;
         app.run("select.set", json!({"ids": []})).unwrap();
-        assert!(app.run("ui.warichuSettings", json!({})).is_err());
-        assert!(!driver::is_open(&app));
+        let before = settings(&app, id);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let lines = |app: &VectorcraftApp| crate::panels::character::char_style(app).unwrap().warichu_lines;
+        let ctx = app.ui_ctx.clone().unwrap();
+        for ok in [false, true] {
+            app.run("ui.warichuSettings", json!({})).unwrap();
+            assert_eq!(driver::fields(&app).number("warichuLines"), Some(2.0));
+            driver::set(&mut app, "warichuLines", json!(3));
+            pump(&mut app, &ctx);
+            assert_eq!(lines(&app), 3, "the preview");
+            if ok {
+                driver::ok(&mut app);
+            } else {
+                driver::cancel(&mut app);
+                pump(&mut app, &ctx);
+                assert_eq!(lines(&app), 2, "Cancel puts the setting back");
+            }
+            assert!(!driver::is_open(&app));
+        }
+        assert_eq!(lines(&app), 3);
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert_eq!(settings(&app, id), before);
     }
 
     /// A value it opened with outside its range (Line Gap of 200 pt on an object scaled by 2) is
@@ -656,334 +543,11 @@ mod tests {
         assert_eq!(params(&fields, &initial).get("warichuGap"), Some(&json!(MAX_WARICHU_GAP)));
     }
 
+    /// Typing while the dialog is open whose edit is not in the document yet is kept as its own step on
+    /// OK, and OK is then refused instead of setting the range's offsets on the characters the typing
+    /// moved there.
     #[test]
-    fn warichu_settings_refuses_confirmation_in_another_drawing() {
-        use craft::ui::dialog::{HeldOk, dialog_id};
-
-        let (mut app, source_id) = app();
-        let source_before = settings(&app, source_id);
-        let source_undo = app.session.active().unwrap().history.undo.len();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        let ctx = app.ui_ctx.clone().unwrap();
-        let host = app.dialogs().unwrap();
-        let id = dialog_id(KIND);
-        assert!(!host.with(|h| h.confirm_by_id(&ctx, id)), "the edit waits for the app");
-
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let target_id = app.run("text.create", json!({"x": 10, "y": 50, "text": "other"})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [target_id]})).unwrap();
-        let target_before = settings(&app, target_id);
-        let target_undo = app.session.active().unwrap().history.undo.len();
-        driver::pump(&mut app);
-        assert_eq!(
-            (settings(&app, target_id), app.session.active().unwrap().history.undo.len()),
-            (target_before, target_undo),
-            "the other drawing's text and undo history stay untouched"
-        );
-        assert!(matches!(host.with(|h| h.held_state(id)), Some(HeldOk::Refused(_))));
-        assert_eq!(driver::fields(&app).number("warichuLines"), Some(4.0));
-
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        app.run("select.set", json!({"ids": [source_id]})).unwrap();
-        assert_eq!(settings(&app, source_id), source_before);
-        assert!(crate::dialogs::tests::confirm(&mut app), "confirm the retained edit on its original drawing");
-        assert_eq!(settings(&app, source_id), [(false, 4, 0.0, 50.0, WarichuAlign::Auto)]);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), source_undo + 1);
-    }
-
-    /// While the Type tool edits text, OK sets the selected characters.
-    #[test]
-    fn warichu_settings_dialog_sets_the_range_the_type_tool_selects() {
-        let (mut app, id) = app();
-        app.session.select_tool("type", Default::default()).unwrap();
-        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuAlign", json!("justifyAll"));
-        driver::ok(&mut app);
-        assert_eq!(settings(&app, id), [(false, 2, 0.0, 50.0, WarichuAlign::JustifyAll), (false, 2, 0.0, 50.0, WarichuAlign::Auto)]);
-    }
-
-    #[test]
-    fn warichu_approval_keeps_its_opening_text_target() {
-        let (mut app, first) = app();
-        let second = app.run("text.create", json!({"x": 12, "y": 100, "text": "second"})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [first]})).unwrap();
-        let before = settings(&app, second);
-        let undo = app.session.active().unwrap().history.undo.len();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-
-        app.run("select.set", json!({"ids": [second]})).unwrap();
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert_eq!(settings(&app, second), before, "the second text object keeps its formatting");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(craft::ui::dialog::HeldOk::Refused(_))));
-
-        app.run("select.set", json!({"ids": [first]})).unwrap();
-        assert!(crate::dialogs::tests::confirm(&mut app));
-        assert_eq!(settings(&app, first), [(false, 4, 0.0, 50.0, WarichuAlign::Auto)]);
-        assert_eq!(settings(&app, second), before);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-    }
-
-    #[test]
-    fn warichu_approval_refuses_to_change_restored_text() {
-        let (mut app, id) = app();
-        let dir = vectorcraft_testkit::TempDir::new("warichu-revert");
-        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
-        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
-        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
-        let before = settings(&app, id);
-        app.run("text.setFormat", json!({"ids": [id], "warichuLines": 3})).unwrap();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-
-        app.run("file.revert", json!({"confirmed": true})).unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert_eq!(settings(&app, id), before);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
-        ));
-
-        driver::cancel(&mut app);
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::ok(&mut app);
-        assert_eq!(settings(&app, id)[0].1, 4);
-    }
-
-    /// Preview starts off: an edited value waits for OK, and the text keeps its settings meanwhile.
-    #[test]
-    fn warichu_preview_is_off_by_default() {
-        let (mut app, id) = app();
-        assert!(!app.session.prefs.warichu_preview, "off by default");
-        let before = settings(&app, id);
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(!driver::previewing(&app));
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        assert!(!app.session.in_interaction(), "nothing previews");
-        assert_eq!(settings(&app, id), before);
-        driver::cancel(&mut app);
-        assert_eq!(settings(&app, id), before);
-        assert!(!app.session.prefs.warichu_preview);
-    }
-
-    /// With the preference on, the dialog opens previewing: the text shows each change, turning Preview
-    /// off puts it back, and Cancel leaves the text and the undo history as they were.
-    #[test]
-    fn warichu_preview_shows_changes_and_cancel_restores() {
-        let (mut app, id) = app();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        let (before, undo) = (settings(&app, id), app.session.active().unwrap().history.undo.len());
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(driver::previewing(&app));
-        driver::pump(&mut app);
-        assert!(!app.session.in_interaction(), "nothing changed, so nothing previews");
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::set(&mut app, "warichuAlign", json!("right"));
-        driver::pump(&mut app);
-        assert!(app.session.in_interaction(), "the preview runs");
-        assert_eq!(settings(&app, id), [(false, 4, 0.0, 50.0, WarichuAlign::Right)]);
-        driver::set(&mut app, "preview", json!(false));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id), before, "Preview off puts the text back");
-        driver::set(&mut app, "preview", json!(true));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id), [(false, 4, 0.0, 50.0, WarichuAlign::Right)]);
-        // Values edited back to the opening ones put the text back and end the preview.
-        driver::set(&mut app, "warichuLines", json!(2));
-        driver::set(&mut app, "warichuAlign", json!("auto"));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id), before, "the opening values put the text back");
-        assert!(!app.session.in_interaction(), "nothing previews");
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::set(&mut app, "warichuAlign", json!("right"));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id), [(false, 4, 0.0, 50.0, WarichuAlign::Right)]);
-        driver::cancel(&mut app);
-        assert!(!driver::is_open(&app));
-        assert!(!app.session.in_interaction());
-        assert_eq!(settings(&app, id), before);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-    }
-
-    /// OK keeps what the preview shows as one undo step, on the range the Type tool selects.
-    #[test]
-    fn warichu_preview_ok_keeps_the_previewed_range_as_one_step() {
-        let (mut app, id) = app();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.session.select_tool("type", Default::default()).unwrap();
-        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
-        let undo = app.session.active().unwrap().history.undo.len();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuScale", json!(80));
-        driver::pump(&mut app);
-        let previewed = settings(&app, id);
-        assert_eq!(previewed, [(false, 2, 0.0, 80.0, WarichuAlign::Auto), (false, 2, 0.0, 50.0, WarichuAlign::Auto)]);
-        driver::ok(&mut app);
-        assert!(!driver::is_open(&app));
-        assert!(!app.session.in_interaction());
-        assert_eq!(settings(&app, id), previewed);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-    }
-
-    /// The preview stays on the text the dialog opened on: other type selected meanwhile is left
-    /// alone, OK is refused until the selection is restored, and then keeps the change as one undo step.
-    #[test]
-    fn warichu_preview_stays_on_its_opening_text() {
-        let (mut app, first) = app();
-        let second = app.run("text.create", json!({"x": 12, "y": 100, "text": "second"})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [first]})).unwrap();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        let second_before = settings(&app, second);
-        let undo = app.session.active().unwrap().history.undo.len();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(5));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, first)[0].1, 5);
-
-        app.run("select.set", json!({"ids": [second]})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(6));
-        driver::pump(&mut app);
-        assert_eq!((settings(&app, first)[0].1, settings(&app, second)), (6, second_before.clone()), "the opening text shows the change");
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(craft::ui::dialog::HeldOk::Refused(_))));
-        assert_eq!(settings(&app, second), second_before);
-        assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(second)], "the later selection is kept");
-
-        app.run("select.set", json!({"ids": [first]})).unwrap();
-        driver::pump(&mut app);
-        assert!(crate::dialogs::tests::confirm(&mut app));
-        assert!(!driver::is_open(&app));
-        assert_eq!(settings(&app, first)[0].1, 6);
-        assert_eq!(settings(&app, second), second_before);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-    }
-
-    /// Undo while the preview shows ends it: the drawing does not keep the previewed value, and OK is
-    /// then refused, since a restored drawing can give the text's id to another object.
-    #[test]
-    fn warichu_preview_ends_on_undo() {
-        let (mut app, id) = app();
-        app.run("text.setFormat", json!({"warichuScale": 70})).unwrap();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id)[0].1, 4);
-        app.run("edit.undo", json!({})).unwrap();
-        driver::pump(&mut app);
-        let undone = settings(&app, id);
-        assert_eq!(undone[0].1, 2, "the previewed Lines is not kept");
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("after Undo")
-        ));
-        assert_eq!(settings(&app, id), undone);
-        driver::cancel(&mut app);
-        assert_eq!(settings(&app, id), undone);
-    }
-
-    /// A canceled undo group restores the drawing while the preview shows: the preview's interaction ends,
-    /// so Cancel leaves no edit open and the text as the group found it.
-    #[test]
-    fn warichu_preview_ends_when_an_undo_group_is_canceled() {
-        let (mut app, id) = app();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.run("edit.undoGroup.begin", json!({})).unwrap();
-        app.run("text.setFormat", json!({"warichuScale": 70})).unwrap();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id)[0].1, 4, "the preview shows");
-        app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
-        driver::pump(&mut app);
-        driver::cancel(&mut app);
-        assert!(!driver::is_open(&app));
-        assert!(!app.session.in_interaction(), "no edit is left open");
-        assert_eq!(settings(&app, id), [(false, 2, 0.0, 50.0, WarichuAlign::Auto)]);
-    }
-
-    /// A previewed Line Gap that pushes the selected warichu characters into the next threaded frame
-    /// does not count as a change of selection: OK sets them.
-    #[test]
-    fn warichu_preview_ok_sets_characters_the_preview_moved_to_the_next_frame() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
-        let area = json!({"x": 10, "y": 10, "text": "one two three four five six", "size": 12, "area": {"width": 200, "height": 40}});
-        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-        let b = app.run("text.thread.add", json!({"from": a, "rect": [300, 10, 200, 200]})).unwrap()["id"].as_u64().unwrap();
-        app.run("text.setFormat", json!({"ids": [a], "warichu": true})).unwrap();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.run("select.set", json!({"ids": [a]})).unwrap();
-        app.session.select_tool("type", Default::default()).unwrap();
-        let len = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => vectorcraft_text::edit::runs_len(&t.runs),
-            _ => panic!("not text"),
-        };
-        let end = len(&app, a);
-        assert!(end > 4, "the first frame holds text");
-        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": end - 4, "caret": end}));
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuGap", json!(100));
-        driver::pump(&mut app);
-        assert!(len(&app, a) < end, "the preview moves characters into the next frame");
-        driver::pump(&mut app);
-        assert!(len(&app, a) < end, "the characters the preview moved do not stop it");
-        driver::ok(&mut app);
-        assert!(!driver::is_open(&app), "OK is not refused");
-        let gapped: String = [a, b]
-            .iter()
-            .flat_map(|&id| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-                NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.warichu_gap == 100.0).map(|r| r.text.clone()).collect::<Vec<_>>(),
-                _ => panic!("not text"),
-            })
-            .collect();
-        assert_eq!(gapped.len(), 4, "only the four selected characters take the Line Gap: {gapped:?}");
-    }
-
-    /// Text typed into the story while the dialog is open moves the Type tool's range onto other
-    /// characters: the preview goes back, the typed text stays, and OK is refused.
-    #[test]
-    fn warichu_preview_stops_when_the_ranges_text_changes() {
-        let (mut app, id) = app();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.session.select_tool("type", Default::default()).unwrap();
-        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [2, 4]);
-        app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "x"})).unwrap();
-        driver::pump(&mut app);
-        let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
-        assert_eq!(t.plain_text(), "xabcd", "the typed text stays");
-        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [2], "the preview goes back");
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("text changed")
-        ));
-        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [2]);
-    }
-
-    /// Typing that Real-time Drawing off left unapplied, typed while the dialog is open, is kept as its own
-    /// step on OK, and OK is then refused instead of setting the range's offsets on the characters the
-    /// typing moved there.
-    #[test]
-    fn warichu_ok_refuses_a_range_changed_by_pending_typing() {
+    fn warichu_ok_refuses_a_range_changed_by_typing() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
@@ -997,9 +561,8 @@ mod tests {
         app.session.set_tool_option("select", &json!({"start": 0, "end": 0}));
         app.session.tool_text("Say ", view).unwrap();
         app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-        let st = app.session.active().unwrap();
-        assert_eq!(st.doc.story_text(NodeId(id)), "Hello");
-        assert!(app.session.interaction_unapplied());
+        crate::tests::synthetic::unapply_typing(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Hello");
         crate::panels::character::check_format_target(&app, &FormatTarget::Range(NodeId(id), 1, 3)).unwrap();
 
         let dialog = craft::ui::dialog::dialog_id(KIND);
@@ -1011,75 +574,6 @@ mod tests {
         assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Say Hello", "the typing is kept");
         let lines: Vec<u8> = settings(&app, id).iter().map(|r| r.1).collect();
         assert!(!lines.is_empty() && lines.iter().all(|&n| n == 2), "no characters take the Lines: {lines:?}");
-    }
-
-    /// Preview keeps deferred typing before checking whether the opening range still matches.
-    #[test]
-    fn warichu_preview_refuses_a_range_changed_by_pending_typing() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap()["id"].as_u64().unwrap();
-        let view = Default::default();
-        app.session.select_tool("type", view).unwrap();
-        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 3}));
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-
-        app.session.set_tool_option("select", &json!({"start": 0, "end": 0}));
-        app.session.tool_text("Say ", view).unwrap();
-        app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Hello");
-        assert!(app.session.interaction_unapplied());
-
-        driver::pump(&mut app);
-        let lines: Vec<u8> = settings(&app, id).iter().map(|r| r.1).collect();
-        assert!(!lines.is_empty() && lines.iter().all(|&n| n != 4), "no characters take the Lines on the first pump: {lines:?}");
-        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Say Hello", "the typing is kept");
-        assert!(!app.session.in_interaction(), "the typing is committed");
-    }
-
-    /// An earlier threaded frame resized while the dialog is open moves the characters of the frame the
-    /// Type tool's range is in, though the story's characters stay the same: the preview goes back, the
-    /// resize stays, and OK is refused.
-    #[test]
-    fn warichu_preview_stops_when_an_earlier_frame_reflows_the_range() {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 900, "height": 300})).unwrap();
-        let area = json!({"x": 10, "y": 10, "text": "one two three four five six seven eight", "size": 12, "area": {"width": 60, "height": 40}});
-        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
-        let b = app.run("text.thread.add", json!({"from": a, "rect": [400, 10, 400, 200]})).unwrap()["id"].as_u64().unwrap();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.run("select.set", json!({"ids": [b]})).unwrap();
-        app.session.select_tool("type", Default::default()).unwrap();
-        let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => t.plain_text(),
-            _ => panic!("not text"),
-        };
-        let opened_b = plain(&app, b);
-        assert!(opened_b.len() > 4, "the second frame holds text");
-        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 4}));
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        assert!(settings(&app, b).iter().any(|r| r.1 == 4), "the preview shows");
-
-        app.run("text.areaOptions", json!({"ids": [a], "height": 56})).unwrap();
-        driver::pump(&mut app);
-        assert_ne!(plain(&app, b), opened_b, "the resize moves characters out of the second frame");
-        assert!(plain(&app, b).len() >= 4, "the range's offsets still fit the second frame");
-        let lines: Vec<u8> = [a, b].iter().flat_map(|&id| settings(&app, id)).map(|r| r.1).collect();
-        assert!(!lines.is_empty() && lines.iter().all(|&n| n == 2), "the preview goes back: {lines:?}");
-        let dialog = craft::ui::dialog::dialog_id(KIND);
-        crate::tests::picks::answer_dialog(&mut app, dialog, &[], true);
-        assert!(matches!(
-            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("text changed")
-        ));
-        driver::cancel(&mut app);
-        let resized = app.run("text.areaOptions", json!({"ids": [a]})).unwrap();
-        assert_eq!(resized["height"].as_f64(), Some(56.0), "the resize stays: {resized}");
     }
 
     /// A frame added to the selected story stops the preview and stays threaded after Cancel.
@@ -1184,61 +678,5 @@ mod tests {
                 Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("text changed")
             ));
         }
-    }
-
-    /// A selected type object's characters can change while the dialog is open: the change sets all of its
-    /// text, so the preview goes on with the inserted characters and OK keeps it on all of them.
-    #[test]
-    fn warichu_preview_goes_on_when_a_selected_objects_characters_change() {
-        let (mut app, id) = app();
-        app.run("prefs.set", json!({"key": "warichuPreview", "value": true})).unwrap();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "warichuLines", json!(4));
-        driver::pump(&mut app);
-        app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "x"})).unwrap();
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [4], "the preview goes on");
-        driver::ok(&mut app);
-        assert!(!driver::is_open(&app), "OK is not refused");
-        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "xabcd");
-        assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [4]);
-    }
-
-    /// Opening Warichu Settings again while it is open keeps the Preview box of the dialog it replaces.
-    #[test]
-    fn warichu_preview_box_is_kept_when_the_dialog_is_opened_again() {
-        let (mut app, id) = app();
-        let before = settings(&app, id);
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "preview", json!(true));
-        driver::set(&mut app, "warichuLines", json!(3));
-        driver::pump(&mut app);
-        assert_eq!(settings(&app, id)[0].1, 3);
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(app.session.prefs.warichu_preview);
-        assert!(driver::previewing(&app));
-        assert_eq!(settings(&app, id), before, "the replaced dialog's preview goes back");
-    }
-
-    /// The Preview box is written back to the preference when the dialog closes, by OK or Cancel, and
-    /// the next dialog opens with it.
-    #[test]
-    fn warichu_preview_box_is_remembered() {
-        let (mut app, _) = app();
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        driver::set(&mut app, "preview", json!(true));
-        driver::pump(&mut app);
-        assert!(!app.session.prefs.warichu_preview, "written when the dialog closes");
-        driver::ok(&mut app);
-        assert!(app.session.prefs.warichu_preview);
-        assert!(app.take_prefs_changed(), "the host is asked to save the preferences");
-
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(driver::previewing(&app));
-        driver::set(&mut app, "preview", json!(false));
-        driver::cancel(&mut app);
-        assert!(!app.session.prefs.warichu_preview);
-        app.run("ui.warichuSettings", json!({})).unwrap();
-        assert!(!driver::previewing(&app));
     }
 }

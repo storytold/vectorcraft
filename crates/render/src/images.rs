@@ -9,11 +9,13 @@
 //!
 //! The store holds at most [`ImageStore::budget`] bytes, dropping the least recently used entries
 //! beyond that, except ones still held elsewhere (a render context drawing them): dropping those
-//! would free nothing and decode them again on the next request.
+//! would free nothing and decode them again on the next request. [`forget_closed_images`] drops the
+//! images of closed documents within the budget too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+use craft_image_codecs::PngRestarts;
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::Inks;
 use vello_cpu::Pixmap;
@@ -60,6 +62,15 @@ pub fn installed_memory() -> Option<u64> {
     physical_memory()
 }
 
+/// Lets one image take more memory on a computer with more of it ([`vectorcraft_doc::follow_memory`]
+/// with [`installed_memory`]), and lets a file of any size be read while there is free memory for it
+/// ([`vectorcraft_doc::source::follow_free_memory`]). The desktop app and the command line tool call it as
+/// they start.
+pub fn follow_installed_memory() {
+    vectorcraft_doc::follow_memory(installed_memory);
+    vectorcraft_doc::source::follow_free_memory(crate::free_memory::free_memory);
+}
+
 /// Installed memory in bytes (`MemTotal` in `/proc/meminfo`), or the memory limit of the process's
 /// cgroups where that is lower.
 #[cfg(target_os = "linux")]
@@ -82,7 +93,7 @@ pub fn physical_memory() -> Option<u64> {
 /// (`/..`) gives the limit of its mount point alone. `read` reads a file; a file that can't be read, or that holds
 /// `max`, sets no limit.
 #[cfg(any(target_os = "linux", test))]
-fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+pub(crate) fn cgroup_limit(cgroups: &str, mounts: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
     let mut lowest: Option<u64> = None;
     for line in cgroups.lines() {
         let mut fields = line.splitn(3, ':');
@@ -204,7 +215,7 @@ pub fn physical_memory() -> Option<u64> {
 pub(crate) struct ImageKey {
     /// The encoded image's content ([`ImageBlob::content_key`] and length).
     pub content: Arc<str>,
-    /// Recoloured by the colour adjustment with this hash (see `Renderer::adjusted_image`).
+    /// Recolored by the chain of color adjustments with this hash (see `Renderer::adjusted_image`).
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
@@ -227,6 +238,28 @@ pub(crate) struct ImageKey {
     pub tile: Option<(u16, u16)>,
     /// Drawn under the images of this hash on its pixel grid ([`stacked`]; 0 = none).
     pub stack: u64,
+    /// `mip` and `tile` count the pixels of the file, of an image whose other entries hold it at reduced
+    /// size ([`crate::paint::decode_tiles`]).
+    pub own_grid: bool,
+    /// The inks of a CMYK image rather than pixels ([`crate::ink::raw_key`]).
+    pub raw_inks: bool,
+}
+
+impl ImageKey {
+    /// A hash that names the key without keeping what it refers to alive.
+    /// An embedded conversion is identified by its CMS and profile, regardless of generation.
+    pub(crate) fn id(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        if let Some(source) = &self.source {
+            let key = Self { luts: (0, self.luts.1), source: None, ..self.clone() };
+            key.hash(&mut hasher);
+            source.registry_key().hash(&mut hasher);
+        } else {
+            self.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 /// A blob's content key and whether it holds CMYK inks, worked out once per blob allocation, and
@@ -242,6 +275,8 @@ struct Entry {
     pm: Arc<Pixmap>,
     /// [`ImageStore::tick`] of the last request.
     used: u64,
+    /// [`ImageKey::id`] of its key.
+    id: u64,
 }
 
 /// Decoded images within a byte budget (see the module docs).
@@ -262,11 +297,25 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// How many notes have been added to `undecodable` ([`undecodable_images_noted`]).
+    noted: u64,
     /// Whether the decoded pixels of a single colorized image, by their key, are black and white
     /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
     /// renderer, the canvas's quick fill too, which only draws kept pixels.
     bilevel: HashMap<ImageKey, bool>,
+    /// The windows of tiles read from files that frames hold ([`Self::note_window`]).
+    windows: Vec<Weak<Pixmap>>,
+    /// The places from which PNG files can be read without the rows above them, by the file's buffer, the
+    /// one used last at the end ([`Self::restarts`]). They come on top of the budget and take at most a
+    /// [`RESTARTS_SHARE`]th of it.
+    restarts: Vec<(Weak<Vec<u8>>, PngRestarts)>,
 }
+
+/// The most bytes of places kept of one PNG file: about 80 of them in an RGB image 10,000 pixels wide.
+pub(crate) const FILE_RESTARTS: usize = 8 << 20;
+
+/// What part of the budget the places of all files take at most.
+const RESTARTS_SHARE: usize = 16;
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4
@@ -282,8 +331,60 @@ impl ImageStore {
             added: 0,
             ids: HashMap::new(),
             undecodable: HashMap::new(),
+            noted: 0,
             bilevel: HashMap::new(),
+            windows: Vec::new(),
+            restarts: Vec::new(),
         }
+    }
+
+    /// The places known in the PNG `file` from which it can be read without the rows above them.
+    pub(crate) fn restarts(&self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        self.restarts
+            .iter()
+            .find(|(of, _)| of.as_ptr() == Arc::as_ptr(file))
+            .map_or_else(|| PngRestarts::new(FILE_RESTARTS), |(_, known)| known.clone())
+    }
+
+    /// [`Self::restarts`] for a read of `file`, which is now the file read last.
+    pub(crate) fn use_restarts(&mut self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        if let Some(at) = self.restarts.iter().position(|(of, _)| of.as_ptr() == Arc::as_ptr(file)) {
+            let known = self.restarts.remove(at);
+            self.restarts.push(known);
+        }
+        self.restarts(file)
+    }
+
+    /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
+    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. When the places of `file` would
+    /// be over it alone, `made` isn't kept.
+    pub(crate) fn keep_restarts(&mut self, file: &Arc<Vec<u8>>, made: PngRestarts) {
+        let before = self.restarts(file);
+        let mut known = before.clone();
+        known.merge(made);
+        if known.bytes() > self.budget / RESTARTS_SHARE {
+            known = before;
+        }
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
+        if known.bytes() > 0 {
+            self.restarts.push((Arc::downgrade(file), known));
+        }
+        self.drop_restarts();
+    }
+
+    /// Drop the places of `file`, as another thread's reads can.
+    #[cfg(test)]
+    pub(crate) fn forget_restarts(&mut self, file: &Arc<Vec<u8>>) {
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
+    }
+
+    /// Drop the places of files that are gone, and then those of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
+    fn drop_restarts(&mut self) {
+        self.restarts.retain(|(of, _)| of.strong_count() > 0);
+        let mut left = self.budget / RESTARTS_SHARE;
+        let kept =
+            self.restarts.iter().rev().take_while(|(_, places)| left.checked_sub(places.bytes()).inspect(|rest| left = *rest).is_some()).count();
+        self.restarts.drain(..self.restarts.len() - kept);
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -304,6 +405,7 @@ impl ImageStore {
         }
         if !self.undecodable.contains_key(&content) {
             self.added += 1;
+            self.noted += 1;
             self.undecodable.insert(content, false);
         }
     }
@@ -331,13 +433,22 @@ impl ImageStore {
         self.tick += 1;
         let e = self.entries.get_mut(key)?;
         e.used = self.tick;
+        note_taken(key, &e.pm);
         Some(e.pm.clone())
     }
 
     /// The pixels of `key` without marking them used: a shrunk copy is drawn instead, so the full
     /// image may be dropped first.
     pub(crate) fn peek(&self, key: &ImageKey) -> Option<Arc<Pixmap>> {
-        self.entries.get(key).map(|e| e.pm.clone())
+        self.entries.get(key).map(|e| {
+            note_taken(key, &e.pm);
+            e.pm.clone()
+        })
+    }
+
+    /// Reports whether the store holds the pixels of `key` without marking them used.
+    pub(crate) fn contains(&self, key: &ImageKey) -> bool {
+        self.entries.contains_key(key)
     }
 
     /// Drop `key`'s pixels, as the budget drops the least recently used.
@@ -355,11 +466,14 @@ impl ImageStore {
         let tick = self.tick;
         if let Some(e) = self.entries.get_mut(&key) {
             e.used = tick;
+            note_taken(&key, &e.pm);
             return e.pm.clone();
         }
+        note_taken(&key, &pm);
         self.bytes += pixmap_bytes(&pm);
         self.added += 1;
-        self.entries.insert(key, Entry { pm: pm.clone(), used: tick });
+        let id = key.id();
+        self.entries.insert(key, Entry { pm: pm.clone(), used: tick, id });
         self.evict();
         pm
     }
@@ -394,15 +508,86 @@ impl ImageStore {
         }
     }
 
-    /// Bytes of the entries someone besides the store holds (images being painted): eviction can't
-    /// free them.
-    pub(crate) fn pinned_bytes(&self) -> usize {
-        self.entries.values().filter(|e| Arc::strong_count(&e.pm) > 1).map(|e| pixmap_bytes(&e.pm)).sum()
+    /// Drop the pixels of images whose files nothing holds any more besides `closed`, however much of the budget is
+    /// free → whether some of them stay because a draw still holds them.
+    fn forget_closed(&mut self, closed: &[Arc<Vec<u8>>]) -> bool {
+        let closed: HashSet<*const Vec<u8>> = closed.iter().map(Arc::as_ptr).collect();
+        self.ids.retain(|_, (file, _)| file.strong_count() > 0);
+        let shown: HashSet<&str> = self.ids.values().filter(|(file, _)| !closed.contains(&file.as_ptr())).map(|(_, id)| &*id.content).collect();
+        let (mut freed, mut held) = (0, false);
+        self.entries.retain(|key, e| {
+            if shown.contains(&*key.content) {
+                return true;
+            }
+            if Arc::strong_count(&e.pm) > 1 {
+                held = true;
+                return true;
+            }
+            freed += pixmap_bytes(&e.pm);
+            false
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        held
     }
 
+    /// Bytes of the entries someone besides the store holds (images being painted) and of the windows
+    /// of tiles that frames hold: eviction can't free them.
+    pub(crate) fn pinned_bytes(&self) -> usize {
+        #[cfg(test)]
+        PINNED_SCANS.set(PINNED_SCANS.get() + 1);
+        let entries: usize = self.entries.values().filter(|e| Arc::strong_count(&e.pm) > 1).map(|e| pixmap_bytes(&e.pm)).sum();
+        entries + self.windows.iter().filter_map(Weak::upgrade).map(|pm| pixmap_bytes(&pm)).sum::<usize>()
+    }
+
+    /// Count `pm`, a window put together from the tiles of an image, among the [`Self::pinned_bytes`]
+    /// while a frame holds it.
+    pub(crate) fn note_window(&mut self, pm: &Arc<Pixmap>) {
+        self.windows.retain(|held| held.strong_count() > 0);
+        let window = Arc::downgrade(pm);
+        RASTERS.with_borrow_mut(|rasters| {
+            if let Some(raster) = rasters.last_mut() {
+                raster.windows.retain(|held| held.strong_count() > 0);
+                raster.windows.push(window.clone());
+            }
+        });
+        self.windows.push(window);
+    }
+
+    /// Note in each raster being drawn on this thread ([`RasterRoom`]) that there was no room for an
+    /// image in it while `pinned` bytes ([`Self::pinned_bytes`]) were held. `room` gives the room
+    /// beside a number of pinned bytes.
+    pub(crate) fn note_refused(&self, pinned: u64, room: impl Fn(u64) -> u64) {
+        RASTERS.with_borrow_mut(|rasters| {
+            if rasters.is_empty() {
+                return;
+            }
+            // The bytes each raster took itself.
+            let mut taken = vec![0; rasters.len()];
+            for (key, e) in self.entries.iter().filter(|(_, e)| Arc::strong_count(&e.pm) > 1) {
+                if let Some(raster) = rasters.iter().rposition(|r| r.taken.contains(key)) {
+                    taken[raster] += pixmap_bytes(&e.pm) as u64;
+                }
+            }
+            // A raster also lets go of the images that the rasters drawn inside it took.
+            let mut own = 0;
+            for (raster, bytes) in rasters.iter_mut().zip(taken).rev() {
+                own += bytes + raster.windows.iter().filter_map(Weak::upgrade).map(|pm| pixmap_bytes(&pm) as u64).sum::<u64>();
+                let room = room(pinned.saturating_sub(own));
+                raster.room = Some(raster.room.map_or(room, |least| least.min(room)));
+            }
+        });
+    }
+
+    /// Whether the store holds pixels whose key has one of `ids` ([`ImageKey::id`]), in order.
+    pub(crate) fn holds_any(&self, ids: &[u64]) -> bool {
+        !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
+    }
+
+    /// Set the byte budget, and drop images and places in files ([`Self::restarts`]) that are over it.
     pub(crate) fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
         self.evict();
+        self.drop_restarts();
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -431,6 +616,89 @@ impl ImageStore {
     }
 }
 
+/// What a raster being drawn took from the store, and the room it was refused.
+#[derive(Default)]
+struct RasterImages {
+    /// The images it took that nothing else held: its render context holds them until it is done.
+    taken: HashSet<ImageKey>,
+    /// Tracks the tile windows made by this raster.
+    windows: Vec<Weak<Pixmap>>,
+    /// The least room, in bytes, there was beside the images other draws hold when an image in it
+    /// was refused.
+    room: Option<u64>,
+    /// The fewest bytes a decode refused for lack of free memory needs.
+    memory_needed: Option<u64>,
+}
+
+thread_local! {
+    /// The rasters being drawn on this thread ([`RasterRoom`]), the outermost first.
+    static RASTERS: std::cell::RefCell<Vec<RasterImages>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has added up the bytes of the store's pinned entries.
+    pub(crate) static PINNED_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Note that the innermost raster being drawn on this thread takes `pm`, the pixels of `key`,
+/// unless something else holds them already.
+fn note_taken(key: &ImageKey, pm: &Arc<Pixmap>) {
+    RASTERS.with_borrow_mut(|rasters| {
+        if let Some(raster) = rasters.last_mut()
+            && Arc::strong_count(pm) == 1
+            && !raster.taken.contains(key)
+        {
+            raster.taken.insert(key.clone());
+        }
+    });
+}
+
+/// Finds the room a raster kept in a cache had for the images it left out. It covers the draw of the
+/// raster until its render context is dropped. The store is read only when an image is refused.
+#[must_use]
+pub(crate) struct RasterRoom(());
+
+impl RasterRoom {
+    pub(crate) fn start() -> Self {
+        RASTERS.with_borrow_mut(|rasters| rasters.push(RasterImages::default()));
+        Self(())
+    }
+
+    /// The least room there was for an image refused in the raster, `None` when none was. The
+    /// raster's own images don't count as taking room: it lets go of them when it is done.
+    pub(crate) fn least(&self) -> Option<u64> {
+        RASTERS.with_borrow(|rasters| rasters.last().and_then(|r| r.room))
+    }
+
+    /// Record the bytes a refused decode needs in each active raster.
+    pub(crate) fn note_memory_refused(bytes: u64) {
+        RASTERS.with_borrow_mut(|rasters| {
+            for raster in rasters {
+                raster.memory_needed = Some(raster.memory_needed.map_or(bytes, |least| least.min(bytes)));
+            }
+        });
+    }
+
+    /// The fewest bytes a decode refused for lack of free memory needs.
+    pub(crate) fn memory_needed(&self) -> Option<u64> {
+        RASTERS.with_borrow(|rasters| rasters.last().and_then(|r| r.memory_needed))
+    }
+}
+
+impl Drop for RasterRoom {
+    fn drop(&mut self) {
+        RASTERS.with_borrow_mut(|rasters| {
+            rasters.pop();
+        });
+    }
+}
+
+/// Whether a raster that [`RasterRoom`] covers is being drawn on this thread.
+pub(crate) fn drawing_raster() -> bool {
+    RASTERS.with_borrow(|rasters| !rasters.is_empty())
+}
+
 static STORE: LazyLock<Mutex<ImageStore>> = LazyLock::new(|| Mutex::new(ImageStore::new(default_budget())));
 
 /// The process's image store (still usable after a panic elsewhere while it was locked: every
@@ -439,7 +707,9 @@ pub(crate) fn store() -> MutexGuard<'static, ImageStore> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]).
+/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]). On top of it,
+/// a sixteenth of it is kept of what lets the tiles of large PNG files be read again without their upper
+/// rows.
 pub fn set_image_cache_budget(bytes: usize) {
     store().set_budget(bytes);
 }
@@ -449,23 +719,35 @@ pub fn image_cache_bytes() -> usize {
     store().bytes()
 }
 
+/// Drops decoded pixels for files that nothing holds and for the files in `closed` ([`ImageBlob::bytes`]) that closed
+/// documents keep. Another live copy of a file keeps the pixels once the store knows about it, for example after a draw
+/// or a call to [`image_cached`]. Dropped pixels are decoded again when drawn. Returns whether a draw still holds pixels
+/// that a later call can drop.
+pub fn forget_closed_images(closed: &[Arc<Vec<u8>>]) -> bool {
+    store().forget_closed(closed)
+}
+
 /// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
 /// them), in the store as a renderer keeps the pixels it decodes, so the first render that draws
 /// `blob` uses them instead of decoding it. Returns whether `img` was kept or the store already held
 /// `blob`'s pixels. It returns false, without looking at the store, for a CMYK image and for pixels
 /// a renderer would refuse to decode: more than the decode allowance as RGBA, or more than fits
-/// beside the pixels being drawn now. The store then drops the least recently used entries beyond
-/// its budget, as it does whenever a renderer adds pixels, and returns false when that leaves `img`
-/// out: pixels larger than the budget are never kept.
+/// beside the pixels being drawn now. It also returns false for pixels the store doesn't hold when
+/// `img` and its copy as premultiplied RGBA don't both fit there. The store then drops the least
+/// recently used entries beyond its budget, as it does whenever a renderer adds pixels, and returns
+/// false when that leaves `img` out: pixels larger than the budget are never kept.
 pub fn keep_decoded_image(blob: &ImageBlob, img: image::DynamicImage) -> bool {
     let (key, lut, _) = crate::blobs::blob_key(blob);
-    if lut.is_some() || !crate::paint::within_allowance(img.width(), img.height()) {
+    if lut.is_some() || crate::paint::within_allowance(img.width(), img.height(), 1).is_err() {
         return false;
     }
     let kept = store().get(&key);
     let size = match kept {
         Some(pm) => (pm.width(), pm.height()),
         None => {
+            if !crate::paint::pixmap_fits(&img) {
+                return false;
+            }
             let Some(pm) = crate::paint::decoded_pixmap(img) else { return false };
             let size = (pm.width(), pm.height());
             if !store().keep(key, Arc::new(pm)) {
@@ -483,6 +765,36 @@ pub fn image_cached(blob: &ImageBlob) -> bool {
     // The key first: working it out takes the store's lock too.
     let (key, _, _) = crate::blobs::blob_key(blob);
     store().peek(&key).is_some()
+}
+
+/// Whether a renderer can decode `blob`, as far as the process has found out by decoding it: `None`
+/// when it hasn't tried, or had no room for the pixels when it did. Nothing is decoded.
+pub fn image_known_decodable(blob: &ImageBlob) -> Option<bool> {
+    let id = blob_id(blob);
+    if id.size.is_some() || image_cached(blob) {
+        return Some(true);
+    }
+    store().is_undecodable(&id.content).then_some(false)
+}
+
+/// How many times the process has found that an image can't be decoded: it changes whenever
+/// [`image_known_decodable`] starts to answer false for an image.
+pub fn undecodable_images_noted() -> u64 {
+    store().noted
+}
+
+/// Returns false only when the store knows `blob` can't be decoded. A decode is attempted only when
+/// [`image_known_decodable`] can't tell, and the store keeps any decoded pixels. A temporary shortage
+/// of room for the pixels leaves the result unknown and returns true. A failure is not counted in
+/// [`decode_failures`](crate::decode_failures), as nothing was drawn.
+pub fn image_decodable(blob: &ImageBlob) -> bool {
+    if let Some(decodes) = image_known_decodable(blob) {
+        return decodes;
+    }
+    let failures = crate::paint::DecodeMark::now();
+    let _ = crate::blobs::blob_pixmap(blob, false);
+    failures.restore();
+    image_known_decodable(blob) != Some(false)
 }
 
 /// `blob`'s content key and kind, hashed and sniffed once per blob allocation.
@@ -599,12 +911,12 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     (data.len() == w * h as usize).then(|| Pixmap::from_parts(data, w as u16, h as u16))
 }
 
-/// `src` copied into `dst` with its top left at (`x`, `y`), as far as `dst` reaches.
-pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
+/// `src` from its pixel (`left`, `top`) copied into `dst` at (`x`, `y`), as far as `dst` reaches.
+pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, (left, top): (usize, usize), (x, y): (usize, usize)) {
     let (dw, sw) = (usize::from(dst.width()), usize::from(src.width()));
     let dst_rows = dst.data_mut().chunks_exact_mut(dw).skip(y);
-    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw)) {
-        let row = to.get_mut(x..).unwrap_or_default();
+    for (to, from) in dst_rows.zip(src.data().chunks_exact(sw).skip(top)) {
+        let (row, from) = (to.get_mut(x..).unwrap_or_default(), from.get(left..).unwrap_or_default());
         let n = row.len().min(from.len());
         if let (Some(to), Some(from)) = (row.get_mut(..n), from.get(..n)) {
             to.copy_from_slice(from);
@@ -616,6 +928,8 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
 thread_local! {
     /// Pixels allocated when assembling a complete retained tile window on this thread.
     pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pixels allocated for the parts of images drawn from tiles on this thread.
+    pub(crate) static WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -706,7 +1020,7 @@ pub(crate) struct Tint {
 }
 
 impl Tint {
-    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    /// Coverage-only marker in classification keys, independent of the image's displayed color.
     pub(crate) const OPAQUE: Self =
         Self { rgb: [0; 3], conversion: None, direct: false, plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
 
@@ -763,7 +1077,18 @@ fn coverage(px: PremulRgba8) -> f32 {
 /// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
 /// a partly transparent white pixel paints paper, even though its darkness is zero.
 pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
-    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
+    pm.data().iter().all(|px| bilevel_pixel(*px) && (!opaque || px.a == 0 || px.a == 255))
+}
+
+/// A stencil made opaque by Flatten Transparency originally had no source alpha. Keep hard
+/// sampling only while these samples are still fully opaque and binary.
+pub(crate) fn opaque_stencil_bilevel(pm: &Pixmap) -> bool {
+    pm.data().iter().all(|px| px.a == 255 && bilevel_pixel(*px))
+}
+
+/// Whether colorizing covers all of pixel `px` or none of it ([`coverage`]).
+pub(crate) fn bilevel_pixel(px: PremulRgba8) -> bool {
+    !(0.5..=254.5).contains(&coverage(px))
 }
 
 #[cfg(test)]
@@ -808,43 +1133,82 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
     if w == 0 || h == 0 || x0.checked_add(w)? > u32::from(first.width()) || y0.checked_add(h)? > u32::from(first.height()) {
         return None;
     }
-    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let (x0, y0, row_len) = (x0 as usize, y0 as usize, w as usize);
     let stride = usize::from(first.width());
-    let (mut ow, mut oh) = (w, h);
-    for _ in 0..level {
-        (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
+    let mut sums = StackSums::new(tints, level, (w, h));
+    for y in 0..h as usize {
+        sums.add_row(|at| images.get(at).and_then(|im| im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + row_len)).unwrap_or_default());
     }
-    let side = 1usize << level.min(16);
-    let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
-    let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
-    let mut open = vec![1.0f64; w];
-    // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
-    // One source row and one output row per image, plus an opaque image's fixed tint table.
-    let mut sums = vec![[0.0f64; 10]; ow * images.len()];
-    #[cfg(test)]
-    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
-    for oy in 0..oh {
-        sums.fill([0.0; 10]);
-        for y in oy * side..((oy + 1) * side).min(h) {
-            open.fill(1.0);
-            for (((im, tint), table), row_sums) in images.iter().zip(tints).zip(&tables).zip(sums.chunks_mut(ow.max(1))).rev() {
-                let row = im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + w).unwrap_or_default();
-                for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
-                    let rgba = tint.rgba(*px, table.as_deref());
-                    let alpha = rgba[3] / 255.0;
-                    if let Some(s) = row_sums.get_mut(x >> level) {
-                        for (i, v) in rgba.into_iter().enumerate() {
-                            s[i] += v * *t;
-                            s[4 + i] += v;
-                        }
-                        s[8] += *t;
-                        s[9] += 1.0;
+    sums.finish()
+}
+
+/// The pixels of a stack's images at a mip level ([`stacked`]) while the rows of a rectangle of
+/// theirs are given from the top ([`Self::add_row`]).
+pub(crate) struct StackSums<'a> {
+    tints: &'a [Tint],
+    tables: Vec<Option<Box<[[f32; 3]; 256]>>>,
+    level: u8,
+    /// The rectangle's height, and the rows given.
+    rows: (u32, u32),
+    /// The size of the result.
+    size: (usize, usize),
+    /// How much of each pixel of a row the images above leave uncovered.
+    open: Vec<f64>,
+    /// Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
+    /// One output row per image.
+    sums: Vec<[f64; 10]>,
+    out: Vec<Vec<PremulRgba8>>,
+}
+
+impl<'a> StackSums<'a> {
+    /// For a rectangle of `w` × `h` pixels of one image for each of `tints`, bottom first.
+    pub(crate) fn new(tints: &'a [Tint], level: u8, (w, h): (u32, u32)) -> Self {
+        let side = 1u32 << level.min(16);
+        let size = (w.div_ceil(side) as usize, h.div_ceil(side) as usize);
+        let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
+        let (open, sums) = (vec![1.0f64; w as usize], vec![[0.0f64; 10]; size.0 * tints.len()]);
+        #[cfg(test)]
+        STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
+        let out = tints.iter().map(|_| Vec::with_capacity(size.0 * size.1)).collect();
+        Self { tints, tables, level, rows: (h, 0), size, open, sums, out }
+    }
+
+    /// The bytes that [`Self::new`] takes for `images` images, the result included.
+    pub(crate) fn bytes(images: u64, level: u8, (w, h): (u32, u32)) -> u64 {
+        let side = 1u32 << level.min(16);
+        let (across, down) = (u64::from(w.div_ceil(side)), u64::from(h.div_ceil(side)));
+        let per_image = across * down * 4 + across * std::mem::size_of::<[f64; 10]>() as u64 + std::mem::size_of::<[[f32; 3]; 256]>() as u64;
+        images.saturating_mul(per_image).saturating_add(u64::from(w) * 8)
+    }
+
+    /// Add the rectangle's next row: `row` gives that of each image, by its place in the stack.
+    pub(crate) fn add_row<'p>(&mut self, row: impl Fn(usize) -> &'p [PremulRgba8]) {
+        self.open.fill(1.0);
+        let across = self.size.0.max(1);
+        for (at, ((tint, table), row_sums)) in self.tints.iter().zip(&self.tables).zip(self.sums.chunks_mut(across)).enumerate().rev() {
+            for (x, (px, t)) in row(at).iter().zip(self.open.iter_mut()).enumerate() {
+                let rgba = tint.rgba(*px, table.as_deref());
+                let alpha = rgba[3] / 255.0;
+                if let Some(s) = row_sums.get_mut(x >> self.level) {
+                    for (i, v) in rgba.into_iter().enumerate() {
+                        s[i] += v * *t;
+                        s[4 + i] += v;
                     }
-                    *t *= 1.0 - alpha;
+                    s[8] += *t;
+                    s[9] += 1.0;
                 }
+                *t *= 1.0 - alpha;
             }
         }
-        for (pixels, row_sums) in out.iter_mut().zip(sums.chunks(ow.max(1))) {
+        self.rows.1 += 1;
+        if self.rows.1 == self.rows.0 || self.rows.1.is_multiple_of(1 << self.level.min(16)) {
+            self.end_row();
+        }
+    }
+
+    /// Finish a row of the result.
+    fn end_row(&mut self) {
+        for (pixels, row_sums) in self.out.iter_mut().zip(self.sums.chunks(self.size.0.max(1))) {
             pixels.extend(row_sums.iter().map(|s| {
                 let channel = |i: usize| {
                     let v = if s[8] > 1e-9 { s[i] / s[8] } else { s[4 + i] / s[9].max(1.0) };
@@ -853,9 +1217,17 @@ pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, 
                 PremulRgba8 { r: channel(0), g: channel(1), b: channel(2), a: channel(3) }
             }));
         }
+        self.sums.fill([0.0; 10]);
     }
-    let (ow, oh) = (u16::try_from(ow).ok()?, u16::try_from(oh).ok()?);
-    Some(out.into_iter().map(|data| Pixmap::from_parts(data, ow, oh)).collect())
+
+    /// The pixels of each image, bottom first, once every row was given.
+    pub(crate) fn finish(self) -> Option<Vec<Pixmap>> {
+        if self.rows.0 != self.rows.1 {
+            return None;
+        }
+        let (w, h) = (u16::try_from(self.size.0).ok()?, u16::try_from(self.size.1).ok()?);
+        Some(self.out.into_iter().map(|data| Pixmap::from_parts(data, w, h)).collect())
+    }
 }
 
 /// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its
@@ -874,7 +1246,7 @@ pub(crate) fn magnified(m: craft_geom::Affine) -> bool {
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
 /// of the halved image still covers at most one device pixel each way, at most down to one pixel.
-pub(crate) fn mip_level(m: craft_geom::Affine, w: u16, h: u16) -> u8 {
+pub(crate) fn mip_level(m: craft_geom::Affine, w: u32, h: u32) -> u8 {
     let [a, b, c, d, _, _] = m.as_coeffs();
     // The largest stretch of the linear part (its greater singular value).
     let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
@@ -883,7 +1255,7 @@ pub(crate) fn mip_level(m: craft_geom::Affine, w: u16, h: u16) -> u8 {
         return 0;
     }
     // Halvings until the longer side is one pixel: ⌈log₂ side⌉.
-    let most = (u32::BITS - (u32::from(w.max(h).max(1)) - 1).leading_zeros()) as u8;
+    let most = (u32::BITS - (w.max(h).max(1) - 1).leading_zeros()) as u8;
     ((-s.log2()).floor().clamp(0.0, 15.0) as u8).min(most)
 }
 
@@ -904,6 +1276,8 @@ mod tests {
             mip: 0,
             tile: None,
             stack: 0,
+            own_grid: false,
+            raw_inks: false,
         }
     }
 
@@ -923,6 +1297,77 @@ mod tests {
         s.set_budget(400);
         assert!(s.peek(&key("b")).is_none() && s.peek(&key("c")).is_some(), "now b goes first");
         assert_eq!(s.bytes(), 400);
+    }
+
+    /// The pixels of files that nothing holds, or that only closed documents hold, go although there is room for them.
+    /// Another copy of a file keeps its pixels, and pixels that a draw holds go once it is done.
+    #[test]
+    fn images_of_closed_documents_are_dropped_within_the_budget() {
+        let mut s = ImageStore::new(1 << 20);
+        let mut kept = |content: &str| {
+            let file = Arc::new(content.as_bytes().to_vec());
+            s.remember_id(&file, BlobId { content: content.into(), cmyk: false, size: None });
+            drop(s.insert(key(content), Arc::new(Pixmap::new(10, 10))));
+            file
+        };
+        let (open, closed, twice) = (kept("open"), kept("closed"), kept("twice"));
+        drop(kept("gone"));
+        let _other_copy = kept("twice");
+        let drawn = s.get(&key("closed")).unwrap();
+        let half = ImageKey { mip: 1, ..key("closed") };
+        drop(s.insert(half.clone(), Arc::new(Pixmap::new(5, 5))));
+
+        let files = [closed, twice];
+        assert!(s.forget_closed(&files), "a draw holds an image of a closed document");
+        assert!(s.peek(&key("gone")).is_none() && s.peek(&half).is_none());
+        assert!(s.peek(&key("closed")).is_some());
+        assert_eq!(s.bytes(), 1200);
+
+        drop(drawn);
+        assert!(!s.forget_closed(&files));
+        assert!(s.peek(&key("closed")).is_none());
+        assert!(s.peek(&key("open")).is_some() && s.peek(&key("twice")).is_some());
+        assert_eq!(s.bytes(), 800);
+        drop(open);
+    }
+
+    /// An image that [`image_decodable`] has no room to decode is taken to decode, and is neither
+    /// counted nor named as one that a draw left out.
+    #[test]
+    fn asking_whether_an_image_decodes_names_no_failure() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(7, 5, image::Rgba([64, 9, 177, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let before = crate::decode_failures();
+        assert!(crate::with_decode_room(0, || image_decodable(&blob)));
+        assert!(!crate::DecodeFailures::since(before).any());
+        crate::paint::add_decode_failures(1);
+        let failed = crate::DecodeFailures::since(before);
+        assert!(failed.any() && !failed.no_room_for(&blob));
+    }
+
+    /// An image refused in a raster drawn inside another: each raster notes the room beside the
+    /// images that it doesn't hold itself, so that neither is made again for letting go of its own.
+    #[test]
+    fn a_raster_does_not_count_its_own_images_as_taking_room() {
+        // 10×10 pixmaps: 400 bytes each.
+        let pixels = || Arc::new(Pixmap::new(10, 10));
+        let mut s = ImageStore::new(usize::MAX);
+        let elsewhere = s.insert(key("elsewhere"), pixels());
+        let outer = RasterRoom::start();
+        let in_outer = [s.insert(key("a"), pixels()), s.get(&key("elsewhere")).unwrap()];
+        let inner = RasterRoom::start();
+        let in_inner = [s.insert(key("b"), pixels()), s.peek(&key("a")).unwrap()];
+        assert_eq!(inner.least(), None, "nothing was refused yet");
+        assert_eq!(s.pinned_bytes(), 1200);
+        s.note_refused(1200, |pinned| 2000 - pinned);
+        assert_eq!(inner.least(), Some(1200), "beside a and elsewhere");
+        drop((inner, in_inner));
+        assert_eq!(outer.least(), Some(1600), "beside elsewhere");
+        drop((outer, in_outer, elsewhere));
+        assert_eq!(s.pinned_bytes(), 0);
     }
 
     /// Pixels kept for a first frame are dropped at once when the budget has no room for them,
@@ -1131,6 +1576,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The room for an image counts the windows of tiles that a frame holds, until it lets go of them.
+    #[test]
+    fn a_window_of_tiles_counts_while_a_frame_holds_it() {
+        let mut store = ImageStore::new(1 << 20);
+        let window = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&window);
+        assert_eq!(store.pinned_bytes(), 400);
+        drop(window);
+        assert_eq!(store.pinned_bytes(), 0);
+    }
+
+    #[test]
+    fn a_raster_does_not_count_its_own_tile_windows_as_taking_room() {
+        let mut store = ImageStore::new(1 << 20);
+        let elsewhere = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&elsewhere);
+        let raster = RasterRoom::start();
+        let own = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&own);
+        let released = Arc::new(Pixmap::new(10, 10));
+        store.note_window(&released);
+        drop(released);
+
+        let room = |pinned| 2000 - pinned;
+        store.note_refused(store.pinned_bytes() as u64, room);
+        drop(own);
+        assert_eq!(raster.least(), Some(room(store.pinned_bytes() as u64)));
     }
 
     /// Clear white and translucent paper need different filtering even with identical darkness.

@@ -4,6 +4,8 @@ use std::f64::consts::{PI, TAU};
 
 use kurbo::{BezPath, Point, Vec2};
 
+use crate::repeater_path::{covering_steps, whole_steps};
+
 const MAX_GUIDE_POINTS: usize = 16_384;
 const MAX_SUNFLOWER_CANDIDATES: usize = 16 * MAX_GUIDE_POINTS;
 const STEPS_PER_TURN: usize = 64;
@@ -86,7 +88,7 @@ pub(crate) fn visit_concentric_guides<W: GuideWork>(
     }
     let span = extent.outer - extent.inner;
     let count = match spacing {
-        RingSpacing::Gap(gap) if gap.is_finite() && gap > 0.0 => ((span / gap).floor() as usize).saturating_add(1),
+        RingSpacing::Gap(gap) if gap.is_finite() && gap > 0.0 => (whole_steps(span / gap) as usize).saturating_add(1),
         RingSpacing::Count(count) => count,
         RingSpacing::Gap(_) => return Some(()),
     };
@@ -94,7 +96,8 @@ pub(crate) fn visit_concentric_guides<W: GuideWork>(
     let shift = shift.rem_euclid(TAU);
     for index in 0..count {
         let radius = match spacing {
-            RingSpacing::Gap(gap) => extent.inner + index as f64 * gap,
+            // The last ring can pass the outer radius only by rounding.
+            RingSpacing::Gap(gap) => (extent.inner + index as f64 * gap).min(extent.outer),
             RingSpacing::Count(_) if count > 1 && index == count - 1 => extent.outer,
             RingSpacing::Count(_) => extent.inner + span * (index as f64 / count.saturating_sub(1).max(1) as f64),
         };
@@ -226,7 +229,7 @@ pub struct PolygonalSpec {
 }
 
 /// Draw an open polygonal spiral, with optional quadratic sides and rounded joins.
-/// Returns `None` if the requested spiral exceeds the guide budget.
+/// Returns `None` if the requested spiral exceeds the guide budget or has a point that is not finite.
 pub fn polygonal_guide(extent: RadialExtent, spec: PolygonalSpec) -> Option<BezPath> {
     let mut work = MAX_GUIDE_POINTS;
     checked_polygonal_guide(extent, spec, &mut work)
@@ -282,7 +285,8 @@ pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec,
             path.quad_to(end, end.lerp(points[edge + 2], round));
         }
     }
-    Some(path)
+    // The control point of a bent side can overflow where both ends of the side are finite.
+    path.is_finite().then_some(path)
 }
 
 /// Draw equally spaced arms, curving through `twirl` radians as they move away from the center.
@@ -330,7 +334,7 @@ pub(crate) fn visit_swirling_guides<W: GuideWork>(
 }
 
 fn guide_steps(steps: f64, minimum: usize) -> Option<usize> {
-    let steps = steps.ceil();
+    let steps = covering_steps(steps);
     (steps < MAX_GUIDE_POINTS as f64).then(|| (steps as usize).max(minimum))
 }
 
@@ -471,6 +475,18 @@ mod tests {
     }
 
     #[test]
+    fn rounding_error_in_the_radius_keeps_the_rings_and_spiral_steps() {
+        for error in [-1e-11, 0.0, 1e-11] {
+            let extent = RadialExtent { outer: EXTENT.outer + error, ..EXTENT };
+            let rings = concentric_guides(extent, RingSpacing::Gap(20.0), 0.0).unwrap();
+            assert_eq!(rings.len(), 3, "off by {error}");
+            assert_eq!(spiral_guide(extent, SPIRAL, &[]).unwrap().elements().len(), 129, "off by {error}");
+            let polygon = PolygonalSpec { spiral: SPIRAL, sides: 4, bending: 0.0, spinning: 0.0, corner: 0.0 };
+            assert_eq!(polygonal_guide(extent, polygon).unwrap().elements().len(), 9, "off by {error}");
+        }
+    }
+
+    #[test]
     fn spirals_keep_wide_gap_angles_and_refuse_excess_complexity() {
         let span = EXTENT.outer - EXTENT.inner;
         let spiral = SpiralSpec { gap: span * 256.0, ..SPIRAL };
@@ -559,6 +575,15 @@ mod tests {
         assert!(forward[4].distance(Point::new(0.0, EXTENT.outer)) < 1e-9);
         let reversed = line_points(polygonal_guide(EXTENT, PolygonalSpec { spiral: SpiralSpec { reversed: true, ..spiral }, ..spec }).unwrap());
         assert!(reversed.iter().eq(forward.iter().rev()));
+    }
+
+    #[test]
+    fn a_polygonal_spiral_with_an_overflowing_bend_is_refused() {
+        // A side of the triangle is longer than the largest number, and its ends are not.
+        let extent = RadialExtent { inner: 1.6e308, outer: 1.7e308, ..EXTENT };
+        let spec = |bending| PolygonalSpec { spiral: SpiralSpec { gap: 1e307, ..SPIRAL }, sides: 3, bending, spinning: 0.0, corner: 0.0 };
+        assert!(polygonal_guide(extent, spec(0.0)).is_some_and(|path| path.is_finite() && path.elements().len() > 3));
+        assert_eq!(polygonal_guide(extent, spec(1.0)), None);
     }
 
     #[test]

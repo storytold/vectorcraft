@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_color::{Color, Paint, hsb_to_rgb};
+use vectorcraft_doc::{AppearanceItem, Node, NodeKind, StrokeLayer};
 
-use crate::Colorization;
+use crate::{Brush, BrushKind, Colorization};
 
 fn luminance(c: &Color) -> f32 {
     let [r, g, b] = c.to_rgb();
@@ -62,7 +62,7 @@ fn map_color(c: &Color, mode: Colorization, key: &Color) -> Color {
             if (c.to_rgb().iter().zip(art_key.to_rgb()).map(|(a, b)| (a - b).abs()).sum::<f32>()) < 0.02 {
                 return *key;
             }
-            Color::from_hsb((h + th - kh).rem_euclid(360.0), s, v)
+            Color::from_display_rgb(hsb_to_rgb([(h + th - kh).rem_euclid(360.0), s, v]))
         }
     }
 }
@@ -138,6 +138,39 @@ pub fn colorize(n: &mut Node, mode: Colorization, stroke: &Paint) {
         }
     }
     walk(n, mode, key, link);
+}
+
+/// The colors that a stroke gives the art of its brush. Equal ones have the same `Debug` text.
+#[derive(Clone, Debug)]
+pub struct TileColors {
+    mode: Colorization,
+    paint: Paint,
+    /// How many percentage points of brightness a copy can lose.
+    darker: f64,
+}
+
+impl TileColors {
+    /// The colors that `stroke`, with its own brush settings, gives the art of `brush`. `None` when the art
+    /// keeps its colors, apart from hue and saturation jitter.
+    pub fn of(brush: &Brush, stroke: &StrokeLayer) -> Option<Self> {
+        let brush = crate::with_stroke_settings(brush, stroke);
+        let darker = match &brush.kind {
+            BrushKind::Scatter(s) => s.brightness_jitter.max(0.0),
+            _ => 0.0,
+        };
+        let mode = if stroke.paint.color().is_some() { brush.kind.colorization() } else { Colorization::None };
+        let paint = if mode == Colorization::None { Paint::None } else { stroke.paint.clone() };
+        (mode != Colorization::None || darker > 0.0).then_some(Self { mode, paint, darker })
+    }
+
+    /// Recolors `tile` as [`colorize`] does. The copies of a Scatter brush with brightness jitter differ, and
+    /// this gives the darkest one the brush can make.
+    pub fn apply(&self, tile: &mut Node) {
+        colorize(tile, self.mode, &self.paint);
+        if self.darker > 0.0 {
+            recolor_solids(tile, &|c| brightened(c, -self.darker as f32));
+        }
+    }
 }
 
 /// Mixed into a stroke's seed for its hue jitter, so the amounts come from a sequence of their own

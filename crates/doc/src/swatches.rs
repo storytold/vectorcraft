@@ -7,26 +7,27 @@
 //! those links (and colours) wherever art and swatches hold them, copying only the nodes that
 //! change; [`Document::map_paints`] replaces whole paints of any kind in the same places.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint, Swatch, tint_percent};
+use vectorcraft_color::gradient::TintSource;
+use vectorcraft_color::swatch::{InkColor, REGISTRATION};
+use vectorcraft_color::{Color, Gradient, GradientStop, Paint, Swatch, tint_percent};
 
 use crate::{AppearanceItem, Document, Node, NodeId, NodeKind};
 
 #[cfg(any(test, feature = "swatch-scans"))]
 thread_local! {
-    /// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-    /// name on this thread.
+    /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+    /// [`Document::swatch_name_taken`] have compared by name on this thread.
     static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many swatches and color groups [`Document::swatch`] and [`Document::swatch_name_taken`] have compared by
-/// name on this thread, for other crates' tests that count how much work their lookups by name do (the
-/// `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches up to the one it finds, or all of
-/// them for a name the document does not hold.
+/// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
+/// [`Document::swatch_name_taken`] have compared by name on this thread, for other crates' tests that count how much
+/// work their lookups by name do (the `swatch-scans` feature, dev-dependencies only). A lookup compares the swatches
+/// up to the one it finds (the last one, for several names), or all of them for a name the document does not hold.
 #[cfg(any(test, feature = "swatch-scans"))]
 #[doc(hidden)]
 pub fn swatch_scans() -> usize {
@@ -51,29 +52,103 @@ impl Document {
         });
         found.or_else(|| (name == REGISTRATION).then(vectorcraft_color::swatch::registration))
     }
+    /// [`Document::swatch`] for each of `names`, found in one pass over the swatches that ends once
+    /// each has been found; it reads them all when the document holds no swatch of one of the names.
+    /// A name [`Document::swatch`] finds nothing for is left out.
+    pub fn swatches_named<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> HashMap<&str, &Swatch> {
+        let mut wanted: HashSet<&str> = names.into_iter().collect();
+        let mut found: HashMap<&str, &Swatch> = HashMap::new();
+        let mut swatches = self.swatches_iter();
+        while !wanted.is_empty()
+            && let Some(w) = swatches.next()
+        {
+            #[cfg(any(test, feature = "swatch-scans"))]
+            SWATCH_SCANS.with(|c| c.set(c.get() + 1));
+            // Only the first swatch of a name is found by it.
+            if wanted.remove(w.name.as_str()) {
+                found.insert(w.name.as_str(), w);
+            }
+        }
+        if wanted.contains(REGISTRATION) {
+            found.insert(REGISTRATION, vectorcraft_color::swatch::registration());
+        }
+        found
+    }
     pub fn swatch_mut(&mut self, name: &str) -> Option<&mut Swatch> {
         self.swatches_iter_mut().find(|s| s.name == name)
     }
     /// The colour of global (or spot) swatch `name`, which its tints scale ([`Document::linked_color`]
     /// of its own); `None` when `name` isn't a global solid colour of its own (a tint swatch isn't).
     pub fn global_color(&self, name: &str) -> Option<Color> {
-        let w = self.swatch(name).filter(|w| w.global)?;
+        self.own_color(self.swatch(name)?)
+    }
+    /// [`Document::global_color`] for `w`, a swatch of this document.
+    pub fn own_color(&self, w: &Swatch) -> Option<Color> {
+        if !w.global {
+            return None;
+        }
         match &w.paint {
             Paint::Solid { color, swatch: None, .. } => Some(self.linked_color(*color, w.spot)),
             _ => None,
         }
+    }
+    /// [`Document::own_ink`] of the swatch `name`; `None` where [`Document::global_color`] is.
+    pub fn ink_color(&self, name: &str) -> Option<InkColor> {
+        self.own_ink(self.swatch(name)?)
+    }
+    /// [`Document::own_color`] of `w`, a swatch of this document, with the RGB color its tints are mixed
+    /// from. Only an RGB source counts, for a spot swatch in a CMYK document that still has the
+    /// color the source was given with.
+    pub fn own_ink(&self, w: &Swatch) -> Option<InkColor> {
+        let color = self.own_color(w)?;
+        let source = self
+            .tint_sources
+            .get(&w.name)
+            .filter(|s| w.spot && self.color_mode == crate::ColorMode::Cmyk && s.shown == color && matches!(s.ink, Color::Rgb { .. }));
+        Some(InkColor { color, tints: source.map(|s| s.ink) })
+    }
+    /// Mix the tints of the spot swatch `name` from the RGB color `ink` for as long as the swatch keeps
+    /// the color it has now. Only a spot swatch with its own color and an RGB source qualifies: returns
+    /// false and changes nothing for any other.
+    pub fn set_tint_source(&mut self, name: &str, ink: Color) -> bool {
+        if !matches!(ink, Color::Rgb { .. }) {
+            return false;
+        }
+        let Some(shown) = self.swatch(name).filter(|w| w.spot).and_then(|w| self.own_color(w)) else { return false };
+        self.tint_sources.insert(name.to_string(), TintSource { shown, ink });
+        true
+    }
+    /// Give each stop of `g` the source of its swatch's tints ([`InkColor::stop_source`]), or none where
+    /// its color is not the swatch's at its tint. Returns whether a stop changed.
+    pub fn source_stops(&self, g: &mut Gradient) -> bool {
+        if self.tint_sources.is_empty() && g.stops.iter().all(|s| s.tints.is_none()) {
+            return false;
+        }
+        let mut changed = false;
+        for s in &mut g.stops {
+            let source = self.stop_source(s);
+            changed |= s.tints != source;
+            s.tints = source;
+        }
+        changed
+    }
+    /// The source of the tints of gradient stop `s` that [`Document::source_stops`] gives it.
+    pub fn stop_source(&self, s: &GradientStop) -> Option<TintSource> {
+        self.ink_color(s.swatch.as_deref()?)?.stop_source(s)
     }
     /// The colour art linked to a swatch of `color` shows and prints from: a Lab spot colour is
     /// its working-CMYK equivalent when the Spot Colors options use CMYK values
     /// ([`Document::spot_use_lab`] off); any other colour is itself.
     pub fn linked_color(&self, color: Color, spot: bool) -> Color {
         match color {
-            Color::Lab { .. } if spot && !self.spot_use_lab => {
-                let cms = vectorcraft_color::cms::active();
-                cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
-            }
+            Color::Lab { .. } if spot && !self.spot_use_lab => Self::cmyk_ink(color),
             _ => color,
         }
+    }
+    /// The working-CMYK equivalent of spot color `color`, which art shows when [`Document::spot_use_lab`] is off.
+    pub fn cmyk_ink(color: Color) -> Color {
+        let cms = vectorcraft_color::cms::active();
+        cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
     }
     /// The link a colour taken from swatch `name` gets: a global solid colour links to itself at
     /// 100 %, a tint swatch to its base at its tint; `None` for other swatches.
@@ -88,10 +163,15 @@ impl Document {
     /// Tint `tint` (0..1) of global swatch `name` as a solid paint linked to it.
     pub fn tint_paint(&self, name: &str, tint: f32) -> Option<Paint> {
         let tint = tint.clamp(0.0, 1.0);
-        Some(Paint::Solid { color: self.global_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
+        Some(Paint::Solid { color: self.ink_color(name)?.tinted(tint), swatch: Some(name.to_string()), tint })
     }
-    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing).
+    /// Index of the colour group holding swatch `name` (`None` when ungrouped or missing). Several
+    /// swatches can have one name in an opened file; the name stands for the first, as in
+    /// [`Document::swatch`], so it is ungrouped when one outside the groups has it.
     pub fn swatch_group_of(&self, name: &str) -> Option<usize> {
+        if self.swatches.iter().any(|s| s.name == name) {
+            return None;
+        }
         self.swatch_groups.iter().position(|g| g.swatches.iter().any(|s| s.name == name))
     }
     /// Is `name` used by a swatch or a colour group (they share one namespace)?
@@ -146,8 +226,8 @@ impl Document {
     /// Visit every color that can link to a swatch (solid paints and gradient stops of fills,
     /// strokes and text runs, and the gradient mesh points that do link to one) in the art (opacity masks included), symbol definitions, graph
     /// designs, pattern tiles and the tile that pattern editing's Cancel puts back, graphic styles,
-    /// character styles' fill and stroke and the swatches themselves (tint swatches, gradient
-    /// swatches' stops).
+    /// character styles' fill and stroke, those paragraph styles give their characters, and the
+    /// swatches themselves (tint swatches, gradient swatches' stops).
     /// `f(colour, link, tint)` may change them and returns true when it did
     /// ([`Paint::map_links`]). Only nodes holding a changed paint (and the paths to them) are
     /// copied. Returns the number of changed paints.
@@ -161,10 +241,19 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(w.paint.map_links(f));
         }
-        let mut g = relink(f);
-        for def in &mut self.char_styles {
+        n + self.map_style_paints(&mut relink(f))
+    }
+
+    /// Apply `f` to the fill and stroke of the character styles, and to those the paragraph styles
+    /// give their characters. Returns the number of changed paints.
+    fn map_style_paints(&mut self, f: &mut PaintFn) -> usize {
+        let mut n = 0;
+        // Paragraph styles without character attributes stay shared with other copies.
+        let held = self.para_styles.iter().any(|s| !s.char_attrs.is_empty());
+        let paras: &mut [crate::TextStyleDef] = if held { &mut self.para_styles } else { &mut [] };
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(paras.iter_mut().map(|s| &mut s.char_attrs)) {
             for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, &mut g));
+                n += usize::from(map_style_paint(attrs, key, f));
             }
         }
         n
@@ -173,8 +262,8 @@ impl Document {
     /// Visit every paint in the places [`Document::map_solid_paints`] visits (fills, strokes, text
     /// runs, image colorize paints, dynamic symbol instances' own paints and graphs' stored series and
     /// label paints in the art, opacity masks included, symbol definitions, graph designs, pattern tiles and the tile that pattern
-    /// editing's Cancel puts back; graphic styles; the swatches; character styles' fill and
-    /// stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
+    /// editing's Cancel puts back; graphic styles; the swatches; character and paragraph styles'
+    /// fill and stroke), whatever its kind, and the color of each gradient mesh point linked to a swatch as a
     /// solid paint. `f(paint)` gives the paint to put in its place (a mesh point takes a solid one
     /// only), or `None` to keep it. Only nodes holding a changed paint (and the paths to them) are copied. Returns the number
     /// of changed paints.
@@ -188,12 +277,36 @@ impl Document {
         for w in self.swatches_iter_mut() {
             n += usize::from(replace_paint(&mut w.paint, f));
         }
-        for def in &mut self.char_styles {
-            for key in ["fill", "stroke"] {
-                n += usize::from(map_style_paint(&mut def.attrs, key, f));
+        n + self.map_style_paints(f)
+    }
+
+    /// Limits how many swatches the paints that [`Document::map_paints`] visits link to, the art's
+    /// first: the first `max` linked keep their links, and a paint, gradient stop or gradient linked
+    /// to another keeps its color without the link. Links to Registration stay and don't count.
+    /// Returns the names still linked and the names of the links removed.
+    pub fn limit_linked_swatches(&mut self, max: usize) -> (HashSet<String>, HashSet<String>) {
+        let (mut kept, mut cut) = (HashSet::new(), HashSet::new());
+        let mut limit = |link: &mut Option<String>| {
+            let Some(name) = link.as_deref() else { return false };
+            if name == REGISTRATION || kept.contains(name) {
+                return false;
             }
-        }
-        n
+            if kept.len() < max {
+                kept.insert(name.to_string());
+                return false;
+            }
+            cut.extend(link.take());
+            true
+        };
+        self.map_paints(&mut |p| {
+            let mut p = p.clone();
+            let mut changed = p.map_links(&mut |_, link, _| limit(link));
+            if let Paint::Gradient(g) = &mut p {
+                changed |= limit(&mut g.swatch);
+            }
+            changed.then_some(p)
+        });
+        (kept, cut)
     }
 
     /// [`Document::map_paints`] limited to the node trees: the art, symbol definitions, graph
@@ -238,23 +351,63 @@ impl Document {
     /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
     /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        let mut tree = |n: &Node| {
-            walk_with_masks(n, &mut |m| {
-                node_paints(m).chain(override_paints(m)).for_each(&mut *f);
-                let default_legend = default_legend_fill(m);
-                graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
-                if let NodeKind::Mesh(mesh) = &m.kind {
-                    mesh.points.iter().for_each(|p| f(&p.paint()));
-                }
-            })
-        };
         self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| tree(n));
+            .for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
+    }
+}
+
+/// [`Document::visit_paints`] for art a document keeps outside its trees, such as the art of a
+/// brush: every paint of `n` and its subtree (opacity masks included).
+pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
+    walk_with_masks(n, &mut |m| {
+        node_paints(m).chain(override_paints(m)).for_each(&mut *f);
+        let default_legend = default_legend_fill(m);
+        graph_paints(m).enumerate().filter(|(i, _)| Some(*i) != default_legend).for_each(|(_, p)| f(p));
+        if let NodeKind::Mesh(mesh) = &m.kind {
+            mesh.points.iter().for_each(|p| f(&p.paint()));
+        }
+    });
+}
+
+/// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
+/// of `d`, black or white?
+pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    colorizes_transparency_with(paint, |name| d.swatch(name).is_some_and(|w| w.spot))
+}
+
+/// [`colorizes_transparency`] for a document in which `spot` says whether a name is a spot swatch's.
+pub fn colorizes_transparency_with(paint: &Paint, spot: impl FnOnce(&str) -> bool) -> bool {
+    match paint {
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().is_some_and(spot) || black_or_white(color),
+        _ => true,
+    }
+}
+
+/// Is `c` black or white (white, or black alone at 100%)?
+fn black_or_white(c: &Color) -> bool {
+    let none = |v: f32| v <= 0.0;
+    is_process_black(*c)
+        || match *c {
+            Color::Gray { k } => none(k),
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(none),
+            Color::Rgb { r, g, b } => [r, g, b].into_iter().all(|v| v >= 1.0),
+            Color::Lab { .. } => false,
+        }
+}
+
+/// Whether the color is black in RGB, Gray, or on the black CMYK plate alone.
+pub fn is_process_black(color: Color) -> bool {
+    let none = |v: f32| v <= 0.0;
+    match color {
+        Color::Gray { k } => k >= 1.0,
+        Color::Cmyk { c, m, y, k } => [c, m, y].into_iter().all(none) && k >= 1.0,
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none),
+        Color::Lab { .. } => false,
     }
 }
 
@@ -450,11 +603,96 @@ pub fn override_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     n.extras().symbol_overrides.iter().flat_map(|o| [o.fill.as_ref(), o.stroke.as_ref()]).flatten()
 }
 
+/// Whether symbol instance `n` itself gives its symbol's art a pattern ([`override_paints`]).
+pub fn overrides_with_pattern(n: &Node) -> bool {
+    override_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
+}
+
+/// How an art traversal treats visibility and opacity.
+#[derive(Clone, Copy)]
+pub enum ShownArt {
+    /// Use the node's visibility and opacity.
+    Normally,
+    /// A symbol or brush draws its root even when it is hidden.
+    Root,
+    /// Blend steps can show hidden or transparent keys and group members.
+    BlendStep,
+}
+
+impl ShownArt {
+    /// Whether this node can draw in the current context.
+    pub fn includes(self, n: &Node) -> bool {
+        self.includes_definition(n) && (n.opacity > 0.0 || matches!(self, Self::BlendStep))
+    }
+
+    /// Whether a node can draw, ignoring opacity that an instance may override.
+    pub fn includes_definition(self, n: &Node) -> bool {
+        (n.visible || !matches!(self, Self::Normally)) && !n.is_template()
+    }
+
+    /// The visibility and opacity rules for the node's children.
+    pub fn members(self, n: &Node) -> Self {
+        if matches!(n.kind, NodeKind::Blend { .. }) || (matches!(self, Self::BlendStep) && matches!(n.kind, NodeKind::Group { .. })) {
+            Self::BlendStep
+        } else {
+            Self::Normally
+        }
+    }
+
+    /// Visit the source art that can draw, in paint order.
+    pub fn walk<'a>(self, n: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+        self.walk_where(n, Self::includes, visit);
+    }
+
+    /// [`Self::walk`], with `includes` in place of [`Self::includes`].
+    pub fn walk_where<'a>(self, n: &'a Node, includes: impl Fn(Self, &Node) -> bool + Copy, visit: &mut impl FnMut(&'a Node)) {
+        if includes(self, n) {
+            visit(n);
+            let shown = self.members(n);
+            for c in shown_art_members(n) {
+                shown.walk_where(c, includes, visit);
+            }
+        }
+    }
+}
+
+/// The source children, excluding the Repeater boundary.
+pub fn shown_art_members(n: &Node) -> &[Arc<Node>] {
+    match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+    }
+}
+
+/// The names of the `symbols`, each given with its art, whose art holds an instance that gives its symbol's
+/// art a pattern ([`overrides_with_pattern`]), at any depth and through the instances of other symbols too.
+pub fn symbols_repainted_with_patterns<'a>(symbols: impl IntoIterator<Item = (&'a str, &'a Node)>) -> BTreeSet<String> {
+    let mut placed_in = HashMap::<&str, Vec<&str>>::new();
+    let mut pending = vec![];
+    for (name, art) in symbols {
+        ShownArt::Root.walk_where(art, ShownArt::includes_definition, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                placed_in.entry(symbol).or_default().push(name);
+                if overrides_with_pattern(n) {
+                    pending.push(name);
+                }
+            }
+        });
+    }
+    let mut found = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if found.insert(name.to_owned()) {
+            pending.extend(placed_in.get(name).into_iter().flatten());
+        }
+    }
+    found
+}
+
 /// The paints a graph keeps for its series, its labels and its lines ([`crate::graph::GraphSpec`]), which
 /// its marks, labels and lines take each time it is drawn again and which [`node_paints`] leaves out.
 pub fn graph_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let g = n.extras().graph.as_deref();
-    let series = g.into_iter().flat_map(|g| &g.series_paints).flat_map(|s| [s.fill.as_ref(), s.stroke.as_ref()]).flatten();
+    let series = g.into_iter().flat_map(|g| &g.series_paints).flat_map(|s| [s.fill.as_ref(), s.stroke.as_ref(), s.band_fill.as_ref()]).flatten();
     let labels = g.into_iter().flat_map(|g| [&g.label_styles.values, &g.label_styles.categories, &g.label_styles.legend]).flatten();
     let l = g.map(|g| &g.label_styles);
     let rows = l.into_iter().flat_map(|l| [&l.values_rows, &l.categories_rows, &l.legend_rows, &l.axis_rows, &l.ring_rows]).flatten();
@@ -462,8 +700,8 @@ pub fn graph_paints(n: &Node) -> impl Iterator<Item = &Paint> {
 }
 
 /// Mutable [`graph_paints`] of graph `g`, in the same order.
-fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
-    let series = g.series_paints.iter_mut().flat_map(|s| [s.fill.as_mut(), s.stroke.as_mut()]).flatten();
+pub fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
+    let series = g.series_paints.iter_mut().flat_map(|s| [s.fill.as_mut(), s.stroke.as_mut(), s.band_fill.as_mut()]).flatten();
     let l = &mut g.label_styles;
     let labels = [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten();
     let rows = [&mut l.values_rows, &mut l.categories_rows, &mut l.legend_rows, &mut l.axis_rows, &mut l.ring_rows].into_iter().flatten();
@@ -481,7 +719,7 @@ fn default_legend_fill(n: &Node) -> Option<usize> {
     if l.legend.is_none() || !g.picks_legend_fill() {
         return None;
     }
-    let series: usize = g.series_paints.iter().map(|s| usize::from(s.fill.is_some()) + usize::from(s.stroke.is_some())).sum();
+    let series = g.series_paints.iter().flat_map(|s| [&s.fill, &s.stroke, &s.band_fill]).flatten().count();
     Some(series + 2 * (usize::from(l.values.is_some()) + usize::from(l.categories.is_some())))
 }
 
@@ -511,6 +749,12 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was
 /// copied). Also returns the number of changed paints.
 fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
+    map_node_in(n, false, &mut |p, _| f(p))
+}
+
+/// [`map_node`] with whether each paint belongs to the art of an opacity mask, as `n` does when `in_mask`.
+fn map_node_in(n: &Node, in_mask: bool, map: &mut dyn FnMut(&Paint, bool) -> Option<Paint>) -> Option<(Node, usize)> {
+    let f = &mut |p: &Paint| map(p, in_mask);
     // `f` gives each own paint's replacement first, so unchanged nodes are never cloned.
     let changes: Vec<(usize, Paint)> = node_paints(n).enumerate().filter_map(|(i, p)| f(p).map(|q| (i, q))).collect();
     let mut count = changes.len();
@@ -576,7 +820,7 @@ fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
     }
     if let Some(ch) = n.children() {
         for (i, c) in ch.iter().enumerate() {
-            if let Some((new, k)) = map_node(c, f) {
+            if let Some((new, k)) = map_node_in(c, in_mask, map) {
                 let m = out.get_or_insert_with(|| n.clone());
                 if let Some(slot) = m.children_mut().and_then(|v| v.get_mut(i)) {
                     *slot = Arc::new(new);
@@ -587,7 +831,7 @@ fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
     }
     // Opacity mask art lives outside the tree, but its colours are the object's too (#1735).
     if let Some(mask) = n.extras().mask.as_deref()
-        && let Some((new, k)) = map_node(&mask.art, f)
+        && let Some((new, k)) = map_node_in(&mask.art, true, map)
     {
         let m = out.get_or_insert_with(|| n.clone());
         if let Some(slot) = m.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
@@ -610,6 +854,20 @@ pub fn walk_with_masks<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     }
 }
 
+/// [`walk_with_masks`], with the art of an opacity mask that objects share visited once. `seen` holds the masks
+/// visited, for one walk over trees that all stay in memory.
+pub fn walk_with_masks_once<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f: &mut dyn FnMut(&'a Node)) {
+    f(n);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        walk_with_masks_once(&mask.art, seen, f);
+    }
+    for c in n.children().into_iter().flatten() {
+        walk_with_masks_once(c, seen, f);
+    }
+}
+
 /// [`Document::map_solid_paints`] for art a document keeps outside its trees, such as the art of a
 /// brush: `f` applied to the linkable colors of `n` and its subtree (opacity masks included). Only
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.
@@ -617,11 +875,21 @@ pub fn map_node_solid_paints(n: &mut Node, f: &mut LinkFn) -> usize {
     map_node_paints(n, &mut relink(f))
 }
 
+/// [`map_node_solid_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_solid_paints(n: &mut Arc<Node>, f: &mut LinkFn) -> usize {
+    map_tree(n, &mut relink(f))
+}
+
 /// [`Document::map_paints`] for art a document keeps outside its trees, such as the art of a brush:
 /// `f` applied to every paint of `n` and its subtree (opacity masks included). Only the nodes
 /// holding a changed paint are copied. Returns the number of changed paints.
 pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
-    match map_node(n, f) {
+    map_node_paints_in(n, &mut |p, _| f(p))
+}
+
+/// Map a node tree's paints, passing whether each paint belongs to an opacity mask.
+pub(crate) fn map_node_paints_in(n: &mut Node, f: &mut dyn FnMut(&Paint, bool) -> Option<Paint>) -> usize {
+    match map_node_in(n, false, f) {
         Some((new, count)) => {
             *n = new;
             count
@@ -630,7 +898,12 @@ pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
     }
 }
 
-fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+/// [`map_node_paints`] for a shared node, which stays shared when no paint changes.
+pub fn map_shared_paints(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+    map_tree(n, f)
+}
+
+pub(crate) fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
             *n = Arc::new(new);
@@ -650,10 +923,171 @@ mod tests {
     use vectorcraft_color::SwatchGroup;
 
     use super::*;
-    use crate::Appearance;
+    use crate::{Appearance, OpacityMask};
+
+    /// The art of a mask that objects share is visited once, also when it is nested in another shared mask.
+    #[test]
+    fn a_shared_opacity_mask_is_visited_once() {
+        let masked = |id: u64, mask: &OpacityMask| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let inner = OpacityMask::new(Node::group(NodeId(1), vec![]), true);
+        let outer = OpacityMask::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]), true);
+        let (mut seen, mut visited) = (HashSet::new(), vec![]);
+        let roots = [masked(5, &outer), masked(6, &outer)];
+        for root in &roots {
+            walk_with_masks_once(root, &mut seen, &mut |n| visited.push(n.id.0));
+        }
+        assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
+    }
+
+    #[test]
+    fn pattern_overrides_count_only_in_art_that_can_draw() {
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });
+        let other_instance = Arc::new(instance.clone());
+        let fill = Some(crate::pattern::pattern_paint("Tile"));
+        instance.extras_mut().symbol_overrides.push(crate::SymbolOverride { fill, ..Default::default() });
+        let mut hidden = Node::group(NodeId(2), vec![Arc::new(instance)]);
+        hidden.visible = false;
+        let nested_hidden = Node::group(NodeId(3), vec![Arc::new(hidden.clone())]);
+        let clear_root = Node { opacity: 0.0, ..hidden.clone() };
+        let nan_group = Node::group(NodeId(4), vec![Arc::new(Node { visible: true, opacity: f32::NAN, ..hidden.clone() })]);
+        let mut clear_key = clear_root.clone();
+        Arc::make_mut(&mut clear_key.children_mut().unwrap()[0]).visible = false;
+        let other_key = Node::group(NodeId(5), vec![other_instance]);
+        let blend = Node::new(NodeId(6), NodeKind::Blend { children: vec![Arc::new(clear_key), Arc::new(other_key)], spec: Box::default() });
+        let symbols =
+            [("Nested hidden", &nested_hidden), ("Hidden root", &hidden), ("Clear root", &clear_root), ("NaN group", &nan_group), ("Blend", &blend)];
+        assert_eq!(
+            symbols_repainted_with_patterns(symbols),
+            BTreeSet::from(["Blend".into(), "Clear root".into(), "Hidden root".into(), "NaN group".into()])
+        );
+    }
 
     fn linked(color: Color, name: &str) -> Paint {
-        Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
+        linked_at(color, name, 1.0)
+    }
+
+    fn linked_at(color: Color, name: &str, tint: f32) -> Paint {
+        Paint::Solid { color, swatch: Some(name.into()), tint }
+    }
+
+    /// The tints of a spot swatch are mixed from its RGB color only in a CMYK document and while the
+    /// swatch is a spot color in the color the RGB one was given with.
+    #[test]
+    fn a_tint_source_counts_only_for_the_spot_color_it_was_given_with() {
+        let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        for (name, spot) in [("Harbor", true), ("House", false)] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(cmyk), global: true, spot });
+            assert_eq!(d.set_tint_source(name, rgb), spot, "{name}");
+        }
+        assert!(!d.set_tint_source("Missing", rgb));
+        assert!(!d.set_tint_source("Harbor", Color::lab(50.0, 20.0, 10.0)), "the RGB source stays");
+        assert_eq!(d.tint_sources.keys().collect::<Vec<_>>(), ["Harbor"], "a process color takes none");
+        assert_eq!(d.tint_paint("Harbor", 0.5).unwrap(), linked_at(rgb.tinted(0.5), "Harbor", 0.5));
+        assert_eq!(d.tint_paint("Harbor", 1.0).unwrap(), linked(cmyk, "Harbor"), "the full ink stays in CMYK");
+        assert_eq!(d.tint_paint("House", 0.5).unwrap(), linked_at(cmyk.tinted(0.5), "House", 0.5));
+
+        let scaled = Some(cmyk.tinted(0.5));
+        let half = |d: &Document| d.tint_paint("Harbor", 0.5).unwrap().color();
+        let mut in_rgb = d.clone();
+        in_rgb.color_mode = crate::ColorMode::Rgb;
+        assert_eq!(half(&in_rgb), scaled, "an RGB document");
+        let mut process = d.clone();
+        process.swatch_mut("Harbor").unwrap().spot = false;
+        assert_eq!(half(&process), scaled, "a process color");
+        let green = Color::cmyk(0.6, 0.0, 0.9, 0.0);
+        d.swatch_mut("Harbor").unwrap().paint = Paint::solid(green);
+        assert_eq!(half(&d), Some(green.tinted(0.5)), "another color");
+    }
+
+    #[test]
+    fn a_non_rgb_tint_source_is_ignored() {
+        let cmyk = Color::cmyk(0.8, 0.3, 0.0, 0.1);
+        let ink = Color::lab(50.0, 20.0, 10.0);
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+        d.set_tint_source("Harbor", ink);
+        assert!(d.tint_sources.is_empty());
+        d.tint_sources.insert("Harbor".into(), TintSource { shown: cmyk, ink });
+        assert_eq!(d.tint_paint("Harbor", 0.5), Some(linked_at(cmyk.tinted(0.5), "Harbor", 0.5)));
+    }
+
+    /// Stops take the source of their swatch's tints where they show the swatch's color at their tint.
+    #[test]
+    fn stops_take_the_source_of_their_swatch() {
+        use vectorcraft_color::{GradientKind, GradientStop};
+
+        let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+        let mut d = Document::new_with_mode(100.0, 100.0, crate::ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+        let stop = |at, color, tint| GradientStop { swatch: Some("Harbor".into()), tint, ..GradientStop::new(at, color) };
+        let mut g =
+            Gradient::new(GradientKind::Linear, vec![stop(0.0, cmyk, 1.0), stop(0.5, rgb.tinted(0.5), 0.5), stop(1.0, cmyk.tinted(0.2), 0.2)]);
+        assert!(!d.source_stops(&mut g), "without a source");
+        d.set_tint_source("Harbor", rgb);
+        assert!(d.source_stops(&mut g));
+        assert_eq!(g.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), Some(rgb), None], "a stop in another color");
+        assert!(!d.source_stops(&mut g), "nothing more to change");
+        d.tint_sources = Default::default();
+        assert!(d.source_stops(&mut g));
+        assert_eq!(g.stops.len(), 3);
+        assert!(g.stops.iter().all(|s| s.tints.is_none()), "the source is gone");
+    }
+
+    /// A name stands for its first swatch, which is an ungrouped one before one in a color group.
+    #[test]
+    fn a_name_is_in_the_group_of_its_first_swatch() {
+        let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: true, spot: false };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(named("Twin"));
+        for (group, swatches) in [("First", vec![named("Twin"), named("Pair")]), ("Second", vec![named("Pair")])] {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches });
+        }
+        let group = |d: &Document, name: &str| d.swatch_group_of(name).map(|g| d.swatch_groups[g].name.clone());
+        assert_eq!((group(&d, "Twin"), group(&d, "Pair"), group(&d, "None")), (None, Some("First".into()), None));
+        d.remove_swatch("Twin").unwrap();
+        assert_eq!(group(&d, "Twin"), Some("First".into()), "the grouped one is left");
+    }
+
+    /// The first swatches linked keep their links, Registration's always, and a swatch linked again
+    /// counts once. Past the limit a paint, a gradient stop and a gradient keep their colors only.
+    #[test]
+    fn swatch_links_past_the_limit_are_removed() {
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let mut stops = vec![vectorcraft_color::GradientStop::new(0.0, red), vectorcraft_color::GradientStop::new(1.0, red)];
+        stops[0].swatch = Some("A".into());
+        stops[1].swatch = Some("D".into());
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, stops));
+        gradient.swatch = Some("Fade".into());
+        let half = Paint::Solid { color: red, swatch: Some("C".into()), tint: 0.5 };
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut ids = vec![];
+        for paint in [
+            linked(red, "A"),
+            linked(red, REGISTRATION),
+            linked(red, "A"),
+            linked(red, "B"),
+            half,
+            Paint::Gradient(Box::new(gradient)),
+            linked(red, "B"),
+        ] {
+            let id = d.alloc_id();
+            let r = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            d.insert(Some(layer), usize::MAX, Node::path(id, r, Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+            ids.push(id);
+        }
+
+        let (kept, cut) = d.limit_linked_swatches(2);
+        assert_eq!(kept, HashSet::from(["A", "B"].map(String::from)));
+        assert_eq!(cut, HashSet::from(["C", "D", "Fade"].map(String::from)));
+        let paint = |i: usize| node_paints(d.node(ids[i]).unwrap()).next().unwrap().clone();
+        let links = [(0, "A"), (1, REGISTRATION), (2, "A"), (3, "B"), (6, "B")];
+        assert!(links.iter().all(|(i, name)| paint(*i) == linked(red, name)));
+        assert_eq!(paint(4), Paint::solid(red));
+        let Paint::Gradient(g) = paint(5) else { panic!("{:?}", paint(5)) };
+        assert_eq!(g.swatch, None);
+        assert_eq!(g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect::<Vec<_>>(), [Some("A"), None]);
     }
 
     /// A document with a grouped global swatch "Brand", a rectangle filled with it and an unlinked one.
@@ -687,6 +1121,33 @@ mod tests {
         assert!(d.swatch_name_taken("Mine") && d.swatch_name_taken("Brand") && !d.swatch_name_taken("Nope"));
         assert_eq!(d.remove_swatch("Brand").map(|s| s.name), Some("Brand".into()));
         assert!(d.swatch("Brand").is_none() && d.remove_swatch("Brand").is_none());
+    }
+
+    /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a
+    /// name held twice, one in a color group, and the built-in Registration swatch. The swatches are
+    /// read once for all the names, and no further than the last one looked for.
+    #[test]
+    fn swatches_named_finds_what_swatch_finds() {
+        let (mut d, _, _) = doc();
+        let ink = |k: f32| Swatch { name: "Ink".into(), paint: Paint::solid(Color::gray(k)), global: true, spot: true };
+        let before_ink = d.swatches.len();
+        d.swatches.extend([ink(0.2), ink(0.8)]);
+        let names = ["Ink", "Brand", REGISTRATION, "Nope"];
+        let before = swatch_scans();
+        let found = d.swatches_named(names);
+        assert_eq!(swatch_scans() - before, d.swatches_iter().count());
+        assert_eq!(found.len(), 3);
+        assert_eq!(found.get("Ink").copied(), Some(&ink(0.2)));
+        for name in names {
+            assert_eq!(found.get(name).copied(), d.swatch(name), "{name}");
+        }
+
+        let before = swatch_scans();
+        assert!(d.swatches_named([]).is_empty());
+        assert_eq!(swatch_scans() - before, 0);
+        let one = d.swatches_named(["Ink"]);
+        assert_eq!(swatch_scans() - before, before_ink + 1);
+        assert_eq!(one, HashMap::from([("Ink", &ink(0.2))]));
     }
 
     #[test]
@@ -813,7 +1274,12 @@ mod tests {
         let (mut d, a, _) = doc();
         let red = linked(Color::rgb(1.0, 0.0, 0.0), "Brand");
         let spec = crate::graph::GraphSpec {
-            series_paints: vec![crate::SeriesPaint { fill: Some(red.clone()), stroke: Some(red.clone()), ..Default::default() }],
+            series_paints: vec![crate::SeriesPaint {
+                fill: Some(red.clone()),
+                stroke: Some(red.clone()),
+                band_fill: Some(red.clone()),
+                ..Default::default()
+            }],
             label_styles: crate::graph::LabelStyles {
                 legend: Some(crate::CharStyle { fill: red.clone(), stroke: Paint::None, ..Default::default() }),
                 values_rows: Some(crate::LabelRows {
@@ -835,20 +1301,22 @@ mod tests {
         d.node_mut(a).unwrap().extras_mut().graph = Some(Box::new(spec));
         let mut seen = 0;
         d.visit_paints(&mut |p| seen += usize::from(*p == red));
-        assert_eq!(seen, 7, "the fill and the graph's series fill, series stroke, legend fill, value label fill row and axis and ring stroke rows");
+        assert_eq!(seen, 8, "the fill, and the graph's series fill, stroke and band fill, legend fill, value fill row, axis and ring stroke rows");
         let blue = Color::rgb(0.0, 0.0, 1.0);
         let mut to_blue = |c: &mut Color, s: &mut Option<String>, _: &mut f32| s.as_deref() == Some("Brand") && std::mem::replace(c, blue) != blue;
-        assert_eq!(d.map_solid_paints(&mut to_blue), 7);
+        assert_eq!(d.map_solid_paints(&mut to_blue), 8);
         let g = d.node(a).unwrap().extras().graph.clone().unwrap();
         assert_eq!(g.series_paints[0].fill, Some(linked(blue, "Brand")));
         assert_eq!(g.series_paints[0].stroke, Some(linked(blue, "Brand")));
+        assert_eq!(g.series_paints[0].band_fill, Some(linked(blue, "Brand")));
         let legend = g.label_styles.legend.unwrap();
         assert_eq!((legend.fill, legend.stroke), (linked(blue, "Brand"), Paint::None));
         assert_eq!(g.label_styles.values_rows.unwrap().paint.fill, Some(linked(blue, "Brand")));
         assert_eq!(g.label_styles.axis_rows.unwrap().paint.stroke, Some(linked(blue, "Brand")));
         assert_eq!(g.label_styles.ring_rows.unwrap().paint.stroke, Some(linked(blue, "Brand")));
         let mut cleared = |p: &Paint| (*p == linked(blue, "Brand")).then_some(Paint::None);
-        assert_eq!(d.map_paints(&mut cleared), 7, "the fill and the graph's six");
+        assert_eq!(d.map_paints(&mut cleared), 8, "the fill and the graph's seven");
+        assert_eq!(graph_paints(d.node(a).unwrap()).count(), 8, "the graph's seven and the legend's stroke");
         assert!(graph_paints(d.node(a).unwrap()).all(Paint::is_none));
     }
 

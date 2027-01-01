@@ -114,13 +114,7 @@ fn a_sweep_gradient_makes_the_glyph_an_image() {
 
 #[test]
 fn a_colr_graph_that_paints_itself_is_no_colour_glyph() {
-    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
-    use write_fonts::types::GlyphId16;
-    let base = skrifa::FontRef::new(&colr_font(false).unwrap()).unwrap().charmap().map(COLOUR_CHAR).unwrap().to_u32();
-    let base = GlyphId16::new(u16::try_from(base).unwrap());
-    let mut colr = Colr::new(0, None, None, 0);
-    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(base, Paint::colr_glyph(base))])).into();
-    let font = crate::test_fonts::colr_font_with("Colrtest Loop", &colr).unwrap();
+    let font = crate::test_fonts::colr_loop_font("Colrtest Loop").unwrap();
     assert!(content(&font, COLOUR_CHAR).is_none());
 }
 
@@ -540,6 +534,7 @@ fn a_radial_gradient_with_no_circle_drawn_leaves_the_glyph_empty() {
         panic!("colour art")
     };
     assert!(children(&root).is_empty(), "{:?}", children(&root).iter().map(|c| c.kind_label()).collect::<Vec<_>>());
+    assert!(!ColourContent::Art(root).draws(), "the empty art draws nothing");
 }
 
 /// A COLRv1 color line through `stops` (offset, palette index) that extends by `extend`.

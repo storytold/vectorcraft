@@ -26,23 +26,27 @@
 //! runs `brush.objectOptions` with the values changed since it opened: the paths change and the
 //! brush stays as it is. OK after another document has become the active one changes nothing.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Picture, PictureSize};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::form::{Field, FieldDecimals, SliderField, SliderFieldLayout};
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, StrokeWidth};
-use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::text::NumberField;
-use egui::{Color32, Rect, Stroke, pos2, vec2};
+use egui::{Color32, Rect, Stroke, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, Document, NodeId};
+use vectorcraft_doc::{AppearanceItem, ClippingPathAt, ColorProfiles, Document, NodeId};
 
+use super::brush_art_options::ArtSource;
+use super::color_context::OwnerProfiles;
+use super::set_rules::{set_choice, set_number_in};
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
 
@@ -111,7 +115,7 @@ fn flag(d: &DialogFields, key: &str) -> bool {
 }
 
 /// The JSON value a private marker or an edited definition is kept as in field `key`.
-fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
+pub(crate) fn json<'a>(d: &'a DialogFields, key: &str) -> Option<&'a Value> {
     match d.get(key)? {
         FieldValue::Json(value) => Some(value),
         _ => None,
@@ -151,13 +155,24 @@ pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, Strin
         None => target(app).ok_or("no brush selected")?,
     };
     let def = app.run("brush.get", json!({ "name": name }))?;
-    let b: Brush = serde_json::from_value(def.clone()).map_err(|e| e.to_string())?;
+    let b = Brush::from_value(def.clone()).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
     f.insert("__brush".into(), json!(b.name));
     if let Some(st) = app.session.active() {
-        f.insert("__patterns".into(), serde_json::to_value(&st.doc.patterns).unwrap_or_default());
+        f.insert("__patterns".into(), pattern_snapshot(&st.doc));
     }
     open_dialog(app, &f, None)
+}
+
+/// The document's patterns as JSON, each clipping path first among its clip's members: JSON does
+/// not keep the mark of a compound path or type, so its place names it. The document keeps its
+/// order.
+fn pattern_snapshot(doc: &Document) -> Value {
+    let mut patterns = doc.patterns.clone();
+    for root in patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::First);
+    }
+    serde_json::to_value(&patterns).unwrap_or_default()
 }
 
 /// Opens the hosted dialog over the fields `f` (`__type` says which brush type's rows it has).
@@ -169,8 +184,12 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let ty = f.get("__type").and_then(Value::as_str).unwrap_or_default();
     let object = object_keys.is_some();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    // Modal: no edit changes the document while the dialog is open, so the previews read this snapshot.
-    let rows = rows(ty, object, Some(source.doc.clone()), crate::canvas::rulers::unit_kind(app.session.general_unit()));
+    let profiles = OwnerProfiles::of_active(app);
+    let can_use_profile = f.get("__canUseWidthProfile").and_then(Value::as_bool).unwrap_or(false);
+    let size_source = f.get("sizeSource").and_then(Value::as_str).map(|source| (source, can_use_profile));
+    // Modal: no edit changes the art while the dialog is open, so the previews read this snapshot. A command can still
+    // assign the drawing other profiles, which they follow through `profiles`.
+    let rows = rows(ty, object, size_source, &ArtSource::of(source), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
     let title = Label::from(title(ty, object));
     let mut initial = form::fields_of(&rows, f);
     // The hidden values the rows read whole stay JSON: an untagged read makes an array a list of values.
@@ -180,6 +199,9 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
         }
     }
     if let Some(keys) = object_keys {
+        if let Some(source) = f.get("__openedSizeSource").and_then(Value::as_str) {
+            initial.set("__openedSizeSource", source.to_string());
+        }
         let opened = object_params(&initial, keys);
         initial.set(OPENED, FieldValue::Json(Value::Object(opened)));
         initial.set(KEYS, FieldValue::Json(json!(keys)));
@@ -195,28 +217,28 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
         }
     })
     .held_ok();
-    app.ui.brush_options = Some(
-        host::open_held(app, dialog, move |app, result: &ParamResult| {
-            match app.session.active().filter(|st| st.uid == document) {
-                Some(source) if source.reverts != reverts => {
-                    return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
-                }
-                None if !object => return Err(tl!("Return to the original drawing to edit its brush").into()),
-                _ => {}
+    let id = host::open_held(app, dialog, move |app, result: &ParamResult| {
+        match app.session.active().filter(|st| st.uid == document) {
+            Some(source) if source.reverts != reverts => {
+                return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
             }
-            if let Some((opened_name, brush, opened_params)) = &unchanged {
-                let name = string(&result.fields, "name");
-                // The command ignores an empty name and trims a supplied rename.
-                let same_name = name == *opened_name || name.trim().is_empty() || name.trim() == brush;
-                if same_name && params(&result.fields) == *opened_params {
-                    // A deleted brush still reports its normal error instead of accepting a stale dialog.
-                    return app.run("brush.get", json!({"name": brush})).map(|_| ());
-                }
+            None if !object => return Err(tl!("Return to the original drawing to edit its brush").into()),
+            _ => {}
+        }
+        if let Some((opened_name, brush, opened_params)) = &unchanged {
+            let name = string(&result.fields, "name");
+            // The command ignores an empty name and trims a supplied rename.
+            let same_name = name == *opened_name || name.trim().is_empty() || name.trim() == brush;
+            if same_name && params(&result.fields) == *opened_params {
+                // A deleted brush still reports its normal error instead of accepting a stale dialog.
+                return app.run("brush.get", json!({"name": brush})).map(|_| ());
             }
-            ok(app, result)
-        })
-        .ok_or("no window")?,
-    );
+        }
+        ok(app, result)
+    })
+    .ok_or("no window")?;
+    app.ui.brush_options = Some(id);
+    app.color_dialogs.bind(id, document, profiles);
     Ok(Value::Null)
 }
 
@@ -325,6 +347,18 @@ pub fn open_object(app: &mut VectorcraftApp) -> Result<Value, String> {
     let def = serde_json::to_value(&edited).map_err(|e| e.to_string())?;
     let mut f = fields(&edited, def)?;
     f.insert("__brush".into(), json!(b.name));
+    if r["canUseWidthProfile"] == true || r["canStopUsingWidthProfile"] == true {
+        f.insert("__canUseWidthProfile".into(), r["canUseWidthProfile"].clone());
+        let source = if r["mixedWidthProfileSource"] == true {
+            "mixed"
+        } else if r["useWidthProfile"] == true {
+            "profile"
+        } else {
+            "brush"
+        };
+        f.insert("sizeSource".into(), json!(source));
+        f.insert("__openedSizeSource".into(), json!(source));
+    }
     f.insert(OBJECT.into(), json!(true));
     f.insert(TARGETS.into(), targets);
     f.insert(DOC.into(), json!(doc));
@@ -366,7 +400,13 @@ fn confirm_object(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), Stri
     let changed: Map<String, Value> =
         object_params(d, &keys).into_iter().filter_map(|(k, v)| changed_part(opened.get(&k), v).map(|v| (k, v))).collect();
     let targets = json(d, TARGETS).cloned().unwrap_or_default();
-    app.run("brush.objectOptions", json!({ "ids": targets, "params": changed })).map(|_| ())
+    let source = string(d, "sizeSource");
+    let opened_source = string(d, "__openedSizeSource");
+    let mut request = json!({ "ids": targets, "params": changed });
+    if !opened_source.is_empty() && source != opened_source && matches!(source.as_str(), "brush" | "profile") {
+        request["useWidthProfile"] = json!(source == "profile");
+    }
+    app.run("brush.objectOptions", request).map(|_| ())
 }
 
 /// Open the Brush Options of a new brush of type `ty` (`calligraphic` | `scatter` | `art` |
@@ -377,7 +417,7 @@ fn confirm_object(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), Stri
 /// opens.
 pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
-    let patterns = serde_json::to_value(&st.doc.patterns).unwrap_or_default();
+    let patterns = pattern_snapshot(&st.doc);
     let title: String = ty.chars().take(1).flat_map(char::to_uppercase).chain(ty.chars().skip(1)).collect();
     let name = vectorcraft_brush::unique_name(&vectorcraft_brush::library(&st.doc), &format!("New {title} Brush"));
     let mut def = json!({ "name": name, "type": ty });
@@ -394,7 +434,7 @@ pub(super) fn open_new(app: &mut VectorcraftApp, ty: &str, ids: Option<Value>) -
         }
         def[key] = art;
     }
-    let mut b: Brush = serde_json::from_value(def).map_err(|e| e.to_string())?;
+    let mut b = Brush::from_value(def).map_err(|e| e.to_string())?;
     b.sanitize();
     let def = serde_json::to_value(&b).map_err(|e| e.to_string())?;
     let mut f = fields(&b, def)?;
@@ -472,6 +512,34 @@ pub(super) fn clamped(fields: &DialogFields, key: &str, (lo, hi): (f64, f64)) ->
     fields.number(key).unwrap_or(lo).clamp(lo, hi)
 }
 
+/// The values that number field `key` of a brush of type `ty` takes; `None` for a field that is no number of a custom
+/// row.
+fn number_range(ty: &str, key: &str) -> Option<(f64, f64)> {
+    match ty {
+        "bristle" => BRISTLE.iter().find(|(field, ..)| *field == key).map(|(_, _, range)| *range),
+        "calligraphic" => {
+            let of = key.strip_suffix("Variation");
+            let at = CALLI.iter().position(|(field, ..)| *field == of.unwrap_or(key))?;
+            if of.is_some() { Calligraphic::MAX_VARIATION.get(at).map(|max| (0.0, *max)) } else { Calligraphic::RANGES.get(at).copied() }
+        }
+        _ => brush_art_options::number_range(key),
+    }
+}
+
+/// Sets number field `key` to `value` from outside its row, and refuses a value outside the row's range.
+pub(super) fn set_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let range = number_range(&string(f, "__type"), key).ok_or_else(|| FieldRefusal::Unknown.message(key))?;
+    set_number_in(f, key, &value, range)
+}
+
+/// Sets field `key` of a row with a variation from outside the row: the menu of [`mode_key`] or a number.
+pub(super) fn set_varied(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    match key.strip_suffix("Mode") {
+        Some(of) => set_choice(f, key, &value, Variation::offered(of == "size").iter().map(|mode| mode.id())),
+        None => set_number(f, key, value),
+    }
+}
+
 /// The Calligraphic brush the fields describe.
 fn calligraphic(d: &DialogFields) -> Calligraphic {
     let value = |i: usize| CALLI.get(i).zip(Calligraphic::RANGES.get(i)).map_or(0.0, |((key, ..), r)| clamped(d, key, *r));
@@ -497,70 +565,126 @@ fn params(d: &DialogFields) -> Value {
 }
 
 /// The rows of Brush Options for brush type `ty`: the Name (not for Options of Selected Object, which
-/// sets a path's settings, not the brush) and the type's own rows. `doc` gives the previews the
-/// resources (patterns, symbols…) the art uses.
-fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>, unit: UnitKind) -> Vec<Param> {
+/// sets a path's settings, not the brush) and the type's own rows. `source` gives the previews the
+/// resources (patterns, symbols…) the art uses, and `profiles` shows its colors.
+fn rows(ty: &str, object: bool, size_source: Option<(&str, bool)>, source: &ArtSource, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
+    let doc = Some(source.doc.clone());
     let mut rows = Vec::new();
     if !object {
         rows.push(Param::new("name", tl!("Name:"), ParamKind::text("")));
     }
+    if let Some((source, can_use_profile)) = size_source {
+        let mut choices = vec![("brush".into(), Label::from(tl!("Brush Settings")))];
+        if can_use_profile {
+            choices.push(("profile".into(), Label::from(tl!("Width Points/Profile"))));
+        }
+        if source == "mixed" {
+            choices.push(("mixed".into(), Label::from(tl!("Mixed"))));
+        }
+        rows.push(Param::new("sizeSource", tl!("Size Source"), ParamKind::choice(choices, Some(source.into()))));
+    }
     match ty {
-        "bristle" => rows.extend(bristle_rows(doc, unit)),
-        "calligraphic" => rows.extend(calligraphic_rows(doc)),
+        "bristle" => rows.extend(bristle_rows(doc, profiles, unit)),
+        "calligraphic" => rows.extend(calligraphic_rows(doc, profiles)),
         _ => {
-            rows.extend(brush_art_options::rows(ty, object));
-            rows.push(preview_row(doc, ty));
+            rows.extend(brush_art_options::rows(ty, object, source, profiles));
+            rows.push(preview_row(doc, profiles, ty));
         }
     }
     rows
 }
 
 /// The Calligraphic rows: the nib and stroke previews, then Angle, Roundness and Size.
-fn calligraphic_rows(doc: Option<Arc<Document>>) -> Vec<Param> {
+fn calligraphic_rows(doc: Option<Arc<Document>>, profiles: &OwnerProfiles) -> Vec<Param> {
     let values = CALLI.into_iter().enumerate().filter_map(|(i, (key, label, suffix, decimals))| {
         let (range, max) = (*Calligraphic::RANGES.get(i)?, *Calligraphic::MAX_VARIATION.get(i)?);
         Some(variation_row(key, tl!(label).into(), suffix, decimals, range, max))
     });
-    std::iter::once(preview_row(doc, "calligraphic")).chain(values).collect()
+    std::iter::once(preview_row(doc, profiles, "calligraphic")).chain(values).collect()
 }
 
-/// The Bristle rows: Shape, Size in the document's unit, the five sliders, then the stroke preview.
-fn bristle_rows(doc: Option<Arc<Document>>, unit: UnitKind) -> Vec<Param> {
-    let shapes = SHAPES.into_iter().map(|(id, label)| (id.to_string(), Label::from(tl!(label)))).collect();
+/// The Bristle rows: Shape (with a stroke preview per tip shape in its menu), Size in the
+/// document's unit, the five sliders, then the stroke preview.
+fn bristle_rows(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
     let (lo, hi) = Bristle::SIZE_RANGE;
-    let mut rows = vec![
-        Param::new("shape", tl!("Shape:"), ParamKind::choice(shapes, Some("roundPoint".into()))),
-        Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit),
-    ];
+    let mut rows = vec![bristle_shape_row(), Param::new("size", tl!("Size:"), ParamKind::number(Some(lo), Some(hi), lo, 1.0, 1)).unit(unit)];
     rows.extend(BRISTLE.into_iter().map(|(key, label, range)| bristle_slider(key, tl!(label), range)));
-    rows.push(preview_row(doc, "bristle"));
+    rows.push(preview_row(doc, profiles, "bristle"));
     rows
 }
 
-/// A Bristle slider, kept within `range` while typed or dragged. A custom row: a value set by command
-/// outside the range is kept and clamped on OK ([`params`]), not refused.
+/// The Bristle Shape menu: each tip shape entry shows a miniature bristle stroke preview beside its
+/// name in the dropdown and on the closed field.
+fn bristle_shape_row() -> Param {
+    let entries: Vec<Entry<String>> = SHAPES.into_iter().map(|(id, label)| Entry::new(id.to_string(), tl!(label))).collect();
+    Param::custom("shape", tl!("Shape:"), move |ui, d, _| {
+        let current = string(d, "shape");
+        let shown = Select::new(tl!("Shape:"), Bind::given(current), &entries)
+            .picture(|shape, cx, rect| {
+                stroke_preview(
+                    cx,
+                    rect,
+                    None,
+                    "bristle",
+                    json!({
+                        "shape": shape,
+                        "size": 10.0,
+                        "length": 100.0,
+                        "density": 50.0,
+                        "thickness": 50.0,
+                        "opacity": 75.0,
+                        "stiffness": 50.0,
+                    }),
+                );
+            })
+            .picture_aspect(ThumbAspect::new(3, 1))
+            .id_salt("shape")
+            .show(ui);
+        if let Some(picked) = shown.events.committed() {
+            d.set("shape", picked.as_str());
+        }
+        shown.response.clone()
+    })
+    .opens_with("roundPoint")
+    .on_set(|f: &mut DialogFields, key: &str, value: Value| set_choice(f, key, &value, SHAPES.iter().map(|(id, _)| *id)))
+}
+
+/// A Bristle slider, kept within `range` while typed or dragged. A value set from outside it past the range is
+/// refused ([`set_number`]).
 fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> Param {
     Param::custom(key, label, move |ui, d, _| {
-        let shown =
-            SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1).layout(SliderFieldLayout::Inline).id_salt(key).show(ui);
+        let shown = SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1)
+            .layout(SliderFieldLayout::Inline)
+            .step(1.0)
+            .typed_decimals(0)
+            .unit_kind(UnitKind::Percent)
+            .field_decimals(FieldDecimals::Fixed(0))
+            .id_salt(key)
+            .show(ui);
         if let Some(v) = shown.edit.events.landed() {
             d.set(key, *v);
         }
         shown.edit.response.clone()
     })
+    .on_set(set_number)
 }
 
 /// One Calligraphic value: its number, the mode of its variation, and (enabled while the mode is not
 /// Fixed) the variation's amount. Automation sets the three fields through the one row.
 fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals: usize, range: (f64, f64), max: f64) -> Param {
     let (mode_id, variation_id) = (mode_key(key), variation_key(key));
-    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect();
+    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect();
     let companions = [mode_id.clone(), variation_id.clone()];
     let name = label.clone();
     Param::custom(key, label, move |ui, d, _| {
         let mode = string(d, &mode_id);
         let mut edits: Vec<(String, FieldValue)> = Vec::new();
-        let shown = Row::new().show(ui, |ui, _| {
+        let spread = clamped(d, &variation_id, (0.0, max));
+        // The help line under a Variation of 0 is longer than the field: the row then breaks at the dialog's line
+        // length instead of making the dialog wider.
+        let helped = mode != Variation::Fixed.id() && spread == 0.0;
+        let row = if helped { Row::new().wrap(true) } else { controls_row() };
+        let shown = row.show(ui, |ui, _| {
             let typed = NumberField::new(name.clone(), Bind::given(Some(clamped(d, key, range))))
                 .range(range.0..=range.1)
                 .unit(suffix)
@@ -573,8 +697,7 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
             if let Some(picked) = Select::new(name.clone(), Bind::given(mode.clone()), &entries).id_salt("mode").show(ui).events.committed() {
                 edits.push((mode_id.clone(), FieldValue::Text(picked.clone())));
             }
-            let spread = clamped(d, &variation_id, (0.0, max));
-            let field = Field::new(tl!("Variation:")).id_salt("variation");
+            let field = Field::new(tl!("Variation:")).id_salt("variation").sizing(Sizing::Content);
             super::variation::zero_variation_help(field, mode != Variation::Fixed.id(), spread).show(ui, |ui, _| {
                 let typed = NumberField::new(tl!("Variation:"), Bind::given(Some(spread)))
                     .range(0.0..=max)
@@ -594,18 +717,51 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
         shown.output
     })
     .companions(companions)
-    .full_width()
+    .on_set(set_varied)
 }
 
-/// Preview the stroke painted with the current brush settings and the resources of `doc`.
-/// A Calligraphic brush also shows its nib.
-fn preview_row(doc: Option<Arc<Document>>, ty: &str) -> Param {
-    let ty = ty.to_owned();
+/// The drawing whose resources the stroke preview paints with, as it was when the dialog opened, in the profiles the
+/// drawing has now.
+struct PreviewDrawing {
+    /// The [`vectorcraft_render::color_settings_key`] of the profiles that `doc` shows its colors through.
+    key: Option<u64>,
+    doc: Arc<Document>,
+}
+
+impl PreviewDrawing {
+    fn new(doc: Arc<Document>, profiles: &OwnerProfiles) -> Self {
+        Self { key: profiles.last_known().map(|profiles| vectorcraft_render::color_settings_key(&profiles)), doc }
+    }
+
+    /// The drawing to paint with while its profiles are `profiles`: a new copy only once they changed.
+    fn through(&mut self, profiles: &OwnerProfiles) -> Arc<Document> {
+        if let Some(profiles) = profiles.last_known() {
+            let key = Some(vectorcraft_render::color_settings_key(&profiles));
+            if self.key != key {
+                let settings = profiles.settings();
+                let mut doc = Document::clone(&self.doc);
+                doc.color_profiles = ColorProfiles { rgb: Some(settings.rgb.clone()), cmyk: Some(settings.cmyk.clone()) };
+                self.doc = Arc::new(doc);
+                self.key = key;
+            }
+        }
+        self.doc.clone()
+    }
+}
+
+/// Preview the stroke painted with the current brush settings and the resources of `doc`, in the colors that `profiles`
+/// show them in. A Calligraphic brush also shows its nib. The preview of a brush made of art samples the Key Color.
+fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -> Param {
+    let key_color_fields: &[&str] = if matches!(ty, "calligraphic" | "bristle") { &[] } else { &brush_art_options::KEY_COLOR_FIELDS };
+    let (ty, profiles) = (ty.to_owned(), profiles.clone());
+    let drawing = doc.map(|doc| Mutex::new(PreviewDrawing::new(doc, &profiles)));
     Param::custom("preview", "", move |ui, d, _| {
+        let doc = drawing.as_ref().map(|drawing| drawing.lock().unwrap_or_else(PoisonError::into_inner).through(&profiles));
         let nib = (ty == "calligraphic").then(|| calligraphic(d));
         let mut def = match &nib {
             Some(c) => serde_json::to_value(c).unwrap_or_default(),
-            None if ty != "bristle" => brush_art_options::edited_def(d),
+            // The sampled Key Color reads through the document's profiles.
+            None if ty != "bristle" => profiles.scoped(|| brush_art_options::edited_def(d)),
             None => params(d),
         };
         let sampling = doc.is_some() && flag(d, "keyColorPick") && string(d, "colorization") == "hueShift";
@@ -618,34 +774,76 @@ fn preview_row(doc: Option<Arc<Document>>, ty: &str) -> Param {
                 }
             }
         }
-        let (doc, extent) = (doc.as_deref(), PictureSize::Sample(ThumbSize::Large));
-        Row::new()
-            .show(ui, |ui, _| {
-                if let Some(c) = &nib {
-                    Picture::painter("", ThumbAspect::new(10, 7), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
-                }
-                let wide = if nib.is_some() { ThumbAspect::new(34, 10) } else { ThumbAspect::new(48, 10) };
-                let preview =
-                    Picture::painter(tl!("Brush Preview"), wide, |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone())).extent(extent).show(ui);
-                if sampling && let Some(doc) = doc {
-                    let sample = ui
-                        .interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::Crosshair);
-                    sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
-                    if sample.clicked() {
-                        let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
-                        let def = preview_definition(&ty, def.clone());
-                        if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
-                            d.set("keyColor", FieldValue::Json(json!(color)));
-                            d.set("keyColorPick", false);
-                        }
+        let doc = doc.as_deref();
+        let stroke = if nib.is_some() { NIB_STROKE_SAMPLE } else { STROKE_SAMPLE };
+        let extent = sample_extent(ui, stroke);
+        let mut pictures = |ui: &mut Ui| {
+            if let Some(c) = &nib {
+                let extent = PictureSize::Sample(ThumbSize::Large);
+                Picture::painter("", ratio(NIB_SAMPLE), |cx, rect| nib_preview(cx, rect, c)).extent(extent).show(ui);
+            }
+            let preview = Picture::painter(tl!("Brush Preview"), ratio(stroke), |cx, rect| stroke_preview(cx, rect, doc, &ty, def.clone()))
+                .extent(extent)
+                .show(ui);
+            if sampling && let Some(doc) = doc {
+                let sample =
+                    ui.interact(preview.rect, preview.id.with("key-color-sample"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Crosshair);
+                sample.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Sample Key Color from Brush Preview")));
+                if sample.clicked() {
+                    let at = sample.interact_pointer_pos().unwrap_or_else(|| sample.rect.center());
+                    let def = preview_definition(&ty, def.clone());
+                    if let Some(color) = crate::panels::brushes::sample_definition(doc, &def, preview.rect, at, ui.ctx().pixels_per_point()) {
+                        d.set("keyColor", FieldValue::Json(json!(color)));
+                        d.set("keyColorPick", false);
                     }
                 }
-            })
-            .output
+            }
+        };
+        let one_line = if nib.is_some() { samples_fit(ui, &[NIB_SAMPLE, stroke]) } else { samples_fit(ui, &[stroke]) };
+        if one_line { Row::new().show(ui, |ui, _| pictures(ui)).output } else { sample_stack(extent).show(ui, |ui, _| pictures(ui)).output }
     })
-    .companions(["keyColor", "keyColorPick"])
+    .companions(key_color_fields.iter().copied())
+    .on_set(brush_art_options::set_key_color)
     .full_width()
+}
+
+/// The width and the height of the nib preview, as a ratio.
+const NIB_SAMPLE: (u16, u16) = (10, 7);
+
+/// The width and the height of the stroke preview beside the nib preview, as a ratio.
+const NIB_STROKE_SAMPLE: (u16, u16) = (34, 10);
+
+/// The width and the height of a stroke preview of its own, as a ratio.
+const STROKE_SAMPLE: (u16, u16) = (48, 10);
+
+/// The aspect of a picture `wide` to `high`.
+pub(super) fn ratio((wide, high): (u16, u16)) -> ThumbAspect {
+    ThumbAspect::new(wide, high)
+}
+
+/// Whether `ui` has the room for large samples of these ratios of width to height side by side.
+fn samples_fit(ui: &Ui, samples: &[(u16, u16)]) -> bool {
+    let tokens = &Env::of(ui).tokens;
+    let pictures: f32 = samples.iter().map(|&(wide, high)| tokens.size.thumb.sample.lg * f32::from(wide) / f32::from(high)).sum();
+    let gaps = tokens.space.gap.row * samples.len().saturating_sub(1) as f32;
+    // A dialog as wide as its samples offers them their own width, less a rounding.
+    pictures + gaps <= ui.available_width() + 0.5
+}
+
+/// The extent of a large sample of this ratio of width to height in `ui`: the width of the room where it is narrower
+/// than the sample. The sample goes in a [`sample_stack`].
+pub(super) fn sample_extent(ui: &Ui, sample: (u16, u16)) -> PictureSize {
+    if samples_fit(ui, &[sample]) { PictureSize::Sample(ThumbSize::Large) } else { PictureSize::Fill }
+}
+
+/// The stack that holds a sample of `extent`: as wide as the room for a sample that fills it.
+pub(super) fn sample_stack(extent: PictureSize) -> Stack<'static> {
+    if extent == PictureSize::Fill { Stack::new().fill_width() } else { Stack::new() }
+}
+
+/// The row of a value's controls. A control that has no room beside the others goes on the next line.
+pub(super) fn controls_row() -> Row {
+    Row::new().wrap(true).wrap_width(WrapWidth::Room)
 }
 
 /// A stroke painted with the brush the fields describe (type `ty`, definition fields `def`), with
@@ -719,32 +917,13 @@ fn nib_preview(cx: &ContentPainterCx, r: Rect, c: &Calligraphic) {
 /// is too long, keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
     let name = string(d, "name").trim().to_string();
-    app.run("brush.options", json!({ "name": string(d, "__brush"), "newName": name, "params": params(d) })).map(|_| ())
+    let from = string(d, "__brush");
+    let out = app.run("brush.options", json!({ "name": from, "newName": name, "params": params(d) }))?;
+    if let Some(name) = out["name"].as_str() {
+        crate::panels::brushes::renamed(app, &from, name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod document_tests {
-    use super::*;
-    use crate::dialogs::tests_export;
-
-    #[test]
-    fn brush_options_does_not_rename_the_other_drawings_brush() {
-        let (mut app, _) = tests_export::app(1);
-        open(&mut app, Some("Diamonds")).unwrap();
-        tests_export::set(&mut app, "name", json!("Source diamonds"));
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        let previous = app.run("brush.get", json!({"name": "Diamonds"})).unwrap();
-        let undo = app.session.active().unwrap().history.undo.len();
-        let error = tests_export::try_confirm(&mut app).expect_err("Brush Options must refuse the other drawing");
-        assert!(error.contains("original drawing"), "{error}");
-        assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap(), previous);
-        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
-        assert_eq!(tests_export::fields(&app)["name"], "Source diamonds");
-        app.run("document.activate", json!({"index": 0})).unwrap();
-        tests_export::try_confirm(&mut app).unwrap();
-        assert_eq!(app.run("brush.get", json!({"name": "Source diamonds"})).unwrap()["name"], "Source diamonds");
-    }
-}

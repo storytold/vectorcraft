@@ -1,0 +1,49 @@
+[package]
+name = "vectorcraft-flatten"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft flattening: transparent art made opaque, and strokes, patterns, repeats, symbols and placed documents made plain art"
+
+[lints]
+workspace = true
+
+[features]
+# The internals and counters that the engine's tests of flattening read.
+test-access = []
+
+[dependencies]
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-pathops = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { version = "0.10", default-features = false }
+vectorcraft-brush = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+# The resolution and preview of an image whose plates are renamed.
+vectorcraft-import = { workspace = true }
+vectorcraft-plugins = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-tools = { workspace = true }
+vectorcraft-trace = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+wat = { workspace = true }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "symbol-read-count"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-flatten = { path = ".", features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["test-access"] }
+vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"] }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support/cmd/flatten/compose/tests.rs"]

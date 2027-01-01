@@ -12,8 +12,10 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
-use super::edit::{roots_of, selected_roots};
-use super::pathops::{Style, pf_leaves, shape_node, style_of, with_trim_param};
+use super::edit::{roots_in_paint_order, selected_roots};
+use super::intertwine::fit_freed_wraps;
+use super::pathops::{INCOMPLETE_EFFECT_WARNING, Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
+use super::textwrap_results::{append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -47,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected → {ids}",
+            "{ids?: [id…] (selected first; default: the selection)} the selected compound shapes (and those holding the selected objects) become their members again, as they were before Make Compound Shape, selected; when a shape has text wrap options, its shown members get them in place of their own, unless their outlines together are over 20,000 anchors and subpaths and larger than the shape's → {ids}",
             has_compound_shape,
             release
         ),
@@ -56,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a geometry effect could not be applied in full, a stroke outline was too complex to trim, or an area lost text wrap options because wrapping text around it would take too much work, warningDetails?: with an incomplete effect or lost options, the same warnings as separate strings}",
             has_compound_shape,
             expand
         ),
@@ -82,12 +84,13 @@ fn shape_of(d: &Document, id: NodeId) -> Option<NodeId> {
 fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut shapes: Vec<NodeId> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for id in st.selection.in_paint_order(&st.doc) {
-        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| !shapes.contains(shape)) {
+        if let Some(shape) = shape_of(&st.doc, id).filter(|shape| seen.insert(*shape)) {
             shapes.push(shape);
         }
     }
-    Ok(roots_of(&st.doc, shapes))
+    Ok(roots_in_paint_order(&st.doc, &shapes))
 }
 
 /// The members of compound shapes that the selected objects are or are in, in selection order and
@@ -168,8 +171,16 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let no_area = order.iter().any(|n| adds_no_area(d, n, &hook));
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
+        super::intertwine::check_joining(d, &roots, C)?;
+        // A selected copy of a raised member is a shape like the others selected.
+        for id in &roots {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if n.extras().raised_copy {
+                n.extras_mut().raised_copy = false;
+            }
+        }
         let gid = d.alloc_id();
-        let id = d.wrap(&roots, |children| {
+        let id = super::textwrap::wrap_objects(d, &roots, |children| {
             let children = children
                 .into_iter()
                 .map(|c| {
@@ -213,43 +224,63 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
         if subpaths.iter().all(|sp| sp.closed) {
             return false;
         }
-        let closed = |sp: &SubPath| {
-            let mut sp = sp.clone();
-            sp.closed = true;
-            sp
-        };
         // An area that can't be measured counts as an area, so a failed measurement gives no warning.
         let no_area = |p: PathData| po::try_area(&p, rule).is_ok_and(|a| a <= 0.0);
         subpaths.iter().filter(|sp| !sp.closed).any(|sp| {
             // The signed-area test alone only holds for nonzero: evenodd can fill nothing where
             // the signed area is not zero (a contour traced twice).
-            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(closed(sp)))
-        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| closed(sp)).collect())))
+            !(rule == FillRule::NonZero && po::encloses_area(sp)) && no_area(PathData::single(sp.closed_for_fill()))
+        }) || (subpaths.len() > 1 && no_area(PathData::new(subpaths.iter().map(|sp| sp.closed_for_fill()).collect())))
     })
+}
+
+/// Takes the members of the compound shapes inside `art` that their own effects leave nothing of: they
+/// add no area, so they give no paint.
+fn empty_shapes_without_area(d: &Document, art: &mut Node) {
+    for c in art.children_mut().into_iter().flatten() {
+        if c.is_compound_shape() {
+            if super::pathops::effect_leaves_nothing(d, c) {
+                *c = Arc::new(Node::group(c.id, vec![]));
+            }
+        } else if c.children().is_some() {
+            empty_shapes_without_area(d, Arc::make_mut(c));
+        }
+    }
 }
 
 /// The paint and transparency of the frontmost shape `n` adds to a compound shape's area, from the
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
-/// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
-/// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// `hook`); type its first style; a compound shape its own; a group or an Intertwine those of its
+/// frontmost member that has a shape. A shape taken from inside a group or an Intertwine, or from the
+/// art of a blend, an envelope or a warped group, also takes that object's opacity and blend mode.
+/// `None` for a hidden object, and for a compound shape that its own effects leave nothing of, which
+/// add no area; a shape in that art that the effects leave no points of gives no paint.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
-    if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
+    if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
+        return None;
+    }
+    if let Some(mut art) = effects::shape_art(Some(d), n, Some(hook)) {
+        empty_shapes_without_area(d, &mut art);
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
         let inside = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !art.is_compound_shape();
-        return lv.last().map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
+        return lv.iter().rfind(|l| has_points(l)).map(|l| if inside { style_of(l).within(n) } else { style_of(l) });
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
-            children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            super::pathops::shape_members(n).rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        }
+        NodeKind::Intertwine { children } => {
+            // The copy of a raised member adds no shape.
+            let mut shapes = children.iter().rev().filter(|c| !c.extras().raised_copy);
+            shapes.find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);
-            lv.last().map(style_of)
+            lv.iter().rfind(|l| has_points(l)).map(style_of)
         }
     }
 }
@@ -280,11 +311,12 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.release", "select a compound shape"));
     }
-    let ids = s.edit("Release Compound Shape", |d, sel| {
+    let ids = s.edit_keeping_template_sources("Release Compound Shape", &shapes, |d, sel| {
         let (mut items, mut released) = (vec![], vec![]);
         for id in &shapes {
-            let members = d.node(*id).and_then(Node::children).ok_or(EngineError::NoNode(*id))?;
-            let out: Vec<Node> = members
+            let shape = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            let members = shape.children().ok_or(EngineError::NoNode(*id))?;
+            let mut out: Vec<Node> = members
                 .iter()
                 .map(|c| {
                     let mut c = (**c).clone();
@@ -293,6 +325,7 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            shape.give_text_wrap(&mut out);
             items.push((*id, out));
         }
         d.insert_beside(items, true)?;
@@ -313,13 +346,23 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.expand", "select a compound shape"));
     }
-    let ids = s.edit(LABEL, |d, sel| {
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, bool)> {
+        let before = d.clone();
         let (mut items, mut made) = (vec![], vec![]);
+        let mut incomplete = false;
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
             let hook = |c: &Node| effects::outline_object(Some(d), c);
-            let area = effects::compound_shape_area(Some(d), &shape, Some(&hook))
-                .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+            // In a clipping path, placed documents take part as their frames, by which it clips.
+            let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
+            // The area as the canvas shows it, also when an effect of a member is left incomplete.
+            let (area, partial) =
+                effects::noting_incomplete_effects_as_drawn(|| effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook)));
+            if partial {
+                effects::note_incomplete_effect();
+                incomplete = true;
+            }
+            let area = area.ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
             if area.is_empty() {
                 return Err(EngineError::Other(format!("{LABEL} produced an empty result")));
             }
@@ -328,12 +371,21 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
+            note_dropped(n.take_shared_text_wrap(&[&shape]));
             made.push(n.id);
             items.push((*id, vec![n]));
         }
-        d.insert_beside(items, true)?;
+        // The box of a compound shape holds all its members, also what they cut away.
+        d.keep_envelope_sources(&shapes, |d| d.insert_beside(items, true))?;
+        fit_freed_wraps(&before, d, made.iter().copied())?;
         sel.set(made.iter().copied());
-        Ok(made)
-    })?;
-    Ok(ids_json(&ids))
+        Ok((made, incomplete))
+    };
+    let ((ids, incomplete), wrap_dropped) = with_dropped(|| s.edit(LABEL, expand))?;
+    let mut reply = ids_json(&ids);
+    if incomplete {
+        append_warning(&mut reply, INCOMPLETE_EFFECT_WARNING);
+    }
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }

@@ -36,7 +36,7 @@ impl MirrorAxis {
         if !angle.is_finite() || !finite(center) || !doc.is_editable(*id) {
             return None;
         }
-        let bounds = n.geometric_bounds_with(&doc.symbol_boxes())?;
+        let bounds = n.geometric_bounds_with(doc.node_boxes().of(n))?;
         let (sin, cos) = angle.to_radians().sin_cos();
         let direction = Vec2::new(cos, sin);
         let mut extent = 0.0_f64;
@@ -60,22 +60,40 @@ impl MirrorAxis {
             return None;
         }
         let axis = Self::of(cx.doc, cx.selection, cx.zoom)?;
-        if axis.ends.iter().any(|q| q.distance(p) <= cx.tol(f64::from(END_REACH))) {
-            return Some((axis, true));
+        let rotate = axis.hit_rotation(cx, p)?;
+        Some((axis, rotate))
+    }
+
+    fn hit_rotation(&self, cx: &ToolContext, p: Point) -> Option<bool> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        if self.ends.iter().any(|q| q.distance(p) <= cx.tol(f64::from(END_REACH))) {
+            return Some(true);
         }
         // The center is its own move handle. Keep it ahead of bounding-box handles when the two
         // happen to overlap; the rest of the axis line yields to those handles below.
-        if axis.center.distance(p) <= cx.tol(f64::from(REACH)) {
-            return Some((axis, false));
+        if self.center.distance(p) <= cx.tol(f64::from(REACH)) {
+            return Some(false);
         }
-        let d = axis.ends[1] - axis.ends[0];
+        let d = self.ends[1] - self.ends[0];
         let length = d.hypot();
         if !length.is_finite() || length <= 0.0 {
             return None;
         }
         let unit = d / length;
-        let along = (p - axis.ends[0]).dot(unit).clamp(0.0, length);
-        ((axis.ends[0] + unit * along).distance(p) <= cx.tol(f64::from(REACH)) && !crate::select::bbox_handle_at(cx, p)).then_some((axis, false))
+        let along = (p - self.ends[0]).dot(unit).clamp(0.0, length);
+        ((self.ends[0] + unit * along).distance(p) <= cx.tol(f64::from(REACH)) && !crate::select::bbox_handle_at(cx, p)).then_some(false)
+    }
+
+    /// The cursor at `p` for this already measured axis.
+    pub fn cursor_at(&self, cx: &ToolContext, p: Point) -> Option<Cursor> {
+        let rotate = self.hit_rotation(cx, p)?;
+        Some(self.part_cursor(cx, p, rotate))
+    }
+
+    fn part_cursor(&self, cx: &ToolContext, p: Point, rotate: bool) -> Cursor {
+        if rotate { Cursor::rotate_about_in_view(self.center, p, cx.view_angle()) } else { Cursor::Move }
     }
 }
 
@@ -85,7 +103,7 @@ fn finite(p: Point) -> bool {
 
 pub fn cursor(cx: &ToolContext, p: Point) -> Option<Cursor> {
     let (axis, rotate) = MirrorAxis::hit(cx, p)?;
-    Some(if rotate { Cursor::rotate_about_in_view(axis.center, p, cx.view_angle()) } else { Cursor::Move })
+    Some(axis.part_cursor(cx, p, rotate))
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +128,7 @@ impl MirrorDrag {
     }
 
     pub fn cursor(&self, cx: &ToolContext, p: Point) -> Cursor {
-        if self.rotate { Cursor::rotate_about_in_view(self.axis.center, p, cx.view_angle()) } else { Cursor::Move }
+        self.axis.part_cursor(cx, p, self.rotate)
     }
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point, mods: Mods) -> Vec<Action> {
@@ -173,8 +191,10 @@ mod tests {
             cx.zoom = zoom;
             let axis = MirrorAxis::of(&doc, &selection, zoom).unwrap();
             assert_eq!(cursor(&cx, axis.center), Some(Cursor::Move));
+            assert_eq!(axis.cursor_at(&cx, axis.center), cursor(&cx, axis.center));
             for end in axis.ends {
                 assert!(MirrorAxis::hit(&cx, end).unwrap().1);
+                assert_eq!(axis.cursor_at(&cx, end), cursor(&cx, end));
             }
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(6.0 / zoom, 0.0)).is_some());
             assert!(MirrorAxis::hit(&cx, axis.center + Vec2::new(10.0 / zoom, 0.0)).is_none());
@@ -183,6 +203,7 @@ mod tests {
             assert!(!drag.adjusting());
             cx.show_bbox = false;
             assert!(MirrorAxis::hit(&cx, axis.center).is_none());
+            assert!(axis.cursor_at(&cx, axis.center).is_none());
         }
         for zoom in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(MirrorAxis::of(&doc, &selection, zoom).is_none());
@@ -190,5 +211,35 @@ mod tests {
         let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!() };
         spec.kind = RepeatKind::Mirror { angle: f64::NAN, center: Point::ZERO };
         assert!(MirrorAxis::of(&doc, &selection, 1.0).is_none());
+    }
+
+    /// The controls of each kind of repeat of a symbol instance are placed a second time without
+    /// measuring the symbol's art again.
+    #[test]
+    fn repeat_controls_keep_the_measurements_of_symbol_art() {
+        use crate::{repeat_grid::GridHandles, repeat_radial::RadialHandles};
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+        let measured = |spec: fn(Vec<Arc<vectorcraft_doc::Node>>) -> RepeatSpec, placed: fn(&Document, &Selection) -> bool| {
+            let (mut doc, rect) = doc_with_rect();
+            let art = doc.remove(rect).unwrap();
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+            let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY };
+            let source = vectorcraft_doc::Node::new(doc.alloc_id(), kind);
+            let id = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, vectorcraft_doc::Node::new(id, NodeKind::Repeat(spec(vec![Arc::new(source)])))).unwrap();
+            let mut selection = Selection::default();
+            selection.set([id]);
+            let count = || {
+                let before = vectorcraft_doc::art_boxes_measured();
+                assert!(placed(&doc, &selection), "the controls are shown");
+                vectorcraft_doc::art_boxes_measured() - before
+            };
+            (count() > 0, count())
+        };
+        let mirror = measured(|s| RepeatSpec::mirror(s, 90.0, 10.0), |d, s| MirrorAxis::of(d, s, 1.0).is_some());
+        let grid = measured(|s| RepeatSpec::grid(s, 20.0, 20.0), |d, s| GridHandles::of(d, s, None, 1.0).is_some());
+        let radial = measured(|s| RepeatSpec::radial(s, 8, Some(100.0)), |d, s| RadialHandles::of(d, s, None, 1.0).is_some());
+        assert_eq!([mirror, grid, radial], [(true, 0); 3], "measured the first time and kept for the second");
     }
 }

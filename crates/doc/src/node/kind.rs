@@ -38,19 +38,26 @@ pub enum NodeKind {
         #[serde(default = "yes")]
         printable: bool,
         children: Vec<Arc<Node>>,
-        /// Layer clipping mask: the first (bottom-most) child clips the others, as in a clip group.
+        /// Layer clipping mask: its clipping path ([`Node::clipping_path_index`]) clips the others, as in
+        /// a clip group.
         #[serde(default, skip_serializing_if = "crate::skip::is_default")]
         clip: bool,
         /// Layer Options → Preview: off, the layer's art is drawn (and clicked) in outline on screen
         /// (Ctrl-click its eye in the Layers panel).
         #[serde(default = "yes", skip_serializing_if = "crate::skip::is_true")]
         preview: bool,
-        /// Layer Options → Dim Images to: on screen, images on the layer show faded to this
-        /// percentage (0–100); `None`: not dimmed.
+        /// Layer Options → Dim Images to: on screen, images show faded to this percentage
+        /// (0–100); when `dim_all_art` is also on for a template layer, all of its art fades.
+        /// `None`: not dimmed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dim_images: Option<u8>,
+        /// Layer Options → Dim All Art: on screen, a template layer with `dim_images` set fades
+        /// all of its art (vectors, type, effects and images) instead of only its images.
+        #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+        dim_all_art: bool,
     },
-    /// A group. With `clip`, the first (bottom-most) child is the clipping path.
+    /// A group. With `clip`, a clip group: its marked child is the clipping path, else its first
+    /// (bottom-most) child ([`Node::clipping_path_index`]).
     Group {
         children: Vec<Arc<Node>>,
         #[serde(default)]
@@ -181,6 +188,8 @@ mod kind_de {
             preview: bool,
             #[serde(default)]
             dim_images: Option<u8>,
+            #[serde(default)]
+            dim_all_art: bool,
         },
         Group {
             children: Vec<Arc<Node>>,

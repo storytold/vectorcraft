@@ -2,7 +2,7 @@ use super::status_bar::ANIMATED_ZOOM_HINT;
 use super::{Cow, Ui, VectorcraftApp, menus};
 use craft::behavior::IconId;
 use craft::theme::ControlSize;
-use craft::ui::bars::{Bar, BarKind};
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Elide, Icon, Text};
 use craft::ui::primitives::IconSpec;
@@ -11,6 +11,22 @@ use craft::ui::style::Span;
 // PLAN: assumed `SlotKey` is a `&'static str` alias exported by the framework's layout module (hub-w1's slots).
 /// The key of the bottom slot that holds the hint bar.
 pub const HINT_SLOT: craft::ui::runtime::env::SlotKey = "hints";
+
+/// The hint of the Selection tool while a selected Repeater shows its handles.
+const REPEATER_HANDLES_HINT: &str = "selection.repeater";
+
+/// The hint of the Reflect tool while Draw the Reflect Axis with One Drag is on.
+const REFLECT_AXIS_HINT: &str = "reflect.axis";
+
+/// The hint of the Rotate tool while a drag turns the selected objects.
+const ROTATE_DRAG_HINT: &str = "rotate.drag";
+
+/// The hint of the Rotate tool while a drag turns only their bounding box.
+const ROTATE_DRAG_BOX_HINT: &str = "rotate.drag.box";
+
+/// The hint of the Rotate tool while a drag has no bounding box for B to turn: one of the reference point, a layer, a
+/// ruler guide or a part of a symbol.
+const ROTATE_NO_BOX_HINT: &str = "rotate.drag.noBox";
 
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
@@ -34,6 +50,22 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to select multiple objects  |  ", false),
             ("Alt+Drag", true),
             (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
+        ],
+        REPEATER_HANDLES_HINT => &[
+            ("Click", true),
+            (" the object to select  |  ", false),
+            ("Shift+Drag", true),
+            (" the spacing handle to change the horizontal and vertical spacing by the same distance  |  ", false),
+            ("Shift+Click", true),
+            (" to select multiple objects  |  ", false),
+            ("Alt+Drag", true),
+            (" the object to duplicate", false),
+            ("  |  ", false),
+            ("E", true),
+            (" while dragging a selection box to switch between touched and enclosed objects", false),
         ],
         "directSelection" => &[
             ("Click", true),
@@ -50,6 +82,20 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to add the group it is in  |  ", false),
             ("Shift+Click", true),
             (" to add", false),
+        ],
+        vectorcraft_tools::shared::ID => &[
+            ("Click", true),
+            (" a point or edge to select it in every shape that shares it  |  ", false),
+            ("Drag", true),
+            (" to move or bend them together, with the points on their edges, or from a fill to move what is selected  |  ", false),
+            ("Shift+Click", true),
+            (" to add or remove  |  ", false),
+            ("Alt+Click", true),
+            (" to add a point  |  ", false),
+            ("Cmd+Click", true),
+            (" to delete one  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain", false),
         ],
         vectorcraft_tools::select_by_path::ID => &[
             ("Drag", true),
@@ -344,7 +390,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Double-click the tool", true),
             (" for options", false),
         ],
-        "scissors" => &[("Click", true), (" a path to split it there  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)],
+        "scissors" => &[
+            ("Click", true),
+            (" a path to split it there  |  ", false),
+            ("Alt+Click", true),
+            (" a path to add an anchor point  |  ", false),
+            ("Shift+Alt+Click", true),
+            (" to also cut the width profile", false),
+        ],
         "knife" => &[
             ("Drag", true),
             (" across shapes to cut them  |  ", false),
@@ -403,11 +456,49 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Cmd", true),
             (" while dragging a handle to distort or shear", false),
         ],
-        "rotate" | "reflect" | "scale" | "shear" => &[
+        "rotate" => &[
             ("Click", true),
             (" to set the reference point  |  ", false),
             ("Drag", true),
             (" to transform  |  ", false),
+            ("B", true),
+            (" while dragging to turn only the bounding box  |  ", false),
+            ("Alt+Click", true),
+            (" for exact values", false),
+        ],
+        "reflect" | "scale" | "shear" | ROTATE_NO_BOX_HINT => &[
+            ("Click", true),
+            (" to set the reference point  |  ", false),
+            ("Drag", true),
+            (" to transform  |  ", false),
+            ("Alt+Click", true),
+            (" for exact values", false),
+        ],
+        ROTATE_DRAG_HINT => &[
+            ("B", true),
+            (" to turn only the bounding box  |  ", false),
+            ("Shift", true),
+            (" to turn in steps  |  ", false),
+            ("Alt", true),
+            (" to turn a copy  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
+        ],
+        ROTATE_DRAG_BOX_HINT => &[
+            ("B", true),
+            (" to turn the artwork again  |  ", false),
+            ("Shift", true),
+            (" to turn in steps  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
+        ],
+        REFLECT_AXIS_HINT => &[
+            ("Drag", true),
+            (" along the line to reflect across  |  ", false),
+            ("Alt", true),
+            (" as you release to reflect a copy  |  ", false),
+            ("Click", true),
+            (" to set the reference point  |  ", false),
             ("Alt+Click", true),
             (" for exact values", false),
         ],
@@ -467,7 +558,13 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Shift+Drag", true),
             (" in 45° steps  |  ", false),
             ("Point at a path", true),
-            (" to read its lengths and area", false),
+            (" to read its lengths and area  |  ", false),
+            ("Shift", true),
+            (" over a curve to see its normals  |  ", false),
+            ("Alt", true),
+            (" for the one at the pointer  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
         ],
         "objectsOnPath" => &[
             ("Click", true),
@@ -476,6 +573,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" a selected group's handles to rotate, space or move its objects  |  ", false),
             ("Double-click the tool", true),
             (" for options", false),
+        ],
+        "fitTextToPath" => &[
+            ("Click", true),
+            (" on a path or at a distance from it to run the selected text along it there  |  ", false),
+            ("Esc", true),
+            (" to go back to the last tool", false),
         ],
         "symbolSprayer" => &[
             ("Click or drag", true),
@@ -534,9 +637,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
         ],
         "symbolStyler" => &[
             ("Click or drag", true),
-            (" over symbols to apply a graphic style's fill  |  ", false),
+            (" over symbols to apply the fill of the style selected in the Graphic Styles panel  |  ", false),
             ("Alt+Drag", true),
-            (" to remove their fill and stroke overrides  |  ", false),
+            (" to reduce the style  |  ", false),
             ("[ or ]", true),
             (" to size the brush", false),
         ],
@@ -654,6 +757,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to start over", false),
         ],
+        vectorcraft_tools::addons::parallel_offset::ID => &[
+            ("Click", true),
+            (" a curve, move to a side, click again to create the offset  |  ", false),
+            ("Up/Down", true),
+            (" to change the distance (", false),
+            ("Shift", true),
+            (" for 10 steps)  |  ", false),
+            ("Esc", true),
+            (" to let go of the curve", false),
+        ],
         "hand" => &[("Drag", true), (" to pan the view", false)],
         "zoom" => &[
             ("Click", true),
@@ -767,11 +880,19 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
-    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT]) {
+    let mut seen = std::collections::HashSet::new();
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([
+        ANIMATED_ZOOM_HINT,
+        REPEATER_HANDLES_HINT,
+        REFLECT_AXIS_HINT,
+        ROTATE_DRAG_HINT,
+        ROTATE_DRAG_BOX_HINT,
+        ROTATE_NO_BOX_HINT,
+    ]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
-            if !text.is_empty() && !key && !v.contains(&text) {
+            if !text.is_empty() && !key && seen.insert(text) {
                 v.push(text);
             }
         }
@@ -792,8 +913,8 @@ fn lone_modifier(text: &str) -> Option<String> {
 }
 
 /// Returns the hint bar's segments for `tool`, with keys named as the menus name them (Alt and Ctrl on
-/// Windows and Linux, ⌥ and ⌘ on macOS). Every tool in the catalog and the Zoom tool's animated variant
-/// has a hint of its own. Other identifiers, such as the place cursor, have no tool hint and point to Search Commands.
+/// Windows and Linux, ⌥ and ⌘ on macOS). Every tool in the catalog, the Zoom tool's animated variant and
+/// the Selection tool's variant with a Repeater's handles have a hint of their own. Other identifiers, such as the place cursor, have no tool hint and point to Search Commands.
 pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'static, str>, bool)> {
     if let Some(segments) = hint_for(tool) {
         return shown_segments(segments);
@@ -809,7 +930,8 @@ pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'stati
 }
 
 /// Returns the hint bar's segments for `tool` as [`hint_segments`] shows them, using the Zoom tool's animated
-/// variant when `animated_zoom` is on. Every tool in the catalog and the Zoom tool's animated variant has a hint.
+/// variant when `animated_zoom` is on. Every tool in the catalog has a hint, and so do the two variants: the Zoom
+/// tool's animated one and the Selection tool's with a Repeater's handles.
 /// Returns `None` for any other identifier, such as the place cursor.
 pub(crate) fn tool_hint(tool: &str, animated_zoom: bool) -> Option<Vec<(Cow<'static, str>, bool)>> {
     let tool = if tool == "zoom" && animated_zoom { ANIMATED_ZOOM_HINT } else { tool };
@@ -830,9 +952,16 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             }
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
-                    let pretty = crate::keymap::chord_text(text);
-                    let shown = pretty.strip_suffix(key).map_or(pretty.clone(), |m| format!("{m}{}", tl!(key)));
-                    (Cow::Owned(shown), bold)
+                    let mut pretty = crate::keymap::chord_text(text);
+                    // A click or a drag is no key, so its chord comes back as written.
+                    if pretty == text && !crate::keymap::platform().is_mac() {
+                        pretty = pretty.replace("Cmd+", "Ctrl+");
+                    }
+                    if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
+                        pretty.truncate(prefix_len);
+                        pretty.push_str(tl!(key));
+                    }
+                    (Cow::Owned(pretty), bold)
                 }
                 _ => (Cow::Owned(crate::keymap::chord_text(tl!(text))), bold),
             }
@@ -840,14 +969,26 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
         .collect()
 }
 
-fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
+/// Returns the text the Help Bar shows now and which parts are bold.
+pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {
-            // While Cmd is held, the hints of the selection tool it lends.
-            let held = crate::canvas::held_mods(ctx);
+            // While Cmd is held, the hints of the selection tool it lends. A Repeater's handles take no press with
+            // Cmd, Ctrl or Alt held, so the Selection tool then keeps its own hint.
+            let held = crate::canvas::held_mods_for(app, ctx);
             let tool = app.session.shown_tool_id(&held);
-            let hint = if tool == "zoom" && crate::canvas::animated_zoom(&app.session.prefs) { ANIMATED_ZOOM_HINT } else { tool };
+            let modified = held.cmd || held.ctrl || held.alt;
+            let box_only = app.session.tool_rotating_box_only();
+            let hint = match tool {
+                "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
+                "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
+                "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
+                "rotate" if box_only == Some(true) => ROTATE_DRAG_BOX_HINT,
+                "rotate" if box_only.is_some() => ROTATE_DRAG_HINT,
+                "rotate" if app.session.tool_busy() => ROTATE_NO_BOX_HINT,
+                _ => tool,
+            };
             hint_segments(app, hint)
         }
     }
@@ -860,7 +1001,7 @@ pub(crate) fn hint_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<
 /// Shows the hint bar: the help icon and one line of the active tool's hint, bold segments in the strong face.
 pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let segments = bar_segments(app, ui.ctx());
-    Bar::new(tl!("Help Bar"), BarKind::Status).show(ui, |ui, _| {
+    let bar = Bar::new(tl!("Help Bar"), BarKind::Status).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
         Icon::new(IconSpec::svg(IconId::new("dc-help"))).size(ControlSize::Md).show(ui);
         let spans = segments
             .iter()
@@ -871,4 +1012,7 @@ pub fn hint_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             .collect();
         Text::styled(spans).elide(Elide::End).show(ui);
     });
+    if super::bar_hide_menu(ui, &bar.output.response, tl!("Help Bar"), tl!("Hide Help Bar"), &[]) {
+        super::hide_bar(app, "window.helpBar", tl!("Help Bar hidden. You can show it again from the Window menu."));
+    }
 }

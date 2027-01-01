@@ -1,18 +1,27 @@
 #[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
 use super::gpu;
 use super::nightly_session;
-use super::prefs::{flush, save_tick};
+use super::prefs::{save_at_exit, save_tick};
 #[cfg(not(target_os = "macos"))]
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
 #[cfg(target_os = "macos")]
-use super::{mac_window, open_documents};
+use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
+use vectorcraft_text::{FontWait, FontWaitGuard};
+use vectorcraft_ui_egui::application_frame::Phase;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 #[cfg(feature = "wgpu")]
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::hang_beacon::{self, BEACON, FrameTime, Stage};
+
+/// The window's frames don't wait for the installed fonts' first scan: type shows in the fonts
+/// loaded so far and is laid out again when the scan ends
+/// ([`vectorcraft_engine::Session::poll_fonts`]). What writes a document out waits.
+fn show_fonts_as_they_load() -> FontWaitGuard {
+    FontWait::default().not_waiting().enter()
+}
 
 impl eframe::App for App {
     // Each frame runs unconfined: it is the person at the keyboard's. The app confines what the
@@ -20,6 +29,7 @@ impl eframe::App for App {
     // (`VectorcraftApp::with_automation_roots`), which are in force elsewhere in the process.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Logic);
+        let _fonts = show_fonts_as_they_load();
         file_access::unconfined(|| {
             self.logic_frame(ctx, frame);
             embed::logic(ctx, || self.app.close_decision());
@@ -32,8 +42,12 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Without vsync, a main-window frame starts no sooner than the minimum interval after the
         // last one. eframe runs this hook once per frame, shown or not, before egui reads the input.
-        // The frame's time moves on by the wait, and the hang report's frame time starts after it.
+        // The frame's time moves on by the wait, and the hang report's frame time starts after it. The
+        // time since the last frame, for the same report, ends before it.
         if raw.viewport_id == egui::ViewportId::ROOT {
+            if let Some(ms) = self.drawing.started(std::time::Instant::now()) {
+                BEACON.drew(ms);
+            }
             if let Some(wait) = super::presentation::frame_wait(self.min_frame, self.last_frame_began.map(|t| t.elapsed())) {
                 std::thread::sleep(wait);
                 raw.time = raw.time.map(|time| time + wait.as_secs_f64());
@@ -41,12 +55,17 @@ impl eframe::App for App {
             self.last_frame_began = Some(std::time::Instant::now());
         }
         let _timed = BEACON.enter_timed(Stage::Input);
+        let _fonts = show_fonts_as_they_load();
         self.frame_start = Some(std::time::Instant::now());
         // On native Wayland the compositor moves no pointer for the pen: its moves and presses come
         // from the tablet reader, each move's reading into the pen source before it.
         if let Some(pen) = self.wayland_pen.as_mut() {
             pen.raw_input_hook(ctx, raw);
         }
+        // A pen whose tablet driver has Windows Ink turned off moves the mouse cursor: its readings
+        // go into the pen source before the frame's moves and presses take them.
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::frame(raw);
         // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
         super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
@@ -54,19 +73,17 @@ impl eframe::App for App {
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame(super::window_frame::main_window_fullscreen(raw));
         }
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.raw_input(raw);
         #[cfg(not(windows))]
         self.app.raw_input(ctx, raw);
         #[cfg(windows)]
         {
             use super::host_services::CLIPBOARD_KEYS;
-            use super::windows_clipboard::{remove_key_receipts, rewrite_text_with_key_receipts};
+            use super::windows_clipboard::remove_key_receipts;
 
             let mut receipts = CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.take_native(raw.viewport_id));
             let mut removed = Vec::new();
-            super::windows_alt_codes::raw_input_hook(ctx, raw, |index| removed.push(index));
-            remove_key_receipts(&mut receipts, &removed);
-            rewrite_text_with_key_receipts(raw, &mut receipts, super::windows_symbol_chars::raw_input_hook);
-            removed.clear();
             self.app.raw_input_with_removed_keys(ctx, raw, |index| removed.push(index));
             remove_key_receipts(&mut receipts, &removed);
             CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.set_native(raw.viewport_id, receipts));
@@ -76,10 +93,7 @@ impl eframe::App for App {
         {
             vectorcraft_ui_egui::sysclip::clear_shortcut_offers(ctx);
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.cut_error"))) {
-                self.app.status(vectorcraft_ui_egui::i18n::fmt(
-                    vectorcraft_ui_egui::i18n::t("Couldn't cut to the clipboard: {error}"),
-                    &[("error", &error)],
-                ));
+                self.app.status(format!("Couldn't cut to the clipboard: {error}"));
             }
             if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))) {
                 self.app.status(format!("Couldn't paste from the clipboard: {error}"));
@@ -89,12 +103,16 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Interface);
+        let _fonts = show_fonts_as_they_load();
         embed::before_ui(ui.ctx(), frame);
+        #[cfg(all(target_os = "macos", feature = "wgpu"))]
+        self.mac_frame.before_pass(&mut self.app, ui.ctx(), frame);
+        // Without the Application Frame the window has no buttons.
         #[cfg(target_os = "macos")]
-        {
+        if self.app.frame_phase() != Phase::Off {
             let bar = vectorcraft_ui_egui::chrome::APP_BAR_HEIGHT;
             let inset = mac_window::center_buttons(frame, ui.ctx().zoom_factor(), bar);
-            self.app.titlebar_inset = inset.unwrap_or(mac_window::DEFAULT_INSET);
+            self.app.titlebar_inset = inset.unwrap_or(0.0);
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -103,6 +121,8 @@ impl eframe::App for App {
         }
         file_access::unconfined(|| {
             self.app.ui(ui);
+            #[cfg(all(target_os = "macos", feature = "wgpu"))]
+            self.mac_frame.after_pass(&self.app, ui.ctx());
             if let Some((dir, previous)) = &self.pending_crash_notice {
                 let notice = vectorcraft_ui_egui::troubleshooting::earlier_session_error_drawn();
                 let drawn = ui.ctx().data_mut(|data| data.remove_temp::<bool>(notice)).unwrap_or(false);
@@ -118,6 +138,8 @@ impl eframe::App for App {
         if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
             ui.ctx().request_repaint_after(due.saturating_duration_since(now));
         }
+        #[cfg(windows)]
+        self.explorer_icons_tick(ui.ctx());
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -135,6 +157,14 @@ impl eframe::App for App {
         }
         self.end_frame(ui.ctx(), frame);
     }
+    /// Nothing while the Application Frame is off, so the desktop shows; else eframe's own color.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.app.frame_phase() == Phase::Framed {
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        } else {
+            [0.0; 4]
+        }
+    }
     // eframe passes the OpenGL context when its OpenGL renderer is built in (macOS, #11042).
     #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
@@ -149,11 +179,18 @@ impl eframe::App for App {
 impl App {
     /// The window is closing ([`eframe::App::on_exit`]).
     fn exit(&mut self) {
+        #[cfg(target_os = "linux")]
+        super::linux_stylus::app_closed();
         // The window is closing: saving and teardown are not timed for the hang report, and a report
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
+        // A graphics failure in the first frames ends the window here and starts the app again.
+        #[cfg(feature = "wgpu")]
+        let started_up = self.frames >= super::gpu::STARTUP_FRAMES;
+        #[cfg(not(feature = "wgpu"))]
+        let started_up = true;
+        file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();
@@ -161,6 +198,8 @@ impl App {
         // AppKit's terminate before `run_native` returns: the nightly session record is finished
         // here, and the return path after the event loop is then a no-op.
         nightly_session::finish_once();
+        #[cfg(all(windows, not(target_vendor = "win7")))]
+        super::windows_tablet::stop();
         // Dropping the app can wait for the clipboard handles to let go: the windows leave the
         // screen first (`quit_windows`).
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -186,6 +225,7 @@ impl App {
             let work_ms = start.elapsed().as_secs_f32() * 1000.0;
             let previous_total_ms = frame.info().cpu_usage.map(|s| s * 1000.0);
             BEACON.frame(FrameTime { work_ms, previous_total_ms }, self.app.session.documents().len());
+            BEACON.read_accessibility(ctx);
         }
         // Hide on macOS hides the window at once, before the window reports losing focus.
         let main_shown = ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
@@ -199,6 +239,7 @@ impl App {
             Some(id) => ctx.viewport_for(id, |vp| hang_beacon::after_frame(input && !handed_off.contains(&id), true, &vp.commands)),
             None => hang_beacon::after_frame(input, false, &[]),
         };
+        self.drawing.ended(stage, shown, std::time::Instant::now());
         BEACON.enter(stage);
     }
 
@@ -214,9 +255,9 @@ impl App {
             });
         }
         if self.graphics_lost && ctx.input(|i| i.viewport().close_requested()) {
-            // The window can't show the Save Changes question: it closes, and the next launch
-            // offers the changes back.
-            vectorcraft_ui_egui::background::wait_all(&mut self.app);
+            // The window can't show the Save Changes question: it closes once the files being
+            // written are done, and the next launch offers the changes back.
+            self.app.close_without_questions();
             return;
         }
         // An app that stays in Safe Mode leaves later launches to start their own app with plug-ins.
@@ -235,12 +276,21 @@ impl App {
             #[cfg(target_os = "macos")]
             let files = open_documents::take();
             #[cfg(not(target_os = "macos"))]
-            let files = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
-            if !files.is_empty() {
+            let request = single_instance::take_for_frame(safe_mode::staying_on(&self.app), single_instance::launch_with_plug_ins);
+            #[cfg(not(target_os = "macos"))]
+            let files = request.files;
+            #[cfg(target_os = "macos")]
+            let bring_forward = !files.is_empty();
+            #[cfg(not(target_os = "macos"))]
+            let bring_forward = !files.is_empty() || !request.rejected_names.is_empty();
+            if bring_forward {
                 bring_window_forward(ctx);
             }
             open_files(&mut self.app, held);
             open_files(&mut self.app, files);
+            #[cfg(not(target_os = "macos"))]
+            report_not_unicode(&mut self.app, &request.rejected_names);
+            vectorcraft_ui_egui::start_notices::files_asked(&mut self.app);
         }
         let now = ctx.input(|i| i.time);
         if let Some(w) = &self.winit_window {
@@ -252,8 +302,36 @@ impl App {
             }
         }
         self.app.tick(ctx);
-        if self.app.ui.status == "quit" {
+        #[cfg(target_os = "macos")]
+        mac_apple_events::answer();
+        // A hidden window runs the control channel's commands here, without a UI pass.
+        #[cfg(windows)]
+        self.explorer_icons_tick(ctx);
+        if self.app.quits() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Carries a change of Show App Icon Instead of Artwork in File Explorer to the thumbnail
+    /// handler. A run without preferences leaves the user's setting as it is.
+    #[cfg(windows)]
+    fn explorer_icons_tick(&mut self, ctx: &egui::Context) {
+        if !super::prefs::prefs_enabled() {
+            return;
+        }
+        let mut explorer = super::windows_explorer_icons::Registry::default();
+        let (on, now) = (self.app.session.prefs.explorer_app_icon, std::time::Instant::now());
+        let carried = self.explorer_icons.tick(on, now, &mut explorer);
+        if let Some(wait) = self.explorer_icons.retry_in(now) {
+            ctx.request_repaint_after(wait);
+        }
+        if let Err(e) = carried {
+            let message = format!("Couldn't change the icons File Explorer shows: {e}");
+            log::warn!("{message}");
+            // File › Exit's "quit" stays: the status carries it to the window.
+            if self.app.ui.status != "quit" {
+                self.app.status(message);
+            }
         }
     }
 }
@@ -278,10 +356,14 @@ fn end_before_teardown(frames: u64) {
 
 /// Report a loss of the window's graphics device to `loss`. The callback goes through `rs`, so
 /// egui-wgpu also knows of the loss and keeps the lost device's surfaces when the window closes,
-/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374).
+/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374). It marks the loss
+/// for the hang report itself, which may be written while the interface thread is stuck.
 #[cfg(feature = "wgpu")]
 pub(crate) fn watch_device_loss(rs: &eframe::egui_wgpu::RenderState, loss: GraphicsLoss, ctx: egui::Context) {
-    rs.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+    rs.set_device_lost_callback(move |reason, msg| {
+        BEACON.lose_graphics();
+        loss.report(&ctx, format!("{reason:?}: {msg}"));
+    });
 }
 
 #[cfg(all(test, feature = "wgpu"))]
@@ -317,6 +399,7 @@ mod tests {
         let _ = rs.device.poll(wgpu::PollType::Poll);
         assert!(loss.take().is_some(), "the app hears of the loss");
         assert!(rs.is_device_lost(), "egui-wgpu hears of the loss");
+        assert!(BEACON.graphics_lost(), "the hang report hears of the loss before a frame runs");
     }
 }
 

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use serde_json::json;
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
-use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, PathEffect, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FALLBACK_FAMILY, FontDb};
 
 use crate::*;
@@ -49,11 +49,12 @@ fn texts(d: &Document) -> Vec<String> {
     out
 }
 
-/// The bounds of the paths of `d` (the outlines type imports as), all together.
+/// The bounds of the paths of `d` that draw (the outlines type imports as), all together.
 fn ink(d: &Document) -> Rect {
     let mut b: Option<Rect> = None;
     d.walk(|n| {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke())
             && let Some(r) = n.geometric_bounds()
         {
             b = Some(b.map_or(r, |b| b.union(r)));
@@ -77,6 +78,67 @@ fn type_is_written_as_text_in_embedded_subset_fonts() {
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Hello World"]);
     // Outlined text has no font.
     assert!(!String::from_utf8_lossy(&pdf(&d, true).bytes).contains("/Font"));
+}
+
+/// Independent character fill alpha is written with both live text and glyph outlines.
+#[test]
+fn character_fill_opacity_survives_pdf_export() {
+    let mut st = style(24.0);
+    st.fill_opacity = 0.375;
+    let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Translucent label", st)]);
+    for outline in [false, true] {
+        let r = pdf(&d, outline);
+        let bytes = String::from_utf8_lossy(&r.bytes);
+        assert!(bytes.contains("/ca 0.375"), "missing character fill alpha (outline={outline})");
+        if !outline {
+            assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Translucent label"]);
+        }
+    }
+}
+
+/// A see-through fill paints a run's glyphs and bars as one path, under invisible text. An opaque one
+/// paints the glyphs as text.
+#[test]
+fn see_through_decorated_type_paints_one_fill_with_invisible_text() {
+    for (underline, strikethrough) in [(true, false), (false, true)] {
+        for fill_opacity in [0.5, 1.0] {
+            let st = CharStyle { fill_opacity, underline, strikethrough, ..style(40.0) };
+            let d = doc(vec![TextObject::point(Point::new(20.0, 60.0), "Hg", st)]);
+            assert_eq!(ops(&d).contains("3 Tr"), fill_opacity < 1.0, "{underline}, {strikethrough}, {fill_opacity}");
+        }
+    }
+}
+
+/// A see-through run stays live when overlapping glyphs share one PDF text object.
+#[test]
+fn see_through_run_outlines_only_overlaps_across_text_objects() {
+    for (text, tracking, leading, fill_opacity, outlined) in
+        [("HHH", -500.0, 60.0, 0.5, false), ("H\nH", 0.0, 60.0, 0.5, false), ("H\nH", 0.0, 1.0, 0.5, true), ("H\nH", 0.0, 1.0, 1.0, false)]
+    {
+        let st = CharStyle { fill_opacity, tracking, leading: Some(leading), ..style(48.0) };
+        let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+        let written = ops(&doc(vec![t]));
+        assert!(written.contains(" BT "), "{text:?} at {leading}: expected text");
+        assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?} at {leading}, opacity {fill_opacity}");
+    }
+}
+
+/// Gradient alpha counts when glyphs meet across text objects or with decoration bars.
+#[test]
+fn gradient_fill_outlines_only_visible_translucent_overlaps() {
+    for (text, underline) in [("Hg", true), ("H\nH", false)] {
+        for (stop_opacity, fill_opacity, outlined) in [(0.0, 1.0, false), (0.0, 0.5, false), (0.5, 1.0, true), (1.0, 1.0, false)] {
+            let mut gradient = Gradient::default();
+            for stop in &mut gradient.stops {
+                stop.opacity = stop_opacity;
+            }
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let st = CharStyle { fill, fill_opacity, underline, leading: Some(1.0), ..style(48.0) };
+            let t = TextObject::point(Point::new(20.0, 80.0), text, st);
+            let written = ops(&doc(vec![t]));
+            assert_eq!(written.contains(" 3 Tr "), outlined, "{text:?}, stop opacity {stop_opacity}, fill opacity {fill_opacity}");
+        }
+    }
 }
 
 /// Type that a Transform effect only moves and copies, on the type or on its group, is written as
@@ -169,6 +231,25 @@ fn line_break_hyphens_are_written_as_text_where_the_canvas_draws_them() {
     assert!(off < 0.5, "{real:?} vs {outlined:?}");
 }
 
+/// The hyphen that a font without one takes from the fallback font is written as text in that font:
+/// reopened, the export reads back whole, each hyphen where the canvas draws it.
+#[test]
+fn a_line_break_hyphen_from_the_fallback_font_is_written_as_text() {
+    let font = vectorcraft_text::test_fonts::limited_font("Pdfnohyphen Sans", "PdfnohyphenSans-Regular", "internatolz ").unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let st = CharStyle { font_family: "Pdfnohyphen Sans".into(), ..style(20.0) };
+    let d = doc(vec![hyphenated("internationalization internationalization", st, true)]);
+    let (drawn, hyphens) = drawn_with_hyphens(&d);
+    assert!(!hyphens.is_empty(), "the layout hyphenates: {drawn}");
+    let back = import_as(&pdf(&d, false).bytes, TextAs::Text);
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    assert_eq!(solid(&texts(&back).concat()), solid(&drawn));
+    let got = hyphen_origins(&back);
+    for p in &hyphens {
+        assert!(got.iter().any(|g| g.distance(*p) < 0.1), "a hyphen at {p:?}: {got:?}");
+    }
+}
+
 #[test]
 #[ignore = "requires pinned language data; run in packed-hyphenation workflow"]
 fn rfc93_packed_regional_pdf_de_ch() {
@@ -194,9 +275,8 @@ fn rfc93_packed_regional_pdf_de_ch() {
 #[test]
 fn line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them() {
     let db = FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canvas_draws_them; no font covers Hebrew");
         return;
     };
     let text = "שלוםעולם\u{AD}גדולמאוד\u{AD}ומאוד ירושלים\u{AD}שלזהב\u{AD}ובתלאביב";
@@ -231,6 +311,8 @@ fn kashidas_are_not_written_as_hyphens() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('ب') && f.covers('د') && f.covers('\u{0640}'))
     else {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: kashidas_are_not_written_as_hyphens; no font covers Arabic and the tatweel");
         return;
     };
     let text = "كتب ورد محمد";
@@ -303,7 +385,8 @@ fn real_text_lands_within_half_a_point_of_the_outlines() {
     mixed.runs = vec![
         TextRun { text: "x".into(), style: style(20.0), inline: None },
         TextRun { text: "2".into(), style: CharStyle { baseline_shift: 8.0, v_scale: 140.0, ..style(12.0) }, inline: None },
-        TextRun { text: " ok".into(), style: CharStyle { rotation: 20.0, ..style(20.0) }, inline: None },
+        TextRun { text: " o".into(), style: CharStyle { rotation: 20.0, ..style(20.0) }, inline: None },
+        TextRun { text: "k".into(), style: CharStyle { rotation: 90.0, ..style(20.0) }, inline: None },
     ];
     let mut on_path = TextObject::point(Point::ZERO, "along the arc", style(18.0));
     on_path.kind = TextKind::OnPath { path: arc(), start: 0.0, end: None };
@@ -317,6 +400,34 @@ fn real_text_lands_within_half_a_point_of_the_outlines() {
         let off = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().fold(0.0f64, |m, v| m.max(v.abs()));
         assert!(off < 0.5, "{what}: {a:?} vs {b:?}");
         assert_eq!(texts(&import_as(&pdf(&d, false).bytes, TextAs::Text)).concat().replace(' ', ""), what.replace(' ', ""), "{what}");
+    }
+}
+
+/// A page that ends at the ink of its type opens without a clip group, though the boxes of the lines
+/// reach past it. One that cuts the letters clips them, with a note.
+#[test]
+fn type_on_a_page_as_large_as_its_ink_opens_without_a_clip() {
+    let at = Point::new(60.0, 160.0);
+    let level = TextObject::point(at, "Title", style(40.0));
+    let vertical = TextObject { vertical: true, ..level.clone() };
+    let turned = TextObject { xf: level.xf * Affine::rotate(-0.5), ..level.clone() };
+    let on_path = TextObject { kind: TextKind::OnPath { path: arc(), start: 0.0, end: None }, xf: Affine::IDENTITY, ..level.clone() };
+    // The lines after the first don't fit the frame.
+    let mut overset = TextObject::point(at, "Title words that are long", style(40.0));
+    (overset.kind, overset.xf) = (TextKind::Area { frame: shapes::rectangle(Rect::new(60.0, 100.0, 160.0, 160.0)) }, Affine::IDENTITY);
+    for (what, t) in [("level", level), ("vertical", vertical), ("turned", turned), ("on a path", on_path), ("overset", overset)] {
+        let mut d = doc(vec![t]);
+        let drawn = vectorcraft_effects::outline_art(None, &d.layers[0].children().unwrap()[0], None).unwrap();
+        let ink = drawn.visual_bounds().unwrap();
+        for (page, clipped) in [(ink, false), (ink.inflate(-1.0, -1.0), true)] {
+            d.artboards[0].rect = page;
+            let r = import_with_report(&pdf(&d, false).bytes, &ImportOptions::default()).unwrap();
+            let mut clips = 0;
+            r.document.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+            assert_eq!(texts(&r.document).concat(), "Title", "{what}, clipped: {clipped}");
+            assert_eq!(clips > 0, clipped, "{what}: {clips} clip groups");
+            assert_eq!(r.warnings.iter().any(|w| w == PAST_PAGE_NOTE), clipped, "{what}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -642,6 +753,25 @@ fn variable_font_settings_are_real_text_in_their_own_glyphs() {
     assert!(widths[0] * 1.1 < widths[1] && widths[1] < widths[2], "{widths:?}");
 }
 
+/// A font whose `post` table ends inside its version, or whose list of glyph names is missing, is
+/// embedded all the same: such a table once made the whole export fail.
+#[test]
+fn type_in_a_font_with_a_damaged_post_table_is_real_text() {
+    use vectorcraft_text::test_fonts::{limited_font, with_tables};
+    let mut no_list = vec![0; 32];
+    no_list[1] = 2;
+    for (family, postscript, post) in
+        [("Pdfshortpost Sans", "PdfshortpostSans-Regular", vec![0, 3]), ("Pdfcutpost Sans", "PdfcutpostSans-Regular", no_list)]
+    {
+        let font = limited_font(family, postscript, "Type").unwrap();
+        assert_eq!(FontDb::global().add_font(with_tables(&font, &[(b"post", Some(post))]).unwrap()), 1, "{family}");
+        let st = CharStyle { font_family: family.into(), ..style(24.0) };
+        let r = pdf(&doc(vec![TextObject::point(Point::new(20.0, 60.0), "Type", st)]), false);
+        assert!(r.warnings.is_empty(), "{family}: {:?}", r.warnings);
+        assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Type"], "{family}");
+    }
+}
+
 #[test]
 fn gradients_on_real_text_stay_where_they_were() {
     let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
@@ -729,6 +859,16 @@ fn subset_thresholds_below_100_percent_are_accepted_with_a_warning() {
     assert_eq!(texts(&import_as(&r.bytes, TextAs::Text)), ["Subset"]);
 }
 
+/// The outlines in `d` draw, and all of its paths, also those without paint, are below y = 100.
+fn assert_only_the_visible_line(d: &Document, what: &str) {
+    let drawn = ink(d);
+    assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+    d.walk(|n| {
+        let path = n.path_data().and_then(|p| p.bounds());
+        assert!(path.is_none_or(|b| b.y0 > 100.0), "{what}: an outline of the invisible text: {path:?}");
+    });
+}
+
 /// Characters with neither fill nor stroke (a scanned page's recognized text, as a PDF opens) are
 /// written as invisible text, in rendering mode 3: searchable, drawing nothing, and type without
 /// paint again when the file opens. Compressed or not, in PDF/X-1a and PDF/A too (#2675).
@@ -764,13 +904,12 @@ fn type_without_paint_is_written_as_invisible_text() {
         });
         assert_eq!(paints, [true, false], "{what}: only the recognized text has no paint");
         // It draws nothing: as outlines, only the visible text is there (its baseline on 160).
-        let drawn = ink(&import_as(&bytes, TextAs::Outlines));
-        assert!(drawn.y0 > 100.0, "{what}: {drawn:?}");
+        assert_only_the_visible_line(&import_as(&bytes, TextAs::Outlines), what);
     }
     // Text exported as outlines has no invisible text: there is nothing to draw.
     let outlined = import_as(&pdf(&d, true).bytes, TextAs::Text);
     assert!(texts(&outlined).is_empty());
-    assert!(ink(&outlined).y0 > 100.0);
+    assert_only_the_visible_line(&outlined, "outlined");
 }
 
 #[test]
@@ -849,7 +988,7 @@ fn glyphs_are_named_only_by_an_exact_outline() {
 /// #708: where the embedded font program has a character map, a glyph's character comes from it.
 #[test]
 fn an_embedded_fonts_own_cmap_names_its_glyphs() {
-    let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
+    let data = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
     let chars = crate::import::font_chars(&data).unwrap();
     use skrifa::MetadataProvider;
     let font = skrifa::FontRef::new(&data).unwrap();
@@ -1023,7 +1162,7 @@ fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
         return;
     };
     let postscript = |f: &vectorcraft_text::EmbeddedFace| {
-        let font = skrifa::FontRef::from_index(f.bytes, f.index).unwrap();
+        let font = skrifa::FontRef::from_index(vectorcraft_text::craft_fonts::with_bytes(f).bytes, f.index).unwrap();
         font.localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME).english_or_first().unwrap().to_string()
     };
     let d = doc(vec![
@@ -1041,13 +1180,18 @@ fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
 fn mark_text(text: &str) -> Option<TextObject> {
+    mark_text_in("Noto Sans Arabic", text)
+}
+
+/// Type `text` in the Regular face of `family` that craft-fonts holds.
+fn mark_text_in(family: &str, text: &str) -> Option<TextObject> {
     // The craft-fonts build of the face: a system font of the same family (Linux distributions
     // install one) can lack the Latin and digit glyphs these fixtures shape with it.
-    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
-    let face = FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == family && f.style == "Regular");
+    let face = FontDb::global().face(family, "Regular").filter(|f| bundled && f.family == family);
     let Some(face) = face else {
-        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts Noto Sans Arabic");
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "{family} is required");
+        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts {family}");
         return None;
     };
     Some(TextObject::point(Point::new(30.0, 100.0), text, CharStyle { font_family: face.family.clone(), ..style(32.0) }))
@@ -1056,16 +1200,21 @@ fn mark_text(text: &str) -> Option<TextObject> {
 /// Decode semantic cluster mappings directly: ActualText replaces its enclosed glyphs, whose
 /// CIDs otherwise resolve through the active font's ToUnicode. A shared mark glyph can only
 /// carry one ToUnicode value; its other clusters must still occur exactly once via ActualText.
+/// → the text batches of the first page and its forms, the replacements, and all that is read.
 fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
+    use craft::pdf::syntax::{Pdf, object::Dict};
+    let file = Pdf::new(Arc::new(bytes.to_vec())).unwrap();
+    let page = &file.pages()[0];
+    marks_in(page.page_stream().unwrap(), &page.raw().get::<Dict<'_>>(b"Resources").unwrap())
+}
+
+/// [`mark_stream`] of `content`, whose resources are `resources`.
+fn marks_in(content: &[u8], resources: &craft::pdf::syntax::object::Dict<'_>) -> (usize, Vec<String>, Vec<String>) {
     use craft::pdf::syntax::{
-        Pdf,
         content::UntypedIter,
         object::{Dict, Object, Stream},
     };
-    let file = Pdf::new(Arc::new(bytes.to_vec())).unwrap();
-    let page = &file.pages()[0];
-    let resources = page.raw().get::<Dict<'_>>(b"Resources").unwrap();
-    let fonts = resources.get::<Dict<'_>>(b"Font").unwrap();
+    let fonts = resources.get::<Dict<'_>>(b"Font").unwrap_or_default();
     let mut font_maps = std::collections::BTreeMap::new();
     for name in fonts.keys() {
         let font = fonts.get::<Dict<'_>>(name.as_ref()).unwrap();
@@ -1086,12 +1235,23 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
         assert_eq!(unique.len(), mappings.len(), "a cluster must not be assigned to multiple glyphs: {mappings:?}");
         font_maps.insert(name.as_ref().to_vec(), mappings);
     }
-    let mut ops = UntypedIter::new(page.page_stream().unwrap());
+    let mut ops = UntypedIter::new(content);
     let (mut batches, mut actual, mut mapped) = (0, vec![], vec![]);
     let (mut marked, mut font) = (vec![], vec![]);
     while let Some(op) = ops.next() {
         match &**op.operator {
             b"BT" => batches += 1,
+            b"Do" => {
+                let Some(Object::Name(name)) = op.operands().next() else { panic!("form name") };
+                let form = resources.get::<Dict<'_>>(b"XObject").unwrap().get::<Stream<'_>>(name.as_ref()).unwrap();
+                if let Some(own) = form.dict().get::<Dict<'_>>(b"Resources") {
+                    assert!(!marked.contains(&true), "a form's own replacements aren't nested");
+                    let inner = marks_in(&form.decoded().unwrap(), &own);
+                    batches += inner.0;
+                    actual.extend(inner.1);
+                    mapped.extend(inner.2);
+                }
+            }
             b"Tf" => {
                 let Some(Object::Name(name)) = op.operands().next() else { panic!("font name") };
                 font = name.as_ref().to_vec();
@@ -1253,6 +1413,73 @@ fn mark_text_columns_and_rotations_keep_their_boundaries() {
     mark_placement(&r.bytes, &pdf(&d, true).bytes);
 }
 
+/// Type `text` with clusters of several glyphs along an arc, its glyphs turned or slanted by `effect`.
+fn mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect) -> Option<TextObject> {
+    let mut arc = BezPath::new();
+    arc.move_to((40.0, 200.0));
+    arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));
+    let mut t = mark_text_in(family, text)?;
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&arc), start: 0.0, end: None };
+    t.path_effect = effect;
+    Some(t)
+}
+
+/// Type `text` on an arc is read once and stands where its outlines do; `bends` tells whether the arc
+/// bends its glyphs.
+fn check_mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect, bends: bool) {
+    let Some(t) = mark_text_on_an_arc(family, text, effect) else { return };
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends, "{family}, {effect:?}");
+    let apart = |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
+    assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter: {family}, {effect:?}");
+    let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
+    let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
+    let d = doc(vec![t]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (_, _, mut read) = mark_stream(&r.bytes);
+    want.sort();
+    read.sort();
+    assert_eq!(read, want, "{family}, {effect:?}");
+    mark_placement(&r.bytes, &pdf(&d, true).bytes);
+}
+
+/// The glyphs of a cluster are turned by their own angles on a curved path, so they aren't written in
+/// one line of text; the cluster is still read once.
+#[test]
+fn mark_text_on_a_curved_path_is_read_once() {
+    for effect in [PathEffect::Skew, PathEffect::Rainbow] {
+        // The arc bends the glyphs of letters that join, whose text is written unseen.
+        check_mark_text_on_an_arc("Noto Sans Arabic", "مُحَمَّد", effect, true);
+        // It turns or slants the glyphs of other letters.
+        check_mark_text_on_an_arc("Noto Sans Hebrew", "שָׁלוֹם", effect, false);
+    }
+}
+
+/// A mark with a color of its own is written apart from its letter, whose text holds both characters.
+#[test]
+fn a_mark_of_another_color_is_read_with_its_letter() {
+    let Some(mut t) = mark_text("\u{628}") else { return };
+    let red = CharStyle { fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..t.runs[0].style.clone() };
+    t.runs.push(TextRun::new("\u{64E}", red));
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    assert!(layout.glyphs.windows(2).any(|g| g[0].byte == g[1].byte && g[0].run != g[1].run), "the letter and its mark share a cluster");
+    let read_of = |t: TextObject| mark_stream(&pdf(&doc(vec![t]), false).bytes).2;
+    assert_eq!(read_of(t.clone()).concat(), "\u{628}\u{64E}");
+
+    // A letter with a stroke alone is drawn as a path, so its mark is written with the cluster's text.
+    let letter = &mut t.runs[0].style;
+    (letter.fill, letter.stroke, letter.stroke_width) = (Paint::None, Paint::solid(Color::BLACK), 1.0);
+    assert_eq!(read_of(t.clone()).concat(), "\u{628}\u{64E}");
+
+    // So is it when the letter's gradient is too far away to be written.
+    let far = GradientGeom { start: Point::new(1e9, 0.0), end: Point::new(2e9, 0.0), aspect: 1.0, focal: None };
+    let letter = &mut t.runs[0].style;
+    letter.fill = Paint::Gradient(Box::new(GradientPaint { geom: Some(far), ..GradientPaint::new(Gradient::default()) }));
+    letter.stroke = Paint::None;
+    assert_eq!(read_of(t).concat(), "\u{628}\u{64E}");
+}
+
 #[test]
 fn mark_text_pdf_x_variants_export() {
     let Some(t) = mark_text("مُحَمَّد شنطة") else { return };
@@ -1266,18 +1493,43 @@ fn mark_text_pdf_x_variants_export() {
     }
 }
 
+/// The font draws the dots and vowel marks of a letter as glyphs of their own, off the baseline, and the
+/// export gives such a letter as an ActualText span. Every line comes back as one object that reads as it was
+/// typed, in the style it was set in, with its letters where they were.
 #[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_harakat() {
-    let Some(t) = mark_text("مُحَمَّد") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["مُحَمَّد"]);
-}
-
-#[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_dots() {
-    let Some(t) = mark_text("شنطة") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
+fn arabic_lines_come_back_as_they_were_typed() {
+    use kurbo::Shape;
+    let db = FontDb::global();
+    for text in
+        ["السلام عليكم", "النص العربي يكتب من اليمين إلى اليسار", "قرأ مع 123 أرقام", "مُحَمَّد رسول", "شنطة", "بيت (جديد)", "النص العربي يكتب من PDF"]
+    {
+        let Some(mut t) = mark_text(text) else { return };
+        let width = vectorcraft_text::layout(db, &t).bounds.width();
+        assert!(width > 0.0 && width < 900.0, "{text}");
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        // Right-to-left point type goes to the left of where it is set.
+        t.xf = Affine::translate((950.0, 100.0));
+        let mut d = Document::new(1000.0, 200.0);
+        let layer = d.layers[0].id;
+        let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.insert(Some(layer), 0, node).unwrap();
+        let opened = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&opened), [text]);
+        let ink = |t: &TextObject| {
+            let laid = vectorcraft_text::layout(db, t);
+            laid.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+        };
+        opened.walk(|n| {
+            let NodeKind::Text(read) = &n.kind else { return };
+            assert!(!read.runs.is_empty(), "{text}");
+            assert!(read.runs.iter().all(|run| run.style.font_style == "Regular" && run.style.baseline_shift == 0.0), "{text}: {:?}", read.runs);
+            let (was, is) = (ink(&t), ink(read));
+            assert!(!was.is_empty(), "{text}");
+            assert_eq!(is.len(), was.len(), "{text}");
+            let off = was.iter().zip(&is).map(|(a, b)| (a.center() - b.center()).hypot()).fold(0.0, f64::max);
+            assert!(off < 1.0, "{text}: a glyph moved by {off} pt");
+        });
+    }
 }
 
 /// Type `runs` (with no paint of their own) styled by one solid fill under a solid stroke `weight`
@@ -1331,6 +1583,69 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
     under.node_mut(id).unwrap().appearance.items.reverse();
     let under = ops(&under);
     assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
+}
+
+/// Type styled by a fill under a stroke with a glyph that its font would draw in colours the layout
+/// leaves out (a bitmap past the size cap) is painted as outlines, that glyph's too.
+#[test]
+fn a_glyph_whose_colours_are_left_out_is_filled_and_stroked_as_outlines() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    const FAMILY: &str = "Realtext Oversized";
+    FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let styled = |text: &str| {
+        let mut run = unpainted(text, 24.0);
+        run.style.font_family = FAMILY.into();
+        fill_under_stroke(vec![run], 24.0, 1.0, 1.0)
+    };
+    assert!(ops(&styled("F")).contains("2 Tr"), "other glyphs are filled and stroked text");
+    let written = ops(&styled(&format!("{COLOUR_CHAR}F")));
+    assert!(!written.contains("2 Tr") && written.contains("3 Tr"), "outlines with invisible text");
+    assert!(!written.contains("/Type3"), "no bitmap in either");
+
+    let glyph = pdf(&styled(&COLOUR_CHAR.to_string()), false);
+    let mut filled = false;
+    let mut stroked = false;
+    import_as(&glyph.bytes, TextAs::Text).walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            filled |= n.appearance.has_drawn_fill();
+            stroked |= n.appearance.has_drawn_stroke();
+        }
+    });
+    assert!(filled && stroked, "the glyph's outline is filled and stroked");
+}
+
+/// Type whose characters have no paint, styled by a see-through solid fill under (or over) a
+/// stroke, is written as text filled at that opacity, with the stroke as a path, not as outlines
+/// with invisible text. An overprinting fill, which text isn't written for, stays outlines.
+#[test]
+fn type_with_a_see_through_fill_of_its_own_is_written_as_filled_text() {
+    let styled = |overprint| {
+        let mut d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 1.0, 1.5);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+            (f.opacity, f.overprint) = (0.5, overprint);
+        }
+        d
+    };
+    let d = styled(false);
+    assert!(!ops(&d).contains("3 Tr"), "no invisible copy");
+    let mut filled = vec![];
+    import_as(&pdf(&d, false).bytes, TextAs::Text).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            filled.push((t.plain_text(), t.first_style().fill.color()));
+        }
+    });
+    assert_eq!(filled.len(), 1, "one type object: {filled:?}");
+    assert_eq!(filled[0].0, "Styled");
+    assert!(filled[0].1.is_some(), "the text itself is filled");
+    assert!(ops(&styled(true)).contains("3 Tr"), "an overprinting fill stays outlines with invisible text");
+    // The stroke under the characters, the fill over them.
+    let mut under = styled(false);
+    let id = under.layers[0].children().unwrap()[0].id;
+    let ap = &mut under.node_mut(id).unwrap().appearance;
+    ap.items.swap(0, 1);
+    ap.set_contents_at(1);
+    assert!(!ops(&under).contains("3 Tr"), "no invisible copy over a stroke either");
 }
 
 /// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
@@ -1406,6 +1721,42 @@ fn type_whose_stroke_is_too_wide_to_write_stays_outlines() {
     assert!(narrow.contains("2 Tr"), "a stroke within it is written as text");
 }
 
+/// Exporting type reads its glyphs a fixed number of times, not once for each of its runs: type in
+/// 60 runs reads as many glyphs as the same type in one run, as text, as outlines, as invisible
+/// text, as filled and stroked text and with ruby. The bars of 60 underlined runs, one for each
+/// run, are each read twice: into the index and out of it.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    const CHARS: usize = 60;
+    let runs = |n: usize, st: CharStyle| -> Vec<TextRun> { (0..n).map(|_| TextRun::new("n".repeat(CHARS / n), st.clone())).collect() };
+    let typed = |runs: Vec<TextRun>| TextObject { runs, ..TextObject::point(Point::new(20.0, 60.0), "", style(6.0)) };
+    let painted = |n: usize| doc(vec![typed(runs(n, style(6.0)))]);
+    let invisible = |n: usize| doc(vec![typed(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }))]);
+    let filled_and_stroked = |n: usize| fill_under_stroke(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }), 6.0, 1.0, 0.05);
+    let ruby = |n: usize| doc(vec![TextObject { ruby: vec![vectorcraft_doc::RubySpan::new(0, 1, "x")], ..typed(runs(n, style(6.0))) }]);
+    let reads = |d: &Document, outline: bool| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        pdf(d, outline);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    assert!(ops(&filled_and_stroked(CHARS)).contains("2 Tr"), "filled and stroked text");
+    type Build<'a> = &'a dyn Fn(usize) -> Document;
+    let cases: [(&str, Build, bool); 5] = [
+        ("text", &painted, false),
+        ("outlines", &painted, true),
+        ("invisible text", &invisible, false),
+        ("filled and stroked text", &filled_and_stroked, false),
+        ("ruby", &ruby, false),
+    ];
+    for (name, build, outline) in cases {
+        let one = reads(&build(1), outline);
+        assert!(one >= 2 * CHARS as u64, "{name}: every glyph is read into the index and out of it: {one}");
+        assert_eq!(reads(&build(CHARS), outline), one, "{name}");
+    }
+    let underlined = doc(vec![typed(runs(CHARS, CharStyle { underline: true, ..style(6.0) }))]);
+    assert_eq!(reads(&underlined, false) - reads(&painted(CHARS), false), 2 * CHARS as u64, "a bar for each run");
+}
+
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
 /// small on the page) is drawn as the outlines it stands for, as type with this style was before.
 #[test]
@@ -1414,4 +1765,26 @@ fn a_filled_and_stroked_line_too_long_to_write_as_text_is_drawn_as_outlines() {
     let drawn = ink(&import_as(&pdf(&d, false).bytes, TextAs::Outlines));
     let outlined = ink(&import_as(&pdf(&d, true).bytes, TextAs::Outlines));
     assert!(drawn.width() > outlined.width() * 0.99, "{drawn:?} against {outlined:?}");
+}
+
+/// The see-through fill of a line real text leaves out is drawn as outlines too, not lost: a fill
+/// of the object's own that the characters' text would stand in for.
+#[test]
+fn a_see_through_line_too_long_to_write_as_text_keeps_its_fill() {
+    let mut d = fill_under_stroke(vec![unpainted(&"H".repeat(16_000), 100_000.0)], 100_000.0, 1e-4, 1.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+        f.opacity = 0.5;
+    }
+    let filled = |outline_text| {
+        let mut widths = vec![];
+        import_as(&pdf(&d, outline_text).bytes, TextAs::Outlines).walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.fill().is_some() {
+                widths.extend(n.geometric_bounds().map(|b| b.width()));
+            }
+        });
+        widths.into_iter().fold(0.0, f64::max)
+    };
+    let (drawn, outlined) = (filled(false), filled(true));
+    assert!(outlined > 400.0 && drawn > outlined * 0.99, "{drawn} against {outlined}");
 }

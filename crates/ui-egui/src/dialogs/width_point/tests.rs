@@ -7,26 +7,7 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::tests::panel_harness::Panel;
 
-/// A 10 pt line from (100, 150) to (300, 150) with a 4 + 4 pt width point in the middle.
-fn app() -> (VectorcraftApp, u64) {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.line", json!({"x1": 100, "y1": 150, "x2": 300, "y2": 150})).unwrap()["id"].as_u64().unwrap();
-    app.run("stroke.set", json!({"ids": [id], "weight": 10})).unwrap();
-    app.run("stroke.widthPoint.set", json!({"id": id, "t": 0.5, "left": 4, "right": 4})).unwrap();
-    (app, id)
-}
-
-fn points(app: &VectorcraftApp, id: u64) -> Vec<(f64, f64, f64)> {
-    let st = app.session.active().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke().unwrap().clone();
-    let round = |v: f64| (v * 1e9).round() / 1e9;
-    st.profile.map(|p| p.points.into_iter().map(|(t, l, r)| (round(t), round(l), round(r))).collect()).unwrap_or_default()
-}
-
-/// Runs `f` on the window's dialog host.
-fn host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
-    app.dialogs().expect("the app has a window").with(f)
-}
+include!("../../tests/support/dialogs/width_point/tests.rs");
 
 /// The values of the open Width Point Edit, as automation lists them.
 fn fields(app: &VectorcraftApp) -> Value {
@@ -36,54 +17,6 @@ fn fields(app: &VectorcraftApp) -> Value {
 /// Whether Width Point Edit is open.
 fn is_open(app: &VectorcraftApp) -> bool {
     host(app, |host| host.is_open::<WidthPointDialog>())
-}
-
-/// Sets `field` of the open dialog as `ui.dialog.set` does.
-fn try_set(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    host(app, |host| host.set_json_field(&ctx, dialog_id(KIND), field, value))
-}
-
-/// [`try_set`] for a value the dialog takes.
-fn set(app: &VectorcraftApp, field: &str, value: Value) {
-    try_set(app, field, value).unwrap();
-}
-
-/// Presses OK (`choice` `"ok"`) or Delete (`"delete"`) as `ui.dialog.confirm` does, and runs the app's pump,
-/// which answers the held press. A press the app refused is the reason it gave; the dialog stays open then.
-fn press(app: &mut VectorcraftApp, choice: &str) -> Result<(), String> {
-    let ctx = app.ui_ctx.clone().expect("the app has a window");
-    let id = dialog_id(KIND);
-    set(app, "choice", json!(choice));
-    host(app, |host| host.confirm_by_id(&ctx, id));
-    crate::dialogs::host::pump(app, &ctx);
-    match host(app, |host| host.held_state(id)) {
-        Some(HeldOk::Accepted) => {
-            host(app, |host| host.confirm_by_id(&ctx, id));
-            Ok(())
-        }
-        Some(HeldOk::Refused(reason)) => Err(reason.as_str().to_owned()),
-        _ => Ok(()),
-    }
-}
-
-/// Presses OK.
-fn ok(app: &mut VectorcraftApp) -> Result<(), String> {
-    press(app, "ok")
-}
-
-/// Presses Delete.
-fn delete(app: &mut VectorcraftApp) -> Result<(), String> {
-    press(app, "delete")
-}
-
-/// A press the app is to refuse: Delete for `"delete"`, otherwise OK after setting the side width `field` to 5 pt.
-fn press_field(app: &mut VectorcraftApp, field: &str) -> Result<(), String> {
-    if field == "delete" {
-        return delete(app);
-    }
-    set(app, field, json!(5));
-    ok(app)
 }
 
 /// Presses Cancel.
@@ -760,13 +693,17 @@ fn canceled_width_gesture_restores_two_thousand_selected_points() {
     assert!(gesture.entries.is_empty());
 }
 
+/// A refused batch leaves no Delete answer behind: OK after it keeps the point.
 #[test]
-fn delete_removes_the_point() {
+fn a_refused_batch_does_not_leave_delete_chosen() {
     let (mut app, id) = app();
+    let before = points(&app, id).len();
     app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-    delete(&mut app).unwrap();
-    assert_eq!(points(&app, id).len(), 2);
-    assert!(app.run("ui.widthPointEdit", json!({"id": id, "index": 9})).is_err());
+    crate::dialogs::batch::refused_in::<WidthPointDialog>(&app, &[("choice", json!("delete")), ("side1", json!(true))]);
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert_eq!(points(&app, id).len(), before);
 }
 
 const CONTROL_DELETE: &str = r#"ui.dialog.set {field: "choice", value: "delete"}"#;
@@ -793,11 +730,6 @@ fn creation_app() -> (VectorcraftApp, u64) {
     app.run("select.set", json!({"ids": [id]})).unwrap();
     app.select_tool("width");
     (app, id)
-}
-
-fn creation_history(app: &VectorcraftApp) -> (usize, usize, bool) {
-    let st = app.session.doc().unwrap();
-    (st.history.undo.len(), st.history.redo.len(), st.is_dirty())
 }
 
 /// The actual tool-event sequence from two stationary canvas clicks. No profile or dialog
@@ -941,6 +873,22 @@ fn new_width_point_profile_and_compound_target() {
 }
 
 #[test]
+fn width_point_edit_sets_the_width_of_a_stored_point_past_the_end() {
+    let (mut app, id) = app();
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let stroke = doc.node_mut(NodeId(id)).unwrap().appearance.stroke_mut().unwrap();
+    stroke.profile.as_mut().unwrap().points[2].0 = 1.1;
+
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 2})).unwrap();
+    set(&app, "linked", json!(false));
+    set(&app, "side1", json!(7));
+    ok(&mut app).unwrap();
+
+    assert!(!is_open(&app));
+    assert_eq!(points(&app, id), vec![(0.0, 1.0, 1.0), (0.5, 0.8, 0.8), (1.0, 1.4, 1.0)]);
+}
+
+#[test]
 fn new_width_point_command_opens_pending_point() {
     let (mut app, id) = creation_app();
     let before = app.session.doc().unwrap().doc.clone();
@@ -1015,14 +963,6 @@ fn new_width_point_checkbox_adjusts_adjoining_in_one_step() {
         assert_eq!(app.session.doc().unwrap().selection, selection);
         assert_eq!(creation_history(&app), (history.0 + 1, 0, true));
     }
-}
-
-/// [`app`]'s line with a discontinuous point in the middle: 4 + 4 pt before it, 2 + 6 pt after it.
-fn pair_app() -> (VectorcraftApp, u64) {
-    let (mut app, id) = app();
-    app.run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.8, 0.8], [0.5, 0.4, 1.2], [1, 1, 1]]})).unwrap();
-    app.session.doc_mut().unwrap().mark_saved();
-    (app, id)
 }
 
 fn assert_pair_fields(d: &Value) {
@@ -1124,19 +1064,6 @@ fn ok_sets_both_halves_of_a_discontinuous_point_in_one_step() {
 }
 
 #[test]
-fn delete_removes_both_halves_of_a_discontinuous_point() {
-    let (mut app, id) = pair_app();
-    let before = app.session.doc().unwrap().doc.clone();
-    let history = creation_history(&app);
-    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-    delete(&mut app).unwrap();
-    assert_eq!(points(&app, id), vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
-    assert_eq!(creation_history(&app).0, history.0 + 1);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.session.doc().unwrap().doc, before);
-}
-
-#[test]
 fn single_width_only_keeps_the_chosen_half_as_one_point() {
     for (choice, kept) in [("Incoming", (0.8, 0.8)), ("Outgoing", (0.4, 1.2))] {
         let (mut app, id) = pair_app();
@@ -1171,54 +1098,6 @@ fn a_compound_member_edits_both_halves_of_its_owners_point() {
     // The incoming change (Side 1 doubled) doubles the start's Side 1; the outgoing one (Side 2
     // halved) halves the end's Side 2.
     assert_eq!(points(&app, owner), vec![(0.0, 2.0, 1.0), (0.5, 1.6, 0.8), (0.5, 0.4, 0.6), (1.0, 1.0, 0.5)]);
-}
-
-/// A circle (center (200, 150), radius 100) with a 20 pt stroke.
-fn closed_app() -> (VectorcraftApp, u64) {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    let id = app.run("shape.ellipse", json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
-    app.run("stroke.set", json!({"ids": [id], "weight": 20})).unwrap();
-    (app, id)
-}
-
-/// A width typed for several points, the seam among them as either or both of its points, sets
-/// the seam's width once, in one undo step.
-#[test]
-fn editing_the_seam_with_an_interior_point_assigns_the_seam_width_once() {
-    for indices in [vec![0, 1], vec![1, 2], vec![0, 1, 2]] {
-        let (mut app, id) = closed_app();
-        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 1, 1], [1, 1, 1]]})).unwrap();
-        let before = app.session.doc().unwrap().doc.clone();
-        let history = creation_history(&app);
-        app.run("ui.widthPointEdit", json!({"id": id, "indices": indices})).unwrap();
-        set(&app, "side1", json!(20));
-        ok(&mut app).unwrap();
-        assert_eq!(points(&app, id), vec![(0.0, 2.0, 2.0), (0.5, 2.0, 2.0), (1.0, 2.0, 2.0)]);
-        assert_eq!(creation_history(&app).0, history.0 + 1);
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(app.session.doc().unwrap().doc, before);
-    }
-}
-
-/// A selected seam adjusts the nearest unselected point on each side, including a shared neighbor.
-#[test]
-fn a_selected_seam_adjusts_each_adjoining_point_once() {
-    for (indices, shared) in [(vec![0, 2], false), (vec![2, 4], false), (vec![0, 2, 3], true)] {
-        let (mut app, id) = closed_app();
-        let profile = if shared {
-            json!([[0, 1, 1], [0.25, 1, 1], [0.5, 2, 2], [1, 1, 1]])
-        } else {
-            json!([[0, 1, 1], [0.25, 1, 1], [0.5, 2, 2], [0.75, 1, 1], [1, 1, 1]])
-        };
-        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
-        app.run("ui.widthPointEdit", json!({"id": id, "indices": indices})).unwrap();
-        set(&app, "adjustAdjoining", json!(true));
-        set(&app, "side1", json!(20));
-        ok(&mut app).unwrap();
-        let expected: Vec<_> = [0.0, 0.25, 0.5].into_iter().chain((!shared).then_some(0.75)).chain([1.0]).map(|t| (t, 2.0, 2.0)).collect();
-        assert_eq!(points(&app, id), expected);
-    }
 }
 
 /// If another edit matches the seam while the dialog is open, OK refuses to edit either endpoint.
@@ -1257,29 +1136,67 @@ fn overflowing_combined_seam_adjustment_keeps_the_dialog_open() {
     assert_eq!(creation_history(&app), history);
 }
 
-/// The endpoints of a matched seam take adjoining adjustments from both sides.
+/// On a closed path whose width runs on across the start, Adjust Adjoining looks for the nearest
+/// points round the loop past the start, and the width still runs on there after OK.
 #[test]
-fn adjoining_changes_reach_both_points_at_a_closed_paths_seam() {
+fn adjust_adjoining_looks_past_a_smooth_seam() {
     let (mut app, id) = closed_app();
-    let profile = json!([[0, 1, 1], [0.25, 1, 1], [0.5, 1, 1], [0.75, 2, 2], [1, 1, 1]]);
-    app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
-    app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 3]})).unwrap();
+    let points = |app: &VectorcraftApp| points(app, id);
+    for (t, width) in [(0.2, 20.0), (0.4, 10.0)] {
+        app.run("stroke.widthPoint.set", json!({"id": id, "t": t, "left": width, "right": width})).unwrap();
+    }
+    let before = points(&app);
+    assert_eq!(before.iter().map(|q| q.0).collect::<Vec<_>>(), [0.0, 0.2, 0.4, 0.7, 1.0]);
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
     set(&app, "adjustAdjoining", json!(true));
-    // 20 pt a side: the point at a quarter doubles, and so do its neighbors at the start and the
-    // middle; the one at three quarters stays.
-    set(&app, "side1", json!(20));
+    set(&app, "side1", json!(40));
     ok(&mut app).unwrap();
-    assert_eq!(points(&app, id), vec![(0.0, 2.0, 2.0), (0.25, 2.0, 2.0), (0.5, 2.0, 2.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)]);
+    let after = points(&app);
+    let inner: Vec<_> = after[1..4].iter().map(|q| q.1).collect();
+    assert_eq!(inner, [4.0, 2.0, 2.0], "the point at 0.7 is next to the one at 0.2, past the start");
+    assert!(vectorcraft_doc::WidthProfile::has_smooth_seam(&after) && after[0].1 > before[0].1, "{after:?}");
+
+    let (mut app, id) = closed_app();
+    for (t, width) in [(0.2, 20.0), (0.4, 10.0)] {
+        app.run("stroke.widthPoint.set", json!({"id": id, "t": t, "left": width, "right": width})).unwrap();
+    }
+    app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 2]})).unwrap();
+    set(&app, "adjustAdjoining", json!(true));
+    set(&app, "side1", json!(40));
+    ok(&mut app).unwrap();
+    let after = self::points(&app, id);
+    assert_eq!(after[1..4], [(0.2, 4.0, 4.0), (0.4, 4.0, 4.0), (0.7, 8.0, 8.0)]);
+    assert!(vectorcraft_doc::WidthProfile::has_smooth_seam(&after), "{after:?}");
 }
 
-/// [`app`]'s line with width points at a quarter (4 + 2 pt), the middle (4 + 4 pt) and three
-/// quarters (2 + 6 pt).
-fn three_app() -> (VectorcraftApp, u64) {
-    let (mut app, id) = app();
-    let points = json!([[0, 1, 1], [0.25, 0.8, 0.4], [0.5, 0.8, 0.8], [0.75, 0.4, 1.2], [1, 1, 1]]);
-    app.run("stroke.widthProfile.set", json!({"ids": [id], "points": points})).unwrap();
-    app.session.doc_mut().unwrap().mark_saved();
-    (app, id)
+#[test]
+fn discontinuous_point_adjusts_a_shared_neighbor_once() {
+    for incoming in [10.0, 20.0, 30.0] {
+        let (mut app, id) = closed_app();
+        let mut profile = vec![(0.0, 1.0, 1.0), (0.2, 1.0, 1.0), (0.2, 2.0, 2.0), (0.7, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut profile);
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+        let factor = incoming / 10.0;
+        let neighbor = if incoming == 10.0 { 2.0 } else { factor };
+
+        // Check the profile editor used for multiple selected points.
+        let open = [
+            Entry { index: 1, t: 0.2, left: 10.0, right: 10.0, sets: [true, false], writes: Writes::default() },
+            Entry { index: 2, t: 0.2, left: 20.0, right: 20.0, sets: [false, true], writes: Writes::default() },
+        ];
+        let mut new = open.clone();
+        (new[0].left, new[0].right) = (incoming, incoming);
+        (new[1].left, new[1].right) = (40.0, 40.0);
+        let edited = edited_profile(&app, id, &open, &new, true).unwrap();
+        assert_eq!(edited[1..4], [[0.2, factor, factor], [0.2, 4.0, 4.0], [0.7, neighbor, neighbor]]);
+
+        app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 2]})).unwrap();
+        set(&app, "adjustAdjoining", json!(true));
+        set(&app, "side1", json!(incoming));
+        set(&app, "outSide1", json!(40));
+        ok(&mut app).unwrap();
+        assert_eq!(points(&app, id)[1..4], [(0.2, factor, factor), (0.2, 4.0, 4.0), (0.7, neighbor, neighbor)]);
+    }
 }
 
 /// Open Width Point Edit on the points at a quarter and three quarters, set `fields` and press OK.
@@ -1375,19 +1292,6 @@ fn adjoining_points_follow_every_changed_point_once() {
     // quadruples and the middle, next to both, takes both.
     let (app, id) = ok_on_two(&[("adjustAdjoining", json!(true)), ("side1", json!(8))]);
     assert_eq!(points(&app, id), vec![(0.0, 2.0, 1.0), (0.25, 1.6, 0.4), (0.5, 6.4, 0.8), (0.75, 1.6, 1.2), (1.0, 4.0, 1.0)]);
-}
-
-#[test]
-fn delete_removes_every_selected_point() {
-    let (mut app, id) = three_app();
-    let before = app.session.doc().unwrap().doc.clone();
-    let history = creation_history(&app);
-    app.run("ui.widthPointEdit", json!({"id": id, "indices": [1, 3]})).unwrap();
-    delete(&mut app).unwrap();
-    assert_eq!(points(&app, id), vec![(0.0, 1.0, 1.0), (0.5, 0.8, 0.8), (1.0, 1.0, 1.0)]);
-    assert_eq!(creation_history(&app).0, history.0 + 1);
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
 #[test]
@@ -1665,42 +1569,6 @@ fn ok_and_delete_act_only_in_the_document_the_dialog_opened_in() {
             assert!(press_field(&mut app, field).is_err(), "{opened} {field}");
             assert_eq!(app.session.doc().unwrap().doc, other, "{opened} {field}");
         }
-    }
-}
-
-#[test]
-fn one_point_refuses_a_change_since_the_dialog_opened() {
-    for field in ["side1", "delete"] {
-        // A point added before the opened one moves it to the next index.
-        let (mut app, id) = app();
-        app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-        app.run("stroke.widthPoint.set", json!({"id": id, "t": 0.25, "left": 3, "right": 3})).unwrap();
-        let added = app.session.doc().unwrap().doc.clone();
-        assert!(press_field(&mut app, field).is_err(), "{field}");
-        assert_eq!(app.session.doc().unwrap().doc, added, "{field}");
-        // The outgoing half of a discontinuous point changed.
-        let (mut app, id) = pair_app();
-        app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.8, 0.8], [0.5, 0.2, 1.2], [1, 1, 1]]})).unwrap();
-        let changed = app.session.doc().unwrap().doc.clone();
-        assert!(press_field(&mut app, field).is_err(), "{field}");
-        assert_eq!(app.session.doc().unwrap().doc, changed, "{field}");
-        // The stroke weight changed.
-        let (mut app, id) = self::app();
-        app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-        app.run("stroke.set", json!({"ids": [id], "weight": 20})).unwrap();
-        let heavier = app.session.doc().unwrap().doc.clone();
-        assert!(press_field(&mut app, field).is_err(), "{field}");
-        assert_eq!(app.session.doc().unwrap().doc, heavier, "{field}");
-        // A later point moved onto the opened one makes it one half of a discontinuous point.
-        let (mut app, id) = self::app();
-        app.run("stroke.widthPoint.set", json!({"id": id, "t": 0.75, "left": 3, "right": 3})).unwrap();
-        app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
-        app.run("stroke.widthPoint.set", json!({"id": id, "index": 2, "t": 0.5, "left": 3, "right": 3})).unwrap();
-        let paired = app.session.doc().unwrap().doc.clone();
-        assert_eq!(points(&app, id)[1], (0.5, 0.8, 0.8), "the opened point keeps its index");
-        assert!(press_field(&mut app, field).is_err(), "{field}");
-        assert_eq!(app.session.doc().unwrap().doc, paired, "{field}");
     }
 }
 

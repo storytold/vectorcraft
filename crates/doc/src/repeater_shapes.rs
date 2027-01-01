@@ -4,7 +4,7 @@ use craft_geom::{Affine, BezPath, PathEl, Point, Rect, Shape, kurbo::Circle};
 use serde::{Deserialize, Serialize};
 
 use crate::repeater::MAX_REPEATER_CELLS;
-use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide};
+use crate::repeater_path::{PathPlacement, PathSpacing, covering_steps, offset_guide, visit_path_guide, whole_steps};
 use crate::repeater_radial::GuideWork;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +72,11 @@ impl RepeaterShapes {
             ShapeGuide::Boundary => Affine::scale(extent / limit) * boundary,
         };
         let available = if self.ring_spacing > 0.0 { (limit - extent).max(0.0) } else { extent };
-        let count =
-            if self.rings > 0 { self.rings as usize } else { ((available / self.ring_spacing.abs()).floor() as usize).saturating_add(1).min(1024) };
+        let count = if self.rings > 0 {
+            self.rings as usize
+        } else {
+            (whole_steps(available / self.ring_spacing.abs()) as usize).saturating_add(1).min(1024)
+        };
         for contour in shape_guides(&guide, self.ring_spacing, count)? {
             if !visit_path_guide(&contour, spacing, shift, work, &mut place)? {
                 break;
@@ -104,7 +107,7 @@ pub fn shape_guides(guide: &BezPath, spacing: f64, count: usize) -> Option<Vec<B
     let bounds = guide.bounding_box();
     let radius = 0.5 * bounds.width().min(bounds.height());
     // Inward rings at or beyond the collapse radius cannot generate a contour.
-    let count = if spacing < 0.0 { count.min((radius / -spacing).ceil() as usize) } else { count };
+    let count = if spacing < 0.0 { count.min(covering_steps(radius / -spacing) as usize) } else { count };
     if !(area.is_finite() && radius.is_finite() && radius > 0.0)
         || (area == 0.0 && count > 1)
         || guide.elements().len() > MAX_REPEATER_CELLS

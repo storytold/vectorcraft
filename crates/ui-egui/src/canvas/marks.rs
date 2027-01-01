@@ -1,10 +1,11 @@
 //! Marks on the art: what live-effect plug-ins show besides their geometry, the hidden characters of
 //! Show Hidden Characters, Auto Spell Check's waves, Draw Inside's corner arms, Simplify's
-//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
+//! original-path band, the print tiling, the slices, the font metric guides and the artboards' fade,
+//! bleed and marks. [`marks_in`] gathers what one pass shows; [`show`] puts it on the
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::behavior::{CanvasView, Input, Metrics, Sense};
@@ -17,22 +18,26 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SelectionOutline, path_runs};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
 use craft::ui::fonts::FontRef;
-use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth};
+use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
-use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
-use craft_geom::{BezPath, Point, Rect};
-use egui::{Color32, Pos2, Response, Vec2};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
+use craft_geom::curvature::{CombTooth, MAX_COMB_TEETH, comb_closes, curvature_comb};
+use craft_geom::{BezPath, Point, Rect, SubPath};
+use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
+use vectorcraft_doc::placed_document::reads_revision;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::printtiling;
+use vectorcraft_engine::font_metric_guides::{GuideSettings, MetricGuides};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
 use vectorcraft_tools::Overlay;
 
-use super::BodyKind;
 use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -74,13 +79,12 @@ const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
-/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts or the
-/// hyphenation exceptions change.
+/// object is a new `Arc` and is laid out again, and all type is laid out again when the fonts, the
+/// hyphenation exceptions or the Language packs change.
 #[derive(Default)]
 pub struct HiddenChars {
-    /// The fonts' generation ([`vectorcraft_text::FontDb::generation`]) and the hyphenation
-    /// exceptions the marks were laid out with.
-    pub(super) inputs: (u64, String),
+    /// The [`vectorcraft_text::layout_inputs`] the marks were laid out with.
+    pub(super) inputs: u64,
     /// Each text object shown, by id: the node it was laid out from and its marks in document space.
     pub(super) marks: HashMap<NodeId, (Arc<Node>, Arc<Vec<PlacedMark>>)>,
 }
@@ -117,9 +121,9 @@ pub struct SpellingMarks {
 /// The visible text objects of a document, depth first in paint order ([`TextNodes`]).
 pub(super) type TextList = Arc<Vec<Arc<Node>>>;
 
-/// The visible text objects of the active document, for (document uid, revision): Show Hidden
+/// The visible text objects of one document, for (document uid, revision): Show Hidden
 /// Characters and Auto Spell Check draw over them every pass ([`crate::CanvasCache::text_nodes`]).
-/// A pass that draws neither drops them ([`marks_of`]).
+/// A pass that draws neither drops them ([`marks_in`]).
 #[derive(Default)]
 pub struct TextNodes {
     pub(super) list: Option<((u64, u64), TextList)>,
@@ -136,6 +140,18 @@ pub(crate) struct Tile {
     pub(crate) label: String,
     /// Whether the tile prints (tiles outside the tile range don't).
     printed: bool,
+}
+
+/// One font metric guide: a line across a glyph artboard, in document space.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MetricGuide {
+    pub(crate) line: (Point, Point),
+    /// The name of the metric in the language of the interface.
+    pub(crate) name: String,
+    /// The id and the name of the artboard.
+    pub(crate) artboard: (u32, String),
+    /// Whether the artboard is the active one, on which the names are drawn.
+    pub(crate) active: bool,
 }
 
 /// Everything one pass shows on the art, in the order the pass gathers it.
@@ -167,6 +183,8 @@ pub(crate) struct Marks {
     fade: Vec<[Pos2; 4]>,
     bleed: Vec<BezPath>,
     artboard_marks: Vec<BezPath>,
+    /// View › Show Font Metric Guides: the guides of the glyph artboards in view.
+    pub(crate) metric_guides: Vec<MetricGuide>,
     /// View › Show Missing Links: each visible missing linked image or placed document in view, as
     /// its box on the screen and where its badge sits (the box's top left corner in the document).
     pub(crate) missing: Vec<([Pos2; 4], Pos2)>,
@@ -179,16 +197,111 @@ pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
     app.canvas.text_nodes = TextNodes::default();
 }
 
-/// The marks of one canvas pass over `view`. The memos of [`crate::CanvasCache`] are kept while their
-/// gate is on and dropped, with the text nodes they hold, when it is off.
+/// The memos of [`crate::CanvasCache`] that depend on what one window shows, for a window other than the current one
+/// ([`with_memos_of`]): two windows of one document can show different parts of it.
+#[derive(Default)]
+pub(crate) struct WindowMemos {
+    hidden_chars: HiddenChars,
+    spelling: SpellingMarks,
+    selection_marks: Option<super::selection::SelectionMarks>,
+    object_centers: Option<super::selection::ObjectCenters>,
+}
+
+impl WindowMemos {
+    /// Exchanges these memos with the ones in `canvas`.
+    fn swap(&mut self, canvas: &mut crate::CanvasCache) {
+        use std::mem::swap;
+        swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
+        swap(&mut self.spelling, &mut canvas.spelling);
+        swap(&mut self.selection_marks, &mut canvas.selection_marks);
+        swap(&mut self.object_centers, &mut canvas.object_centers);
+    }
+}
+
+/// The memos of [`crate::CanvasCache`] that every window of one document shares, for a document that a pane shows
+/// while another one is current ([`with_memos_of`]).
+#[derive(Default)]
+pub(crate) struct PaneMemos {
+    text_nodes: TextNodes,
+    slices: Option<crate::SliceCache>,
+    metric_guides: Option<crate::MetricGuidesCache>,
+    print_tiling: Option<crate::PrintTilingCache>,
+    print_tiling_failed: Option<crate::print::PpdInstant>,
+    print_ppd_watch: crate::print::PpdWatch,
+    selection_bounds: Option<((u64, u64), Option<Rect>)>,
+}
+
+impl PaneMemos {
+    /// Exchanges these memos with the ones in `canvas`.
+    fn swap(&mut self, canvas: &mut crate::CanvasCache) {
+        use std::mem::swap;
+        swap(&mut self.text_nodes, &mut canvas.text_nodes);
+        swap(&mut self.slices, &mut canvas.slices);
+        swap(&mut self.metric_guides, &mut canvas.metric_guides);
+        swap(&mut self.print_tiling, &mut canvas.print_tiling);
+        swap(&mut self.print_tiling_failed, &mut canvas.print_tiling_failed);
+        swap(&mut self.print_ppd_watch, &mut canvas.print_ppd_watch);
+        swap(&mut self.selection_bounds, &mut canvas.selection_bounds);
+    }
+}
+
+/// Runs `draw` with the memos of window `win` and of its document in [`crate::CanvasCache`]. The current window's memos
+/// stay there. Every other window that a pane shows has a set of its own ([`crate::CanvasCache::window_memos`]), another
+/// view of the current document too, and every other document one that its windows share
+/// ([`crate::CanvasCache::pane_memos`]), so that a pane reuses them from one frame to the next. The type of a document
+/// that is not current is laid out with its own composite fonts.
+pub(super) fn with_memos_of(app: &mut VectorcraftApp, win: Win, draw: impl FnOnce(&mut VectorcraftApp)) {
+    if !app.canvas.window_memos.is_empty() {
+        let mut windows = std::mem::take(&mut app.canvas.window_memos);
+        windows.retain(|slot, _| super::panes::shows_pane_of(app, *slot));
+        let current = app.session.active().map(|st| st.uid);
+        app.canvas.pane_memos.retain(|uid, _| Some(*uid) != current && windows.keys().any(|slot| slot.0 == *uid));
+        app.canvas.window_memos = windows;
+    }
+    let pane = super::panes::slot(app, win).filter(|_| crate::doc_windows::current(app) != Some(win));
+    let Some(slot) = pane else { return draw(app) };
+    let mut window = app.canvas.window_memos.remove(&slot).unwrap_or_default();
+    window.swap(&mut app.canvas);
+    match app.session.documents().get(win.0).filter(|_| !super::shows_current(app, win)) {
+        Some(st) => {
+            // The database holds the current document's composite fonts.
+            let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts);
+            let mut document = app.canvas.pane_memos.remove(&slot.0).unwrap_or_default();
+            document.swap(&mut app.canvas);
+            draw(app);
+            document.swap(&mut app.canvas);
+            app.canvas.pane_memos.insert(slot.0, document);
+        }
+        None => draw(app),
+    }
+    window.swap(&mut app.canvas);
+    app.canvas.window_memos.insert(slot, window);
+}
+
+/// [`marks_in`] the current window.
+#[cfg(test)]
 pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
-    let mut m = Marks { plugin: plugin_marks(app), original: original_band(app), ..Marks::default() };
-    let revolve_edit = super::revolve_editing(app);
+    let win = crate::doc_windows::current(app).unwrap_or_default();
+    marks_in(app, view, win)
+}
+
+/// The marks of one canvas pass over `view` in window `win`: those of the window's document. What belongs to the edit
+/// in progress (the plug-ins' overlays, Simplify's original paths and Draw Inside's arms) shows on the current document
+/// alone. The memos of [`crate::CanvasCache`] are kept while their gate is on and dropped, with the text nodes they
+/// hold, when it is off.
+pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Marks {
+    let current = super::shows_current(app, win);
+    let mut m = Marks::default();
+    if current {
+        m.plugin = plugin_marks(app);
+        m.original = original_band(app);
+    }
+    let revolve_edit = current && super::revolve_editing(app);
     let edges = app.ui.view.edges && !revolve_edit;
     let hidden_gate = edges && app.ui.view.hidden_chars;
     let spelling_gate = app.ui.view.auto_spell_check && !revolve_edit;
-    let inside_gate = edges && app.session.draw_mode == vectorcraft_engine::DrawMode::Inside;
-    let tiling_gate = app.session.active().is_some_and(|d| d.print_tiling) || app.session.tool_id() == "printTiling";
+    let inside_gate = current && edges && app.session.draw_mode == vectorcraft_engine::DrawMode::Inside;
+    let tiling_gate = app.session.documents().get(win.0).is_some_and(|d| d.print_tiling) || app.session.tool_id() == "printTiling";
     let slices_gate = !app.session.slices_hidden();
     if !hidden_gate {
         app.canvas.hidden_chars.marks.clear();
@@ -201,14 +314,22 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     }
     let fades = artboards::fades_outside_artboards(app);
     let shows_artboards = artboards::shows_artboards(app);
-    let Some(st) = app.session.active() else {
+    let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
+    if guides_gate {
+        m.metric_guides = metric_guides(app, view, win);
+    } else {
+        app.canvas.metric_guides = None;
+        let doc = app.session.documents().get(win.0).map(|st| st.uid);
+        keep_guide_errors(app, |told| Some(told.doc) != doc);
+    }
+    let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
         return m;
     };
     let key = (st.uid, st.revision);
     // Missing-link marks use only the link watcher's last scan.
     m.missing = missing_links(st, view);
-    if fades && let Some(shown) = app.view() {
+    if fades && let Some(shown) = crate::doc_windows::view(app, win) {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
     }
     if shows_artboards {
@@ -242,11 +363,41 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let trim = vectorcraft_render::effects::stroke::trim_key();
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
-            let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            super::raster::plugin_key(&mut app.canvas.plugin_keys, &app.session, st),
+            vectorcraft_text::shared_layout_inputs(),
+        ];
+        let key = (key, stamp, inputs);
+        let first_paper = first_paper(&app.session, &st.doc);
+        let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
+            let reads = reads_revision();
+            // A process-wide change only prompts a comparison of this document's held reads.
+            if reads != kept.checked_reads && printtiling::held_reads(&app.session, &st.doc) != kept.placed_reads {
+                return None;
+            }
+            kept.checked_reads = reads;
+            Some(Arc::clone(pages))
+        });
+        let pages = kept.unwrap_or_else(|| {
+            // Sample before scanning so changes during a scan still prompt a later comparison.
+            let mut checked_reads = reads_revision();
+            let placed_reads = printtiling::held_reads(&app.session, &st.doc);
+            let result = printtiling::pages(&app.session, &st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
-            result.unwrap_or_default()
+            let after = reads_revision();
+            if after != checked_reads {
+                if printtiling::held_reads(&app.session, &st.doc) == placed_reads {
+                    checked_reads = after;
+                } else if let Some(ctx) = &app.ui_ctx {
+                    // The layout may have missed the new read. Keep the earlier snapshot for the retry.
+                    ctx.request_repaint();
+                }
+            }
+            let pages = Arc::new(result.unwrap_or_default());
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, first_paper, checked_reads, placed_reads }, Arc::clone(&pages)));
+            pages
         });
         if ppd.is_some()
             && let Some(ctx) = &app.ui_ctx
@@ -260,7 +411,22 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         }
     }
     if slices_gate {
-        let layout = cached(&mut app.canvas.slices, key, || st.doc.slice_layout());
+        // How far the auto slices reach follows what the art draws, which can change without a
+        // document revision.
+        let inputs = [
+            vectorcraft_render::effects::stroke::trim_key(),
+            vectorcraft_render::effects::plugin_revision(),
+            vectorcraft_text::shared_layout_inputs(),
+            vectorcraft_doc::placed_document::reads_revision(),
+        ];
+        let interaction = st.interaction.is_some();
+        let layout = cached(&mut app.canvas.slices, crate::SliceKey { doc: key, inputs, interaction }, || {
+            // Plug-in effects are measured as the canvas draws them: a deferred one by its input art.
+            let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
+            st.doc.slice_layout(|_| st.plugin_effects.view(reach))
+        });
+        let selected: HashSet<NodeId> =
+            if layout.iter().any(|a| a.id.is_some()) { st.selected_slice_ids().into_iter().collect() } else { HashSet::new() };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -272,7 +438,7 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(|id| st.selection.slices.contains(&id) || st.selection.objects.contains(&id)) {
+            if a.id.is_some_and(|id| selected.contains(&id)) {
                 m.slice_selected.push(a.number);
             }
         }
@@ -302,19 +468,21 @@ fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
 }
 
 /// Puts the marks of one pass on the canvas body of `space`, over the art and under the tool's
-/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks follow the active
-/// document in every body.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, _kind: BodyKind) {
+/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks are those of window
+/// `win`'s document ([`marks_in`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win) {
     let view = space.view;
     if app.ui.screen_mode == 3 {
         // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
-        let marks = Marks { plugin: plugin_marks(app), ..Marks::default() };
+        let plugin = if super::shows_current(app, win) { plugin_marks(app) } else { Vec::new() };
+        let marks = Marks { plugin, ..Marks::default() };
         ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
         return;
     }
-    let marks = marks_of(app, &view);
+    let marks = marks_in(app, &view, win);
     let rect = ui.max_rect();
     ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
+    describe_guides(ui, &view, &marks.metric_guides, super::canvas_id(win));
     for (boxes, share) in [(&marks.tile_boxes, 1.0), (&marks.tile_boxes_dim, UNPRINTED_SHARE)] {
         if !boxes.is_empty() {
             SelectionOutline::dashed("Print tiling", boxes).color(DataColor::new(PRINT_TILING.gamma_multiply(share))).show_at(ui, rect);
@@ -346,6 +514,180 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
     let v = Arc::new(make());
     *slot = Some((key, v.clone()));
     v
+}
+
+/// The font metric guides in `view` of window `win`'s document, with the settings that Create Font shows or else the saved
+/// ones. They are placed again when the drawing or those settings changed. Settings or artboard names that cannot be used
+/// for a font give no guides: the status bar gives the reason once.
+fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<MetricGuide> {
+    let active = crate::doc_windows::view(app, win).map(|shown| shown.artboard);
+    let Some(st) = app.session.documents().get(win.0) else { return Vec::new() };
+    let settings = crate::font_studio::guide_settings(&app.ui, st);
+    let doc = (st.uid, st.revision);
+    let kept = match app.canvas.metric_guides.take() {
+        Some(kept) if kept.doc == doc && kept.settings == settings => kept,
+        _ => {
+            let (guides, error) = match MetricGuides::of(&st.doc, settings.clone()) {
+                Ok(guides) => (guides, None),
+                Err(error) => (MetricGuides::default(), Some(error)),
+            };
+            crate::MetricGuidesCache { doc, settings: settings.map(GuideSettings::into_owned), guides: Arc::new(guides), error }
+        }
+    };
+    let shown = guides_in_view(&kept.guides, &st.doc, view, active);
+    let error = kept.error.clone();
+    app.canvas.metric_guides = Some(kept);
+    let Some(message) = error else {
+        keep_guide_errors(app, |told| told.doc != doc.0);
+        return shown;
+    };
+    if let Some(told) = app.canvas.guide_errors.iter_mut().find(|told| told.doc == doc.0 && told.message == message) {
+        told.current = true;
+    } else {
+        app.canvas.guide_errors.retain(|told| told.doc != doc.0);
+        app.status(message.clone());
+        app.canvas.guide_errors.push(crate::caches::GuideError { doc: doc.0, message, sets: app.ui.status_sets, current: true });
+    }
+    shown
+}
+
+/// Keeps the reasons [`metric_guides`] gave that `keep` accepts. When the status bar shows one of the others, it gives the
+/// last reason that is kept instead, or nothing. A newer message stays, also one with the same text.
+fn keep_guide_errors(app: &mut VectorcraftApp, mut keep: impl FnMut(&mut crate::caches::GuideError) -> bool) {
+    let ui = &app.ui;
+    let mut shown = false;
+    app.canvas.guide_errors.retain_mut(|told| {
+        let kept = keep(told);
+        shown |= !kept && told.sets == ui.status_sets && told.message == ui.status;
+        kept
+    });
+    if !shown {
+        return;
+    }
+    let next = app.canvas.guide_errors.last().map(|told| told.message.clone()).unwrap_or_default();
+    app.status(next);
+    if let Some(told) = app.canvas.guide_errors.last_mut() {
+        told.sets = app.ui.status_sets;
+    }
+}
+
+/// After every canvas of a pass: a reason goes when none of them asked for the guides of its document, which was
+/// closed or is no longer shown. When it is shown again, the status bar gives the reason again.
+pub(crate) fn end_guide_error(app: &mut VectorcraftApp) {
+    keep_guide_errors(app, |told| std::mem::take(&mut told.current));
+}
+
+/// The guides of the glyph artboards of `doc` in view, the baseline of each artboard first. The names of those on the
+/// artboard `active` are drawn.
+fn guides_in_view(guides: &MetricGuides, doc: &Document, view: &CanvasView, active: Option<usize>) -> Vec<MetricGuide> {
+    let seen = view.visible();
+    let mut out = Vec::new();
+    for &(index, rect) in guides.boards().iter().filter(|(_, rect)| rect.x0 <= seen.x1 && seen.x0 <= rect.x1) {
+        let Some(artboard) = doc.artboards.get(index) else { continue };
+        for (metric, y) in guides.lines(rect).filter(|(_, y)| (seen.y0..=seen.y1).contains(y)) {
+            out.push(MetricGuide {
+                line: (Point::new(rect.x0, y), Point::new(rect.x1, y)),
+                name: tl!(metric.label()).to_string(),
+                artboard: (artboard.id, artboard.name.clone()),
+                active: active == Some(index),
+            });
+        }
+    }
+    out
+}
+
+/// Places the active artboard's guide names just below the left end of each visible guide, within the canvas.
+/// A name is left out if it is longer than its guide, larger than the canvas, or overlaps an earlier name.
+fn placed_names<'a>(view: &CanvasView, guides: &'a [MetricGuide], size: impl Fn(&str) -> Vec2) -> Vec<(&'a str, egui::Rect)> {
+    let mut placed: Vec<(&str, egui::Rect)> = Vec::new();
+    for guide in guides.iter().filter(|guide| guide.active) {
+        let (a, b) = guide.line;
+        let name = guide.name.as_str();
+        let Some(([start, end], _)) = super::overlays::visible_run(view, a, b, view.rect) else { continue };
+        let size = size(name);
+        let room = view.rect.size();
+        if size.x > view.to_screen(a).distance(view.to_screen(b)) || size.x > room.x || size.y > room.y {
+            continue;
+        }
+        // A guide that runs up the screen has no left end: rounding must not choose one for each guide.
+        let left = if end.x < start.x - 0.5 { end } else { start };
+        let at = (left + Vec2::new(0.0, 1.0)).min(view.rect.max - size).max(view.rect.min);
+        let place = egui::Rect::from_min_size(at, size);
+        if placed.iter().all(|(_, other)| !other.intersects(place)) {
+            placed.push((name, place));
+        }
+    }
+    placed
+}
+
+/// Gives screen readers each guide on the canvas `canvas`, named by its metric and its artboard.
+fn describe_guides(ui: &egui::Ui, view: &CanvasView, guides: &[MetricGuide], canvas: egui::Id) {
+    for guide in guides {
+        let (artboard, artboard_name) = &guide.artboard;
+        let Some(([a, b], _)) = super::overlays::visible_run(view, guide.line.0, guide.line.1, view.rect) else { continue };
+        let bounds = egui::Rect::from_two_pos(a, b).expand(1.0).intersect(view.rect);
+        let id = canvas.with(("font metric guide", artboard, &guide.name));
+        ui.ctx().register_accesskit_parent(id, canvas);
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::GraphicsObject);
+            node.set_label(format!("{}, {artboard_name}", guide.name));
+            node.set_read_only();
+            node.set_bounds(egui::accesskit::Rect {
+                x0: bounds.min.x.into(),
+                y0: bounds.min.y.into(),
+                x1: bounds.max.x.into(),
+                y1: bounds.max.y.into(),
+            });
+        });
+    }
+}
+
+/// The art that the auto slices of `doc` cover, brush art and effects included
+/// ([`crate::SliceReach`]), measured again when `doc` or `inputs` changed. During an `interaction`
+/// they reach as far past the art by its stroke widths ([`shown_art_bounds`]) as when last measured
+/// for the document `uid`. They are measured again when nothing was, when `inputs` changed, or when
+/// they did not hold that art.
+fn slice_reach(kept: &mut Option<crate::SliceReach>, uid: u64, doc: &Arc<Document>, inputs: [u64; 4], interaction: bool) -> Option<Rect> {
+    let last = kept.as_ref().filter(|k| k.uid == uid && k.inputs == inputs);
+    if let Some(k) = last
+        && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc))
+    {
+        return k.reach;
+    }
+    let art = shown_art_bounds(doc);
+    if interaction && let Some((was, reach, now)) = last.and_then(|k| Some((k.art?, k.reach?, art?))) {
+        // An effect can draw art away from its object: the reach then does not move with the art.
+        let room = reach.inflate(1e-3, 1e-3);
+        if room.union(was) == room {
+            return Some(Rect::new(
+                reach.x0 + (now.x0 - was.x0),
+                reach.y0 + (now.y0 - was.y0),
+                reach.x1 + (now.x1 - was.x1),
+                reach.y1 + (now.y1 - was.y1),
+            ));
+        }
+    }
+    let reach = vectorcraft_render::encode::slice_reach(doc);
+    *kept = Some(crate::SliceReach { uid, doc: Arc::downgrade(doc), inputs, art, reach });
+    reach
+}
+
+/// The bounds of the art of `doc` by its stroke widths, without effects and brush art, which take
+/// longer to measure, and without the paint of the layers and groups that hold it. Hidden objects,
+/// guides, template layers and the opacity-mask or symbol editing layer are left out.
+fn shown_art_bounds(doc: &Document) -> Option<Rect> {
+    fn shown(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+        if !n.visible || n.is_guide() || n.is_template() {
+            return None;
+        }
+        if matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && !n.clips() {
+            return n.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c, symbols)));
+        }
+        n.visual_bounds_with(symbols)
+    }
+    let doc = doc.without_edit_modes();
+    let symbols = doc.symbol_boxes();
+    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, shown(l, &symbols)))
 }
 
 /// The text objects in `layers`, depth first in paint order, leaving out hidden objects and what
@@ -391,7 +733,7 @@ fn collect_hidden(texts: &[Arc<Node>], view: &CanvasView, kept: &mut HiddenChars
     let mut last = std::mem::take(&mut kept.marks);
     // The inputs are read before any layout: when fonts load during this pass, the next pass lays
     // all type out again.
-    let inputs = (vectorcraft_text::FontDb::global().generation(), vectorcraft_text::hyphenation_exceptions());
+    let inputs = vectorcraft_text::layout_inputs();
     if kept.inputs != inputs {
         last.clear();
         kept.inputs = inputs;
@@ -589,6 +931,13 @@ pub struct ArtMarksStyle {
     bleed: StyleColor,
     /// The artboards' marks (cross hairs, centre mark, video-safe areas).
     marks: StyleColor,
+    /// The font metric guides.
+    guide: StyleColor,
+    /// The fill behind a guide's name, the name on it, the room round it and its corners: as a measure's text.
+    name_fill: StyleColor,
+    name_ink: StyleColor,
+    name_pad: Vec2,
+    name_radius: CornerRadius,
     /// The spelling waves.
     bad: StyleColor,
 }
@@ -610,6 +959,8 @@ pub(crate) struct ArtMarks<'a> {
     fade: &'a [[Pos2; 4]],
     bleed: &'a [BezPath],
     artboard_marks: &'a [BezPath],
+    /// The font metric guides.
+    metric_guides: &'a [MetricGuide],
     /// Simplify's original paths with their layer colours.
     original: &'a [(BezPath, [u8; 3])],
     /// The Auto Spell Check segments, in document space.
@@ -633,6 +984,7 @@ impl<'a> ArtMarks<'a> {
             fade: &marks.fade,
             bleed: &marks.bleed,
             artboard_marks: &marks.artboard_marks,
+            metric_guides: &marks.metric_guides,
             original: &marks.original,
             spelling: &marks.spelling,
             arms: &marks.arms,
@@ -659,6 +1011,11 @@ impl Component for ArtMarks<'_> {
             metrics: Metrics::new(),
             bleed: cx.color(cx.tokens.color.status.bad.solid),
             marks: cx.color(cx.tokens.color.overlay.grid),
+            guide: cx.color(cx.tokens.color.overlay.guide),
+            name_fill: cx.color(cx.tokens.color.overlay.halo),
+            name_ink: cx.color(cx.tokens.color.text.on_picture),
+            name_pad: Vec2::new(cx.tokens.space.pad.control, cx.tokens.space.gap.tight),
+            name_radius: UiTokens::corner(cx.tokens.shape.radius.control),
             bad: cx.tone(Tone::Bad),
         }
     }
@@ -683,6 +1040,7 @@ impl Component for ArtMarks<'_> {
                 draw.stroke(&PaintShape::Path(ring(points, closed)), StrokeWidth::Thin, color);
             }
         }
+        paint_metric_guides(&draw, &self.view, self.metric_guides, style);
         draw.faded(BAND_SHARE, |d| {
             for (path, rgb) in self.original {
                 for (points, closed) in path_runs(&self.view, path) {
@@ -746,6 +1104,18 @@ fn paint_tile(draw: &Draw<'_>, tile: &Tile) {
     let run = [DocRun::new(tile.label.as_str(), FontRef::proportional(), TILE_NUMBER_SIZE, color)];
     let room = egui::Rect::from_min_size(tile.at, Vec2::new(TILE_NUMBER_SIZE * 0.7 * tile.label.len().max(1) as f32, TILE_NUMBER_SIZE * 1.4));
     draw.doc(room, &DocText::new(&run));
+}
+
+/// The font metric guides: thin lines, then the names that have room ([`placed_names`]).
+fn paint_metric_guides(draw: &Draw<'_>, view: &CanvasView, guides: &[MetricGuide], style: &ArtMarksStyle) {
+    for guide in guides {
+        super::overlays::thin_line(draw, view, guide.line.0, guide.line.1, DataColor::new(style.guide.egui()));
+    }
+    let text = |name: &str| draw.layout(&TextRun::new(name).role(TypeRole::Caption).color(style.name_ink), f32::INFINITY);
+    for (name, place) in placed_names(view, guides, |name| text(name).size() + 2.0 * style.name_pad) {
+        draw.fill(&PaintShape::Rect(place, style.name_radius), style.name_fill);
+        draw.galley(place.min + style.name_pad, &text(name));
+    }
 }
 
 /// One missing link: a thick outline round its box and, at the box's corner, a filled badge with a
@@ -942,16 +1312,47 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
 /// Teeth View → Show Curvature Comb draws on each segment.
 const COMB_SAMPLES: usize = 16;
 /// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
-/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+/// 100 screen points has teeth 20 screen points long at any zoom, before [`limited_tooth`].
+/// VectorCraft's own value.
 const COMB_SCALE: f64 = 2000.0;
+/// The length in screen points that no tooth passes.
+const COMB_LONGEST: f64 = 60.0;
+/// The same limit as a share of the longer side of the subpath's bounds.
+const COMB_LONGEST_SHARE: f64 = 0.15;
+
+/// The length of a tooth that the curvature alone would make `length` long, where no tooth passes
+/// `longest`: unchanged up to a third of `longest`, then nearer and nearer to `longest`, so a
+/// tighter bend still has a longer tooth.
+fn limited_tooth(length: f64, longest: f64) -> f64 {
+    let knee = longest / 3.0;
+    if length <= knee {
+        return length;
+    }
+    let room = longest - knee;
+    knee + room / (1.0 + room / (length - knee))
+}
+
+/// Shortens `teeth`, the comb of `sp`, to [`limited_tooth`] at `zoom`, so that they do not cover a
+/// path that is small on screen. The bounds are the box round the subpath's anchors and handles,
+/// which the anchor list keeps. They are the document's, so turning the canvas keeps the lengths.
+fn limit_comb(sp: &SubPath, teeth: &mut [CombTooth], zoom: f64) {
+    let Some(bounds) = sp.anchors.control_bounds() else { return };
+    let longest = COMB_LONGEST.min(COMB_LONGEST_SHARE * bounds.width().max(bounds.height()) * zoom);
+    for t in teeth {
+        let tooth = t.tip - t.at;
+        let length = tooth.hypot() * zoom;
+        if length > 0.0 {
+            t.tip = t.at + tooth * (limited_tooth(length, longest) / length);
+        }
+    }
+}
 
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
-/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
-/// and a line through the teeth's tips, in the path's layer color. At most
-/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// tooth along the normal at evenly spaced points of every segment, longer where the curvature is
+/// greater ([`COMB_SCALE`], [`limit_comb`]), and a line through the teeth's tips, in the path's
+/// layer color. At most [`MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];
@@ -978,7 +1379,8 @@ pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64
     for (sp, color) in chosen {
         let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
         let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
-        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        limit_comb(sp, &mut teeth, zoom);
         let mut envelope = BezPath::new();
         for t in &teeth {
             o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });

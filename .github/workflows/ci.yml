@@ -1,15 +1,19 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions. Every night the gate runs a cold build:
-# the safety net for the workspace crates it keeps between runs (`cache-workspace-crates`), and a
+# Quality gates for every push to main and every pull request (`cargo xtask ci`), with the shared
+# gate's steps from craft-common-actions. Six jobs, one for each group of crates in
+# xtask/src/gate_groups.rs, build and run the tests side by side. Every night they build cold: the
+# safety net for the workspace crates the cache keeps between runs (`cache-workspace-crates`), and a
 # fresh start for that cache entry.
+#
+# On a pull request only the jobs `lint` and `light-tests` run by themselves. The label `run-ci` or
+# `full-ci` starts the full tests, once every review thread is resolved (start-ci.yml).
 on:
   push:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
-  # `labeled` so adding the `full-ci` label starts a run of all six shards.
+  # `labeled` so adding one of the two labels starts a run.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
@@ -17,124 +21,1274 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end. Adding
-# any label other than `full-ci` gets a group of its own, so it never cancels a real run.
+# A newer push to a PR branch cancels its older run, tests included; every push to main runs to the
+# end. A run that starts the full tests also cancels the commit's `lint` and `light-tests` in
+# progress. It has its own `lint`, and `light-tests` only when `start` does not let the tests start.
+# Adding any other label gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  gate:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
-    # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
-    # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
+  # On a push to main, waits until this run may start, or ends it when a newer commit supersedes it.
+  # The jobs below share this turn, so a commit's tests run together or not at all. Other events skip
+  # it.
+  turn:
     permissions:
       contents: read
+    uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+    with:
+      # Every push to main runs its CI at once: no commit is superseded, so each has a result
+      # (the nightly signer needs one for its exact commit).
+      interval-minutes: 0
+
+  # On a pull request, lets the tests below start when one of the two labels was added and every
+  # review thread is resolved. Other events skip it, and the tests do not wait for it there.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
+  # The six group jobs, `interface`, `interface-tests`, `engine`, `engine-tests`, `formats` and
+  # `rest`, have the same steps. Each one builds the tests of its group's crates, runs them, and runs
+  # their doctests (`cargo xtask ci group <job id>`).
+  #
+  # A pull request tests only the crates its changes reach: the crates that own a changed file or
+  # declare a read of it (`[package.metadata.craft] reads`), and every crate that depends on them.
+  # Each job makes that selection itself, and its log lists the crates left out and why. A job whose
+  # group has none of the selected crates ends there and passes. Pushes to main, the nightly run and
+  # the `full-ci` label test every crate.
+  #
+  # A pull request's run that `start` did not let through skips these jobs under other names. So the
+  # skipped checks hide no result of a real run, and none of them looks like a passed test.
+  interface:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / interface (ubuntu-24.04)' || 'interface (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    # Covers a cold build of a group (the nightly run, or any run after a toolchain or lockfile
+    # change) and its tests. A cold build of the whole workspace's tests took about two hours on
+    # 2026-11-27.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    # The dependency cache's key includes the CARGO_ variables, so every group has the same ones.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    # The `gate` job below reads these: whether the run needs the group's tests, and the result of
+    # the step that runs them.
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    steps:
+      - name: Harden runner
+        # v2.24.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      # The selection compares a pull request's merge commit with its first parent.
+      # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          # One line for each group, in the order of `groups` in the next step, with the crates that
+          # xtask/src/gate_groups.rs › GATE_GROUPS gives it. `cargo xtask shards` compares them.
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          # The numbers of the lines above that the run needs, from 1.
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      # The `rest` job of each main run saves a rolling cache entry, and every group restores the
+      # newest one. Beside the dependencies it has what `rest` built of the workspace: the libraries,
+      # those of the engine and the interface included, and the library and binary test executables of
+      # its own crates. So a build compiles the libraries its changes reach, and every other group
+      # also compiles its own test executables. Those groups save no entry: a second one of about
+      # 4.6 GB would not fit in the repository's 10 GB beside the others. Every group compiles
+      # the dependencies with the whole workspace's features (xtask/src/gate_groups.rs), so it finds
+      # them in that entry. The nightly run restores nothing and builds everything from source.
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          # Same craft-fonts commit as release.yml.
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          # The test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
+          # CARGO_PROFILE_TEST_STRIP=symbols): linking about 100 test binaries with line tables ran
+          # the hosted runner out of resources, and it stopped mid-link with "received a shutdown
+          # signal" (exit 143). The workspace crates also build without line tables. A panic still
+          # names its file and line, and local builds keep Cargo.toml's line tables.
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          # No wasm32 target: the `lint` job checks the wasm build.
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      # After the setup, which restores the cache: the swap file takes part of the space that is left.
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      # Starts a compile only while the memory it needs is free (xtask/src/rustc_lock.rs).
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      # A pushed commit and the nightly run list every failure (the profile in .config/nextest.toml);
+      # a pull request's tests stop at the first one. After 90 minutes the command stops, and its log
+      # lists the processes still running a minute before. The steps after it also run when it fails.
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      # The marker is saved with the cache entry in the post step of the setup.
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      # A build that changed Cargo.lock ran against a lockfile that is not the one in the repository.
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      # The setup sets CRAFT_CACHE_UNITS only in a job that saves the entry. The trim keeps every unit
+      # that was built in this job, so the first step deletes the integration tests' executables. The
+      # trim then keeps the units this job's build recorded and deletes older ones. One that stops
+      # part-way has deleted only units the build did not use, so it warns and the entry is saved.
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      # The entry is saved when the job succeeds. After a failed test it is still a good one, so this
+      # sets the variable that rust-cache's post step reads to save in a failed job too. Without it a
+      # test that fails on main would leave every later run with an older entry. The nightly run saves
+      # only after its tests pass, because `cold-cache-clear` makes room for no other save.
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  interface-tests:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / interface-tests (ubuntu-24.04)' || 'interface-tests (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    # These steps match the interface job's steps. `cargo xtask shards` compares them.
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  engine:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / engine (ubuntu-24.04)' || 'engine (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    # These steps match the interface job's steps. `cargo xtask shards` compares them.
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  engine-tests:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / engine-tests (ubuntu-24.04)' || 'engine-tests (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    # These steps match the interface job's steps. `cargo xtask shards` compares them.
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  # The EPS, PDF, SVG, script, effect and drawing crates. None of them needs the engine or the
+  # interface, so this job compiles neither.
+  formats:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / formats (ubuntu-24.04)' || 'formats (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    # These steps match the interface job's steps. `cargo xtask shards` compares them.
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  # Every crate that no other group names. This job saves the cache entry, and `cold-cache-clear`
+  # and .github/nightly-signing-policy.json find it by the name of the job that saved it before the
+  # tests were split into groups.
+  rest:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / build (ubuntu-24.04)' || 'rest (not started)' }}
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    outputs:
+      reached: ${{ steps.group.outputs.reached }}
+      tests: ${{ steps.tests.outcome }}
+    # These steps match the interface job's steps. `cargo xtask shards` compares them.
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Select the tests
+        id: select
+        uses: storytold/craft-common-actions/actions/select-platforms@main
+        with:
+          os: '["ubuntu-24.04"]'
+          select-os: "[]"
+          select-tests: "true"
+          shard-members: |
+            vectorcraft-ui-egui
+            vectorcraft-ui-egui-tests-canvas vectorcraft-ui-egui-tests-dialogs vectorcraft-ui-egui-tests-panels
+            vectorcraft-engine
+            vectorcraft-engine-test-support vectorcraft-engine-tests-draw vectorcraft-engine-tests-files vectorcraft-engine-tests-paint vectorcraft-engine-tests-session
+            vectorcraft-effects vectorcraft-eps vectorcraft-eps-read vectorcraft-js vectorcraft-pdf vectorcraft-render vectorcraft-svg vectorcraft-three-d vectorcraft-trace
+            (rest)
+      - name: Is this group needed
+        id: group
+        shell: bash
+        env:
+          GROUP: ${{ github.job }}
+          SELECTED: ${{ steps.select.outputs.shards }}
+          TESTS: ${{ steps.select.outputs.tests }}
+          SKIP: ${{ steps.select.outputs.skip }}
+        run: |
+          set -euo pipefail
+          groups=(interface interface-tests engine engine-tests formats rest)
+          line=0
+          for i in "${!groups[@]}"; do
+            if [ "${groups[$i]}" = "$GROUP" ]; then line=$((i + 1)); fi
+          done
+          if [ "$line" = 0 ]; then
+            echo "::error::the job $GROUP is not one of the groups ${groups[*]}"
+            exit 1
+          fi
+          if ! reached=$(jq -er --argjson line "$line" 'if type == "array" then index($line) != null | tostring else error("not an array") end' <<<"$SELECTED"); then
+            echo "::error::the selection names no groups: '$SELECTED'"
+            exit 1
+          fi
+          if [ "$reached" = true ]; then
+            echo "This run needs the tests of the group $GROUP."
+          else
+            echo "::notice::No crate of the group $GROUP is reached by the change, so its tests do not run."
+          fi
+          echo "reached=$reached" >> "$GITHUB_OUTPUT"
+          {
+            echo "GATE_TESTS=$TESTS"
+            echo "GATE_TEST_SKIP=$SKIP"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.job == 'rest' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          cache-workspace-crates: "true"
+          cold-build: ${{ github.event_name == 'schedule' }}
+
+      - name: Add swap
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Build
+        id: build
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci group ${{ github.job }} build
+
+      - name: Tests
+        id: tests
+        if: steps.group.outputs.reached == 'true'
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests
+          timeout-minutes: 90
+
+      - name: Record the cache commit
+        id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: storytold/craft-common-actions/actions/restore-mtimes@main
+        with:
+          mode: record
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+      - name: Delete the integration test executables
+        id: clean
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        shell: bash
+        run: cargo xtask ci group "$GITHUB_JOB" clean
+      - name: Trim the cache entry to this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.CRAFT_CACHE_UNITS != '' }}
+        continue-on-error: true
+        uses: storytold/craft-common-actions/actions/cache-trim@main
+        with:
+          max-size: "15"
+      - name: Save the cache entry after a failed test
+        if: >-
+          ${{ !cancelled() && github.event_name != 'schedule' && steps.tests.outcome == 'failure' && steps.record.outcome == 'success'
+          && steps.lockfile.outcome == 'success' && steps.clean.outcome == 'success' }}
+        shell: bash
+        run: echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"
+
+  # The `cargo xtask ci` steps that are not tests, on every push to a pull request, whatever groups its
+  # changes reach. It does not wait for `start`. It builds in check mode, so it has a dependency cache
+  # entry of its own. This check is not part of `gate`.
+  lint:
+    name: ${{ (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && 'gate / lint (ubuntu-24.04)' || 'lint (another label)' }}
+    needs: turn
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # `.rs` files that no workspace module reaches on purpose: fixture trees, the example panel
+      # plug-in, a Cargo project of its own that builds for wasm32 only, the fuzz targets, Cargo
+      # projects of their own that `cargo fuzz` builds, and the rustc wrapper that the packaging
+      # scripts compile with `rustc`.
+      - name: Unreached Rust files
+        uses: storytold/craft-common-actions/actions/unreached-rs@main
+        with:
+          mode: diff
+          allow: |
+            **/fixtures/**
+            crates/*/fuzz/fuzz_targets/**
+            crates/plugins/example-panel/**
+            packaging/stage-rustc.rs
+
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          # Same craft-fonts commit as the groups above.
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: wasm32-unknown-unknown
+          tools: cargo-nextest@0.9.150
+          cache-job: lint
+          cache-save: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          writes: ${{ github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+          caller-setup: "false"
+
+      - name: Gate
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci checks
+
+      - name: Lockfile unchanged
+        shell: bash
+        run: git diff --exit-code -- Cargo.lock
+
+  # The tests of the crates that the pull request changes, without the crates that depend on them, on
+  # every push to a pull request, from a fork too. A run that starts the full tests skips them, because
+  # the groups contain them. `gate` does not wait for this check, and a skipped one has another name.
+  light-tests:
+    name: >-
+      ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
+      && needs.start.outputs.run != 'true' && 'light tests' || 'light tests (not started)' }}
+    needs: start
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
+      && needs.start.outputs.run != 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/light-tests.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha }}
+      branch: ${{ github.event.pull_request.base.ref }}
+
+  # Passes when every group passed. A group that failed, was canceled or did not run fails it, and so
+  # does one whose tests did not pass. Only a pull request may leave a group's tests out, when its
+  # changes reach none of the group's crates. .github/nightly-signing-policy.json requires this check
+  # and `gate / lint` by their names. `lint` and `font-tests` are checks of their own.
+  gate:
+    name: ${{ (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') && 'gate / gate (ubuntu-24.04)' || 'gate (not started)' }}
+    needs: [turn, start, interface, interface-tests, engine, engine-tests, formats, rest]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Every group passed
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          status=0
+          for group in interface interface-tests engine engine-tests formats rest; do
+            row=$(jq -er --arg group "$group" '.[$group] | [.result, .outputs.reached, .outputs.tests] | map(if . == null or . == "" then "unknown" else . end) | join(" ")' <<<"$NEEDS")
+            read -r result reached tests <<<"$row"
+            case "$row" in
+              "success true success") echo "$group passed" ;;
+              "success false skipped")
+                if [ "$EVENT" = pull_request ]; then
+                  echo "$group: the change reaches none of its crates"
+                else
+                  echo "::error::$group ran no tests, and only a pull request may leave a group out"
+                  status=1
+                fi
+                ;;
+              *)
+                echo "::error::$group did not pass (job: $result, needed: $reached, tests: $tests)"
+                status=1
+                ;;
+            esac
+          done
+          exit "$status"
+
+  # Deletes the rolling cache entry that the new one replaced as soon as the `rest` job has saved it,
+  # so the branch does not hold two of them until the run ends. cache-prune.yml still runs after each
+  # attempt and deletes any entry this job missed.
+  cache-replace:
+    name: gate / cache replace
+    needs: rest
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+      && (needs.rest.result == 'success' || needs.rest.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
       actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Delete the replaced rolling entries
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        continue-on-error: true
+        with:
+          ref: ${{ github.ref }}
+          replace-rolling: v2-rust-gate
+      # A refused save leaves the `rest` job green, with a warning in its log. This step puts a warning
+      # on the run's page when the branch has no rolling entry from after the start of that job. The entry can be another
+      # run's. Of the runs with the same lockfile and toolchain that restored the same entry,
+      # only the first saves. The next run with the same Cargo profile restores the newest entry,
+      # whatever its lockfile or toolchain. A `rest` job that failed may have saved nothing, so its entry is not looked for.
+      # No other job needs this one.
+      - name: The branch has a new rolling entry
+        if: needs.rest.result == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          RUN: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          job="gate / build (ubuntu-24.04)"
+          family='^v2-rust-[0-9a-f]{64}-gate-crates-Linux-x64-'
+          found="the start of $job or the cache list could not be read"
+          for try in 1 2 3 4 5 6; do
+            if [ "$try" != 1 ]; then sleep 15; fi
+            if since=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/jobs?filter=all&per_page=100" --jq '.jobs[]' \
+              | jq -ers --arg job "$job" '[.[] | select(.name == $job and .conclusion == "success") | .started_at] | max // empty') \
+              && entry=$(gh api --method GET "repos/$REPO/actions/caches" -f key=v2-rust- -f ref="$REF" -f sort=created_at -f direction=desc -F per_page=100 \
+                | jq -r --arg since "$since" --arg family "$family" '[.actions_caches[] | select((.key | test($family)) and .created_at >= $since) | .key] | first // ""'); then
+              if [ -n "$entry" ]; then
+                echo "The next runs restore $entry"
+                exit 0
+              fi
+              found="the branch has no rolling gate entry created since $since"
+            fi
+          done
+          echo "::warning title=No new gate cache entry::$found. If the save was refused, the post step of Setup in $job says why. Until a save succeeds, every run compiles what changed since the last entry."
+
+  # Reports the groups' results under the names of the selection job and the five test jobs that ran
+  # before the tests were split into groups. The signing policy on the `nightly-signer` branch
+  # requires a check with each of these names on a commit of main. Each check passes only when the
+  # groups that now run its tests passed. When that policy no longer names them, delete this job.
+  earlier-names:
+    name: ${{ matrix.check }}
+    needs: [turn, interface, interface-tests, engine, engine-tests, formats, rest]
+    if: >-
+      ${{ !cancelled() && github.event_name != 'pull_request'
+      && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Passes when each group's own selection chose every test.
+          - check: gate / select legs
+            groups: interface interface-tests engine engine-tests formats rest
+            tests: "false"
+          - check: gate / test 1/5 (ubuntu-24.04)
+            groups: interface interface-tests
+            tests: "true"
+          - check: gate / test 2/5 (ubuntu-24.04)
+            groups: interface interface-tests
+            tests: "true"
+          - check: gate / test 3/5 (ubuntu-24.04)
+            groups: engine engine-tests
+            tests: "true"
+          - check: gate / test 4/5 (ubuntu-24.04)
+            groups: engine engine-tests formats rest
+            tests: "true"
+          - check: gate / test 5/5 (ubuntu-24.04)
+            groups: interface interface-tests formats rest
+            tests: "true"
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: The groups' result
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          GROUP_LIST: ${{ matrix.groups }}
+          WITH_TESTS: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          status=0
+          for group in $GROUP_LIST; do
+            if jq -e --arg group "$group" --arg tests "$WITH_TESTS" '.[$group] | .outputs.reached == "true" and ($tests == "false" or (.result == "success" and .outputs.tests == "success"))' <<<"$NEEDS" > /dev/null; then
+              echo "$group passed"
+            else
+              echo "::error::$group did not pass: $(jq -c --arg group "$group" '.[$group]' <<<"$NEEDS")"
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # The tests that need builds of their own (`cargo xtask ci font-tests`): vectorcraft-text without
+  # its bundled fonts, and the text, CLI and PDF tests that read the fonts from a folder. The groups'
+  # builds compile the fonts in, so the two builds share only the dependencies. `select-tests`
+  # passes the pull request's selection, and the command runs nothing when that selects only some
+  # tests and the changes touch no fonts code.
+  font-tests:
+    needs: [turn, start]
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    permissions:
+      contents: read
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      # Same craft-fonts commit as release.yml.
+      main-ci-interval-minutes: 0
+      # Same craft-fonts commit as the gate above and release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      # A cold build of every shard's tests (the nightly run, or any run after a toolchain or
-      # lockfile change) took 90 minutes to reach its last three steps on 2026-11-27 and was
-      # canceled there; with those steps and the save it needs about two hours.
-      timeout-minutes: 150
-      # A test shard's command stops after 90 minutes, and its log lists the processes still running
-      # a minute before. A shard runs the archived tests and compiles only xtask. From 2026-12-17 to
-      # 2026-12-19 no passing shard took more than 59 minutes, except one that waited 99 minutes on
-      # a stalled download. The build and lint jobs keep the 150 minutes above.
-      shard-gate-timeout-minutes: 90
-      # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
-      # CARGO_PROFILE_TEST_STRIP=symbols), as photocraft's do: linking ~100 test binaries with line
-      # tables ran the hosted runner out of resources, and it stopped mid-link with "received a
-      # shutdown signal" (exit 143). Panics still name file and line; local builds keep Cargo.toml's
-      # line tables.
+      timeout-minutes: 120
+      # As in the gate above: no debug info, symbols or line tables.
       dev-strip: true
-      # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
-      # vectorcraft-engine's and vectorcraft-ui-egui's library test harnesses one at a time and
-      # alone (xtask/src/rustc_lock.rs), and writes one nextest archive per shard with that shard's
-      # test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
-      # built without the bundled fonts (`cargo xtask ci after-archive`), whose second build of the
-      # workspace crates the build job's cache entry keeps. Five test legs download their own archive and
-      # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
-      # shards 3 to 5 the tests of their own crates (xtask/src/shards.rs). The `lint (<os>)` leg
-      # runs the other `cargo xtask ci` steps beside them, with a dependency cache of its own.
-      # `gate (<os>)` passes when the build and every test leg that ran passed; `lint (<os>)` is a
-      # check of its own.
-      test-shards: 5
-      shard-command: cargo xtask ci shard
-      archive-command: cargo xtask ci archive
-      shard-archives: true
-      after-archive-command: cargo xtask ci after-archive
-      lint-command: cargo xtask ci checks
-      # A pull request runs only the test shards whose crates its changes reach: the crates that
-      # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
-      # crate that depends on them. The `select legs` log lists the shards left out and why; pushes
-      # to main, the nightly run and the `full-ci` label run all five. `shard-members` names each
-      # shard's crates, as xtask/src/shards.rs › GROUPS does.
+      # No wasm32 target: the gate's `lint` leg checks the wasm build.
+      targets: ""
+      command: cargo xtask ci font-tests
       select-tests: true
-      shard-members: |
-        vectorcraft-ui-egui
-        vectorcraft-ui-egui
-        vectorcraft-engine
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
-        (rest)
-      # The dependency cache also keeps the compiled workspace crates and their library and binary
-      # test executables (not the integration tests' executables), so a pull request's build
-      # rebuilds only the crates its changes reach. Each main run's `build` job saves a rolling
-      # entry of its own, and every build restores the newest one. With `cache-replace`, the gate's
-      # `cache replace` job deletes the entry it replaced as soon as the `build` job ends, so the
-      # branch does not hold two rolling entries while the test legs run; cache-prune.yml still runs
-      # after each attempt and deletes any entry that job missed. The nightly run restores nothing
-      # and builds everything from source.
-      cache-workspace-crates: true
-      cache-replace: true
-      cold-build: ${{ github.event_name == 'schedule' }}
+      # Its own dependency cache, apart from the gate above.
+      cache-name: font-tests
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
-      # `.rs` files that no workspace module reaches on purpose: fixture trees (the gate's default)
-      # and the example panel plug-in, a Cargo project of its own that builds for wasm32 only.
-      unreached-rs-allow: |
-        **/fixtures/**
-        crates/plugins/example-panel/**
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
   # the old entries when the `build` job starts saving (craft-common-actions actions/cache-prune,
-  # `clear-rolling-on-save`). When the job fails or is canceled, before its save or during it, this
-  # job fails too, so "Re-run failed jobs" runs it again beside the re-run build. The build starts
-  # after `gate / select legs` and a free runner. The action waits up to `watch-minutes` from its
-  # own start for the build to start, then up to `watch-minutes` from the build's start for the save
-  # to finish, so `timeout-minutes` stays above twice `watch-minutes`.
+  # `clear-rolling-on-save`), through craft-common-actions cold-cache-clear.yml. `timeout-minutes`
+  # stays above twice `watch-minutes`.
   cold-cache-clear:
-    name: cold cache clear
     if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
     permissions:
       actions: write
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
-        with:
-          egress-policy: audit
-      - name: Delete the old rolling entries before the save
-        uses: storytold/craft-common-actions/actions/cache-prune@main
-        with:
-          clear-rolling-on-save: '^gate / build \(ubuntu-'
-          # The rolling family of the gate's `build` job: its keys without the profile hash and the
-          # run and attempt numbers.
-          rolling-family: v2-rust-gate-crates-Linux-x64
-          # The same condition as the gate's `cache-save` for the build job.
-          cache-save: ${{ github.ref_name == github.event.repository.default_branch }}
-          # The build job's step with `continue-on-error: true` (craft-common-actions gate.yml).
-          tolerated-steps: Trim the cache entry to this build
-          # Longer than the gate's `timeout-minutes` above, so a build that runs to its limit still
-          # reaches its save.
-          watch-minutes: 160
+    uses: storytold/craft-common-actions/.github/workflows/cold-cache-clear.yml@main
+    with:
+      build-job: '^gate / build \(ubuntu-'
+      # The rolling family of the gate's `build` job: its keys without the profile hash and the
+      # run and attempt numbers.
+      rolling-family: v2-rust-gate-crates-Linux-x64
+      # Longer than the gate's `timeout-minutes` above, so a build that runs to its limit still
+      # reaches its save.
+      watch-minutes: 160
+      timeout-minutes: 360
