@@ -2016,7 +2016,6 @@ file-filter	ICC Profiles	Профили ICC
 	Layer moved to position	Слой перемещён на позицию
 	Layer:	Слой:
 	Layers for	Слои для
-	Layout	Размещение
 	Leading Zeros	Ведущие нули
 	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	Интерлиньяж в элементах управления «Символ» показывается в этой единице. Числа без единиц считаются заданными в ней, если только для пик не включено «Числа без единиц — это пункты».
 	Leave As Set	Оставить как задано
@@ -4743,7 +4742,6 @@ key	Type	Введите
 	Warn When Type Runs Over an Artboard's Edge	Предупреждать, когда текст выходит за край монтажной области
 	Warning! This is an experimental tool. Save all your files before using it!	Внимание! Это экспериментальный инструмент. Сохраните все файлы перед его использованием!
 	Waves	Волны
-	Web	Веб
 	Web Snap	Привязка к web
 	Web and Scripting	Веб и сценарии
 	Web font package	Пакет веб-шрифта
