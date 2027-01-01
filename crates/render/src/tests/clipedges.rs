@@ -1,6 +1,6 @@
 //! Clipped art beside art that blends with what is below it, in a clipping layer or in a clip group. The clip is then a
-//! clip path of each object, and every object still fades once along the edge of the clip, as it does where the clip
-//! cuts the finished art.
+//! clip path that cuts each fill, stroke, image and effect on its own. Each of them still fades once along the edge of
+//! the clip, as it does where the clip cuts the finished art.
 
 use super::meshwarp::png_of;
 use crate::*;
@@ -145,6 +145,7 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
             st.end_arrow = Some(Arrowhead::Triangle);
             stroked(d, PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(70.0, 50.0)], false)), st)
         }),
+        // The objects that glow are as white as the page, so that only the glow shows.
         ("an inner glow of a path", |d, _| glowing(filled(d, SQUARE, Color::WHITE))),
         ("an inner glow of an image", |d, _| glowing(image(d, png_of(32, [255; 4]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5)))),
         ("a shadow of a symbol instance", |d, _| {
@@ -229,7 +230,7 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
         (pixels, [open, r.clip_paths.len()])
     };
     let (alone, _) = drawn(None);
-    assert!(alone.iter().any(|p| p.a == 255) && alone.iter().any(|p| p.a == 0), "the art has places inside and outside the clip paths");
+    assert_eq!([(45, 42), (55, 62)].map(|(x, y)| alone[y * 100 + x].a), [255, 0], "the art inside the clip paths, and in the hole of the first");
     for (what, layer, clip_paths) in [
         ("a layer over the edges of the hole", Rect::new(45.0, 45.0, 70.0, 70.0), [0, 2]),
         ("a layer between the edges", Rect::new(40.0, 40.0, 48.0, 48.0), [2, 2]),
