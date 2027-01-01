@@ -11512,7 +11512,10 @@ already walks Image Trace. Short agent entry points:
   drawn for them when they take some of these effects, and stay as they are otherwise. One that would take some but
   shows a placed document or makes too many objects stays as it is, without them, and both commands warn about it. In
   an envelope, and in the faces that a 3D effect builds, an instance draws without these effects, and its art does not
-  get them. A color adjustment on the instance's own fill is applied to the color that stains the art. An instance in
+  get them. `symbol.delete` also makes art of the instances in the art of other symbols, where only an envelope or a 3D
+  effect in that art counts: the art made there gets the effects, and an instance of such a symbol that is itself in an
+  envelope or in the faces of a 3D effect then shows them.
+  A color adjustment on the instance's own fill is applied to the color that stains the art. An instance in
   perspective without a 3D effect of its own becomes the art drawn on its plane. With a 3D effect of its own, it becomes
   flat art with that effect, as drawn. An instance with shape effects both on the whole instance and on its own fill or
   stroke becomes the art drawn for it. A Transform effect with Random on in the symbol's art gets the values that it
