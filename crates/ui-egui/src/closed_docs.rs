@@ -162,8 +162,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Value
         return Err(EngineError::PluginBusy.to_string());
     }
     crate::unsaved::refuse_while_picking(app)?;
-    // A dialog acts on the current document.
-    if app.closing.is_some() || app.closed_docs.asking.is_some() || app.modal_pending() {
+    // A dialog acts on the current document. The notice about an update does not, so automation passes it while no edit is
+    // in progress.
+    let passes = app.automation_is_acting() && crate::opening::may_switch_for_automation(app);
+    if app.closing.is_some() || app.closed_docs.asking.is_some() || (app.modal_pending() && !passes) {
         return Err(tl!("Answer the open question first.").into());
     }
     reopen(app, uid)
@@ -223,6 +225,7 @@ fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Va
     let differs = |c: &&ClosedDocument| c.is_dirty() || io::is_web(app) || app.saves.changed_on_disk(uid, std::path::Path::new(path));
     let stays = find(app, uid).filter(|c| c.is_kept()).filter(differs).map(|c| c.title().to_owned());
     app.run("document.activate", json!({ "index": index }))?;
+    crate::opening::drop_waiting(app, path, canonical.as_deref());
     app.sync_views();
     app.ui.home = None;
     if let Some(name) = stays {
@@ -321,7 +324,7 @@ pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         return;
     }
     // Another question may be one about a file being read. The import options that are open say which file they are for.
-    let asks = app.asking_dialog_open() || !app.import_opens.is_empty();
+    let asks = app.dialog_stops_automation() || !app.import_opens.is_empty();
     if asks && !crate::dialogs::import_opens::one_asks(app) {
         return;
     }

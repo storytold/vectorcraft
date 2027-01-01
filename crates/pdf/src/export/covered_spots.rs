@@ -121,7 +121,27 @@ impl SpotInks {
             Paint::Pattern { pattern, .. } => {
                 let doc = ex.doc;
                 let Some(def) = doc.pattern(pattern) else { return 0 };
-                self.shared(ex, std::ptr::from_ref(def).addr(), def.art.iter().map(|n| &**n).filter(|n| shows(n)), level)
+                let key = std::ptr::from_ref(def).addr();
+                if let Some(inks) = self.known.get(&key) {
+                    return *inks;
+                }
+                let tiles = self.nodes(ex, def.art.iter().map(|n| &**n).filter(|n| shows(n)), level + 1);
+                let inks = if self.document(doc).is_empty() || self.all == Some(tiles) {
+                    tiles
+                } else if self.visited >= MAX_VISITED {
+                    self.every(doc)
+                } else {
+                    // The pattern is written in this paint where the page can't hold its tiles.
+                    self.visited = self.visited.saturating_add(def.stand_in_work());
+                    if self.visited > MAX_VISITED {
+                        self.every(doc)
+                    } else {
+                        let stand_in = def.stand_in_paint(ex.brush_plate.is_some(), &|st| ex.brushes.stroke(doc, st).is_some());
+                        tiles | stand_in.map_or(0, |found| self.paint(ex, &found.paint, level))
+                    }
+                };
+                self.known.insert(key, inks);
+                inks
             }
         }
     }
@@ -396,6 +416,74 @@ mod tests {
             let mut spots = SpotInks::default();
             let found = spots.art(&ex, [&covered]);
             assert_eq!(*spots.named(found), inks, "{case}");
+        }
+    }
+
+    /// A pattern can be written in the first color of its art, also when that art has become an image, and
+    /// when it is a gradient that is an image in process colors itself. It prints the ink of that color too,
+    /// and not those of the other stops of a gradient.
+    #[test]
+    fn a_pattern_prints_the_ink_of_the_paint_that_stands_in_for_it() {
+        use vectorcraft_color::{Gradient, GradientPaint, GradientStop};
+
+        let gold = Color::cmyk(0.0, 0.2, 1.0, 0.0);
+        let square = |paint: Paint| {
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Node::path(NodeId(0), shapes::rectangle(Rect::new(1.0, 1.0, 3.0, 3.0)), look)
+        };
+        let gradient = |kind: GradientKind| {
+            let stops = [("Gold", 0.0), ("Silver", 1.0)].map(|(ink, at)| GradientStop { swatch: Some(ink.into()), ..GradientStop::new(at, gold) });
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.to_vec()))))
+        };
+        let ink = Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 };
+        for (case, paint, becomes_image) in [
+            ("a solid paint", ink, true),
+            ("a gradient", gradient(GradientKind::Linear), true),
+            ("a gradient written as an image", gradient(GradientKind::Contour), false),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            for name in ["Gold", "Silver"] {
+                d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot: true });
+            }
+            let mut dots = PatternDef::new("Dots", vec![Arc::new(square(paint))]);
+            if becomes_image {
+                dots.stand_in_art = dots.art_to_stand_in(&|_| false);
+                dots.art = vec![Arc::new(square(Paint::solid(Color::WHITE)))];
+            }
+            d.patterns.push(dots);
+
+            let covered = square(vectorcraft_doc::pattern::pattern_paint("Dots"));
+            let settings = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &settings);
+            let mut spots = SpotInks::default();
+            let found = spots.art(&ex, [&covered]);
+            assert_eq!(*spots.named(found), ["Gold"], "{case}");
+        }
+    }
+
+    /// The stand-in search shares the object budget of the tile search. When it cannot fit,
+    /// the pattern can cover every spot ink.
+    #[test]
+    fn a_pattern_past_the_spot_search_limit_covers_every_ink() {
+        let gold = Color::cmyk(0.0, 0.2, 1.0, 0.0);
+        let ink = Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 };
+        let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(1.0, 1.0, 3.0, 3.0)), Appearance::basic(ink, Paint::None, 0.0));
+        let mut d = Document::new(100.0, 100.0);
+        for name in ["Gold", "Silver"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot: true });
+        }
+        d.patterns.push(PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let paint = vectorcraft_doc::pattern::pattern_paint("Dots");
+        let settings = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &settings);
+        let cases: [(usize, &[_]); _] = [(3, &["Gold"]), (2, &["Gold", "Silver"]), (1, &["Gold", "Silver"])];
+        for (left, expected) in cases {
+            let mut spots = SpotInks { visited: MAX_VISITED - left, ..Default::default() };
+            let inks = spots.paint(&ex, &paint, 0);
+            assert_eq!(&*spots.named(inks), expected, "{left} objects left");
+            spots.visited = 0;
+            assert_eq!(spots.paint(&ex, &paint, 0), inks, "the result is cached");
+            assert_eq!(spots.visited, 0);
         }
     }
 }

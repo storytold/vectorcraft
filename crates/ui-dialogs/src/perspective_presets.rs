@@ -333,7 +333,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, act: Action, current: &str) -> Resul
         }
         Action::Import => {
             let Some(owner) = with_dialog(app, |manager| Arc::clone(&manager.import_owner)) else { return Ok(()) };
-            let request = PickRequest::open(KIND).filter("Perspective grid presets", PRESET_EXTS);
+            let request =
+                PickRequest::open(KIND).filter(crate::i18n::tr_ctx(crate::i18n::current(), "file-filter", "Perspective grid presets"), PRESET_EXTS);
             file_asks::ask(app, request, Owner::Free, move |app, picked| {
                 let mut params = file_asks::open_params(&picked).ok_or("cancelled")?;
                 params.remove("name");
