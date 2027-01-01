@@ -209,8 +209,8 @@ fn rename_over(tmp: &Path, target: &Path, check: &dyn Fn() -> io::Result<()>) ->
     check().and_then(|()| std::fs::rename(tmp, target))
 }
 
-/// [`write_atomic_staged`] with a temporary file that has the replaced file's access control list,
-/// attributes and streams from the start. [`create_like`] clears the zone mark until replacement.
+/// [`write_atomic_staged`] with a temporary file that has the replaced file's access control list
+/// and attributes from the start. It gets the streams that the file has when it is replaced.
 #[cfg(windows)]
 fn write_keeping(
     path: &Path,
@@ -385,7 +385,12 @@ fn write_checked_in(
     let rename_refused = || false;
     match rustix::fs::openat(&dir, &tmp_name, new_file, mode).map(File::from) {
         Ok(mut f) => {
+            let marked =
+                mark_unfinished(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, Mode::RUSR | Mode::WUSR)?)));
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
+            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), |file| {
+                rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from)
+            });
             // Checked before the temporary file takes the old file's wider permissions, and again
             // right before the rename.
             if let Err(e) = filled.and_then(|()| still_allowed()) {
@@ -772,8 +777,11 @@ fn write_atomic_staged(
             (tmp, f, Some(e))
         }
     };
+    // Cleanup looks only beside the target.
+    let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
+    let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file));
     if let Err(e) = filled.and_then(|()| check()) {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&tmp);
@@ -878,6 +886,45 @@ pub(crate) fn mark_kept(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<Fil
 
 /// The extension of the file that [`mark_kept`] makes.
 pub(crate) const KEPT_MARK: &str = "keep";
+
+/// Makes a file with the name of the new file `tmp` and the extension [`UNFINISHED_MARK`]. While it is
+/// there and not empty, `tmp` is not whole, so a later save may remove it once this process has ended
+/// ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never in place of another
+/// file. The save goes on without it: a `tmp` without a mark is never removed.
+pub(crate) fn mark_unfinished(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<File>) -> io::Result<File> {
+    let mut mark = beside(&tmp.with_extension(UNFINISHED_MARK))?;
+    // Best effort: an empty mark says nothing, as none does.
+    let _ = mark.write_all(b"unfinished");
+    Ok(mark)
+}
+
+/// `filled`, which says whether `tmp` has its whole content, once what [`mark_unfinished`] made is taken
+/// back: before the content is put in place and before an error can name it. An error when the mark
+/// stays. Content that is not whole is removed first, and keeps its mark when it can't be. `remove`
+/// removes a file in the folder of `tmp`.
+fn unmark_filled(filled: io::Result<()>, marked: Option<io::Result<File>>, tmp: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let remove = |file: &Path| match remove(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let mark = tmp.with_extension(UNFINISHED_MARK);
+    let Some(marked) = marked else { return filled };
+    if let Err(e) = filled {
+        // Best effort: what stays is removed by a later save.
+        let _ = remove(tmp).and_then(|()| remove(&mark));
+        return Err(e);
+    }
+    match marked {
+        // Through the open file: another one may have its name by now.
+        Ok(made) => remove(&mark).or_else(|_| made.set_len(0)),
+        // One that an earlier process with the same id left would mark this content too.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => remove(&mark),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The extension of the file that [`mark_unfinished`] makes.
+pub(crate) const UNFINISHED_MARK: &str = "unfinished";
 
 /// How [`write_over_in`] reaches its files: by their paths, or through a folder opened once
 /// ([`write_atomic_checked`]).
@@ -1098,9 +1145,11 @@ fn write_new_staged(
             (tmp, f, Some(e))
         }
     };
+    // Cleanup looks only beside `path`.
+    let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
-    let placed = filled.and_then(|()| match refused {
+    let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file)).and_then(|()| match refused {
         Some(refused) => match create_held(path) {
             Ok(to) => copy_to_new(&tmp, path, to),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(mark_name_taken(e)),
@@ -2205,6 +2254,93 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "destination changed");
         assert_eq!(std::fs::read(&path).unwrap(), b"newer");
         assert!(leftovers(&folder, "doc.txt").is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Every writer marks its temporary file as unfinished while it is filled. Neither the mark nor the
+    /// temporary file is there afterwards, also when the content can't be written.
+    #[test]
+    fn a_temporary_file_has_an_unfinished_mark_only_while_it_is_filled() {
+        let d = dir("unfinished-mark");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let fill = |f: &mut File| {
+            for entry in std::fs::read_dir(&d)? {
+                let mark = entry?.path();
+                if mark.extension().is_some_and(|ext| ext == UNFINISHED_MARK) {
+                    seen.borrow_mut().push((mark.with_extension("tmp").exists(), std::fs::read(&mark)?));
+                }
+            }
+            f.write_all(b"new")
+        };
+        let fail = |f: &mut File| fill(f).and_then(|()| Err(io::Error::other("no more")));
+        let (path, checked) = (d.join("doc.txt"), d.join("checked.txt"));
+        write_new_with(&path, fill).unwrap();
+        write_atomic_with(&path, fill).unwrap();
+        write_new_checked(&checked, fill, |_| Ok(())).unwrap();
+        write_atomic_checked(&checked, fill, |_| Ok(())).unwrap();
+        let failed = [
+            write_new_with(&d.join("none.txt"), fail),
+            write_atomic_with(&path, fail),
+            write_new_checked(&d.join("none.txt"), fail, |_| Ok(())),
+            write_atomic_checked(&checked, fail, |_| Ok(())),
+        ];
+        assert_eq!(failed.map(|r| r.unwrap_err().to_string()), ["no more"; 4]);
+        assert_eq!(seen.into_inner(), vec![(true, b"unfinished".to_vec()); 8]);
+        let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["checked.txt", "doc.txt"]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A mark that can't be removed is emptied through its open file, also when its name leads to another
+    /// file by then. The mark of partial content stays while that content does.
+    #[test]
+    fn a_mark_that_cannot_be_removed_says_whether_the_content_is_whole() {
+        let d = dir("unfinished-mark-emptied");
+        let (tmp, moved) = (d.join("a.tmp"), d.join("moved"));
+        let mark = tmp.with_extension(UNFINISHED_MARK);
+        let denied = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
+        let marked = mark_unfinished(&tmp, create_private);
+        std::fs::rename(&mark, &moved).unwrap();
+        std::fs::write(&mark, b"another file").unwrap();
+        unmark_filled(Ok(()), Some(marked), &tmp, denied).unwrap();
+        assert_eq!([&moved, &mark].map(|file| std::fs::read(file).unwrap()), [b"".to_vec(), b"another file".to_vec()]);
+        // A mark that is not of this write is not emptied, so its content may not be used.
+        let stays = unmark_filled(Ok(()), Some(mark_unfinished(&tmp, create_private)), &tmp, denied);
+        assert_eq!(stays.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&mark).unwrap(), b"another file");
+        std::fs::remove_file(&mark).unwrap();
+
+        let (marked, asked) = (mark_unfinished(&tmp, create_private), std::cell::RefCell::new(Vec::new()));
+        let failed = unmark_filled(Err(io::Error::other("no more")), Some(marked), &tmp, |file| {
+            asked.borrow_mut().push(file.to_path_buf());
+            denied(file)
+        });
+        assert_eq!((failed.unwrap_err().to_string(), asked.into_inner()), ("no more".to_string(), vec![tmp]));
+        assert_eq!(std::fs::read(&mark).unwrap(), b"unfinished");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// Where an earlier mark of the same name stays, a later save could take the whole content for an
+    /// unfinished one, so nothing is put in place and no temporary file stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_whose_unfinished_mark_stays_puts_nothing_in_place() {
+        let d = dir("unfinished-mark-stays");
+        // A folder in the mark's place can't be removed as a file. Windows reports it as denied and not
+        // as a name that is taken, so the test is for Unix.
+        let create = |tmp: &Path| {
+            std::fs::create_dir(tmp.with_extension(UNFINISHED_MARK))?;
+            create_new(tmp)
+        };
+        let path = d.join("doc.txt");
+        write_new_staged(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::hard_link(tmp, path)).unwrap_err();
+        assert!(!path.exists());
+        std::fs::write(&path, b"old").unwrap();
+        write_atomic_stepping(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::rename(tmp, path)).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+        assert_eq!(files, [path]);
         let _ = std::fs::remove_dir_all(d);
     }
 

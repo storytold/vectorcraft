@@ -111,16 +111,17 @@ fn move_back(other: &Path, tmp: &Path) -> Result<(), Stopped> {
     Err(Stopped { error, only_at })
 }
 
-/// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps, so that
-/// a private document is not readable beside `target` while it is written. A file that can't have them
+/// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps except the
+/// named streams, which [`put`] gives it, so that a private document is not readable beside `target` while
+/// it is written. A file that can't have them
 /// is a plain new file, with the permissions its folder gives it until [`put`].
 pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
     match take_over(target, tmp) {
         Ok(()) => {
-            // The save takes the zone mark that the document has at replacement time.
-            let _ = std::fs::remove_file(zone_mark(tmp));
-            if let Ok(file) = OpenOptions::new().write(true).open(tmp) {
+            // `ReplaceFileW` copies a named stream only where the replacement has none of that name, so the
+            // save would keep these as they are now, and not as the document has them when it is replaced.
+            if let Ok(file) = remove_streams(tmp).and_then(|()| OpenOptions::new().write(true).open(tmp)) {
                 return Ok(file);
             }
         }
@@ -135,10 +136,18 @@ pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     create_private(tmp)
 }
 
-fn zone_mark(file: &Path) -> PathBuf {
-    let mut path = file.as_os_str().to_owned();
-    path.push(":Zone.Identifier");
-    path.into()
+/// Removes the content and every named stream of `tmp`: `CREATE_ALWAYS` does both to a file that is there,
+/// which keeps its access control list and creation time.
+fn remove_streams(tmp: &Path) -> io::Result<()> {
+    let tmp = text(tmp)?;
+    let has = winsafe::GetFileAttributes(&tmp).map_err(os_error)?;
+    // The call refuses a hidden or system file unless it is given the same attributes
+    // (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+    let given = [co::FILE_ATTRIBUTE::HIDDEN, co::FILE_ATTRIBUTE::SYSTEM].into_iter().filter(|a| has.has(*a));
+    let given = given.fold(co::FILE_ATTRIBUTE::default(), |all, a| all | a);
+    let share = co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE;
+    let (access, always) = (co::GENERIC::WRITE, co::DISPOSITION::CREATE_ALWAYS);
+    winsafe::HFILE::CreateFile(&tmp, access, Some(share), None, always, given, None, None, None).map(drop).map_err(os_error)
 }
 
 /// Put the closed file `tmp` in place of `target`, with what [`keep_permissions`] keeps as `target` has
@@ -251,6 +260,18 @@ mod tests {
     const HIDDEN: u32 = 0x2;
     const ZONE: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
+    /// The path of the stream `name` of `file`.
+    fn stream(file: &Path, name: &str) -> PathBuf {
+        let mut path = file.as_os_str().to_owned();
+        path.push(":");
+        path.push(name);
+        path.into()
+    }
+
+    fn zone_mark(file: &Path) -> PathBuf {
+        stream(file, "Zone.Identifier")
+    }
+
     /// Changes the access control list of `file` with the system's `icacls`.
     fn icacls(file: &Path, args: &[&str]) {
         let done = Command::new("icacls").arg(file).args(args).output().unwrap();
@@ -343,6 +364,39 @@ mod tests {
         assert_eq!(std::fs::read(&mark).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
+    /// The saved document has the named streams that the document has when it is replaced: one changed
+    /// during the save has its new content, one removed is not there, and an unchanged one stays. A hidden
+    /// document is no exception, and its temporary file has its private list all the same.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn named_streams_changed_during_the_save_are_kept_as_changed() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-streams-changed");
+        let path = dir.join("doc.vectorcraft");
+        let [changed, removed, same] = ["changed", "removed", "same"].map(|name| stream(&path, name));
+        for attributes in [co::FILE_ATTRIBUTE::NORMAL, co::FILE_ATTRIBUTE::HIDDEN] {
+            std::fs::write(&path, b"old").unwrap();
+            for file in [&changed, &removed, &same] {
+                std::fs::write(file, b"before").unwrap();
+            }
+            make_private(&path);
+            winsafe::SetFileAttributes(path.to_str().unwrap(), attributes).unwrap();
+            let (own, mut staged) = (access(&path), None);
+            write_atomic_with(&path, |f| {
+                let name = names(&dir).into_iter().find(|name| name.ends_with(".tmp")).unwrap();
+                staged = Some(access(&dir.join(name)));
+                OpenOptions::new().write(true).truncate(true).open(&changed)?.write_all(b"after")?;
+                std::fs::remove_file(&removed)?;
+                f.write_all(b"new")
+            })
+            .unwrap();
+            assert_eq!(staged, Some(own), "{attributes}");
+            let now = [&path, &changed, &same].map(|file| std::fs::read(file).unwrap());
+            assert_eq!(now, [b"new".to_vec(), b"after".to_vec(), b"before".to_vec()], "{attributes}");
+            assert_eq!(std::fs::read(&removed).unwrap_err().kind(), io::ErrorKind::NotFound, "{attributes}");
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
     /// The temporary file has the private list of the document while the document is written.
     // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[test]
@@ -354,7 +408,7 @@ mod tests {
         let own = access(&path);
         let mut staged = None;
         write_atomic_with(&path, |f| {
-            let name = names(&dir).into_iter().find(|name| name != "doc.vectorcraft").unwrap();
+            let name = names(&dir).into_iter().find(|name| name.ends_with(".tmp")).unwrap();
             staged = Some(access(&dir.join(name)));
             f.write_all(b"new")
         })
