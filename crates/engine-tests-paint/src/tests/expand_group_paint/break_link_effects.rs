@@ -247,9 +247,8 @@ fn halftone() -> Effect {
     effect("addon.color.halftone", json!({}))
 }
 
-/// A document that shows `n` with an adjustment of its own. The symbol `Dot` holds an image that an effect turns.
-fn of_turned_image(mut n: Node) -> Session {
-    n.appearance.effects.push(hue());
+/// A document that shows `n`. The symbol `Dot` holds an image that an effect turns.
+fn of_turned_image(n: Node) -> Session {
     let mut art = Node::clone(&square(911, 0.0, 0.0));
     art.appearance.effects = vec![effect("rasterize", json!({"addAround": 4})), effect("distort.transform", json!({"rotate": 30}))];
     placing(&art, &n)
@@ -298,7 +297,11 @@ const PLACES: &[(&str, bool, Place)] = &[
     ("with a halftone", true, |n| shown_with(n, halftone())),
     ("in a group with a halftone", true, |n| shown_with(Node::group(NodeId(102), vec![Arc::new(n)]), halftone())),
     ("with a depth", true, |n| shown_with(n, effect("threeD.extrude", json!({"depth": 10})))),
-    ("with an adjustment, of a turned image", true, of_turned_image),
+    ("of a turned image", true, of_turned_image),
+    ("with an adjustment, of a turned image", true, |mut n| {
+        n.appearance.effects.push(hue());
+        of_turned_image(n)
+    }),
     ("in perspective", true, |n| shown(in_perspective(n))),
     ("in an envelope", false, |n| shown(in_envelope(n))),
     ("in the faces of a 3D effect", true, |n| shown(in_3d_faces(n))),
