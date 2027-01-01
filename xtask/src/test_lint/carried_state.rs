@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::counted_rows::{file_modules, impl_head, leads_to};
-use super::flow::{Span, callables, path_start, type_path};
+use super::flow::{Callable, Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
     File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules, is_ident,
@@ -106,6 +106,9 @@ struct Source<'a> {
     /// The masked code without what only test builds have.
     m: Vec<u8>,
     functions: Vec<Function>,
+    /// The closures and the functions inside other functions: the name of each, and the code that can call it.
+    /// Their bodies are read with the function that they are in.
+    locals: Vec<(String, Span)>,
     statics: Vec<Static>,
     /// The lines of the comments with a reason.
     notes: BTreeSet<usize>,
@@ -117,7 +120,7 @@ struct Function {
     /// Its name, after the type of its `impl`: `Carried::set`.
     name: String,
     body: Span,
-    /// The module or the function that it is declared in, or the whole file.
+    /// The module or the `impl` that it is declared in, or the whole file.
     scope: Span,
     /// The modules that it is in, from the root of its crate.
     modules: Vec<String>,
@@ -161,8 +164,11 @@ impl<'a> Source<'a> {
             notes.filter(|(_, text)| text.trim().is_empty() != reason).map(|(line, _)| line).collect::<BTreeSet<_>>()
         };
         let notes = noted(true);
-        let functions = callables(&m).into_iter().filter(|own| own.scope.is_none());
-        let functions = functions.map(|own| {
+        let callables = callables(&m);
+        let is_inside = |at: usize| callables.iter().any(|own| own.body.0 < at && at < own.body.1);
+        let (locals, functions): (Vec<&Callable>, Vec<&Callable>) = callables.iter().partition(|own| own.scope.is_some() || is_inside(own.span.0));
+        let locals = locals.into_iter().map(|own| (own.name.clone(), own.scope.unwrap_or_else(|| scope_at(&m, own.span.0)))).collect();
+        let functions = functions.into_iter().map(|own| {
             let of_type = impl_head(&m, own.span.0).map(|head| format!("{}::", type_path(&m, head)));
             let modules = file_modules(path, &inline_modules(&m, own.span.0));
             Function { name: of_type.unwrap_or_default() + &own.name, body: own.body, scope: scope_at(&m, own.span.0), modules }
@@ -186,7 +192,7 @@ impl<'a> Source<'a> {
                 statics.push(Static { name, line, note, scope, by_path });
             }
         }
-        Source { path, functions, statics, empty_notes: noted(false), notes, m }
+        Source { path, functions, locals, statics, empty_notes: noted(false), notes, m }
     }
 
     /// The statics that the function with the body `body` names. A path such as `inner::FLAGS` names the one of
@@ -201,6 +207,11 @@ impl<'a> Source<'a> {
         };
         let named = move |own: &Static| own.by_path.iter().any(|&at| body.0 <= at && at < body.1) || alone(own);
         self.statics.iter().enumerate().filter(move |(_, own)| named(own)).map(|(at, _)| at)
+    }
+
+    /// Whether `name` at `at` is the name of a closure or of a function inside another one.
+    fn is_local(&self, name: &str, at: usize) -> bool {
+        self.locals.iter().any(|(own, scope)| own == name && holds(*scope, (at, at)))
     }
 
     /// Whether the file has a function in a module with the name `name`, or in one below it.
@@ -320,7 +331,9 @@ fn reached(sources: &[Source], named: &HashMap<&str, Vec<Place>>, start: &[Place
             found.extend(source.named_in((from, to)).map(|own| (file, own)));
             for (at, name, _) in calls_at(&source.m, from, to).into_iter().filter(|(_, _, method)| !method) {
                 let path = String::from_utf8_lossy(&source.m[path_start(&source.m, at)..at]).into_owned() + &name;
-                next.extend(called(sources, named, (file, function), &path));
+                if !source.is_local(&path, at) {
+                    next.extend(called(sources, named, (file, function), &path));
+                }
             }
         }
         level = next;
@@ -494,6 +507,8 @@ mod tests {
             vec![(FILE, module("inner", &module("deep", &calls("super::super::", "super::super::"))) + &kept + &other)],
             vec![(FILE, calls("inner::", "self::inner::") + &module("inner", &kept) + &other)],
             vec![(FILE, calls("fn read() -> u8 { KEPT.get() } ", "fn write(n: u8) { KEPT.set(n) } ") + &state("KEPT") + &missed)],
+            vec![(FILE, calls("let read = || KEPT.get(); ", "let write = |n: u8| KEPT.set(n); ") + &state("KEPT") + &missed)],
+            vec![(FILE, calls("self::", "self::") + &kept + &format!("fn other() {{\n{missed}}}\n"))],
             vec![(FILE, calls("crate::", "crate::")), ("crates/doc/src/lib.rs", kept.clone()), ("crates/doc/src/other.rs", missed.clone())],
             vec![
                 (FILE, calls("vectorcraft_color::", "vectorcraft_color::")),
