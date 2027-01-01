@@ -743,7 +743,7 @@ fn the_plates_of_a_job_share_one_transparency_warning() {
 /// for the first plate only.
 #[test]
 fn the_plates_of_a_job_share_the_regions_of_their_art() {
-    // Regions are kept from one job to the next, so the art of each job lies in another place.
+    // Jobs that print at the same time share the regions that they keep, so the art of each lies in another place.
     let made = |start: f64, printed: &[&str]| {
         let mut s = session();
         for x in [start, start + 42.25] {

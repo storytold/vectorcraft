@@ -156,7 +156,13 @@ pub type StopPlates = Option<[f32; 4]>;
 /// over that plate's amount, in print separations and in the gradients PDF and EPS export write in
 /// several inks. A plate amount that is not a finite number prints no ink.
 pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: StopPlates, intent: Intent) -> Inks {
-    let mut ink = inks(doc, c, color, link, intent);
+    stop_inks_with(doc, link, plates, || c.to_cmyk(color, intent))
+}
+
+/// [`stop_inks`] of a color whose own process inks `separate` gives. It runs only for a color that prints
+/// them, as in [`inks_with`].
+pub fn stop_inks_with(doc: &Document, link: Link, plates: StopPlates, separate: impl FnOnce() -> [f32; 4]) -> Inks {
+    let mut ink = inks_with(doc, link, separate);
     if let (Some(p), Some((name, tint))) = (plates, &ink.spot) {
         ink.cmyk = plates_with(name, *tint, p);
     }
@@ -766,20 +772,23 @@ mod tests {
     fn a_color_in_the_ink_of_its_link_is_not_separated() {
         let d = gold_doc();
         let own = [0.1, 0.2, 0.3, 0.4];
-        let printed = |link: Link| {
+        let printed = |link: Link, plates: StopPlates| {
             let mut asked = 0;
             let separate = || {
                 asked += 1;
                 own
             };
-            (inks_with(&d, link, separate), asked)
+            (stop_inks_with(&d, link, plates, separate), asked)
         };
         let process = Inks { cmyk: own, spot: None, registration: false };
-        assert_eq!(printed(None), (process.clone(), 1));
-        assert_eq!(printed(Some(("Teal", 0.5))), (process, 1), "a process swatch");
-        let spot = Inks { cmyk: [0.0; 4], spot: Some(("Gold".into(), 0.5)), registration: false };
-        assert_eq!(printed(Some(("Gold", 0.5))), (spot, 0));
-        assert_eq!(printed(Some((REGISTRATION, 0.5))), (Inks { cmyk: [0.5; 4], spot: None, registration: true }, 0));
+        let registration = Inks { cmyk: [0.5; 4], spot: None, registration: true };
+        for plates in [None, Some([0.25, 0.0, 0.4, 0.0])] {
+            assert_eq!(printed(None, plates), (process.clone(), 1), "{plates:?}");
+            assert_eq!(printed(Some(("Teal", 0.5)), plates), (process.clone(), 1), "a process swatch, {plates:?}");
+            let spot = Inks { cmyk: plates.unwrap_or_default(), spot: Some(("Gold".into(), 0.5)), registration: false };
+            assert_eq!(printed(Some(("Gold", 0.5)), plates), (spot, 0), "{plates:?}");
+            assert_eq!(printed(Some((REGISTRATION, 0.5)), plates), (registration.clone(), 0), "{plates:?}");
+        }
     }
 
     #[test]

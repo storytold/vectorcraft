@@ -14,7 +14,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-use vectorcraft_doc::inks::{Link, StopPlates, inks_with, plates, spot_color, stop_inks, tree_blends_on_spot_ink, visit_node_colors};
+use vectorcraft_doc::inks::{Link, StopPlates, inks_with, plates, spot_color, stop_inks_with, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::overprint::{
     DiscardWhite, OverprintBlack, any_overprints, clear_overprints, colorized_shown_key, darken_overprints_except, image_overprints_whole,
     image_row_draws, is_black_ink, is_colorized_image, knockout_shape_of, knocks_out_as_painted, only_knocks_out, over_knockout_shape,
@@ -377,27 +377,25 @@ impl PlateColors {
     }
 
     /// The process plates `plates` of a spot stop as the job prints them: without Preserve Numbers
-    /// they are separated again, as [`Self::ink`] does a CMYK color.
-    fn stop_plates(&self, doc: &Document, plates: StopPlates) -> StopPlates {
+    /// they are separated again, as [`Self::process_inks`] does a CMYK color.
+    fn stop_plates(&self, plates: StopPlates) -> StopPlates {
         let [c, m, y, k] = plates?;
         if self.preserve_numbers || [c, m, y, k].iter().all(|v| *v <= 0.0) {
             return plates;
         }
-        Some(cms::PROCESS_PLATES.map(|plate| self.ink(doc, plate, &Color::cmyk(c, m, y, k), None)))
+        Some(self.process_inks(&Color::cmyk(c, m, y, k)))
     }
 
     /// A stop can print a spot tint alongside its own process plates. Converting that spot to
     /// process layers its equivalent over the stop's process coverage.
     fn stop_ink(&self, doc: &Document, plate: &str, c: &Color, link: Link, plates: StopPlates) -> f32 {
-        let Some(plates) = self.stop_plates(doc, plates) else {
-            return self.ink(doc, plate, c, link);
-        };
-        let own = stop_inks(doc, &self.cms, c, link, Some(plates), self.intent);
-        let Some((name, tint)) = own.spot.as_ref() else {
-            return self.ink(doc, plate, c, link);
-        };
-        if !self.converts(name) {
+        let plates = self.stop_plates(plates);
+        let own = stop_inks_with(doc, link, plates, || self.process_inks(c));
+        let Some((name, tint)) = own.spot.as_ref().filter(|(name, _)| self.converts(name)) else {
             return own.on_plate(plate);
+        };
+        if plates.is_none() {
+            return self.ink(doc, plate, c, None);
         }
         let Some(i) = cms::PROCESS_PLATES.iter().position(|p| *p == plate) else {
             return 0.0;
@@ -469,7 +467,7 @@ impl PlateColors {
                 return;
             }
             if swatch.as_deref().is_some_and(|name| !self.converts(name) && doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some())) {
-                *plates = self.stop_plates(doc, *plates);
+                *plates = self.stop_plates(*plates);
                 return;
             }
             let link = swatch.as_deref().map(|s| (s, *tint));
@@ -2652,13 +2650,13 @@ mod mask_tests {
         set.color.profile = cms::FOGRA51_CMYK.into();
         let black = [0.0, 0.0, 0.0, 1.0];
         let kept = Separator::new(&doc, &set, false).colors;
-        assert_eq!(kept.stop_plates(&doc, Some(black)), Some(black), "Preserve CMYK Numbers");
+        assert_eq!(kept.stop_plates(Some(black)), Some(black), "Preserve CMYK Numbers");
         set.color.preserve_numbers = false;
         let colors = Separator::new(&doc, &set, false).colors;
         let flat = cms::PROCESS_PLATES.map(|plate| colors.ink(&doc, plate, &Color::cmyk(0.0, 0.0, 0.0, 1.0), None));
         assert!(flat.iter().zip(black).any(|(a, b)| (a - b).abs() > 0.05), "black alone separates into other amounts: {flat:?}");
-        assert_eq!(colors.stop_plates(&doc, Some(black)), Some(flat));
-        assert_eq!(colors.stop_plates(&doc, Some([0.0; 4])), Some([0.0; 4]));
+        assert_eq!(colors.stop_plates(Some(black)), Some(flat));
+        assert_eq!(colors.stop_plates(Some([0.0; 4])), Some([0.0; 4]));
 
         let plate = |name: &str, cmyk: [f32; 4], value: u8| InkPlate { name: name.into(), cmyk, data: vec![value] };
         let spot = plate("Spot", [0.0, 1.0, 0.0, 0.0], 128);
@@ -2678,8 +2676,9 @@ mod mask_tests {
     }
 
     /// Every plate of a job asks for the inks of the same colors. One that is not in process inks is separated
-    /// once for all of them, and so is a CMYK color without Preserve CMYK Numbers. Colors past the most that
-    /// are kept still print their own inks.
+    /// once for all of them, also in a gradient stop whose process plates have no spot ink beside them, and so
+    /// is a CMYK color without Preserve CMYK Numbers. Colors past the most that are kept still print their own
+    /// inks, and are separated once each time a plate asks.
     #[test]
     fn a_color_is_separated_once_for_all_plates() {
         let doc = Document::new(10.0, 10.0);
@@ -2694,20 +2693,20 @@ mod mask_tests {
             let inks = |color: &Color| {
                 let before = SEPARATED.get();
                 let flat = cms::PROCESS_PLATES.map(|plate| colors.ink(&doc, plate, color, None));
-                let stop = cms::PROCESS_PLATES.map(|plate| colors.stop_ink(&doc, plate, color, None, None));
-                (flat, stop, SEPARATED.get() - before)
+                let stop = |plates: StopPlates| cms::PROCESS_PLATES.map(|plate| colors.stop_ink(&doc, plate, color, None, plates));
+                ([flat, stop(None), stop(Some([0.0; 4]))], SEPARATED.get() - before)
             };
             for (color, times) in [rgb, lab, gray, cmyk].into_iter().zip(times) {
                 let again = !preserve && matches!(color, Color::Cmyk { .. });
                 let from = if again { colors.cms.convert(&color, Model::Lab, colors.intent) } else { color };
                 let own = colors.cms.to_cmyk(&from, colors.intent);
-                assert_eq!(inks(&color), (own, own, times), "{color:?}, Preserve CMYK Numbers {preserve}");
+                assert_eq!(inks(&color), ([own; 3], times), "{color:?}, Preserve CMYK Numbers {preserve}");
             }
             colors.separated.lock().unwrap().extend((0..MOST_SEPARATED as u32).map(|i| ([u32::MAX, i, 0, 0, 0], [0.0; 4])));
             let kept = colors.separated.lock().unwrap().len();
             let late = Color::rgb(0.1, 0.7, 0.4);
             let own = colors.cms.to_cmyk(&late, colors.intent);
-            assert_eq!(inks(&late), (own, own, 8), "{kept} are kept");
+            assert_eq!(inks(&late), ([own; 3], 12), "{kept} are kept");
             assert_eq!(colors.separated.lock().unwrap().len(), kept);
         }
     }

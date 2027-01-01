@@ -40,25 +40,29 @@ struct Kept<F, R> {
     budget: usize,
     /// How many [`Room`]s are held.
     rooms: usize,
-    /// Whether results stay while a [`Room`] is held, and one that does not fit beside them is not kept.
-    keep_existing_with_room: bool,
+    /// Whether results are kept only while a [`Room`] is held ([`KeptResults::only_in_room`]).
+    only_in_room: bool,
 }
 
 impl<F, R> Kept<F, R> {
-    const fn new(budget: usize) -> Self {
-        Self { entries: BTreeMap::new(), used: BTreeMap::new(), bytes: 0, clock: 0, budget, rooms: 0, keep_existing_with_room: false }
+    const fn new(budget: usize, only_in_room: bool) -> Self {
+        Self { entries: BTreeMap::new(), used: BTreeMap::new(), bytes: 0, clock: 0, budget, rooms: 0, only_in_room }
     }
 
     /// The most bytes kept now.
     fn limit(&self) -> usize {
-        if self.rooms > 0 { self.budget * ROOM } else { self.budget }
+        match (self.only_in_room, self.rooms > 0) {
+            (true, false) => 0,
+            (false, true) => self.budget * ROOM,
+            _ => self.budget,
+        }
     }
 
-    /// Whether a result that takes `bytes` with what it was made from can be kept.
+    /// Whether a result that takes `bytes` with what it was made from can be kept under `key`.
     fn takes(&self, key: u64, bytes: usize) -> bool {
-        let occupied =
-            if self.keep_existing_with_room && self.rooms > 0 { self.bytes - self.entries.get(&key).map_or(0, |entry| entry.bytes) } else { 0 };
-        size_of::<Entry<F, R>>().saturating_add(bytes) <= self.limit().saturating_sub(occupied)
+        // Results that are kept only in room stay there, but for the one that this takes the place of.
+        let staying = if self.only_in_room { self.bytes - self.entries.get(&key).map_or(0, |entry| entry.bytes) } else { 0 };
+        size_of::<Entry<F, R>>().saturating_add(bytes) <= self.limit().saturating_sub(staying)
     }
 
     fn insert(&mut self, key: u64, Made { from, result, bytes }: Made<F, R>) {
@@ -111,12 +115,18 @@ pub struct KeptResults<F, R>(Mutex<Kept<F, R>>);
 
 /// Room for more results in a [`KeptResults`], four times as many bytes as usual, until it is dropped.
 /// The results over the usual size go when the next one is made after the last of these was dropped.
+/// [`KeptResults::only_in_room`] makes one that keeps results only while there is a room. All of them go when
+/// the last room is dropped.
 #[derive(Debug)]
 pub struct Room<'a, F, R>(&'a KeptResults<F, R>);
 
 impl<F, R> Drop for Room<'_, F, R> {
     fn drop(&mut self) {
-        self.0.locked().rooms -= 1;
+        let mut kept = self.0.locked();
+        kept.rooms -= 1;
+        if kept.only_in_room && kept.rooms == 0 {
+            kept.shrink_to(0);
+        }
     }
 }
 
@@ -124,17 +134,16 @@ impl<F, R> KeptResults<F, R> {
     /// Keeps up to `budget` bytes of results. Those used least recently make room for new ones.
     #[must_use]
     pub const fn new(budget: usize) -> Self {
-        Self(Mutex::new(Kept::new(budget)))
+        Self(Mutex::new(Kept::new(budget, false)))
     }
 
-    /// Keeps results as [`Self::new`] does, for work that asks for the same ones in the same order several
-    /// times: while a [`Room`] is held, the results in it stay, and one that does not fit beside them is not
-    /// kept. One under the same hash still takes the place of the one before it.
+    /// Keeps up to `budget` bytes of results while a [`Room`] is held, and none without one. It is for work
+    /// that asks for the same results in the same order several times: those that are kept stay, and one that
+    /// does not fit beside them is not kept. One under the same hash still takes the place of the one before
+    /// it.
     #[must_use]
-    pub const fn new_preserving_entries_with_room(budget: usize) -> Self {
-        let mut kept = Kept::new(budget);
-        kept.keep_existing_with_room = true;
-        Self(Mutex::new(kept))
+    pub const fn only_in_room(budget: usize) -> Self {
+        Self(Mutex::new(Kept::new(budget, true)))
     }
 
     /// Room for more results until what this gives is dropped.
@@ -144,19 +153,12 @@ impl<F, R> KeptResults<F, R> {
         Room(self)
     }
 
-    /// Removes the results over the size that can be kept now, those used least recently first.
-    pub fn trim(&self) {
-        let mut kept = self.locked();
-        let limit = kept.limit();
-        kept.shrink_to(limit);
-    }
-
     /// The results, emptied first when a panic stopped a change to them: their indexes and byte count may
     /// not agree then.
     fn locked(&self) -> MutexGuard<'_, Kept<F, R>> {
         self.0.lock().unwrap_or_else(|poisoned| {
             let mut guard = poisoned.into_inner();
-            *guard = Kept { rooms: guard.rooms, keep_existing_with_room: guard.keep_existing_with_room, ..Kept::new(guard.budget) };
+            *guard = Kept { rooms: guard.rooms, ..Kept::new(guard.budget, guard.only_in_room) };
             self.0.clear_poison();
             guard
         })
@@ -207,7 +209,7 @@ mod tests {
 
     /// Room for `count` results of [`made`].
     fn room_for(count: usize) -> Kept<u32, u32> {
-        Kept::new(count * (size_of::<Entry<u32, u32>>() + BYTES))
+        Kept::new(count * (size_of::<Entry<u32, u32>>() + BYTES), false)
     }
 
     fn get(kept: &mut Kept<u32, u32>, from: u32) -> Option<u32> {
@@ -244,10 +246,11 @@ mod tests {
         assert_eq!((kept.bytes, kept.used.len()), (kept.budget, 2));
     }
 
+    /// Work that asks for the same results in the same order several times finds all that fit, and one that does
+    /// not fit is made each time. Without room, all are made each time.
     #[test]
-    fn held_room_preserves_the_results_that_fit_across_rounds() {
-        let results = KeptResults::new_preserving_entries_with_room(room_for(2).budget);
-        let room = results.room();
+    fn results_kept_only_in_room_stay_until_the_last_room_is_dropped() {
+        let results = KeptResults::<u32, u32>::only_in_room(room_for(8).budget);
         let ask = |key, from: u32| {
             let mut makes = 0;
             let mut copies = 0;
@@ -268,35 +271,20 @@ mod tests {
         };
         // There is room for eight.
         let round = || [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|from| ask(u64::from(from), from));
+        assert_eq!(round(), [(1, 0); 9], "before the first room");
+
+        let (one, other) = (results.room(), results.room());
         let (mut first, mut later) = ([(1, 1); 9], [(0, 0); 9]);
         (first[8], later[8]) = ((1, 0), (1, 0));
-        assert_eq!(round(), first);
-        assert_eq!(round(), later);
-        assert_eq!(round(), later);
+        assert_eq!([round(), round(), round()], [first, later, later]);
+        assert_eq!([ask(0, 10), ask(0, 10)], [(1, 1), (0, 0)], "another one under the same hash");
+        drop(one);
+        assert_eq!(ask(7, 7), (0, 0), "in the room that is left");
 
-        assert_eq!(ask(0, 10), (1, 1));
-        assert_eq!(ask(0, 10), (0, 0));
-        drop(room);
-        assert_eq!(ask(9, 9), (1, 1));
-        let mut kept = results.locked();
-        assert_eq!(kept.get(0, |f| *f == 10), Some(100));
-        assert_eq!([7, 9].map(|from| get(&mut kept, from)), [None, Some(90)]);
-    }
-
-    #[test]
-    fn a_trim_removes_the_results_that_only_fit_in_held_room() {
-        let results = KeptResults::new(room_for(2).budget);
-        let room = results.room();
-        for from in [1, 2, 3, 4] {
-            results.locked().insert(from.into(), made(from));
-        }
-        results.trim();
-        assert_eq!(results.locked().used.len(), 4);
-        drop(room);
-        results.trim();
-        let mut kept = results.locked();
-        assert_eq!((kept.bytes, kept.used.len()), (kept.budget, 2));
-        assert_eq!([1, 2, 3, 4].map(|from| get(&mut kept, from)), [None, None, Some(30), Some(40)]);
+        drop(other);
+        assert_eq!(ask(7, 7), (1, 0), "after the last room");
+        let kept = results.locked();
+        assert_eq!((kept.bytes, kept.entries.len(), kept.used.len()), (0, 0, 0));
     }
 
     #[test]
@@ -392,9 +380,9 @@ mod tests {
     }
 
     #[test]
-    fn a_poisoned_lock_preserves_the_held_room_rule() {
-        let results = KeptResults::new_preserving_entries_with_room(room_for(1).budget);
-        let _room = results.room();
+    fn results_are_still_kept_only_in_room_after_a_panic() {
+        let results = KeptResults::<u32, u32>::only_in_room(room_for(1).budget);
+        let room = results.room();
         let panicked = std::panic::catch_unwind(|| {
             let _guard = results.0.lock().unwrap();
             panic!("stopped while changing the results");
@@ -403,11 +391,12 @@ mod tests {
         assert!(results.0.is_poisoned());
 
         let mut kept = results.locked();
-        for from in 0..=ROOM as u32 {
-            kept.insert(from.into(), made(from));
-        }
-        assert_eq!(get(&mut kept, 0), Some(0));
-        assert_eq!(get(&mut kept, ROOM as u32), None);
+        kept.insert(1, made(1));
+        kept.insert(2, made(2));
+        assert_eq!([1, 2].map(|from| get(&mut kept, from)), [Some(10), None]);
+        drop(kept);
+        drop(room);
+        assert_eq!(get(&mut results.locked(), 1), None);
     }
 
     /// Many subpaths of a few anchors count for more than one subpath with all the anchors.

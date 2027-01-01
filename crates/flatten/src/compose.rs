@@ -1454,8 +1454,8 @@ fn lies_in(shape: &po::Shape, bounds: Rect, over: &po::Shape, work: &mut usize) 
         return false;
     }
     let outline = filled_outline(&over.path);
-    if let Some(inside) = encloses(&outline, over.rule, bounds) {
-        return inside;
+    if encloses(&outline, over.rule, bounds) == Some(true) {
+        return true;
     }
     if sticks_out(shape, bounds, &outline, over.rule) || !spend(work, anchors.saturating_mul(ANCHOR_WORK)) {
         return false;
@@ -3067,9 +3067,9 @@ mod tests {
         po::Shape::new(PathData::from_bezpath(&BezPath::from_svg(d).unwrap()), rule, 0)
     }
 
-    /// Whether a shape lies in another one is told without a path operation where the other outline keeps clear
-    /// of its bounds, and where a place in the shape is seen outside the other one. The answer is that of the
-    /// path operation.
+    /// Whether a shape lies in another one is told without a path operation where the other outline encloses its
+    /// bounds without coming near them, and where a place in the shape is seen outside the other one. The answer
+    /// is that of the path operation.
     #[test]
     fn a_path_operation_tells_only_of_outlines_that_come_near_each_other() {
         const STROKE: &str = "M50 -3L103 50L50 103L-3 50ZM50 3L3 50L50 97L97 50Z";
@@ -3083,6 +3083,8 @@ mod tests {
             ("well inside a circle", "M40 40H60V60H40Z", CIRCLE, non_zero, true, 0),
             ("near the edge of a circle", "M70 70H80V80H70Z", CIRCLE, non_zero, true, 1),
             ("beside a diamond", "M2 2H12V12H2Z", DIAMOND, non_zero, false, 0),
+            ("contours that cancel, beside a diamond", "M2 2H12V12H2ZM2 2V12H12V2Z", DIAMOND, non_zero, true, 1),
+            ("a second part that sticks out", "M45 12H55V28H45ZM80 12H90V28H80Z", DIAMOND, non_zero, false, 0),
             ("an upper end that sticks out", "M55 5H75V55H55Z", DIAMOND, non_zero, false, 0),
             ("a lower end that sticks out", "M55 45H75V95H55Z", DIAMOND, non_zero, false, 0),
             ("a corner that sticks out", "M40 40H78V78H40Z", DIAMOND, non_zero, false, 1),
