@@ -109,15 +109,10 @@ fn effect_dialogs_edit_a_color_that_document_color_mode_converted() {
         app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
         settle(&mut app);
         // A colour row reads as the framework's `[r, g, b]`.
-        // Shift to Color's own colour row keeps the document's colour.
         let shown = fields(&app)["color"].clone();
-        let shown_hex = match serde_json::from_value::<[f64; 3]>(shown.clone()) {
-            Ok(rgb) => format!("#{:02x}{:02x}{:02x}", (rgb[0] * 255.0).round() as u8, (rgb[1] * 255.0).round() as u8, (rgb[2] * 255.0).round() as u8),
-            Err(_) => {
-                serde_json::from_value::<vectorcraft_doc::color::Color>(shown.clone()).unwrap_or_else(|e| panic!("{effect}: {shown}: {e}")).to_hex()
-            }
-        };
-        assert_eq!(shown_hex.to_lowercase(), hex.to_lowercase(), "{effect}: {shown}");
+        let [r, g, b] =
+            serde_json::from_value::<[f64; 3]>(shown.clone()).unwrap_or_else(|e| panic!("{effect}: {shown}: {e}")).map(|v| (v * 255.0).round() as u8);
+        assert_eq!(format!("#{r:02x}{g:02x}{b:02x}"), hex.to_lowercase(), "{effect}: {shown}");
         assert!(confirm(&mut app));
         assert_eq!(color(&app), converted, "{effect}");
     }

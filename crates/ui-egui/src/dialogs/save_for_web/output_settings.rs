@@ -12,7 +12,8 @@ use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::webexport::{BACKGROUND_TYPES, background_hidden};
 
-use crate::dialogs::png_options::{check, choice, color_choice, normalize_colors, set_color_choice};
+use crate::dialogs::png_options::{check, choice, color_choice, set_color_choice};
+use crate::dialogs::row_color::ColorForm;
 use crate::dialogs::{form, host};
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -31,7 +32,6 @@ pub(super) fn open(app: &mut VectorcraftApp, parent: DialogId) {
     let settings = json!(app.session.last_web_settings().output_settings);
     let fields = settings.as_object().map(|m| form::fields_of(&rows, m)).unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        normalize_colors(fields);
         ParamDialog::new(KIND, tl!("Output Settings"), Vec::<Param>::new()).tabs(tabs.clone()).collection_body(false).values(Bind::bound(fields))
     });
     host::open_held_with(
@@ -104,7 +104,9 @@ fn tabs(web: bool) -> Vec<ParamTab> {
                     &BACKGROUNDS,
                     &BACKGROUND_LABELS,
                     |_| 0,
-                    |fields, key, value| set_color_choice(fields, key, &value, &BACKGROUNDS),
+                    // The setting is text.
+                    ColorForm::WorkingText,
+                    |fields, key, value| set_color_choice(fields, key, &value, &BACKGROUNDS, ColorForm::WorkingText),
                 ),
             ],
         )
