@@ -1063,7 +1063,7 @@ fn names_url_scheme(p: &str) -> bool {
 /// it) is decided by its first name ([`names_url_scheme`]), never by [`craft_docpath::classify`],
 /// which on Windows calls every `name:…` a URL, so it is searched on every system.
 fn tail_candidate(p: &str) -> bool {
-    if p.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+    if is_file_url(p) {
         return false;
     }
     match craft_docpath::classify(p) {
@@ -1074,10 +1074,16 @@ fn tail_candidate(p: &str) -> bool {
     }
 }
 
+/// Whether the stored path of a link is a `file:` URL.
+fn is_file_url(path: &str) -> bool {
+    path.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
 /// Whether the stored path of a link names one place on this system, whatever document it is in: an absolute
-/// path or a `file:` URL of this computer.
+/// path or a `file:` URL of this computer. A path from the root of a Windows drive (`\art\logo.tif`) names a
+/// place on the document's drive, so it is none of these.
 pub(super) fn names_fixed_place(path: &str) -> bool {
-    Path::new(path).is_absolute() || craft_docpath::resolve_absolute(path, None).is_ok()
+    Path::new(path).is_absolute() || is_file_url(path) && craft_docpath::resolve_absolute(path, None).is_ok()
 }
 
 /// The file name of `link` after its last one, two or three folders (`Links/a.png`,
