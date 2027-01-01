@@ -4612,6 +4612,26 @@ fn a_failed_job_without_its_own_row_translates_its_parts() {
     }
 }
 
+/// The code that starts some errors is for a client that reads them. A message shows the reason alone, also as the
+/// error of a job.
+#[test]
+fn a_message_leaves_out_the_code_for_a_client() {
+    use vectorcraft_engine::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION};
+
+    for (error, code) in
+        [(EngineError::ReadOnlyLocation("/art/logo.svg: not a file".into()), READ_ONLY_LOCATION), (EngineError::ChangedOnDisk, CHANGED_ON_DISK)]
+    {
+        let error = error.to_string();
+        let reason = error.strip_prefix(code).and_then(|reason| reason.strip_prefix(": ")).unwrap();
+        for lang in ["en", "de"].map(lang) {
+            assert_eq!(message(lang, &error), message(lang, reason), "{error}");
+            let job = |error: &str| message(lang, &format!("Exporting logo.svg failed: {error}"));
+            assert_eq!(job(&error), job(reason), "{error}");
+        }
+        assert_eq!(message(lang("en"), &error), reason);
+    }
+}
+
 /// A job in progress on a file whose own name holds " failed: " is not shown as failed, and the name stays whole.
 #[test]
 fn a_job_in_progress_keeps_a_name_that_reads_like_a_failure() {

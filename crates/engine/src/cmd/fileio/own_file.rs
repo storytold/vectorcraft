@@ -383,15 +383,17 @@ pub fn comparing_own_file<T>(file: Option<OwnFile>, path: &str, write: impl FnOn
 }
 
 /// Writes `bytes` to the file at `path` atomically (a temporary file renamed over it: a failed write never
-/// damages the file it replaces), for the apps' own writers too. Under [`comparing_own_file`] it keeps a
-/// version that another program wrote.
+/// damages the file it replaces), for the apps' own writers too. It leaves a read-only file as it is
+/// ([`super::refuse_read_only`]). Under [`comparing_own_file`] it keeps a version that another program wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.to_string_lossy();
-    if !may_replace(&name).map_err(std::io::Error::other)? {
-        return vectorcraft_format::write_atomic(path, bytes);
+    if may_replace(&name).map_err(std::io::Error::other)? {
+        return super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other);
     }
-    super::write_file_with(&name, &mut |w| w.write_all(bytes)).map_err(std::io::Error::other)
+    let writable = || super::access::refuse_read_only_file(&name, path).map_err(std::io::Error::other);
+    writable()?;
+    vectorcraft_format::write_atomic_with_check(path, |f| std::io::Write::write_all(f, bytes), writable)
 }
 
 /// The last `check` of a write, whose path leads or led to the document's own file when `own`
@@ -462,16 +464,20 @@ pub(crate) fn will_write_beside<'a>(paths: impl IntoIterator<Item = &'a str>) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn will_write_beside<'a>(_: impl IntoIterator<Item = &'a str>) {}
 
-/// Refuses to write the files at `paths`, before the first of them is written, when one of them leads to the
-/// file of [`over_own_file_at`] and another program changed it ([`may_replace`]).
+/// Refuses to write the files at `paths`, before the first of them is written, when one of them is read-only
+/// ([`super::refuse_read_only`]), or leads to the file of [`over_own_file_at`] and another program changed it
+/// ([`may_replace`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_own_file_among<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    paths.into_iter().try_for_each(|path| may_replace(path).map(drop))
+pub(crate) fn check_replaceable<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    paths.into_iter().try_for_each(|path| {
+        super::refuse_read_only(path)?;
+        may_replace(path).map(drop)
+    })
 }
 
 /// The web replaces no files.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn check_own_file_among<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
+pub(crate) fn check_replaceable<'a>(_: impl IntoIterator<Item = &'a str>) -> Result<()> {
     Ok(())
 }
 
