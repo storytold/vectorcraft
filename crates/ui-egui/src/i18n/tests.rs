@@ -347,7 +347,31 @@ fn russian_messages_translate_with_and_without_their_optional_parts() {
             "собственная нумерация в файле RTF пропущена (сноски): нумерация начинается с 1",
         ),
         ("the Word document's footnotes were left out", "сноски документа Word пропущены"),
+        (
+            "the Word document's footnotes were left out: its package has no `word/footnotes.xml`",
+            "из документа Word пропущено: сноски; в его пакете нет `word/footnotes.xml`",
+        ),
+        (
+            "the Word document's endnotes were left out: `word/document.xml` doesn't hold endnotes",
+            "из документа Word пропущено: концевые сноски (`word/document.xml` не содержит ожидаемых данных: концевые сноски)",
+        ),
+        (
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            "из документа Word пропущено: шрифты темы; в его пакете нет `word/theme/theme1.xml`",
+        ),
+        (
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+            "из документа Word пропущено: стили; в его пакете нет `word/styles.xml`",
+        ),
+        (
+            "the Word document's list numbers, bullets and list indents were left out: `word/numbering.xml` in the Word document is not UTF-8 or UTF-16 text",
+            "из документа Word пропущено: номера, маркеры и отступы списков (`word/numbering.xml` в документе Word не является текстом UTF-8 или UTF-16)",
+        ),
         ("the Word document's comments and text boxes were left out", "из документа Word пропущено: комментарии и надписи"),
+        (
+            "fonts that aren't available: art off the artboard (install them, or replace them with Find Font)",
+            "недоступные шрифты: art off the artboard (установите их или замените через «Найти шрифт»)",
+        ),
         (
             "the Word document's footnotes, headers and footers and text boxes in headers and footers were left out",
             "из документа Word пропущено: сноски, верхние и нижние колонтитулы и надписи в верхних и нижних колонтитулах",
@@ -2706,15 +2730,16 @@ fn untranslated_report_checks_text_item_losses() {
 
 /// The rows, by context and English text, that translate a part of a message by itself: the kinds of
 /// the warning about an SVG's variables, the tools and the object kinds of Liquify's warning, the parts
-/// of a Word document, and the patterns that join the entries of a list ([`left_out_kinds`],
-/// [`liquify_skip_values`], [`known_list`], [`localized_list`]).
+/// of a Word document, the entries of a list of font styles, and the patterns that join the entries of
+/// a list ([`left_out_kinds`], [`liquify_skip_values`], [`known_list`], [`closest_styles`], [`localized_list`]).
 fn message_part_rows() -> Vec<(&'static str, &'static str)> {
     let kinds = LEFT_OUT_KINDS.map(|kind| (VARIABLE_KIND_CONTEXT, kind));
     let tools = LIQUIFY_TOOLS.map(|tool| (LIQUIFY_TOOL_CONTEXT, tool));
     let objects = LIQUIFY_KINDS.map(|kind| (LIQUIFY_KIND_CONTEXT, kind));
     let stories = WORD_STORIES.map(|story| (WORD_STORY_CONTEXT, story));
+    let styles = CLOSEST_STYLES.map(|(_, entry)| ("@msg", entry));
     let lists = VARIABLE_LIST_CONTEXTS.into_iter().chain(LIQUIFY_LIST_CONTEXTS);
-    kinds.into_iter().chain(tools).chain(objects).chain(stories).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
+    kinds.into_iter().chain(tools).chain(objects).chain(stories).chain(styles).chain(lists.map(|context| (context, "{0}, {1}"))).collect()
 }
 
 /// The [`message_part_rows`] that `lang` lacks, as `context: text`.
@@ -2735,9 +2760,14 @@ fn untranslated_report_checks_the_parts_of_messages() {
     for translated in ["variable-kind: Unknown", "variable-list-two: {0}, {1}", "liquify-tool: Warp"] {
         assert!(!gaps.contains(translated), "{translated:?} has a row");
     }
-    for missing in
-        ["variable-kind: Visibility", "variable-list-end: {0}, {1}", "liquify-kind: graphs", "liquify-list-two: {0}, {1}", "word-story: comments"]
-    {
+    for missing in [
+        "variable-kind: Visibility",
+        "variable-list-end: {0}, {1}",
+        "liquify-kind: graphs",
+        "liquify-list-two: {0}, {1}",
+        "word-story: comments",
+        "@msg: {asked} was drawn in {used}",
+    ] {
         assert!(gaps.contains(missing), "the report skips {missing:?}");
     }
     assert_eq!(gaps.len() + 3, message_part_rows().len(), "every other row is listed: {gaps:?}");

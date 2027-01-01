@@ -718,7 +718,9 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     catalog.message_with(lang, s, &|m, key, value| match key {
         key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
         "list" if m.english.starts_with("the plot ") => known_list(catalog, lang, value, "@msg", &PLOT_LEFT_OUT),
-        "list" | "notes" if ["the Word document", "the RTF file"].iter().any(|file| m.english.contains(file)) => {
+        "list" | "lists" | "notes" | "what"
+            if ["the Word document", "the RTF file", "`{shown}` doesn't hold {what}"].iter().any(|words| m.english.contains(words)) =>
+        {
             known_list(catalog, lang, value, WORD_STORY_CONTEXT, &WORD_STORIES)
         }
         "name" if SAVED_PREFERENCE_WARNINGS.iter().any(|start| m.english.starts_with(start)) => {
@@ -727,6 +729,8 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
         // The names the user gave the entries.
         "entries" if SAVED_PREFERENCE_WARNINGS.iter().any(|start| m.english.starts_with(start)) => Some(value.to_string()),
         "_1" if CLOSEST_STYLES.iter().any(|(warning, _)| *warning == m.english) => closest_styles(catalog, lang, m.english, value),
+        // The names of fonts.
+        "_1" | "family" | "style" if m.english.starts_with("fonts that aren't available") => Some(value.to_string()),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -924,7 +928,17 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
 const PLOT_LEFT_OUT: [&str; 3] = ["art off the artboard", "hidden or non-printing art", "art with no visible fill or stroke"];
 
 /// The parts of a Word or RTF document that the warnings of `crates/text-import` name, each translated by its `word-story` row.
-const WORD_STORIES: [&str; 6] = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes", "text boxes in headers and footers"];
+const WORD_STORIES: [&str; 9] = [
+    "footnotes",
+    "headers and footers",
+    "comments",
+    "endnotes",
+    "text boxes",
+    "text boxes in headers and footers",
+    "list numbers, bullets and list indents",
+    "theme fonts",
+    "styles",
+];
 
 /// The catalog context of [`WORD_STORIES`].
 const WORD_STORY_CONTEXT: &str = "word-story";

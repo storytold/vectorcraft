@@ -8261,6 +8261,9 @@ word-story	comments	комментарии
 word-story	text boxes	надписи
 word-story	footnotes	сноски
 word-story	endnotes	концевые сноски
+word-story	list numbers, bullets and list indents	номера, маркеры и отступы списков
+word-story	theme fonts	шрифты темы
+word-story	styles	стили
 @msg	the Word document's {what} were left out: its package has no `{_1}`	из документа Word пропущено: {what}; в его пакете нет `{_1}`
 @msg	the XMP packet is too long for JPEG (at most {MAX_XMP} bytes)	пакет XMP слишком длинный для JPEG (байт не более {MAX_XMP})
 @msg	the XMP packet needs a JPEG file	для пакета XMP нужен файл JPEG
