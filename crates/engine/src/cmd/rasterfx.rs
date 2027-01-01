@@ -4691,9 +4691,11 @@ mod tests {
             });
             (turned, upright, live)
         };
-        assert_eq!(made(&super::flatten_raster_effects(&d).unwrap()), (1, 2, 0), "PDF and print");
+        let pdf_flat = super::flatten_raster_effects(&d).unwrap();
+        assert_eq!(made(&pdf_flat), (1, 2, 0), "PDF and print");
         // The filters of SVG draw the shadow.
-        assert_eq!(made(&super::flatten_pixel_effects(&d).unwrap()), (1, 1, 1), "SVG");
+        let svg_flat = super::flatten_pixel_effects(&d).unwrap();
+        assert_eq!(made(&svg_flat), (1, 1, 1), "SVG");
 
         let pdf = super::export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(pdf.warnings, Vec::<String>::new());
