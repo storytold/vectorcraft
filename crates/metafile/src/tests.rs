@@ -2709,7 +2709,8 @@ fn pattern_tiles_with_brush_art_past_them_are_not_merged() {
             let params = format!(r#"{{"moveH": {moved}}}"#).parse().unwrap();
             art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
         }
-        let mut line = path(shapes::line(Point::new(3.0, 5.0), Point::new(6.0, 5.0)), Paint::None, red(), 1.0);
+        // Long enough for a 14 pt stamp, whose middle lies 7 pt from the start.
+        let mut line = path(shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red(), 1.0);
         line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
         let over = path(shapes::rectangle(Rect::new(4.0, 4.0, 6.0, 6.0)), blue(), Paint::None, 0.0);
         let page = Rect::new(0.0, 0.0, 40.0, 40.0);

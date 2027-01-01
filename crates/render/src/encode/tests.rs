@@ -1339,23 +1339,28 @@ fn pictures_of_several_repeats_share_the_limit_on_brush_art() {
     assert!(apart[0] > 39.5 && apart[1] > 39.5, "each repeat with a limit of its own: {apart:?}");
 }
 
-/// The shadow in the art of a scatter brush paints past the room that culling leaves for the brush. A
-/// repeat drawn with it counts on the artboard that only the shadow reaches.
+/// The shadow in the art of a scatter brush paints past the room that the brush takes without it. Culling
+/// leaves room for the shadow, and a repeat drawn with the brush counts on the artboard that only the shadow
+/// reaches.
 #[test]
 fn artboard_bounds_hold_the_shadow_in_the_art_of_a_repeats_brush() {
-    let mut d = with_brush_kind(nib_doc(), |kind| {
-        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-        let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
-        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
-        art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
-        *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
-    });
-    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
-    let repeat = nib_grid(&mut d, vec![Arc::new(line)], 1);
-    let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &repeat).unwrap();
-    assert!(culled.x1 < 120.0, "the room for the brush ends before the artboard: {culled:?}");
-    let b = art_bounds_on(&holding(d, repeat), Rect::new(120.0, 0.0, 200.0, 100.0));
-    assert!(b.is_some_and(|b| b.x1 > 145.0), "the shadow is on the artboard: {b:?}");
+    let measured = |shadow: bool| {
+        let mut d = with_brush_kind(nib_doc(), |kind| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
+            let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: shadow });
+            *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+        });
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let repeat = nib_grid(&mut d, vec![Arc::new(line)], 1);
+        let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &repeat).unwrap();
+        (culled.x1, art_bounds_on(&holding(d, repeat), Rect::new(120.0, 0.0, 200.0, 100.0)))
+    };
+    let (culled, b) = measured(false);
+    assert!(culled < 120.0 && b.is_none(), "without the shadow, the brush ends before the artboard: {culled}, {b:?}");
+    let (culled, b) = measured(true);
+    assert!(b.is_some_and(|b| b.x1 > 145.0 && b.x1 <= culled), "the shadow is on the artboard and in the room: {culled}, {b:?}");
 }
 
 fn wide_nib_doc() -> Document {

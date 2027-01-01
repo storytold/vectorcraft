@@ -1889,20 +1889,22 @@ fn paints_pattern(n: &Node, placed: Option<&PlacedParts>, depth: usize) -> bool 
 
 /// Does the paint of a pattern's art `art`, strokes and effects included, stay within its tile
 /// `tile`? Hidden art counts as if shown, and guides are left out. A brushed stroke counts as reaching
-/// as far as its brush's definition says, and the least room left for brush art when `doc` does not
-/// have its brush yet.
+/// as far as its brush's definition and the live effects in the brush's art say, and the least room left for
+/// brush art when `doc` does not have its brush yet.
 fn within_tile(doc: &Document, art: &[Arc<Node>], tile: Rect) -> bool {
     let measure = Measure { preview: true, glyphs: false };
     let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
     let room = tile.inflate(tolerance, tolerance);
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
+    let (brushes, brush_effects) = (vectorcraft_brush::BrushLookup::default(), vectorcraft_effects::BrushArtBaker::default());
     art.iter()
         .filter(|n| !n.is_guide())
         .filter_map(|n| {
             let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
             shown.visible = true;
             show_members(&mut shown);
-            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&symbols, &shown)))
+            let brush = vectorcraft_brush::reach_within(&symbols, &shown) + brush_effects.reach(&symbols, &brushes, &shown);
+            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, brush))
         })
         .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
 }
