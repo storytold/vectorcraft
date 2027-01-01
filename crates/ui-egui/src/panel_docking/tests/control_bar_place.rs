@@ -39,6 +39,17 @@ fn grip(h: &Harness) -> Pos2 {
     center(h, "Move bar")
 }
 
+/// The bounds of the node with `role` named `name` in the last frame.
+fn bounds(h: &Harness, role: egui::accesskit::Role, name: &str) -> Rect {
+    let node = h.nodes.iter().find(|(_, node)| node.role() == role && node.label() == Some(name));
+    let b = node.and_then(|(_, node)| node.bounds()).unwrap_or_else(|| panic!("{name} shows"));
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+fn bar(h: &Harness) -> Rect {
+    bounds(h, egui::accesskit::Role::Toolbar, "Control")
+}
+
 /// Clicks `row` in the bar's panel menu. Panels have a button of the same name; the bar's is level with its grip.
 fn pick(h: &mut Harness, row: &str) {
     let level = grip(h).y;
@@ -67,6 +78,48 @@ fn the_panel_menu_docks_the_control_bar() {
         let (grip, canvas) = (grip(&h), h.canvas());
         let at_edge = if to == "bottom" { grip.y > canvas.bottom() } else { grip.y < canvas.top() };
         assert!(at_edge, "{row} from {from}: the bar is drawn at {grip:?}, outside the canvas {canvas:?}");
+    }
+}
+
+/// The first time the Control bar floats, its corner is at 60, 80 of the window, so the document tabs stay in reach. It
+/// floats there again after it was docked in between, and has no position of its own until it is moved.
+#[test]
+fn the_control_bar_first_floats_below_the_document_tabs() {
+    let mut h = window_with_bar("float");
+    let (first, tabs) = (bar(&h), bounds(&h, egui::accesskit::Role::TabList, "Documents"));
+    // The bar's frame may keep a few points around its row of controls.
+    assert!((first.min - pos2(60.0, 80.0)).abs().max_elem() < 12.0, "the bar is at {first:?}");
+    assert!(first.top() >= tabs.bottom(), "the bar at {first:?} leaves the tabs at {tabs:?} free");
+    for edge in ["bottom", "float"] {
+        h.app.run("window.control.dock", json!({ "edge": edge })).unwrap();
+        settle(&mut h);
+        assert_eq!(h.app.ui.control_bar_float_pos, None, "{edge}");
+    }
+    assert_eq!(bar(&h), first, "it floats where it floated first");
+}
+
+/// A bar that was never moved keeps its place in the window when the window's body starts elsewhere: at the top of the
+/// window under the bars that Tab shows in Full Screen Mode, or that the top edge shows after Tab in Full Screen Mode with
+/// Menu Bar, and past the strip for the hidden panels at the left edge of an interface that runs from right to left.
+#[test]
+fn the_control_bar_first_floats_at_one_place_wherever_the_body_starts() {
+    let body_start = |h: &Harness| h.app.dock_rt.shell.as_ref().expect("the shell shows its body").regions().body.min;
+    let top_edge = ChromeToggle::Reveal(Some(RevealEdge::Top));
+    for (direction, mode, toggles) in
+        [("ltr", 2, vec![ChromeToggle::Panels]), ("ltr", 1, vec![ChromeToggle::Panels, top_edge]), ("rtl", 0, vec![ChromeToggle::PanelsKeepTools])]
+    {
+        let mut h = window_with_bar("float");
+        h.app.session.prefs.ui_direction = direction.to_owned();
+        settle(&mut h);
+        let (first, start) = (bar(&h).min, body_start(&h));
+        h.app.run("view.screenMode", json!({ "mode": mode })).unwrap();
+        h.frames(3);
+        for toggle in toggles {
+            request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+        }
+        settle(&mut h);
+        assert_ne!(body_start(&h), start, "{direction}, mode {mode}: the body starts elsewhere");
+        assert_eq!(bar(&h).min, first, "{direction}, mode {mode}");
     }
 }
 

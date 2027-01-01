@@ -958,7 +958,7 @@ pub fn controls(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 /// Always available while measuring, including workspaces with the main Control bar hidden. It floats over the canvas
 /// `area` without taking the focus from it.
 pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
-    if app.session.tool_id() != "dimension" || app.any_dialog_open() {
+    if app.session.tool_id() != "dimension" || app.dialog_has_keys() {
         return;
     }
     // On a canvas too narrow for the wider control beside the offset, the offset gives way before the hint does.
@@ -1798,6 +1798,22 @@ mod tests {
         panel.frame();
         panel.click("Tool Options…");
         assert!(panel.app().any_dialog_open(), "the wrapped button still opens the options");
+    }
+
+    /// The floating strip stays over the canvas while a panel shows in its icon column's flyout.
+    #[test]
+    fn floating_strip_stays_beside_an_open_flyout() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+        let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+        let ctx = app.ui_ctx.clone().expect("the app has a window");
+        let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), ..Default::default() });
+        let nodes = out.platform_output.accesskit_update.expect("the window's access tree is on").nodes;
+        let strips = nodes.iter().filter(|(_, node)| node.role() == egui::accesskit::Role::Dialog && node.label() == Some("Dimension Tool"));
+        assert_eq!(strips.count(), 1, "the canvas shows the strip");
+        crate::opening::tests::assert_only_the_flyout(&app);
     }
 
     /// The floating strip keeps its size when the kind of dimension changes its hint.

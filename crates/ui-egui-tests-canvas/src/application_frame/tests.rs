@@ -173,6 +173,20 @@ fn the_menu_of_a_documents_window_does_not_offer_to_consolidate() {
     assert_eq!(disabled("Close All"), Some(false));
 }
 
+/// A Control bar that floats for the first time is at the same place of the window with the app bar and without it.
+#[test]
+fn the_control_bar_first_floats_at_one_place_with_and_without_the_app_bar() {
+    let mut window = Window::new(1);
+    window.app.ui.control_bar = true;
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.run("window.control.dock", json!({ "edge": "float" })).unwrap();
+    let mut grip = |app_bar: bool| {
+        window.run("window.applicationBar", json!({ "on": app_bar })).unwrap();
+        center_of(&window.settle(), "Move bar")
+    };
+    assert_eq!(grip(true), grip(false));
+}
+
 /// The isolation bar is over the document in its own window, as it is under the tabs.
 #[test]
 fn a_document_in_its_own_window_shows_the_isolation_bar() {

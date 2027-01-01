@@ -312,6 +312,17 @@ pub(crate) fn shell_mode(app: &VectorcraftApp) -> ScreenMode {
     if see_through(app) { ScreenMode::Standard } else { app.ui.screen_mode() }
 }
 
+/// Where in the main window its shell's body starts, as the shell's last pass left it. The top is below the app bar, or at
+/// the top of the window while the shell shows the body only and its bars lie over the body: in Full Screen Mode, and after
+/// Tab in Full Screen Mode with Menu Bar. The left edge is the window's, or past the strip at which the panels that
+/// Shift+Tab hid show again where the interface runs from right to left.
+pub(crate) fn body_start(app: &VectorcraftApp, ui: &egui::Ui) -> Vec2 {
+    let (mode, chrome) = (shell_mode(app), chrome_state(ui.ctx(), egui::ViewportId::ROOT));
+    let past_strip = mode == ScreenMode::Standard && chrome.panels_hidden && app.ui_direction().is_rtl();
+    let below_bar = app_bar_shows(app) && !mode.body_only() && !chrome.hidden;
+    vec2(if past_strip { EDGE_REVEAL_STRIP } else { 0.0 }, if below_bar { Env::of(ui).tokens.size.bar.title } else { 0.0 })
+}
+
 /// Whether the Window menu lists the two items.
 pub(crate) fn listed(app: &VectorcraftApp) -> bool {
     app.frame.supported

@@ -566,9 +566,9 @@ pub struct VectorcraftApp {
 }
 
 impl VectorcraftApp {
-    /// Whether a layer that takes the keys (a modal dialog, a popup) showed in the last pass, or a
-    /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
-    /// job progress, which is a modal layer.
+    /// Whether a modal dialog or a popup showed in the last pass, or a modal dialog opened since. Job progress counts,
+    /// which is a modal layer, and so does an icon column's flyout, which can stay open all the time. Code that waits
+    /// while something else has the keys or the pointer asks [`Self::dialog_has_keys`].
     pub(crate) fn any_dialog_open(&self) -> bool {
         self.dialog_open(OpenFilter::Modal, true, false)
     }

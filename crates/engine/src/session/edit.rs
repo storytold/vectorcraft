@@ -3056,7 +3056,9 @@ impl Session {
     }
 
     /// Cancel a dialog's live preview on a press or before a tool begins an edit, even if the preview failed.
-    /// Keep the shown selection restricted to the confirmed document ([`shown_base_selection`]).
+    /// The shown selection stays when it names the same art in the confirmed document. When the preview selected art it
+    /// made, or points of a path it recut ([`shown_base_selection`] leaves those out), the selection the dialog began
+    /// with is back, as after Cancel.
     /// Return whether a preview was canceled so the dialog can wait for the gesture and edit to end.
     pub(crate) fn leave_dialog_preview(&mut self) -> Result<bool> {
         if self.previewing || !self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) {
@@ -3066,14 +3068,16 @@ impl Session {
         Ok(true)
     }
 
-    /// Take the preview off, journal the restored selection, and load its paints before the tool acts.
+    /// Take the preview off, journal the shown selection where it stays ([`Self::leave_dialog_preview`]), and load its
+    /// paints before the tool acts.
     pub(crate) fn cancel_dialog_preview_for_tool(&mut self) -> Result<()> {
         let st = self.doc()?;
-        let (shown, mut selection) = (st.doc.clone(), st.selection.clone());
+        let (shown, selection) = (st.doc.clone(), st.selection.clone());
         self.discard_dialog_preview()?;
         let st = self.doc_mut()?;
-        shown_base_selection(&mut selection, &shown, &st.doc);
-        if st.selection == selection {
+        let mut confirmed = selection.clone();
+        shown_base_selection(&mut confirmed, &shown, &st.doc);
+        if confirmed != selection || st.selection == selection {
             return Ok(());
         }
         let steps = selection_steps(&selection, &st.selection, &st.doc, st.active_layer, &st.highlighted_rows());

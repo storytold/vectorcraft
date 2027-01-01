@@ -489,14 +489,16 @@ fn moved_aside(store: &mut SettingsStore<AppSettings>) -> Option<String> {
     Some(notice)
 }
 
-/// Shows the message of [`moved_aside`] before the one in the status bar. Says whether it did. It waits while work may
-/// still replace its own line there, and File › Exit's "quit" stays, as in [`Unsaved::show`].
+/// Shows the message of [`moved_aside`] before the one in the status bar, and after the start's notices while they stand
+/// ([`start_notices::beside`]). Says whether it did. It waits while work may still replace its own line there, and
+/// File › Exit's "quit" stays, as in [`Unsaved::show`].
 fn tell_moved_aside(app: &mut VectorcraftApp, store: &mut SettingsStore<AppSettings>) -> bool {
     if app.ui.status == "quit" || start_notices::at_work(app) || opening::long_operation_busy(app) {
         return false;
     }
     let Some(notice) = moved_aside(store) else { return false };
-    app.status_first(notice);
+    let alone = start_notices::are_the_message(app);
+    start_notices::beside(app, |app| if alone { app.status(notice) } else { app.status_first(notice) });
     true
 }
 
@@ -569,12 +571,12 @@ impl Unsaved {
         let reworded = written && start_notices::reword(app, NOT_KEPT, KEPT_LATER);
         let Some(message) = self.message.take().filter(|_| shown) else { return reworded };
         let remaining = if app.ui.status == message {
-            ""
+            String::new()
         } else {
             let Some(prefix) = app.ui.status.strip_suffix(&message).and_then(|prefix| prefix.strip_suffix("; ")) else { return reworded };
-            prefix
+            prefix.to_owned()
         };
-        app.status(remaining.to_owned());
+        start_notices::beside(app, |app| app.status(remaining));
         true
     }
 
@@ -584,12 +586,12 @@ impl Unsaved {
     }
 
     /// Shows the message when a change was made that is not saved (`now`), or once when the status
-    /// bar is free. Says whether it did. File › Exit's "quit" stays: the status carries it to the
-    /// window.
+    /// bar is free, after the start's notices while they stand ([`start_notices::beside`]). Says
+    /// whether it did. File › Exit's "quit" stays: the status carries it to the window.
     fn show(&mut self, app: &mut VectorcraftApp, now: bool) -> bool {
         let wanted = app.ui.status != "quit" && (now || (self.shown.is_none() && app.ui.status.is_empty()));
         let Some(message) = self.message.as_ref().filter(|_| wanted) else { return false };
-        app.status(message.clone());
+        start_notices::beside(app, |app| app.status(message.clone()));
         self.shown = Some(app.ui.status_sets);
         true
     }
@@ -1481,6 +1483,71 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         now = later(now);
         save_tick(&mut app, &store, &mut unsaved, now);
         assert_eq!(app.ui.status, "Saved", "reported once");
+    }
+
+    /// A save that begins to fail after the start is reported after the notices of the start. They stay when a later save
+    /// works, until the next message.
+    #[test]
+    fn a_failed_save_keeps_the_notices_of_the_start() {
+        const NOTICE: &str = "Safe Mode";
+
+        let ctx = vectorcraft_ui_egui::testing::ui_context();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status(NOTICE);
+        start_notices::keep(&mut app);
+        start_notices::files_asked(&mut app);
+        // A frame ends the start's work, and drops the notices that another message replaced.
+        let stands = |app: &mut VectorcraftApp| {
+            app.tick(&ctx);
+            start_notices::reword(app, NOTICE, NOTICE)
+        };
+        assert!(stands(&mut app), "no message followed the notice");
+
+        let (mut unsaved, failure) = (Unsaved::default(), Unsaved::because("disk full"));
+        assert!(unsaved.failed(failure.clone()), "the failure is new");
+        assert!(unsaved.show(&mut app, true));
+        assert_eq!(app.ui.status, failure);
+        assert!(stands(&mut app), "the notice stays before the failure");
+        assert!(unsaved.clear(&mut app, false));
+        assert_eq!(app.ui.status, "");
+        assert!(stands(&mut app), "the notice stays alone");
+
+        app.status("Later");
+        assert!(!stands(&mut app), "the next message replaces the notice");
+    }
+
+    /// The name under which a save kept a damaged file is told after the notices of the start, which stay, and before a
+    /// save failure that shows after them.
+    #[test]
+    fn a_moved_aside_file_is_told_after_the_notices_of_the_start() {
+        const NOTICE: &str = "Safe Mode";
+
+        let ctx = vectorcraft_ui_egui::testing::ui_context();
+        for failure in [None, Some(Unsaved::because("disk full"))] {
+            let dir = temp();
+            let mut window = Window::open(dir.path());
+            window.save();
+            std::fs::write(dir.path().join("config.toml"), "[ui\n").unwrap();
+            window.app.ui.help_bar = !window.app.ui.help_bar;
+            window.save();
+            let Window { mut store, mut app } = window;
+            app.status(NOTICE);
+            start_notices::keep(&mut app);
+            start_notices::files_asked(&mut app);
+            app.tick(&ctx);
+            if let Some(failure) = &failure {
+                let mut unsaved = Unsaved { message: Some(failure.clone()), ..Unsaved::default() };
+                assert!(unsaved.show(&mut app, true));
+            }
+
+            assert!(tell_moved_aside(&mut app, &mut store));
+            let status = app.ui.status.as_str();
+            let (told, after) = status.split_once("; ").unwrap_or((status, ""));
+            assert!(told.starts_with("The preferences file was damaged, so it is kept as config.broken-"), "{told}");
+            assert_eq!(after, failure.unwrap_or_default(), "the text holds the failure and does not repeat the notice");
+            app.tick(&ctx);
+            assert!(start_notices::reword(&mut app, NOTICE, NOTICE), "the notice stays before the text");
+        }
     }
 
     /// A setting outside the engine preferences brings the notice back when it changes; a recent file or

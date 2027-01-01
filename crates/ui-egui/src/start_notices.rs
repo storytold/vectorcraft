@@ -1,7 +1,8 @@
 //! The start's notices (saved preferences that could not be read, other graphics than the last start's, Safe Mode) while
 //! the start opens files and runs scripts. Each of those writes its own message to the status bar, so the desktop app
 //! keeps the notices ([`keep`]) and the status bar draws them before those messages ([`before_message`]). The first
-//! message after the start's work has ended ([`poll`]) replaces them.
+//! message after the start's work has ended ([`poll`]) replaces them, except for a warning that the app gives by itself
+//! ([`beside`]).
 //!
 //! The status text itself stays the later message: a save or a Copy that goes on in the background replaces its own
 //! line only while the status bar still holds it.
@@ -17,7 +18,8 @@ pub(crate) struct Kept {
     taken: (String, u64),
     /// The start's files have been asked for ([`files_asked`]).
     files_asked: bool,
-    /// The status text and write count when the start's work ended.
+    /// The status text and write count when the start's work ended, or after the last warning shown [`beside`] the
+    /// notices since.
     settled: Option<(String, u64)>,
 }
 
@@ -37,20 +39,36 @@ pub fn files_asked(app: &mut VectorcraftApp) {
 }
 
 /// Once a frame: notes that the start's work has ended when its files have opened or failed to, the questions they ask
-/// are answered, and no script or background work goes on. Drops the notices once a later message has replaced them, or
-/// when none was set over them.
+/// are answered, and no script or background work goes on. Drops the notices once a later message has replaced them.
 pub(crate) fn poll(app: &mut VectorcraftApp) {
     let Some(kept) = app.ui.start_notices.as_ref().filter(|kept| kept.files_asked) else { return };
-    let settled = kept.settled.is_some();
-    let drop_notices = matches_status(&kept.taken, &app.ui) || replaced_since_settling(kept, &app.ui);
-    if !settled && at_work(app) {
-        return;
-    }
-    if drop_notices {
+    if replaced_since_settling(kept, &app.ui) {
         app.ui.start_notices = None;
-    } else if !settled && let Some(kept) = &mut app.ui.start_notices {
+    } else if kept.settled.is_none()
+        && !at_work(app)
+        && let Some(kept) = &mut app.ui.start_notices
+    {
         kept.settled = Some((app.ui.status.clone(), app.ui.status_sets));
     }
+}
+
+/// Runs `show`, which may set a warning that the app gives by itself, such as one about the font folder. The notices that
+/// the status bar still shows stay before it, also after the start's work, and when it is the error of a command that
+/// `show` runs ([`error_shown`]).
+pub fn beside(app: &mut VectorcraftApp, show: impl FnOnce(&mut VectorcraftApp)) {
+    let standing = app.ui.start_notices.clone().filter(|kept| !replaced_since_settling(kept, &app.ui));
+    show(app);
+    let Some(mut kept) = standing else { return };
+    if let Some(settled) = &mut kept.settled {
+        *settled = (app.ui.status.clone(), app.ui.status_sets);
+    }
+    app.ui.start_notices = Some(kept);
+}
+
+/// Whether the status text is the start's notices themselves, with no other message after them. The status bar draws them
+/// before a warning shown [`beside`] them, so the warning takes the place of that text and does not go before it.
+pub fn are_the_message(app: &VectorcraftApp) -> bool {
+    app.ui.start_notices.as_ref().is_some_and(|kept| matches_status(&kept.taken, &app.ui))
 }
 
 /// Replaces `old` by `new` in the notices and in the status text, and says whether one of them held it. The notices stay
@@ -109,9 +127,10 @@ pub(crate) fn before_message(ui: &UiState) -> &[String] {
 }
 
 /// Returns the start's notices while progress hides the status text, until a message replaces them after the work ends.
+/// None after a start that set no message: its notices are the status text that the progress hides.
 pub(crate) fn beside_progress(ui: &UiState) -> &[String] {
     match &ui.start_notices {
-        Some(kept) if !replaced_since_settling(kept, ui) => &kept.notices,
+        Some(kept) if !replaced_since_settling(kept, ui) && kept.settled.as_ref() != Some(&kept.taken) => &kept.notices,
         _ => &[],
     }
 }

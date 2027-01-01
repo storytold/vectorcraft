@@ -392,11 +392,14 @@ fn a_tool_key_during_a_panel_fields_preview_keeps_the_preview_first() {
     assert_eq!(style(&s), (12.0, 0.0), "the next one takes the preview back");
 }
 
-/// A Knife gesture after a Move with Copy preview rolls back the copy and replays with the same empty selection.
+/// A Knife gesture after a Move with Copy preview rolls back the copy, cuts only the path that was selected before the
+/// dialog, as after Cancel, and replays with the same selection.
 #[test]
-fn a_cut_after_a_copy_preview_replays_on_the_unselected_paths() {
-    let (mut s, _, _) = two_squares(true);
+fn a_cut_after_a_copy_preview_cuts_and_replays_on_the_path_selected_before_it() {
+    let (mut s, target, _) = two_squares(true);
     s.execute("shape.rectangle", &json!({"x": 100, "y": 200, "width": 40, "height": 40})).unwrap();
+    let selected = s.doc().unwrap().selection.objects.clone();
+    let uncut = s.doc().unwrap().doc.node(target).cloned();
     s.select_tool("knife", view()).unwrap();
     let before = objects(&s);
     s.begin_interaction("Move").unwrap();
@@ -405,12 +408,13 @@ fn a_cut_after_a_copy_preview_replays_on_the_unselected_paths() {
     assert_eq!(objects(&s), before + 1);
 
     pointer(&mut s, PointerKind::Down, 120.0, 50.0);
-    assert!(s.doc().unwrap().selection.is_empty());
+    assert_eq!(s.doc().unwrap().selection.objects, selected);
     pointer(&mut s, PointerKind::Drag, 121.0, 160.0);
     pointer(&mut s, PointerKind::Drag, 120.0, 260.0);
     pointer(&mut s, PointerKind::Up, 120.0, 260.0);
     s.finish_tool_edit().unwrap();
-    assert_eq!(objects(&s), before + 2, "both paths were cut");
+    assert_eq!(objects(&s), before + 1, "the selected path was cut");
+    assert_eq!(s.doc().unwrap().doc.node(target).cloned(), uncut, "the path that was not selected is whole");
 
     let mut replayed = Session::new();
     replay_from(&s, 0, &mut replayed);
@@ -1322,6 +1326,45 @@ fn a_press_after_a_dialog_selection_preview_inherits_the_shown_objects_paint() {
     replay_from(&s, 0, &mut replayed);
     assert_eq!(replayed.doc().unwrap().selection.objects, [other]);
     assert_eq!(fill(&replayed), fill(&s));
+}
+
+/// Shows a dialog's live preview of `command`, presses with the Rectangle tool beside the art, and checks that the
+/// document and the selection are those the dialog began with, in the session and in a replay of its journal.
+fn check_press_during_preview(s: &mut Session, command: &str, params: &serde_json::Value) {
+    s.select_tool("rectangle", view()).unwrap();
+    let (doc, selection) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone());
+    s.begin_interaction("Preview").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview(command, params).unwrap();
+    assert_ne!(s.doc().unwrap().doc, doc, "{command}: the preview is on show");
+
+    pointer(s, PointerKind::Down, 300.0, 300.0);
+    assert_eq!(s.doc().unwrap().doc, doc, "{command}: the press takes the preview off");
+    assert_eq!(s.doc().unwrap().selection, selection, "{command}: the selection before the dialog is back");
+    let mut replayed = Session::new();
+    replay_from(s, 0, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().selection, selection, "{command}: the replay has the same selection");
+}
+
+/// A press that takes off a dialog's preview leaves the selection as Cancel does when the preview selected art it made,
+/// alone or beside art of the document, or has points of a path it recut selected: the document without the preview
+/// does not have them.
+#[test]
+fn a_press_after_a_preview_that_selected_its_own_art_keeps_the_selection_before_it() {
+    let (mut s, _, _) = two_squares(true);
+    check_press_during_preview(&mut s, "shape.flare", &json!({"cx": 250, "cy": 250, "diameter": 40, "seed": 7}));
+
+    let (mut s, target, other) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+    let copies_and_a_square = json!({"commands": [
+        {"command": "object.move", "params": {"dx": 50, "dy": 0, "copy": true}},
+        {"command": "select.add", "params": {"ids": [other.0]}}
+    ]});
+    check_press_during_preview(&mut s, "command.batch", &copies_and_a_square);
+
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    check_press_during_preview(&mut s, "addon.pathtools.cornerSet", &json!({"radius": 5, "kind": "chamfer"}));
 }
 
 /// An edit of the text at the Type tool's caret, made while a dialog's preview shows and with no press before it.

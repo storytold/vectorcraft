@@ -1015,6 +1015,41 @@ fn change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_rea
     }
 }
 
+/// A frame that lays the type out again in fonts that changed, by itself or because the font watch found them, says that
+/// the selected characters flowed into a locked frame after the notices of the start. The next message replaces both.
+#[test]
+fn a_frame_that_moves_the_selected_characters_says_so_after_the_notices_of_the_start() {
+    use crate::chrome::status_message;
+    use crate::start_notices::{files_asked, keep};
+
+    if !crate::testing::in_own_process("menus::tests::a_frame_that_moves_the_selected_characters_says_so_after_the_notices_of_the_start") {
+        return;
+    }
+    let ctx = crate::testing::ui_context();
+    for (family, watched) in [("Casefonts Frame Sans", false), ("Casefonts Watch Sans", true)] {
+        let (mut app, [_, b, c], _) = story_before_its_font(family);
+        app.run("object.lock", json!({"ids": [c]})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        let (at, word) = words_of(&app, b).pop().unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at, "caret": at + word.len()}));
+        app.status("Start notice");
+        keep(&mut app);
+        files_asked(&mut app);
+        app.tick(&ctx);
+        assert!(!crate::start_notices::at_work(&mut app), "the start's work has ended");
+
+        add_font_elsewhere(family);
+        if watched {
+            app.note_document_fonts_changed();
+        }
+        app.tick(&ctx);
+        let warning = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING;
+        assert_eq!(status_message(&app), format!("Start notice; {warning}"), "found by the watch: {watched}");
+        app.status("Later");
+        assert_eq!(status_message(&app), "Later", "found by the watch: {watched}");
+    }
+}
+
 /// After Select All in threaded text, Type > Change Case changes the whole story also while its
 /// type waits to be laid out in fonts that changed.
 #[test]

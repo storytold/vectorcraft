@@ -804,7 +804,7 @@ pub(crate) fn update(
 pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks) {
     if !available(app) {
         let r = app.session.update_changed_links_now(changed);
-        report_changed(app, r);
+        report_changed(app, r.map_err(|e| e.to_string()));
         return;
     }
     if let Some((job, follow)) = app.session.read_changed_links(&changed) {
@@ -819,7 +819,7 @@ pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks
                 started.changed = Some(changed);
                 app.placing.updates.push(started);
             }
-            Err(e) => app.status(e),
+            Err(e) => report_changed(app, Err(e)),
         }
         return;
     }
@@ -843,12 +843,13 @@ pub(crate) fn updates_changed(app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| app.placing.updates.iter().any(|p| p.doc == st.uid))
 }
 
-/// The status bar shows what became of an [`update_changed`].
+/// The status bar shows what became of an [`update_changed`], after the start's notices while they stand
+/// ([`crate::start_notices::beside`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn report_changed(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Value>) {
+fn report_changed(app: &mut VectorcraftApp, r: Result<Value, String>) {
     match r {
         Ok(r) => app.report_link_look(&r),
-        Err(e) => app.status(e.to_string()),
+        Err(e) => crate::start_notices::beside(app, |app| app.status(e)),
     }
 }
 
@@ -883,12 +884,12 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
             app.session.hand_in_update(Some(*read));
             let r = app.session.update_changed_links(changed, &followed, &lost);
             app.session.hand_in_update(None);
-            report_changed(app, r);
+            report_changed(app, r.map_err(|e| e.to_string()));
         }
         Ok(_) => {}
         Err(e) => {
             app.session.pass_changed_links(&mut changed);
-            app.status(e);
+            report_changed(app, Err(e));
         }
     }
 }

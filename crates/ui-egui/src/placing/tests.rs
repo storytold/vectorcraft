@@ -808,6 +808,28 @@ fn keep_back(app: &mut VectorcraftApp) -> impl FnOnce() + use<> {
     move || assert!(arrives.send(read).is_ok())
 }
 
+/// A changed linked file that could not be read leaves its error after the notices of the start, which it does not
+/// replace once the start has ended. The next message does.
+#[test]
+fn a_changed_file_that_cannot_be_read_keeps_the_notices_of_the_start() {
+    use crate::chrome::status_message;
+
+    let (mut app, _) = watching_app("changed-unread-start", "automatically");
+    app.status("Start notice");
+    crate::start_notices::keep(&mut app);
+    crate::start_notices::files_asked(&mut app);
+    crate::start_notices::poll(&mut app);
+    look(&mut app);
+    wait_update(&mut app);
+    let (arrives, done) = channel();
+    arrives.send(Err("read failed".into())).unwrap();
+    app.placing.updates[0].done = done;
+    updated(&mut app);
+    assert_eq!(status_message(&app), "Start notice; read failed");
+    app.status("Later");
+    assert_eq!(status_message(&app), "Later");
+}
+
 /// A `links.update` from automation goes ahead of an older read of a changed file as an Update Link does, also when
 /// it finds the file as the document has it. The next look then finds nothing to read.
 #[test]

@@ -2492,7 +2492,8 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     }
     // A dialog takes the pointer from the canvas. It hides the palette windows a few passes after it opens (on Windows
     // they can stay behind it), and `WindowHost::covered_at` counts the shown ones: while a dialog is open, none counts.
-    if app.any_dialog_open() {
+    // An icon column's flyout leaves the pointer to the canvas and hides only the palettes it lies over.
+    if app.dialog_has_keys() {
         return false;
     }
     WindowHost::of(ctx).covered_at(ctx.viewport_id(), pos)
