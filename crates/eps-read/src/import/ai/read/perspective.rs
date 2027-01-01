@@ -41,6 +41,8 @@ use super::{Affine, Lexer, NameEncoding, NodeId, NodeKind, Obj, Point, Reader, R
 const GRID_KEY: &str = "perspectiveGrid";
 /// What the grid's entries start with.
 const PREFIX: &str = "PerspectiveGrid_";
+/// `PerspectiveGrid` in hexadecimal digits, none of which is a letter: what such a key starts with as `<…>`.
+const PREFIX_DIGITS: &[u8] = b"506572737065637469766547726964";
 /// The plug-in object that draws type and symbols on a plane.
 pub(super) const PLUGIN: &str = "Adobe Perspective Plugin Group"; // brand-ok: the plug-in's name in the files
 /// An entry of the dictionary of that plug-in object's art.
@@ -440,13 +442,13 @@ impl GridRead {
 /// `/Document`, as deep in it as [`MAX_NESTING`]. In data that ends before the `/Document` does, it is the one
 /// that opens first of those that close. `None` without a grid.
 fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
-    memmem::find(data, b"PerspectiveGrid_Type")?;
+    memmem::find(data, b"PerspectiveGrid_Type").or_else(|| memmem::find(data, PREFIX_DIGITS))?;
     let data = own_data(data);
     let mut lex = Lexer::new(&data);
     let mut dictionaries = Dictionaries::default();
-    // The objects open in the `/Document`, itself included, each with where it opens and its grid entries, and
-    // how many are open with those that are too deep.
-    let mut open = Vec::<(usize, HashMap<String, Vec<f64>>)>::new();
+    // The objects open in the `/Document`, itself included, each with where it opens and its grid entries (`None`
+    // for an array, whose values have no keys), and how many are open with those that are too deep.
+    let mut open = Vec::<(usize, Option<HashMap<String, Vec<f64>>>)>::new();
     let mut depth = 0usize;
     // The closed object with a grid that opened first.
     let mut first = None;
@@ -460,32 +462,35 @@ fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
                 values.clear();
                 if depth > 0 || matches!(previous, Some(Tok::Name(b"Document"))) {
                     if depth <= MAX_NESTING {
-                        open.push((lex.offset(), HashMap::new()));
+                        let array = matches!(previous, Some(Tok::Name(b"Array")));
+                        open.push((lex.offset(), (!array).then(HashMap::new)));
                     }
                     depth += 1;
                 }
             }
-            Tok::Word(b";") => {
-                values.clear();
-                if depth == open.len()
-                    && let Some((start, entries)) = open.pop()
-                    && entries.contains_key("Type")
-                    && first.as_ref().is_none_or(|(earlier, _)| start < *earlier)
-                {
-                    first = Some((start, entries));
-                }
-                depth = depth.saturating_sub(1);
-                if depth == 0 && first.is_some() {
-                    break;
-                }
-            }
-            Tok::Word(b",") => {
-                if let Some((_, entries)) = depth.checked_sub(1).and_then(|at| open.get_mut(at))
+            Tok::Word(end @ (b"," | b";")) => {
+                let closes = end == b";";
+                // The last entry of an object needs no `,` when its key is a name, as in [`obj::close`].
+                if (!closes || matches!(previous, Some(Tok::Name(_))))
+                    && let Some((_, Some(entries))) = depth.checked_sub(1).and_then(|at| open.get_mut(at))
                     && let Some(key) = grid_key(previous.as_ref())
                 {
                     entries.entry(key).or_insert_with(|| std::mem::take(&mut values));
                 }
                 values.clear();
+                if closes {
+                    if depth == open.len()
+                        && let Some((start, Some(entries))) = open.pop()
+                        && entries.contains_key("Type")
+                        && first.as_ref().is_none_or(|(earlier, _)| start < *earlier)
+                    {
+                        first = Some((start, entries));
+                    }
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && first.is_some() {
+                        break;
+                    }
+                }
             }
             Tok::Num(n) if depth > 0 && depth == open.len() => values.push(n),
             _ => {}
@@ -495,10 +500,10 @@ fn entries_alone(data: &[u8]) -> Option<HashMap<String, Vec<f64>>> {
     first.map(|(_, entries)| entries)
 }
 
-/// The key of a grid's entry, without [`PREFIX`], in `token`, the one before the entry's `,`.
+/// The key of a grid's entry, without [`PREFIX`], in `token`, the last one of the entry.
 fn grid_key(token: Option<&Tok<'_>>) -> Option<String> {
     let key = match token? {
-        Tok::Str(key) => key.as_slice(),
+        Tok::Str(key) | Tok::Hex(key) => key.as_slice(),
         Tok::Name(key) => *key,
         _ => return None,
     };
@@ -698,12 +703,19 @@ mod tests {
         };
         // A placed file whose document has the other grid.
         let placed = format!("%%BeginDocument: a\n{start}{other}{end}%%EndDocument\n");
-        let mut names = data.clone();
+        let (mut names, mut digits) = (data.clone(), data.clone());
         for (key, _) in ai::two_point_grid() {
-            names = names.replace(&format!("(PerspectiveGrid_{key})"), &format!("/PerspectiveGrid_{key}"));
+            let (name, text) = (format!("PerspectiveGrid_{key}"), format!("(PerspectiveGrid_{key})"));
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            names = names.replace(&text, &format!("/{name}"));
+            digits = digits.replace(&text, &format!("<{hex}>"));
         }
+        // The grid with its type as `entry`, after all its other entries.
+        let type_last = |entry: &str| with("%_2 /Int\n%_ (PerspectiveGrid_Type) ,\n", "").replacen(end, &format!("{entry}{end}"), 1);
         let same = [
             ("keys as names", names),
+            ("keys in hexadecimal digits", digits),
+            ("a last entry without its comma, whose key is a name", type_last("%_2 /Int /PerspectiveGrid_Type\n")),
             ("a line break before the document colon", with(start, "%_/Document\n%_:\n%_/Dictionary :\n")),
             ("two spaces before the document colon", with(start, "%_/Document  :\n%_/Dictionary :\n")),
             ("another grid inside a string before the document", with(start, &format!("%_({start}{other}{end})\n{start}"))),
@@ -746,6 +758,8 @@ mod tests {
             ("a grid that is deeper than one is looked for", nested(super::MAX_NESTING)),
             ("no template box", with("%AI3_TemplateBox: 100 50 100 50\n", "")),
             ("no type", with("(PerspectiveGrid_Type)", "(PerspectiveGrid_Kind)")),
+            ("a text without a comma for its type", type_last("%_2 /Int (PerspectiveGrid_Type)\n")),
+            ("its type in an array", type_last("%_/Array :\n%_2 /Int /PerspectiveGrid_Type ,\n%_; (List) ,\n")),
             ("no type but a placed file's", with("(PerspectiveGrid_Type)", "(PerspectiveGrid_Kind)") + &placed),
         ] {
             assert_eq!(entries(&data), None, "{what}");
