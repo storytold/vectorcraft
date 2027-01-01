@@ -1,4 +1,3 @@
-use super::super::rounding::same_point;
 use super::common::{
     PenRecord, SIZES, Sample, center_strokes, clipping_targets, contours_near, dist_to_polyline, fill_targets, fills_part_of, has_fill,
     has_painted_ancestor_stroke, has_painted_stroke, ids_json, keeps_pieces_in_one_path, path_mut, path_of, points_param, poly_bounds, pressure_disk,
@@ -13,6 +12,7 @@ use super::{
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_FIT_TOLERANCE};
 
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.

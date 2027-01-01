@@ -3,26 +3,32 @@
 //! A command that computes a value the art already has gets it back with a rounding error. It compares both with these
 //! functions and leaves the art as it is when they are the same.
 
-use craft_geom::Point;
+use craft_geom::{Anchor, Point};
 
 /// The largest difference that arithmetic leaves between two results for one coordinate, length or angle near `at`.
-pub(super) fn rounding(at: f64) -> f64 {
+pub fn rounding(at: f64) -> f64 {
     1e-9 + 64.0 * f64::EPSILON * at.abs()
 }
 
 /// Whether `a` and `b` are the same number but for [`rounding`]. A number that is not finite is the same as no other.
-pub(super) fn same(a: f64, b: f64) -> bool {
+pub fn same(a: f64, b: f64) -> bool {
     (a - b).abs() <= rounding(a.abs().min(b.abs()))
 }
 
 /// Whether `a` and `b` are the same point but for [`rounding`].
-pub(super) fn same_point(a: Point, b: Point) -> bool {
+pub fn same_point(a: Point, b: Point) -> bool {
     same(a.x, b.x) && same(a.y, b.y)
+}
+
+/// Whether `a` and `b` are anchors of one kind whose points and handles are the same but for [`rounding`].
+pub fn same_anchor(a: &Anchor, b: &Anchor) -> bool {
+    a.kind == b.kind && same_point(a.p, b.p) && same_point(a.h_in, b.h_in) && same_point(a.h_out, b.h_out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::AnchorKind;
 
     #[test]
     fn numbers_a_rounding_error_apart_are_the_same_near_zero_and_far_out() {
@@ -44,5 +50,21 @@ mod tests {
         }
         let at = Point::new(1.0, 2.0);
         assert_eq!([Point::new(1.0, 2.0 + 1e-12), Point::new(1.0, 2.1), Point::new(1.1, 2.0)].map(|q| same_point(at, q)), [true, false, false]);
+    }
+
+    #[test]
+    fn anchors_are_the_same_when_their_kind_and_their_three_points_are() {
+        let a = Anchor { p: Point::new(10.0, 20.0), h_in: Point::new(5.0, 20.0), h_out: Point::new(18.0, 20.0), kind: AnchorKind::Smooth };
+        let noise = Point::new(10.0 + 1e-12, 20.0);
+        for (b, want) in [
+            (a, true),
+            (Anchor { p: noise, ..a }, true),
+            (Anchor { p: Point::new(10.1, 20.0), ..a }, false),
+            (Anchor { h_in: Point::new(5.1, 20.0), ..a }, false),
+            (Anchor { h_out: Point::new(18.0, 20.1), ..a }, false),
+            (Anchor { kind: AnchorKind::Corner, ..a }, false),
+        ] {
+            assert_eq!(same_anchor(&a, &b), want, "{b:?}");
+        }
     }
 }

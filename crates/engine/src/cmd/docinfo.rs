@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec};
 use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_text::embed::Embedding;
@@ -37,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make Pixel Perfect",
             ["Object"],
             None,
-            "{ids?|id?} snap each object's edges to the pixel grid (odd stroke weights on half pixels) and round stroke weights",
+            "{ids?|id?} snap each object's edges to the pixel grid (odd stroke weights on half pixels) and round stroke weights. Objects that are on the grid already stay as they are, and when nothing changes the command records no undo step",
             has_selection,
             pixel_perfect
         ),
@@ -1083,7 +1084,8 @@ fn document_summary(d: &Document) -> Value {
     })
 }
 
-/// The affine snapping `b` to whole pixels (`half`: edges on half pixels, for odd stroke weights).
+/// The affine snapping `b` to whole pixels (`half`: edges on half pixels, for odd stroke weights). It is the identity
+/// when every edge is where the snap puts it, within rounding.
 fn snap_xf(b: Rect, half: bool) -> Affine {
     let off = if half { 0.5 } else { 0.0 };
     let snap = |v: f64| (v - off).round() + off;
@@ -1092,7 +1094,9 @@ fn snap_xf(b: Rect, half: bool) -> Affine {
     let (w, h) = (b.width().round().max(if b.width() > 0.0 { 1.0 } else { 0.0 }), b.height().round().max(if b.height() > 0.0 { 1.0 } else { 0.0 }));
     let sx = if b.width() > 1e-9 { w / b.width() } else { 1.0 };
     let sy = if b.height() > 1e-9 { h / b.height() } else { 1.0 };
-    Affine::translate((x0, y0)) * Affine::scale_non_uniform(sx, sy) * Affine::translate((-b.x0, -b.y0))
+    let xf = Affine::translate((x0, y0)) * Affine::scale_non_uniform(sx, sy) * Affine::translate((-b.x0, -b.y0));
+    let snapped = [b.origin(), Point::new(b.x1, b.y1)].into_iter().all(|corner| same_point(xf * corner, corner));
+    if snapped { Affine::IDENTITY } else { xf }
 }
 
 fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1120,7 +1124,9 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(b) = node.geometric_bounds() {
                 let xf = snap_xf(b, odd);
-                node.transform_with(xf, false, &mut masks);
+                if xf != Affine::IDENTITY {
+                    node.transform_with(xf, false, &mut masks);
+                }
                 record(*id, xf, Default::default());
             }
         }
@@ -1132,6 +1138,29 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A box whose edges are on the pixel grid, or off it by the rounding of an earlier snap, gets no transform. Any
+    /// other box is moved onto the grid, half a pixel over for a stroke of an odd width.
+    #[test]
+    fn edges_on_the_pixel_grid_give_no_transform() {
+        for (bounds, half, stays) in [
+            (Rect::new(10.0, 20.0, 40.0, 30.0), false, true),
+            (Rect::new(10.0 + 1e-12, 20.0, 40.0, 30.0 - 1e-12), false, true),
+            (Rect::new(10.5, 20.5 - 1e-12, 40.5 + 1e-12, 30.5), true, true),
+            (Rect::new(10.0, 20.0, 40.0, 20.0), false, true),
+            (Rect::new(10.0, 20.0, 40.0, 30.0), true, false),
+            (Rect::new(10.0, 20.0, 40.0 + 1e-6, 30.0), false, false),
+            (Rect::new(10.3, 20.0, 40.3, 30.0), false, false),
+        ] {
+            let xf = snap_xf(bounds, half);
+            assert_eq!(xf == Affine::IDENTITY, stays, "{bounds:?}, half pixels {half}");
+            let snapped = xf.transform_rect_bbox(bounds);
+            let off = if half { 0.5 } else { 0.0 };
+            for edge in [snapped.x0, snapped.y0, snapped.x1, snapped.y1] {
+                assert!((edge - off - (edge - off).round()).abs() < 1e-9, "{bounds:?}, half pixels {half}: {snapped:?}");
+            }
+        }
+    }
 
     #[test]
     fn embedding_permissions_read_from_fs_type() {

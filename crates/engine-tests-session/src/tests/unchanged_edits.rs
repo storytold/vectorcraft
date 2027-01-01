@@ -251,6 +251,19 @@ fn convert_anchor_points_to_what_a_live_shape_has_records_nothing() {
     }
 }
 
+/// Runs `command` twice with the same values, with a nudge that Undo takes back in between, and checks that the
+/// second run keeps the document, its undo steps and the step that Redo brings back.
+fn check_second_run(s: &mut Session, command: &str, params: &Value) {
+    run(s, command, params.clone());
+    run(s, "object.nudge", json!({"dx": 3, "dy": 0}));
+    run(s, "edit.undo", json!({}));
+    let (before, count) = (s.doc().unwrap().doc.clone(), steps(s));
+    assert_eq!(count.1, 1, "{command} {params}: the nudge can be redone");
+    run(s, command, params.clone());
+    assert!(s.doc().unwrap().same_content(&before), "{command} {params}");
+    assert_eq!(steps(s), count, "{command} {params}");
+}
+
 /// Commands of several panels, each run on what an earlier run of it left: the second run keeps the
 /// document, its undo steps and the step that Redo brings back.
 #[test]
@@ -280,15 +293,128 @@ fn a_command_that_changes_nothing_keeps_the_undo_and_redo_steps() {
     ];
     for (id, command, params) in cases {
         select(&mut s, &[id]);
-        run(&mut s, command, params.clone());
-        run(&mut s, "object.nudge", json!({"dx": 3, "dy": 0}));
-        run(&mut s, "edit.undo", json!({}));
-        let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
-        assert_eq!(count.1, 1, "{command}: the nudge can be redone");
-        run(&mut s, command, params);
-        assert!(s.doc().unwrap().same_content(&before), "{command}");
-        assert_eq!(steps(&s), count, "{command}");
+        check_second_run(&mut s, command, &params);
     }
+}
+
+/// A document with the art `kind`, turned by `turn` degrees and selected, and the newest object of the art. The art
+/// has numbers that a computed transform gives back with a rounding error. Of an "anchor", a curve, the middle anchor
+/// is selected.
+fn uneven_art(kind: &str, turn: i32) -> (Session, NodeId) {
+    let mut s = session();
+    let rectangle = json!({"x": 20.3, "y": 30.7, "width": 61.3, "height": 47.7});
+    let path = |d: &str| json!({ "d": d });
+    let curve = path("M 20.3 30.1 C 80 10 90 150 180 120");
+    let id = match kind {
+        "rectangle" => made(&mut s, "shape.rectangle", rectangle),
+        "two objects" => {
+            let below = made(&mut s, "shape.rectangle", rectangle);
+            let triangle = made(&mut s, "path.create", path("M 90 20 L 130.7 60.1 L 70.9 99.7 Z"));
+            select(&mut s, &[below, triangle]);
+            triangle
+        }
+        "level line" => {
+            let line = made(&mut s, "path.create", path("M 20 30 L 121.7 30"));
+            run(&mut s, "stroke.set", json!({"weight": 7.3}));
+            line
+        }
+        "anchor" => made(&mut s, "path.create", path("M 20.3 30.1 C 40 10 60 150 100.3 90.7 C 130 50 190 160 180 120")),
+        "curve" => made(&mut s, "path.create", curve),
+        "type on a path" => {
+            let curve = made(&mut s, "path.create", curve);
+            made(&mut s, "text.createInPath", json!({"path": curve.0, "mode": "onPath", "text": "abc"}))
+        }
+        kind => panic!("{kind}"),
+    };
+    if turn != 0 {
+        run(&mut s, "object.rotate", json!({ "angle": turn }));
+    }
+    if kind == "anchor" {
+        run(&mut s, "select.anchors", json!({"id": id.0, "anchors": [[0, 1]]}));
+    }
+    (s, id)
+}
+
+/// Commands that give art an angle, a size, a position or handles change it once: run again with the same values, they
+/// keep the numbers of the art, the undo steps and the step that Redo brings back. The value named last, changed by a
+/// little, is an edit again.
+#[test]
+fn the_same_values_again_keep_the_numbers_and_record_nothing() {
+    let (turn, at) = (json!({"angle": 30, "absolute": true}), json!({"anchor": 1, "x": 90.1, "y": 20.3}));
+    let (place, page) =
+        (json!({"x": 40.1, "y": 30.3, "width": 24.7, "height": 90.9}), json!({"width": 24.7, "height": 90.9, "basis": "page", "reference": 8}));
+    let linked = json!({"width": 77.7, "proportional": true});
+    let handle = json!({"anchor": 1, "x": 90.1, "y": 20.3, "which": "in"});
+    let linked_handle = json!({"anchor": 1, "x": 90.1, "y": 20.3, "which": "in", "proportional": true});
+    let rows = [
+        ("rectangle", 0, "object.rotate", &turn, "angle"),
+        ("rectangle", 31, "object.rotate", &turn, "angle"),
+        ("two objects", 0, "object.rotate", &turn, "angle"),
+        ("rectangle", 0, "object.setBounds", &place, "width"),
+        ("rectangle", 0, "object.setBounds", &page, "height"),
+        ("rectangle", 0, "object.setBounds", &json!({"width": 0, "height": 21.7}), "height"),
+        ("rectangle", 31, "object.setBounds", &json!({"x": 40.1, "y": 30.3}), "y"),
+        ("rectangle", 31, "object.setBounds", &linked, "width"),
+        ("rectangle", 31, "object.setBounds", &page, "width"),
+        ("curve", 0, "object.setBounds", &linked, "width"),
+        ("curve", 0, "object.setBounds", &json!({"width": 20.3, "height": 0, "basis": "page"}), "width"),
+        ("two objects", 0, "object.setBounds", &place, "x"),
+        ("level line", 0, "object.setBounds", &json!({"width": 20.3, "height": 21.7}), "width"),
+        ("anchor", 0, "object.setBounds", &json!({"x": 90.1, "y": 20.3}), "x"),
+        ("curve", 0, "object.makePixelPerfect", &json!({}), ""),
+        ("two objects", 0, "object.makePixelPerfect", &json!({}), ""),
+        ("anchor", 0, "addon.pathtools.setAnchor", &json!({"x": 90.1, "y": 20.3}), "x"),
+        ("anchor", 31, "addon.pathtools.setAnchor", &json!({"inAngle": 30, "outAngle": 40}), "outAngle"),
+        ("anchor", 0, "addon.pathtools.equalize", &json!({}), ""),
+        ("curve", 0, "path.moveAnchor", &at, "x"),
+        ("type on a path", 31, "path.moveAnchor", &at, "y"),
+        ("type on a path", 31, "path.setHandle", &linked_handle, "x"),
+        ("type on a path", 17, "path.setHandle", &handle, "x"),
+        ("type on a path", 17, "path.convertAnchor", &json!({"anchor": 1, "x": 90.1, "y": 20.3, "to": "smooth"}), "x"),
+        ("type on a path", 17, "text.setPathHandle", &handle, "x"),
+    ];
+    for preview_bounds in [false, true] {
+        for (kind, angle, command, params, value) in rows {
+            let (mut s, id) = uneven_art(kind, angle);
+            run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": preview_bounds}));
+            let mut params = params.clone();
+            if !params["anchor"].is_null() {
+                params["id"] = json!(id.0);
+            }
+            let row = format!("{kind} at {angle}°, {command} {params}, preview bounds: {preview_bounds}");
+            let start = steps(&s).0;
+            check_second_run(&mut s, command, &params);
+            assert_eq!(steps(&s).0, start + 1, "{row}: the first run is an edit");
+            if !value.is_empty() {
+                params[value] = json!(params[value].as_f64().unwrap() + 1e-5);
+                run(&mut s, command, params);
+                assert_eq!(steps(&s), (start + 2, 0), "{row}: another {value}");
+            }
+        }
+    }
+}
+
+/// A turn by whole turns leaves the art in place and records nothing. With a copy it is an edit, and Transform Each
+/// with Random turns the art by a share of it.
+#[test]
+fn a_whole_turn_records_nothing_without_a_copy() {
+    for (command, key) in [("object.rotate", "angle"), ("object.transformEach", "rotate")] {
+        for (kind, turn) in [("rectangle", 0), ("rectangle", 31), ("curve", 0), ("two objects", 0)] {
+            for angle in [360, -720] {
+                let (mut s, _) = uneven_art(kind, turn);
+                let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+                run(&mut s, command, json!({ key: angle }));
+                assert!(s.doc().unwrap().same_content(&before), "{command} {angle}, {kind} at {turn}°");
+                assert_eq!(steps(&s), count, "{command} {angle}, {kind} at {turn}°");
+                run(&mut s, command, json!({key: angle, "copy": true}));
+                assert_eq!(steps(&s), (count.0 + 1, 0), "{command} {angle} with a copy");
+            }
+        }
+    }
+    let (mut s, _) = uneven_art("rectangle", 0);
+    let count = steps(&s);
+    run(&mut s, "object.transformEach", json!({"rotate": 360, "random": true}));
+    assert_eq!(steps(&s), (count.0 + 1, 0), "Random turns the rectangle by a share of a whole turn");
 }
 
 /// OK in a dialog, or the end of a panel's edit, whose preview left the document as it was records no undo

@@ -18250,7 +18250,7 @@ the edits that move shared points along also check the paths those points are on
 is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a whole number"); `path.split` refuses such
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
-keeps its kind, leave the document as it is and record no undo step.
+keeps its kind, leave the document as it is and record no undo step, also on type on a path.
 
 A blend with Align to Path draws its key objects turned along its spine, so a point of such a key is drawn away from
 where it is stored. Points and offsets are in stored coordinates unless `drawn` is `true`; then they are where the
@@ -19852,6 +19852,7 @@ Absolute is measured on each object's own geometric bounds, so objects of differ
 own reference points. A side left out keeps its size, a side the object doesn't have (a line's height, say) keeps its
 factor 1, and a scale of 0 is refused in either mode, as it collapses the object. `object.transformAgain` repeats the
 Absolute target, so it leaves objects that already have that size as they are; repeat a scale with Relative instead.
+In both modes a `rotate` that is a multiple of 360 turns nothing, unless `random` gives each object a share of it.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.transformEach","params":{"relative":false,"scaleH":50,"scaleV":50}}}
@@ -28356,6 +28357,8 @@ stay square to it, as in the reference app. `object.distort` turns it as the war
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
 (the Transform and Properties panels' Rotate field), and `object.setBounds` with its default `basis: "box"` measures
 whole-object width, height and the reference point along the turned box. The x and y values stay in page coordinates.
+Without `copy`, an angle, a size or a position that the selection has already changes nothing and adds no undo step,
+and a turn by a multiple of 360° changes nothing either.
 During an object edit without copy, directly selected anchors use page-aligned bounds. The panels' X, Y, W and H
 send `basis: "page"` and measure the box square to the page. Objects turned together share the box. A new group starts
 square to the page. `object.rotateBoundingBox {angle}` turns the selection's box by `angle` without moving the art
@@ -34794,6 +34797,8 @@ Commands:
   at right angles to the bisector of the angle its neighbours make at it, each `ratio` (0.1 to 0.5, 0.3905 by default:
   the ratio that makes a square's corners a circle) × the nearer neighbour's distance long; an open end aims its handle
   at its neighbour's. Equalize gives both handles their average length and makes a missing one opposite the other.
+  The four leave an anchor as it is when it already has the position, the handles and the kind it would get, and a call
+  that changes no anchor adds no undo step.
   In the panel, an edit of X, Y or a handle's Length or Angle runs `addon.pathtools.setAnchor` as it is typed and is
   one undo step; canceling it restores the anchor and leaves no undo step. While an Angle edit runs, the field shows
   the handle's angle in the typed value's turn (`200` stays `200` rather than `-160`). Canceling a Points per segment

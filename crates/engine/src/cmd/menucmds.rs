@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000: 10000000 on a standard canvas, 2000000000 on an infinite one; a scale or move past its limit is an error), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, -100000..100000, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, up to 10000000, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +; moves up to twice the farthest coordinate of the canvas, at least 10000000: 10000000 on a standard canvas, 2000000000 on an infinite one; a scale or move past its limit is an error), rotate?: deg (counter-clockwise; a multiple of 360 turns nothing unless random is true), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -777,7 +777,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
     let switches = ["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent", "repeaterExtentDefault"];
     check_switches(p, &switches, "object.transformEach")?;
-    if moves_off_canvas(&s.doc()?.doc, p, relative, rot != 0.0 || rx || ry || random) {
+    // A whole turn turns nothing, except that Random turns each object by a share of it.
+    let turns = if random { rot != 0.0 } else { craft_geom::normalize_deg(rot) != 0.0 };
+    if moves_off_canvas(&s.doc()?.doc, p, relative, turns || rx || ry || random) {
         // As the check of the moved art words it, so that a commit after a refused preview reports it.
         return Err(EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
     }
@@ -808,9 +810,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         (false, false) => vec![],
     };
     // With no object to transform, or without a copy when nothing would change (both scales 100%
-    // or, with Absolute, the size each of `changing` already has, and no move, rotation or
-    // reflection, with or without Random, or Transform Objects off with no pattern tiles to move),
-    // the document, its undo history and what Transform Again repeats stay as they are.
+    // or, with Absolute, the size each of `changing` already has, and no move, turn or reflection,
+    // with or without Random, or Transform Objects off with no pattern tiles to move), the
+    // document, its undo history and what Transform Again repeats stay as they are.
     let scales_change = if relative {
         relative_scale
     } else {
@@ -821,7 +823,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 .is_some_and(|b| sh.is_some_and(|v| !keeps_size(v, b.width())) || sv.is_some_and(|v| !keeps_size(v, b.height())))
         })
     };
-    let still = !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry;
+    let still = !scales_change && mh == 0.0 && mv == 0.0 && !turns && !rx && !ry;
     if roots.is_empty() || (!copy && (still || changing.is_empty())) {
         return Ok(ids_json(&roots));
     }
@@ -876,7 +878,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             // Reflect X / Reflect Y match Object › Transform › Transform Each and Effect › Distort › Transform:
             // Reflect X flips left-right (negate x), Reflect Y flips top-bottom (negate y).
             let refl = Affine::scale_non_uniform(if rx { -1.0 } else { 1.0 }, if ry { -1.0 } else { 1.0 });
-            let scale = Affine::rotate(-k_rot.to_radians()) * refl * Affine::scale_non_uniform(k_sh.unwrap_or(1.0), k_sv.unwrap_or(1.0));
+            let scale = craft_geom::rotate_deg(-k_rot) * refl * Affine::scale_non_uniform(k_sh.unwrap_or(1.0), k_sv.unwrap_or(1.0));
             let (shift, turn) = (Affine::translate((k_mh, k_mv)), about(o, frame.conjugate(scale)));
             let mut m = shift * turn;
             if tiles_only {

@@ -3,10 +3,11 @@ use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
 use super::fragment::round_drawn_length;
 use super::para_style::{JustificationOptions, ParaStyle};
-use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
+use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, keep_stored_anchors, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
 use super::{Affine, Paint, PathData, Point, PolytonicEnds, Rect, TextObject, TextStyleScale, Vec2};
 use crate::appearance::stroke_paint_bounds;
+use crate::rounding::same_anchor;
 use vectorcraft_color::GradientKind;
 
 impl TextObject {
@@ -944,13 +945,17 @@ impl TextObject {
             && self.reshape_local(|path, to_text| {
                 let mirror = symmetric && !independent && path.subpaths.get(si).is_some_and(|sp| sp.has_segment(ai, !out));
                 let Some(a) = path.anchor_mut(si, ai) else { return false };
-                let mut drawn = a.transform(xf);
+                let shown = a.transform(xf);
+                let mut drawn = shown;
                 drawn.set_handle(out, pos, independent);
                 if mirror {
                     let opposite = drawn.p - (pos - drawn.p);
                     if out { drawn.h_in = opposite } else { drawn.h_out = opposite }
                 }
-                *a = drawn.transform(to_text);
+                // An anchor that has the handles already keeps its stored numbers.
+                if !same_anchor(&drawn, &shown) {
+                    *a = drawn.transform(to_text);
+                }
                 true
             })
     }
@@ -965,9 +970,13 @@ impl TextObject {
                 let Some(a) = path.anchor_mut(si, ai) else { return false };
                 // The factor is the page's. Scaling along a line is the same in text space, so the
                 // stored handles take it as they are and the stored anchor keeps its exact place.
-                let factor = crate::handles::handle_factor(a.transform(xf), out, pos);
+                let shown = a.transform(xf);
+                let factor = crate::handles::handle_factor(shown, out, pos);
                 let Some(scaled) = factor.and_then(|f| crate::handles::scaled_by(*a, f)) else { return false };
-                *a = scaled;
+                // Handles that have the length already keep their stored numbers.
+                if !same_anchor(&scaled.transform(xf), &shown) {
+                    *a = scaled;
+                }
                 true
             })
     }
@@ -978,11 +987,17 @@ impl TextObject {
         matches!(self.kind, TextKind::OnPath { .. }) && self.set_type_path_outline(path)
     }
     /// Replace the type path ([`Self::type_path_outline`]) of area type or type on a path with
-    /// `path`, given in document space. False, changing nothing, for point type, a degenerate `xf`
-    /// or a path that would not be finite.
+    /// `path`, given in document space. In a subpath that keeps its number of anchors, an anchor that
+    /// is drawn where `path` has it keeps its stored numbers. False, changing nothing, for point type,
+    /// a degenerate `xf` or a path that would not be finite.
     pub fn set_type_path_outline(&mut self, path: &PathData) -> bool {
+        let xf = self.xf;
         self.reshape_local(|frame, to_text| {
-            *frame = path.transformed(to_text);
+            let mut next = path.transformed(to_text);
+            for ((next, given), stored) in next.subpaths.iter_mut().zip(&path.subpaths).zip(&frame.subpaths) {
+                keep_stored_anchors(next, given, stored, xf);
+            }
+            *frame = next;
             true
         })
     }

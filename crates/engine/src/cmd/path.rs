@@ -8,6 +8,7 @@ use craft_pathops::addons::pathtools::COINCIDENCE;
 use craft_pathops::addons::{ReshapeMode, reshape_segment};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{drawn_as_stored, drawn_transform, drawn_transforms};
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_doc::{AnchorRef, AreaFit, Document, Node, NodeId, NodeKind, RepeaterExtent, Scaling, SegmentRef, Selection, TextKind, TextObject};
 use vectorcraft_tools::addons::box3d::CustomShape;
 use vectorcraft_tools::shared::{PointIndex, backward, lies_along};
@@ -89,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, x, y, drawn?: bool (false; true: the coordinates are where the canvas shows the object, which differs from where it is stored inside a blend key that the blend turns along its spine; the key keeps that turn and its other points stay where they are drawn)} move one anchor to (x, y), its handles with it; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
+            "{id (a path, or type on a path), subpath?, anchor, x, y, drawn?: bool (false; true: the coordinates are where the canvas shows the object, which differs from where it is stored inside a blend key that the blend turns along its spine; the key keeps that turn and its other points stay where they are drawn)} move one anchor to (x, y), its handles with it; an anchor that is there already stays as it is, and no undo step is recorded; with Live Corners that store a radius (rounded, or straightened by an earlier move), the uncut corner moves by the delta from the drawn anchor to (x, y) and is recut at its radius, so the drawn anchor can finish away from (x, y), and a straightened corner that bends again rounds again",
             has_doc,
             |s, p| on_canvas(s, p, "path.moveAnchor", move_anchor)
         ),
@@ -2036,10 +2037,8 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let si = usize_opt(p, "subpath", "path.moveAnchor")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.moveAnchor")?.ok_or_else(|| bad("path.moveAnchor", "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", "path.moveAnchor")?, f64_req(p, "y", "path.moveAnchor")?);
-    // An anchor already at (x, y) changes nothing and records no undo step.
-    if let Some(a) = anchor_of(s, id, si, ai)?
-        && a.transform(craft_geom::Affine::translate(pos - a.p)) == a
-    {
+    // An anchor already at (x, y) changes nothing and records no undo step. A move there can leave it a rounding error off.
+    if anchor_of(s, id, si, ai)?.is_some_and(|a| same_point(a.p, pos)) {
         return ok();
     }
     s.edit_with_unselected_geometry(
