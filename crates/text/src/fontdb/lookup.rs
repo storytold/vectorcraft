@@ -470,15 +470,15 @@ impl FontDb {
     }
 
     /// Whether [`FontDb::versions`] can give more than `face` itself from the loaded and installed fonts. It
-    /// counts their files and reads none of them, so files that hold the same version count too.
+    /// goes by their files and reads none of them, so another file with the same version counts too.
     pub fn may_have_versions(&self, face: &FontFace) -> bool {
         let same = |family: &str, style: &str| family.eq_ignore_ascii_case(&face.family) && style.eq_ignore_ascii_case(&face.style);
         if self.read_faces().iter().any(|f| f.id != face.id && same(&f.family, &f.style)) {
             return true;
         }
+        // A face that was added from bytes has no path, so each installed file counts beside it.
         let catalog = self.lookup_catalog();
-        let files: usize = catalog.styles(&face.family).iter().filter(|f| same(&f.family, &f.style)).map(|f| catalog.versions(f).len()).sum();
-        files > 1
+        catalog.styles(&face.family).iter().filter(|f| same(&f.family, &f.style)).flat_map(|f| catalog.versions(f)).any(|file| file.path != face.path)
     }
 
     /// The loaded and installed versions of `face`'s family and style, `face` itself first.

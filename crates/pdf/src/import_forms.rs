@@ -207,11 +207,6 @@ impl DrawnForm {
         Some(Self { drawn_by, outline, face, text, gids, sets, more_sets, by_default, column })
     }
 
-    /// The installed face it was found in.
-    pub fn face(&self) -> &Arc<FontFace> {
-        &self.face
-    }
-
     /// The font of the file whose glyph draws it.
     pub fn font(&self) -> u128 {
         self.drawn_by.0
@@ -940,7 +935,7 @@ mod tests {
         let search = FormSearch::new();
         let outline = in_file_space(&older, older.glyph_for('Q'));
         let mut form = search.find((1, 9), &older, "qx", || outline).expect("the ligature");
-        let told = |form: &DrawnForm| (form.font(), form.face().id(), form.sets.first().cloned());
+        let told = |form: &DrawnForm| (form.font(), form.face.id(), form.sets.first().cloned());
         assert_eq!(told(&form), (1, older.id(), Some(vec!["dlig".to_string()])));
         for face in [newer.clone(), db.face(SANS, "Regular").expect("a bundled face")] {
             assert!(!search.take_face(&mut form, &face), "a ligature has no cell in a column");
