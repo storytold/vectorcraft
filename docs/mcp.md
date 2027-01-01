@@ -14838,7 +14838,9 @@ has:
   `document.save` of another item, which has a warning. The item's document counts as one that was never saved.
   A graphic that only has another name there keeps its document.
 
-After such an error the library shows what its file has, and the next try works on that. A library file that is there
+After such an error the library shows what its file has, and the next try works on that. A `document.save` whose own
+item was changed or deleted there is different: the document no longer saves to the library, so save it to a file of
+its own to keep the edit. A library file that is there
 but can't be read is not written over: a command that changes the library is an error that names the file, and only
 `library.delete` deletes it. When a save was cut short while it overwrote the file, the next change writes the file
 again. A file that another window or program replaces while this one prepares its save also stays, with an error that
