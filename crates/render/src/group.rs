@@ -13,7 +13,7 @@ use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::geometry::FillEdge;
-use crate::{Frame, RasterizeBand, Renderer, blend_mode, fill_rule};
+use crate::{AntiAlias, Frame, RasterizeBand, Renderer, blend_mode, fill_rule};
 
 /// How a group composites onto what is below it.
 pub(crate) struct Composite<'a> {
@@ -73,13 +73,15 @@ pub(crate) struct ClipPath {
     path: BezPath,
     rule: FillRule,
     transform: Affine,
+    /// Whether the clip path covers all or nothing of every pixel, as it does in a frame without anti-aliasing.
+    hard_edges: bool,
     /// The edge of `path`, measured when a layer first asks where it runs.
     edge: OnceLock<FillEdge>,
 }
 
 impl ClipPath {
-    pub(crate) fn new(path: BezPath, rule: FillRule, transform: Affine) -> Self {
-        Self { path, rule, transform, edge: OnceLock::new() }
+    pub(crate) fn new(path: BezPath, rule: FillRule, transform: Affine, anti_alias: AntiAlias) -> Self {
+        Self { path, rule, transform, hard_edges: anti_alias == AntiAlias::None, edge: OnceLock::new() }
     }
 
     /// Can an edge of the clip path lie in `pixels` of its context?
@@ -148,7 +150,7 @@ impl Renderer {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(rule));
             ctx.push_clip_path(path);
-            self.clip_paths.push(ClipPath::new(path.clone(), rule, f.view));
+            self.clip_paths.push(ClipPath::new(path.clone(), rule, f.view, f.opts.anti_alias));
             draw(self, ctx, f);
             self.clip_paths.pop();
             ctx.pop_clip_path();
@@ -502,10 +504,10 @@ impl Renderer {
     /// `ctx`'s transform, or everywhere without one. [`Self::pop_clipped_layer`] closes it.
     ///
     /// The clip paths of the drawing point cut the layer's own clip, and they cut each object drawn in the layer as
-    /// well. The first one that may have an edge in the pixels of `clip` on `ctx` and those pushed after it are taken
-    /// off `ctx` for the content, so that what the layer shows fades once along that edge. The clip paths below it stay
-    /// on `ctx`: each shows all or nothing of a pixel there, so cutting twice gives what cutting once gives. In a filter
-    /// layer the pixels of `clip` beside `ctx` count as well.
+    /// well. The first one that may cover a part of a pixel of `clip` on `ctx` and those pushed after it are taken off
+    /// `ctx` for the content, so that what the layer shows fades once along that edge. The clip paths below it stay on
+    /// `ctx`: each shows all or nothing of a pixel there, so cutting twice gives what cutting once gives. A clip path
+    /// with hard edges does so everywhere. In a filter layer the pixels of `clip` beside `ctx` count as well.
     pub(crate) fn push_clipped_layer(
         &mut self,
         ctx: &mut RenderContext,
@@ -525,7 +527,7 @@ impl Renderer {
             if !self.held.filter_layer {
                 area = area.intersect(Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height())));
             }
-            if let Some(first) = self.first_clip_near(area) {
+            if let Some(first) = self.first_clip_near(area, |clip| !clip.hard_edges) {
                 return self.take_clips_from(ctx, first);
             }
         }
@@ -538,9 +540,9 @@ impl Renderer {
     ///
     /// A clip path cuts the source of a filter layer and leaves the filtered result whole. The clip paths cut the layer
     /// that this function opens instead. The first one that may have an edge in `area` and those pushed after it are off
-    /// `ctx` for its content, also when the edge lies beside `ctx`, because the filter reads pixels there.
+    /// `ctx` for its content, also when the edge is hard or lies beside `ctx`, because the filter reads pixels there.
     pub(crate) fn push_blur_layer(&mut self, ctx: &mut RenderContext, area: Rect, mode: BlendMode, opacity: f32) -> Option<TakenClips> {
-        let first = self.first_clip_near(area)?;
+        let first = self.first_clip_near(area, |_| true)?;
         let pixels = pixels_around(area)?;
         ctx.set_transform(Affine::IDENTITY);
         ctx.set_fill_rule(fill_rule(FillRule::NonZero));
@@ -548,11 +550,11 @@ impl Renderer {
         Some(self.take_clips_from(ctx, first))
     }
 
-    /// The index of the first clip path of the drawing point that may have an edge in a pixel that `area` (in pixels)
-    /// touches.
-    fn first_clip_near(&self, area: Rect) -> Option<usize> {
+    /// Return the index of the first clip path of the drawing point that may have an edge in a pixel that `area` (in
+    /// pixels) touches. Clip paths for which `counts` is false are passed over.
+    fn first_clip_near(&self, area: Rect, counts: impl Fn(&ClipPath) -> bool) -> Option<usize> {
         let pixels = area.inflate(1.0, 1.0);
-        self.clip_paths.iter().position(|clip| clip.edge_may_meet(pixels))
+        self.clip_paths.iter().position(|clip| counts(clip) && clip.edge_may_meet(pixels))
     }
 
     /// Close the layer that [`Self::push_clipped_layer`] or [`Self::push_blur_layer`] opened and push the clip paths it
@@ -751,8 +753,8 @@ impl Renderer {
 
     /// Return a pixel-aligned cover for a layer that draws only the art inside `path`.
     /// Return no cover when the path is off the context.
-    /// The caller makes sure that no clip path on `ctx` has an edge in a pixel that shows of the layer: it would fade
-    /// the art twice there.
+    /// The caller makes sure that no clip path on `ctx` covers a part of a pixel that shows of the layer: it would
+    /// fade the art twice there.
     /// An open filter layer uses a padded source viewport, so a cover clamped to the scene would cut its source.
     pub(crate) fn pixels_over(&self, ctx: &RenderContext, f: &Frame, path: &BezPath) -> Option<BezPath> {
         #[cfg(test)]

@@ -38,11 +38,16 @@ fn page(art: Art, blend: BlendMode, clip: Rect) -> Document {
     d
 }
 
-/// `d` over white on `threads` worker threads, or on the calling thread alone when there are none.
+/// Render `d` over white on `threads` worker threads, or on the calling thread alone when there are none.
 fn render(d: &Document, view: Affine, threads: u16) -> Rendered {
+    render_with(d, view, threads, &RenderOptions::default())
+}
+
+/// Render as [`render`] does, with the anti-aliasing and the supersampling that `edges` sets.
+fn render_with(d: &Document, view: Affine, threads: u16, edges: &RenderOptions) -> Rendered {
     let mut r = Renderer::new();
     r.threads = threads;
-    let options = RenderOptions { background: Some([255, 255, 255, 255]), mark_undecoded_images: true, ..Default::default() };
+    let options = RenderOptions { background: Some([255, 255, 255, 255]), mark_undecoded_images: true, ..edges.clone() };
     r.render(d, 100, 100, view, &options)
 }
 
@@ -118,6 +123,21 @@ fn shadowed_instance(d: &mut Document, name: &str, art: Node, (x, blur): (f64, f
     with_effect(n, "stylize.dropShadow", json!({"x": x, "y": 0, "blur": blur, "opacity": 100, "color": "#000000", "mode": "normal"}))
 }
 
+/// Make a path with a black stroke outside it. The stroke crosses the left side of [`CIRCLE`], and the rest of that
+/// circle lies inside the path.
+fn stroke_outside(d: &mut Document) -> Node {
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    st.align = StrokeAlign::Outside;
+    stroked(d, shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0)), st)
+}
+
+/// Make an instance of a symbol that shows a black square inside [`CIRCLE`]. The blurred shadow of the instance lies on
+/// the left side of that circle.
+fn square_with_shadow(d: &mut Document) -> Node {
+    let art = filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK);
+    shadowed_instance(d, "Square", art, (-30.0, 2.5))
+}
+
 /// Each kind of object that is drawn in clipped layers or blurred fades once along the edge of a clip, whether the
 /// clip is a clip path of the object or cuts the finished art, also in a turned view and with worker threads.
 #[test]
@@ -139,12 +159,7 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
             st.align = StrokeAlign::Inside;
             stroked(d, shapes::rectangle(SQUARE), st)
         }),
-        ("a stroke outside its path", |d, _| {
-            // The stroke crosses the left side of the circle. The rest of the circle lies inside the path.
-            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
-            st.align = StrokeAlign::Outside;
-            stroked(d, shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0)), st)
-        }),
+        ("a stroke outside its path", |d, _| stroke_outside(d)),
         ("a gradient along a line with an arrowhead", |d, _| {
             let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
             let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
@@ -157,11 +172,7 @@ fn an_object_fades_once_along_the_edge_of_a_clip() {
         // The objects that glow are as white as the page, so that only the glow shows.
         ("an inner glow of a path", |d, _| glowing(filled(d, SQUARE, Color::WHITE))),
         ("an inner glow of an image", |d, _| glowing(image(d, png_of(32, [255; 4]), 32, Affine::translate((10.0, 10.0)) * Affine::scale(2.5)))),
-        ("a shadow of a symbol instance", |d, _| {
-            // The shadow lies on the edge of the circle, and the instance lies inside the circle.
-            let art = filled(d, Rect::new(45.0, 35.0, 65.0, 65.0), Color::BLACK);
-            shadowed_instance(d, "Square", art, (-30.0, 2.5))
-        }),
+        ("a shadow of a symbol instance", |d, _| square_with_shadow(d)),
         ("the mark of an image that can't be decoded", |d, _| {
             // The lines from corner to corner cross in the pixel (25, 49).
             let n = image(d, vec![1, 2, 3], 200, Affine::translate((-74.5, -50.5)));
@@ -207,6 +218,36 @@ fn a_distorted_image_leaves_a_clip_path_without_an_edge_in_it_on_the_context() {
             let areas = PIECE_LAYERS.with_borrow(Vec::clone);
             let (covered, whole) = (areas.iter().sum::<f64>(), 100.0 * 100.0 * areas.len() as f64);
             assert!(covered > 0.0 && covered < 0.5 * whole, "{what}, the edge of the clip {edge}: {covered} pixels in {} layers", areas.len());
+        }
+    }
+}
+
+/// A clip path with hard edges shows all or nothing of each pixel, so it stays on its context for an object that is drawn
+/// in a clipped layer. A supersampled picture is averaged from a larger one with hard edges. Only a blur takes such a
+/// clip path off. Each object is cut as it is where the clip cuts the finished art.
+#[test]
+fn a_clip_path_with_hard_edges_stays_on_the_context() {
+    let rows: [(&str, Art, bool); _] = [
+        ("a distorted image", |d, _| distorted(d, 160), false),
+        ("a clip group", |d, _| clipped_square(d), false),
+        ("a stroke outside its path", |d, _| stroke_outside(d), false),
+        ("a shadow of a symbol instance", |d, _| square_with_shadow(d), true),
+    ];
+    let frames = [
+        ("smooth edges", RenderOptions::default(), true),
+        ("hard edges", RenderOptions { anti_alias: AntiAlias::None, ..Default::default() }, false),
+        ("a supersampled picture", RenderOptions { supersample: true, ..Default::default() }, false),
+    ];
+    for (what, art, blurred) in rows {
+        for (edges, options, smooth) in &frames {
+            let [(each, pushed), (finished, _)] = [BlendMode::Multiply, BlendMode::Normal].map(|blend| {
+                CLIPS_PUSHED_AGAIN.set(0);
+                let picture = render_with(&page(art, blend, CIRCLE), Affine::IDENTITY, 0, options);
+                (picture, CLIPS_PUSHED_AGAIN.get())
+            });
+            assert_eq!(pushed > 0, *smooth || blurred, "{what}, {edges}: {pushed} clip paths pushed again");
+            let (most, at) = most_apart(&each, &finished);
+            assert!(most <= 6, "{what}, {edges}: {most} levels apart at {at:?}");
         }
     }
 }
@@ -273,11 +314,7 @@ fn art_in_the_source_of_a_shadow_is_cut_once_by_a_clip() {
         (
             "a stroke outside its path",
             |d, blend| {
-                // The stroke crosses the left side of the circle. The rest of the circle lies inside the path.
-                let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
-                st.align = StrokeAlign::Outside;
-                let path = shapes::rectangle(Rect::new(30.0, 10.0, 90.0, 90.0));
-                let art = vec![small_square(d, blend), stroked(d, path, st)];
+                let art = vec![small_square(d, blend), stroke_outside(d)];
                 let group = clip_group(d, shapes::ellipse(CIRCLE), art);
                 shadowed_instance(d, "Group", group, (12.0, 1.0))
             },
@@ -336,8 +373,8 @@ fn a_closed_layer_leaves_the_clip_paths_on_its_context() {
         path
     };
     let clip_paths = vec![
-        ClipPath::new(with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned),
-        ClipPath::new(shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY),
+        ClipPath::new(with_hole(Rect::new(20.0, 20.0, 80.0, 80.0), Rect::new(55.0, 55.0, 65.0, 65.0)), FillRule::EvenOdd, turned, AntiAlias::Art),
+        ClipPath::new(shapes::ellipse(CIRCLE).to_bezpath(), FillRule::NonZero, Affine::IDENTITY, AntiAlias::Art),
     ];
     let art = with_hole(SQUARE, Rect::new(40.0, 50.0, 50.0, 60.0));
     let drawn = |layer: Option<Rect>| {

@@ -137,7 +137,7 @@ impl Renderer {
                         continue;
                     }
                 }
-                // A clip path left on `ctx` has no edge in the pixels inside the corners.
+                // A clip path left on `ctx` shows all or nothing of each pixel inside the corners.
                 let cover = self.pixels_over(ctx, f, &region.0);
                 crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::DestOut);
                 ctx.set_transform(f.view);

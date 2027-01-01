@@ -2946,7 +2946,7 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
-            // A clip path left on `ctx` has no edge in the pixels that the outline shows.
+            // A clip path left on `ctx` shows all or nothing of each pixel that the outline shows.
             let cover = if cut.is_some() || self.clip_paths.is_empty() { self.piece_cover(ctx, f, piece) } else { None };
             let made = self.made_art();
             self.knockout_pass_in(ctx, f, piece, Compose::DestOut, cover.as_ref());
