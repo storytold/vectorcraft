@@ -12679,6 +12679,63 @@ fn live_effects_in_brush_art_reach_past_the_stroke() {
     assert_eq!(reach(offset(), 100.0, square(vec![])), 0.0, "an object without a brush");
 }
 
+/// A line at `y` with the brush `Stamps`.
+fn stamped_line(y: f64) -> Node {
+    let path = shapes::line(Point::new(100.0, y), Point::new(140.0, y));
+    let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    n
+}
+
+/// Stores the Art brush `Stamps` of a square with 50 copies, each 1 pt to the right of the one before.
+fn store_stamps(d: &mut Document) {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    let art = ArtBrush { art: copied_square(0, 50), ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Stamps".into(), kind: BrushKind::Art(art) }]);
+}
+
+/// The strokes whose reach is measured share a limit on what the effects in their brush art make, apart
+/// from that of the strokes written. One that no longer fits can reach anywhere, and one measured again
+/// takes nothing more.
+#[test]
+fn measuring_the_reach_of_many_strokes_makes_no_more_than_the_limit() {
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let (boxes, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+    let before = made::LIMIT.replace(80);
+    let baker = BrushArtBaker::default();
+    let lost = art_left_out();
+    let measured = [200.0, 220.0, 200.0].map(|y| baker.reach(&boxes, &brushes, &stamped_line(y)));
+    let baked = baker.bake(&d, vec![copied_square(0, 50)])[0].count();
+    let lost = art_left_out() - lost;
+    made::LIMIT.set(before);
+    assert!((measured[0] - 50.0).abs() < 1.0, "the last copy is 50 pt past the line: {measured:?}");
+    assert_eq!(measured, [measured[0], vectorcraft_doc::MAX_COORD, measured[0]]);
+    assert!(baked > 50, "measuring takes nothing from what is written: {baked}");
+    assert_eq!(lost, 0, "measuring leaves nothing out");
+}
+
+/// Brush art is looked for in a symbol that shows itself, in its own art or through another symbol, as in
+/// any other: one without a brush adds no reach, and a brush is found from each symbol that shows it.
+#[test]
+fn live_brush_art_is_looked_for_in_symbols_that_show_themselves() {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut d = doc_with(copied_square(900, 1));
+    store_stamps(&mut d);
+    let group = |members: Vec<Node>| Node::group(NodeId(2), members.into_iter().map(Arc::new).collect());
+    let show = |name: &str| instance(3, name, Affine::IDENTITY);
+    add_symbol(&mut d, "Loop", group(vec![copied_square(0, 1), show("Loop")]));
+    add_symbol(&mut d, "There", group(vec![copied_square(0, 1), show("Back")]));
+    add_symbol(&mut d, "Back", group(vec![copied_square(0, 1), show("There")]));
+    add_symbol(&mut d, "Brushed", group(vec![stamped_line(200.0), show("Through")]));
+    add_symbol(&mut d, "Through", group(vec![copied_square(0, 1), show("Brushed")]));
+    let boxes = d.symbol_boxes();
+    let names = ["Loop", "There", "Back", "Through", "Brushed"];
+    let found = names.map(|name| draws_live_brush_art(&boxes, &brushes, &show(name)));
+    assert_eq!(found, [false, false, false, true, true], "{names:?}");
+    assert_eq!(BrushArtBaker::default().reach(&boxes, &brushes, &show("Loop")), 0.0);
+}
+
 /// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
 /// adds to it.
 #[test]
