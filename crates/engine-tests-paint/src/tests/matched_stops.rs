@@ -302,6 +302,21 @@ fn an_edit_with_another_gradient_leaves_the_stops_together_as_they_were() {
     assert_eq!(two.stops_of("#aa0000"), [[2], [1]]);
 }
 
+/// Both fills of two objects are edited, and then the fills of one object change places. An edit of the top fills changes the
+/// stop at the same index in both, since no edit has changed these two fills together.
+#[test]
+fn a_reordered_fill_goes_with_the_fill_in_the_same_place() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    run(&mut two.s, "appearance.addFill", json!({}));
+    for row in [2, 0] {
+        two.edit(json!({"item": row, "stop": {"index": 1, "offset": 0.7, "matching": true}}));
+    }
+    run(&mut two.s, "appearance.moveItem", json!({"ids": [two.ids[1].0], "from": 0, "to": 2}));
+    assert_eq!(two.ramps(), [grays_with_a_passed_stop(), colors_at_70()], "the top fills");
+    two.edit(json!({"item": 2, "stop": {"index": 1, "color": "#aa0000", "matching": true}}));
+    assert_eq!(two.stops_of("#aa0000"), [[1], [1]]);
+}
+
 /// Without `matching` an index counts in each gradient. With it, an index counts in the gradient of the first object in
 /// `ids`, else in the one that the proxy shows.
 #[test]
@@ -825,6 +840,26 @@ fn a_sample_checks_the_stop_in_the_counted_ramp() {
         assert_eq!(two.s.doc().unwrap().doc, doc, "{want}");
         run(&mut two.s, "paint.setFill", json!({"color": "#123456"}));
     }
+}
+
+/// An edit leaves the art of a graph design out. A sample into a stop of that art alone is an error, and the gradient for new
+/// art keeps its stops. With empty `ids` the sample goes to that gradient.
+#[test]
+fn a_sample_into_the_art_of_a_graph_design_is_refused() {
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    let art = two.ids[0];
+    run(&mut two.s, "select.none", json!({}));
+    super::gradient::wrap_in_graph_design(std::sync::Arc::make_mut(&mut two.s.doc_mut().unwrap().doc), art);
+    let (doc, steps, paint) = (two.s.doc().unwrap().doc.clone(), two.steps(), two.s.paint.clone());
+    let sample = |ids: Value| json!({"color": "#aa0000", "stop": 0, "countIn": 0, "stroke": false, "ids": ids});
+    let error = two.s.execute("paint.sampleColor", &sample(json!([art.0]))).unwrap_err().to_string();
+    assert!(error.contains("no gradient with stops"), "{error}");
+    assert_eq!(two.s.doc().unwrap().doc, doc);
+    assert_eq!(two.steps(), steps);
+    assert_eq!(two.s.paint, paint, "the paint for new art");
+    run(&mut two.s, "paint.sampleColor", sample(json!([])));
+    assert_eq!(ramp_of(&two.s.paint.fill)[0].0, "#aa0000");
+    assert_eq!(two.s.doc().unwrap().doc, doc, "no art takes the sample for new art");
 }
 
 /// A field's preview runs again when a command from outside it has changed the document. It still counts in the gradient that

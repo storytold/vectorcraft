@@ -94,15 +94,18 @@ impl StopMatcher {
 
     /// For each stop that the edit's indices count, the index in `stops` of the one that goes with it: one that shares a
     /// mark with it. The marks for the same gradients count first, and then those for others. The stops left over go
-    /// together in order, so without marks each goes with the one at its own index. When an earlier edit of the same
-    /// gradients marked both lists, a stop it marked without a partner has none here either.
+    /// together in order, so without marks each goes with the one at its own index. When the two lists share a mark for
+    /// the same gradients, a stop with such a mark and without a partner has none here either. The fills of two rows of
+    /// the same objects can have such marks and share none.
     pub fn matches(&self, stops: &[GradientStop]) -> Vec<Option<usize>> {
         let mut out = vec![None; self.found.len()];
         let mut taken = vec![false; stops.len()];
-        let marked_here = |tag: &StopTag| tag.mark_among(self.among).is_some();
-        let both = self.found.iter().any(marked_here) && stops.iter().any(|stop| marked_here(&stop.selection_tag));
+        let id_here = |tag: &StopTag| tag.mark_among(self.among).map(|mark| mark.id);
+        let known: HashSet<u64> = self.found.iter().filter_map(id_here).collect();
+        // Whether one edit marked both lists.
+        let together = stops.iter().filter_map(|stop| id_here(&stop.selection_tag)).any(|id| known.contains(&id));
         // The marks for the same gradients alone tell the partner of such a stop.
-        let decided = |tag: &StopTag| both && marked_here(tag);
+        let decided = |tag: &StopTag| together && id_here(tag).is_some();
         let ids = |tag: &StopTag, here: bool| -> Vec<u64> {
             if decided(tag) != here {
                 return vec![];
@@ -274,6 +277,25 @@ mod tests {
         assert_eq!(partners(&a, &stops(&[0.0, 1.0]), 2), [Some(0), Some(1), None]);
         assert_eq!(partners(&a, &stops(&[0.0, 1.0]), 1), [Some(0), Some(1), None], "as for a gradient that got new stops");
         assert_eq!(partners(&stops(&[0.0, 1.0]), &b, 1), [Some(0), Some(1)], "as for a shown gradient that got new stops");
+    }
+
+    /// Two pairs of gradients were edited for the same objects, as two fills of each object are. A gradient of one pair and a
+    /// gradient of the other share no mark, so their stops go together by index until an edit changes both.
+    #[test]
+    fn gradients_marked_in_different_edits_of_the_same_objects_go_together_by_index() {
+        let pair = || {
+            let (mut a, mut b) = (stops(&[0.0, 0.5, 0.6, 1.0]), stops(&[0.0, 0.5, 0.9, 1.0]));
+            edit_each(&mut [&mut a, &mut b], 1, 1, |stops, i| move_stop(stops, i, 0.7).0);
+            (a, b)
+        };
+        let ((mut a, b), (c, mut d)) = (pair(), pair());
+        assert_eq!(partners(&a, &d, 1), [Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(partners(&d, &a, 1), [Some(0), Some(1), Some(2), Some(3)], "counted in the other gradient");
+        for (from, to) in [(&a, &b), (&c, &d)] {
+            assert_eq!(partners(from, to, 1), [Some(0), Some(2), Some(1), Some(3)], "the gradients of one pair");
+        }
+        edit_each(&mut [&mut a, &mut d], 1, 1, |stops, i| move_stop(stops, i, 0.8).0);
+        assert_eq!(partners(&a, &d, 1), [Some(0), Some(2), Some(1), Some(3)], "edited together");
     }
 
     #[test]

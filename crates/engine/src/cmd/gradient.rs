@@ -1978,6 +1978,12 @@ impl GradientTargets {
         Ok(Self { ids, type_paths, item, stroke, on_characters, selected })
     }
 
+    /// Whether objects are given or selected, also when the edit changes none of them. A `stop` edit then leaves the
+    /// gradient for new art as it is.
+    fn has_art(&self, s: &Session, p: &Value) -> Result<bool> {
+        Ok(self.selected || !super::targets(s, p)?.is_empty())
+    }
+
     /// Finds the stops that go with those that the indices of the `stop` edit in `p` count. The place to keep in the step
     /// comes with it ([`Self::counted`]). `None` without `matching`, when an index counts in each gradient, and when the
     /// edit changes no gradient with stops.
@@ -2041,8 +2047,9 @@ impl GradientTargets {
 
     /// The stops that the indices count when the edit has `matching`: those at the place `count_in` in [`Self::ramps`].
     /// Without it, and unless `p` names what to edit, they are the stops shown ([`Self::shown_at`]). In all other cases they
-    /// are the first ones, or the default for new art without objects. When more than one gradient is edited, the step
-    /// keeps the place of the stops shown, since a replay does not read what is shown.
+    /// are the first ones, or the default for new art without objects. There are none when objects are given or selected and
+    /// the edit changes none of them. When more than one gradient is edited, the step keeps the place of the stops shown,
+    /// since a replay does not read what is shown.
     fn counted<'a>(
         &self,
         s: &'a Session,
@@ -2052,6 +2059,9 @@ impl GradientTargets {
         cmd: &str,
     ) -> Result<(Option<&'a [GradientStop]>, Option<usize>)> {
         if self.ids.is_empty() {
+            if self.has_art(s, p)? {
+                return Ok((None, None));
+            }
             // The stops of a freeform gradient for new art stand for its points.
             let stops = match if self.stroke { &s.paint.stroke } else { &s.paint.fill } {
                 Paint::Gradient(g) => Some(g.gradient.stops.as_slice()),
@@ -2164,7 +2174,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     note_gradient_edit_targets(s, given, &setup, &targets);
     let GradientTargets { stroke, on_characters, selected, .. } = targets;
     let stop_edit = p.get("stop").is_some();
-    let stop_targets_art = stop_edit && (selected || !super::targets(s, p)?.is_empty());
+    let stop_targets_art = stop_edit && targets.has_art(s, p)?;
     let mode = stroke_mode_param(p, stroke, on_characters).map_err(|e| bad(C, e))?;
     if p.get("dither").and_then(Value::as_bool).is_some() && stroke {
         return Err(bad(C, "`dither` applies to gradient fills (stroke: false)"));
